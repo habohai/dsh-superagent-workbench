@@ -15,11 +15,12 @@ import {
   TaskWorktreeError,
   cleanupTaskWorktrees,
   createTaskWorktrees,
+  inspectTaskWorktrees,
   taskBranchName,
   taskRootPath,
   validateTaskBranch,
 } from './task-worktrees.js'
-import type { TaskWorktreeState } from './task-worktrees.js'
+import type { TaskWorktreeInspection, TaskWorktreeState } from './task-worktrees.js'
 export type { TaskWorktreeRepoState } from './task-worktrees.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -37,8 +38,20 @@ export interface TaskWorktreeCreateInput extends TaskWorktreeQueryInput {
   repos: string[]
 }
 
+/** Input for inspecting a Task's already-created worktrees. */
+export interface TaskWorktreeInspectInput extends TaskWorktreeQueryInput {
+  repos: string[]
+}
+
 /** Result of a Task worktree operation. */
 export interface TaskWorktreeResult extends TaskWorktreeState {
+  workspace: string
+  feature: string
+  taskId: string
+}
+
+/** Result of a read-only Task worktree inspection. */
+export interface TaskWorktreeInspectionResult extends TaskWorktreeInspection {
   workspace: string
   feature: string
   taskId: string
@@ -48,6 +61,7 @@ export interface TaskWorktreeResult extends TaskWorktreeState {
 export interface TaskWorktreeOperations {
   create(input: TaskWorktreeCreateInput): Promise<TaskWorktreeResult>
   cleanup(input: TaskWorktreeQueryInput): Promise<TaskWorktreeResult>
+  inspect(input: TaskWorktreeInspectInput): Promise<TaskWorktreeInspectionResult>
 }
 
 interface ResolvedRepo {
@@ -242,6 +256,42 @@ export function createTaskWorktreeOperations(deps: {
           taskRoot,
           repos,
           tableSlots,
+          runner: git,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        return {
+          workspace: root,
+          feature,
+          taskId: read.task.id,
+          ...state,
+        }
+      })
+    },
+
+    async inspect(input) {
+      return await locked(input, async (root) => {
+        const read = await tasks.read({
+          agent: input.agent,
+          feature: input.feature,
+          task: input.task,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        if (read.workspace !== root) {
+          throw new TaskWorktreeError(
+            'workspace-changed',
+            `The Session's bound Workspace changed from ${root} to ${read.workspace} while reading the Task.`,
+          )
+        }
+        const feature = read.feature
+        const stem = ticketStem(read.task.file, feature)
+        const branch = taskBranchName(feature, stem)
+        const taskRoot = taskRootPath(root, feature, stem)
+        const requested = normalizeRepos(input.repos)
+        const repos = await resolveRepos(root, requested)
+        const state = await inspectTaskWorktrees({
+          branch,
+          taskRoot,
+          repos,
           runner: git,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         })

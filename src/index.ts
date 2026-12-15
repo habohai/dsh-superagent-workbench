@@ -24,6 +24,8 @@ import { registerInitTools } from './init-tools.js'
 import { registerWorkspaceTools } from './tools.js'
 import { createGitRunner } from './git-runner.js'
 import { createTaskOperations } from './task-operations.js'
+import { createTaskPacketOperations } from './task-packet-operations.js'
+import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import { registerWorkspaceInitSkill } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
@@ -38,6 +40,29 @@ export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export { WORKSPACE_INIT_SKILL_NAME } from './skills.js'
+export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
+export {
+  TASK_PACKET_REPORT_FIELDS,
+  TASK_PACKET_REPORT_TOOL,
+  TaskPacketError,
+  createTaskPacketOperations,
+} from './task-packet-operations.js'
+export type {
+  TaskPacket,
+  TaskPacketContract,
+  TaskPacketDelivery,
+  TaskPacketFact,
+  TaskPacketFactInput,
+  TaskPacketInput,
+  TaskPacketModelRoute,
+  TaskPacketOperations,
+  TaskPacketPermissions,
+  TaskPacketPermissionsInput,
+  TaskPacketRepoResource,
+  TaskPacketResourceInput,
+  TaskPacketResources,
+  TaskPacketResult,
+} from './task-packet-operations.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -88,4 +113,10 @@ export function apply(ctx: Context, config: Config): void {
     git,
   })
   registerTaskTools(ctx, taskOperations, worktreeOperations)
+  const taskPacketOperations = createTaskPacketOperations({
+    workspace: operations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+  })
+  registerTaskPacketTools(ctx, taskPacketOperations)
 }

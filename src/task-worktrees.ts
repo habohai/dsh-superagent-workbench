@@ -92,6 +92,33 @@ export interface CleanupTaskWorktreesInput {
   signal?: AbortSignal
 }
 
+/** Input for read-only inspection of a Task's worktrees. */
+export interface InspectTaskWorktreesInput {
+  branch: string
+  taskRoot: string
+  repos: TaskRepoRef[]
+  runner: GitRunner
+  signal?: AbortSignal
+}
+
+/** One repository's inspected Task worktree state. */
+export interface TaskWorktreeInspectionRepo {
+  repo: string
+  requirementPath: string
+  worktreePath: string
+  branch: string
+  baseline?: string
+  present: boolean
+  reason?: string
+}
+
+/** Read-only Task worktree inspection result. */
+export interface TaskWorktreeInspection {
+  taskRoot: string
+  branch: string
+  repos: TaskWorktreeInspectionRepo[]
+}
+
 interface WorktreeEntry {
   path: string
   branch?: string
@@ -471,6 +498,111 @@ export async function createTaskWorktrees(input: CreateTaskWorktreesInput): Prom
     })),
     changed: plans.some(plan => plan.action !== 'reuse'),
   }
+}
+
+/**
+ * Inspect a Task's worktrees without mutating anything.
+ *
+ * This uses the same ownership rules as creation: only worktrees of an
+ * assigned repository at the Task's task-root path on the Task branch count as
+ * present. A missing, foreign, moved, or wrong-branch worktree is reported as
+ * not present with a reason instead of being repaired.
+ * @param input - Task identity, assigned repositories, and Git runner.
+ * @returns per-repository presence, branch, path, and baseline facts.
+ */
+export async function inspectTaskWorktrees(input: InspectTaskWorktreesInput): Promise<TaskWorktreeInspection> {
+  const { taskRoot, branch, repos, runner, signal } = input
+  const allowedRepos = new Set(repos.map(repo => repo.repo))
+
+  const rootKind = await pathKind(taskRoot)
+  if (rootKind !== 'missing' && rootKind !== 'directory') {
+    throw new TaskWorktreeError(
+      'foreign-task-root',
+      `Task root ${taskRoot} exists and is not a directory; refusing to inspect it.`,
+      { taskRoot },
+    )
+  }
+  if (rootKind === 'directory') {
+    const entries = await readdir(taskRoot)
+    const extras = entries.filter(name => !allowedRepos.has(name)).sort((left, right) => left.localeCompare(right))
+    if (extras.length > 0) {
+      throw new TaskWorktreeError(
+        'foreign-task-root',
+        `Task root ${taskRoot} contains entries that are not assigned to this Task: ${extras.join(', ')}; refusing to inspect it.`,
+        { taskRoot, entries: extras },
+      )
+    }
+  }
+
+  const inspected: TaskWorktreeInspectionRepo[] = []
+  for (const repo of repos) {
+    const worktreePath = join(taskRoot, repo.repo)
+    const head = await requirementHead(runner, repo.requirementPath, signal)
+    const entries = await parseWorktreeList(runner, repo.requirementPath, signal)
+    const canonicalWorktreePath = await canonicalPath(worktreePath)
+    const entriesWithPath = await Promise.all(entries.map(async entry => ({
+      ...entry,
+      canonicalPath: await canonicalPath(entry.path),
+    })))
+    const entryAtPath = entriesWithPath.find(entry => entry.canonicalPath === canonicalWorktreePath)
+    const entryOnBranch = entriesWithPath.find(entry => entry.branch === `refs/heads/${branch}`)
+    const kind = await pathKind(worktreePath)
+    const hasBranch = await branchExists(runner, repo.requirementPath, branch, signal)
+
+    const base = {
+      repo: repo.repo,
+      requirementPath: repo.requirementPath,
+      worktreePath,
+      branch,
+    }
+    if (kind === 'missing') {
+      const reason = entryAtPath !== undefined
+        ? `the task worktree path ${worktreePath} is registered as a worktree but its directory is missing`
+        : entryOnBranch !== undefined
+          ? `the task branch ${branch} is checked out in another worktree at ${entryOnBranch.path}`
+          : hasBranch
+            ? `the task branch ${branch} exists but its worktree ${worktreePath} has not been created`
+            : `the task worktree ${worktreePath} and task branch ${branch} have not been created`
+      inspected.push({ ...base, present: false, reason })
+      continue
+    }
+    if (kind !== 'directory') {
+      inspected.push({
+        ...base,
+        present: false,
+        reason: `${worktreePath} exists and is not a directory`,
+      })
+      continue
+    }
+    if (entryAtPath === undefined) {
+      inspected.push({
+        ...base,
+        present: false,
+        reason: `${worktreePath} exists but is not a worktree of this repository`,
+      })
+      continue
+    }
+    if (entryAtPath.branch !== `refs/heads/${branch}`) {
+      inspected.push({
+        ...base,
+        present: false,
+        reason: `${worktreePath} is checked out on ${entryAtPath.branch ?? 'a detached HEAD'}, not ${branch}`,
+      })
+      continue
+    }
+    if (entryOnBranch !== undefined && entryOnBranch.canonicalPath !== canonicalWorktreePath) {
+      inspected.push({
+        ...base,
+        present: false,
+        reason: `the task branch ${branch} is checked out in another worktree at ${entryOnBranch.path}`,
+      })
+      continue
+    }
+    const baseline = await taskBaseline(runner, repo.requirementPath, head, branch, signal)
+    inspected.push({ ...base, baseline, present: true })
+  }
+
+  return { taskRoot, branch, repos: inspected }
 }
 
 interface CleanupPlan {
