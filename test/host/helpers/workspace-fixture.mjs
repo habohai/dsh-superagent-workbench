@@ -10,11 +10,17 @@ import { basename, join } from 'node:path'
 /** Slash command the panel Client calls through `remote.commands.execute`. */
 export const PANEL_COMMAND = 'superagent-workspace'
 
-/** Run one quiet Git command with a deterministic identity. */
-function git(args, cwd) {
-  execFileSync('git', args, {
+/**
+ * Run one Git command with a deterministic identity.
+ * @param args - Git arguments.
+ * @param cwd - working directory for the command.
+ * @returns captured standard output.
+ */
+export function runGit(args, cwd) {
+  return execFileSync('git', args, {
     cwd,
     stdio: 'pipe',
+    encoding: 'utf8',
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: 'Superagent Test',
@@ -23,6 +29,11 @@ function git(args, cwd) {
       GIT_COMMITTER_EMAIL: 'superagent-test@example.invalid',
     },
   })
+}
+
+/** Run one quiet Git command, discarding output. */
+function git(args, cwd) {
+  runGit(args, cwd)
 }
 
 /** Create one ordinary Git repository with a committed file. */
