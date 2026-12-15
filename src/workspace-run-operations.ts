@@ -1062,3 +1062,6 @@ export function createWorkspaceRunOperations(
     },
   }
 }
+
+/** Resolve one `/workspace-run` feature; reused by run recovery without duplicating selection rules. */
+export { resolveFeature as resolveWorkspaceFeature }

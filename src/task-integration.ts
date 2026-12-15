@@ -311,3 +311,59 @@ export async function mergeTaskBranch(
     clean,
   }
 }
+
+/** Whether a task branch is already contained in the requirement worktree HEAD. */
+export type TaskBranchMergeState = 'merged' | 'not-merged' | 'missing' | 'unknown'
+
+/** Read-only result of checking one task branch against the requirement HEAD. */
+export interface TaskBranchMergeStateResult {
+  state: TaskBranchMergeState
+  taskHead?: string
+  reason?: string
+}
+
+/**
+ * Check, without mutating anything, whether one Task branch is already merged
+ * into the requirement worktree's current HEAD. This lets recovery report a
+ * partially integrated Task and never roll a merged branch back.
+ * @param runner - plugin Git runner.
+ * @param requirementPath - requirement worktree path.
+ * @param taskBranch - task branch name.
+ * @param signal - optional abort signal.
+ * @returns merged/not-merged/missing/unknown plus the task head when readable.
+ */
+export async function taskBranchMergeState(
+  runner: GitRunner,
+  requirementPath: string,
+  taskBranch: string,
+  signal?: AbortSignal,
+): Promise<TaskBranchMergeStateResult> {
+  signal?.throwIfAborted()
+  const ref = await tryRun(
+    runner,
+    ['rev-parse', '--verify', '--quiet', `refs/heads/${taskBranch}`],
+    requirementPath,
+    signal,
+  )
+  if (!ref.ok) {
+    if (ref.error?.exitCode === 1) return { state: 'missing' }
+    return {
+      state: 'unknown',
+      ...(ref.error === undefined ? {} : { reason: ref.error.message }),
+    }
+  }
+  const taskHead = ref.stdout.trim()
+  const ancestry = await tryRun(
+    runner,
+    ['merge-base', '--is-ancestor', taskBranch, 'HEAD'],
+    requirementPath,
+    signal,
+  )
+  if (ancestry.ok) return { state: 'merged', taskHead }
+  if (ancestry.error?.exitCode === 1) return { state: 'not-merged', taskHead }
+  return {
+    state: 'unknown',
+    taskHead,
+    ...(ancestry.error === undefined ? {} : { reason: ancestry.error.message }),
+  }
+}

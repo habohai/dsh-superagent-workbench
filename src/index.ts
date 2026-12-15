@@ -36,6 +36,9 @@ import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
 import { createWorkspaceRunOperations } from './workspace-run-operations.js'
 import { registerWorkspaceRunTools } from './workspace-run-tools.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import { createRunRecoveryOperations } from './run-recovery-operations.js'
+import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -48,6 +51,19 @@ export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export { WORKSPACE_INIT_SKILL_NAME, WORKSPACE_RUN_SKILL_NAME } from './skills.js'
 export { WORKSPACE_RUN_TOOL_NAME } from './workspace-run-tools.js'
+export { RUN_RECOVERY_TOOL_NAME } from './run-recovery-tools.js'
+export {
+  RunRecoveryError,
+  createRunRecoveryOperations,
+} from './run-recovery-operations.js'
+export type {
+  RunRecoveryErrorCode,
+  RunRecoveryInput,
+  RunRecoveryOperations,
+  RunRecoveryResult,
+  RunRecoverySkippedTask,
+  RunRecoveryTaskResult,
+} from './run-recovery-operations.js'
 export {
   WorkspaceRunError,
   createWorkspaceRunOperations,
@@ -113,8 +129,11 @@ export {
   mergeTaskBranch,
   outOfScopePaths,
   preflightTaskRepoMerge,
+  taskBranchMergeState,
 } from './task-integration.js'
 export type {
+  TaskBranchMergeState,
+  TaskBranchMergeStateResult,
   TaskRepoMergeResult,
   TaskRepoPreflight,
   TaskRepoPreflightInput,
@@ -228,6 +247,7 @@ export function apply(ctx: Context, config: Config): void {
     policies: workerPolicies,
   })
   registerWorkerTools(ctx, workerOperations)
+  const runStore = new WorkspaceRunStore()
   const workspaceRunOperations = createWorkspaceRunOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
@@ -237,6 +257,15 @@ export function apply(ctx: Context, config: Config): void {
     integration: taskIntegrationOperations,
     context: contextOperations,
     maxConcurrent: effective.worker.maxConcurrent,
+    store: runStore,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
+  const runRecoveryOperations = createRunRecoveryOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    context: contextOperations,
+    git,
+    store: runStore,
+  })
+  registerRunRecoveryTools(ctx, runRecoveryOperations)
 }
