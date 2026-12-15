@@ -99,6 +99,11 @@ export interface WorkspaceOperations {
   create(input: WorkspaceCreateInput): Promise<WorkspaceResult>
   enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
   release(input: WorkspacePathInput): Promise<WorkspaceResult>
+  /**
+   * Require the acting Session to be the bound main Session of the Workspace
+   * whose root is its current working directory. Workers are always rejected.
+   */
+  requireBoundMain(input: { agent: Agent; signal?: AbortSignal }): Promise<WorkspaceResult>
 }
 
 function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
@@ -323,6 +328,47 @@ export function createWorkspaceOperations(ctx: Context): WorkspaceOperations {
         record.updatedAt = new Date().toISOString()
         return { workspace: summarize(ctx, record) }
       })
+    },
+
+    async requireBoundMain(input) {
+      const agent = input.agent
+      assertNormalSession(agent)
+      const cwd = ctx.workingDirectory.get(agent.session)
+      if (typeof cwd !== 'string' || cwd.trim() === '') {
+        throw new WorkspaceOperationError(
+          'not-main-session',
+          'not-main-session: The current Session has no working directory bound to a Superagent Workspace.',
+        )
+      }
+      let root
+      try {
+        root = await realpath(cwd)
+      } catch (error) {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+          throw new WorkspaceOperationError(
+            'workspace-not-found',
+            `workspace-not-found: Workspace directory does not exist: ${cwd}`,
+          )
+        }
+        throw error
+      }
+      const state = await store.read()
+      const record = state.workspaces[root]
+      if (record === undefined) {
+        throw new WorkspaceOperationError(
+          'workspace-not-found',
+          `workspace-not-found: The current Session working directory is not a Superagent Workspace: ${root}`,
+        )
+      }
+      const sessionId = String(agent.session.header.id)
+      if (record.mainSessionId !== sessionId) {
+        throw new WorkspaceOperationError(
+          'not-main-session',
+          `not-main-session: Workspace ${root} is bound to main Session ${record.mainSessionId ?? 'none'}, not ${sessionId}.`,
+          { mainSessionId: record.mainSessionId },
+        )
+      }
+      return { workspace: summarize(ctx, record) }
     },
   }
 }
