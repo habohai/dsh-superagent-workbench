@@ -84,6 +84,17 @@ const REPORT_EXECUTION_STATE: Record<ReportStatus, ExecutionState> = {
   failed: 'failed',
 }
 
+/**
+ * T12 mapping from a valid Worker Report status to the Task execution state.
+ * A done Report enters `review` (never directly `done`); the other statuses
+ * map to their own execution states.
+ * @param status - validated Worker Report status.
+ * @returns the Task execution state the Report moves to.
+ */
+export function executionStateForReportStatus(status: ReportStatus): ExecutionState {
+  return REPORT_EXECUTION_STATE[status]
+}
+
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
@@ -292,7 +303,7 @@ export function createWorkerOperations(
       const outcome = failureReason(result)
       if (outcome.report !== undefined) {
         const validated = outcome.report
-        const nextState = REPORT_EXECUTION_STATE[validated.status]
+        const nextState = executionStateForReportStatus(validated.status)
         const recorded = await recordReport(
           agent,
           packet,
