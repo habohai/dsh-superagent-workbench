@@ -17,8 +17,10 @@ import { registerContextBriefTools } from './context-brief-tools.js'
 import { createContextOperations } from './context-operations.js'
 import { registerContextTools } from './context-tools.js'
 import { registerWorkspaceTools } from './tools.js'
+import { createGitRunner } from './git-runner.js'
 import { createTaskOperations } from './task-operations.js'
 import { registerTaskTools } from './task-tools.js'
+import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -44,12 +46,12 @@ export function apply(ctx: Context, config: Config): void {
   // The loader validates Config, but direct mounting must not silently accept a
   // hand-built invalid object and fall back to defaults.
   const effective = ConfigSchema(config)
-  void effective
 
   const store = new WorkspaceStore()
   const operations = createWorkspaceOperations(ctx, store)
   registerWorkspaceTools(ctx, operations)
   registerWorkspaceCommand(ctx, operations)
+  const git = createGitRunner(effective.git)
   const contextOperations = createContextOperations(operations)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
@@ -59,5 +61,10 @@ export function apply(ctx: Context, config: Config): void {
   registerContextBriefTools(ctx, briefOperations)
   registerContextBriefInjection(ctx, briefOperations)
   const taskOperations = createTaskOperations(ctx, operations)
-  registerTaskTools(ctx, taskOperations)
+  const worktreeOperations = createTaskWorktreeOperations({
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
+  registerTaskTools(ctx, taskOperations, worktreeOperations)
 }

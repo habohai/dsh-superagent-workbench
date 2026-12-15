@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type { TaskListResult, TaskOperations, TaskReadinessResult, TaskView } from './task-operations.js'
+import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const TASK_TOOL_NAME = 'superagent_task'
@@ -86,6 +87,32 @@ const TASK_RESULT_SCHEMA = {
     task: TASK_SCHEMA,
     changed: { type: 'boolean' },
     execution: { type: 'integer' },
+    worktree: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        taskId: { type: 'string', required: true },
+        taskRoot: { type: 'string', required: true },
+        branch: { type: 'string', required: true },
+        repos: {
+          type: 'array',
+          required: true,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              repo: { type: 'string', required: true },
+              requirementPath: { type: 'string', required: true },
+              worktreePath: { type: 'string', required: true },
+              branch: { type: 'string', required: true },
+              baseline: { type: 'string' },
+              status: { type: 'string', required: true },
+            },
+          },
+        },
+        changed: { type: 'boolean', required: true },
+      },
+    },
   },
 } as const
 
@@ -136,15 +163,20 @@ function describeReadiness(result: TaskReadinessResult): string {
  * Register the plugin's Task tool.
  * @param ctx - real DSH Host context.
  * @param operations - shared Task operations.
+ * @param worktrees - shared Task worktree operations.
  */
-export function registerTaskTools(ctx: Context, operations: TaskOperations): void {
+export function registerTaskTools(
+  ctx: Context,
+  operations: TaskOperations,
+  worktrees: TaskWorktreeOperations,
+): void {
   ctx.tools.register(defineTool({
     name: TASK_TOOL_NAME,
-    description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, or append a Report summary/reference. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
+    description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, append a Report summary/reference, or create/clean up a Task\'s temporary Git worktrees and task branch. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'readiness', 'set_execution', 'append_report'],
+        enum: ['list', 'readiness', 'set_execution', 'append_report', 'create_worktree', 'cleanup_worktree'],
         required: true,
         description: 'Task operation to perform.',
       },
@@ -178,6 +210,11 @@ export function registerTaskTools(ctx: Context, operations: TaskOperations): voi
       reference: {
         type: 'string',
         description: 'Report reference (path, commit, or link) for append_report.',
+      },
+      repos: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Assigned repository names from the Workspace repository table (WORKSPACE.md); required for create_worktree.',
       },
     },
     output: {
@@ -256,6 +293,57 @@ export function registerTaskTools(ctx: Context, operations: TaskOperations): voi
           task: result.task,
           changed: result.changed,
           ...(result.execution === undefined ? {} : { execution: result.execution }),
+        }
+      }
+      if (action === 'create_worktree') {
+        if (args.task === undefined) throw new Error('task is required for create_worktree.')
+        const result = await worktrees.create({
+          agent,
+          feature,
+          task: args.task,
+          repos: args.repos ?? [],
+          signal: exec.signal,
+        })
+        const summary = result.repos.map(repo => `${repo.repo} (${repo.status})`).join(', ')
+        return {
+          action,
+          message: `Task ${result.taskId} worktrees at ${result.taskRoot} on branch ${result.branch}: ${summary}.`,
+          workspace: result.workspace,
+          feature: result.feature,
+          changed: result.changed,
+          worktree: {
+            taskId: result.taskId,
+            taskRoot: result.taskRoot,
+            branch: result.branch,
+            repos: result.repos,
+            changed: result.changed,
+          },
+        }
+      }
+      if (action === 'cleanup_worktree') {
+        if (args.task === undefined) throw new Error('task is required for cleanup_worktree.')
+        const result = await worktrees.cleanup({
+          agent,
+          feature,
+          task: args.task,
+          signal: exec.signal,
+        })
+        const summary = result.repos.map(repo => `${repo.repo} (${repo.status})`).join(', ')
+        return {
+          action,
+          message: result.changed
+            ? `Cleaned task worktrees for ${result.taskId}: ${summary}.`
+            : `No task worktrees or branches to clean for ${result.taskId}: ${summary}.`,
+          workspace: result.workspace,
+          feature: result.feature,
+          changed: result.changed,
+          worktree: {
+            taskId: result.taskId,
+            taskRoot: result.taskRoot,
+            branch: result.branch,
+            repos: result.repos,
+            changed: result.changed,
+          },
         }
       }
       throw new Error(`unsupported action ${String(action)}`)
