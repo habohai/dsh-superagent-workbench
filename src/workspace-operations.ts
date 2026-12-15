@@ -1,0 +1,328 @@
+/**
+ * Workspace entry operations shared by the Agent tool and the panel's session
+ * command. One implementation owns layout checks, DSH project registration,
+ * and plugin-owned main-Session bindings. The Host-resolved Agent is always
+ * the acting Session; callers never supply a target Session for binding.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
+import { basename, isAbsolute, resolve } from 'node:path'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-workspace'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js'
+import type { WorkspaceLayoutReport } from './workspace-layout.js'
+import { WorkspaceStore } from './workspace-store.js'
+import type { WorkspaceOrigin, WorkspaceRecord } from './workspace-store.js'
+
+/** Stable failure codes the panel and tool paths can act on. */
+export type WorkspaceOperationErrorCode =
+  | 'invalid-request'
+  | 'invalid-path'
+  | 'workspace-not-found'
+  | 'workspace-exists'
+  | 'layout-invalid'
+  | 'session-required'
+  | 'worker-not-eligible'
+  | 'user-action-required'
+  | 'not-main-session'
+
+/** Typed operation failure carrying a stable code for callers. */
+export class WorkspaceOperationError extends Error {
+  /**
+   * @param code - stable machine code.
+   * @param message - human-readable reason.
+   * @param details - optional structured facts, such as the current main Session.
+   */
+  constructor(
+    readonly code: WorkspaceOperationErrorCode,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message)
+    this.name = 'WorkspaceOperationError'
+  }
+}
+
+/** One Workspace as the panel and Agent tool see it. */
+export interface WorkspaceSummary {
+  root: string
+  title: string
+  initEligible: boolean
+  origin: WorkspaceOrigin
+  mainSessionId?: string
+  projectId?: string
+  registered: boolean
+}
+
+/** Result of a list operation. */
+export interface WorkspaceListResult {
+  workspaces: WorkspaceSummary[]
+}
+
+/** Common input for paths that may be relative to the acting Session. */
+export interface WorkspacePathInput {
+  path: string
+  agent: Agent
+  signal?: AbortSignal
+}
+
+/** Result of inspecting one layout. */
+export interface WorkspaceInspectResult {
+  layout: WorkspaceLayoutReport
+}
+
+/** Result of creating, importing, entering, or releasing one Workspace. */
+export interface WorkspaceResult {
+  workspace: WorkspaceSummary
+}
+
+/** Input for creating one new Workspace. */
+export interface WorkspaceCreateInput {
+  path: string
+  title?: string
+  agent: Agent
+  signal?: AbortSignal
+}
+
+/** Input for entering one existing Workspace. */
+export interface WorkspaceEnterInput extends WorkspacePathInput {
+  takeover?: boolean
+}
+
+/** Operations exposed to both callers. */
+export interface WorkspaceOperations {
+  list(): Promise<WorkspaceListResult>
+  inspect(input: WorkspacePathInput): Promise<WorkspaceInspectResult>
+  importWorkspace(input: WorkspacePathInput & { title?: string }): Promise<WorkspaceResult>
+  create(input: WorkspaceCreateInput): Promise<WorkspaceResult>
+  enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
+  release(input: WorkspacePathInput): Promise<WorkspaceResult>
+}
+
+function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
+  const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === record.root)
+  return {
+    root: record.root,
+    title: record.title,
+    initEligible: record.initEligible,
+    origin: record.origin,
+    ...(record.mainSessionId === undefined ? {} : { mainSessionId: record.mainSessionId }),
+    ...(project === undefined ? {} : { projectId: String(project.id) }),
+    registered: project !== undefined,
+  }
+}
+
+/**
+ * Create the plugin's Workspace operation surface.
+ * @param ctx - real DSH Host context.
+ * @returns shared Workspace operations.
+ */
+export function createWorkspaceOperations(ctx: Context): WorkspaceOperations {
+  const store = new WorkspaceStore()
+
+  function assertNormalSession(agent: Agent): void {
+    if (agent.session.header.origin === 'subagent') {
+      throw new WorkspaceOperationError(
+        'worker-not-eligible',
+        'Worker (subagent-origin) Sessions can never be bound as a Workspace main Session.',
+      )
+    }
+  }
+
+  function requestPath(input: WorkspacePathInput): string {
+    const raw = typeof input.path === 'string' ? input.path.trim() : ''
+    if (raw === '' || raw.includes('\0')) {
+      throw new WorkspaceOperationError('invalid-path', 'Workspace path must be a non-empty filesystem path.')
+    }
+    if (isAbsolute(raw)) return resolve(raw)
+    return resolve(ctx.workingDirectory.get(input.agent.session), raw)
+  }
+
+  async function existingDirectory(input: WorkspacePathInput): Promise<string> {
+    const target = requestPath(input)
+    let info
+    try {
+      info = await stat(target)
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        throw new WorkspaceOperationError('workspace-not-found', `Workspace directory does not exist: ${target}`)
+      }
+      throw error
+    }
+    if (!info.isDirectory()) {
+      throw new WorkspaceOperationError('invalid-path', `Workspace path is not a directory: ${target}`)
+    }
+    return realpath(target)
+  }
+
+  function titleOf(inputTitle: unknown, layout: WorkspaceLayoutReport | undefined, root: string): string {
+    if (typeof inputTitle === 'string' && inputTitle.trim() !== '') return inputTitle.trim().split(/\r?\n/u)[0]?.trim() ?? inputTitle.trim()
+    if (layout?.title !== undefined && layout.title.trim() !== '') return layout.title.trim()
+    return basename(root)
+  }
+
+  return {
+    async list() {
+      const state = await store.read()
+      const workspaces = Object.values(state.workspaces)
+        .map(record => summarize(ctx, record))
+        .sort((left, right) => left.title.localeCompare(right.title) || left.root.localeCompare(right.root))
+      return { workspaces }
+    },
+
+    async inspect(input) {
+      const root = await existingDirectory(input)
+      const layout = await inspectWorkspaceLayout(root)
+      return { layout }
+    },
+
+    async importWorkspace(input) {
+      const root = await existingDirectory(input)
+      const layout = await inspectWorkspaceLayout(root)
+      if (!layout.valid) {
+        throw new WorkspaceOperationError(
+          'layout-invalid',
+          `Workspace layout is incomplete: ${layout.missing.join(', ')}`,
+          { missing: layout.missing },
+        )
+      }
+      return await store.run(async (state) => {
+        const existing = state.workspaces[root]
+        const title = existing?.title ?? titleOf(input.title, layout, root)
+        await ctx.workspaceRegistry.create(root, title)
+        const now = new Date().toISOString()
+        if (existing === undefined) {
+          state.workspaces[root] = {
+            root,
+            title,
+            initEligible: false,
+            origin: 'imported',
+            createdAt: now,
+            updatedAt: now,
+          }
+        }
+        return { workspace: summarize(ctx, state.workspaces[root]) }
+      })
+    },
+
+    async create(input) {
+      const agent = input.agent
+      assertNormalSession(agent)
+      const target = requestPath(input)
+      try {
+        const info = await stat(target)
+        if (!info.isDirectory()) {
+          throw new WorkspaceOperationError('invalid-path', `Workspace path is not a directory: ${target}`)
+        }
+        const entries = await readdir(target)
+        if (entries.length > 0) {
+          throw new WorkspaceOperationError(
+            'workspace-exists',
+            `Workspace path already exists and is not empty: ${target}. Import or enter the existing Workspace instead.`,
+          )
+        }
+      } catch (error) {
+        if (error instanceof WorkspaceOperationError) throw error
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+          await mkdir(target, { recursive: true })
+        } else {
+          throw error
+        }
+      }
+      const root = await realpath(target)
+      return await store.run(async (state) => {
+        if (state.workspaces[root] !== undefined) {
+          throw new WorkspaceOperationError('workspace-exists', `Workspace is already known to this plugin: ${root}`)
+        }
+        const title = titleOf(input.title, undefined, root)
+        await scaffoldWorkspace(root, title)
+        await ctx.workspaceRegistry.create(root, title)
+        await ctx.workingDirectory.set(agent, root, input.signal)
+        const now = new Date().toISOString()
+        state.workspaces[root] = {
+          root,
+          title,
+          initEligible: true,
+          origin: 'created',
+          mainSessionId: String(agent.session.header.id),
+          createdAt: now,
+          updatedAt: now,
+        }
+        return { workspace: summarize(ctx, state.workspaces[root]) }
+      })
+    },
+
+    async enter(input) {
+      const agent = input.agent
+      assertNormalSession(agent)
+      const root = await existingDirectory(input)
+      const layout = await inspectWorkspaceLayout(root)
+      if (!layout.valid) {
+        throw new WorkspaceOperationError(
+          'layout-invalid',
+          `Workspace layout is incomplete: ${layout.missing.join(', ')}`,
+          { missing: layout.missing },
+        )
+      }
+      const sessionId = String(agent.session.header.id)
+      return await store.run(async (state) => {
+        const existing = state.workspaces[root]
+        const currentMain = existing?.mainSessionId
+        if (currentMain !== undefined && currentMain !== sessionId && input.takeover !== true) {
+          throw new WorkspaceOperationError(
+            'user-action-required',
+            `user-action-required: Workspace ${root} is bound to main Session ${currentMain}. `
+              + 'Ask the user to use the Superagent Workbench panel\'s Take over control.',
+            { mainSessionId: currentMain },
+          )
+        }
+        const title = existing?.title ?? titleOf(undefined, layout, root)
+        await ctx.workspaceRegistry.create(root, title)
+        await ctx.workingDirectory.set(agent, root, input.signal)
+        const now = new Date().toISOString()
+        const record: WorkspaceRecord = existing === undefined
+          ? {
+              root,
+              title,
+              initEligible: false,
+              origin: 'discovered',
+              mainSessionId: sessionId,
+              createdAt: now,
+              updatedAt: now,
+            }
+          : {
+              ...existing,
+              mainSessionId: sessionId,
+              updatedAt: now,
+            }
+        state.workspaces[root] = record
+        return { workspace: summarize(ctx, record) }
+      })
+    },
+
+    async release(input) {
+      const agent = input.agent
+      const root = await existingDirectory(input)
+      const sessionId = String(agent.session.header.id)
+      return await store.run(async (state) => {
+        const record = state.workspaces[root]
+        if (record === undefined) {
+          throw new WorkspaceOperationError('workspace-not-found', `Workspace is not known to this plugin: ${root}`)
+        }
+        if (record.mainSessionId === undefined) return { workspace: summarize(ctx, record) }
+        if (record.mainSessionId !== sessionId) {
+          throw new WorkspaceOperationError(
+            'not-main-session',
+            `Workspace ${root} is bound to main Session ${record.mainSessionId}, not ${sessionId}.`,
+            { mainSessionId: record.mainSessionId },
+          )
+        }
+        delete record.mainSessionId
+        record.updatedAt = new Date().toISOString()
+        return { workspace: summarize(ctx, record) }
+      })
+    },
+  }
+}

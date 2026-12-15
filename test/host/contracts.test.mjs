@@ -12,14 +12,16 @@ let agentHandle
 let parent
 let pluginModule
 
+const WORKSPACE_TOOL = 'superagent_workspace'
+
 const toolCall = (id = 'contract-call') => ({
   type: 'tool-call',
   id,
-  name: 'superagent_probe',
-  arguments: '{}',
+  name: WORKSPACE_TOOL,
+  arguments: JSON.stringify({ action: 'list' }),
 })
 
-const probeCall = async () => {
+const workspaceCall = async () => {
   const batch = await ctx.tools.execute({
     calls: [toolCall()],
     signal: new AbortController().signal,
@@ -48,17 +50,17 @@ after(async () => {
   await host?.close()
 })
 
-test('official Host loads the plugin, its probe tool and its runtime skill', async () => {
+test('official Host loads the plugin, its workspace tool and its session command', async () => {
   const tools = ctx.tools.getAll().map(entry => entry.name)
-  assert.ok(tools.includes('superagent_probe'), 'probe tool registered through ctx.tools')
+  assert.ok(tools.includes(WORKSPACE_TOOL), 'workspace tool registered through ctx.tools')
+  assert.equal(tools.includes('superagent_probe'), false, 'the T01 probe tool is gone')
   const skills = await ctx.skills.list()
-  assert.ok(skills.some(skill => skill.name === 'superagent-probe'), 'probe skill registered through ctx.skills')
-  const skill = await ctx.skills.get('superagent-probe')
-  assert.equal(skill?.source, 'runtime')
+  assert.equal(skills.some(skill => skill.name === 'superagent-probe'), false, 'the T01 probe skill is gone')
+  assert.ok(ctx.commands.find(parent, 'superagent-workspace'), 'panel session command registered through ctx.commands')
 
-  const result = await probeCall()
+  const result = await workspaceCall()
   assert.equal(result.isError, false)
-  assert.match(result.content.map(block => block.text ?? '').join(''), /worker\.maxConcurrent=3/)
+  assert.match(result.content.map(block => block.text ?? '').join(''), /Workspace/i)
 })
 
 test('an invalid configuration fails the plugin load instead of falling back', async () => {
@@ -72,7 +74,7 @@ test('an invalid configuration fails the plugin load instead of falling back', a
     /worker\.maxConcurrent/,
   )
   assert.ok(
-    ctx.tools.getAll().some(entry => entry.name === 'superagent_probe'),
+    ctx.tools.getAll().some(entry => entry.name === WORKSPACE_TOOL),
     'the valid registration from before remains',
   )
 })
@@ -90,15 +92,15 @@ test('real Agent accepts injected context and enforces a scoped tool restriction
     'agent.inject lands the message in the next-step inbox',
   )
 
-  const release = parent.ctx.tools.restrict({ deny: ['superagent_probe'] })
+  const release = parent.ctx.tools.restrict({ deny: [WORKSPACE_TOOL] })
   assert.equal(
-    parent.ctx.tools.getAll(parent).some(entry => entry.name === 'superagent_probe'),
+    parent.ctx.tools.getAll(parent).some(entry => entry.name === WORKSPACE_TOOL),
     false,
     'deny removes the tool from this Agent scope',
   )
   release()
   assert.equal(
-    parent.ctx.tools.getAll(parent).some(entry => entry.name === 'superagent_probe'),
+    parent.ctx.tools.getAll(parent).some(entry => entry.name === WORKSPACE_TOOL),
     true,
     'disposing the restriction restores the inherited tool',
   )
@@ -106,10 +108,10 @@ test('real Agent accepts injected context and enforces a scoped tool restriction
 
 test('a monotonic tool guard denies a real Host tool call', async () => {
   const release = ctx.tools.guard(exec => (
-    exec.name === 'superagent_probe' ? 'blocked by contract guard' : undefined
+    exec.name === WORKSPACE_TOOL ? 'blocked by contract guard' : undefined
   ))
   try {
-    const result = await probeCall()
+    const result = await workspaceCall()
     assert.equal(result.isError, true)
     assert.match(result.content.map(block => block.text ?? '').join(''), /blocked by contract guard/)
   } finally {

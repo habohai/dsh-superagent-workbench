@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import React, { act } from 'react'
+import { JSDOM } from 'jsdom'
+
+const require = createRequire(import.meta.url)
+const COMMAND_PREFIX = '/superagent-workspace '
+
+interface Registration {
+  spec: { name: string; key?: string; id?: string; order?: number; label?: () => string }
+  component: React.ComponentType<{ sessionId?: string }>
+}
+
+interface ClientModule {
+  name: string
+  inject: readonly string[]
+  apply(ctx: unknown): void
+}
+
+interface WorkspaceRecord {
+  root: string
+  title: string
+  initEligible: boolean
+  origin: string
+  mainSessionId?: string
+  projectId?: string
+  registered: boolean
+}
+
+interface PanelRequest {
+  agentId: string
+  line: string
+  attachments: readonly unknown[]
+}
+
+type RemoteResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; message: string } }
+
+interface CommandExecution {
+  commandId: string
+  result:
+    | { kind: 'success'; text?: string }
+    | { kind: 'error'; text: string }
+}
+
+function loadClient(): ClientModule {
+  let factory: ((require: NodeRequire) => ClientModule) | undefined
+  let id: string | undefined
+  const window = {
+    __ModuleLoader__: {
+      load(entry: { id: string; factory: (require: NodeRequire) => ClientModule }) {
+        id = entry.id
+        factory = entry.factory
+      },
+    },
+  }
+  const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
+  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  assert.equal(id, 'dsh-superagent-workbench', 'module id is the package name')
+  assert.ok(factory, 'the module loader factory is registered')
+  return factory(require)
+}
+
+function commandSuccess(value: unknown): RemoteResult<CommandExecution> {
+  return {
+    ok: true,
+    value: {
+      commandId: 'cmd-test',
+      result: { kind: 'success', text: JSON.stringify(value) },
+    },
+  }
+}
+
+function commandFailure(text: string): RemoteResult<CommandExecution> {
+  return {
+    ok: true,
+    value: { commandId: 'cmd-test', result: { kind: 'error', text } },
+  }
+}
+
+function createPanelHarness(initial: WorkspaceRecord[]) {
+  const requests: PanelRequest[] = []
+  let workspaces = initial.map(record => ({ ...record }))
+  const execute = async (
+    agentId: string,
+    line: string,
+    attachments: readonly unknown[],
+  ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    requests.push({ agentId, line, attachments: [...attachments] })
+    assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
+    const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
+    if (request.action === 'list') return commandSuccess({ workspaces })
+    if (request.action === 'create') {
+      if (request.path === '/w/fail-command') return commandFailure('command failed')
+      if (request.path === '/w/fail-transport') {
+        return { ok: false, error: { code: 'access/denied', message: 'denied' } }
+      }
+      if (request.path === '/w/fail-missing') return { ok: true, value: undefined }
+      const workspace: WorkspaceRecord = {
+        root: request.path,
+        title: request.title ?? request.path.split('/').pop(),
+        initEligible: true,
+        origin: 'created',
+        mainSessionId: agentId,
+        projectId: `project-${workspaces.length + 1}`,
+        registered: true,
+      }
+      workspaces = [...workspaces, workspace]
+      return commandSuccess({ workspace })
+    }
+    if (request.action === 'import') {
+      const workspace: WorkspaceRecord = {
+        root: request.path,
+        title: request.title ?? request.path.split('/').pop(),
+        initEligible: false,
+        origin: 'imported',
+        projectId: `project-${workspaces.length + 1}`,
+        registered: true,
+      }
+      workspaces = [...workspaces, workspace]
+      return commandSuccess({ workspace })
+    }
+    if (request.action === 'enter') {
+      const workspace = workspaces.find(row => row.root === request.path)
+      if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
+      if (workspace.mainSessionId !== undefined && workspace.mainSessionId !== agentId && request.takeover !== true) {
+        return commandFailure(
+          `Workspace ${workspace.root} is bound to main Session ${workspace.mainSessionId}; set takeover: true to take it over explicitly.`,
+        )
+      }
+      workspace.mainSessionId = agentId
+      return commandSuccess({ workspace })
+    }
+    if (request.action === 'release') {
+      const workspace = workspaces.find(row => row.root === request.path)
+      if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
+      delete workspace.mainSessionId
+      return commandSuccess({ workspace })
+    }
+    return commandFailure(`Unsupported Workspace action ${request.action}`)
+  }
+  return { execute, requests }
+}
+
+function installDom() {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  const globals = globalThis as unknown as Record<string, unknown>
+  const saved = {
+    window: globals.window,
+    document: globals.document,
+    HTMLElement: globals.HTMLElement,
+    HTMLInputElement: globals.HTMLInputElement,
+    Event: globals.Event,
+    MouseEvent: globals.MouseEvent,
+    Node: globals.Node,
+    IS_REACT_ACT_ENVIRONMENT: globals.IS_REACT_ACT_ENVIRONMENT,
+  }
+  globals.window = dom.window
+  globals.document = dom.window.document
+  globals.HTMLElement = dom.window.HTMLElement
+  globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.Event = dom.window.Event
+  globals.MouseEvent = dom.window.MouseEvent
+  globals.Node = dom.window.Node
+  globals.IS_REACT_ACT_ENVIRONMENT = true
+  return {
+    dom,
+    restore() {
+      for (const [key, value] of Object.entries(saved)) globals[key] = value
+      dom.window.close()
+    },
+  }
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+}
+
+async function typeInto(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLInputElement value setter exists')
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+    input.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+  })
+}
+
+async function click(button: HTMLButtonElement) {
+  await act(async () => {
+    button.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+  })
+  await settle()
+}
+
+function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll('button'))
+    .find(candidate => candidate.getAttribute('aria-label') === label)
+  assert.ok(button, `button ${label} exists`)
+  return button as HTMLButtonElement
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll('button'))
+    .find(candidate => candidate.textContent?.trim() === text)
+  assert.ok(button, `button ${text} exists`)
+  return button as HTMLButtonElement
+}
+
+test('the panel Client calls the Host session command for create, import, enter, and takeover', async () => {
+  const mod = loadClient()
+  assert.deepEqual(
+    [...mod.inject],
+    ['slots', 'sidebarRightTabs', 'remote', 'remote.commands'],
+    'the Client declares only the services it uses',
+  )
+
+  const harness = createPanelHarness([{
+    root: '/w/existing',
+    title: 'Existing',
+    initEligible: false,
+    origin: 'imported',
+    mainSessionId: 'other-session',
+    projectId: 'project-existing',
+    registered: true,
+  }])
+  const parsedRequests = () => harness.requests.map(
+    request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)),
+  )
+  const registrations: Registration[] = []
+  const tabs: Array<{ id: string; kind: string; title: (address: string) => string }> = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: {
+      register(definition: { id: string; kind: string; title: (address: string) => string }) {
+        tabs.push(definition)
+        return () => {}
+      },
+    },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  assert.equal(tabs.length, 1)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    assert.match(container.textContent ?? '', /Existing/)
+    assert.ok(buttonByLabel(container, 'Take over Existing'))
+
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement, '/w/new')
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace title"]') as HTMLInputElement, 'New Workbench')
+    await click(buttonByText(container, 'Create'))
+    let parsed = parsedRequests().find(request => request.action === 'create')
+    assert.deepEqual(parsed, { action: 'create', path: '/w/new', title: 'New Workbench' })
+    assert.equal('sessionId' in parsed, false, 'the Client never sends a target Session for binding')
+    assert.match(container.textContent ?? '', /New Workbench/)
+
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement, '/w/imported')
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace title"]') as HTMLInputElement, 'Imported Workbench')
+    await click(buttonByText(container, 'Import'))
+    parsed = parsedRequests().find(request => request.action === 'import')
+    assert.deepEqual(parsed, { action: 'import', path: '/w/imported', title: 'Imported Workbench' })
+    assert.match(container.textContent ?? '', /Imported Workbench/)
+
+    await click(buttonByLabel(container, 'Enter Imported Workbench'))
+    parsed = parsedRequests().find(
+      request => request.action === 'enter' && request.path === '/w/imported' && request.takeover !== true,
+    )
+    assert.deepEqual(parsed, { action: 'enter', path: '/w/imported' })
+
+    await click(buttonByLabel(container, 'Take over Existing'))
+    parsed = parsedRequests().find(
+      request => request.action === 'enter' && request.path === '/w/existing',
+    )
+    assert.deepEqual(parsed, { action: 'enter', path: '/w/existing', takeover: true })
+
+    const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? ''
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement, '/w/fail-command')
+    await click(buttonByText(container, 'Create'))
+    assert.match(alertText(), /command failed/)
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement, '/w/fail-transport')
+    await click(buttonByText(container, 'Create'))
+    assert.match(alertText(), /access\/denied: denied/)
+    await typeInto(container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement, '/w/fail-missing')
+    await click(buttonByText(container, 'Create'))
+    assert.match(alertText(), /not registered/)
+    assert.equal(parsedRequests().some(request => request.path === '/w/fail-command'), true)
+
+    for (const request of harness.requests) {
+      assert.equal(request.agentId, 'session-1')
+      assert.deepEqual([...request.attachments], [])
+    }
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})

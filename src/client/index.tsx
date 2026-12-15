@@ -7,13 +7,16 @@
  */
 
 import type { ReactNode } from 'react'
+import { runWorkspaceCommand } from './api.js'
+import type { WorkspaceRequest } from './api.js'
+import { WorkspacePanel } from './panel.js'
 import type { ClientContext } from './types.js'
 
 /** Cordis client plugin name. */
 export const name = 'dsh-superagent-workbench'
 
 /** Client services the tab needs; the Host drops the tab when they are absent. */
-export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs'] as const
+export const inject = ['slots', 'sidebarRightTabs', 'remote', 'remote.commands'] as const
 
 /** Tab type id and the key of the body registration. */
 export const TAB_ID = 'dsh-superagent-workbench'
@@ -53,31 +56,16 @@ function TabTitle(): ReactNode {
   )
 }
 
-/** Placeholder body for the foundation slice; 02/05 fill in Workspace and init flows. */
-function PlaceholderBody(): ReactNode {
-  return (
-    <div
-      style={{
-        padding: 16,
-        color: 'var(--dsw-alias-label-primary)',
-        fontSize: 13,
-        lineHeight: 1.6,
-      }}
-    >
-      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>Superagent Workbench</div>
-      <div style={{ color: 'var(--dsw-alias-label-secondary)' }}>
-        Workspace facts, context handoff, and task orchestration.
-      </div>
-    </div>
-  )
-}
-
 /**
  * Register the tab type, its body, and its title for the plugin's lifetime.
  * @param ctx - client plugin context.
+ * @param Body - session-scoped panel body driven by the Host command.
  * @returns disposer that removes everything registered here.
  */
-function registerPanel(ctx: ClientContext): () => void {
+function registerPanel(
+  ctx: ClientContext,
+  Body: React.ComponentType<{ sessionId?: string }>,
+): () => void {
   const tabs = ctx.sidebarRightTabs
   if (tabs === undefined) {
     console.warn('[dsh-superagent-workbench] 宿主未提供 sidebarRightTabs，面板注册降级为无')
@@ -104,7 +92,7 @@ function registerPanel(ctx: ClientContext): () => void {
   }
   try {
     disposers.push(ctx.slots.inject('sidebar.right.pane.tab', () =>
-      ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, PlaceholderBody)))
+      ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, Body)))
   } catch (error) {
     console.warn('[dsh-superagent-workbench] 页签正文槽位注册失败：', error)
   }
@@ -124,7 +112,13 @@ function registerPanel(ctx: ClientContext): () => void {
  * @param ctx - client plugin context.
  */
 export function apply(ctx: ClientContext): void {
-  const register = (): (() => void) => registerPanel(ctx)
+  const commands = ctx.remote?.commands
+  const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
+    runWorkspaceCommand(commands, sessionId, request)
+  const PanelBody = (props: { sessionId?: string }): ReactNode => (
+    <WorkspacePanel sessionId={props.sessionId} run={run} />
+  )
+  const register = (): (() => void) => registerPanel(ctx, PanelBody)
   if (typeof ctx.effect === 'function') ctx.effect(register, 'superagent-workbench: panel')
   else register()
 }
