@@ -8,9 +8,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InitOperations } from './init-operations.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const INIT_TOOL_NAME = 'superagent_init'
@@ -141,39 +141,9 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
     },
   }))
 
-  const workerMasks = new Map<string, () => void>()
-  const hideFromWorker = (agent: Agent) => {
-    if (agent.session.header.origin !== 'subagent') return
-    if (workerMasks.has(agent.id)) return
-    workerMasks.set(agent.id, agent.ctx.tools.restrict({ deny: [INIT_TOOL_NAME] }))
-  }
-
-  for (const agent of ctx.agents.list()) hideFromWorker(agent)
-
-  ctx.on('agent/created', ({ agent }) => {
-    hideFromWorker(agent)
-    return undefined
-  }, { global: true })
-
-  ctx.on('agent/disposed', ({ agent }) => {
-    const release = workerMasks.get(agent.id)
-    if (release === undefined) return
-    workerMasks.delete(agent.id)
-    release()
-  }, { global: true })
-
-  ctx.effect(() => () => {
-    for (const release of workerMasks.values()) release()
-    workerMasks.clear()
-  }, 'superagent: init tool visibility')
-
-  ctx.tools.guard(exec => {
-    if (exec.name !== INIT_TOOL_NAME) return undefined
-    const agent = exec.agent
-    if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
-    return {
-      reason: 'Worker (subagent-origin) Sessions cannot use superagent_init; only the bound main Session can initialize a Workspace.',
-      info: { name: 'SuperagentError', code: 'WORKER_INIT_FORBIDDEN' },
-    }
+  guardToolFromWorkers(ctx, {
+    toolName: INIT_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_init; only the bound main Session can initialize a Workspace.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_INIT_FORBIDDEN' },
   })
 }

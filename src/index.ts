@@ -15,6 +15,8 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import type { Config } from './config.js'
 import { Config as ConfigSchema } from './config.js'
 import { registerWorkspaceCommand } from './command.js'
+import { createContextBriefOperations, registerContextBriefInjection } from './context-brief-operations.js'
+import { registerContextBriefTools } from './context-brief-tools.js'
 import { createContextOperations } from './context-operations.js'
 import { registerContextTools } from './context-tools.js'
 import { createInitOperations } from './init-operations.js'
@@ -30,6 +32,7 @@ import { WorkspaceStore } from './workspace-store.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
+export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
@@ -45,6 +48,7 @@ export const inject = [
   'commands',
   'tools',
   'skills',
+  'tokenMeter',
   'userQuestions',
   'sessionController',
   'workspaceRegistry',
@@ -71,6 +75,12 @@ export function apply(ctx: Context, config: Config): void {
   const git = createGitRunner(effective.git)
   const contextOperations = createContextOperations(operations)
   registerContextTools(ctx, contextOperations)
+  const briefOperations = createContextBriefOperations(ctx, operations)
+  operations.onBound(async (agent) => {
+    await briefOperations.maybeInject({ agent })
+  })
+  registerContextBriefTools(ctx, briefOperations)
+  registerContextBriefInjection(ctx, briefOperations)
   const taskOperations = createTaskOperations(ctx, operations)
   const worktreeOperations = createTaskWorktreeOperations({
     workspace: operations,

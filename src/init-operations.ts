@@ -506,6 +506,7 @@ export function createInitOperations(
       }
       const now = new Date().toISOString()
       let mainSessionId: string | undefined
+      let newlyBoundAgent: Agent | undefined
       let title = ''
       await store.run(async (state) => {
         const record = state.workspaces[root]
@@ -527,9 +528,13 @@ export function createInitOperations(
           const created = await ctx.sessionController.create({ workspaceId: project.id })
           main = String(created.sessionId)
           record.mainSessionId = main
+          newlyBoundAgent = ctx.agents.get(created.sessionId)
         }
         mainSessionId = main
       })
+      if (newlyBoundAgent !== undefined) {
+        await workspaces.notifyBound(newlyBoundAgent)
+      }
       const instruction = initializationPrompt({
         root,
         title,

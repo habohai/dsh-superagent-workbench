@@ -14,7 +14,9 @@ import { pathToFileURL } from 'node:url'
  * Boot a temporary profile based on the official base bundle plus the real
  * workspace registry/controller needed by the plugin's later tickets.
  * @param options - set `bundle` to load the local package as an official
- * profile bundle instead of mounting its module directly.
+ * profile bundle instead of mounting its module directly; set `home` to boot a
+ * later Host on an existing DSH home, and `keepHome` to leave a fresh temp home
+ * on disk for such a restart.
  * @returns the live Host context, installation path, and a cleanup function.
  */
 export async function openRealHost(options = {}) {
@@ -22,7 +24,10 @@ export async function openRealHost(options = {}) {
   const install = process.env.DSH_INSTALL_DIR
   if (install === undefined) throw new Error('DSH_INSTALL_DIR is not set; run this through the DSH runtime')
   const previousHome = process.env.DSH_HOME
-  const home = await mkdtemp(join(workspace, '.host-test-'))
+  const home = typeof options.home === 'string'
+    ? options.home
+    : await mkdtemp(join(workspace, '.host-test-'))
+  await mkdir(home, { recursive: true })
   process.env.DSH_HOME = home
   process.env.DSH_AGENTS_HOME = join(home, 'agents-home')
   process.env.DSH_TELEMETRY_DISABLED = '1'
@@ -45,7 +50,11 @@ export async function openRealHost(options = {}) {
   if (options.bundle === true) {
     const profileModules = join(profileDir, 'node_modules')
     await mkdir(profileModules, { recursive: true })
-    await symlink(pluginDir, join(profileModules, 'dsh-superagent-workbench'), 'dir')
+    try {
+      await symlink(pluginDir, join(profileModules, 'dsh-superagent-workbench'), 'dir')
+    } catch (error) {
+      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST')) throw error
+    }
   }
   await writeFile(join(profileDir, 'cordis.patch.yml'), `- insert:
     - id: workspace
@@ -88,7 +97,7 @@ export async function openRealHost(options = {}) {
     } finally {
       if (previousHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = previousHome
-      await rm(home, { recursive: true, force: true })
+      if (options.keepHome !== true) await rm(home, { recursive: true, force: true })
     }
   }
 

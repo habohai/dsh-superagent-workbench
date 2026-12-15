@@ -406,6 +406,15 @@ test('panel initialization creates or reuses the bound main Session and sends th
     assert.notEqual(first.value.mainSessionId, 'init-panel-session', 'a new main Session is created when none is bound')
     const mainAgent = ctx.agents.get(first.value.mainSessionId)
     assert.ok(mainAgent, 'the created main Session is live')
+    assert.equal(ctx.workingDirectory.get(mainAgent.session), root, 'the created main Session starts in the Workspace')
+    const briefInjected = mainAgent.session.snapshotEvents().some(event => (
+      event.type === 'agent/inbox/spliced'
+      && event.data.inserted.some(message => (
+        message.source.kind === 'superagent-context-brief'
+        && message.source.workspaceRoot === root
+      ))
+    ))
+    assert.equal(briefInjected, true, 'the newly bound main Session receives the T04 context brief')
     await waitIdle(mainAgent)
     assert.ok(
       promptTexts(mainAgent).some(text => text.includes('Selected initialization range: 1')),
