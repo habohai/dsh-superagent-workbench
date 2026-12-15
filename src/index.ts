@@ -121,13 +121,13 @@ export function apply(ctx: Context, config: Config): void {
 
   const store = new WorkspaceStore()
   const operations = createWorkspaceOperations(ctx, store)
-  const initOperations = createInitOperations(ctx, store, operations)
+  const contextOperations = createContextOperations(operations)
+  const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
   registerWorkspaceCommand(ctx, operations, initOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
   const git = createGitRunner(effective.git)
-  const contextOperations = createContextOperations(operations)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
   operations.onBound(async (agent) => {
