@@ -34,6 +34,14 @@ const INIT_RESULT_SCHEMA = {
     instruction: { type: 'string' },
     nextSkill: { type: 'string' },
     conflictMessage: { type: 'string' },
+    pending: { type: 'boolean' },
+    recordId: { type: 'string' },
+    recordPath: { type: 'string' },
+    askedSlots: { type: 'array', items: { type: 'string' } },
+    filledSlots: { type: 'array', items: { type: 'string' } },
+    skippedSlots: { type: 'array', items: { type: 'string' } },
+    answeredSlots: { type: 'array', items: { type: 'string' } },
+    createdAgents: { type: 'boolean' },
   },
 } as const
 
@@ -52,6 +60,14 @@ type InitToolResult = {
   instruction?: string
   nextSkill?: string
   conflictMessage?: string
+  pending?: boolean
+  recordId?: string
+  recordPath?: string
+  askedSlots?: string[]
+  filledSlots?: string[]
+  skippedSlots?: string[]
+  answeredSlots?: string[]
+  createdAgents?: boolean
 }
 
 function render(result: InitToolResult): string {
@@ -71,14 +87,17 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
     description: 'Resolve the Superagent Workbench initialization range for the bound Workspace. '
       + 'Call with action "prepare" to continue workspace initialization: it asks the user the fixed range question '
       + '(and the fixed optional requirement source question for range 2) only when no range is selected, and returns '
-      + 'the fixed instruction to follow the workspace-init skill. Do not ask the initialization range or requirement '
-      + 'source through any other tool and do not choose a range yourself. Action "status" reports the recorded state.',
+      + 'the fixed instruction to follow the workspace-init skill. Call with action "execute" to run the selected '
+      + 'range: for range 1 the tool owns the fixed five-question interview plus the probed start-command '
+      + 'confirmation, fills only fillable AGENTS.md slots, and appends the initialization context record. Do not '
+      + 'ask the initialization range, requirement source, or requirements interview through any other tool and do '
+      + 'not choose a range yourself. Action "status" reports the recorded state.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['prepare', 'status'],
+        enum: ['prepare', 'execute', 'status'],
         required: true,
-        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; status reports the recorded state.',
+        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (range 1 runs the fixed interview); status reports the recorded state.',
       },
     },
     output: {
@@ -148,6 +167,29 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
           promptShown: init.promptShown,
           autoPrompt: init.autoPrompt,
           ...(init.conflict === undefined ? {} : { conflictMessage: init.conflict.message }),
+        }
+      }
+      if (args.action === 'execute') {
+        const result = await operations.executeFromAgent({ agent: exec.agent, signal: exec.signal })
+        return {
+          action: 'execute',
+          outcome: result.outcome,
+          message: result.message,
+          workspaceRoot: result.workspace.root,
+          workspaceTitle: result.workspace.title,
+          ...(result.range === undefined ? {} : { range: result.range }),
+          ...(result.rangeLabel === undefined ? {} : { rangeLabel: result.rangeLabel }),
+          promptShown: result.init.promptShown,
+          autoPrompt: result.init.autoPrompt,
+          ...(result.recordId === undefined ? {} : { recordId: result.recordId }),
+          ...(result.recordPath === undefined ? {} : { recordPath: result.recordPath }),
+          ...(result.asked === undefined ? {} : { askedSlots: result.asked }),
+          ...(result.filled === undefined ? {} : { filledSlots: result.filled }),
+          ...(result.skipped === undefined ? {} : { skippedSlots: result.skipped }),
+          ...(result.answered === undefined ? {} : { answeredSlots: result.answered }),
+          ...(result.createdAgents === undefined ? {} : { createdAgents: result.createdAgents }),
+          ...(result.pending === undefined ? {} : { pending: result.pending }),
+          ...(result.init.conflict === undefined ? {} : { conflictMessage: result.init.conflict.message }),
         }
       }
       throw new Error(`unsupported superagent_init action ${String(args.action)}`)

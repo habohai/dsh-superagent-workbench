@@ -1,0 +1,554 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import {
+  addWorktree,
+  callPanel,
+  callTool,
+  createGitRepo,
+  snapshotDirectory,
+} from './helpers/workspace-fixture.mjs'
+
+const INIT_TOOL = 'superagent_init'
+
+let host
+let ctx
+let pluginModule
+const handles = []
+
+before(async () => {
+  host = await openRealHost()
+  ctx = host.ctx
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd, meta = {}) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd, ...meta },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function createWorkspace(label, title = `${label} workbench`) {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  const agent = await newAgent(`${label}-main`, base)
+  const created = await callPanel(ctx, agent, { action: 'create', path: workspace, title })
+  assert.equal(created.ok, true, created.text)
+  return { workspace: await realpath(workspace), agent, base }
+}
+
+async function pathExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+async function selectRange(agent, workspace, range) {
+  const selected = await callPanel(ctx, agent, { action: 'init-select', path: workspace, range })
+  assert.equal(selected.ok, true, selected.text)
+  assert.equal(selected.value.range, range)
+  await waitIdle(agent)
+}
+
+function promptTexts(agent) {
+  return agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => event.data.content.map(block => block.text ?? '').join(''))
+}
+
+async function answerInterview(request, overrides = {}) {
+  return {
+    answers: request.questions.map((question) => {
+      if (Object.hasOwn(overrides, question.id)) return { id: question.id, ...overrides[question.id] }
+      if (question.id === 'workspace-init-range') {
+        return { id: question.id, selected: ['1. AGENTS basic info only'] }
+      }
+      if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+      return { id: question.id, selected: [], custom: `answer-${question.id}` }
+    }),
+  }
+}
+
+test('range 1 asks the five human slots plus a probed start-command confirmation and fills AGENTS.md', async () => {
+  const { workspace, agent, base } = await createWorkspace('range1-five-slots', 'Range One Five')
+  const repoMain = join(base, 'repo-main')
+  await createGitRepo(repoMain)
+  const repoDir = join(workspace, 'api')
+  addWorktree(repoMain, repoDir, 'feat-api')
+  await writeFile(
+    join(repoDir, 'package.json'),
+    JSON.stringify({ scripts: { dev: 'vite', start: 'node .', build: 'tsc' } }),
+    'utf8',
+  )
+  await writeFile(
+    join(repoDir, 'Makefile'),
+    'build:\n\tgo build ./...\n\nrun:\n\tgo run ./cmd/api\n\ndev:\n\tgo run ./cmd/api -dev\n',
+    'utf8',
+  )
+
+  await selectRange(agent, workspace, 1)
+  const before = await snapshotDirectory(workspace)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => (
+        question.id === 'repo.start'
+          ? { id: question.id, selected: ['cd api && pnpm run dev'] }
+          : { id: question.id, selected: [], custom: `answer-${question.id}` }
+      )),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.match(executed.text, /range 1/i)
+
+  assert.deepEqual(
+    questions.map(question => question.id),
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions'],
+  )
+  const startQuestion = questions.find(question => question.id === 'repo.start')
+  assert.deepEqual(
+    startQuestion.options.map(option => option.label),
+    [
+      'cd api && pnpm run dev',
+      'cd api && pnpm run start',
+      'cd api && make run',
+      'cd api && make dev',
+    ],
+  )
+  for (const question of questions) {
+    if (question.id === 'repo.start') continue
+    assert.equal(question.options, undefined, `${question.id} stays a free-text question`)
+  }
+
+  const agents = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  for (const key of ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'conventions']) {
+    assert.match(agents, new RegExp(`<!-- wb:${key.replace(/\./gu, '\\.')} --> answer-${key.replace(/\./gu, '\\.')}`))
+  }
+  assert.match(agents, /<!-- wb:repo\.start --> cd api && pnpm run dev/u)
+  assert.doesNotMatch(agents, /<!-- TODO -->/u)
+
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), true)
+  const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
+  assert.match(ledger, /- \*\*Author\*\*: workspace-init/u)
+  assert.match(ledger, /- \*\*Origin\*\*: human-confirmed/u)
+  assert.match(ledger, /- \*\*Status\*\*: confirmed/u)
+  assert.match(ledger, /Workspace initialization \(range 1\)\./u)
+  assert.match(ledger, /Requirement source: 待补/u)
+  assert.match(ledger, /AGENTS\.md/u)
+
+  assert.equal(await pathExists(join(workspace, 'docs', 'prd.md')), false, 'range 1 never creates PRD')
+  assert.equal(await pathExists(join(workspace, 'docs', 'design.md')), false, 'range 1 never creates design')
+  const after = await snapshotDirectory(workspace)
+  const changed = Object.keys(after).filter(key => after[key] !== before[key])
+  for (const key of changed) {
+    assert.ok(
+      key === 'AGENTS.md' || key === 'docs/' || key.startsWith('docs/notes/'),
+      `range 1 changed only AGENTS.md and the context record, not ${key}`,
+    )
+  }
+
+  const status = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
+  assert.equal(status.ok, true, status.text)
+  assert.equal(status.value.init.range, 1)
+  assert.equal(status.value.init.source, 'file')
+  assert.equal(status.value.init.conflict, undefined)
+})
+
+test('range 1 creates a missing AGENTS.md template and leaves skipped slots empty', async () => {
+  const { workspace, agent } = await createWorkspace('range1-missing-agents', 'Missing Agents')
+  await rm(join(workspace, 'AGENTS.md'))
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => (
+        question.id === 'proto.link'
+          ? { id: question.id, selected: [], custom: 'https://proto.example.invalid/1' }
+          : { id: question.id, selected: [], custom: '' }
+      )),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.deepEqual(
+    questions.map(question => question.id),
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions'],
+  )
+  const agents = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  assert.match(agents, /^# Missing Agents$/mu)
+  assert.match(agents, /## 它是什么/u)
+  assert.match(agents, /<!-- wb:proto\.link --> https:\/\/proto\.example\.invalid\/1/u)
+  assert.match(agents, /<!-- wb:test\.env\.front --> <!-- TODO -->/u)
+  assert.match(agents, /<!-- wb:test\.env\.back --> <!-- TODO -->/u)
+  assert.match(agents, /<!-- wb:test\.env\.creds --> <!-- TODO -->/u)
+  assert.match(agents, /<!-- wb:repo\.start --> <!-- TODO -->/u)
+  assert.match(agents, /<!-- wb:conventions --> <!-- TODO -->/u)
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), true)
+})
+
+test('range 1 asks only fillable slots, keeps existing values, and never writes a deleted marker', async () => {
+  const { workspace, agent } = await createWorkspace('range1-slot-rules', 'Slot Rules')
+  const custom = `# Hand Title
+
+Custom preamble stays.
+
+- 原型：<!-- wb:proto.link --> 待确认 <!-- TODO -->
+- 前端：<!-- wb:test.env.front --> http://hand.example.invalid
+- 后端：<!-- wb:test.env.back -->
+- 账号：<!-- wb:test.env.creds --> <!-- TODO -->
+
+<!-- wb:repo.start --> <!-- TODO -->
+
+Custom conventions are mine.
+`
+  await writeFile(join(workspace, 'AGENTS.md'), custom, 'utf8')
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map((question) => {
+        if (question.id === 'proto.link') return { id: question.id, selected: [], custom: 'proto-answer' }
+        if (question.id === 'test.env.back') return { id: question.id, selected: [], custom: 'back-answer' }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
+        return { id: question.id, selected: [], custom: '' }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.deepEqual(
+    questions.map(question => question.id),
+    ['proto.link', 'test.env.back', 'test.env.creds', 'repo.start'],
+    'filled values and a deleted marker are not asked',
+  )
+  const agents = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  assert.match(agents, /^# Hand Title$/mu, 'existing content is never rebuilt')
+  assert.match(agents, /Custom preamble stays\./u)
+  assert.match(agents, /Custom conventions are mine\./u)
+  assert.match(agents, /<!-- wb:proto\.link --> proto-answer/u)
+  assert.match(agents, /<!-- wb:test\.env\.front --> http:\/\/hand\.example\.invalid/u)
+  assert.match(agents, /<!-- wb:test\.env\.back --> back-answer/u)
+  assert.match(agents, /<!-- wb:test\.env\.creds --> <!-- TODO -->/u, 'a skipped slot stays empty')
+  assert.match(agents, /<!-- wb:repo\.start --> make dev/u)
+  assert.doesNotMatch(agents, /<!-- wb:conventions -->/u, 'a deleted marker is human takeover')
+  assert.doesNotMatch(agents, /待确认/u)
+})
+
+test('range 1 still asks for the start command without candidates and a skip keeps the slot open', async () => {
+  const { workspace, agent } = await createWorkspace('range1-no-candidates', 'No Candidates')
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => ({ id: question.id, selected: [], custom: '' })),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  const startQuestion = questions.find(question => question.id === 'repo.start')
+  assert.ok(startQuestion, 'the start command is still asked with no candidates')
+  assert.equal(startQuestion.options, undefined)
+  const agents = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  for (const key of ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions']) {
+    assert.match(agents, new RegExp(`<!-- wb:${key.replace(/\./gu, '\\.')} --> <!-- TODO -->`))
+  }
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), true)
+})
+
+test('range 1 timeout writes nothing and late answers are not backfilled', async () => {
+  const { workspace, agent } = await createWorkspace('range1-timeout', 'Timeout Range')
+  const before = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  await selectRange(agent, workspace, 1)
+  const { UserQuestionError } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-user-questions', 'lib', 'index.js')).href
+  )
+  const off = ctx.on('user-questions/request', async () => {
+    throw new UserQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT')
+  })
+  let timedOut
+  try {
+    timedOut = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(timedOut.isError, false, timedOut.text)
+  assert.match(timedOut.text, /timed out|skipped/i)
+  assert.equal(await readFile(join(workspace, 'AGENTS.md'), 'utf8'), before)
+  assert.equal(
+    await pathExists(join(workspace, 'docs', 'notes', 'context.md')),
+    false,
+    'a timed-out interview is not reported as a completed initialization',
+  )
+
+  // A later run writes only answers it actually receives; missing answers stay open.
+  const answered = []
+  const retryOff = ctx.on('user-questions/request', async (request) => {
+    answered.push(...request.questions)
+    return {
+      answers: request.questions
+        .filter(question => question.id === 'proto.link')
+        .map(question => ({ id: question.id, selected: [], custom: 'late-but-now' })),
+    }
+  })
+  let retried
+  try {
+    retried = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    retryOff()
+  }
+  assert.equal(retried.isError, false, retried.text)
+  assert.deepEqual(
+    answered.map(question => question.id),
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions'],
+  )
+  const after = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  assert.match(after, /<!-- wb:proto\.link --> late-but-now/u)
+  assert.match(after, /<!-- wb:test\.env\.front --> <!-- TODO -->/u)
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), true)
+})
+
+test('re-initialization fills only still-open slots and appends another range-1 record', async () => {
+  const { workspace, agent } = await createWorkspace('range1-reinit', 'Reinit')
+  await selectRange(agent, workspace, 1)
+  let off = ctx.on('user-questions/request', async (request) => ({
+    answers: request.questions.map(question => (
+      question.id === 'proto.link'
+        ? { id: question.id, selected: [], custom: 'first-proto' }
+        : { id: question.id, selected: [], custom: '' }
+    )),
+  }))
+  try {
+    const first = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+    assert.equal(first.isError, false, first.text)
+  } finally {
+    off()
+  }
+  assert.match(await readFile(join(workspace, 'AGENTS.md'), 'utf8'), /<!-- wb:proto\.link --> first-proto/u)
+
+  const questions = []
+  off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => (
+        question.id === 'test.env.front'
+          ? { id: question.id, selected: [], custom: 'second-front' }
+          : { id: question.id, selected: [], custom: '' }
+      )),
+    }
+  })
+  try {
+    const second = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+    assert.equal(second.isError, false, second.text)
+  } finally {
+    off()
+  }
+  assert.deepEqual(
+    questions.map(question => question.id),
+    ['test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions'],
+    'already written slots are not asked again',
+  )
+  const agents = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
+  assert.match(agents, /<!-- wb:proto\.link --> first-proto/u, 'previous answers are never overwritten')
+  assert.match(agents, /<!-- wb:test\.env\.front --> second-front/u)
+  const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
+  const records = [...ledger.matchAll(/<!-- superagent:context-record (init-range1-[a-z0-9-]+) -->/gu)]
+  assert.equal(records.length, 2, 'each completed initialization appends a record')
+  assert.notEqual(records[0][1], records[1][1], 'record ids stay unique')
+  assert.equal((ledger.match(/Workspace initialization \(range 1\)\./gu) ?? []).length, 2)
+})
+
+test('the panel-selected range 1 path reaches the same fixed interview flow', async () => {
+  const { workspace, agent } = await createWorkspace('range1-panel-path', 'Panel Path')
+  const selected = await callPanel(ctx, agent, { action: 'init-select', path: workspace, range: 1 })
+  assert.equal(selected.ok, true, selected.text)
+  assert.equal(selected.value.prompted, true)
+  await waitIdle(agent)
+  assert.ok(
+    promptTexts(agent).some(text => (
+      text.includes('Selected initialization range: 1') && text.includes('workspace-init')
+    )),
+    'the panel path sends the fixed initialization prompt to the main Session',
+  )
+
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return await answerInterview(request)
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.deepEqual(
+    questions.map(question => question.id),
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions'],
+  )
+  assert.match(await readFile(join(workspace, 'AGENTS.md'), 'utf8'), /<!-- wb:proto\.link --> answer-proto\.link/u)
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), true)
+})
+
+test('the Agent workspace-create path reaches the same fixed interview flow', async () => {
+  const base = await freshDir('range1-agent-path')
+  const workspacePath = join(base, 'created-in-tool')
+  const agent = await newAgent('range1-agent-path-main', base)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return await answerInterview(request)
+  })
+  let created
+  let executed
+  try {
+    created = await callTool(ctx, agent, 'superagent_workspace', {
+      action: 'create',
+      path: workspacePath,
+      title: 'Agent Path',
+    })
+    assert.equal(created.isError, false, created.text)
+    assert.match(created.text, /Selected initialization range: 1/u)
+    assert.match(created.text, /workspace-init/u)
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.deepEqual(
+    questions.map(question => question.id),
+    [
+      'workspace-init-range',
+      'proto.link',
+      'test.env.front',
+      'test.env.back',
+      'test.env.creds',
+      'repo.start',
+      'conventions',
+    ],
+    'the same fixed range and interview questions are asked without model-authored prompts',
+  )
+  const root = await realpath(workspacePath)
+  assert.match(await readFile(join(root, 'AGENTS.md'), 'utf8'), /<!-- wb:proto\.link --> answer-proto\.link/u)
+  assert.equal(await pathExists(join(root, 'docs', 'notes', 'context.md')), true)
+})
+
+test('the user-invocable workspace-init skill reaches the same fixed interview flow', async () => {
+  const { workspace, agent } = await createWorkspace('range1-manual-path', 'Manual Path')
+  const skill = await ctx.skills.get('workspace-init', { scope: agent })
+  assert.ok(skill)
+  assert.equal(skill.invocation.userInvocable, true)
+  assert.equal(skill.invocation.modelInvocable, true)
+  assert.match(skill.content, /"action": "execute"/u)
+  const loaded = await callTool(ctx, agent, 'skill', { name: 'workspace-init' })
+  assert.equal(loaded.isError, false, loaded.text)
+
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return await answerInterview(request)
+  })
+  let prepared
+  let executed
+  try {
+    prepared = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    assert.equal(prepared.isError, false, prepared.text)
+    assert.match(prepared.text, /Selected initialization range: 1/u)
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.deepEqual(
+    questions.map(question => question.id),
+    [
+      'workspace-init-range',
+      'proto.link',
+      'test.env.front',
+      'test.env.back',
+      'test.env.creds',
+      'repo.start',
+      'conventions',
+    ],
+  )
+  assert.match(await readFile(join(workspace, 'AGENTS.md'), 'utf8'), /<!-- wb:proto\.link --> answer-proto\.link/u)
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), true)
+})
+
+test('executing range 4 changes no Workspace files and writes no context record', async () => {
+  const { workspace, agent } = await createWorkspace('range4-execute', 'Range Four')
+  await selectRange(agent, workspace, 4)
+  const before = await snapshotDirectory(workspace)
+  const executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  assert.equal(executed.isError, false, executed.text)
+  assert.match(executed.text, /range 4/i)
+  assert.match(executed.text, /no Workspace files or context record/i)
+  assert.deepEqual(await snapshotDirectory(workspace), before)
+  assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
+})

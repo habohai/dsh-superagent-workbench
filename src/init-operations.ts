@@ -17,6 +17,8 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import { parseContextLedger } from './context-ledger-format.js'
 import { contextLedgerPath } from './context-record.js'
+import type { ContextOperations } from './context-operations.js'
+import type { SlotKey } from './agents-md.js'
 import {
   INIT_AUTHOR,
   INIT_RANGE_QUESTION_ID,
@@ -45,6 +47,7 @@ import type {
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { WorkspaceInitState, WorkspaceRecord, WorkspaceStore } from './workspace-store.js'
+import { runRange1Interview } from './range1-interview.js'
 
 /** How long a fixed initialization question waits for a human answer. */
 export const INIT_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
@@ -91,12 +94,32 @@ export interface InitPrepareResult {
   nextSkill?: string
 }
 
+/** Result of executing the selected initialization range from an Agent turn. */
+export interface InitExecuteResult {
+  action: 'execute'
+  outcome: 'executed' | 'pending' | 'skipped' | 'noop'
+  workspace: InitWorkspaceInfo
+  init: InitStatusView
+  message: string
+  range?: InitRange
+  rangeLabel?: string
+  recordId?: string
+  recordPath?: string
+  asked?: SlotKey[]
+  filled?: SlotKey[]
+  skipped?: SlotKey[]
+  answered?: SlotKey[]
+  createdAgents?: boolean
+  pending?: boolean
+}
+
 /** Operations exposed to the init tool and panel command. */
 export interface InitOperations {
   status(input: InitTargetInput): Promise<InitStatusResult>
   claimPrompt(input: InitTargetInput): Promise<InitClaimResult>
   selectFromPanel(input: InitPanelSelectInput): Promise<InitSelectResult>
   prepareFromAgent(input: InitAgentPrepareInput): Promise<InitPrepareResult>
+  executeFromAgent(input: InitAgentPrepareInput): Promise<InitExecuteResult>
 }
 
 interface InitializationFacts {
@@ -333,6 +356,7 @@ export function createInitOperations(
   ctx: Context,
   store: WorkspaceStore,
   workspaces: WorkspaceOperations,
+  context: Pick<ContextOperations, 'append'>,
 ): InitOperations {
   async function summaryFor(root: string): Promise<InitWorkspaceInfo> {
     const listed = await workspaces.list()
@@ -479,7 +503,7 @@ export function createInitOperations(
     return statusView(record, await readInitializationFacts(root))
   }
 
-  return {
+  const operations: InitOperations = {
     async status(input) {
       input.signal?.throwIfAborted()
       if (input.agent.session.header.origin === 'subagent') return { found: false }
@@ -700,5 +724,73 @@ export function createInitOperations(
           : `Initialization range ${range} (${definition.label}) is selected for ${record.title}.${conflictMessage}`,
       }
     },
+
+    async executeFromAgent(input) {
+      input.signal?.throwIfAborted()
+      assertNormalSession(input.agent)
+      const prepared = await operations.prepareFromAgent(input)
+      if (prepared.outcome === 'skipped' || prepared.range === undefined) {
+        return {
+          action: 'execute',
+          outcome: 'skipped',
+          workspace: prepared.workspace,
+          init: prepared.init,
+          message: prepared.message,
+        }
+      }
+      if (prepared.range !== 1) {
+        if (prepared.range === 4) {
+          return {
+            action: 'execute',
+            outcome: 'noop',
+            workspace: prepared.workspace,
+            init: prepared.init,
+            message: `Initialization range 4 (No initialization) for ${prepared.workspace.title}; `
+              + 'no Workspace files or context record were changed.',
+            range: 4,
+            rangeLabel: initRangeDefinition(4).label,
+          }
+        }
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Initialization range ${prepared.range} execution is not implemented yet; only range 1 can execute in this version.`,
+        )
+      }
+      const root = prepared.workspace.root
+      const result = await runRange1Interview({
+        root,
+        title: prepared.workspace.title,
+        agent: input.agent,
+        context,
+        ask: (questions, signal) => askFixed(input.agent, questions, signal),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const record = await readRecord(root)
+      const facts = await readInitializationFacts(root)
+      const status = statusView(record, facts)
+      const message = result.pending
+        ? `The fixed range 1 requirements interview timed out or was skipped for ${prepared.workspace.title}; no answers were written to AGENTS.md and no initialization record was added.`
+        : `Initialization range 1 completed for ${prepared.workspace.title}: asked ${result.asked.length} slot(s), `
+          + `filled ${result.filled.length}, skipped ${result.skipped.length}, already answered ${result.answered.length}. `
+          + `Appended initialization context record ${result.recordId}.`
+      return {
+        action: 'execute',
+        outcome: result.pending ? 'pending' : 'executed',
+        workspace: prepared.workspace,
+        init: status,
+        message,
+        range: 1,
+        rangeLabel: initRangeDefinition(1).label,
+        ...(result.recordId === undefined ? {} : { recordId: result.recordId }),
+        ...(result.recordPath === undefined ? {} : { recordPath: result.recordPath }),
+        asked: result.asked,
+        filled: result.filled,
+        skipped: result.skipped,
+        answered: result.answered,
+        createdAgents: result.created,
+        ...(result.pending ? { pending: true } : {}),
+      }
+    },
   }
+  return operations
 }
