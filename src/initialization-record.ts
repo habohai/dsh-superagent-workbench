@@ -41,7 +41,12 @@ export interface InitializationRecordInput {
   signal?: AbortSignal
 }
 
-function localDateString(date: Date = new Date()): string {
+/**
+ * Render the Host's current local calendar date in YYYY-MM-DD form.
+ * @param date - instant to render; defaults to now.
+ * @returns the local date.
+ */
+export function localDateString(date: Date = new Date()): string {
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }

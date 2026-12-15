@@ -34,6 +34,9 @@ const INIT_RESULT_SCHEMA = {
     instruction: { type: 'string' },
     nextSkill: { type: 'string' },
     conflictMessage: { type: 'string' },
+    notePath: { type: 'string' },
+    recordId: { type: 'string' },
+    links: { type: 'array', items: { type: 'string' } },
   },
 } as const
 
@@ -52,6 +55,9 @@ type InitToolResult = {
   instruction?: string
   nextSkill?: string
   conflictMessage?: string
+  notePath?: string
+  recordId?: string
+  links?: string[]
 }
 
 function render(result: InitToolResult): string {
@@ -72,13 +78,16 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
       + 'Call with action "prepare" to continue workspace initialization: it asks the user the fixed range question '
       + '(and the fixed optional requirement source question for range 2) only when no range is selected, and returns '
       + 'the fixed instruction to follow the workspace-init skill. Do not ask the initialization range or requirement '
-      + 'source through any other tool and do not choose a range yourself. Action "status" reports the recorded state.',
+      + 'source through any other tool and do not choose a range yourself. Action "recon" executes the selected range-3 '
+      + 'reconnaissance: it reads existing repos and docs, writes a unique dated current-state note, and appends the '
+      + 'range-3 initialization context record; it asks no interview questions and never changes PRD or design. '
+      + 'Action "status" reports the recorded state.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['prepare', 'status'],
+        enum: ['prepare', 'status', 'recon'],
         required: true,
-        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; status reports the recorded state.',
+        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; recon executes the selected range-3 reconnaissance; status reports the recorded state.',
       },
     },
     output: {
@@ -148,6 +157,21 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
           promptShown: init.promptShown,
           autoPrompt: init.autoPrompt,
           ...(init.conflict === undefined ? {} : { conflictMessage: init.conflict.message }),
+        }
+      }
+      if (args.action === 'recon') {
+        const result = await operations.reconFromAgent({ agent: exec.agent, signal: exec.signal })
+        return {
+          action: 'recon',
+          outcome: result.outcome,
+          message: result.message,
+          workspaceRoot: result.workspace.root,
+          workspaceTitle: result.workspace.title,
+          range: result.range,
+          rangeLabel: result.rangeLabel,
+          notePath: result.notePath,
+          recordId: result.recordId,
+          links: result.links,
         }
       }
       throw new Error(`unsupported superagent_init action ${String(args.action)}`)

@@ -22,8 +22,12 @@ own the range and requirement source; you never invent them.
    - Range 2: fill the same basic-info slots, then draft `docs/prd.md` and
      `docs/design.md` only when they do not exist; mark unknown items `待补`
      and never overwrite existing content.
-   - Range 3: reconnaissance only; write a dated current-state note without
-     changing PRD or design.
+   - Range 3: reconnaissance only. Call `superagent_init` with
+     `{"action": "recon"}` after prepare selected range 3. It reads existing
+     repos and docs, writes a unique dated current-state note without
+     overwriting an existing note, and appends the range-3 initialization
+     context record. Do not run the requirements interview and do not create
+     or change PRD or design; the note's findings stay agent-inferred.
    - Range 4: no initialization; do not create or modify any Workspace file
      and do not write a context record.
 3. Use only the plugin's initialization tools for the range work. Never widen
