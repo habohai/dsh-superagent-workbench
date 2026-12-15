@@ -122,10 +122,10 @@ function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
 /**
  * Create the plugin's Workspace operation surface.
  * @param ctx - real DSH Host context.
+ * @param store - plugin-owned binding store shared by all Workspace operations.
  * @returns shared Workspace operations.
  */
-export function createWorkspaceOperations(ctx: Context): WorkspaceOperations {
-  const store = new WorkspaceStore()
+export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): WorkspaceOperations {
 
   function assertNormalSession(agent: Agent): void {
     if (agent.session.header.origin === 'subagent') {
