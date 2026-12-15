@@ -149,6 +149,10 @@ export function registerContextTools(ctx: Context, operations: ContextOperations
     workerMasks.set(agent.id, agent.ctx.tools.restrict({ deny: [CONTEXT_TOOL_NAME] }))
   }
 
+  // Hide the tool from Workers that were already alive when the plugin
+  // activated, as well as every Worker created afterwards.
+  for (const agent of ctx.agents.list()) hideFromWorker(agent)
+
   ctx.on('agent/created', ({ agent }) => {
     hideFromWorker(agent)
     return undefined

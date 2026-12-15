@@ -27,7 +27,7 @@ export { WORKSPACE_TOOL_NAME } from './tools.js'
 export const name = 'superagent-workbench'
 
 /** Host services this bundle needs before it activates. */
-export const inject = ['commands', 'tools', 'workspaceRegistry', 'workingDirectory'] as const
+export const inject = ['agents', 'commands', 'tools', 'workspaceRegistry', 'workingDirectory'] as const
 
 /**
  * Mount the plugin's Workspace operations and their tool and command entries.

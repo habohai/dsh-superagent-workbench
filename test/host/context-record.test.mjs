@@ -377,7 +377,7 @@ test('Workers do not see the context write tool and cannot append', async () => 
   await assert.rejects(stat(ledgerPath), { code: 'ENOENT' })
 })
 
-test('a Worker Session that existed before the plugin loaded is still denied with a Worker reason', async () => {
+test('a Worker Session that existed before the plugin loaded also has the context tool hidden and denied', async () => {
   const otherHost = await openRealHost()
   try {
     const base = await freshDirFor(otherHost.home, 'context-preworker')
@@ -404,12 +404,17 @@ test('a Worker Session that existed before the plugin loaded is still denied wit
       })
       assert.equal(entered.isError, false, entered.text)
 
+      assert.equal(
+        otherHost.ctx.tools.getAll(workerHandle.agent).some(entry => entry.name === CONTEXT_TOOL),
+        false,
+        'a pre-existing Worker tool list never contains the context write tool',
+      )
       const rejected = await callTool(otherHost.ctx, workerHandle.agent, CONTEXT_TOOL, record({
         id: 'ctx-2026-12-15-100',
         statement: 'A pre-existing Worker must not write context.',
       }))
       assert.equal(rejected.isError, true)
-      assert.match(rejected.text, /Worker|subagent/i)
+      assert.match(rejected.text, /unknown tool|Worker|subagent/i)
       await assert.rejects(stat(join(root, 'docs', 'notes', 'context.md')), { code: 'ENOENT' })
     } finally {
       await workerHandle.dispose()
