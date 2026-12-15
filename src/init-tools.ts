@@ -34,8 +34,10 @@ const INIT_RESULT_SCHEMA = {
     instruction: { type: 'string' },
     nextSkill: { type: 'string' },
     conflictMessage: { type: 'string' },
-    pending: { type: 'boolean' },
+    notePath: { type: 'string' },
     recordId: { type: 'string' },
+    links: { type: 'array', items: { type: 'string' } },
+    pending: { type: 'boolean' },
     recordPath: { type: 'string' },
     askedSlots: { type: 'array', items: { type: 'string' } },
     filledSlots: { type: 'array', items: { type: 'string' } },
@@ -60,8 +62,10 @@ type InitToolResult = {
   instruction?: string
   nextSkill?: string
   conflictMessage?: string
-  pending?: boolean
+  notePath?: string
   recordId?: string
+  links?: string[]
+  pending?: boolean
   recordPath?: string
   askedSlots?: string[]
   filledSlots?: string[]
@@ -91,13 +95,16 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
       + 'range: for range 1 the tool owns the fixed five-question interview plus the probed start-command '
       + 'confirmation, fills only fillable AGENTS.md slots, and appends the initialization context record. Do not '
       + 'ask the initialization range, requirement source, or requirements interview through any other tool and do '
-      + 'not choose a range yourself. Action "status" reports the recorded state.',
+      + 'not choose a range yourself. Action "recon" executes the selected range-3 '
+      + 'reconnaissance: it reads existing repos and docs, writes a unique dated current-state note, and appends the '
+      + 'range-3 initialization context record; it asks no interview questions and never changes PRD or design. '
+      + 'Action "status" reports the recorded state.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['prepare', 'execute', 'status'],
+        enum: ['prepare', 'execute', 'status', 'recon'],
         required: true,
-        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (range 1 runs the fixed interview); status reports the recorded state.',
+        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (range 1 runs the fixed interview); recon executes the selected range-3 reconnaissance; status reports the recorded state.',
       },
     },
     output: {
@@ -190,6 +197,21 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
           ...(result.createdAgents === undefined ? {} : { createdAgents: result.createdAgents }),
           ...(result.pending === undefined ? {} : { pending: result.pending }),
           ...(result.init.conflict === undefined ? {} : { conflictMessage: result.init.conflict.message }),
+        }
+      }
+      if (args.action === 'recon') {
+        const result = await operations.reconFromAgent({ agent: exec.agent, signal: exec.signal })
+        return {
+          action: 'recon',
+          outcome: result.outcome,
+          message: result.message,
+          workspaceRoot: result.workspace.root,
+          workspaceTitle: result.workspace.title,
+          range: result.range,
+          rangeLabel: result.rangeLabel,
+          notePath: result.notePath,
+          recordId: result.recordId,
+          links: result.links,
         }
       }
       throw new Error(`unsupported superagent_init action ${String(args.action)}`)

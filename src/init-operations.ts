@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFile, realpath } from 'node:fs/promises'
+import { readFile, realpath, rm } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -16,9 +16,8 @@ import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controll
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import { parseContextLedger } from './context-ledger-format.js'
-import { contextLedgerPath } from './context-record.js'
 import type { ContextOperations } from './context-operations.js'
-import type { SlotKey } from './agents-md.js'
+import { contextLedgerPath } from './context-record.js'
 import {
   INIT_AUTHOR,
   INIT_RANGE_QUESTION_ID,
@@ -47,6 +46,9 @@ import type {
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { WorkspaceInitState, WorkspaceRecord, WorkspaceStore } from './workspace-store.js'
+import { writeCurrentStateNote } from './init-recon.js'
+import { appendInitializationRecord, localDateString } from './initialization-record.js'
+import type { SlotKey } from './agents-md.js'
 import { runRange1Interview } from './range1-interview.js'
 
 /** How long a fixed initialization question waits for a human answer. */
@@ -94,6 +96,20 @@ export interface InitPrepareResult {
   nextSkill?: string
 }
 
+/** Result of running the selected range-3 reconnaissance. */
+export interface InitReconResult {
+  action: 'recon'
+  outcome: 'completed'
+  workspace: InitWorkspaceInfo
+  init: InitStatusView
+  range: 3
+  rangeLabel: string
+  notePath: string
+  recordId: string
+  links: string[]
+  message: string
+}
+
 /** Result of executing the selected initialization range from an Agent turn. */
 export interface InitExecuteResult {
   action: 'execute'
@@ -120,6 +136,7 @@ export interface InitOperations {
   selectFromPanel(input: InitPanelSelectInput): Promise<InitSelectResult>
   prepareFromAgent(input: InitAgentPrepareInput): Promise<InitPrepareResult>
   executeFromAgent(input: InitAgentPrepareInput): Promise<InitExecuteResult>
+  reconFromAgent(input: InitAgentPrepareInput): Promise<InitReconResult>
 }
 
 interface InitializationFacts {
@@ -258,6 +275,18 @@ async function readInitializationFacts(root: string): Promise<InitializationFact
       date: latest.date,
     },
   }
+}
+
+async function readContextRecordIds(root: string): Promise<Set<string>> {
+  let content
+  try {
+    content = await readFile(contextLedgerPath(root), 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return new Set()
+    throw error
+  }
+  if (content === '') return new Set()
+  return new Set(parseContextLedger(content).records.map(entry => entry.record.id))
 }
 
 function conflictOf(
@@ -789,6 +818,75 @@ export function createInitOperations(
         answered: result.answered,
         createdAgents: result.created,
         ...(result.pending ? { pending: true } : {}),
+      }
+    },
+
+    async reconFromAgent(input) {
+      input.signal?.throwIfAborted()
+      assertNormalSession(input.agent)
+      const { workspace } = await workspaces.requireBoundMain({ agent: input.agent, signal: input.signal })
+      const root = workspace.root
+      const record = await readRecord(root)
+      const facts = await readInitializationFacts(root)
+      const status = statusView(record, facts)
+      const latestSelection = status.selection ?? completedSelectionOf(facts)
+      if (latestSelection?.range !== 3) {
+        const selected = latestSelection === undefined
+          ? 'No initialization range is selected'
+          : `Selected initialization range is ${latestSelection.range}, not range 3`
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `${selected}; range 3 reconnaissance requires the selected initialization range to be 3.`,
+        )
+      }
+      input.signal?.throwIfAborted()
+      const date = localDateString()
+      const existingIds = await readContextRecordIds(root)
+      const recon = await writeCurrentStateNote(root, record.title, date)
+      let idSequence = recon.sequence
+      let recordId = idSequence === 1
+        ? `init-range3-${date}`
+        : `init-range3-${date}-${idSequence}`
+      while (existingIds.has(recordId)) {
+        idSequence += 1
+        recordId = `init-range3-${date}-${idSequence}`
+      }
+      const links = [
+        recon.relativePath,
+        ...recon.facts.presentDocs.filter(doc => doc !== recon.relativePath),
+      ]
+      const scope = [
+        { kind: 'doc' as const, value: recon.relativePath },
+        ...recon.facts.repos.map(repo => ({ kind: 'repo' as const, value: repo.slot })),
+      ]
+      let appended
+      try {
+        appended = await appendInitializationRecord(context, {
+          agent: input.agent,
+          id: recordId,
+          date,
+          range: 3,
+          scope,
+          links,
+          details: `Current-state note: ${recon.relativePath}`,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      } catch (error) {
+        await rm(recon.absolutePath, { force: true }).catch(() => undefined)
+        throw error
+      }
+      const rangeLabel = initRangeDefinition(3).label
+      return {
+        action: 'recon',
+        outcome: 'completed',
+        workspace: await summaryFor(root),
+        init: await buildStatus(root),
+        range: 3,
+        rangeLabel,
+        notePath: recon.relativePath,
+        recordId: appended.record.id,
+        links,
+        message: `Range 3 reconnaissance for ${record.title} wrote ${recon.relativePath} and appended initialization context record ${appended.record.id}. The note keeps its findings agent-inferred; no PRD or design was created or changed.`,
       }
     },
   }

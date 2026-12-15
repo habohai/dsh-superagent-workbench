@@ -17,7 +17,7 @@ import { fillSlots, isSlotFillable, readSlots, singleLine } from './agents-md.js
 import type { SlotAnswers, SlotKey } from './agents-md.js'
 import { ensureAgentsFile } from './agents-md.js'
 import type { ContextOperations } from './context-operations.js'
-import { appendInitializationRecord } from './initialization-record.js'
+import { appendInitializationRecord, localDateString } from './initialization-record.js'
 import { detectStartCommands } from './start-command-probe.js'
 import { AGENTS_FILE } from './workspace-layout.js'
 
@@ -130,11 +130,6 @@ function answerValue(answer: { selected: string[], custom?: string }): string {
     ? custom
     : answer.selected.map(label => label.trim()).filter(label => label !== '').join(' / ')
   return singleLine(raw)
-}
-
-function localDateString(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
 function recordIdFor(date: string): string {
