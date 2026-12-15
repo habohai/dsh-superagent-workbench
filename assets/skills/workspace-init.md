@@ -2,7 +2,8 @@
 
 This is the `workspace-init` skill. It initializes one Superagent Workbench
 Workspace through the fixed four-range choice. The human and the plugin tools
-own the range and requirement source; you never invent them.
+own the range, requirement source, and requirements interview answers; you
+never invent them.
 
 1. Call the `superagent_init` tool with `{"action": "prepare"}`. It resolves the
    Workspace bound to the current main Session.
@@ -16,12 +17,16 @@ own the range and requirement source; you never invent them.
      selection; use the panel to choose a different range.
 2. Follow the fixed initialization instruction returned by the tool. It names
    the Workspace root, the selected range, and the requirement source for
-   range 2. Execute only that range:
-   - Range 1: fill only the fixed basic-info slots in `AGENTS.md`; leave PRD
-     and design alone.
-   - Range 2: fill the same basic-info slots, then draft `docs/prd.md` and
-     `docs/design.md` only when they do not exist; mark unknown items `待补`
-     and never overwrite existing content.
+   range 2. Execute only that range by calling the plugin's initialization
+   tools:
+   - Range 1: call `superagent_init` with `{"action": "execute"}`. The tool
+     runs the fixed five human-answer slots plus the probed start-command
+     confirmation, writes only fillable slots in `AGENTS.md`, and appends the
+     range-1 initialization context record. Do not ask those questions
+     yourself and do not write or edit `AGENTS.md` yourself.
+   - Range 2: not available in this version: stop and tell the user the
+     selected range cannot run yet. Never draft PRD/design or ask extra
+     questions yourself.
    - Range 3: reconnaissance only. Call `superagent_init` with
      `{"action": "recon"}` after prepare selected range 3. It reads existing
      repos and docs, writes a unique dated current-state note without
