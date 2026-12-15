@@ -24,10 +24,10 @@ export interface Config {
  */
 export const Config: z<Config> = z.object({
   worker: z.object({
-    maxConcurrent: z.natural().min(1).max(32).default(3),
+    maxConcurrent: z.natural().min(1).default(3),
   }).default({ maxConcurrent: 3 }),
   git: z.object({
-    timeoutMs: z.natural().min(5_000).max(600_000).default(120_000),
+    timeoutMs: z.natural().min(5_000).default(120_000),
     concurrency: z.natural().min(1).max(32).default(4),
   }).default({ timeoutMs: 120_000, concurrency: 4 }),
 })

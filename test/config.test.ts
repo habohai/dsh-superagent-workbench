@@ -17,11 +17,11 @@ describe('Config', () => {
 
   test('accepts explicit valid values', () => {
     assert.deepEqual(validate({
-      worker: { maxConcurrent: 32 },
-      git: { timeoutMs: 5_000, concurrency: 32 },
+      worker: { maxConcurrent: 64 },
+      git: { timeoutMs: 900_000, concurrency: 32 },
     }), {
-      worker: { maxConcurrent: 32 },
-      git: { timeoutMs: 5_000, concurrency: 32 },
+      worker: { maxConcurrent: 64 },
+      git: { timeoutMs: 900_000, concurrency: 32 },
     })
   })
 

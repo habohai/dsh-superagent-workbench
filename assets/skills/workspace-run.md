@@ -36,6 +36,12 @@ yourself.
    configured concurrency and DSH capacity, collects Reports, integrates done
    Tasks, updates tickets and Context records, and runs at most one automatic
    re-dispatch after a non-done Report.
+
+   Worker auxiliary subagents are a Host policy decision: a Worker is at
+   delegation depth 1, so helper subagents require the Host profile's
+   `subagent.maxDepth` to be at least 2 (DSH defaults to 1). The plugin respects
+   the Host limit and does not raise it; without that profile setting Workers
+   still run, but cannot delegate helpers.
 5. Report the returned result to the human. When the run stops, name the stop
    reason, the Task, and the preserved scene (worktrees/branches/reports), then
    wait for the human. Do not start another run without a new explicit

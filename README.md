@@ -12,6 +12,21 @@
 
 需求、spec 与决策记录存放在本插件的需求 Workspace 中，不放在本仓库。
 
+## Host 配置要求
+
+Worker 本身位于 DSH 的 subagent delegation depth 1；若 Worker 还需要辅助
+subagent，Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。
+例如在 profile 的 `cordis.patch.yml` 写：
+
+```yaml
+- id: subagent
+  config:
+    maxDepth: 2
+```
+
+插件遵守 Host 的深度与容量策略，不会自行提高；没有这个设置时 Worker 仍可正常
+执行，只是不能派生辅助 subagent。
+
 ## 开发
 
 工具链由仓库根的 `.mise.toml` 固定（Node 24.22.3、pnpm 12.6.0）：
