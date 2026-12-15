@@ -69,7 +69,7 @@ interface ResolvedRepo {
   requirementPath: string
 }
 
-function ticketStem(file: string, feature: string): string {
+export function ticketStem(file: string, feature: string): string {
   const fileName = basename(file)
   if (file !== `.scratch/${feature}/issues/${fileName}` || !/^\d+-.+\.md$/u.test(fileName)) {
     throw new TaskWorktreeError(

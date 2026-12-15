@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type { TaskListResult, TaskOperations, TaskReadinessResult, TaskView } from './task-operations.js'
+import type { TaskIntegrationOperations } from './task-integration-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -78,6 +79,65 @@ const TASK_SCHEMA = {
   },
 } as const
 
+const INTEGRATION_REPO_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    repo: { type: 'string', required: true },
+    requirementPath: { type: 'string', required: true },
+    requirementBranch: { type: 'string' },
+    taskWorktree: { type: 'string' },
+    taskBranch: { type: 'string' },
+    baseline: { type: 'string' },
+    taskHead: { type: 'string' },
+    previousHead: { type: 'string' },
+    mergeCommit: { type: 'string' },
+    status: { type: 'string', required: true },
+    reason: { type: 'string' },
+  },
+} as const
+
+const INTEGRATION_CLEANUP_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    changed: { type: 'boolean' },
+    taskRoot: { type: 'string' },
+    branch: { type: 'string' },
+    error: { type: 'string' },
+    repos: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          repo: { type: 'string', required: true },
+          requirementPath: { type: 'string', required: true },
+          worktreePath: { type: 'string', required: true },
+          branch: { type: 'string', required: true },
+          baseline: { type: 'string' },
+          status: { type: 'string', required: true },
+        },
+      },
+    },
+  },
+} as const
+
+const INTEGRATION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', required: true },
+    outcome: { type: 'string', required: true },
+    execution: { type: 'string', required: true },
+    integratedRepos: { type: 'array', required: true, items: { type: 'string' } },
+    notIntegratedRepos: { type: 'array', required: true, items: { type: 'string' } },
+    repos: { type: 'array', required: true, items: INTEGRATION_REPO_SCHEMA },
+    cleanup: INTEGRATION_CLEANUP_SCHEMA,
+    recordExecution: { type: 'integer' },
+  },
+} as const
+
 const TASK_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -118,6 +178,7 @@ const TASK_RESULT_SCHEMA = {
         changed: { type: 'boolean', required: true },
       },
     },
+    integration: INTEGRATION_SCHEMA,
   },
 } as const
 
@@ -174,14 +235,15 @@ export function registerTaskTools(
   ctx: Context,
   operations: TaskOperations,
   worktrees: TaskWorktreeOperations,
+  integration: TaskIntegrationOperations,
 ): void {
   ctx.tools.register(defineTool({
     name: TASK_TOOL_NAME,
-    description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, append a Report summary/reference, or create/clean up a Task\'s temporary Git worktrees and task branch. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
+    description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'readiness', 'set_execution', 'append_report', 'create_worktree', 'cleanup_worktree'],
+        enum: ['list', 'readiness', 'set_execution', 'append_report', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
         description: 'Task operation to perform.',
       },
@@ -348,6 +410,40 @@ export function registerTaskTools(
             branch: result.branch,
             repos: result.repos,
             changed: result.changed,
+          },
+        }
+      }
+      if (action === 'integrate') {
+        if (args.task === undefined) throw new Error('task is required for integrate.')
+        const result = await integration.integrate({
+          agent,
+          feature,
+          task: args.task,
+          signal: exec.signal,
+        })
+        const integrated = result.integratedRepos.length === 0
+          ? 'none'
+          : result.integratedRepos.join(', ')
+        const notIntegrated = result.notIntegratedRepos.length === 0
+          ? 'none'
+          : result.notIntegratedRepos.join(', ')
+        return {
+          action,
+          message: `${result.message} Integrated repositories: ${integrated}. Not integrated: ${notIntegrated}.`,
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: true,
+          execution: result.recordExecution,
+          integration: {
+            taskId: result.taskId,
+            outcome: result.outcome,
+            execution: result.execution,
+            integratedRepos: result.integratedRepos,
+            notIntegratedRepos: result.notIntegratedRepos,
+            repos: result.repos,
+            ...(result.cleanup === undefined ? {} : { cleanup: result.cleanup }),
+            ...(result.recordExecution === undefined ? {} : { recordExecution: result.recordExecution }),
           },
         }
       }

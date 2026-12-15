@@ -201,6 +201,19 @@ export interface TaskPacketOperations {
   validate(input: TaskPacketInput): Promise<TaskPacketResult>
 }
 
+/**
+ * Task Packet resources recovered from the canonical Worker-facing markdown
+ * recorded in a Worker Session log. This is the actual dispatch input, never
+ * re-invented from the ticket or from the current worktree layout.
+ */
+export interface ParsedTaskPacket {
+  taskId: string
+  title: string
+  readOnly: boolean
+  cwd: string
+  resources: TaskPacketResources
+}
+
 const REPORT_RULES = [
   'Submit exactly one Report through structured_output before finishing.',
   'status must be one of done, blocked, needs-decision, failed.',
@@ -632,6 +645,165 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
   lines.push('- Rules:')
   for (const rule of packet.delivery.report.rules) lines.push(`  - ${rule}`)
   return lines.join('\n')
+}
+
+/**
+ * Recover the assigned resources from the Task Packet markdown that T11 writes
+ * into the Worker Session log. The markdown is the authoritative dispatch
+ * input for integration; this parser never fills missing fields from other
+ * sources and rejects incomplete or ambiguous blocks.
+ * @param markdown - Worker-facing Task Packet markdown recovered from the log.
+ * @returns task identity and the assigned resources block.
+ */
+export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
+  const lines = markdown.replace(/\r\n?/gu, '\n').split('\n')
+  let taskId = ''
+  let title = ''
+  for (const line of lines) {
+    const match = /^# Task Packet (\S+) — (.*)$/u.exec(line)
+    if (match !== null) {
+      taskId = match[1] ?? ''
+      title = (match[2] ?? '').trim()
+      break
+    }
+  }
+  if (taskId === '') {
+    fail('invalid-contract', 'The Worker Session log has no parseable "# Task Packet <id> — <title>" heading.')
+  }
+  const headingIndex = lines.findIndex(line => /^## Assigned resources\s*$/u.test(line))
+  if (headingIndex === -1) {
+    fail('invalid-contract', `Task Packet ${taskId} in the Worker Session log has no "## Assigned resources" block.`)
+  }
+  let end = lines.length
+  for (let index = headingIndex + 1; index < lines.length; index += 1) {
+    if (/^## /u.test(lines[index] ?? '')) {
+      end = index
+      break
+    }
+  }
+  const section = lines.slice(headingIndex + 1, end)
+  let readOnly: boolean | undefined
+  let cwd: string | undefined
+  const repos: TaskPacketRepoResource[] = []
+  interface DraftRepo extends Partial<TaskPacketRepoResource> {
+    repo: string
+    writablePaths: string[]
+    writableModules: string[]
+  }
+  let current: DraftRepo | undefined
+  let listField: 'writablePaths' | 'writableModules' | undefined
+  const finalize = (): void => {
+    if (current === undefined) return
+    if (current.requirementWorktree === undefined || current.requirementWorktree.trim() === '') {
+      fail('invalid-resources', `Recovered Task Packet repository ${JSON.stringify(current.repo)} has no requirement worktree.`)
+    }
+    if (readOnly === false && (current.taskWorktree === undefined || current.taskWorktree.trim() === '')) {
+      fail('invalid-resources', `Recovered Task Packet repository ${JSON.stringify(current.repo)} has no task worktree.`)
+    }
+    if (readOnly === false && (current.branch === undefined || current.branch.trim() === '')) {
+      fail('invalid-resources', `Recovered Task Packet repository ${JSON.stringify(current.repo)} has no task branch.`)
+    }
+    if (readOnly === false && (current.baseline === undefined || current.baseline.trim() === '')) {
+      fail('invalid-resources', `Recovered Task Packet repository ${JSON.stringify(current.repo)} has no baseline.`)
+    }
+    repos.push({
+      repo: current.repo,
+      requirementWorktree: current.requirementWorktree,
+      ...(current.taskWorktree === undefined ? {} : { taskWorktree: current.taskWorktree }),
+      ...(current.branch === undefined ? {} : { branch: current.branch }),
+      ...(current.baseline === undefined ? {} : { baseline: current.baseline }),
+      writablePaths: current.writablePaths,
+      writableModules: current.writableModules,
+      ...(current.testEnvironment === undefined ? {} : { testEnvironment: current.testEnvironment }),
+      ...(current.testEvidence === undefined ? {} : { testEvidence: current.testEvidence }),
+    })
+    current = undefined
+  }
+  for (const line of section) {
+    if (line.startsWith('- ')) {
+      listField = undefined
+      const value = line.slice(2).trim()
+      if (value.startsWith('Mode:')) {
+        const mode = value.slice('Mode:'.length).trim()
+        if (mode === 'write Task') readOnly = false
+        else if (mode === 'read-only Task') readOnly = true
+        else fail('invalid-contract', `Recovered Task Packet has an unknown mode ${JSON.stringify(mode)}.`)
+        continue
+      }
+      if (value.startsWith('Working directory:')) {
+        cwd = value.slice('Working directory:'.length).trim()
+        continue
+      }
+      const repoMatch = /^Repository `([^`]+)`$/u.exec(value)
+      if (repoMatch !== null) {
+        finalize()
+        current = { repo: repoMatch[1] ?? '', writablePaths: [], writableModules: [] }
+        continue
+      }
+      // "Repositories: (none)" and any unknown top-level bullet are ignored.
+      continue
+    }
+    if (line.startsWith('    - ')) {
+      if (current !== undefined && listField !== undefined) {
+        const item = line.slice('    - '.length).trim()
+        if (item !== '') current[listField].push(item)
+      }
+      continue
+    }
+    if (line.startsWith('  - ')) {
+      listField = undefined
+      if (current === undefined) continue
+      const value = line.slice(4)
+      const field = /^([^:]+):(?:[ \t]*(.*))$/u.exec(value)
+      if (field === null) continue
+      const name = (field[1] ?? '').trim()
+      const rawValue = (field[2] ?? '').trim()
+      if (name === 'Requirement worktree') current.requirementWorktree = rawValue
+      else if (name === 'Task worktree') current.taskWorktree = rawValue
+      else if (name === 'Branch') current.branch = rawValue
+      else if (name === 'Baseline') current.baseline = rawValue
+      else if (name === 'Test environment') current.testEnvironment = rawValue
+      else if (name === 'Test evidence') current.testEvidence = rawValue
+      else if (name === 'Writable paths') {
+        if (rawValue === '') listField = 'writablePaths'
+        else if (rawValue === '(none)') current.writablePaths = []
+        else if (rawValue !== '') current.writablePaths.push(rawValue)
+      } else if (name === 'Writable modules') {
+        if (rawValue === '') listField = 'writableModules'
+        else if (rawValue === '(none)') current.writableModules = []
+        else if (rawValue !== '') current.writableModules.push(rawValue)
+      }
+      continue
+    }
+    if (line.trim() !== '') listField = undefined
+  }
+  finalize()
+  if (readOnly === undefined) {
+    fail('invalid-contract', `Recovered Task Packet ${taskId} has no Mode line.`)
+  }
+  if (cwd === undefined || cwd === '') {
+    fail('invalid-contract', `Recovered Task Packet ${taskId} has no working directory.`)
+  }
+  if (!readOnly && repos.length === 0) {
+    fail('invalid-resources', `Recovered write Task Packet ${taskId} assigns no repositories.`)
+  }
+  const seenRepos = new Set<string>()
+  for (const repo of repos) {
+    if (seenRepos.has(repo.repo)) {
+      fail('invalid-resources', `Recovered Task Packet ${taskId} lists repository ${JSON.stringify(repo.repo)} more than once.`)
+    }
+    seenRepos.add(repo.repo)
+    if (readOnly && (repo.writablePaths.length > 0 || repo.writableModules.length > 0)) {
+      fail('invalid-resources', `Recovered read-only Task Packet ${taskId} assigns writable paths or modules to ${JSON.stringify(repo.repo)}.`)
+    }
+  }
+  return {
+    taskId,
+    title,
+    readOnly,
+    cwd,
+    resources: { readOnly, repos },
+  }
 }
 
 function deliveryContract(): TaskPacketDelivery {

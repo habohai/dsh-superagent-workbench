@@ -26,6 +26,7 @@ export type TaskWorktreeErrorCode =
   | 'foreign-branch'
   | 'broken-worktree'
   | 'dirty-task-worktree'
+  | 'unmerged-branch'
   | 'task-not-integrated'
   | 'git-command-failed'
 
@@ -322,6 +323,32 @@ async function taskBaseline(
       throw new TaskWorktreeError(
         'git-command-failed',
         `Git merge-base for ${JSON.stringify(branch)} failed: ${error.message}`,
+        { branch, exitCode: error.exitCode },
+      )
+    }
+    throw error
+  }
+}
+
+async function branchMergedInto(
+  runner: GitRunner,
+  requirementPath: string,
+  branch: string,
+  requirementHeadSha: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await runner.run(['merge-base', '--is-ancestor', branch, requirementHeadSha], {
+      cwd: requirementPath,
+      signal,
+    })
+    return true
+  } catch (error) {
+    if (error instanceof GitCommandError && error.exitCode === 1) return false
+    if (error instanceof GitCommandError) {
+      throw new TaskWorktreeError(
+        'git-command-failed',
+        `Git merge-base check for ${JSON.stringify(branch)} failed: ${error.message}`,
         { branch, exitCode: error.exitCode },
       )
     }
@@ -657,6 +684,7 @@ export async function cleanupTaskWorktrees(input: CleanupTaskWorktreesInput): Pr
   }
 
   const dirty: Array<{ repo: string; path: string; changes: string[] }> = []
+  const unmerged: Array<{ repo: string; path: string; branch: string; requirementHead: string }> = []
   const plans: CleanupPlan[] = []
   for (const repo of repos) {
     const worktreePath = join(taskRoot, repo.repo)
@@ -670,6 +698,17 @@ export async function cleanupTaskWorktrees(input: CleanupTaskWorktreesInput): Pr
     const entryAtPath = entriesWithPath.find(entry => entry.canonicalPath === canonicalWorktreePath)
     const entryOnBranch = entriesWithPath.find(entry => entry.branch === `refs/heads/${branch}`)
     const hasBranch = await branchExists(runner, repo.requirementPath, branch, signal)
+    if (hasBranch) {
+      const requirementHeadSha = await requirementHead(runner, repo.requirementPath, signal)
+      if (!(await branchMergedInto(runner, repo.requirementPath, branch, requirementHeadSha, signal))) {
+        unmerged.push({
+          repo: repo.repo,
+          path: repo.requirementPath,
+          branch,
+          requirementHead: requirementHeadSha,
+        })
+      }
+    }
 
     if (kind !== 'missing') {
       if (kind !== 'directory') {
@@ -734,6 +773,15 @@ export async function cleanupTaskWorktrees(input: CleanupTaskWorktreesInput): Pr
       { dirty },
     )
   }
+  if (unmerged.length > 0) {
+    throw new TaskWorktreeError(
+      'unmerged-branch',
+      `Task branch ${branch} still has commits not contained in the requirement worktree HEAD for: `
+        + `${unmerged.map(entry => `${entry.repo} (${entry.path})`).join(', ')}. `
+        + 'Refusing to delete the task branch; unmerged commits, worktrees, and branches are preserved.',
+      { unmerged },
+    )
+  }
 
   for (const plan of plans) {
     if (plan.removeWorktree) {
@@ -747,7 +795,7 @@ export async function cleanupTaskWorktrees(input: CleanupTaskWorktreesInput): Pr
     if (plan.removeBranch) {
       await runGit(
         runner,
-        ['branch', '-D', branch],
+        ['branch', '-d', branch],
         { cwd: plan.repo.requirementPath, signal },
         `branch delete for ${plan.repo.repo}`,
       )

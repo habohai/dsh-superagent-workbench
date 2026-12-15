@@ -482,17 +482,6 @@ test('cleans up clean task worktrees and task branches only after the Task is in
   const taskBranch = 'task/demo/10-build-widget'
   const requirementA = join(workspace, 'repo-a')
   const requirementB = join(workspace, 'repo-b')
-  const beforeRequirements = {
-    a: {
-      head: runGit(['rev-parse', 'HEAD'], requirementA).trim(),
-      branch: runGit(['branch', '--show-current'], requirementA).trim(),
-    },
-    b: {
-      head: runGit(['rev-parse', 'HEAD'], requirementB).trim(),
-      branch: runGit(['branch', '--show-current'], requirementB).trim(),
-    },
-  }
-
   const created = await callTask(agent, {
     action: 'create_worktree',
     feature: 'demo',
@@ -508,6 +497,22 @@ test('cleans up clean task worktrees and task branches only after the Task is in
   await writeFile(join(worktreeB, 'other.txt'), 'finished work b\n', 'utf8')
   runGit(['add', 'other.txt'], worktreeB)
   runGit(['commit', '-q', '-m', 'worker commit b'], worktreeB)
+
+  // Cleanup may delete a task branch only after its commits are integrated into
+  // the requirement worktree's current branch.
+  for (const requirement of [requirementA, requirementB]) {
+    runGit(['merge', '--no-ff', '--no-edit', taskBranch], requirement)
+  }
+  const beforeRequirements = {
+    a: {
+      head: runGit(['rev-parse', 'HEAD'], requirementA).trim(),
+      branch: runGit(['branch', '--show-current'], requirementA).trim(),
+    },
+    b: {
+      head: runGit(['rev-parse', 'HEAD'], requirementB).trim(),
+      branch: runGit(['branch', '--show-current'], requirementB).trim(),
+    },
+  }
 
   const pendingCleanup = await callTask(agent, {
     action: 'cleanup_worktree',
@@ -564,6 +569,60 @@ test('cleans up clean task worktrees and task branches only after the Task is in
   assert.equal(repeated.isError, false, repeated.text)
   assert.equal(repeated.result.value.changed, false)
   assert.deepEqual(repeated.result.value.worktree.repos.map(repo => repo.status), ['absent', 'absent'])
+})
+
+test('cleanup refuses to delete a task branch with unmerged commits and preserves the scene', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('cleanup-unmerged', ['repo-a'])
+  await writeTicket(workspace, 'demo', '10-build-widget.md')
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '10-build-widget')
+  const taskBranch = 'task/demo/10-build-widget'
+  const requirement = join(workspace, 'repo-a')
+  const created = await callTask(agent, {
+    action: 'create_worktree',
+    feature: 'demo',
+    task: 'demo/10',
+    repos: ['repo-a'],
+  })
+  assert.equal(created.isError, false, created.text)
+  const worktree = join(taskRoot, 'repo-a')
+  await writeFile(join(worktree, 'widget.txt'), 'unmerged work\n', 'utf8')
+  runGit(['add', 'widget.txt'], worktree)
+  runGit(['commit', '-q', '-m', 'worker commit'], worktree)
+  const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined], ['done', undefined]]) {
+    const updated = await callTask(agent, {
+      action: 'set_execution',
+      feature: 'demo',
+      task: 'demo/10',
+      state,
+      ...(worker === undefined ? {} : { worker }),
+    })
+    assert.equal(updated.isError, false, updated.text)
+  }
+
+  const refused = await callTask(agent, {
+    action: 'cleanup_worktree',
+    feature: 'demo',
+    task: 'demo/10',
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /unmerged|not contained|not merged/i)
+  assert.equal(await pathExists(worktree), true, 'the dirty/unmerged scene is preserved')
+  assert.equal(await pathExists(join(worktree, 'widget.txt')), true)
+  assert.equal(branchExists(requirement, taskBranch), true, 'the unmerged task branch is preserved')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead,
+    'the requirement worktree HEAD is untouched')
+
+  runGit(['merge', '--no-ff', '--no-edit', taskBranch], requirement)
+  const cleaned = await callTask(agent, {
+    action: 'cleanup_worktree',
+    feature: 'demo',
+    task: 'demo/10',
+  })
+  assert.equal(cleaned.isError, false, cleaned.text)
+  assert.equal(cleaned.result.value.changed, true)
+  assert.equal(branchExists(requirement, taskBranch), false)
+  assert.equal(await pathExists(taskRoot), false)
 })
 
 test('never cleans worktrees for pending, running, review, blocked, needs-decision, or failed tasks', async () => {
