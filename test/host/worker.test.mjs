@@ -502,7 +502,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
       'edit', 'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
       'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
-      'superagent_run',
+      'superagent_run', 'superagent_review',
     ]) {
       assert.equal(visible.includes(denied), false, `Worker tool list excludes ${denied}`)
     }
@@ -565,7 +565,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   for (const allowed of ['read', 'write', 'bash', 'skill', 'structured_output']) {
     assert.ok(requestTools.includes(allowed), `Worker model request includes ${allowed}`)
   }
-  for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker']) {
+  for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker', 'superagent_review']) {
     assert.equal(requestTools.includes(denied), false, `Worker model request excludes ${denied}`)
   }
   const messageText = workerCall.messages.flatMap(message => (
@@ -946,7 +946,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
       'write', 'edit', 'apply_patch', 'bash', 'glob', 'grep',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
       'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
-      'superagent_run',
+      'superagent_run', 'superagent_review',
     ]) {
       assert.equal(visible.includes(denied), false, `auxiliary tool list excludes ${denied}`)
     }

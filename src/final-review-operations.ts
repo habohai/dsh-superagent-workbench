@@ -1,0 +1,1246 @@
+/**
+ * Overall code review and human closeout for one completed Superagent feature.
+ *
+ * The review is allowed only after every Task ticket in the feature is `done`
+ * and carries T13's integration record. It runs at most once per completed
+ * Task set: the main controller may perform it directly and record the result,
+ * or it may dispatch a read-only auxiliary subagent through the official
+ * subagent runtime with read-only tool restrictions. The auxiliary reviewer is
+ * never a formal Worker and gets no Task ticket. Findings never fake a pass:
+ * they become new Task tickets (or stay as unresolved items for the human).
+ * This module never writes implementation, opens a PR, pushes, or merges a
+ * trunk branch.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-subagent'
+import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
+import type {
+  FinalReviewRecord,
+  FinalReviewVerdict,
+  FinalReviewerKind,
+} from './final-review.js'
+import type { GitRunner } from './git-runner.js'
+import type { TaskOperations, TaskView } from './task-operations.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+import { inspectWorkspaceLayout } from './workspace-layout.js'
+import { REVIEWER_READ_ONLY_TOOLS } from './worker-policy.js'
+import type { WorkerPolicyRegistry } from './worker-policy.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import type { WorkspaceRunRecord } from './workspace-run.js'
+
+/** Stable failure codes before a review can be recorded. */
+export type FinalReviewErrorCode =
+  | 'invalid-request'
+  | 'invalid-feature'
+  | 'invalid-review'
+  | 'invalid-verdict'
+  | 'invalid-reviewer'
+  | 'invalid-pr'
+  | 'invalid-finding-task'
+  | 'no-tasks'
+  | 'tasks-not-done'
+  | 'task-not-integrated'
+  | 'review-already-recorded'
+  | 'workspace-changed'
+
+/** Typed overall-review failure. */
+export class FinalReviewError extends Error {
+  /**
+   * @param code - stable machine code.
+   * @param message - human-readable reason.
+   * @param details - optional structured facts.
+   */
+  constructor(
+    readonly code: FinalReviewErrorCode,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message)
+    this.name = 'FinalReviewError'
+  }
+}
+
+/** One finding-derived Task draft supplied with a review result. */
+export interface FinalReviewFindingTaskInput {
+  title: string
+  whatToBuild?: string
+}
+
+/** Input for recording a review performed by the main controller. */
+export interface FinalReviewRecordInput {
+  agent: Agent
+  feature: string
+  reviewer?: string
+  verdict: FinalReviewVerdict
+  summary: string
+  findings?: string[]
+  findingTasks?: FinalReviewFindingTaskInput[]
+  pr?: string
+  signal?: AbortSignal
+}
+
+/** Input for reading the review/closeout state of a feature. */
+export interface FinalReviewStatusInput {
+  agent: Agent
+  feature: string
+  signal?: AbortSignal
+}
+
+/** Input for dispatching a read-only auxiliary reviewer. */
+export interface FinalReviewAuxiliaryInput {
+  agent: Agent
+  feature: string
+  reviewer?: string
+  pr?: string
+  focus?: string
+  signal?: AbortSignal
+}
+
+/** Review state exposed to the tool, without internal fields. */
+export interface FinalReviewSummary {
+  reviewer: string
+  reviewerKind: FinalReviewerKind
+  verdict: FinalReviewVerdict
+  summary: string
+  findings: string[]
+  findingTaskIds: string[]
+  reviewedTaskIds: string[]
+  cycle: number
+  recordedAt: string
+  file: string
+  referenceTaskId: string
+  referenceExecution?: number
+  reviewerSessionId?: string
+  pr?: string
+}
+
+/** Compact Task facts included in the review/closeout view. */
+export interface FinalReviewTaskSummary {
+  id: string
+  title: string
+  execution: string
+  file: string
+  integrated: boolean
+}
+
+/** Human-readable closeout at run end. */
+export interface FinalReviewCloseout {
+  message: string
+  completedTasks: Array<{ id: string; title: string; file: string }>
+  unresolved: string[]
+  preservedWorktrees: string[]
+  preservedBranches: string[]
+  nextActions: string[]
+}
+
+/** Read-only status/closeout result. */
+export interface FinalReviewStatusResult {
+  workspace: string
+  feature: string
+  allDone: boolean
+  reviewable: boolean
+  reviewStale: boolean
+  tasks: FinalReviewTaskSummary[]
+  review?: FinalReviewSummary
+  closeout: FinalReviewCloseout
+  message: string
+}
+
+/** Result of recording a review. */
+export interface FinalReviewRecordResult extends FinalReviewStatusResult {
+  alreadyRecorded: boolean
+  changed: boolean
+  createdTaskIds: string[]
+}
+
+/** Outcome of an auxiliary-reviewer dispatch. */
+export type FinalReviewAuxiliaryOutcome =
+  | 'recorded'
+  | 'already-recorded'
+  | 'invalid-report'
+  | 'launch-failed'
+
+/** Result of an auxiliary-reviewer dispatch. */
+export interface FinalReviewAuxiliaryResult extends FinalReviewRecordResult {
+  outcome: FinalReviewAuxiliaryOutcome
+  reviewerSessionId?: string
+}
+
+/** Operations exposed through the review tool and reusable by the run loop. */
+export interface FinalReviewOperations {
+  status(input: FinalReviewStatusInput): Promise<FinalReviewStatusResult>
+  record(input: FinalReviewRecordInput): Promise<FinalReviewRecordResult>
+  auxiliary(input: FinalReviewAuxiliaryInput): Promise<FinalReviewAuxiliaryResult>
+}
+
+/** Structured result the read-only auxiliary reviewer returns. */
+export const AUXILIARY_REVIEW_JSON_SCHEMA: ObjectJsonSchema = {
+  type: 'object',
+  properties: {
+    verdict: {
+      type: 'string',
+      enum: ['pass', 'findings'],
+      description: 'pass only when there are no findings; findings requires at least one finding.',
+    },
+    summary: {
+      type: 'string',
+      description: 'Short human-readable review conclusion.',
+    },
+    findings: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Concrete review findings; empty only for a pass.',
+    },
+    findingTasks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          whatToBuild: { type: 'string' },
+        },
+        required: ['title'],
+        additionalProperties: false,
+      },
+      description: 'Optional new Task drafts that turn findings into follow-up Tasks.',
+    },
+  },
+  required: ['verdict', 'summary', 'findings'],
+  additionalProperties: false,
+}
+
+interface NormalizedFindingTask {
+  title: string
+  whatToBuild: string
+}
+
+interface NormalizedReview {
+  reviewer: string
+  verdict: FinalReviewVerdict
+  summary: string
+  findings: string[]
+  findingTasks: NormalizedFindingTask[]
+  pr?: string
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isEnoent(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+function normalizeFeature(input: string): string {
+  const feature = typeof input === 'string' ? input.trim() : ''
+  if (feature === ''
+    || feature === '.'
+    || feature === '..'
+    || feature.startsWith('.')
+    || feature.includes('/')
+    || feature.includes('\\')
+    || feature.includes('\0')) {
+    throw new FinalReviewError(
+      'invalid-feature',
+      `Invalid feature name ${JSON.stringify(input)}. Use the directory name under .scratch/.`,
+    )
+  }
+  return feature
+}
+
+function oneLine(value: string): string {
+  return value.replace(/\s*\r?\n\s*/gu, ' ').trim()
+}
+
+function normalizeSafeToken(value: string, fallback: string, field: string, code: FinalReviewErrorCode): string {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  const token = raw === '' ? fallback : raw
+  if (!/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,99}$/u.test(token)) {
+    throw new FinalReviewError(
+      code,
+      `${field} ${JSON.stringify(value)} must be a safe single path segment (letters, digits, dot, underscore, hyphen).`,
+    )
+  }
+  return token
+}
+
+function normalizeFindings(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    throw new FinalReviewError('invalid-review', 'findings must be an array of strings.')
+  }
+  return value.map((entry, index) => {
+    if (typeof entry !== 'string') {
+      throw new FinalReviewError('invalid-review', `findings[${index}] must be a string.`)
+    }
+    const text = entry.trim()
+    if (text === '') {
+      throw new FinalReviewError('invalid-review', `findings[${index}] must be a non-empty string.`)
+    }
+    return text
+  })
+}
+
+function normalizeFindingTasks(value: unknown): NormalizedFindingTask[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    throw new FinalReviewError('invalid-finding-task', 'findingTasks must be an array of Task drafts.')
+  }
+  return value.map((entry, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new FinalReviewError('invalid-finding-task', `findingTasks[${index}] must be an object.`)
+    }
+    const raw = entry as { title?: unknown; whatToBuild?: unknown }
+    const title = typeof raw.title === 'string' ? oneLine(raw.title) : ''
+    if (title === '') {
+      throw new FinalReviewError('invalid-finding-task', `findingTasks[${index}].title must be a non-empty string.`)
+    }
+    if (raw.whatToBuild !== undefined && typeof raw.whatToBuild !== 'string') {
+      throw new FinalReviewError('invalid-finding-task', `findingTasks[${index}].whatToBuild must be a string when provided.`)
+    }
+    const whatToBuild = typeof raw.whatToBuild === 'string' && raw.whatToBuild.trim() !== ''
+      ? raw.whatToBuild.trim()
+      : title
+    return { title, whatToBuild }
+  })
+}
+
+function normalizeReview(input: {
+  reviewer?: unknown
+  verdict?: unknown
+  summary?: unknown
+  findings?: unknown
+  findingTasks?: unknown
+  pr?: unknown
+  defaultReviewer: string
+}): NormalizedReview {
+  const verdict = input.verdict
+  if (verdict !== 'pass' && verdict !== 'findings') {
+    throw new FinalReviewError(
+      'invalid-verdict',
+      'verdict must be "pass" or "findings". A review never claims pass without a verdict.',
+    )
+  }
+  if (typeof input.summary !== 'string' || input.summary.trim() === '') {
+    throw new FinalReviewError('invalid-review', 'summary must be a non-empty string.')
+  }
+  const summary = input.summary.trim()
+  const findings = normalizeFindings(input.findings)
+  const findingTasks = normalizeFindingTasks(input.findingTasks)
+  if (verdict === 'pass' && findings.length > 0) {
+    throw new FinalReviewError('invalid-review', 'A pass review cannot carry findings; use verdict "findings".')
+  }
+  if (verdict === 'findings' && findings.length === 0) {
+    throw new FinalReviewError('invalid-review', 'A findings review must list at least one finding; never fake a pass.')
+  }
+  if (verdict === 'pass' && findingTasks.length > 0) {
+    throw new FinalReviewError('invalid-review', 'A pass review cannot create finding Tasks.')
+  }
+  const reviewer = normalizeSafeToken(
+    typeof input.reviewer === 'string' ? input.reviewer : '',
+    input.defaultReviewer,
+    'reviewer',
+    'invalid-reviewer',
+  )
+  const pr = input.pr === undefined || input.pr === ''
+    ? undefined
+    : normalizeSafeToken(String(input.pr), '', 'pr', 'invalid-pr')
+  return {
+    reviewer,
+    verdict,
+    summary,
+    findings,
+    findingTasks,
+    ...(pr === undefined ? {} : { pr }),
+  }
+}
+
+function requestFingerprint(review: NormalizedReview): string {
+  return JSON.stringify({
+    reviewer: review.reviewer,
+    verdict: review.verdict,
+    summary: review.summary,
+    findings: review.findings,
+    findingTasks: review.findingTasks.map(task => ({ title: task.title, whatToBuild: task.whatToBuild })),
+    pr: review.pr ?? null,
+  })
+}
+
+function isIntegrated(task: TaskView): boolean {
+  return task.executionEntries.some(entry => (
+    entry.status === 'done' && entry.reference === `integration:${task.id}`
+  ))
+}
+
+interface TaskReadiness {
+  allReady: boolean
+  nonDone: TaskView[]
+  notIntegrated: TaskView[]
+}
+
+function taskReadiness(tasks: readonly TaskView[]): TaskReadiness {
+  const nonDone = tasks.filter(task => task.execution !== 'done')
+  const notIntegrated = tasks.filter(task => task.execution === 'done' && !isIntegrated(task))
+  return {
+    allReady: tasks.length > 0 && nonDone.length === 0 && notIntegrated.length === 0,
+    nonDone,
+    notIntegrated,
+  }
+}
+
+function requireReviewReady(tasks: readonly TaskView[], feature: string, readiness: TaskReadiness): void {
+  if (tasks.length === 0) {
+    throw new FinalReviewError(
+      'no-tasks',
+      `Feature ${JSON.stringify(feature)} has no Task tickets; the overall review only runs after Tasks are done and integrated.`,
+      { feature },
+    )
+  }
+  if (readiness.nonDone.length > 0) {
+    throw new FinalReviewError(
+      'tasks-not-done',
+      `The overall review requires every Task in feature ${JSON.stringify(feature)} to be done and integrated. `
+        + `Not done: ${readiness.nonDone.map(task => `${task.id} (${task.execution})`).join(', ')}.`,
+      { feature, notDone: readiness.nonDone.map(task => task.id) },
+    )
+  }
+  if (readiness.notIntegrated.length > 0) {
+    throw new FinalReviewError(
+      'task-not-integrated',
+      `The overall review requires every done Task in feature ${JSON.stringify(feature)} to carry an integration record. `
+        + `Not integrated: ${readiness.notIntegrated.map(task => task.id).join(', ')}.`,
+      { feature, notIntegrated: readiness.notIntegrated.map(task => task.id) },
+    )
+  }
+}
+
+function sameIdSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false
+  const sortedLeft = [...left].sort()
+  const sortedRight = [...right].sort()
+  return sortedLeft.every((value, index) => value === sortedRight[index])
+}
+
+function reviewSummary(record: FinalReviewRecord): FinalReviewSummary {
+  return {
+    reviewer: record.reviewer,
+    reviewerKind: record.reviewerKind,
+    verdict: record.verdict,
+    summary: record.summary,
+    findings: [...record.findings],
+    findingTaskIds: [...record.findingTaskIds],
+    reviewedTaskIds: [...record.reviewedTaskIds],
+    cycle: record.cycle,
+    recordedAt: record.recordedAt,
+    file: record.file,
+    referenceTaskId: record.referenceTaskId,
+    ...(record.referenceExecution === undefined ? {} : { referenceExecution: record.referenceExecution }),
+    ...(record.reviewerSessionId === undefined ? {} : { reviewerSessionId: record.reviewerSessionId }),
+    ...(record.pr === undefined ? {} : { pr: record.pr }),
+  }
+}
+
+function taskSummary(task: TaskView): FinalReviewTaskSummary {
+  return {
+    id: task.id,
+    title: task.title,
+    execution: task.execution,
+    file: task.file,
+    integrated: isIntegrated(task),
+  }
+}
+
+function completionTime(task: TaskView): string {
+  let latest = ''
+  for (const entry of task.executionEntries) {
+    if (entry.status !== 'done' || entry.reference !== `integration:${task.id}`) continue
+    if (typeof entry.time === 'string' && entry.time > latest) latest = entry.time
+  }
+  return latest
+}
+
+function lastCompletedTask(tasks: readonly TaskView[]): TaskView | undefined {
+  const done = tasks.filter(task => task.execution === 'done')
+  if (done.length === 0) return undefined
+  return [...done].sort((left, right) => {
+    const time = completionTime(left).localeCompare(completionTime(right))
+    if (time !== 0) return time
+    return Number(left.number) - Number(right.number)
+  }).at(-1)
+}
+
+function taskNumber(fileName: string): number {
+  const match = /^(\d+)-/u.exec(fileName)
+  return match === null ? 0 : Number(match[1])
+}
+
+function slugify(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 60)
+  return slug === '' ? 'finding' : slug
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (isEnoent(error)) return false
+    throw error
+  }
+}
+
+async function writeAtomic(path: string, content: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  await writeFile(temporary, content, 'utf8')
+  await rename(temporary, path)
+}
+
+function reviewFileRelativePath(feature: string, reviewer: string, pr: string | undefined): string {
+  return pr === undefined
+    ? `.scratch/${feature}/reviews/${reviewer}.md`
+    : `docs/pr/${pr}/review-${reviewer}.md`
+}
+
+function reviewSection(input: {
+  feature: string
+  reviewer: string
+  reviewerKind: FinalReviewerKind
+  verdict: FinalReviewVerdict
+  summary: string
+  findings: readonly string[]
+  findingTaskIds: readonly string[]
+  reviewedTaskIds: readonly string[]
+  cycle: number
+  recordedAt: string
+  reviewerSessionId?: string
+}): string {
+  const lines = [
+    `<!-- superagent-review: feature=${input.feature} cycle=${input.cycle} reviewer=${input.reviewer} -->`,
+    '',
+    `## Review cycle ${input.cycle} — ${input.recordedAt}`,
+    '',
+    `- **Feature:** ${input.feature}`,
+    `- **Reviewer:** ${input.reviewer}`,
+    `- **Reviewer Kind:** ${input.reviewerKind}`,
+    `- **Verdict:** ${input.verdict}`,
+    `- **Reviewed Tasks:** ${input.reviewedTaskIds.length === 0 ? 'none' : input.reviewedTaskIds.join(', ')}`,
+    `- **Findings:** ${input.findings.length === 0 ? 'none' : input.findings.length}`,
+    `- **Finding Tasks:** ${input.findingTaskIds.length === 0 ? 'none' : input.findingTaskIds.join(', ')}`,
+    ...(input.reviewerSessionId === undefined ? [] : [`- **Reviewer Session:** ${input.reviewerSessionId}`]),
+    '',
+    input.summary,
+    '',
+    '### Findings',
+    '',
+    ...(input.findings.length === 0 ? ['No findings.'] : input.findings.map(finding => `- ${finding}`)),
+  ]
+  return lines.join('\n')
+}
+
+async function appendReviewFile(
+  root: string,
+  relativePath: string,
+  feature: string,
+  reviewer: string,
+  cycle: number,
+  section: string,
+): Promise<void> {
+  const target = join(root, relativePath)
+  let existing: string | undefined
+  try {
+    existing = await readFile(target, 'utf8')
+  } catch (error) {
+    if (!isEnoent(error)) throw error
+  }
+  if (existing !== undefined) {
+    if (existing.includes(`<!-- superagent-review: feature=${feature} cycle=${cycle} reviewer=`)) {
+      return
+    }
+    const prefix = existing.endsWith('\n') ? existing : `${existing}\n`
+    await writeAtomic(target, `${prefix}\n${section}\n`)
+    return
+  }
+  await writeAtomic(target, `# Final review — ${reviewer}\n\n${section}\n`)
+}
+
+async function createFindingTasks(
+  root: string,
+  feature: string,
+  cycle: number,
+  drafts: readonly NormalizedFindingTask[],
+): Promise<Array<{ id: string; title: string; file: string }>> {
+  if (drafts.length === 0) return []
+  const directory = join(root, '.scratch', feature, 'issues')
+  let entries: string[]
+  try {
+    entries = await readdir(directory)
+  } catch (error) {
+    if (isEnoent(error)) entries = []
+    else throw error
+  }
+  let next = entries.reduce((max, name) => Math.max(max, taskNumber(name)), 0) + 1
+  const created: Array<{ id: string; title: string; file: string }> = []
+  for (const draft of drafts) {
+    let fileName = ''
+    let number = next
+    for (;;) {
+      fileName = `${String(number).padStart(2, '0')}-${slugify(draft.title)}.md`
+      if (!await fileExists(join(directory, fileName))) break
+      number += 1
+    }
+    next = number + 1
+    const content = `# ${String(number).padStart(2, '0')}: ${draft.title}
+
+**What to build:** ${draft.whatToBuild}
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+Created from the overall code review (cycle ${cycle}) for feature ${feature}.
+`
+    const path = join(directory, fileName)
+    await mkdir(directory, { recursive: true })
+    await writeFile(path, content, { encoding: 'utf8', flag: 'wx' })
+    created.push({
+      id: `${feature}/${String(number).padStart(2, '0')}`,
+      title: draft.title,
+      file: `.scratch/${feature}/issues/${fileName}`,
+    })
+  }
+  return created
+}
+
+async function listPreservedWorktrees(root: string, feature: string): Promise<string[]> {
+  const directory = join(root, '.scratch', feature, 'worktrees')
+  let entries
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch (error) {
+    if (isEnoent(error)) return []
+    throw error
+  }
+  const paths: string[] = []
+  const tasks = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
+  for (const task of tasks) {
+    const taskPath = join(directory, task)
+    let children: string[] = []
+    try {
+      children = (await readdir(taskPath, { withFileTypes: true }))
+        .filter(entry => entry.isDirectory())
+        .map(entry => entry.name)
+        .sort()
+    } catch (error) {
+      if (!isEnoent(error)) throw error
+    }
+    if (children.length === 0) {
+      paths.push(`.scratch/${feature}/worktrees/${task}`)
+    } else {
+      for (const child of children) paths.push(`.scratch/${feature}/worktrees/${task}/${child}`)
+    }
+  }
+  return paths
+}
+
+async function listPreservedBranches(
+  root: string,
+  feature: string,
+  git: GitRunner,
+  signal: AbortSignal | undefined,
+  warnings: string[],
+): Promise<string[]> {
+  let layout
+  try {
+    layout = await inspectWorkspaceLayout(root)
+  } catch (error) {
+    warnings.push(`Could not inspect the Workspace layout for preserved branches: ${errorText(error)}`)
+    return []
+  }
+  const branches = new Set<string>()
+  for (const repo of layout.repos) {
+    if (!repo.listed || !repo.isWorktree) continue
+    try {
+      const result = await git.run(
+        ['branch', '--list', `task/${feature}/*`, '--format=%(refname:short)'],
+        { cwd: repo.path, ...(signal === undefined ? {} : { signal }) },
+      )
+      for (const line of result.stdout.split(/\r?\n/u)) {
+        const branch = line.trim()
+        if (branch !== '') branches.add(branch)
+      }
+    } catch (error) {
+      warnings.push(`Could not list preserved task branches for repository ${repo.slot}: ${errorText(error)}`)
+    }
+  }
+  return [...branches].sort()
+}
+
+interface CloseoutInput {
+  workspace: string
+  feature: string
+  tasks: readonly TaskView[]
+  review?: FinalReviewRecord
+  runRecord?: WorkspaceRunRecord
+  git: GitRunner
+  signal?: AbortSignal
+  warnings?: string[]
+}
+
+async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout> {
+  const { workspace: root, feature, tasks, review, runRecord, git } = input
+  const warnings = input.warnings ?? []
+  const readiness = taskReadiness(tasks)
+  const completed = tasks.filter(task => task.execution === 'done')
+    .map(task => ({ id: task.id, title: task.title, file: task.file }))
+  const taskIds = tasks.map(task => task.id).sort()
+  const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, taskIds)
+  const preservedWorktrees = await listPreservedWorktrees(root, feature)
+  const preservedBranches = await listPreservedBranches(root, feature, git, input.signal, warnings)
+  const unresolved: string[] = []
+  for (const task of readiness.nonDone) {
+    unresolved.push(`${task.id} (${task.title}) is ${task.execution}; the overall review needs every Task done and integrated.`)
+  }
+  for (const task of readiness.notIntegrated) {
+    unresolved.push(`${task.id} is done but has no integration record.`)
+  }
+  if (review !== undefined) {
+    for (const finding of review.findings) unresolved.push(`Review finding: ${finding}`)
+    if (reviewStale) {
+      const newIds = taskIds.filter(id => !review.reviewedTaskIds.includes(id))
+      if (newIds.length > 0) {
+        unresolved.push(`Tasks added since the last overall review: ${newIds.join(', ')}.`)
+      }
+    }
+  }
+  if (runRecord !== undefined && runRecord.status === 'stopped') {
+    const taskPart = runRecord.stopTaskId === undefined ? '' : ` at ${runRecord.stopTaskId}`
+    unresolved.push(
+      `Last run stopped (${runRecord.stopReason ?? 'unknown'}${taskPart})`
+        + `${runRecord.stopMessage === undefined ? '' : `: ${runRecord.stopMessage}`}`,
+    )
+  }
+  if (warnings.length > 0) {
+    for (const warning of warnings) unresolved.push(`Warning: ${warning}`)
+  }
+
+  const nextActions: string[] = []
+  if (tasks.length === 0) {
+    nextActions.push('Create Task tickets and complete them before requesting the overall review.')
+  } else if (!readiness.allReady) {
+    nextActions.push(
+      `Finish or follow up the unfinished Tasks (${readiness.nonDone.map(task => task.id).concat(readiness.notIntegrated.map(task => task.id)).join(', ')}); `
+        + 'the overall review cannot be recorded until every Task is done and integrated.',
+    )
+    if (review !== undefined && reviewStale) {
+      nextActions.push('New Tasks exist since the last overall review; complete them and record a new review cycle.')
+    }
+  } else if (review === undefined) {
+    nextActions.push('Perform the single overall code review (main controller or read-only auxiliary reviewer) and record it with superagent_review.')
+  } else if (reviewStale) {
+    nextActions.push('Complete the new Tasks and record the next overall review cycle.')
+  } else if (review.verdict === 'findings') {
+    nextActions.push(review.findingTaskIds.length > 0
+      ? 'Follow up the new finding Tasks, complete them, and record the next overall review cycle before the final PR/merge.'
+      : 'Decide how to resolve the review findings (create Tasks or accept/decline them) before the final PR/merge.')
+  } else {
+    nextActions.push('The overall review is recorded as pass; decide the final PR and merge yourself.')
+  }
+  if (preservedWorktrees.length > 0 || preservedBranches.length > 0) {
+    nextActions.push('Decide whether to keep or manually clean the preserved worktrees and task branches.')
+  }
+  nextActions.push('Final PR/merge remains the human\'s decision; the plugin did not open a PR, push, or merge a trunk branch.')
+
+  const lines = [
+    `Closeout for feature ${feature}:`,
+    `Completed Tasks (${completed.length}): ${completed.length === 0 ? 'none' : completed.map(task => `${task.id} — ${task.title}`).join('; ')}.`,
+    unresolved.length === 0
+      ? 'Unresolved: none.'
+      : `Unresolved (${unresolved.length}):\n${unresolved.map(item => `- ${item}`).join('\n')}`,
+    `Preserved worktrees: ${preservedWorktrees.length === 0 ? 'none' : preservedWorktrees.join(', ')}.`,
+    `Preserved branches: ${preservedBranches.length === 0 ? 'none' : preservedBranches.join(', ')}.`,
+    `Next actions:\n${nextActions.map(action => `- ${action}`).join('\n')}`,
+    'Final PR/merge remains the human\'s decision; no PR was created, nothing was pushed, and no trunk branch was merged.',
+  ]
+  return {
+    message: lines.join('\n'),
+    completedTasks: completed,
+    unresolved,
+    preservedWorktrees,
+    preservedBranches,
+    nextActions,
+  }
+}
+
+function validateAuxiliaryOutput(value: unknown, defaultReviewer: string): {
+  ok: true
+  review: NormalizedReview
+} | {
+  ok: false
+  reason: string
+} {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, reason: 'the structured review must be an object.' }
+  }
+  const raw = value as Record<string, unknown>
+  try {
+    const review = normalizeReview({
+      reviewer: defaultReviewer,
+      verdict: raw.verdict,
+      summary: raw.summary,
+      findings: raw.findings,
+      findingTasks: raw.findingTasks,
+      defaultReviewer,
+    })
+    return { ok: true, review }
+  } catch (error) {
+    return { ok: false, reason: errorText(error) }
+  }
+}
+
+/**
+ * Create the overall-review operations bound to the real Host.
+ * @param ctx - real Host context providing the official subagent runtime.
+ * @param deps - shared Workspace/Task operations, Git runner, Worker policy registry.
+ * @returns review and closeout operations for the bound main Session.
+ */
+export function createFinalReviewOperations(
+  ctx: Context,
+  deps: {
+    workspace: WorkspaceOperations
+    tasks: TaskOperations
+    git: GitRunner
+    policies: WorkerPolicyRegistry
+    store?: FinalReviewStore
+    runStore?: WorkspaceRunStore
+  },
+): FinalReviewOperations {
+  const { workspace, tasks, git, policies } = deps
+  const store = deps.store ?? new FinalReviewStore()
+  const runStore = deps.runStore ?? new WorkspaceRunStore()
+  const queues = new Map<string, Promise<void>>()
+
+  function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
+    const previous = queues.get(root) ?? Promise.resolve()
+    const next = previous.then(task, task)
+    queues.set(root, next.then(() => undefined, () => undefined))
+    return next
+  }
+
+  async function locked<T>(
+    input: { agent: Agent; signal?: AbortSignal },
+    task: (root: string) => Promise<T>,
+  ): Promise<T> {
+    const root = (await workspace.requireBoundMain({
+      agent: input.agent,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })).workspace.root
+    return await runExclusive(root, async () => {
+      const current = (await workspace.requireBoundMain({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })).workspace.root
+      if (current !== root) {
+        throw new FinalReviewError(
+          'workspace-changed',
+          `The Session's bound Workspace changed from ${root} to ${current} while the review operation was waiting.`,
+        )
+      }
+      return await task(root)
+    })
+  }
+
+  async function readRunRecord(root: string, feature: string): Promise<WorkspaceRunRecord | undefined> {
+    try {
+      const state = await runStore.read()
+      return state.runs[workspaceRunStateKey(root, feature)]
+    } catch (error) {
+      ctx.logger.warn('superagent: reading run state for closeout failed: %o', error)
+      return undefined
+    }
+  }
+
+  async function statusFor(
+    root: string,
+    feature: string,
+    listedTasks: readonly TaskView[],
+    review: FinalReviewRecord | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<FinalReviewStatusResult> {
+    const readiness = taskReadiness(listedTasks)
+    const taskIds = listedTasks.map(task => task.id).sort()
+    const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, taskIds)
+    const reviewable = readiness.allReady && (review === undefined || reviewStale)
+    const runRecord = await readRunRecord(root, feature)
+    const closeout = await buildCloseout({
+      workspace: root,
+      feature,
+      tasks: listedTasks,
+      ...(review === undefined ? {} : { review }),
+      ...(runRecord === undefined ? {} : { runRecord }),
+      git,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    return {
+      workspace: root,
+      feature,
+      allDone: readiness.allReady,
+      reviewable,
+      reviewStale,
+      tasks: listedTasks.map(taskSummary),
+      ...(review === undefined ? {} : { review: reviewSummary(review) }),
+      closeout,
+      message: closeout.message,
+    }
+  }
+
+  async function recordInternal(
+    root: string,
+    agent: Agent,
+    feature: string,
+    reviewInput: NormalizedReview,
+    options: {
+      reviewerKind: FinalReviewerKind
+      reviewerSessionId?: string
+      signal?: AbortSignal
+    },
+  ): Promise<FinalReviewRecordResult> {
+    const listed = await tasks.list({
+      agent,
+      feature,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    const tasksNow = listed.tasks
+    const taskIds = tasksNow.map(task => task.id).sort()
+    const readiness = taskReadiness(tasksNow)
+    const state = await store.read()
+    const key = finalReviewStateKey(root, feature)
+    const existing = state.reviews[key]
+    const fingerprint = requestFingerprint(reviewInput)
+    const newIds = existing === undefined
+      ? []
+      : taskIds.filter(id => !existing.reviewedTaskIds.includes(id))
+    const newIdsAllFinding = existing !== undefined
+      && newIds.every(id => existing.findingTaskIds.includes(id))
+
+    if (existing !== undefined) {
+      const sameInput = existing.requestFingerprint === fingerprint
+      const idempotent = sameInput
+        && (newIds.length === 0 || (newIdsAllFinding && !readiness.allReady))
+      if (idempotent) {
+        const status = await statusFor(root, feature, tasksNow, existing, options.signal)
+        return {
+          ...status,
+          alreadyRecorded: true,
+          changed: false,
+          createdTaskIds: [...existing.findingTaskIds],
+          message: `Review cycle ${existing.cycle} for feature ${feature} is already recorded. Re-entry changed nothing.\n\n${status.closeout.message}`,
+        }
+      }
+      if (!sameInput && newIds.length === 0) {
+        throw new FinalReviewError(
+          'review-already-recorded',
+          `Feature ${feature} already has the overall review cycle ${existing.cycle} for this completed Task set; `
+            + 'the overall review is recorded only once per Task set. A new Task is required before another review.',
+          { feature, cycle: existing.cycle, reviewer: existing.reviewer },
+        )
+      }
+    }
+
+    requireReviewReady(tasksNow, feature, readiness)
+
+    const reviewedTaskIds = [...taskIds]
+    const cycle = existing === undefined ? 1 : existing.cycle + 1
+    const recordedAt = new Date().toISOString()
+    const relativePath = reviewFileRelativePath(feature, reviewInput.reviewer, reviewInput.pr)
+    const created = await createFindingTasks(root, feature, cycle, reviewInput.findingTasks)
+    const findingTaskIds = created.map(task => task.id)
+    const lastTask = lastCompletedTask(tasksNow)
+    if (lastTask === undefined) {
+      throw new FinalReviewError('no-tasks', `Feature ${feature} has no completed Task to reference the review from.`)
+    }
+    const reference = `review:${relativePath}`
+    const appended = await tasks.appendReport({
+      agent,
+      feature,
+      task: lastTask.id,
+      status: 'done',
+      worker: 'none',
+      summary: `Overall code review recorded (cycle ${cycle}, ${reviewInput.verdict}, reviewer ${reviewInput.reviewer}): ${oneLine(reviewInput.summary)}`,
+      reference,
+      artifacts: [relativePath, ...findingTaskIds],
+      continuation: 'Final PR/merge remains the human decision; no PR, push, or trunk merge was done.',
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    const record: FinalReviewRecord = {
+      workspace: root,
+      feature,
+      reviewer: reviewInput.reviewer,
+      reviewerKind: options.reviewerKind,
+      verdict: reviewInput.verdict,
+      summary: reviewInput.summary,
+      findings: [...reviewInput.findings],
+      findingTaskIds,
+      reviewedTaskIds,
+      cycle,
+      recordedAt,
+      file: relativePath,
+      referenceTaskId: lastTask.id,
+      ...(appended.execution === undefined ? {} : { referenceExecution: appended.execution }),
+      requestFingerprint: fingerprint,
+      ...(options.reviewerSessionId === undefined ? {} : { reviewerSessionId: options.reviewerSessionId }),
+      ...(reviewInput.pr === undefined ? {} : { pr: reviewInput.pr }),
+    }
+    const section = reviewSection({
+      feature,
+      reviewer: record.reviewer,
+      reviewerKind: record.reviewerKind,
+      verdict: record.verdict,
+      summary: record.summary,
+      findings: record.findings,
+      findingTaskIds: record.findingTaskIds,
+      reviewedTaskIds: record.reviewedTaskIds,
+      cycle: record.cycle,
+      recordedAt: record.recordedAt,
+      ...(record.reviewerSessionId === undefined ? {} : { reviewerSessionId: record.reviewerSessionId }),
+    })
+    await appendReviewFile(root, relativePath, feature, record.reviewer, cycle, section)
+    await store.run(async (current) => {
+      current.reviews[key] = record
+    })
+    const refreshed = await tasks.list({
+      agent,
+      feature,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    const status = await statusFor(root, feature, refreshed.tasks, record, options.signal)
+    const prefix = `Recorded overall review cycle ${cycle} for feature ${feature} (${record.verdict}, reviewer ${record.reviewer}) in ${relativePath}. `
+      + `Referenced from Task ${lastTask.id}.`
+    return {
+      ...status,
+      alreadyRecorded: false,
+      changed: true,
+      createdTaskIds: findingTaskIds,
+      message: `${prefix}\n\n${status.closeout.message}`,
+    }
+  }
+
+  function auxiliaryPrompt(
+    root: string,
+    feature: string,
+    tasksNow: readonly TaskView[],
+    focus: string | undefined,
+  ): string {
+    const lines = [
+      '# Read-only auxiliary review',
+      '',
+      `You are the read-only auxiliary reviewer for feature "${feature}" of Superagent Workbench Workspace "${root}".`,
+      'You have no Task ticket and you are not a formal Worker. You must not modify any file, Task ticket, Context record, or implementation.',
+      'Only read-only tools are available. Do not request, create, push, or merge a PR, and never merge a trunk branch.',
+      'Perform the single overall code review on both axes:',
+      '- Standards: the repository coding standards and the Workspace documentation conventions.',
+      '- Spec: read the feature spec as the contract and check every completed Task against it.',
+      '',
+      `Spec contract: .scratch/${feature}/spec.md`,
+      'Workspace review convention: docs/agents/review.md',
+      `Feature Task list (all done and integrated):`,
+      ...tasksNow.map(task => `- ${task.id} — ${task.title} (${task.file})`),
+      '',
+      focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
+      'Return only the structured result with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts.',
+      'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
+    ]
+    return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')
+  }
+
+  return {
+    async status(input) {
+      const feature = normalizeFeature(input.feature)
+      return await locked(input, async (root) => {
+        const listed = await tasks.list({
+          agent: input.agent,
+          feature,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const state = await store.read()
+        const review = state.reviews[finalReviewStateKey(root, feature)]
+        return await statusFor(root, feature, listed.tasks, review, input.signal)
+      })
+    },
+
+    async record(input) {
+      const feature = normalizeFeature(input.feature)
+      const review = normalizeReview({
+        reviewer: input.reviewer,
+        verdict: input.verdict,
+        summary: input.summary,
+        findings: input.findings,
+        findingTasks: input.findingTasks,
+        pr: input.pr,
+        defaultReviewer: 'main-controller',
+      })
+      return await locked(input, async (root) => {
+        return await recordInternal(root, input.agent, feature, review, {
+          reviewerKind: 'main-controller',
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      })
+    },
+
+    async auxiliary(input) {
+      const feature = normalizeFeature(input.feature)
+      const reviewer = normalizeSafeToken(
+        typeof input.reviewer === 'string' ? input.reviewer : '',
+        'auxiliary-review',
+        'reviewer',
+        'invalid-reviewer',
+      )
+      const pr = input.pr === undefined || input.pr === ''
+        ? undefined
+        : normalizeSafeToken(String(input.pr), '', 'pr', 'invalid-pr')
+      const focus = typeof input.focus === 'string' ? input.focus.trim() : undefined
+      return await locked(input, async (root) => {
+        const listed = await tasks.list({
+          agent: input.agent,
+          feature,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const tasksNow = listed.tasks
+        const taskIds = tasksNow.map(task => task.id).sort()
+        const readiness = taskReadiness(tasksNow)
+        const state = await store.read()
+        const key = finalReviewStateKey(root, feature)
+        const existing = state.reviews[key]
+        if (existing !== undefined) {
+          const newIds = taskIds.filter(id => !existing.reviewedTaskIds.includes(id))
+          const newIdsAllFinding = newIds.every(id => existing.findingTaskIds.includes(id))
+          if (existing.reviewerKind === 'auxiliary-read-only' && existing.reviewer === reviewer) {
+            if (newIds.length === 0 || (newIdsAllFinding && !readiness.allReady)) {
+              const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+              return {
+                ...status,
+                alreadyRecorded: true,
+                changed: false,
+                createdTaskIds: [...existing.findingTaskIds],
+                outcome: 'already-recorded',
+                ...(existing.reviewerSessionId === undefined
+                  ? {}
+                  : { reviewerSessionId: existing.reviewerSessionId }),
+                message: `Auxiliary review cycle ${existing.cycle} is already recorded for feature ${feature}; no second reviewer was started.\n\n${status.closeout.message}`,
+              }
+            }
+          } else if (newIds.length === 0) {
+            throw new FinalReviewError(
+              'review-already-recorded',
+              `Feature ${feature} already has the overall review cycle ${existing.cycle} for this completed Task set; `
+                + 'the overall review is recorded only once per Task set. A new Task is required before another review.',
+              { feature, cycle: existing.cycle, reviewer: existing.reviewer },
+            )
+          }
+        }
+        requireReviewReady(tasksNow, feature, readiness)
+
+        const reviewerSessionId = String(SessionId(randomUUID()))
+        const prompt = auxiliaryPrompt(root, feature, tasksNow, focus)
+        policies.registerReadOnlyReviewer(reviewerSessionId, REVIEWER_READ_ONLY_TOOLS)
+        const signal = input.signal ?? new AbortController().signal
+        let activation
+        try {
+          activation = await ctx.subagents.startActivation({
+            provider: 'spawn',
+            label: `superagent final review ${feature}`,
+            childId: SessionId(reviewerSessionId),
+            parent: input.agent,
+            signal,
+            cwd: root,
+            prompt: [{ type: 'text', text: prompt }] as ContentBlock[],
+            outputSchema: AUXILIARY_REVIEW_JSON_SCHEMA,
+            delivery: 'caller',
+          })
+        } catch (error) {
+          policies.discardReadOnlyReviewer(reviewerSessionId)
+          const reason = errorText(error)
+          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          return {
+            ...status,
+            alreadyRecorded: false,
+            changed: false,
+            createdTaskIds: [],
+            outcome: 'launch-failed' as const,
+            reviewerSessionId,
+            message: `The read-only auxiliary reviewer could not be launched: ${reason}. No overall review was recorded.\n\n${status.closeout.message}`,
+          }
+        }
+
+        let result
+        try {
+          result = await activation.result
+        } catch (error) {
+          const reason = errorText(error)
+          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          return {
+            ...status,
+            alreadyRecorded: false,
+            changed: false,
+            createdTaskIds: [],
+            outcome: 'invalid-report' as const,
+            reviewerSessionId,
+            message: `The read-only auxiliary reviewer ended without a valid structured review (${reason}). No overall review was recorded.\n\n${status.closeout.message}`,
+          }
+        }
+        if (result.stopReason !== 'completed') {
+          const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
+            ? ''
+            : `: ${result.diagnostic}`
+          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          return {
+            ...status,
+            alreadyRecorded: false,
+            changed: false,
+            createdTaskIds: [],
+            outcome: 'invalid-report' as const,
+            reviewerSessionId,
+            message: `The read-only auxiliary reviewer stopped with reason ${String(result.stopReason)}${diagnostic}. No overall review was recorded.\n\n${status.closeout.message}`,
+          }
+        }
+        const validated = validateAuxiliaryOutput(result.structured, reviewer)
+        if (!validated.ok) {
+          const status = await statusFor(root, feature, tasksNow, existing, input.signal)
+          return {
+            ...status,
+            alreadyRecorded: false,
+            changed: false,
+            createdTaskIds: [],
+            outcome: 'invalid-report' as const,
+            reviewerSessionId,
+            message: `The read-only auxiliary reviewer returned an invalid structured review (${validated.reason}). Nothing was recorded; the main controller must review or re-dispatch.\n\n${status.closeout.message}`,
+          }
+        }
+        const recorded = await recordInternal(root, input.agent, feature, validated.review, {
+          reviewerKind: 'auxiliary-read-only',
+          reviewerSessionId,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        return {
+          ...recorded,
+          outcome: recorded.alreadyRecorded ? 'already-recorded' as const : 'recorded' as const,
+          reviewerSessionId,
+          message: `Auxiliary reviewer ${reviewer} completed the overall review.\n\n${recorded.message}`,
+        }
+      })
+    },
+  }
+}

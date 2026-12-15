@@ -18,6 +18,14 @@ import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
 /** Plugin skill ids that must never be available to Workers. */
 export const PLUGIN_SKILL_IDS = ['workspace-init', 'workspace-run'] as const
 
+/**
+ * Tools a read-only auxiliary reviewer may call. The reviewer has no Task
+ * ticket and is never a formal Worker; it may only read the Workspace and
+ * return a structured result. Writes, shell, subagents, skills, and every
+ * plugin tool stay hidden and guarded.
+ */
+export const REVIEWER_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
+
 const PLUGIN_SKILL_SET = new Set<string>(PLUGIN_SKILL_IDS)
 
 /**
@@ -41,6 +49,14 @@ export interface WorkerPolicyRegistry {
   registerRootWorker(workerId: string, policy: WorkerToolPolicy): void
   /** Drop a reserved policy when launch fails before the Worker is published. */
   discardWorker(workerId: string): void
+  /**
+   * Reserve a read-only auxiliary reviewer policy for the pre-minted Session
+   * id. The reviewer is not a Worker and gets no Task ticket; it is limited to
+   * the read-only tool allowlist plus `structured_output`.
+   */
+  registerReadOnlyReviewer(reviewerId: string, allowedTools: readonly string[]): void
+  /** Drop a reserved reviewer policy when launch fails before publication. */
+  discardReadOnlyReviewer(reviewerId: string): void
 }
 
 const WORKER_SKILL_SHADOW_CONTENT = 'This Superagent plugin skill is not available to Worker subagents.'
@@ -59,6 +75,8 @@ function requestedSkillName(args: unknown): string | undefined {
 export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   const policies = new Map<string, WorkerToolPolicy>()
   const pendingRoots = new Map<string, WorkerToolPolicy>()
+  const pendingReviewers = new Map<string, WorkerToolPolicy>()
+  const reviewerAgents = new Set<string>()
   const restrictions = new Map<string, () => void>()
   const skillShadows = new Map<string, (() => void)[]>()
   const shadowNames = new Map<string, Set<string>>()
@@ -87,6 +105,8 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     shadowNames.delete(agentId)
     policies.delete(agentId)
     pendingRoots.delete(agentId)
+    pendingReviewers.delete(agentId)
+    reviewerAgents.delete(agentId)
   }
 
   async function applySkillShadows(
@@ -178,8 +198,13 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   async function handleAgentCreated(agent: Agent): Promise<void> {
     const agentId = String(agent.id)
     const isSubagent = agent.session.header.origin === 'subagent'
-    let policy = pendingRoots.get(agentId)
-    if (policy !== undefined) {
+    const reviewer = pendingReviewers.get(agentId)
+    let policy = reviewer ?? pendingRoots.get(agentId)
+    if (reviewer !== undefined) {
+      pendingReviewers.delete(agentId)
+      policies.set(agentId, reviewer)
+      reviewerAgents.add(agentId)
+    } else if (policy !== undefined) {
       pendingRoots.delete(agentId)
       policies.set(agentId, policy)
     } else if (isSubagent) {
@@ -189,6 +214,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
         if (inherited !== undefined) {
           policy = inherited
           policies.set(agentId, inherited)
+          if (reviewerAgents.has(String(parent))) reviewerAgents.add(agentId)
         }
       }
     }
@@ -222,10 +248,16 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     const agent = exec.agent
     if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
     if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
+    const reviewer = reviewerAgents.has(String(agent.id))
     if (exec.name.startsWith('superagent_')) {
       return {
-        reason: `Superagent plugin tool ${JSON.stringify(exec.name)} is unavailable to Worker subagents.`,
-        info: { name: 'SuperagentError', code: 'WORKER_PLUGIN_TOOL_FORBIDDEN' },
+        reason: reviewer
+          ? `Superagent plugin tool ${JSON.stringify(exec.name)} is unavailable to a read-only auxiliary reviewer.`
+          : `Superagent plugin tool ${JSON.stringify(exec.name)} is unavailable to Worker subagents.`,
+        info: {
+          name: 'SuperagentError',
+          code: reviewer ? 'REVIEWER_PLUGIN_TOOL_FORBIDDEN' : 'WORKER_PLUGIN_TOOL_FORBIDDEN',
+        },
       }
     }
     const policy = policies.get(String(agent.id))
@@ -233,27 +265,48 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       const requested = requestedSkillName(exec.arguments)
       if (requested !== undefined && isPluginSkillId(requested)) {
         return {
-          reason: `Plugin skill ${JSON.stringify(requested)} is unavailable to Worker subagents.`,
-          info: { name: 'SuperagentError', code: 'WORKER_PLUGIN_SKILL_FORBIDDEN' },
+          reason: reviewer
+            ? `Plugin skill ${JSON.stringify(requested)} is unavailable to a read-only auxiliary reviewer.`
+            : `Plugin skill ${JSON.stringify(requested)} is unavailable to Worker subagents.`,
+          info: {
+            name: 'SuperagentError',
+            code: reviewer ? 'REVIEWER_PLUGIN_SKILL_FORBIDDEN' : 'WORKER_PLUGIN_SKILL_FORBIDDEN',
+          },
         }
       }
       if (policy !== undefined && requested !== undefined && !policy.allowedSkills.has(requested)) {
         return {
-          reason: `Skill ${JSON.stringify(requested)} is not assigned to the current Task Packet.`,
-          info: { name: 'SuperagentError', code: 'WORKER_SKILL_NOT_ALLOWED' },
+          reason: reviewer
+            ? `Skill ${JSON.stringify(requested)} is not available to the read-only auxiliary reviewer.`
+            : `Skill ${JSON.stringify(requested)} is not assigned to the current Task Packet.`,
+          info: {
+            name: 'SuperagentError',
+            code: reviewer ? 'REVIEWER_SKILL_NOT_ALLOWED' : 'WORKER_SKILL_NOT_ALLOWED',
+          },
         }
       }
     }
     if (policy === undefined) return undefined
     if (policy.allowedTools.has(exec.name)) return undefined
     return {
-      reason: `Tool ${JSON.stringify(exec.name)} is not assigned to the current Task Packet.`,
-      info: { name: 'SuperagentError', code: 'WORKER_TOOL_NOT_ALLOWED' },
+      reason: reviewer
+        ? `Tool ${JSON.stringify(exec.name)} is not available to the read-only auxiliary reviewer.`
+        : `Tool ${JSON.stringify(exec.name)} is not assigned to the current Task Packet.`,
+      info: {
+        name: 'SuperagentError',
+        code: reviewer ? 'REVIEWER_TOOL_NOT_ALLOWED' : 'WORKER_TOOL_NOT_ALLOWED',
+      },
     }
   })
 
   ctx.effect(() => () => {
-    for (const agentId of [...policies.keys(), ...pendingRoots.keys(), ...restrictions.keys(), ...skillShadows.keys()]) {
+    for (const agentId of [
+      ...policies.keys(),
+      ...pendingRoots.keys(),
+      ...pendingReviewers.keys(),
+      ...restrictions.keys(),
+      ...skillShadows.keys(),
+    ]) {
       cleanupAgent(agentId)
     }
   }, 'superagent: worker policy scopes')
@@ -264,6 +317,15 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     },
     discardWorker(workerId) {
       cleanupAgent(workerId)
+    },
+    registerReadOnlyReviewer(reviewerId, allowedTools) {
+      pendingReviewers.set(reviewerId, {
+        allowedTools: new Set(allowedTools),
+        allowedSkills: new Set(),
+      })
+    },
+    discardReadOnlyReviewer(reviewerId) {
+      cleanupAgent(reviewerId)
     },
   }
 }

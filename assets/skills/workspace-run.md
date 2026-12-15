@@ -41,9 +41,25 @@ yourself.
    wait for the human. Do not start another run without a new explicit
    `/workspace-run` invocation. Never claim a Task is done unless the Host
    integrated and recorded it as done.
-6. Keep the authorization boundary. The run does not change scope, acceptance
+6. Close out the run. Call `superagent_review` with
+   `{"action": "status", "feature": "<feature>"}` and report its human-readable
+   closeout to the human: completed Tasks, unresolved items, preserved
+   worktrees/branches, and the next actions that need a human. If every Task is
+   done and integrated, perform the single overall code review exactly once:
+   either review the Task set yourself and call `superagent_review` with
+   `{"action": "record", "feature": "<feature>", "verdict": "pass" | "findings",
+   "summary": "...", "findings": [...]}` (optionally with `findingTasks` to
+   create new Task tickets for findings), or call `superagent_review` with
+   `{"action": "auxiliary", "feature": "<feature>"}` to dispatch the official
+   read-only auxiliary reviewer. Never claim a pass while findings exist, never
+   create a Review Task, and do not record the review before every Task is done
+   and integrated. New Tasks reopen the review; report them instead of claiming
+   the feature is all done. Preserve review history in the Workspace review
+   file and do not duplicate a recorded cycle. Final PR/merge remains with the
+   human; do not open a PR, push, or merge a trunk branch.
+7. Keep the authorization boundary. The run does not change scope, acceptance
    criteria, or permissions to get past a stop, and it does not mark Context
    records as human-confirmed. It does not open a PR, push, merge a trunk
-   branch, or publish; final review and the final PR/merge stay with the human
-   and later tickets. To inspect state without starting work, call
+   branch, or publish; the final PR/merge stays with the human. To inspect state
+   without starting work, call
    `superagent_run` with `{"action": "status"}`.
