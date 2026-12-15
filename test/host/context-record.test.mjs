@@ -355,6 +355,39 @@ test('only the bound main Session may append; other Sessions and non-Workspace S
   assert.match(await readFile(ledgerPath, 'utf8'), /ctx-2026-12-15-012/)
 })
 
+test('an agent-inferred record cannot supersede a confirmed decision, while a human-confirmed one can', async () => {
+  const { agent, root } = await createBoundWorkspace('context-supersede-authority')
+  const ledgerPath = join(root, 'docs', 'notes', 'context.md')
+  const confirmed = await callTool(ctx, agent, CONTEXT_TOOL, record({
+    id: 'ctx-2026-12-15-001',
+    statement: 'A confirmed decision that stays authoritative.',
+  }))
+  assert.equal(confirmed.isError, false, confirmed.text)
+  const before = await readFile(ledgerPath, 'utf8')
+
+  const rejected = await callTool(ctx, agent, CONTEXT_TOOL, record({
+    id: 'ctx-2026-12-15-002',
+    author: 'agent',
+    origin: 'agent-inferred',
+    status: 'pending',
+    statement: 'An inferred question that must not remove the confirmed decision.',
+    supersedes: ['ctx-2026-12-15-001'],
+  }))
+  assert.equal(rejected.isError, true)
+  assert.match(rejected.text, /confirmed.*cannot be superseded|only a human-confirmed record/i)
+  assert.equal(await readFile(ledgerPath, 'utf8'), before)
+  assert.doesNotMatch(before, /- \*\*Status\*\*: superseded/)
+
+  const replaced = await callTool(ctx, agent, CONTEXT_TOOL, record({
+    id: 'ctx-2026-12-15-003',
+    statement: 'A human-confirmed replacement decision.',
+    supersedes: ['ctx-2026-12-15-001'],
+  }))
+  assert.equal(replaced.isError, false, replaced.text)
+  const ledger = await readFile(ledgerPath, 'utf8')
+  assert.match(ledger, /- \*\*Superseded by\*\*: ctx-2026-12-15-003/)
+})
+
 test('Workers do not see the context write tool and cannot append', async () => {
   const { agent: main, root } = await createBoundWorkspace('context-worker')
   const ledgerPath = join(root, 'docs', 'notes', 'context.md')

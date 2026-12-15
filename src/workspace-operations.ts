@@ -104,6 +104,11 @@ export interface WorkspaceOperations {
    * whose root is its current working directory. Workers are always rejected.
    */
   requireBoundMain(input: { agent: Agent; signal?: AbortSignal }): Promise<WorkspaceResult>
+  /**
+   * Observe successful Workspace binding changes (create and enter) after the
+   * binding is durable. The returned function removes the listener.
+   */
+  onBound(listener: (agent: Agent) => void | Promise<void>): () => void
 }
 
 function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
@@ -126,6 +131,17 @@ function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
  * @returns shared Workspace operations.
  */
 export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): WorkspaceOperations {
+  const boundListeners = new Set<(agent: Agent) => void | Promise<void>>()
+
+  async function notifyBound(agent: Agent): Promise<void> {
+    for (const listener of [...boundListeners]) {
+      try {
+        await listener(agent)
+      } catch (error) {
+        ctx.logger.warn('superagent: Workspace bound listener failed: %o', error)
+      }
+    }
+  }
 
   function assertNormalSession(agent: Agent): void {
     if (agent.session.header.origin === 'subagent') {
@@ -237,7 +253,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         }
       }
       const root = await realpath(target)
-      return await store.run(async (state) => {
+      const result = await store.run(async (state) => {
         if (state.workspaces[root] !== undefined) {
           throw new WorkspaceOperationError('workspace-exists', `Workspace is already known to this plugin: ${root}`)
         }
@@ -257,6 +273,8 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         }
         return { workspace: summarize(ctx, state.workspaces[root]) }
       })
+      await notifyBound(agent)
+      return result
     },
 
     async enter(input) {
@@ -272,7 +290,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         )
       }
       const sessionId = String(agent.session.header.id)
-      return await store.run(async (state) => {
+      const result = await store.run(async (state) => {
         const existing = state.workspaces[root]
         const currentMain = existing?.mainSessionId
         if (currentMain !== undefined && currentMain !== sessionId && input.takeover !== true) {
@@ -305,6 +323,8 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         state.workspaces[root] = record
         return { workspace: summarize(ctx, record) }
       })
+      await notifyBound(agent)
+      return result
     },
 
     async release(input) {
@@ -369,6 +389,13 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         )
       }
       return { workspace: summarize(ctx, record) }
+    },
+
+    onBound(listener) {
+      boundListeners.add(listener)
+      return () => {
+        boundListeners.delete(listener)
+      }
     },
   }
 }

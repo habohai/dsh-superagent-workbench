@@ -76,6 +76,15 @@ export class ContextLedger {
             `Context record ${JSON.stringify(supersededId)} is already superseded by ${by} and cannot be superseded again.`,
           )
         }
+        // Product decision (T04): an agent-inferred record may not remove a
+        // confirmed decision from authority. Only a human-confirmed record may
+        // supersede a confirmed record, so inferred pending questions can never
+        // displace human-confirmed decisions in the brief or ledger authority.
+        if (record.origin === 'agent-inferred' && target.record.status === 'confirmed') {
+          throw new Error(
+            `Context record ${JSON.stringify(supersededId)} is confirmed and cannot be superseded by agent-inferred record ${JSON.stringify(record.id)}; only a human-confirmed record may supersede a confirmed decision.`,
+          )
+        }
       }
       let updated = existing
       for (const supersededId of record.supersedes) {

@@ -3,9 +3,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ContextOperations } from './context-operations.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const CONTEXT_TOOL_NAME = 'superagent_context'
@@ -48,7 +48,7 @@ const CONTEXT_RESULT_SCHEMA = {
 export function registerContextTools(ctx: Context, operations: ContextOperations): void {
   ctx.tools.register(defineTool({
     name: CONTEXT_TOOL_NAME,
-    description: 'Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Only the bound main Session may write. Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed.',
+    description: 'Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Only the bound main Session may write. Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed and cannot supersede a confirmed record.',
     isConcurrencySafe: () => true,
     parameters: {
       id: {
@@ -142,41 +142,9 @@ export function registerContextTools(ctx: Context, operations: ContextOperations
     },
   }))
 
-  const workerMasks = new Map<string, () => void>()
-  const hideFromWorker = (agent: Agent) => {
-    if (agent.session.header.origin !== 'subagent') return
-    if (workerMasks.has(agent.id)) return
-    workerMasks.set(agent.id, agent.ctx.tools.restrict({ deny: [CONTEXT_TOOL_NAME] }))
-  }
-
-  // Hide the tool from Workers that were already alive when the plugin
-  // activated, as well as every Worker created afterwards.
-  for (const agent of ctx.agents.list()) hideFromWorker(agent)
-
-  ctx.on('agent/created', ({ agent }) => {
-    hideFromWorker(agent)
-    return undefined
-  }, { global: true })
-
-  ctx.on('agent/disposed', ({ agent }) => {
-    const release = workerMasks.get(agent.id)
-    if (release === undefined) return
-    workerMasks.delete(agent.id)
-    release()
-  }, { global: true })
-
-  ctx.effect(() => () => {
-    for (const release of workerMasks.values()) release()
-    workerMasks.clear()
-  }, 'superagent: context tool visibility')
-
-  ctx.tools.guard(exec => {
-    if (exec.name !== CONTEXT_TOOL_NAME) return undefined
-    const agent = exec.agent
-    if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
-    return {
-      reason: 'Worker (subagent-origin) Sessions cannot use superagent_context; only the bound main Session can write context records.',
-      info: { name: 'SuperagentError', code: 'WORKER_CONTEXT_FORBIDDEN' },
-    }
+  guardToolFromWorkers(ctx, {
+    toolName: CONTEXT_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_context; only the bound main Session can write context records.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_CONTEXT_FORBIDDEN' },
   })
 }
