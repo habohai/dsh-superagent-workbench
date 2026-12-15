@@ -29,6 +29,9 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import { registerWorkspaceInitSkill } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
+import { createWorkerOperations } from './worker-operations.js'
+import { createWorkerPolicyRegistry } from './worker-policy.js'
+import { registerWorkerTools } from './worker-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -52,6 +55,20 @@ export {
 } from './initialization-record.js'
 export type { InitializationRecordInput } from './initialization-record.js'
 export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
+export { WORKER_TOOL_NAME } from './worker-tools.js'
+export {
+  WORKER_REPORT_FIELDS,
+  validateWorkerReport,
+} from './worker-report.js'
+export type { WorkerReport } from './worker-report.js'
+export {
+  createWorkerOperations,
+} from './worker-operations.js'
+export type {
+  WorkerDispatchOutcome,
+  WorkerDispatchResult,
+  WorkerOperations,
+} from './worker-operations.js'
 export {
   TASK_PACKET_REPORT_FIELDS,
   TASK_PACKET_REPORT_TOOL,
@@ -82,11 +99,12 @@ export const name = 'superagent-workbench'
 export const inject = [
   'agents',
   'commands',
-  'tools',
+  'sessionController',
   'skills',
+  'subagents',
+  'tools',
   'tokenMeter',
   'userQuestions',
-  'sessionController',
   'workspaceRegistry',
   'workingDirectory',
 ] as const
@@ -130,4 +148,11 @@ export function apply(ctx: Context, config: Config): void {
     worktrees: worktreeOperations,
   })
   registerTaskPacketTools(ctx, taskPacketOperations)
+  const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const workerOperations = createWorkerOperations(ctx, {
+    tasks: taskOperations,
+    taskPackets: taskPacketOperations,
+    policies: workerPolicies,
+  })
+  registerWorkerTools(ctx, workerOperations)
 }

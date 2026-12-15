@@ -7,6 +7,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { TaskPacketOperations } from './task-packet-operations.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const TASK_PACKET_TOOL_NAME = 'superagent_task_packet'
@@ -224,6 +225,60 @@ const TASK_PACKET_RESULT_SCHEMA = {
 } as const
 
 /**
+ * Model-facing Task Packet input parameters, shared by the validation tool and
+ * the Worker dispatch tool so both validate the same five-block input instead
+ * of maintaining two drifting schemas.
+ */
+export const TASK_PACKET_INPUT_PARAMETERS = {
+  feature: {
+    type: 'string',
+    required: true,
+    description: 'Feature directory name under .scratch/ whose issues/ tickets define the Task.',
+  },
+  task: {
+    type: 'string',
+    required: true,
+    description: 'Feature-qualified task id <feature>/<NN> (or <NN> within the feature).',
+  },
+  goal: {
+    type: 'string',
+    required: true,
+    description: 'One-sentence task goal for the Worker.',
+  },
+  acceptance: {
+    type: 'array',
+    required: true,
+    items: { type: 'string' },
+    description: 'Non-empty acceptance criteria for this execution.',
+  },
+  nonGoals: {
+    type: 'array',
+    required: true,
+    items: { type: 'string' },
+    description: 'Non-empty explicit non-goals that bound the task.',
+  },
+  readOnly: {
+    type: 'boolean',
+    description: 'Explicitly mark a read-only Task with no write repositories or task worktrees.',
+  },
+  repos: {
+    type: 'array',
+    required: true,
+    items: RESOURCE_INPUT_SCHEMA,
+    description: 'Assigned repositories. A write Task requires at least one; a read-only Task may list read-only repositories.',
+  },
+  facts: {
+    type: 'array',
+    items: FACT_INPUT_SCHEMA,
+    description: 'Confirmed human-origin context record references (id, optional matching excerpt).',
+  },
+  permissions: {
+    ...PERMISSIONS_INPUT_SCHEMA,
+    required: true,
+  },
+} as const
+
+/**
  * Register the plugin's Task Packet validation tool.
  * @param ctx - real DSH Host context.
  * @param operations - shared Task Packet operations.
@@ -232,54 +287,7 @@ export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOper
   ctx.tools.register(defineTool({
     name: TASK_PACKET_TOOL_NAME,
     description: 'Validate and build a transient Task Packet for a Superagent Task. The five fixed blocks are task contract, per-repository resources, confirmed human-origin context facts, permissions/tools, and the Report delivery contract. Only the main Session bound to the Workspace may call this tool; Worker/subagent and non-main Sessions are rejected. A Task Packet is not persisted: the Worker Session log is the actual input record. This tool never creates task worktrees, expands resources, changes task state, or starts a Worker.',
-    parameters: {
-      feature: {
-        type: 'string',
-        required: true,
-        description: 'Feature directory name under .scratch/ whose issues/ tickets define the Task.',
-      },
-      task: {
-        type: 'string',
-        required: true,
-        description: 'Feature-qualified task id <feature>/<NN> (or <NN> within the feature).',
-      },
-      goal: {
-        type: 'string',
-        required: true,
-        description: 'One-sentence task goal for the Worker.',
-      },
-      acceptance: {
-        type: 'array',
-        required: true,
-        items: { type: 'string' },
-        description: 'Non-empty acceptance criteria for this execution.',
-      },
-      nonGoals: {
-        type: 'array',
-        required: true,
-        items: { type: 'string' },
-        description: 'Non-empty explicit non-goals that bound the task.',
-      },
-      readOnly: {
-        type: 'boolean',
-        description: 'Explicitly mark a read-only Task with no write repositories or task worktrees.',
-      },
-      repos: {
-        type: 'array',
-        required: true,
-        items: RESOURCE_INPUT_SCHEMA,
-        description: 'Assigned repositories. A write Task requires at least one; a read-only Task may list read-only repositories.',
-      },
-      facts: {
-        type: 'array',
-        items: FACT_INPUT_SCHEMA,
-        description: 'Confirmed human-origin context record references (id, optional matching excerpt).',
-      },
-      permissions: {
-        ...PERMISSIONS_INPUT_SCHEMA,
-        required: true,
-      },
-    },
+    parameters: TASK_PACKET_INPUT_PARAMETERS,
     output: {
       schema: TASK_PACKET_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
@@ -308,4 +316,10 @@ export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOper
       }
     },
   }))
+
+  guardToolFromWorkers(ctx, {
+    toolName: TASK_PACKET_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_task_packet; Task Packets are validated and dispatched by the main Session.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_TASK_PACKET_FORBIDDEN' },
+  })
 }

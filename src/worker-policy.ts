@@ -1,0 +1,269 @@
+/**
+ * Worker tool/skill policy enforcement.
+ *
+ * A formal Worker is a fresh subagent-origin Agent. Its own scope gets the
+ * Task Packet allowlist through `tools.restrict`/`guard`; auxiliary subagents
+ * it starts do not inherit that scope restriction automatically, so the guard
+ * and mask are also applied to every tracked descendant by Session lineage.
+ * Plugin Task/Context/init/orchestration tools and skills are denied for every
+ * subagent-origin Agent, tracked or not.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SkillRegistry } from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
+
+/** Plugin skill ids that must never be available to Workers. */
+export const PLUGIN_SKILL_IDS = ['workspace-init', 'workspace-run'] as const
+
+const PLUGIN_SKILL_SET = new Set<string>(PLUGIN_SKILL_IDS)
+
+/**
+ * Whether a skill id belongs to a Superagent plugin orchestration/init skill.
+ * @param name - skill id to check.
+ * @returns true for plugin-owned skills denied to Workers.
+ */
+export function isPluginSkillId(name: string): boolean {
+  return PLUGIN_SKILL_SET.has(name)
+}
+
+/** The Task Packet tool/skill allowlist assigned to one Worker tree. */
+export interface WorkerToolPolicy {
+  readonly allowedTools: ReadonlySet<string>
+  readonly allowedSkills: ReadonlySet<string>
+}
+
+/** Operation surface used by Worker dispatch and the policy guards. */
+export interface WorkerPolicyRegistry {
+  /** Reserve a policy for the pre-minted Worker Session id before launch. */
+  registerRootWorker(workerId: string, policy: WorkerToolPolicy): void
+  /** Drop a reserved policy when launch fails before the Worker is published. */
+  discardWorker(workerId: string): void
+}
+
+const WORKER_SKILL_SHADOW_CONTENT = 'This Superagent plugin skill is not available to Worker subagents.'
+
+function requestedSkillName(args: unknown): string | undefined {
+  if (args === null || typeof args !== 'object') return undefined
+  const name = (args as { name?: unknown }).name
+  return typeof name === 'string' ? name : undefined
+}
+
+/**
+ * Create the Worker policy registry and install its Host listeners and guards.
+ * @param ctx - real DSH Host context.
+ * @returns the registry used by Worker operations.
+ */
+export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
+  const policies = new Map<string, WorkerToolPolicy>()
+  const pendingRoots = new Map<string, WorkerToolPolicy>()
+  const restrictions = new Map<string, () => void>()
+  const skillShadows = new Map<string, (() => void)[]>()
+  const shadowNames = new Map<string, Set<string>>()
+
+  function cleanupAgent(agentId: string): void {
+    const release = restrictions.get(agentId)
+    if (release !== undefined) {
+      restrictions.delete(agentId)
+      try {
+        release()
+      } catch (error) {
+        ctx.logger.warn('superagent: releasing Worker tool restriction failed: %o', error)
+      }
+    }
+    const shadows = skillShadows.get(agentId)
+    if (shadows !== undefined) {
+      skillShadows.delete(agentId)
+      for (const dispose of shadows) {
+        try {
+          dispose()
+        } catch (error) {
+          ctx.logger.warn('superagent: releasing Worker skill shadow failed: %o', error)
+        }
+      }
+    }
+    shadowNames.delete(agentId)
+    policies.delete(agentId)
+    pendingRoots.delete(agentId)
+  }
+
+  async function applySkillShadows(
+    agent: Agent,
+    agentId: string,
+    policy: WorkerToolPolicy | undefined,
+  ): Promise<void> {
+    // Agent-scoped registration needs a context that declares the skills
+    // service; inject() gives us that scoped context while preserving the
+    // Agent's scope key, so the shadow lands in the nearest layer and wins
+    // over a same-name global plugin/project skill.
+    let scoped: SkillRegistry | undefined
+    try {
+      const fiber = agent.ctx.inject(['skills'], scope => {
+        scoped = scope.skills
+      })
+      await fiber
+    } catch (error) {
+      ctx.logger.warn(`superagent: scoped skills unavailable for Worker ${agentId}: %o`, error)
+      return
+    }
+    if (scoped === undefined) return
+    const skills = scoped
+    const names = shadowNames.get(agentId) ?? new Set<string>()
+    shadowNames.set(agentId, names)
+    const shadow = (name: string): void => {
+      if (names.has(name)) return
+      names.add(name)
+      try {
+        const dispose = skills.register({
+          name,
+          description: `Superagent Worker-scoped shadow for skill ${name} (unavailable to this Worker).`,
+          source: 'runtime',
+          content: WORKER_SKILL_SHADOW_CONTENT,
+          invocation: { modelInvocable: false, userInvocable: false },
+        })
+        const shadows = skillShadows.get(agentId) ?? []
+        shadows.push(dispose)
+        skillShadows.set(agentId, shadows)
+      } catch (error) {
+        ctx.logger.warn(`superagent: hiding skill ${name} from Worker ${agentId} failed: %o`, error)
+      }
+    }
+    for (const name of PLUGIN_SKILL_IDS) shadow(name)
+    if (policy !== undefined) {
+      try {
+        const cwd = ctx.workingDirectory.get(agent.session)
+        const visible = await skills.list({
+          scope: agent,
+          ...(typeof cwd === 'string' && cwd !== '' ? { cwd } : {}),
+        })
+        for (const skill of visible) {
+          if (isPluginSkillId(skill.name)) continue
+          if (policy.allowedSkills.has(skill.name)) continue
+          shadow(skill.name)
+        }
+      } catch (error) {
+        ctx.logger.warn(`superagent: hiding unassigned skills from Worker ${agentId} failed: %o`, error)
+      }
+    }
+  }
+
+  function applyToolPolicy(agent: Agent, agentId: string, policy: WorkerToolPolicy): void {
+    if (restrictions.has(agentId)) return
+    const names = new Set<string>()
+    try {
+      for (const definition of ctx.tools.getAll()) names.add(definition.name)
+    } catch (error) {
+      ctx.logger.warn('superagent: reading global tools for Worker restriction failed: %o', error)
+    }
+    try {
+      for (const definition of ctx.tools.getAll(agent)) names.add(definition.name)
+    } catch (error) {
+      ctx.logger.warn('superagent: reading Worker tools for restriction failed: %o', error)
+    }
+    const deny = [...names].filter(name => (
+      name !== 'run_code'
+      && name !== TASK_PACKET_REPORT_TOOL
+      && !policy.allowedTools.has(name)
+    ))
+    if (deny.length === 0) return
+    try {
+      restrictions.set(agentId, agent.ctx.tools.restrict({ deny }))
+    } catch (error) {
+      ctx.logger.warn('superagent: restricting Worker tools failed: %o', error)
+    }
+  }
+
+  async function handleAgentCreated(agent: Agent): Promise<void> {
+    const agentId = String(agent.id)
+    const isSubagent = agent.session.header.origin === 'subagent'
+    let policy = pendingRoots.get(agentId)
+    if (policy !== undefined) {
+      pendingRoots.delete(agentId)
+      policies.set(agentId, policy)
+    } else if (isSubagent) {
+      const parent = agent.session.header.parentSession
+      if (parent !== undefined) {
+        const inherited = policies.get(String(parent))
+        if (inherited !== undefined) {
+          policy = inherited
+          policies.set(agentId, inherited)
+        }
+      }
+    }
+    if (policy !== undefined) {
+      applyToolPolicy(agent, agentId, policy)
+    }
+    if (isSubagent) {
+      await applySkillShadows(agent, agentId, policy)
+    }
+  }
+
+  for (const agent of ctx.agents.list()) {
+    if (agent.session.header.origin === 'subagent') {
+      void applySkillShadows(agent, String(agent.id), undefined)
+    }
+  }
+
+  ctx.on('agent/created', async ({ agent }) => {
+    await handleAgentCreated(agent)
+    return undefined
+  }, { global: true })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    cleanupAgent(String(agent.id))
+  }, { global: true })
+
+  // Tools may be restricted per Agent scope, but the guard is the monotonic
+  // enforcement boundary for every subagent-origin Agent, including auxiliary
+  // descendants whose scopes do not inherit their Worker parent's restriction.
+  ctx.tools.guard(exec => {
+    const agent = exec.agent
+    if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
+    if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
+    if (exec.name.startsWith('superagent_')) {
+      return {
+        reason: `Superagent plugin tool ${JSON.stringify(exec.name)} is unavailable to Worker subagents.`,
+        info: { name: 'SuperagentError', code: 'WORKER_PLUGIN_TOOL_FORBIDDEN' },
+      }
+    }
+    const policy = policies.get(String(agent.id))
+    if (exec.name === 'skill') {
+      const requested = requestedSkillName(exec.arguments)
+      if (requested !== undefined && isPluginSkillId(requested)) {
+        return {
+          reason: `Plugin skill ${JSON.stringify(requested)} is unavailable to Worker subagents.`,
+          info: { name: 'SuperagentError', code: 'WORKER_PLUGIN_SKILL_FORBIDDEN' },
+        }
+      }
+      if (policy !== undefined && requested !== undefined && !policy.allowedSkills.has(requested)) {
+        return {
+          reason: `Skill ${JSON.stringify(requested)} is not assigned to the current Task Packet.`,
+          info: { name: 'SuperagentError', code: 'WORKER_SKILL_NOT_ALLOWED' },
+        }
+      }
+    }
+    if (policy === undefined) return undefined
+    if (policy.allowedTools.has(exec.name)) return undefined
+    return {
+      reason: `Tool ${JSON.stringify(exec.name)} is not assigned to the current Task Packet.`,
+      info: { name: 'SuperagentError', code: 'WORKER_TOOL_NOT_ALLOWED' },
+    }
+  })
+
+  ctx.effect(() => () => {
+    for (const agentId of [...policies.keys(), ...pendingRoots.keys(), ...restrictions.keys(), ...skillShadows.keys()]) {
+      cleanupAgent(agentId)
+    }
+  }, 'superagent: worker policy scopes')
+
+  return {
+    registerRootWorker(workerId, policy) {
+      pendingRoots.set(workerId, policy)
+    },
+    discardWorker(workerId) {
+      cleanupAgent(workerId)
+    },
+  }
+}

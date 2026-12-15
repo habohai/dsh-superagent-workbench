@@ -35,6 +35,9 @@ importers:
       '@deepseek-ai/dsh-skill':
         specifier: 0.3.0-rc.2
         version: 0.3.0-rc.2(@deepseek-ai/cordis@4.2.0)(@deepseek-ai/dsh-error@0.3.0-rc.2(@deepseek-ai/cordis@4.2.0))(@deepseek-ai/dsh-llm@0.3.0-rc.2(@deepseek-ai/cordis@4.2.0)(@deepseek-ai/dsh-error@0.3.0-rc.2(@deepseek-ai/cordis@4.2.0)))(@deepseek-ai/dsh-scope@0.3.0-rc.2(@deepseek-ai/cordis@4.2.0))
+      '@deepseek-ai/dsh-subagent':
+        specifier: 0.3.0-rc.2
+        version: 0.3.0-rc.2(9026995a7adb2d6843c40a4ad09175bf)
       '@deepseek-ai/dsh-token-meter':
         specifier: 0.3.0-rc.2
         version: 0.3.0-rc.2(576ab92ccbb737cb8c34ce7a49a62349)
