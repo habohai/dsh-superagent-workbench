@@ -78,6 +78,12 @@ export interface WorkspaceResult {
   workspace: WorkspaceSummary
 }
 
+/** Input for resolving the Workspace currently bound to an acting Session. */
+export interface WorkspaceBindingInput {
+  agent: Agent
+  signal?: AbortSignal
+}
+
 /** Input for creating one new Workspace. */
 export interface WorkspaceCreateInput {
   path: string
@@ -99,6 +105,7 @@ export interface WorkspaceOperations {
   create(input: WorkspaceCreateInput): Promise<WorkspaceResult>
   enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
   release(input: WorkspacePathInput): Promise<WorkspaceResult>
+  resolveMainWorkspace(input: WorkspaceBindingInput): Promise<WorkspaceResult>
 }
 
 function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
@@ -117,10 +124,10 @@ function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
 /**
  * Create the plugin's Workspace operation surface.
  * @param ctx - real DSH Host context.
+ * @param store - plugin-owned binding store shared by all Workspace operations.
  * @returns shared Workspace operations.
  */
-export function createWorkspaceOperations(ctx: Context): WorkspaceOperations {
-  const store = new WorkspaceStore()
+export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): WorkspaceOperations {
 
   function assertNormalSession(agent: Agent): void {
     if (agent.session.header.origin === 'subagent') {
@@ -323,6 +330,41 @@ export function createWorkspaceOperations(ctx: Context): WorkspaceOperations {
         record.updatedAt = new Date().toISOString()
         return { workspace: summarize(ctx, record) }
       })
+    },
+
+    async resolveMainWorkspace(input) {
+      const agent = input.agent
+      assertNormalSession(agent)
+      const cwd = ctx.workingDirectory.get(agent.session)
+      let root: string
+      try {
+        root = await realpath(cwd)
+      } catch (error) {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+          throw new WorkspaceOperationError('workspace-not-found', `Current working directory does not exist: ${cwd}`)
+        }
+        throw error
+      }
+      const state = await store.read()
+      const record = state.workspaces[root]
+      if (record === undefined) {
+        throw new WorkspaceOperationError(
+          'workspace-not-found',
+          `Current working directory ${root} is not a Superagent Workspace. Enter or create a Workspace first.`,
+        )
+      }
+      const sessionId = String(agent.session.header.id)
+      if (record.mainSessionId !== sessionId) {
+        const bound = record.mainSessionId === undefined
+          ? 'no main Session'
+          : `main Session ${record.mainSessionId}`
+        throw new WorkspaceOperationError(
+          'not-main-session',
+          `Workspace ${root} is bound to ${bound}, not ${sessionId}; only the bound main Session can write context records.`,
+          record.mainSessionId === undefined ? {} : { mainSessionId: record.mainSessionId },
+        )
+      }
+      return { workspace: summarize(ctx, record) }
     },
   }
 }

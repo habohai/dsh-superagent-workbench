@@ -6,18 +6,21 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { Config } from './config.js'
 import { Config as ConfigSchema } from './config.js'
 import { registerWorkspaceCommand } from './command.js'
+import { createContextOperations } from './context-operations.js'
+import { registerContextTools } from './context-tools.js'
 import { registerWorkspaceTools } from './tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
+import { WorkspaceStore } from './workspace-store.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
+export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 
 /** Cordis plugin name. */
@@ -37,7 +40,10 @@ export function apply(ctx: Context, config: Config): void {
   const effective = ConfigSchema(config)
   void effective
 
-  const operations = createWorkspaceOperations(ctx)
+  const store = new WorkspaceStore()
+  const operations = createWorkspaceOperations(ctx, store)
   registerWorkspaceTools(ctx, operations)
   registerWorkspaceCommand(ctx, operations)
+  const contextOperations = createContextOperations(operations)
+  registerContextTools(ctx, contextOperations)
 }
