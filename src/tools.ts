@@ -1,0 +1,195 @@
+/**
+ * Model-facing Workspace entry tool. Every action calls the same Host operation
+ * implementation the panel route uses.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { WorkspaceOperations } from './workspace-operations.js'
+
+/** Tool name, kept under the plugin's `superagent_` prefix. */
+export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
+
+const WORKSPACE_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    root: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    initEligible: { type: 'boolean', required: true },
+    origin: { type: 'string', required: true },
+    mainSessionId: { type: 'string' },
+    projectId: { type: 'string' },
+    registered: { type: 'boolean', required: true },
+  },
+} as const
+
+const REPO_WORKTREE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    slot: { type: 'string', required: true },
+    path: { type: 'string', required: true },
+    branch: { type: 'string' },
+    listed: { type: 'boolean', required: true },
+    isWorktree: { type: 'boolean', required: true },
+  },
+} as const
+
+const WORKSPACE_LAYOUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    root: { type: 'string', required: true },
+    title: { type: 'string' },
+    valid: { type: 'boolean', required: true },
+    missing: { type: 'array', required: true, items: { type: 'string' } },
+    repos: { type: 'array', required: true, items: REPO_WORKTREE_SCHEMA },
+  },
+} as const
+
+const WORKSPACE_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+    workspaces: { type: 'array', items: WORKSPACE_SUMMARY_SCHEMA },
+    workspace: WORKSPACE_SUMMARY_SCHEMA,
+    layout: WORKSPACE_LAYOUT_SCHEMA,
+  },
+} as const
+
+/**
+ * Register the plugin's Workspace tool.
+ * @param ctx - real DSH Host context.
+ * @param operations - shared Workspace operations.
+ */
+export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperations): void {
+  ctx.tools.register(defineTool({
+    name: WORKSPACE_TOOL_NAME,
+    description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations.',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['list', 'inspect', 'create', 'import', 'enter', 'release'],
+        required: true,
+        description: 'Workspace operation to perform.',
+      },
+      path: {
+        type: 'string',
+        description: 'Workspace directory path. Relative paths resolve from the Session working directory.',
+      },
+      title: {
+        type: 'string',
+        description: 'Display title used when creating a new Workspace.',
+      },
+      takeover: {
+        type: 'boolean',
+        description: 'Take over an existing main Session binding after the human explicitly agrees.',
+      },
+    },
+    output: {
+      schema: WORKSPACE_RESULT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    async execute({ action, path, title, takeover }, exec) {
+      if (action === 'list') {
+        const result = await operations.list()
+        const message = result.workspaces.length === 0
+          ? 'No Workspaces are known to Superagent Workbench.'
+          : `${result.workspaces.length} Workspace(s) known to Superagent Workbench:\n`
+            + result.workspaces.map(workspace => (
+              `- ${workspace.title} (${workspace.root}) — ${workspace.initEligible ? 'new, initialization eligible' : 'existing'}`
+              + (workspace.mainSessionId === undefined ? '' : `, main Session ${workspace.mainSessionId}`)
+            )).join('\n')
+        return {
+          action,
+          message,
+          workspaces: result.workspaces,
+        }
+      }
+      if (exec.agent === undefined) {
+        throw new Error('superagent_workspace requires a calling Agent for this action.')
+      }
+      const agent = exec.agent
+      if (action === 'inspect') {
+        if (path === undefined) throw new Error('path is required for inspect')
+        const result = await operations.inspect({
+          path,
+          agent,
+          signal: exec.signal,
+        })
+        const layout = result.layout
+        const repos = layout.repos.length === 0
+          ? 'no repository worktrees'
+          : layout.repos
+            .map(repo => `${repo.slot}@${repo.branch ?? 'unknown'}${repo.listed ? '' : ' (unlisted)'}`)
+            .join(', ')
+        return {
+          action,
+          message: layout.valid
+            ? `Workspace layout valid at ${layout.root}: ${repos}.`
+            : `Workspace layout at ${layout.root} is incomplete: missing ${layout.missing.join(', ')}.`,
+          layout,
+        }
+      }
+      if (action === 'import') {
+        if (path === undefined) throw new Error('path is required for import')
+        const result = await operations.importWorkspace({
+          path,
+          ...(title === undefined ? {} : { title }),
+          agent,
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Imported Workspace ${result.workspace.title} at ${result.workspace.root}.`,
+          workspace: result.workspace,
+        }
+      }
+      if (action === 'create') {
+        if (path === undefined) throw new Error('path is required for create')
+        const result = await operations.create({
+          path,
+          ...(title === undefined ? {} : { title }),
+          agent,
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Created Workspace ${result.workspace.title} at ${result.workspace.root}.`,
+          workspace: result.workspace,
+        }
+      }
+      if (action === 'enter') {
+        if (path === undefined) throw new Error('path is required for enter')
+        const result = await operations.enter({
+          path,
+          ...(takeover === undefined ? {} : { takeover }),
+          agent,
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Entered Workspace ${result.workspace.title} at ${result.workspace.root}.`,
+          workspace: result.workspace,
+        }
+      }
+      if (action === 'release') {
+        if (path === undefined) throw new Error('path is required for release')
+        const result = await operations.release({
+          path,
+          agent,
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Released Workspace ${result.workspace.title} at ${result.workspace.root}.`,
+          workspace: result.workspace,
+        }
+      }
+      throw new Error(`unsupported action ${action}`)
+    },
+  }))
+}

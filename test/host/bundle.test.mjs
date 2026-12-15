@@ -14,21 +14,35 @@ after(async () => {
 
 test('the official profile bundle patch loads the plugin and its validated config', async () => {
   const names = host.ctx.tools.getAll().map(entry => entry.name)
-  assert.ok(names.includes('superagent_probe'), 'bundle patch registered the Host tool')
+  assert.ok(names.includes('superagent_workspace'), 'bundle patch registered the Host tool')
+  assert.equal(names.includes('superagent_probe'), false, 'the T01 probe tool is gone')
 
   const batch = await host.ctx.tools.execute({
     calls: [{
       type: 'tool-call',
-      id: 'bundle-probe-call',
-      name: 'superagent_probe',
-      arguments: '{}',
+      id: 'bundle-workspace-call',
+      name: 'superagent_workspace',
+      arguments: JSON.stringify({ action: 'list' }),
     }],
     signal: new AbortController().signal,
   })
   const text = batch.results[0].result.content.map(block => block.text ?? '').join('')
-  assert.match(text, /worker\.maxConcurrent=3/)
-  assert.match(text, /git\.timeoutMs=120000/)
+  assert.equal(batch.results[0].result.isError, false)
+  assert.match(text, /Workspace/i)
 
   const skills = await host.ctx.skills.list()
-  assert.ok(skills.some(skill => skill.name === 'superagent-probe'))
+  assert.equal(skills.some(skill => skill.name === 'superagent-probe'), false)
+
+  const handle = await host.ctx.agents.create({
+    sessionId: 'bundle-command-agent',
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  try {
+    assert.ok(
+      host.ctx.commands.find(handle.agent, 'superagent-workspace'),
+      'bundle patch registered the panel session command',
+    )
+  } finally {
+    await handle.dispose()
+  }
 })

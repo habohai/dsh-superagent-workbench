@@ -4,7 +4,8 @@
     "rootDir": ".",
     "outDir": ".test-build",
     "declaration": false,
-    "esModuleInterop": true
+    "esModuleInterop": true,
+    "lib": ["ES2023", "DOM"]
   },
   "include": ["src", "test"]
 }
