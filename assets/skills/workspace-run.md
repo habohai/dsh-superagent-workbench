@@ -27,15 +27,29 @@ yourself.
    explicitly read-only, `repos` with writable paths/modules and test
    environment or evidence, optional confirmed `facts`, and `permissions`.
    A read-only Task lists no writable paths and no writable modules. Missing
-   resources or facts stay missing; do not invent them.
+   resources or facts stay missing; do not invent them. Optionally add a
+   `repair` object to a Task's plan to pre-authorize the one bounded repair
+   after that Task's first non-done Report. A repair may add missing confirmed
+   Context record references in `facts` (ids that already exist as
+   human-confirmed records in `docs/notes/context.md`) and may set
+   `reEnsureWorktrees: true` to re-ensure the Task worktrees already assigned
+   by the plan. It cannot change the goal, acceptance criteria, non-goals,
+   permissions, tools, repositories, read-only mode, or write boundaries; do
+   not try to widen them through a repair. If the needed repair would require
+   new authorization, leave `repair` out rather than inventing authority.
 4. Start the loop once. Call `superagent_run` with
    `{"action": "start", "feature": "<feature>", "plan": [...]}` (omit `feature`
    only when there is a single feature). Do not call `superagent_worker`
    directly and do not schedule or confirm each Worker yourself. The Host
    creates task worktrees, validates Task Packets, dispatches Workers up to the
    configured concurrency and DSH capacity, collects Reports, integrates done
-   Tasks, updates tickets and Context records, and runs at most one automatic
-   re-dispatch after a non-done Report.
+   Tasks, updates tickets and Context records, and after a non-done Report
+   applies at most one pre-authorized bounded repair (the plan's `repair`) and
+   one automatic re-dispatch with the repaired, re-validated Task Packet. The
+   old Report, worktrees, branches, and scene are preserved. Without an
+   applicable repair, or if the repair needs new authorization, the Host stops
+   and preserves the scene. A live run holds a per-Workspace activity lease,
+   so a recovery or overlapping start during the run is refused.
 
    Worker auxiliary subagents are a Host policy decision: a Worker is at
    delegation depth 1, so helper subagents require the Host profile's

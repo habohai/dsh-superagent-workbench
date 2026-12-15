@@ -24,16 +24,38 @@ import { WORKSPACE_RUN_SKILL_NAME } from './skills.js'
 import { isWorkerReportEntry } from './task-integration-operations.js'
 import type { TaskIntegrationOperations, TaskIntegrationResult } from './task-integration-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
-import type { TaskPacketInput, TaskPacketOperations } from './task-packet-operations.js'
+import type { TaskPacketFactInput, TaskPacketInput, TaskPacketOperations } from './task-packet-operations.js'
 import { normalizeNumberKey } from './task-tickets.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import type { WorkerDispatchResult, WorkerOperations } from './worker-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import {
+  defaultWorkspaceRunActivity,
+  WorkspaceRunActivity,
+} from './workspace-run-activity.js'
+import type { WorkspaceRunActivityLease } from './workspace-run-activity.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunTaskState } from './workspace-run.js'
 
+/** Pre-authorized bounded repair applied only to the one automatic retry. */
+export interface WorkspaceRunTaskRepair {
+  /**
+   * Additional confirmed human-origin Context record references for the
+   * retried Task Packet. The Host validates each through T11; pending,
+   * superseded, or agent-inferred records are refused rather than widened.
+   */
+  facts?: TaskPacketFactInput[]
+  /**
+   * Explicitly re-ensure the Task worktrees already assigned by the plan
+   * (T10 is idempotent and never expands the repository list or write scope).
+   */
+  reEnsureWorktrees?: boolean
+}
+
 /** Task Packet input for one Task in a run, without the acting Agent/feature. */
-export type WorkspaceRunTaskPlan = Omit<TaskPacketInput, 'agent' | 'feature' | 'signal'>
+export type WorkspaceRunTaskPlan = Omit<TaskPacketInput, 'agent' | 'feature' | 'signal'> & {
+  repair?: WorkspaceRunTaskRepair
+}
 
 /** Input for starting one explicit `/workspace-run` loop. */
 export interface WorkspaceRunStartInput {
@@ -60,6 +82,7 @@ export type WorkspaceRunErrorCode =
   | 'feature-not-found'
   | 'explicit-invocation-required'
   | 'run-in-progress'
+  | 'workspace-busy'
   | 'plan-required'
   | 'invalid-plan'
 
@@ -326,7 +349,8 @@ function resolvePlanEntries(
         { task: taskId },
       )
     }
-    resolved.set(taskId, entry)
+    const repair = normalizeRepair((entry as { repair?: unknown }).repair, index)
+    resolved.set(taskId, repair === undefined ? entry : { ...entry, repair })
   }
   return resolved
 }
@@ -368,6 +392,88 @@ function workerReportCount(task: TaskView): number {
   return task.executionEntries.filter(entry => isWorkerReportEntry(entry)).length
 }
 
+function normalizeRepair(raw: unknown, planIndex: number): WorkspaceRunTaskRepair | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new WorkspaceRunError('invalid-plan', `plan[${planIndex}].repair must be an object when provided.`)
+  }
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key !== 'facts' && key !== 'reEnsureWorktrees') {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        `plan[${planIndex}].repair cannot change ${JSON.stringify(key)}. A bounded repair may only add confirmed Context facts or re-ensure the Task worktrees already assigned by the plan; changing scope, acceptance, permissions, repositories, or write boundaries requires new authorization.`,
+      )
+    }
+  }
+  let facts: TaskPacketFactInput[] | undefined
+  if (record.facts !== undefined) {
+    if (!Array.isArray(record.facts)) {
+      throw new WorkspaceRunError('invalid-plan', `plan[${planIndex}].repair.facts must be an array of confirmed Context record references.`)
+    }
+    facts = record.facts.map((entry, factIndex) => {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new WorkspaceRunError('invalid-plan', `plan[${planIndex}].repair.facts[${factIndex}] must reference an existing confirmed Context record id.`)
+      }
+      const fact = entry as Record<string, unknown>
+      for (const key of Object.keys(fact)) {
+        if (key !== 'id' && key !== 'excerpt') {
+          throw new WorkspaceRunError(
+            'invalid-plan',
+            `plan[${planIndex}].repair.facts[${factIndex}] may only carry id and excerpt; it cannot add or rewrite Context record content.`,
+          )
+        }
+      }
+      if (typeof fact.id !== 'string' || fact.id.trim() === '') {
+        throw new WorkspaceRunError('invalid-plan', `plan[${planIndex}].repair.facts[${factIndex}].id must be a non-empty Context record id.`)
+      }
+      if (fact.excerpt !== undefined && typeof fact.excerpt !== 'string') {
+        throw new WorkspaceRunError('invalid-plan', `plan[${planIndex}].repair.facts[${factIndex}].excerpt must be a string when provided.`)
+      }
+      return {
+        id: fact.id.trim(),
+        ...(typeof fact.excerpt === 'string' ? { excerpt: fact.excerpt } : {}),
+      }
+    })
+  }
+  let reEnsureWorktrees: boolean | undefined
+  if (record.reEnsureWorktrees !== undefined) {
+    if (typeof record.reEnsureWorktrees !== 'boolean') {
+      throw new WorkspaceRunError('invalid-plan', `plan[${planIndex}].repair.reEnsureWorktrees must be a boolean when provided.`)
+    }
+    reEnsureWorktrees = record.reEnsureWorktrees
+  }
+  return {
+    ...(facts === undefined ? {} : { facts }),
+    ...(reEnsureWorktrees === undefined ? {} : { reEnsureWorktrees }),
+  }
+}
+
+function repairHasEffect(plan: WorkspaceRunTaskPlan): boolean {
+  const repair = plan.repair
+  if (repair === undefined) return false
+  if (repair.reEnsureWorktrees === true) return true
+  const existing = new Set((plan.facts ?? []).map(fact => fact.id))
+  return (repair.facts ?? []).some(fact => !existing.has(fact.id))
+}
+
+function applyRepair(plan: WorkspaceRunTaskPlan): WorkspaceRunTaskPlan {
+  const repair = plan.repair
+  if (repair === undefined) return plan
+  const facts: TaskPacketFactInput[] = [...(plan.facts ?? [])]
+  const seen = new Set(facts.map(fact => fact.id))
+  for (const fact of repair.facts ?? []) {
+    if (seen.has(fact.id)) continue
+    seen.add(fact.id)
+    facts.push(fact.excerpt === undefined ? { id: fact.id } : { id: fact.id, excerpt: fact.excerpt })
+  }
+  const { repair: _repair, ...base } = plan
+  return {
+    ...base,
+    ...(facts.length === 0 ? {} : { facts }),
+  }
+}
+
 /**
  * Create the Host-bound run operation surface.
  * @param ctx - real Host context with session query and subagent capacity.
@@ -386,11 +492,12 @@ export function createWorkspaceRunOperations(
     context: ContextOperations
     maxConcurrent: number
     store?: WorkspaceRunStore
+    activity?: WorkspaceRunActivity
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
   const store = deps.store ?? new WorkspaceRunStore()
-  const activeRuns = new Set<string>()
+  const activity = deps.activity ?? defaultWorkspaceRunActivity
 
   const signalOption = (signal: AbortSignal | undefined) => (
     signal === undefined ? {} : { signal }
@@ -471,49 +578,52 @@ export function createWorkspaceRunOperations(
         )
       }
 
-      const feature = await resolveFeature(root, input.feature)
-      const key = workspaceRunStateKey(root, feature)
-      if (activeRuns.has(key)) {
+      const lease: WorkspaceRunActivityLease | undefined = activity.tryAcquire(root, 'run')
+      if (lease === undefined) {
+        const active = activity.activeKind(root)
         throw new WorkspaceRunError(
-          'run-in-progress',
-          `A /workspace-run loop is already active for feature ${JSON.stringify(feature)} in this Workspace.`,
-          { feature },
+          active === 'recovery' ? 'workspace-busy' : 'run-in-progress',
+          active === 'recovery'
+            ? 'A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.'
+            : 'A /workspace-run loop is already active for this Workspace.',
+          { active },
         )
       }
-      const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
-      const runningTasks = listed.tasks.filter(task => task.execution === 'running')
-      const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
+      try {
+        const feature = await resolveFeature(root, input.feature)
+        const key = workspaceRunStateKey(root, feature)
+        const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+        const runningTasks = listed.tasks.filter(task => task.execution === 'running')
+        const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
 
-      if (runningTasks.length === 0) {
-        const missing = listed.tasks
-          .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible' && !planEntries.has(task.id))
-          .map(task => task.id)
-        if (missing.length > 0) {
-          throw new WorkspaceRunError(
-            'plan-required',
-            `Provide Task Packet inputs for every pending Task before starting the run: ${missing.join(', ')}.`,
-            { missing },
-          )
+        if (runningTasks.length === 0) {
+          const missing = listed.tasks
+            .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible' && !planEntries.has(task.id))
+            .map(task => task.id)
+          if (missing.length > 0) {
+            throw new WorkspaceRunError(
+              'plan-required',
+              `Provide Task Packet inputs for every pending Task before starting the run: ${missing.join(', ')}.`,
+              { missing },
+            )
+          }
         }
-      }
 
-      let capacityLimit = deps.maxConcurrent
-      let capacityRunning = 0
-      try {
-        const capacity = ctx.subagents.capacityOf(agent)
-        capacityLimit = capacity.limit
-        capacityRunning = capacity.running
-      } catch (error) {
-        ctx.logger.warn('superagent: reading DSH subagent capacity failed: %o', error)
-      }
-      const maxConcurrent = Math.max(0, Math.min(
-        deps.maxConcurrent,
-        capacityLimit,
-        Math.max(0, capacityLimit - capacityRunning),
-      ))
-      activeRuns.add(key)
+        let capacityLimit = deps.maxConcurrent
+        let capacityRunning = 0
+        try {
+          const capacity = ctx.subagents.capacityOf(agent)
+          capacityLimit = capacity.limit
+          capacityRunning = capacity.running
+        } catch (error) {
+          ctx.logger.warn('superagent: reading DSH subagent capacity failed: %o', error)
+        }
+        const maxConcurrent = Math.max(0, Math.min(
+          deps.maxConcurrent,
+          capacityLimit,
+          Math.max(0, capacityLimit - capacityRunning),
+        ))
 
-      try {
         await store.run(async (state) => {
           const currentConsumed = state.sessions[sessionId]?.consumedInvocationSeq ?? 0
           if (invocationSeq <= currentConsumed) {
@@ -704,18 +814,31 @@ export function createWorkspaceRunOperations(
           }
 
           const reports = workerReportCount(read.task)
-          if (allowRetry && stop === undefined && reports <= 1) {
+          const canRepair = repairHasEffect(plan)
+          if (allowRetry && stop === undefined && reports <= 1 && canRepair) {
+            const retryPlan = applyRepair(plan)
             attempts.set(taskId, attempt + 1)
             try {
-              const retry = await dispatchTask(taskId, plan, input.signal)
-              await handleDispatchResult(taskId, retry, false, plan)
+              const retry = await dispatchTask(taskId, retryPlan, input.signal)
+              await handleDispatchResult(taskId, retry, false, retryPlan)
             } catch (error) {
-              const message = `Automatic retry for Task ${taskId} could not be dispatched: ${errorText(error)}`
+              const message = `Bounded repair retry for Task ${taskId} could not be dispatched without new authorization: ${errorText(error)}`
               stop = stop ?? {
-                reason: 'dispatch-failed',
+                reason: 'repair-failed',
                 taskId,
                 message,
               }
+              const contextRecordId = await recordContext(
+                agent,
+                feature,
+                taskId,
+                read.task.file,
+                plan.repos.map(resource => resource.repo),
+                `Automatic run record for Task ${taskId}: the pre-authorized bounded repair could not be applied. ${message}`,
+                [message],
+                [read.task.file, `worker-session:${result.worker}`],
+                warnings,
+              )
               recordTaskResult({
                 taskId,
                 execution: result.execution,
@@ -724,14 +847,24 @@ export function createWorkspaceRunOperations(
                 retried: true,
                 worker: result.worker,
                 workerReportStatus: result.reportStatus,
+                ...(contextRecordId === undefined ? {} : { contextRecordId }),
                 message,
+              })
+              await updateRunTask(taskId, {
+                attempts: attempt + 1,
+                lastOutcome: 'repair-failed',
+                execution: result.execution,
               })
             }
             return
           }
 
-          const message = `Task ${taskId} ended ${result.execution} after Worker ${result.worker} `
-            + `reported ${result.reportStatus}; the scene is preserved for follow-up.`
+          const repairDetail = attempt > 1
+            ? 'after the one pre-authorized bounded repair retry'
+            : canRepair
+              ? 'without another automatic re-dispatch (retry bound or run already stopping)'
+              : 'with no pre-authorized bounded repair'
+          const message = `Task ${taskId} ended ${result.execution} ${repairDetail}; the scene is preserved for follow-up.`
           const reason = result.execution === 'needs-decision'
             ? 'task-needs-decision'
             : result.execution === 'failed'
@@ -1002,7 +1135,7 @@ export function createWorkspaceRunOperations(
 
         return await finalize(stop)
       } finally {
-        activeRuns.delete(key)
+        lease.release()
       }
     },
 

@@ -13,6 +13,18 @@ import type { WorkspaceRunOperations } from './workspace-run-operations.js'
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_RUN_TOOL_NAME = 'superagent_run'
 
+const RUN_REPAIR_PARAMETERS = {
+  facts: {
+    type: 'array',
+    items: TASK_PACKET_INPUT_PARAMETERS.facts.items,
+    description: 'Additional confirmed human-origin Context record references to add to the retried Task Packet. Missing, pending, superseded, or agent-inferred records are refused by Task Packet validation; the repair cannot invent or rewrite facts.',
+  },
+  reEnsureWorktrees: {
+    type: 'boolean',
+    description: 'Pre-authorize re-ensuring the Task worktrees already assigned by the plan (same repositories, branches, and write scope; T10 is idempotent).',
+  },
+} as const
+
 const RUN_PLAN_PARAMETERS = {
   task: TASK_PACKET_INPUT_PARAMETERS.task,
   goal: TASK_PACKET_INPUT_PARAMETERS.goal,
@@ -22,6 +34,12 @@ const RUN_PLAN_PARAMETERS = {
   repos: TASK_PACKET_INPUT_PARAMETERS.repos,
   facts: TASK_PACKET_INPUT_PARAMETERS.facts,
   permissions: TASK_PACKET_INPUT_PARAMETERS.permissions,
+  repair: {
+    type: 'object',
+    additionalProperties: false,
+    properties: RUN_REPAIR_PARAMETERS,
+    description: 'Pre-authorized bounded repair for the one automatic retry after the first non-done Report. Only confirmed fact references and re-ensuring the already-assigned Task worktrees are allowed; scope, acceptance criteria, permissions, repositories, read-only mode, and write boundaries cannot be changed by a repair.',
+  },
 } as const
 
 const RUN_TASK_RESULT_SCHEMA = {
@@ -110,9 +128,9 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
     description: 'Start or inspect one deterministic /workspace-run loop for a single Superagent feature. '
       + 'Starting requires a real human /workspace-run invocation in the calling main Session log; the invocation is consumed once. '
       + 'Pass Task Packet inputs for every pending Task that may become dispatchable. '
-      + 'The Host schedules the ready frontier from Task execution/Blocked by, creates task worktrees, validates Task Packets, dispatches Workers up to Config worker.maxConcurrent and DSH subagent capacity, collects Reports, integrates done Tasks, updates Task tickets and pending agent-inferred Context records, and automatically re-dispatches a Task at most once after a non-done Report. '
+      + 'The Host schedules the ready frontier from Task execution/Blocked by, creates task worktrees, validates Task Packets, dispatches Workers up to Config worker.maxConcurrent and DSH subagent capacity, collects Reports, integrates done Tasks, updates Task tickets and pending agent-inferred Context records, and after a non-done Report applies at most one pre-authorized bounded repair before the one automatic re-dispatch: the plan repair may add confirmed Context facts and/or re-ensure the already-assigned Task worktrees, and cannot widen scope, acceptance, permissions, repositories, or write boundaries. Without an applicable repair the run stops and preserves the scene. '
       + 'It stops and preserves the scene on blocked/needs-decision/failed Tasks, missing authorization, no ready Task with unfinished Tasks, or an explicit stop condition. '
-      + 'It never writes implementation, requests per-Worker confirmation, creates PRs, pushes, merges a trunk branch, or publishes. '
+      + 'It never writes implementation, requests per-Worker confirmation, creates PRs, pushes, merges a trunk branch, or publishes. A live run holds a per-Workspace activity lease so recovery or an overlapping start is refused rather than duplicating a Worker or Report. '
       + 'Only the bound main Session may call this tool; Workers cannot. Use action status for a read-only view.',
     parameters: {
       action: {
@@ -132,7 +150,7 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
           additionalProperties: false,
           properties: RUN_PLAN_PARAMETERS,
         },
-        description: 'Task Packet inputs for pending Tasks. Required for start when any pending Task may become dispatchable; optional for a status query.',
+        description: 'Task Packet inputs for pending Tasks, each optionally carrying a pre-authorized bounded repair. Required for start when any pending Task may become dispatchable; optional for a status query.',
       },
     },
     isConcurrencySafe: () => false,

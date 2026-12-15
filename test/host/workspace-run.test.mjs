@@ -14,6 +14,8 @@ const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
 const WORKER_TOOL = 'superagent_worker'
 const RUN_TOOL = 'superagent_run'
+const RECOVER_TOOL = 'superagent_recover'
+const CONTEXT_TOOL = 'superagent_context'
 
 let host
 let ctx
@@ -254,6 +256,20 @@ async function commitWorkerWorktrees(info, taskId) {
     runGit(['add', file], worktree)
     runGit(['commit', '-q', '-m', `task ${taskId} ${basename(worktree)}`], worktree)
   }
+}
+
+function markdownSection(rawText, heading) {
+  const packetAt = rawText.indexOf('# Task Packet ')
+  if (packetAt === -1) return ''
+  let text = rawText.slice(packetAt)
+  const reminderAt = text.indexOf('<system-reminder>')
+  if (reminderAt !== -1) text = text.slice(0, reminderAt)
+  const marker = `## ${heading}`
+  const start = text.indexOf(marker)
+  if (start === -1) return ''
+  const after = text.slice(start + marker.length)
+  const next = after.search(/\n## /u)
+  return (next === -1 ? after : after.slice(0, next)).trim()
 }
 
 function scriptedWorker(behaviors = {}) {
@@ -543,7 +559,7 @@ function testHumanMessages(agent) {
     .length
 }
 
-test('automatically re-dispatches a non-done Task once, then stops and preserves the failed scene', async () => {
+test('re-dispatches a non-done Task once with a pre-authorized bounded repair, then stops and preserves the failed scene', async () => {
   const provider = nextProvider('retry-stop')
   const failed = report({
     status: 'failed',
@@ -555,8 +571,11 @@ test('automatically re-dispatches a non-done Task once, then stops and preserves
   const worker = scriptedWorker({
     'demo/01': { reports: [failed, failed], commit: false },
   })
+  const repairPlan = runPlan('demo', '01', ['repo-a'], {
+    repair: { reEnsureWorktrees: true },
+  })
   const calls = registerAdapter(provider, scriptedMain({
-    mainRunArgs: { action: 'start', plan: [runPlan('demo', '01')] },
+    mainRunArgs: { action: 'start', plan: [repairPlan] },
     worker,
   }))
   const { workspace, agent } = await createBoundWorkspaceWithRepos('run-retry-stop', ['repo-a'], provider)
@@ -603,7 +622,7 @@ test('automatically re-dispatches a non-done Task once, then stops and preserves
   assert.match(rejectedAgain.text, /explicit|invocation/i)
 })
 
-test('re-dispatches a blocked non-done Task once and completes it when the retry returns done', async () => {
+test('re-dispatches a blocked non-done Task once with a pre-authorized repair and completes it when the retry returns done', async () => {
   const provider = nextProvider('retry-success')
   const blocked = report({
     status: 'blocked',
@@ -615,8 +634,11 @@ test('re-dispatches a blocked non-done Task once and completes it when the retry
   const worker = scriptedWorker({
     'demo/01': { reports: [blocked, report()] },
   })
+  const repairPlan = runPlan('demo', '01', ['repo-a'], {
+    repair: { reEnsureWorktrees: true },
+  })
   const calls = registerAdapter(provider, scriptedMain({
-    mainRunArgs: { action: 'start', plan: [runPlan('demo', '01')] },
+    mainRunArgs: { action: 'start', plan: [repairPlan] },
     worker,
   }))
   const { workspace, agent } = await createBoundWorkspaceWithRepos('run-retry-success', ['repo-a'], provider)
@@ -753,7 +775,7 @@ test('stops without launching a duplicate when a Task already references a runni
   assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
 })
 
-test('stops and preserves a needs-decision Task after the one automatic retry', async () => {
+test('stops and preserves a needs-decision Task after the one pre-authorized repair retry', async () => {
   const provider = nextProvider('needs-decision')
   const decision = report({
     status: 'needs-decision',
@@ -763,7 +785,10 @@ test('stops and preserves a needs-decision Task after the one automatic retry', 
     continuation: 'No scope was changed; the Worktree and branch are preserved for the human decision.',
   })
   registerAdapter(provider, scriptedMain({
-    mainRunArgs: { action: 'start', plan: [runPlan('demo', '01')] },
+    mainRunArgs: {
+      action: 'start',
+      plan: [runPlan('demo', '01', ['repo-a'], { repair: { reEnsureWorktrees: true } })],
+    },
     worker: scriptedWorker({ 'demo/01': { reports: [decision, decision], commit: false } }),
   }))
   const { workspace, agent } = await createBoundWorkspaceWithRepos('run-needs-decision', ['repo-a'], provider)
@@ -819,4 +844,293 @@ test('stops when no ready Task remains although unfinished Tasks exist', async (
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees')), false)
   const listed = await callTool(ctx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
   assert.ok(listed.result.value.tasks.some(task => task.id === 'demo/02' && task.execution === 'blocked'))
+})
+
+test('a bounded repair adds the missing confirmed fact to the retried Task Packet without widening scope', async () => {
+  const provider = nextProvider('repair-fact')
+  const packets = []
+  const worker = scriptedWorker({
+    'demo/01': {
+      reports: [
+        report({
+          status: 'blocked',
+          artifacts: [],
+          verification: [],
+          unresolved: ['The confirmed color fact was not in the Task Packet.'],
+          continuation: 'Add the existing confirmed Context fact within the same scope, then retry once.',
+        }),
+        report(),
+      ],
+      onStart(info) {
+        packets.push({ attempt: info.attempt, text: info.text })
+      },
+    },
+  })
+  const calls = registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-repair-fact', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const factId = 'ctx-run-repair-fact'
+  const factStatement = 'Use the confirmed blue color for the header widget.'
+  const fact = await callTool(ctx, agent, CONTEXT_TOOL, {
+    id: factId,
+    date: '2026-12-16',
+    author: 'user',
+    origin: 'human-confirmed',
+    status: 'confirmed',
+    scope: [{ kind: 'repo', value: 'repo-a' }],
+    statement: factStatement,
+  })
+  assert.equal(fact.isError, false, fact.text)
+
+  const plan = runPlan('demo', '01', ['repo-a'], {
+    repair: { facts: [{ id: factId }], reEnsureWorktrees: true },
+  })
+  await followupUser(agent, '/workspace-run')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    plan: [plan],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+
+  const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
+  assert.equal(workerCalls.length, 2, 'the blocked Task gets exactly one bounded repair retry')
+  assert.equal(packets.length, 2)
+  assert.equal(packets[0].attempt, 1)
+  assert.equal(packets[0].text.includes(factId), false, 'the initial Task Packet omits the missing confirmed fact')
+  assert.equal(packets[0].text.includes(factStatement), false)
+  assert.equal(packets[1].attempt, 2)
+  assert.ok(packets[1].text.includes(factId), 'the retried Task Packet contains the added confirmed fact')
+  assert.ok(packets[1].text.includes(factStatement), 'the retried Task Packet contains the confirmed fact statement')
+  for (const heading of ['Task contract', 'Assigned resources', 'Permissions and tools', 'Delivery contract']) {
+    assert.equal(
+      markdownSection(packets[1].text, heading),
+      markdownSection(packets[0].text, heading),
+      `${heading} is identical on the repaired retry (no scope, acceptance, permission, or resource widening)`,
+    )
+  }
+  const secondLog = JSON.stringify((await ctx.sessionQuery.readSession(workerCalls[1].sessionId)).events)
+  assert.ok(secondLog.includes(factId), 'the real Worker Session log records the repaired Task Packet')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked; 2:done; 3:done$/m)
+  assert.equal(
+    await readFile(join(workspace, 'repo-a', 'src', 'task-01.ts'), 'utf8'),
+    'task demo/01 repo-a\n',
+  )
+})
+
+test('stops without an automatic retry when no bounded repair is pre-authorized', async () => {
+  const provider = nextProvider('no-repair')
+  const worker = scriptedWorker({
+    'demo/01': {
+      reports: [
+        report({
+          status: 'blocked',
+          artifacts: [],
+          verification: [],
+          unresolved: ['A confirmed fact is missing from the Task Packet.'],
+          continuation: 'Needs a bounded repair; without it the scene must be preserved.',
+        }),
+        report(),
+      ],
+    },
+  })
+  const calls = registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-no-repair', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const requirement = join(workspace, 'repo-a')
+  const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  await followupUser(agent, '/workspace-run')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'task-blocked')
+  assert.match(result.result.value.stopMessage, /no pre-authorized bounded repair/i)
+
+  const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
+  assert.equal(workerCalls.length, 1, 'no blind identical retry is launched without a pre-authorized repair')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /^\*\*Worker:\*\* none$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked$/m)
+  assert.equal(ticket.includes('integration:'), false)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a')), true)
+  assert.equal(
+    runGit(['branch', '--list', 'task/demo/01-build-widget'], requirement).trim().includes('task/demo/01-build-widget'),
+    true,
+  )
+  const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
+  assert.match(ledger, /Task demo\/01: stopped at execution blocked/)
+  assert.match(ledger, /no pre-authorized bounded repair/)
+})
+
+test('rejects repair inputs that would widen scope, acceptance, permissions, or write boundaries', async () => {
+  const provider = nextProvider('repair-widen')
+  const calls = registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-repair-widen', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await followupUser(agent, '/workspace-run')
+  const base = runPlan('demo', '01')
+  const forbidden = {
+    acceptance: ['WIDENED ACCEPTANCE'],
+    permissions: { ...base.permissions, readBoundary: ['WIDENED READ BOUNDARY'] },
+    repos: [{ ...base.repos[0], writablePaths: ['src/**'] }],
+    readOnly: true,
+    nonGoals: ['WIDENED NON-GOAL'],
+    writeBoundary: ['WIDENED WRITE BOUNDARY'],
+  }
+  for (const [key, value] of Object.entries(forbidden)) {
+    const rejected = await callTool(ctx, agent, RUN_TOOL, {
+      action: 'start',
+      feature: 'demo',
+      plan: [{ ...base, repair: { [key]: value } }],
+    })
+    assert.equal(rejected.isError, true, `repair.${key} must be rejected`)
+    assert.match(rejected.text, /repair|additional|unexpected|invalid|plan/i)
+  }
+  assert.equal(calls.filter(call => String(call.sessionId) !== String(agent.id)).length, 0)
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees')), false)
+
+  const valid = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    plan: [base],
+  })
+  assert.equal(valid.isError, false, valid.text)
+  assert.equal(valid.result.value.status, 'completed')
+})
+
+test('stops and preserves the scene when a repair references an unconfirmed Context fact', async () => {
+  const provider = nextProvider('repair-unconfirmed')
+  const calls = registerAdapter(provider, scriptedMain({
+    worker: scriptedWorker({
+      'demo/01': {
+        reports: [
+          report({
+            status: 'blocked',
+            artifacts: [],
+            verification: [],
+            unresolved: ['A proposed color fact is not confirmed.'],
+            continuation: 'The repair would need a human-confirmed fact.',
+          }),
+          report(),
+        ],
+      },
+    }),
+  }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-repair-unconfirmed', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const pendingId = 'ctx-run-pending-fact'
+  const pending = await callTool(ctx, agent, CONTEXT_TOOL, {
+    id: pendingId,
+    date: '2026-12-16',
+    author: 'agent',
+    origin: 'agent-inferred',
+    status: 'pending',
+    scope: [{ kind: 'repo', value: 'repo-a' }],
+    statement: 'A proposed but unconfirmed color for the header widget.',
+  })
+  assert.equal(pending.isError, false, pending.text)
+
+  await followupUser(agent, '/workspace-run')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    plan: [runPlan('demo', '01', ['repo-a'], {
+      repair: { facts: [{ id: pendingId }] },
+    })],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'repair-failed')
+  assert.match(result.result.value.stopMessage, /repair|authorit|confirmed|fact/i)
+
+  const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
+  assert.equal(workerCalls.length, 1, 'an unauthorized repair never launches a retry Worker')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked$/m)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a')), true)
+  assert.equal(await pathExists(join(workspace, 'repo-a', 'src', 'task-01.ts')), false)
+  const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
+  assert.match(ledger, /pre-authorized bounded repair could not be applied/)
+  assert.match(ledger, /- \*\*Origin\*\*: agent-inferred/)
+  assert.match(ledger, /- \*\*Status\*\*: pending/)
+})
+
+test('refuses recovery and overlapping starts while a live run is active, without duplicate Worker or Report', async () => {
+  const provider = nextProvider('activity')
+  const gate = deferred()
+  const starts = []
+  const worker = scriptedWorker({
+    'demo/01': {
+      gates: [gate.promise],
+      onStart(info) {
+        starts.push(info.taskId)
+      },
+    },
+  })
+  const calls = registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-activity', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const plan = runPlan('demo', '01')
+
+  await followupUser(agent, '/workspace-run')
+  const first = callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    plan: [plan],
+  })
+  await waitFor(() => starts.length === 1, 'the live Worker')
+  const runningTicket = await readFile(ticketPath, 'utf8')
+  assert.match(runningTicket, /^\*\*Execution:\*\* running$/m)
+  assert.match(runningTicket, /^\*\*Worker:\*\* (?!none)[^\n]+$/m)
+
+  const recovered = await callTool(ctx, agent, RECOVER_TOOL, { feature: 'demo' })
+  assert.equal(recovered.isError, true, 'recovery is refused while a live run is active')
+  assert.match(recovered.text, /active|busy|in progress|wait/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), runningTicket,
+    'recovery cannot reclassify the running Task while its Worker is live')
+
+  await followupUser(agent, '/workspace-run')
+  const overlapping = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    plan: [plan],
+  })
+  assert.equal(overlapping.isError, true, 'an overlapping start is refused for the same Workspace')
+  assert.match(overlapping.text, /active|in progress|busy|already/i)
+  assert.equal(starts.length, 1, 'the overlapping start launches no duplicate Worker')
+  assert.equal(await readFile(ticketPath, 'utf8'), runningTicket)
+
+  gate.resolve()
+  const firstResult = await first
+  assert.equal(firstResult.isError, false, firstResult.text)
+  assert.equal(firstResult.result.value.status, 'completed')
+  const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
+  assert.equal(workerCalls.length, 1, 'exactly one Worker was launched for the Task')
+  const ticketAfter = await readFile(ticketPath, 'utf8')
+  assert.match(ticketAfter, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticketAfter, /^\*\*Reports:\*\* 1:done; 2:done$/m)
+  assert.equal((ticketAfter.match(/^### Execution /gmu) ?? []).length, 2,
+    'one Worker Report and one integration record; the refused recovery appended nothing')
+  assert.equal(starts.length, 1)
+
+  const later = await callTool(ctx, agent, RECOVER_TOOL, { feature: 'demo' })
+  assert.equal(later.isError, false, later.text)
+  assert.deepEqual(later.result.value.runningTaskIds, [])
+  assert.equal(later.result.value.tasks.length, 0)
+  assert.ok(later.result.value.skipped.some(entry => entry.taskId === 'demo/01' && entry.execution === 'done'))
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketAfter)
 })

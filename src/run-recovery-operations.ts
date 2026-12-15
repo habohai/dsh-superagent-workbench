@@ -30,6 +30,10 @@ import { executionStateForReportStatus } from './worker-operations.js'
 import { WorkerSessionRecordError, readWorkerSessionEvidence } from './worker-session-record.js'
 import type { WorkerSessionEvidence } from './worker-session-record.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import {
+  defaultWorkspaceRunActivity,
+  WorkspaceRunActivity,
+} from './workspace-run-activity.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { resolveWorkspaceFeature } from './workspace-run-operations.js'
 
@@ -42,7 +46,7 @@ export interface RunRecoveryInput {
 }
 
 /** Stable failure codes for recovery request failures. */
-export type RunRecoveryErrorCode = 'workspace-changed'
+export type RunRecoveryErrorCode = 'workspace-changed' | 'workspace-busy'
 
 /** Typed recovery failure. */
 export class RunRecoveryError extends Error {
@@ -161,18 +165,12 @@ export function createRunRecoveryOperations(
     context: ContextOperations
     git: GitRunner
     store?: WorkspaceRunStore
+    activity?: WorkspaceRunActivity
   },
 ): RunRecoveryOperations {
   const { workspace, tasks } = deps
   const store = deps.store ?? new WorkspaceRunStore()
-  const queues = new Map<string, Promise<void>>()
-
-  function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
-    const previous = queues.get(root) ?? Promise.resolve()
-    const next = previous.then(task, task)
-    queues.set(root, next.then(() => undefined, () => undefined))
-    return next
-  }
+  const activity = deps.activity ?? defaultWorkspaceRunActivity
 
   async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
     return (await workspace.requireBoundMain({
@@ -451,7 +449,7 @@ export function createRunRecoveryOperations(
       const agent = input.agent
       const signal = input.signal
       const root = await boundRoot(agent, signal)
-      return await runExclusive(root, async () => {
+      return await activity.serialize(root, async () => {
         const current = await boundRoot(agent, signal)
         if (current !== root) {
           throw new RunRecoveryError(
@@ -459,109 +457,122 @@ export function createRunRecoveryOperations(
             `The Session's bound Workspace changed from ${root} to ${current} while recovery was waiting.`,
           )
         }
-        const feature = await resolveWorkspaceFeature(root, input.feature)
-        const listed = await tasks.list({
-          agent,
-          feature,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        const running = listed.tasks.filter(task => task.execution === 'running')
-        const skipped: RunRecoverySkippedTask[] = listed.tasks
-          .filter(task => task.execution !== 'running')
-          .map(task => ({
-            taskId: task.id,
-            execution: task.execution,
-            reason: task.execution === 'done'
-              ? 'execution is done; terminal Tasks are never processed again'
-              : `execution is ${task.execution}; recovery only scans running Tasks`,
-          }))
-        const warnings: string[] = []
-        const results: RunRecoveryTaskResult[] = []
-
-        const key = workspaceRunStateKey(root, feature)
-        const state = await store.read()
-        const record = state.runs[key]
-
-        for (const task of running) {
-          const taskRecord = record?.tasks[task.id]
-          if (taskRecord?.lastWorker !== undefined
-            && taskRecord.lastWorker !== 'none'
-            && taskRecord.lastWorker !== task.worker) {
-            warnings.push(
-              `Task ${task.id} names Worker ${task.worker} on the ticket but the persisted run state names `
-                + `${taskRecord.lastWorker}; the ticket Worker reference is authoritative.`,
-            )
-          }
-          results.push(await recoverTask(agent, root, feature, task, signal, warnings))
+        const lease = activity.tryAcquire(root, 'recovery')
+        if (lease === undefined) {
+          const active = activity.activeKind(root)
+          throw new RunRecoveryError(
+            'workspace-busy',
+            `Cannot recover while a live ${active === 'run' ? '/workspace-run loop' : 'Workspace activity'} is active for this Workspace. `
+              + 'Wait for it to finish; recovery will not reclassify a running Task with a live Worker or duplicate its Report.',
+          )
         }
+        try {
+          const feature = await resolveWorkspaceFeature(root, input.feature)
+          const listed = await tasks.list({
+            agent,
+            feature,
+            ...(signal === undefined ? {} : { signal }),
+          })
+          const running = listed.tasks.filter(task => task.execution === 'running')
+          const skipped: RunRecoverySkippedTask[] = listed.tasks
+            .filter(task => task.execution !== 'running')
+            .map(task => ({
+              taskId: task.id,
+              execution: task.execution,
+              reason: task.execution === 'done'
+                ? 'execution is done; terminal Tasks are never processed again'
+                : `execution is ${task.execution}; recovery only scans running Tasks`,
+            }))
+          const warnings: string[] = []
+          const results: RunRecoveryTaskResult[] = []
 
-        let runStateReconciled = false
-        const now = new Date().toISOString()
-        let needsRunStateWrite = record !== undefined && record.status === 'running'
-        if (!needsRunStateWrite && record !== undefined) {
-          for (const result of results) {
-            const taskRecord = record.tasks[result.taskId]
-            if (taskRecord?.execution !== result.execution) needsRunStateWrite = true
+          const key = workspaceRunStateKey(root, feature)
+          const state = await store.read()
+          const record = state.runs[key]
+
+          for (const task of running) {
+            const taskRecord = record?.tasks[task.id]
+            if (taskRecord?.lastWorker !== undefined
+              && taskRecord.lastWorker !== 'none'
+              && taskRecord.lastWorker !== task.worker) {
+              warnings.push(
+                `Task ${task.id} names Worker ${task.worker} on the ticket but the persisted run state names `
+                  + `${taskRecord.lastWorker}; the ticket Worker reference is authoritative.`,
+              )
+            }
+            results.push(await recoverTask(agent, root, feature, task, signal, warnings))
           }
-        }
-        if (needsRunStateWrite) {
-          await store.run(async (currentState) => {
-            const currentRecord = currentState.runs[key]
-            if (currentRecord === undefined) return
-            let changed = false
+
+          let runStateReconciled = false
+          const now = new Date().toISOString()
+          let needsRunStateWrite = record !== undefined && record.status === 'running'
+          if (!needsRunStateWrite && record !== undefined) {
             for (const result of results) {
-              const existing = currentRecord.tasks[result.taskId]
-              const next = {
-                ...(existing ?? { taskId: result.taskId, attempts: 0 }),
-                taskId: result.taskId,
-                execution: result.execution,
-                lastOutcome: result.outcome,
+              const taskRecord = record.tasks[result.taskId]
+              if (taskRecord?.execution !== result.execution) needsRunStateWrite = true
+            }
+          }
+          if (needsRunStateWrite) {
+            await store.run(async (currentState) => {
+              const currentRecord = currentState.runs[key]
+              if (currentRecord === undefined) return
+              let changed = false
+              for (const result of results) {
+                const existing = currentRecord.tasks[result.taskId]
+                const next = {
+                  ...(existing ?? { taskId: result.taskId, attempts: 0 }),
+                  taskId: result.taskId,
+                  execution: result.execution,
+                  lastOutcome: result.outcome,
+                }
+                if (existing?.execution !== next.execution || existing?.lastOutcome !== next.lastOutcome) {
+                  currentRecord.tasks[result.taskId] = next
+                  changed = true
+                }
               }
-              if (existing?.execution !== next.execution || existing?.lastOutcome !== next.lastOutcome) {
-                currentRecord.tasks[result.taskId] = next
+              if (currentRecord.status === 'running') {
+                currentRecord.status = 'stopped'
+                currentRecord.updatedAt = now
+                if (currentRecord.stoppedAt === undefined) currentRecord.stoppedAt = now
+                currentRecord.stopReason = 'host-restart-recovery'
+                if (results.length > 0) {
+                  currentRecord.stopTaskId = results[0]!.taskId
+                  currentRecord.stopMessage = results
+                    .map(result => `${result.taskId}: ${result.outcome} (${result.execution})`)
+                    .join('; ')
+                } else {
+                  currentRecord.stopMessage = 'Recovered after a Host restart or plugin reload; no running Task was found.'
+                }
                 changed = true
               }
-            }
-            if (currentRecord.status === 'running') {
-              currentRecord.status = 'stopped'
-              currentRecord.updatedAt = now
-              if (currentRecord.stoppedAt === undefined) currentRecord.stoppedAt = now
-              currentRecord.stopReason = 'host-restart-recovery'
-              if (results.length > 0) {
-                currentRecord.stopTaskId = results[0]!.taskId
-                currentRecord.stopMessage = results
-                  .map(result => `${result.taskId}: ${result.outcome} (${result.execution})`)
-                  .join('; ')
-              } else {
-                currentRecord.stopMessage = 'Recovered after a Host restart or plugin reload; no running Task was found.'
-              }
-              changed = true
-            }
-            if (changed) currentRecord.updatedAt = now
-          })
-          runStateReconciled = record?.status === 'running'
-        }
-        const followUpCount = results.reduce((count, result) => count + result.followUp.length, 0)
-        const lines: string[] = [
-          `Recovered feature ${feature} after a Host restart or plugin reload: `
-            + `${results.length} running Task(s) handled, ${skipped.length} non-running Task(s) skipped.`,
-        ]
-        for (const result of results) lines.push(result.message)
-        if (followUpCount > 0) lines.push('Human follow-up is required for the recovered Task(s); see each followUp list.')
-        if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
-        lines.push(
-          'No Worker was launched, no merge or rollback was performed, no worktree, branch, or uncommitted content was deleted, '
-            + 'and no triage Status was changed.',
-        )
-        return {
-          workspace: root,
-          feature,
-          runningTaskIds: running.map(task => task.id),
-          tasks: results,
-          skipped,
-          warnings,
-          runStateReconciled,
-          message: lines.join('\n'),
+              if (changed) currentRecord.updatedAt = now
+            })
+            runStateReconciled = record?.status === 'running'
+          }
+          const followUpCount = results.reduce((count, result) => count + result.followUp.length, 0)
+          const lines: string[] = [
+            `Recovered feature ${feature} after a Host restart or plugin reload: `
+              + `${results.length} running Task(s) handled, ${skipped.length} non-running Task(s) skipped.`,
+          ]
+          for (const result of results) lines.push(result.message)
+          if (followUpCount > 0) lines.push('Human follow-up is required for the recovered Task(s); see each followUp list.')
+          if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
+          lines.push(
+            'No Worker was launched, no merge or rollback was performed, no worktree, branch, or uncommitted content was deleted, '
+              + 'and no triage Status was changed.',
+          )
+          return {
+            workspace: root,
+            feature,
+            runningTaskIds: running.map(task => task.id),
+            tasks: results,
+            skipped,
+            warnings,
+            runStateReconciled,
+            message: lines.join('\n'),
+          }
+        } finally {
+          lease.release()
         }
       })
     },
