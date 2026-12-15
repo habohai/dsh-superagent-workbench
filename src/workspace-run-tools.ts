@@ -1,0 +1,187 @@
+/**
+ * Model-facing `/workspace-run` Host loop tool. Starting a run is mechanically
+ * gated by a real human `/workspace-run` invocation in the main Session log;
+ * the tool itself only executes the deterministic Host loop for one feature.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { TASK_PACKET_INPUT_PARAMETERS } from './task-packet-tools.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
+import type { WorkspaceRunOperations } from './workspace-run-operations.js'
+
+/** Tool name, kept under the plugin's `superagent_` prefix. */
+export const WORKSPACE_RUN_TOOL_NAME = 'superagent_run'
+
+const RUN_PLAN_PARAMETERS = {
+  task: TASK_PACKET_INPUT_PARAMETERS.task,
+  goal: TASK_PACKET_INPUT_PARAMETERS.goal,
+  acceptance: TASK_PACKET_INPUT_PARAMETERS.acceptance,
+  nonGoals: TASK_PACKET_INPUT_PARAMETERS.nonGoals,
+  readOnly: TASK_PACKET_INPUT_PARAMETERS.readOnly,
+  repos: TASK_PACKET_INPUT_PARAMETERS.repos,
+  facts: TASK_PACKET_INPUT_PARAMETERS.facts,
+  permissions: TASK_PACKET_INPUT_PARAMETERS.permissions,
+} as const
+
+const RUN_TASK_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', required: true },
+    execution: { type: 'string', required: true },
+    outcome: { type: 'string', required: true },
+    attempts: { type: 'integer', required: true },
+    retried: { type: 'boolean', required: true },
+    worker: { type: 'string' },
+    workerReportStatus: { type: 'string' },
+    integrationOutcome: { type: 'string' },
+    contextRecordId: { type: 'string' },
+    message: { type: 'string', required: true },
+  },
+} as const
+
+const RUN_TASK_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    execution: { type: 'string', required: true },
+    worker: { type: 'string', required: true },
+    eligibility: { type: 'string', required: true },
+    ready: { type: 'boolean', required: true },
+  },
+} as const
+
+const RUN_STATUS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    status: { type: 'string', required: true },
+    startedAt: { type: 'string', required: true },
+    updatedAt: { type: 'string', required: true },
+    stoppedAt: { type: 'string' },
+    stopReason: { type: 'string' },
+    stopTaskId: { type: 'string' },
+    stopMessage: { type: 'string' },
+    mainSessionId: { type: 'string', required: true },
+    maxConcurrent: { type: 'integer', required: true },
+  },
+} as const
+
+const RUN_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    status: { type: 'string' },
+    stopReason: { type: 'string' },
+    stopTaskId: { type: 'string' },
+    stopMessage: { type: 'string' },
+    invocationSeq: { type: 'integer' },
+    maxConcurrent: { type: 'integer' },
+    tasks: { type: 'array', items: RUN_TASK_RESULT_SCHEMA },
+    taskSummaries: { type: 'array', items: RUN_TASK_SUMMARY_SCHEMA },
+    dispatchedTaskIds: { type: 'array', items: { type: 'string' } },
+    completedTaskIds: { type: 'array', items: { type: 'string' } },
+    stoppedTaskIds: { type: 'array', items: { type: 'string' } },
+    contextRecordIds: { type: 'array', items: { type: 'string' } },
+    warnings: { type: 'array', items: { type: 'string' } },
+    run: RUN_STATUS_SCHEMA,
+    ready: { type: 'array', items: { type: 'string' } },
+    running: { type: 'array', items: { type: 'string' } },
+    review: { type: 'array', items: { type: 'string' } },
+    unfinished: { type: 'array', items: { type: 'string' } },
+  },
+} as const
+
+/**
+ * Register the plugin's deterministic run tool.
+ * @param ctx - real DSH Host context.
+ * @param operations - shared run operations.
+ */
+export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRunOperations): void {
+  ctx.tools.register(defineTool({
+    name: WORKSPACE_RUN_TOOL_NAME,
+    description: 'Start or inspect one deterministic /workspace-run loop for a single Superagent feature. '
+      + 'Starting requires a real human /workspace-run invocation in the calling main Session log; the invocation is consumed once. '
+      + 'Pass Task Packet inputs for every pending Task that may become dispatchable. '
+      + 'The Host schedules the ready frontier from Task execution/Blocked by, creates task worktrees, validates Task Packets, dispatches Workers up to Config worker.maxConcurrent and DSH subagent capacity, collects Reports, integrates done Tasks, updates Task tickets and pending agent-inferred Context records, and automatically re-dispatches a Task at most once after a non-done Report. '
+      + 'It stops and preserves the scene on blocked/needs-decision/failed Tasks, missing authorization, no ready Task with unfinished Tasks, or an explicit stop condition. '
+      + 'It never writes implementation, requests per-Worker confirmation, creates PRs, pushes, merges a trunk branch, or publishes. '
+      + 'Only the bound main Session may call this tool; Workers cannot. Use action status for a read-only view.',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['start', 'status'],
+        required: true,
+        description: 'Start a run or read the current run/task status.',
+      },
+      feature: {
+        type: 'string',
+        description: 'Feature directory name under .scratch/. Omit only when the Workspace has exactly one feature.',
+      },
+      plan: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: RUN_PLAN_PARAMETERS,
+        },
+        description: 'Task Packet inputs for pending Tasks. Required for start when any pending Task may become dispatchable; optional for a status query.',
+      },
+    },
+    isConcurrencySafe: () => false,
+    output: {
+      schema: RUN_RESULT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    async execute(args, exec) {
+      if (exec.agent === undefined) {
+        throw new Error('superagent_run requires a calling Agent (the Workspace main Session).')
+      }
+      if (args.action === 'status') {
+        const result = await operations.status({
+          agent: exec.agent,
+          ...(args.feature === undefined ? {} : { feature: args.feature }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'status',
+          message: result.message,
+          workspace: result.workspace,
+          feature: result.feature,
+          ...(result.run === undefined ? {} : { run: result.run, status: result.run.status }),
+          taskSummaries: result.taskSummaries,
+          ready: result.ready,
+          running: result.running,
+          review: result.review,
+          unfinished: result.unfinished,
+        }
+      }
+      if (args.action === 'start') {
+        const result = await operations.start({
+          agent: exec.agent,
+          ...(args.feature === undefined ? {} : { feature: args.feature }),
+          plan: args.plan ?? [],
+          signal: exec.signal,
+        })
+        return {
+          action: 'start',
+          ...result,
+        }
+      }
+      throw new Error(`unsupported action ${String(args.action)}`)
+    },
+  }))
+
+  guardToolFromWorkers(ctx, {
+    toolName: WORKSPACE_RUN_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_run; only the bound main Session can start or inspect a run.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_RUN_FORBIDDEN' },
+  })
+}

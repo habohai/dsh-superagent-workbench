@@ -15,6 +15,7 @@ after(async () => {
 test('the official profile bundle patch loads the plugin and its validated config', async () => {
   const names = host.ctx.tools.getAll().map(entry => entry.name)
   assert.ok(names.includes('superagent_workspace'), 'bundle patch registered the Host tool')
+  assert.ok(names.includes('superagent_run'), 'bundle patch registered the run orchestration tool')
   assert.equal(names.includes('superagent_probe'), false, 'the T01 probe tool is gone')
 
   const batch = await host.ctx.tools.execute({
@@ -32,6 +33,10 @@ test('the official profile bundle patch loads the plugin and its validated confi
 
   const skills = await host.ctx.skills.list()
   assert.equal(skills.some(skill => skill.name === 'superagent-probe'), false)
+  const runSkill = skills.find(skill => skill.name === 'workspace-run')
+  assert.ok(runSkill, 'the plugin registers the workspace-run skill')
+  assert.equal(runSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-run')
+  assert.equal(runSkill.invocation.userInvocable, true, 'the human can invoke /workspace-run')
 
   const handle = await host.ctx.agents.create({
     sessionId: 'bundle-command-agent',
