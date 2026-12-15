@@ -1,9 +1,22 @@
 # dsh-superagent-workbench
 
-`dsh-feature-workbench` 的完整继任者。
+`dsh-feature-workbench` 的完整继任者，按 DeepSeek Harness 官方插件契约从零开发。
 
-- 领域：Workspace 是需求的资源事实层；主控编排；Worker 是一次临时执行。
-- 插件契约：从第一天遵循 DeepSeek Harness 官方插件方式（Context、`defineTool`、Config/Schemastery、`engines.dsh`、真实 Host 契约测试）。
-- 旧插件：`dsh-feature-workbench` 保持稳定，只修 bug；不在运行时依赖它。
+- **Workspace** 是需求的资源事实层：保存仓库 Worktree、文档和上下文记录。
+- **主控**是绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、验收和集成。
+- **Worker** 是一次临时 subagent 执行，只拿 Task Packet 和分配的上下文。
+- **旧插件** `dsh-feature-workbench` 保持稳定，只修 bug；本插件不在运行时依赖它。
 
-需求、spec 与决策记录存放在这个插件的需求 Workspace 中，不放在本仓库。
+需求、spec 与决策记录存放在本插件的需求 Workspace 中，不放在本仓库。
+
+## 开发
+
+工具链由仓库根的 `.mise.toml` 固定（Node 24.22.3、pnpm 12.6.0）：
+
+```sh
+mise install
+pnpm install
+pnpm check
+```
+
+`pnpm check` 包含类型检查、Client 构建、单元/Client 测试，以及在真实 DSH 运行时中运行的 Host 契约测试；后者需要当前 DSH 环境提供的 `DSH_NODE_EXECUTABLE`。本插件不需要 Python 或 uv。
