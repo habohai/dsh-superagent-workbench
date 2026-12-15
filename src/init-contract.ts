@@ -156,6 +156,14 @@ export function initializationPrompt(input: InitializationPromptInput): string {
       + 'and does not create or change PRD or design. Keep the note findings agent-inferred.',
     )
   }
+  if (input.range === 2) {
+    lines.push(
+      'Range 2 reuses the fixed requirements interview and AGENTS.md completion. Call the superagent_init tool with '
+      + 'action "execute"; it then drafts docs/prd.md and docs/design.md only when they are missing, leaves existing '
+      + 'files untouched, marks unknown items 待补, and appends the range-2 initialization context record. Do not ask '
+      + 'extra requirements questions and do not write the requirement source, PRD, or design yourself.',
+    )
+  }
   if (input.range === 4) {
     lines.push(
       'Range 4 means no initialization: do not create or modify any Workspace file and do not write a context record.',
