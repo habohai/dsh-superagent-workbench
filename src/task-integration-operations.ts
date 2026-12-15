@@ -112,7 +112,7 @@ export interface TaskIntegrationOperations {
   integrate(input: TaskIntegrationInput): Promise<TaskIntegrationResult>
 }
 
-function isWorkerReportEntry(entry: ExecutionEntry): boolean {
+export function isWorkerReportEntry(entry: ExecutionEntry): boolean {
   if (typeof entry.reference === 'string' && entry.reference.startsWith('worker-session:')) return true
   const worker = typeof entry.worker === 'string' ? entry.worker.trim() : ''
   return worker !== '' && worker !== 'none'

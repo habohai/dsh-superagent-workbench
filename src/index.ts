@@ -28,12 +28,14 @@ import { createTaskOperations } from './task-operations.js'
 import { createTaskPacketOperations } from './task-packet-operations.js'
 import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
-import { registerWorkspaceInitSkill } from './skills.js'
+import { registerWorkspaceInitSkill, registerWorkspaceRunSkill } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createTaskIntegrationOperations } from './task-integration-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
+import { createWorkspaceRunOperations } from './workspace-run-operations.js'
+import { registerWorkspaceRunTools } from './workspace-run-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -44,7 +46,34 @@ export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
-export { WORKSPACE_INIT_SKILL_NAME } from './skills.js'
+export { WORKSPACE_INIT_SKILL_NAME, WORKSPACE_RUN_SKILL_NAME } from './skills.js'
+export { WORKSPACE_RUN_TOOL_NAME } from './workspace-run-tools.js'
+export {
+  WorkspaceRunError,
+  createWorkspaceRunOperations,
+} from './workspace-run-operations.js'
+export type {
+  WorkspaceRunErrorCode,
+  WorkspaceRunOperations,
+  WorkspaceRunResult,
+  WorkspaceRunStartInput,
+  WorkspaceRunStatusInput,
+  WorkspaceRunStatusResult,
+  WorkspaceRunTaskPlan,
+  WorkspaceRunTaskResult,
+  WorkspaceRunTaskSummary,
+} from './workspace-run-operations.js'
+export {
+  WorkspaceRunStore,
+  workspaceRunStateKey,
+  workspaceRunStatePath,
+} from './workspace-run.js'
+export type {
+  WorkspaceRunRecord,
+  WorkspaceRunSessionState,
+  WorkspaceRunState,
+  WorkspaceRunTaskState,
+} from './workspace-run.js'
 export {
   INIT_AUTHOR,
   REQUIREMENT_SOURCE_PENDING,
@@ -100,6 +129,7 @@ export {
   createWorkerOperations,
 } from './worker-operations.js'
 export type {
+  WorkerDispatchInput,
   WorkerDispatchOutcome,
   WorkerDispatchResult,
   WorkerOperations,
@@ -163,6 +193,7 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceCommand(ctx, operations, initOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
+  registerWorkspaceRunSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
@@ -197,4 +228,15 @@ export function apply(ctx: Context, config: Config): void {
     policies: workerPolicies,
   })
   registerWorkerTools(ctx, workerOperations)
+  const workspaceRunOperations = createWorkspaceRunOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+    taskPackets: taskPacketOperations,
+    workers: workerOperations,
+    integration: taskIntegrationOperations,
+    context: contextOperations,
+    maxConcurrent: effective.worker.maxConcurrent,
+  })
+  registerWorkspaceRunTools(ctx, workspaceRunOperations)
 }

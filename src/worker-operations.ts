@@ -62,9 +62,19 @@ export interface WorkerDispatchResult {
   message: string
 }
 
+/** Worker dispatch input with an optional reservation observer for run handoff. */
+export interface WorkerDispatchInput extends TaskPacketInput {
+  /**
+   * Best-effort observer called after the Task ticket is reserved as running
+   * and before the Worker is launched. Orchestration may persist the Worker
+   * Session id from here so a Host restart can recover without a duplicate.
+   */
+  onWorkerReserved?: (workerId: string) => void | Promise<void>
+}
+
 /** Operations exposed through the Worker tool and reusable by later tickets. */
 export interface WorkerOperations {
-  dispatch(input: TaskPacketInput): Promise<WorkerDispatchResult>
+  dispatch(input: WorkerDispatchInput): Promise<WorkerDispatchResult>
 }
 
 const REPORT_EXECUTION_STATE: Record<ReportStatus, ExecutionState> = {
@@ -186,6 +196,14 @@ export function createWorkerOperations(
         allowedTools: new Set(packet.packet.permissions.tools),
         allowedSkills: new Set(packet.packet.permissions.skills),
       })
+
+      if (input.onWorkerReserved !== undefined) {
+        try {
+          await input.onWorkerReserved(workerId)
+        } catch (error) {
+          ctx.logger.warn('superagent: Worker reservation observer failed: %o', error)
+        }
+      }
 
       const signal = input.signal ?? new AbortController().signal
       let activation

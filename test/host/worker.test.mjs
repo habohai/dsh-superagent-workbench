@@ -11,6 +11,7 @@ const CONTEXT_TOOL = 'superagent_context'
 const TASK_TOOL = 'superagent_task'
 const PACKET_TOOL = 'superagent_task_packet'
 const WORKER_TOOL = 'superagent_worker'
+const RUN_TOOL = 'superagent_run'
 const INIT_TOOL = 'superagent_init'
 
 let host
@@ -34,7 +35,6 @@ before(async () => {
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   ))
   for (const [name, content] of [
-    ['workspace-run', 'PLUGIN-RUN-CONTENT'],
     ['worker-style', 'WORKER-STYLE-CONTENT'],
     ['unlisted-skill', 'UNLISTED-SKILL-CONTENT'],
   ]) {
@@ -502,6 +502,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
       'edit', 'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
       'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
+      'superagent_run',
     ]) {
       assert.equal(visible.includes(denied), false, `Worker tool list excludes ${denied}`)
     }
@@ -515,6 +516,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
       [TASK_TOOL, { action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'failed' }],
       [PACKET_TOOL, args],
       [WORKER_TOOL, args],
+      [RUN_TOOL, { action: 'status' }],
     ]
     for (const [tool, toolArgs] of forbiddenCalls) {
       const rejected = await callTool(ctx, childAgent, tool, toolArgs)
@@ -572,7 +574,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
       : (Array.isArray(message.content)
         ? message.content.filter(block => block?.type === 'text').map(block => block.text)
         : [])
-  )).join('\n')
+  )).join('\n').split(host.workspace).join('<plugin>').split(host.home).join('<host>')
   assert.match(messageText, /worker-style/, 'the Worker skill catalog includes the Task Packet skill')
   assert.equal(messageText.includes('workspace-init'), false, 'the Worker skill catalog excludes plugin init skills')
   assert.equal(messageText.includes('workspace-run'), false, 'the Worker skill catalog excludes plugin orchestration skills')
@@ -944,6 +946,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
       'write', 'edit', 'apply_patch', 'bash', 'glob', 'grep',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
       'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
+      'superagent_run',
     ]) {
       assert.equal(visible.includes(denied), false, `auxiliary tool list excludes ${denied}`)
     }
@@ -956,6 +959,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
       [TASK_TOOL, { action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'failed' }],
       [PACKET_TOOL, args],
       [WORKER_TOOL, args],
+      [RUN_TOOL, { action: 'status' }],
     ]
     for (const [tool, toolArgs] of forbiddenCalls) {
       const rejected = await callTool(ctx, aux.agent, tool, toolArgs)

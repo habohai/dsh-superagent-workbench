@@ -1,0 +1,1064 @@
+/**
+ * Deterministic `/workspace-run` orchestration for one Workspace feature.
+ *
+ * The loop is Host logic, not a model-authored schedule. A human explicitly
+ * invokes the `workspace-run` skill; the main Session then calls this operation
+ * once with Task Packet inputs. The Host picks the ready frontier from T09,
+ * creates task worktrees through T10, validates/builds Task Packets through
+ * T11, dispatches real Workers through T12, integrates done Reports through
+ * T13, and records the Task outcome through the shared Task/Context
+ * operations. It never writes implementation, pushes, opens PRs, or merges a
+ * trunk branch, and it never asks for per-Worker confirmation.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-session-query'
+import type {} from '@deepseek-ai/dsh-subagent'
+import { randomUUID } from 'node:crypto'
+import { readdir, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { ContextOperations } from './context-operations.js'
+import type { ContextScopeEntry } from './context-record.js'
+import { WORKSPACE_RUN_SKILL_NAME } from './skills.js'
+import { isWorkerReportEntry } from './task-integration-operations.js'
+import type { TaskIntegrationOperations, TaskIntegrationResult } from './task-integration-operations.js'
+import type { TaskOperations, TaskView } from './task-operations.js'
+import type { TaskPacketInput, TaskPacketOperations } from './task-packet-operations.js'
+import { normalizeNumberKey } from './task-tickets.js'
+import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import type { WorkerDispatchResult, WorkerOperations } from './worker-operations.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunTaskState } from './workspace-run.js'
+
+/** Task Packet input for one Task in a run, without the acting Agent/feature. */
+export type WorkspaceRunTaskPlan = Omit<TaskPacketInput, 'agent' | 'feature' | 'signal'>
+
+/** Input for starting one explicit `/workspace-run` loop. */
+export interface WorkspaceRunStartInput {
+  agent: Agent
+  /** Feature directory; omittable only when the Workspace has exactly one feature. */
+  feature?: string
+  /** Task Packet input for every pending Task that may become dispatchable. */
+  plan: WorkspaceRunTaskPlan[]
+  signal?: AbortSignal
+}
+
+/** Input for reading the current run/task state. */
+export interface WorkspaceRunStatusInput {
+  agent: Agent
+  feature?: string
+  signal?: AbortSignal
+}
+
+/** Stable run failure codes before the loop starts. */
+export type WorkspaceRunErrorCode =
+  | 'invalid-request'
+  | 'workspace-changed'
+  | 'feature-required'
+  | 'feature-not-found'
+  | 'explicit-invocation-required'
+  | 'run-in-progress'
+  | 'plan-required'
+  | 'invalid-plan'
+
+/** Typed run failure for request, authorization, or plan problems. */
+export class WorkspaceRunError extends Error {
+  /**
+   * @param code - stable machine code.
+   * @param message - human-readable reason.
+   * @param details - optional structured facts.
+   */
+  constructor(
+    readonly code: WorkspaceRunErrorCode,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message)
+    this.name = 'WorkspaceRunError'
+  }
+}
+
+/** One Task's result in the run summary. */
+export interface WorkspaceRunTaskResult {
+  taskId: string
+  execution: string
+  outcome: string
+  attempts: number
+  retried: boolean
+  worker?: string
+  workerReportStatus?: string
+  integrationOutcome?: string
+  contextRecordId?: string
+  message: string
+}
+
+/** Compact status view of a Task for `superagent_run` status. */
+export interface WorkspaceRunTaskSummary {
+  id: string
+  title: string
+  execution: string
+  worker: string
+  eligibility: string
+  ready: boolean
+}
+
+/** Result of one started run. */
+export interface WorkspaceRunResult {
+  workspace: string
+  feature: string
+  status: 'completed' | 'stopped'
+  stopReason?: string
+  stopTaskId?: string
+  stopMessage?: string
+  invocationSeq: number
+  maxConcurrent: number
+  tasks: WorkspaceRunTaskResult[]
+  dispatchedTaskIds: string[]
+  completedTaskIds: string[]
+  stoppedTaskIds: string[]
+  contextRecordIds: string[]
+  warnings: string[]
+  message: string
+}
+
+/** Result of a read-only status query. */
+export interface WorkspaceRunStatusResult {
+  workspace: string
+  feature: string
+  run?: {
+    status: string
+    startedAt: string
+    updatedAt: string
+    stoppedAt?: string
+    stopReason?: string
+    stopTaskId?: string
+    stopMessage?: string
+    mainSessionId: string
+    maxConcurrent: number
+  }
+  taskSummaries: WorkspaceRunTaskSummary[]
+  ready: string[]
+  running: string[]
+  review: string[]
+  unfinished: string[]
+  message: string
+}
+
+/** Operations exposed through the run tool and reusable by T15/T16. */
+export interface WorkspaceRunOperations {
+  start(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult>
+  status(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult>
+}
+
+interface StopState {
+  reason: string
+  taskId?: string
+  message: string
+}
+
+interface SettledDispatch {
+  taskId: string
+  result?: WorkerDispatchResult
+  error?: unknown
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isEnoent(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+function contentText(content: readonly unknown[]): string {
+  const lines: string[] = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const candidate = block as { type?: unknown; text?: unknown }
+    if (candidate.type === 'text' && typeof candidate.text === 'string') lines.push(candidate.text)
+  }
+  return lines.join('')
+}
+
+async function featureDirectories(root: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (isEnoent(error)) return []
+    throw error
+  }
+  const features: string[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    try {
+      const info = await stat(join(root, '.scratch', entry.name, 'issues'))
+      if (info.isDirectory()) features.push(entry.name)
+    } catch (error) {
+      if (!isEnoent(error)) throw error
+    }
+  }
+  return features.sort((left, right) => left.localeCompare(right))
+}
+
+async function resolveFeature(root: string, requested: string | undefined): Promise<string> {
+  const features = await featureDirectories(root)
+  if (typeof requested === 'string' && requested.trim() !== '') {
+    const feature = requested.trim()
+    if (!features.includes(feature)) {
+      throw new WorkspaceRunError(
+        'feature-not-found',
+        `Feature ${JSON.stringify(feature)} has no issues directory under .scratch/. `
+          + `Available features: ${features.length === 0 ? '(none)' : features.join(', ')}.`,
+        { feature, available: features },
+      )
+    }
+    return feature
+  }
+  if (features.length === 0) {
+    throw new WorkspaceRunError(
+      'feature-not-found',
+      'No feature with an .scratch/<feature>/issues directory exists in this Workspace.',
+      { available: [] },
+    )
+  }
+  if (features.length > 1) {
+    throw new WorkspaceRunError(
+      'feature-required',
+      `Multiple features exist (${features.join(', ')}); select exactly one feature for /workspace-run. `
+        + 'The run never crosses features automatically.',
+      { available: features },
+    )
+  }
+  return features[0] as string
+}
+
+async function latestInvocationSeq(
+  ctx: Context,
+  agent: Agent,
+): Promise<number | undefined> {
+  const snapshot = await ctx.sessionQuery.readSession(agent.id)
+  let latest: number | undefined
+  for (const event of snapshot.events) {
+    if (event.type !== 'user/message') continue
+    const message = event.data as {
+      source?: { kind?: unknown; name?: unknown }
+      content?: readonly unknown[]
+    }
+    const source = message.source
+    if (source === undefined || source === null || typeof source !== 'object') continue
+    let matches = false
+    if (source.kind === 'skill-invocation' && source.name === WORKSPACE_RUN_SKILL_NAME) {
+      matches = true
+    } else if (source.kind === 'user') {
+      const text = contentText(message.content ?? []).trim()
+      const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
+      matches = firstLine === '/workspace-run' || firstLine.startsWith('/workspace-run ')
+    }
+    if (!matches) continue
+    const seq = Number(event.seq)
+    if (!Number.isFinite(seq)) continue
+    latest = latest === undefined ? seq : Math.max(latest, seq)
+  }
+  return latest
+}
+
+function resolvePlanEntries(
+  plans: readonly WorkspaceRunTaskPlan[],
+  feature: string,
+  tasks: readonly TaskView[],
+): Map<string, WorkspaceRunTaskPlan> {
+  if (!Array.isArray(plans)) {
+    throw new WorkspaceRunError('invalid-plan', 'The run plan must be an array of Task Packet inputs.')
+  }
+  const resolved = new Map<string, WorkspaceRunTaskPlan>()
+  for (const [index, entry] of plans.entries()) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new WorkspaceRunError('invalid-plan', `plan[${index}] must be a Task Packet input object.`)
+    }
+    const rawTask = typeof entry.task === 'string' ? entry.task.trim() : ''
+    if (rawTask === '') {
+      throw new WorkspaceRunError('invalid-plan', `plan[${index}].task must be a feature-qualified task id or ticket number.`)
+    }
+    let numberKey: string | undefined
+    const qualified = /^([^/\s]+)\/(\d+)$/u.exec(rawTask)
+    if (qualified !== null) {
+      if (qualified[1] !== feature) {
+        throw new WorkspaceRunError(
+          'invalid-plan',
+          `plan[${index}] names Task ${JSON.stringify(rawTask)} outside feature ${JSON.stringify(feature)}; one run handles one feature.`,
+          { task: rawTask, feature },
+        )
+      }
+      numberKey = normalizeNumberKey(qualified[2] ?? '')
+    } else if (/^\d+$/u.test(rawTask)) {
+      numberKey = normalizeNumberKey(rawTask)
+    } else {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        `plan[${index}].task ${JSON.stringify(rawTask)} must be <feature>/<NN> or <NN>.`,
+        { task: rawTask },
+      )
+    }
+    const matches = tasks.filter(task => normalizeNumberKey(task.number) === numberKey)
+    if (matches.length === 0) {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        `plan[${index}] names Task ${JSON.stringify(rawTask)}, which does not exist in feature ${JSON.stringify(feature)}.`,
+        { task: rawTask, feature },
+      )
+    }
+    if (matches.length > 1) {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        `plan[${index}] names ambiguous Task number ${JSON.stringify(rawTask)} in feature ${JSON.stringify(feature)}.`,
+        { task: rawTask, feature },
+      )
+    }
+    const taskId = matches[0]!.id
+    if (resolved.has(taskId)) {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        `plan includes more than one Task Packet input for ${taskId}.`,
+        { task: taskId },
+      )
+    }
+    resolved.set(taskId, entry)
+  }
+  return resolved
+}
+
+function packetInput(
+  agent: Agent,
+  feature: string,
+  taskId: string,
+  plan: WorkspaceRunTaskPlan,
+  signal: AbortSignal | undefined,
+): TaskPacketInput {
+  return {
+    agent,
+    feature,
+    task: taskId,
+    goal: plan.goal,
+    acceptance: plan.acceptance,
+    nonGoals: plan.nonGoals,
+    ...(plan.readOnly === undefined ? {} : { readOnly: plan.readOnly }),
+    repos: plan.repos,
+    ...(plan.facts === undefined ? {} : { facts: plan.facts }),
+    permissions: plan.permissions,
+    ...(signal === undefined ? {} : { signal }),
+  }
+}
+
+function slugForId(value: string): string {
+  const slug = value.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '')
+  return slug.slice(0, 20) === '' ? 'x' : slug.slice(0, 20)
+}
+
+function uniqueContextId(feature: string, taskId: string): string {
+  const number = taskId.split('/').pop() ?? 'task'
+  const random = randomUUID().replaceAll('-', '').slice(0, 8)
+  return `run-${slugForId(feature)}-${slugForId(number)}-${Date.now().toString(36)}-${random}`
+}
+
+function workerReportCount(task: TaskView): number {
+  return task.executionEntries.filter(entry => isWorkerReportEntry(entry)).length
+}
+
+/**
+ * Create the Host-bound run operation surface.
+ * @param ctx - real Host context with session query and subagent capacity.
+ * @param deps - shared Workspace, Task, Worker, integration, and Context operations.
+ * @returns run operations for the bound main Session.
+ */
+export function createWorkspaceRunOperations(
+  ctx: Context,
+  deps: {
+    workspace: WorkspaceOperations
+    tasks: TaskOperations
+    worktrees: TaskWorktreeOperations
+    taskPackets: TaskPacketOperations
+    workers: WorkerOperations
+    integration: TaskIntegrationOperations
+    context: ContextOperations
+    maxConcurrent: number
+    store?: WorkspaceRunStore
+  },
+): WorkspaceRunOperations {
+  const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
+  const store = deps.store ?? new WorkspaceRunStore()
+  const activeRuns = new Set<string>()
+
+  const signalOption = (signal: AbortSignal | undefined) => (
+    signal === undefined ? {} : { signal }
+  )
+
+  async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
+    const bound = await workspace.requireBoundMain({
+      agent,
+      ...signalOption(signal),
+    })
+    return bound.workspace.root
+  }
+
+  async function recordContext(
+    agent: Agent,
+    feature: string,
+    taskId: string,
+    ticketFile: string | undefined,
+    repoScope: readonly string[],
+    statement: string,
+    openQuestions: readonly string[],
+    links: readonly string[],
+    warnings: string[],
+  ): Promise<string | undefined> {
+    const scope: ContextScopeEntry[] = [
+      ...repoScope.map(repo => ({ kind: 'repo' as const, value: repo })),
+      ...(ticketFile === undefined ? [] : [{ kind: 'doc' as const, value: ticketFile }]),
+    ]
+    if (scope.length === 0) {
+      scope.push({ kind: 'doc', value: `.scratch/${feature}/issues` })
+    }
+    const id = uniqueContextId(feature, taskId)
+    try {
+      await context.append({
+        agent,
+        record: {
+          id,
+          date: new Date().toISOString().slice(0, 10),
+          author: 'workspace-run',
+          origin: 'agent-inferred',
+          status: 'pending',
+          scope,
+          statement,
+          ...(openQuestions.length === 0 ? {} : { openQuestions: [...openQuestions] }),
+          ...(links.length === 0 ? {} : { links: [...links] }),
+        },
+      })
+      return id
+    } catch (error) {
+      warnings.push(`Context record for ${taskId} could not be appended: ${errorText(error)}`)
+      return undefined
+    }
+  }
+
+  return {
+    async start(input) {
+      input.signal?.throwIfAborted()
+      const agent = input.agent
+      const root = await boundRoot(agent, input.signal)
+      const sessionId = String(agent.id)
+
+      const invocationSeq = await latestInvocationSeq(ctx, agent)
+      if (invocationSeq === undefined) {
+        throw new WorkspaceRunError(
+          'explicit-invocation-required',
+          'A run starts only after the human explicitly invokes /workspace-run in this Session. '
+            + 'The model cannot start the loop on its own; ask the human to invoke /workspace-run.',
+        )
+      }
+      const before = await store.read()
+      const consumed = before.sessions[sessionId]?.consumedInvocationSeq ?? 0
+      if (invocationSeq <= consumed) {
+        throw new WorkspaceRunError(
+          'explicit-invocation-required',
+          'This /workspace-run invocation has already been consumed by a started run. '
+            + 'A new run requires a new explicit human invocation of /workspace-run.',
+          { invocationSeq, consumedInvocationSeq: consumed },
+        )
+      }
+
+      const feature = await resolveFeature(root, input.feature)
+      const key = workspaceRunStateKey(root, feature)
+      if (activeRuns.has(key)) {
+        throw new WorkspaceRunError(
+          'run-in-progress',
+          `A /workspace-run loop is already active for feature ${JSON.stringify(feature)} in this Workspace.`,
+          { feature },
+        )
+      }
+      const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+      const runningTasks = listed.tasks.filter(task => task.execution === 'running')
+      const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
+
+      if (runningTasks.length === 0) {
+        const missing = listed.tasks
+          .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible' && !planEntries.has(task.id))
+          .map(task => task.id)
+        if (missing.length > 0) {
+          throw new WorkspaceRunError(
+            'plan-required',
+            `Provide Task Packet inputs for every pending Task before starting the run: ${missing.join(', ')}.`,
+            { missing },
+          )
+        }
+      }
+
+      let capacityLimit = deps.maxConcurrent
+      let capacityRunning = 0
+      try {
+        const capacity = ctx.subagents.capacityOf(agent)
+        capacityLimit = capacity.limit
+        capacityRunning = capacity.running
+      } catch (error) {
+        ctx.logger.warn('superagent: reading DSH subagent capacity failed: %o', error)
+      }
+      const maxConcurrent = Math.max(0, Math.min(
+        deps.maxConcurrent,
+        capacityLimit,
+        Math.max(0, capacityLimit - capacityRunning),
+      ))
+      activeRuns.add(key)
+
+      try {
+        await store.run(async (state) => {
+          const currentConsumed = state.sessions[sessionId]?.consumedInvocationSeq ?? 0
+          if (invocationSeq <= currentConsumed) {
+            throw new WorkspaceRunError(
+              'explicit-invocation-required',
+              'This /workspace-run invocation was consumed by another start. A new explicit human invocation is required.',
+              { invocationSeq, consumedInvocationSeq: currentConsumed },
+            )
+          }
+          state.sessions[sessionId] = { consumedInvocationSeq: invocationSeq }
+          const now = new Date().toISOString()
+          const record: WorkspaceRunRecord = {
+            workspace: root,
+            feature,
+            mainSessionId: sessionId,
+            status: 'running',
+            startedAt: now,
+            updatedAt: now,
+            maxConcurrent,
+            tasks: {},
+          }
+          state.runs[key] = record
+        })
+
+        const warnings: string[] = []
+        const taskResults = new Map<string, WorkspaceRunTaskResult>()
+        const dispatchedTaskIds: string[] = []
+        const completedTaskIds: string[] = []
+        const stoppedTaskIds: string[] = []
+        const contextRecordIds: string[] = []
+        const attempts = new Map<string, number>()
+        const launched = new Set<string>()
+        const inFlight = new Map<string, Promise<void>>()
+        const settled: SettledDispatch[] = []
+        const plans = planEntries
+        let stop: StopState | undefined
+
+        const updateRunTask = async (taskId: string, patch: Partial<WorkspaceRunTaskState>): Promise<void> => {
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined) return
+            const current: WorkspaceRunTaskState = record.tasks[taskId]
+              ?? { taskId, attempts: attempts.get(taskId) ?? 0 }
+            record.tasks[taskId] = { ...current, ...patch }
+            record.updatedAt = new Date().toISOString()
+          })
+        }
+
+        const dispatchTask = async (
+          taskId: string,
+          plan: WorkspaceRunTaskPlan,
+          signal: AbortSignal | undefined,
+        ): Promise<WorkerDispatchResult> => {
+          const packet = packetInput(agent, feature, taskId, plan, signal)
+          if (plan.readOnly !== true) {
+            await worktrees.create({
+              agent,
+              feature,
+              task: taskId,
+              repos: plan.repos.map(resource => resource.repo),
+              ...signalOption(signal),
+            })
+          }
+          await taskPackets.validate(packet)
+          return await workers.dispatch({
+            ...packet,
+            onWorkerReserved: async (workerId) => {
+              await updateRunTask(taskId, {
+                attempts: attempts.get(taskId) ?? 1,
+                lastWorker: workerId,
+                execution: 'running',
+              })
+            },
+          })
+        }
+
+        const recordTaskResult = (result: WorkspaceRunTaskResult): void => {
+          taskResults.set(result.taskId, result)
+          if (result.outcome === 'integrated') {
+            if (!completedTaskIds.includes(result.taskId)) completedTaskIds.push(result.taskId)
+          } else if (!stoppedTaskIds.includes(result.taskId)) {
+            stoppedTaskIds.push(result.taskId)
+          }
+          if (result.contextRecordId !== undefined && !contextRecordIds.includes(result.contextRecordId)) {
+            contextRecordIds.push(result.contextRecordId)
+          }
+        }
+
+        const integrateTask = async (
+          taskId: string,
+          task: TaskView,
+        ): Promise<void> => {
+          let integrated: TaskIntegrationResult
+          try {
+            integrated = await integration.integrate({
+              agent,
+              feature,
+              task: taskId,
+              ...signalOption(input.signal),
+            })
+          } catch (error) {
+            const message = `Task ${taskId} integration could not run: ${errorText(error)}`
+            stop = stop ?? { reason: 'integration-failed', taskId, message }
+            recordTaskResult({
+              taskId,
+              execution: task.execution,
+              outcome: 'integration-error',
+              attempts: attempts.get(taskId) ?? 0,
+              retried: (attempts.get(taskId) ?? 0) > 1,
+              message,
+            })
+            return
+          }
+          const execution = integrated.execution
+          if (integrated.outcome === 'integrated') {
+            const contextRecordId = await recordContext(
+              agent,
+              feature,
+              taskId,
+              task.file,
+              integrated.repos.map(repo => repo.repo),
+              `Automatic run record for Task ${taskId}: integrated into the requirement worktrees and verified. `
+                + `Integrated repositories: ${integrated.integratedRepos.length === 0 ? 'none (read-only Task)' : integrated.integratedRepos.join(', ')}.`,
+              [],
+              [task.file, `integration:${taskId}`],
+              warnings,
+            )
+            recordTaskResult({
+              taskId,
+              execution,
+              outcome: 'integrated',
+              attempts: attempts.get(taskId) ?? 0,
+              retried: (attempts.get(taskId) ?? 0) > 1,
+              ...(integrated.cleanup?.error === undefined ? {} : { message: `Cleanup: ${integrated.cleanup.error}` }),
+              ...(contextRecordId === undefined ? {} : { contextRecordId }),
+              message: integrated.message,
+            })
+            await updateRunTask(taskId, { execution, lastOutcome: 'integrated' })
+            return
+          }
+          const message = `Task ${taskId} integration stopped and the Task is blocked: ${integrated.message}`
+          stop = stop ?? { reason: 'integration-blocked', taskId, message }
+          const contextRecordId = await recordContext(
+            agent,
+            feature,
+            taskId,
+            task.file,
+            integrated.repos.map(repo => repo.repo),
+            `Automatic run record for Task ${taskId}: integration blocked. ${integrated.message}`,
+            integrated.notIntegratedRepos.map(repo => `Not integrated: ${repo}`),
+            [task.file, `integration:${taskId}`],
+            warnings,
+          )
+          recordTaskResult({
+            taskId,
+            execution,
+            outcome: 'integration-blocked',
+            attempts: attempts.get(taskId) ?? 0,
+            retried: (attempts.get(taskId) ?? 0) > 1,
+            ...(contextRecordId === undefined ? {} : { contextRecordId }),
+            message,
+          })
+          await updateRunTask(taskId, { execution, lastOutcome: 'integration-blocked' })
+        }
+
+        const handleDispatchResult = async (
+          taskId: string,
+          result: WorkerDispatchResult,
+          allowRetry: boolean,
+          plan: WorkspaceRunTaskPlan,
+        ): Promise<void> => {
+          const attempt = attempts.get(taskId) ?? 1
+          await updateRunTask(taskId, {
+            attempts: attempt,
+            lastWorker: result.worker,
+            lastOutcome: result.outcome,
+            execution: result.execution,
+          })
+          const read = await tasks.read({
+            agent,
+            feature,
+            task: taskId,
+            ...signalOption(input.signal),
+          })
+          if (result.outcome === 'done' || result.execution === 'review') {
+            await integrateTask(taskId, read.task)
+            return
+          }
+
+          const reports = workerReportCount(read.task)
+          if (allowRetry && stop === undefined && reports <= 1) {
+            attempts.set(taskId, attempt + 1)
+            try {
+              const retry = await dispatchTask(taskId, plan, input.signal)
+              await handleDispatchResult(taskId, retry, false, plan)
+            } catch (error) {
+              const message = `Automatic retry for Task ${taskId} could not be dispatched: ${errorText(error)}`
+              stop = stop ?? {
+                reason: 'dispatch-failed',
+                taskId,
+                message,
+              }
+              recordTaskResult({
+                taskId,
+                execution: result.execution,
+                outcome: result.outcome,
+                attempts: attempt + 1,
+                retried: true,
+                worker: result.worker,
+                workerReportStatus: result.reportStatus,
+                message,
+              })
+            }
+            return
+          }
+
+          const message = `Task ${taskId} ended ${result.execution} after Worker ${result.worker} `
+            + `reported ${result.reportStatus}; the scene is preserved for follow-up.`
+          const reason = result.execution === 'needs-decision'
+            ? 'task-needs-decision'
+            : result.execution === 'failed'
+              ? 'task-failed'
+              : 'task-blocked'
+          stop = stop ?? { reason, taskId, message }
+          const contextRecordId = await recordContext(
+            agent,
+            feature,
+            taskId,
+            read.task.file,
+            plan.repos.map(resource => resource.repo),
+            `Automatic run record for Task ${taskId}: stopped at execution ${result.execution}. ${message}`,
+            result.report?.unresolved ?? [],
+            [read.task.file, `worker-session:${result.worker}`],
+            warnings,
+          )
+          recordTaskResult({
+            taskId,
+            execution: result.execution,
+            outcome: result.outcome,
+            attempts: attempt,
+            retried: attempt > 1,
+            worker: result.worker,
+            workerReportStatus: result.reportStatus,
+            ...(contextRecordId === undefined ? {} : { contextRecordId }),
+            message,
+          })
+          await updateRunTask(taskId, { execution: result.execution, lastOutcome: result.outcome })
+        }
+
+        const launchWorker = (
+          taskId: string,
+          plan: WorkspaceRunTaskPlan,
+        ): void => {
+          attempts.set(taskId, (attempts.get(taskId) ?? 0) + 1)
+          dispatchedTaskIds.push(taskId)
+          const promise = (async () => {
+            try {
+              const result = await dispatchTask(taskId, plan, input.signal)
+              settled.push({ taskId, result })
+            } catch (error) {
+              settled.push({ taskId, error })
+            }
+          })()
+          inFlight.set(taskId, promise)
+        }
+
+        const integrateReviewed = async (): Promise<boolean> => {
+          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          const reviewed = readiness.tasks.find(task => task.execution === 'review' && !inFlight.has(task.id))
+          if (reviewed === undefined) return false
+          try {
+            await integrateTask(reviewed.id, reviewed)
+          } catch (error) {
+            const message = `Task ${reviewed.id} integration failed: ${errorText(error)}`
+            stop = stop ?? { reason: 'integration-failed', taskId: reviewed.id, message }
+            recordTaskResult({
+              taskId: reviewed.id,
+              execution: reviewed.execution,
+              outcome: 'integration-error',
+              attempts: attempts.get(reviewed.id) ?? 0,
+              retried: false,
+              message,
+            })
+          }
+          return true
+        }
+
+        const handleSettled = async (item: SettledDispatch): Promise<void> => {
+          const plan = plans.get(item.taskId)
+          if (item.error !== undefined || item.result === undefined) {
+            const message = `Task ${item.taskId} could not be prepared or dispatched: ${errorText(item.error)}`
+            stop = stop ?? { reason: 'dispatch-failed', taskId: item.taskId, message }
+            let task: TaskView | undefined
+            try {
+              task = (await tasks.read({
+                agent,
+                feature,
+                task: item.taskId,
+                ...signalOption(input.signal),
+              })).task
+            } catch {
+              task = undefined
+            }
+            recordTaskResult({
+              taskId: item.taskId,
+              execution: task?.execution ?? 'pending',
+              outcome: 'dispatch-error',
+              attempts: attempts.get(item.taskId) ?? 1,
+              retried: (attempts.get(item.taskId) ?? 1) > 1,
+              message,
+            })
+            await updateRunTask(item.taskId, {
+              attempts: attempts.get(item.taskId) ?? 1,
+              lastOutcome: 'dispatch-error',
+              ...(task === undefined ? {} : { execution: task.execution }),
+            })
+            return
+          }
+          if (plan === undefined) {
+            const message = `Task ${item.taskId} became ready without a Task Packet input; describe its plan and start a new explicit run.`
+            stop = stop ?? { reason: 'plan-required', taskId: item.taskId, message }
+            recordTaskResult({
+              taskId: item.taskId,
+              execution: item.result.execution,
+              outcome: item.result.outcome,
+              attempts: attempts.get(item.taskId) ?? 1,
+              retried: (attempts.get(item.taskId) ?? 1) > 1,
+              worker: item.result.worker,
+              workerReportStatus: item.result.reportStatus,
+              message,
+            })
+            return
+          }
+          try {
+            await handleDispatchResult(item.taskId, item.result, stop === undefined, plan)
+          } catch (error) {
+            const message = `Task ${item.taskId} outcome handling failed: ${errorText(error)}`
+            stop = stop ?? { reason: 'run-failed', taskId: item.taskId, message }
+            recordTaskResult({
+              taskId: item.taskId,
+              execution: item.result.execution,
+              outcome: 'handling-error',
+              attempts: attempts.get(item.taskId) ?? 1,
+              retried: (attempts.get(item.taskId) ?? 1) > 1,
+              worker: item.result.worker,
+              workerReportStatus: item.result.reportStatus,
+              message,
+            })
+          }
+        }
+
+        const finalize = async (finalStop: StopState | undefined): Promise<WorkspaceRunResult> => {
+          const status: 'completed' | 'stopped' = finalStop === undefined ? 'completed' : 'stopped'
+          const now = new Date().toISOString()
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined) return
+            record.status = status
+            record.updatedAt = now
+            if (finalStop !== undefined) {
+              record.stoppedAt = now
+              record.stopReason = finalStop.reason
+              if (finalStop.taskId !== undefined) record.stopTaskId = finalStop.taskId
+              record.stopMessage = finalStop.message
+            } else {
+              delete record.stoppedAt
+              delete record.stopReason
+              delete record.stopTaskId
+              delete record.stopMessage
+            }
+          })
+          const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
+          const lines: string[] = [
+            `Workspace run for feature ${feature} finished: ${status}${finalStop === undefined ? '' : ` (${finalStop.reason})`}.`,
+            `Workers dispatched: ${dispatchedTaskIds.length === 0 ? 'none' : dispatchedTaskIds.join(', ')}; `
+              + `integrated: ${completedTaskIds.length === 0 ? 'none' : completedTaskIds.join(', ')}; `
+              + `stopped: ${stoppedTaskIds.length === 0 ? 'none' : stoppedTaskIds.join(', ')}.`,
+          ]
+          if (finalStop !== undefined) lines.push(finalStop.message)
+          if (contextRecordIds.length > 0) {
+            lines.push(`Context records appended (agent-inferred, pending): ${contextRecordIds.join(', ')}.`)
+          }
+          if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
+          lines.push('No PR was opened, nothing was pushed, no trunk branch was merged, and final review remains separate.')
+          return {
+            workspace: root,
+            feature,
+            status,
+            ...(finalStop === undefined ? {} : { stopReason: finalStop.reason }),
+            ...(finalStop?.taskId === undefined ? {} : { stopTaskId: finalStop.taskId }),
+            ...(finalStop === undefined ? {} : { stopMessage: finalStop.message }),
+            invocationSeq,
+            maxConcurrent,
+            tasks: taskSummary,
+            dispatchedTaskIds: [...dispatchedTaskIds],
+            completedTaskIds: [...completedTaskIds],
+            stoppedTaskIds: [...stoppedTaskIds],
+            contextRecordIds: [...contextRecordIds],
+            warnings: [...warnings],
+            message: lines.join('\n'),
+          }
+        }
+
+        if (runningTasks.length > 0) {
+          const names = runningTasks.map(task => `${task.id} (Worker ${task.worker})`).join(', ')
+          stop = {
+            reason: 'running-task',
+            taskId: runningTasks[0]?.id,
+            message: `Running Task(s) already reference active Worker Sessions: ${names}. `
+              + 'The run will not launch a duplicate Worker; recover or finish those Tasks before starting another run.',
+          }
+          return await finalize(stop)
+        }
+
+        if (maxConcurrent === 0) {
+          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          if (readiness.tasks.some(task => task.execution !== 'done')) {
+            stop = {
+              reason: 'capacity-exhausted',
+              message: 'No Worker slot is available under Config worker.maxConcurrent and the DSH subagent capacity; no Task was dispatched.',
+            }
+          }
+          return await finalize(stop)
+        }
+
+        try {
+          while (true) {
+            if (settled.length > 0) {
+              const item = settled.shift()!
+              inFlight.delete(item.taskId)
+              await handleSettled(item)
+              continue
+            }
+
+            if (stop === undefined) {
+              if (await integrateReviewed()) continue
+
+              const slots = maxConcurrent - inFlight.size
+              if (slots > 0) {
+                const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+                const ready = readiness.tasks
+                  .filter(task => task.ready && task.execution === 'pending'
+                    && !inFlight.has(task.id) && !launched.has(task.id))
+                  .slice(0, slots)
+                for (const task of ready) {
+                  const plan = plans.get(task.id)
+                  if (plan === undefined) {
+                    stop = {
+                      reason: 'plan-required',
+                      taskId: task.id,
+                      message: `Task ${task.id} is ready without a Task Packet input; the run stopped before dispatch.`,
+                    }
+                    break
+                  }
+                  launched.add(task.id)
+                  launchWorker(task.id, plan)
+                }
+              }
+            }
+
+            if (inFlight.size === 0) {
+              if (stop !== undefined) break
+              const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+              const stillReady = readiness.tasks.some(task => task.ready && task.execution === 'pending'
+                && !inFlight.has(task.id) && !launched.has(task.id))
+              if (stillReady) continue
+              const unfinished = readiness.tasks.filter(task => task.execution !== 'done')
+              if (unfinished.length > 0) {
+                stop = {
+                  reason: 'no-ready-tasks',
+                  message: `No ready Task remains, but unfinished Tasks exist: ${unfinished.map(task => `${task.id} (${task.execution})`).join(', ')}. The scene is preserved.`,
+                }
+              }
+              break
+            }
+
+            await Promise.race([...inFlight.values()])
+          }
+        } catch (error) {
+          stop = stop ?? {
+            reason: 'run-failed',
+            message: `The run loop stopped on an error: ${errorText(error)}`,
+          }
+          await Promise.allSettled([...inFlight.values()])
+        }
+
+        return await finalize(stop)
+      } finally {
+        activeRuns.delete(key)
+      }
+    },
+
+    async status(input) {
+      const root = await boundRoot(input.agent, input.signal)
+      const feature = await resolveFeature(root, input.feature)
+      const listed = await tasks.list({ agent: input.agent, feature, ...signalOption(input.signal) })
+      const state = await store.read()
+      const record = state.runs[workspaceRunStateKey(root, feature)]
+      const taskSummaries: WorkspaceRunTaskSummary[] = listed.tasks.map(task => ({
+        id: task.id,
+        title: task.title,
+        execution: task.execution,
+        worker: task.worker,
+        eligibility: task.eligibility,
+        ready: task.ready,
+      }))
+      const ready = taskSummaries.filter(task => task.ready).map(task => task.id)
+      const running = taskSummaries.filter(task => task.execution === 'running').map(task => task.id)
+      const review = taskSummaries.filter(task => task.execution === 'review').map(task => task.id)
+      const unfinished = taskSummaries.filter(task => task.execution !== 'done').map(task => task.id)
+      const lines = [
+        `Feature ${feature}: ${ready.length} ready, ${running.length} running, ${review.length} waiting for integration, `
+          + `${unfinished.length} unfinished Task(s).`,
+      ]
+      if (record !== undefined) {
+        lines.push(
+          `Last run ${record.status}${record.stopReason === undefined ? '' : ` (${record.stopReason})`}`
+            + `${record.stopMessage === undefined ? '' : `: ${record.stopMessage}`}`,
+        )
+      }
+      return {
+        workspace: root,
+        feature,
+        ...(record === undefined
+          ? {}
+          : {
+              run: {
+                status: record.status,
+                startedAt: record.startedAt,
+                updatedAt: record.updatedAt,
+                ...(record.stoppedAt === undefined ? {} : { stoppedAt: record.stoppedAt }),
+                ...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
+                ...(record.stopTaskId === undefined ? {} : { stopTaskId: record.stopTaskId }),
+                ...(record.stopMessage === undefined ? {} : { stopMessage: record.stopMessage }),
+                mainSessionId: record.mainSessionId,
+                maxConcurrent: record.maxConcurrent,
+              },
+            }),
+        taskSummaries,
+        ready,
+        running,
+        review,
+        unfinished,
+        message: lines.join('\n'),
+      }
+    },
+  }
+}
