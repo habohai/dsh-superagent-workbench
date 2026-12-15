@@ -38,6 +38,7 @@ import { createWorkspaceRunOperations } from './workspace-run-operations.js'
 import { registerWorkspaceRunTools } from './workspace-run-tools.js'
 import { createFinalReviewOperations } from './final-review-operations.js'
 import { registerFinalReviewTools } from './final-review-tools.js'
+import { WorkspaceRunActivity } from './workspace-run-activity.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
@@ -110,9 +111,18 @@ export type {
   WorkspaceRunStatusInput,
   WorkspaceRunStatusResult,
   WorkspaceRunTaskPlan,
+  WorkspaceRunTaskRepair,
   WorkspaceRunTaskResult,
   WorkspaceRunTaskSummary,
 } from './workspace-run-operations.js'
+export {
+  WorkspaceRunActivity,
+  defaultWorkspaceRunActivity,
+} from './workspace-run-activity.js'
+export type {
+  WorkspaceRunActivityKind,
+  WorkspaceRunActivityLease,
+} from './workspace-run-activity.js'
 export {
   WorkspaceRunStore,
   workspaceRunStateKey,
@@ -282,6 +292,7 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
+  const runActivity = new WorkspaceRunActivity()
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
@@ -300,6 +311,7 @@ export function apply(ctx: Context, config: Config): void {
     context: contextOperations,
     maxConcurrent: effective.worker.maxConcurrent,
     store: runStore,
+    activity: runActivity,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
@@ -308,6 +320,7 @@ export function apply(ctx: Context, config: Config): void {
     context: contextOperations,
     git,
     store: runStore,
+    activity: runActivity,
   })
   registerRunRecoveryTools(ctx, runRecoveryOperations)
 }
