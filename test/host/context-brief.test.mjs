@@ -337,23 +337,44 @@ test('an over-budget brief drops the oldest records first while keeping the docs
 })
 
 test('an over-budget brief compresses docs detail before truncating the remaining record body', async () => {
-  const statement = `BODYSTART-${'y'.repeat(1450)}-BODYEND`
   const { base, root } = await createPreparedWorkspace('brief-budget-docs', {
     title: 'Budget Docs',
-    records: [{
-      id: 'ctx-docfit-001',
-      date: '2026-12-01',
-      statement,
-    }],
   })
+  // Size the record body against the actual Workspace root so the full brief
+  // is over budget only because of the key-docs line, no matter which
+  // worktree path the Host test runs from. A single-text-block message is
+  // estimated as ceil(chars / 4) + 8 tokens, so 1968 characters is the
+  // 500-token text ceiling.
+  const docsLine = 'Key docs: AGENTS.md, WORKSPACE.md, GLOSSARY.md'
+  const recordHead = '- ctx-docfit-001 [confirmed, human-confirmed] '
+  const fixedLines = [
+    '[superagent context brief] Not authorization or a task assignment.',
+    'Workspace: Budget Docs',
+    `Root: ${root}`,
+    'Repos: none',
+    docsLine,
+    'Docs index: WORKSPACE.md',
+    'Context ledger (full records): docs/notes/context.md',
+    'Confirmed decisions (human-confirmed only):',
+  ]
+  const baseWithDocs = [...fixedLines, recordHead].join('\n').length + 1
+  const baseWithoutDocs = baseWithDocs - (docsLine.length + 1)
+  const maxBriefTextChars = (500 - 8) * 4
+  const statementLength = maxBriefTextChars - baseWithoutDocs
+  assert.ok(statementLength > 18, 'test root leaves room for the sized record body')
+  const statement = `BODYSTART-${'y'.repeat(statementLength - 18)}-BODYEND`
+  await writeContextLedger(root, [{
+    id: 'ctx-docfit-001',
+    date: '2026-12-01',
+    statement,
+  }])
   const agent = await newAgent('brief-budget-docs-main', base)
   const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: root })
   assert.equal(entered.isError, false, entered.text)
   const text = messageText((await briefMessages(agent))[0])
   assert.ok(estimateBriefTokens(text) <= 500)
   assert.equal(text.includes('Key docs:'), false, 'key-doc detail is compressed first')
-  assert.ok(text.includes('BODYSTART-'))
-  assert.ok(text.includes('-BODYEND'), 'the record body stays intact when dropping docs detail is enough')
+  assert.ok(text.includes(statement), 'the record body stays intact when dropping docs detail is enough')
   assert.match(text, /Docs index: WORKSPACE\.md/u)
   assert.match(text, /Context ledger \(full records\): docs\/notes\/context\.md/u)
 })
