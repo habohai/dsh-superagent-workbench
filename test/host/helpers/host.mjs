@@ -60,6 +60,10 @@ export async function openRealHost(options = {}) {
       name: '@deepseek-ai/dsh-client-file-upload'
     - id: session-controller
       name: '@deepseek-ai/dsh-api-session-controller'
+- id: agent-default-model
+  config:
+    provider: harness-fake
+    model: fake-model
 `)
 
   const { runProfile } = await import(pathToFileURL(join(install, 'lib', 'profile-boot.js')).href)

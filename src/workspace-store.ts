@@ -7,9 +7,24 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import type { InitRange } from './init-contract.js'
 
 /** How a Workspace first entered the plugin's records. */
 export type WorkspaceOrigin = 'created' | 'imported' | 'discovered'
+
+/** Plugin-owned initialization prompt and selection state for one Workspace. */
+export interface WorkspaceInitState {
+  /** Whether the initialization prompt has ever been shown. */
+  promptShown: boolean
+  /** ISO timestamp of the first time the prompt was shown. */
+  promptShownAt?: string
+  /** Most recently selected initialization range. */
+  lastRange?: InitRange
+  /** ISO timestamp of the most recent range selection. */
+  lastSelectedAt?: string
+  /** Requirement source for the latest range 2 selection, when provided. */
+  requirementSource?: string
+}
 
 /** One Workspace known to this plugin. */
 export interface WorkspaceRecord {
@@ -23,6 +38,8 @@ export interface WorkspaceRecord {
   origin: WorkspaceOrigin
   /** The one main Session bound to this Workspace, when any. */
   mainSessionId?: string
+  /** Initialization prompt lifecycle and latest selection state. */
+  init?: WorkspaceInitState
   /** ISO timestamp of the first record. */
   createdAt: string
   /** ISO timestamp of the last change. */

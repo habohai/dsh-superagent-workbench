@@ -7,7 +7,7 @@
  */
 
 import type { ReactNode } from 'react'
-import { runWorkspaceCommand } from './api.js'
+import { readInitStatus, runWorkspaceCommand } from './api.js'
 import type { WorkspaceRequest } from './api.js'
 import { WorkspacePanel } from './panel.js'
 import type { ClientContext } from './types.js'
@@ -16,7 +16,7 @@ import type { ClientContext } from './types.js'
 export const name = 'dsh-superagent-workbench'
 
 /** Client services the tab needs; the Host drops the tab when they are absent. */
-export const inject = ['slots', 'sidebarRightTabs', 'remote', 'remote.commands'] as const
+export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'] as const
 
 /** Tab type id and the key of the body registration. */
 export const TAB_ID = 'dsh-superagent-workbench'
@@ -108,6 +108,58 @@ function registerPanel(
 }
 
 /**
+ * Open the plugin tab when the on-screen Session belongs to a plugin-created
+ * Workspace whose automatic initialization prompt has not been shown.
+ * The panel body itself claims the prompt when it renders the form.
+ * @param ctx - client plugin context.
+ * @param run - shared Host command runner.
+ * @returns disposer that stops watching the mounted Session.
+ */
+function registerAutoOpen(
+  ctx: ClientContext,
+  run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>,
+): () => void {
+  const sidebar = ctx.sidebarRight
+  const mounted = sidebar?.mounted
+  if (sidebar === undefined || mounted === undefined) return () => {}
+  let disposed = false
+  let current = mounted.getSnapshot()
+
+  const check = async (sessionId: string | undefined): Promise<void> => {
+    if (disposed || sessionId === undefined || sessionId === '') return
+    let autoPrompt = false
+    try {
+      const value = await run(sessionId, { action: 'init-status' })
+      const status = readInitStatus(value)
+      autoPrompt = status.found === true && status.init?.autoPrompt === true
+    } catch {
+      return
+    }
+    if (!autoPrompt || disposed) return
+    if (mounted.getSnapshot() !== sessionId) return
+    try {
+      sidebar.openTab(TAB_ID)
+    } catch {
+      // No sidebar surface is mounted yet; the next Session change retries.
+    }
+  }
+
+  const onChange = (): void => {
+    const next = mounted.getSnapshot()
+    if (next === current) return
+    current = next
+    void check(next)
+  }
+
+  const unsubscribe = mounted.subscribe(onChange)
+  void check(current)
+  return () => {
+    disposed = true
+    unsubscribe()
+  }
+}
+
+/**
  * Mount the client half for the plugin's lifetime.
  * @param ctx - client plugin context.
  */
@@ -118,7 +170,14 @@ export function apply(ctx: ClientContext): void {
   const PanelBody = (props: { sessionId?: string }): ReactNode => (
     <WorkspacePanel sessionId={props.sessionId} run={run} />
   )
-  const register = (): (() => void) => registerPanel(ctx, PanelBody)
+  const register = (): (() => void) => {
+    const disposePanel = registerPanel(ctx, PanelBody)
+    const disposeAutoOpen = registerAutoOpen(ctx, run)
+    return () => {
+      disposeAutoOpen()
+      disposePanel()
+    }
+  }
   if (typeof ctx.effect === 'function') ctx.effect(register, 'superagent-workbench: panel')
   else register()
 }

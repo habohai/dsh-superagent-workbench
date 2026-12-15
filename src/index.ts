@@ -7,6 +7,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-commands'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { Config } from './config.js'
@@ -14,9 +17,12 @@ import { Config as ConfigSchema } from './config.js'
 import { registerWorkspaceCommand } from './command.js'
 import { createContextOperations } from './context-operations.js'
 import { registerContextTools } from './context-tools.js'
+import { createInitOperations } from './init-operations.js'
+import { registerInitTools } from './init-tools.js'
 import { registerWorkspaceTools } from './tools.js'
 import { createTaskOperations } from './task-operations.js'
 import { registerTaskTools } from './task-tools.js'
+import { registerWorkspaceInitSkill } from './skills.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -25,12 +31,23 @@ export { WORKSPACE_COMMAND_NAME } from './command.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
+export { INIT_TOOL_NAME } from './init-tools.js'
+export { WORKSPACE_INIT_SKILL_NAME } from './skills.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
 
 /** Host services this bundle needs before it activates. */
-export const inject = ['agents', 'commands', 'tools', 'workspaceRegistry', 'workingDirectory'] as const
+export const inject = [
+  'agents',
+  'commands',
+  'tools',
+  'skills',
+  'userQuestions',
+  'sessionController',
+  'workspaceRegistry',
+  'workingDirectory',
+] as const
 
 /**
  * Mount the plugin's Workspace operations and their tool and command entries.
@@ -45,8 +62,11 @@ export function apply(ctx: Context, config: Config): void {
 
   const store = new WorkspaceStore()
   const operations = createWorkspaceOperations(ctx, store)
-  registerWorkspaceTools(ctx, operations)
-  registerWorkspaceCommand(ctx, operations)
+  const initOperations = createInitOperations(ctx, store, operations)
+  registerWorkspaceTools(ctx, operations, initOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations)
+  registerInitTools(ctx, initOperations)
+  registerWorkspaceInitSkill(ctx)
   const contextOperations = createContextOperations(operations)
   registerContextTools(ctx, contextOperations)
   const taskOperations = createTaskOperations(ctx, operations)

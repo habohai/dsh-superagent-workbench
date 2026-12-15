@@ -7,6 +7,8 @@
 - **Worker** 是一次临时 subagent 执行，只拿 Task Packet 和分配的上下文。
 - **旧插件** `dsh-feature-workbench` 保持稳定，只修 bug；本插件不在运行时依赖它。
 
+已实现 Workspace 入口与主会话绑定、固定初始化范围选择与提示生命周期、`workspace-init` skill、上下文记录账本和 Task 票执行状态。初始化范围 1–3 的内容执行与 context brief、Task Packet、Worker 编排按后续票实现。
+
 需求、spec 与决策记录存放在本插件的需求 Workspace 中，不放在本仓库。
 
 ## 开发
