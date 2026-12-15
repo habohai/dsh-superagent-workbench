@@ -5,6 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -66,7 +67,11 @@ const WORKSPACE_RESULT_SCHEMA = {
  * @param ctx - real DSH Host context.
  * @param operations - shared Workspace operations.
  */
-export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperations): void {
+export function registerWorkspaceTools(
+  ctx: Context,
+  operations: WorkspaceOperations,
+  initOperations: InitOperations,
+): void {
   ctx.tools.register(defineTool({
     name: WORKSPACE_TOOL_NAME,
     description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.',
@@ -153,9 +158,18 @@ export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperat
           agent,
           signal: exec.signal,
         })
+        let message = `Created Workspace ${result.workspace.title} at ${result.workspace.root}.`
+        try {
+          const prepared = await initOperations.prepareFromAgent({ agent, signal: exec.signal })
+          message += `\n\n${prepared.message}`
+          if (prepared.instruction !== undefined) message += `\n\n${prepared.instruction}`
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error)
+          message += `\n\nInitialization selection could not start: ${reason}`
+        }
         return {
           action,
-          message: `Created Workspace ${result.workspace.title} at ${result.workspace.root}.`,
+          message,
           workspace: result.workspace,
         }
       }

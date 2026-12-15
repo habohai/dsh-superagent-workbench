@@ -7,6 +7,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-commands'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { Config } from './config.js'
@@ -16,12 +19,15 @@ import { createContextBriefOperations, registerContextBriefInjection } from './c
 import { registerContextBriefTools } from './context-brief-tools.js'
 import { createContextOperations } from './context-operations.js'
 import { registerContextTools } from './context-tools.js'
+import { createInitOperations } from './init-operations.js'
+import { registerInitTools } from './init-tools.js'
 import { registerWorkspaceTools } from './tools.js'
 import { createGitRunner } from './git-runner.js'
 import { createTaskOperations } from './task-operations.js'
 import { createTaskPacketOperations } from './task-packet-operations.js'
 import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
+import { registerWorkspaceInitSkill } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
@@ -35,6 +41,19 @@ export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
+export { INIT_TOOL_NAME } from './init-tools.js'
+export { WORKSPACE_INIT_SKILL_NAME } from './skills.js'
+export {
+  INIT_AUTHOR,
+  REQUIREMENT_SOURCE_PENDING,
+  initializationStatement,
+  parseInitializationStatement,
+} from './init-contract.js'
+export {
+  appendInitializationRecord,
+  renderInitializationStatement,
+} from './initialization-record.js'
+export type { InitializationRecordInput } from './initialization-record.js'
 export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
 export { WORKER_TOOL_NAME } from './worker-tools.js'
 export {
@@ -80,10 +99,12 @@ export const name = 'superagent-workbench'
 export const inject = [
   'agents',
   'commands',
+  'sessionController',
   'skills',
   'subagents',
   'tools',
   'tokenMeter',
+  'userQuestions',
   'workspaceRegistry',
   'workingDirectory',
 ] as const
@@ -100,8 +121,11 @@ export function apply(ctx: Context, config: Config): void {
 
   const store = new WorkspaceStore()
   const operations = createWorkspaceOperations(ctx, store)
-  registerWorkspaceTools(ctx, operations)
-  registerWorkspaceCommand(ctx, operations)
+  const initOperations = createInitOperations(ctx, store, operations)
+  registerWorkspaceTools(ctx, operations, initOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations)
+  registerInitTools(ctx, initOperations)
+  registerWorkspaceInitSkill(ctx)
   const git = createGitRunner(effective.git)
   const contextOperations = createContextOperations(operations)
   registerContextTools(ctx, contextOperations)

@@ -41,10 +41,6 @@ export interface WorkerPolicyRegistry {
   registerRootWorker(workerId: string, policy: WorkerToolPolicy): void
   /** Drop a reserved policy when launch fails before the Worker is published. */
   discardWorker(workerId: string): void
-  /** Look up the policy in force for an Agent id (Worker or descendant). */
-  policyOf(agentId: string): WorkerToolPolicy | undefined
-  /** Release all scoped restrictions and skill shadows owned by the plugin. */
-  dispose(): void
 }
 
 const WORKER_SKILL_SHADOW_CONTENT = 'This Superagent plugin skill is not available to Worker subagents.'
@@ -73,9 +69,9 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       restrictions.delete(agentId)
       try {
         release()
-    } catch (error) {
-      ctx.logger.warn('superagent: releasing Worker tool restriction failed: %o', error)
-    }
+      } catch (error) {
+        ctx.logger.warn('superagent: releasing Worker tool restriction failed: %o', error)
+      }
     }
     const shadows = skillShadows.get(agentId)
     if (shadows !== undefined) {
@@ -268,19 +264,6 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     },
     discardWorker(workerId) {
       cleanupAgent(workerId)
-    },
-    policyOf(agentId) {
-      return policies.get(agentId)
-    },
-    dispose() {
-      for (const agentId of new Set([
-        ...policies.keys(),
-        ...pendingRoots.keys(),
-        ...restrictions.keys(),
-        ...skillShadows.keys(),
-      ])) {
-        cleanupAgent(agentId)
-      }
     },
   }
 }

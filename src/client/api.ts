@@ -7,6 +7,12 @@
  */
 
 import type { ClientCommandsRemote } from './types.js'
+import type {
+  InitClaimResult,
+  InitRange,
+  InitSelectResult,
+  InitStatusResult,
+} from '../init-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -30,10 +36,21 @@ export interface WorkspaceResult {
 }
 
 export interface WorkspaceRequest {
-  action: 'list' | 'inspect' | 'create' | 'import' | 'enter' | 'release'
+  action:
+    | 'list'
+    | 'inspect'
+    | 'create'
+    | 'import'
+    | 'enter'
+    | 'release'
+    | 'init-status'
+    | 'init-claim'
+    | 'init-select'
   path?: string
   title?: string
   takeover?: boolean
+  range?: InitRange
+  requirementSource?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
@@ -96,4 +113,45 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
     if (Array.isArray(workspaces)) return workspaces as WorkspaceSummary[]
   }
   throw new WorkspaceClientError('Unexpected response from the Workspace list operation.')
+}
+
+/**
+ * Read the initialization status shape from one command result.
+ * @param value - parsed command result.
+ * @returns initialization status.
+ */
+export function readInitStatus(value: unknown): InitStatusResult {
+  if (value !== null && typeof value === 'object' && 'found' in value) {
+    const found = (value as { found?: unknown }).found
+    if (typeof found === 'boolean') return value as InitStatusResult
+  }
+  throw new WorkspaceClientError('Unexpected response from the initialization status operation.')
+}
+
+/**
+ * Read the initialization claim shape from one command result.
+ * @param value - parsed command result.
+ * @returns claim result.
+ */
+export function readInitClaim(value: unknown): InitClaimResult {
+  if (value !== null && typeof value === 'object'
+    && typeof (value as { found?: unknown }).found === 'boolean'
+    && typeof (value as { claimed?: unknown }).claimed === 'boolean') {
+    return value as InitClaimResult
+  }
+  throw new WorkspaceClientError('Unexpected response from the initialization claim operation.')
+}
+
+/**
+ * Read the initialization selection shape from one command result.
+ * @param value - parsed command result.
+ * @returns selection result.
+ */
+export function readInitSelect(value: unknown): InitSelectResult {
+  if (value !== null && typeof value === 'object'
+    && (value as { status?: unknown }).status === 'selected'
+    && typeof (value as { range?: unknown }).range === 'number') {
+    return value as InitSelectResult
+  }
+  throw new WorkspaceClientError('Unexpected response from the initialization selection operation.')
 }

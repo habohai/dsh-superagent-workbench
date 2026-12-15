@@ -11,6 +11,7 @@ const CONTEXT_TOOL = 'superagent_context'
 const TASK_TOOL = 'superagent_task'
 const PACKET_TOOL = 'superagent_task_packet'
 const WORKER_TOOL = 'superagent_worker'
+const INIT_TOOL = 'superagent_init'
 
 let host
 let ctx
@@ -33,7 +34,6 @@ before(async () => {
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   ))
   for (const [name, content] of [
-    ['workspace-init', 'PLUGIN-INIT-CONTENT'],
     ['workspace-run', 'PLUGIN-RUN-CONTENT'],
     ['worker-style', 'WORKER-STYLE-CONTENT'],
     ['unlisted-skill', 'UNLISTED-SKILL-CONTENT'],
@@ -501,7 +501,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     for (const denied of [
       'edit', 'apply_patch', 'glob', 'grep', 'web_fetch', 'web_search', 'subagent',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
-      'superagent_task', 'superagent_task_packet', 'superagent_worker',
+      'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
     ]) {
       assert.equal(visible.includes(denied), false, `Worker tool list excludes ${denied}`)
     }
@@ -511,6 +511,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     const forbiddenCalls = [
       [WORKSPACE_TOOL, { action: 'list' }],
       [CONTEXT_TOOL, contextRecord({ id: 'ctx-worker-attempt' })],
+      [INIT_TOOL, { action: 'status' }],
       [TASK_TOOL, { action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'failed' }],
       [PACKET_TOOL, args],
       [WORKER_TOOL, args],
@@ -542,6 +543,11 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     assert.equal(allowedSkillCall.isError, false, allowedSkillCall.text)
     assert.match(allowedSkillCall.text, /WORKER-STYLE-CONTENT/)
 
+    const secondDispatch = await callTool(ctx, main, WORKER_TOOL, args)
+    assert.equal(secondDispatch.isError, true, 'a Task can have only one active Worker')
+    assert.match(secondDispatch.text, /already running|cannot replace its active Worker|Illegal execution transition/i)
+    assert.equal(watcher.created.length, 1, 'no second Worker was published for the running Task')
+
     gate.resolve()
     dispatchResult = await dispatchPromise
   } finally {
@@ -557,7 +563,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   for (const allowed of ['read', 'write', 'bash', 'skill', 'structured_output']) {
     assert.ok(requestTools.includes(allowed), `Worker model request includes ${allowed}`)
   }
-  for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_task', 'superagent_worker']) {
+  for (const denied of ['edit', 'apply_patch', 'subagent', 'superagent_init', 'superagent_task', 'superagent_worker']) {
     assert.equal(requestTools.includes(denied), false, `Worker model request excludes ${denied}`)
   }
   const messageText = workerCall.messages.flatMap(message => (
@@ -937,7 +943,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
     for (const denied of [
       'write', 'edit', 'apply_patch', 'bash', 'glob', 'grep',
       'superagent_workspace', 'superagent_context', 'superagent_context_brief',
-      'superagent_task', 'superagent_task_packet', 'superagent_worker',
+      'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
     ]) {
       assert.equal(visible.includes(denied), false, `auxiliary tool list excludes ${denied}`)
     }
@@ -946,6 +952,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
     const forbiddenCalls = [
       [WORKSPACE_TOOL, { action: 'list' }],
       [CONTEXT_TOOL, contextRecord({ id: 'ctx-aux-attempt' })],
+      [INIT_TOOL, { action: 'status' }],
       [TASK_TOOL, { action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'failed' }],
       [PACKET_TOOL, args],
       [WORKER_TOOL, args],
