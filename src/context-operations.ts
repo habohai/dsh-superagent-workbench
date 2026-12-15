@@ -34,7 +34,7 @@ export function createContextOperations(
   return {
     async append(input) {
       input.signal?.throwIfAborted()
-      const { workspace } = await workspaces.resolveMainWorkspace({ agent: input.agent })
+      const { workspace } = await workspaces.requireBoundMain({ agent: input.agent })
       input.signal?.throwIfAborted()
       return await ledger.append(workspace.root, input.record)
     },

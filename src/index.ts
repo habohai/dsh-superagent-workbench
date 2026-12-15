@@ -15,6 +15,8 @@ import { registerWorkspaceCommand } from './command.js'
 import { createContextOperations } from './context-operations.js'
 import { registerContextTools } from './context-tools.js'
 import { registerWorkspaceTools } from './tools.js'
+import { createTaskOperations } from './task-operations.js'
+import { registerTaskTools } from './task-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -22,6 +24,7 @@ export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
+export { TASK_TOOL_NAME } from './task-tools.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -46,4 +49,6 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceCommand(ctx, operations)
   const contextOperations = createContextOperations(operations)
   registerContextTools(ctx, contextOperations)
+  const taskOperations = createTaskOperations(ctx, operations)
+  registerTaskTools(ctx, taskOperations)
 }
