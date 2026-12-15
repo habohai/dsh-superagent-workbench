@@ -149,6 +149,13 @@ export function initializationPrompt(input: InitializationPromptInput): string {
     'The initialization range is already selected. Do not ask the user for the range or requirement source again.',
     'Follow the workspace-init skill and execute only this selected range.',
   )
+  if (input.range === 3) {
+    lines.push(
+      'Range 3 is reconnaissance only. Call the superagent_init tool with action "recon" to write the dated '
+      + 'current-state note and append the range-3 initialization context record; it runs no requirements interview '
+      + 'and does not create or change PRD or design. Keep the note findings agent-inferred.',
+    )
+  }
   if (input.range === 4) {
     lines.push(
       'Range 4 means no initialization: do not create or modify any Workspace file and do not write a context record.',
