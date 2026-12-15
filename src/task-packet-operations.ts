@@ -1,0 +1,864 @@
+/**
+ * Task Packet validation and build operations for the bound main Session.
+ *
+ * A Task Packet is a transient dispatch input, not a persisted file. This
+ * module validates the five fixed blocks against real Workspace, Task ticket,
+ * Task worktree, and Context ledger state and returns the normalized packet
+ * plus its Worker-facing markdown. It never creates resources, changes Task
+ * execution state, starts a Worker, or writes a packet file.
+ *
+ * T03 owns the context ledger format and parser, T09 owns Task identity and
+ * execution state, T10 owns Task worktree creation/ownership, and T02 owns
+ * Workspace layout and main-Session binding. All of those are reused here.
+ */
+
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { readFile } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+import {
+  CONTEXT_RECORD_ID_PATTERN,
+  ContextRecordError,
+  contextLedgerPath,
+} from './context-record.js'
+import { classifyContextRecords } from './context-brief.js'
+import { parseContextLedger } from './context-ledger-format.js'
+import { REPORT_STATUSES } from './task-tickets.js'
+import type { TaskOperations } from './task-operations.js'
+import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+import { inspectWorkspaceLayout } from './workspace-layout.js'
+
+/** Report fields fixed by the Task Packet delivery contract. */
+export const TASK_PACKET_REPORT_FIELDS = [
+  'status',
+  'artifacts',
+  'verification',
+  'unresolved',
+  'continuation',
+] as const
+
+/** Reserved model-facing tool through which the Worker submits its Report. */
+export const TASK_PACKET_REPORT_TOOL = 'structured_output'
+
+/** Stable failure codes for Task Packet validation. */
+export type TaskPacketErrorCode =
+  | 'invalid-contract'
+  | 'invalid-resources'
+  | 'invalid-read-only'
+  | 'resource-missing'
+  | 'invalid-facts'
+  | 'fact-missing'
+  | 'fact-not-authoritative'
+  | 'invalid-permissions'
+  | 'invalid-tools'
+  | 'invalid-model-route'
+  | 'workspace-changed'
+
+/** Typed Task Packet validation failure. */
+export class TaskPacketError extends Error {
+  /**
+   * @param code - stable machine code.
+   * @param message - human-readable explanation.
+   * @param details - optional structured facts.
+   */
+  constructor(
+    readonly code: TaskPacketErrorCode,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message)
+    this.name = 'TaskPacketError'
+  }
+}
+
+/** One repository's requested resource assignment. */
+export interface TaskPacketResourceInput {
+  repo: string
+  writablePaths?: string[]
+  writableModules?: string[]
+  testEnvironment?: string
+  testEvidence?: string
+}
+
+/** One confirmed context record reference for the Task Packet facts block. */
+export interface TaskPacketFactInput {
+  id: string
+  excerpt?: string
+}
+
+/** Optional per-execution model route; no expert profile is created. */
+export interface TaskPacketModelRoute {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+/** Permissions and tools block requested for a Worker execution. */
+export interface TaskPacketPermissionsInput {
+  tools: string[]
+  skills: string[]
+  readBoundary: string[]
+  writeBoundary: string[]
+  whenToReportOrAsk: string[]
+  modelRoute?: TaskPacketModelRoute
+}
+
+/** Input for validating and building one Task Packet. */
+export interface TaskPacketInput {
+  agent: Agent
+  feature: string
+  task: string
+  goal: string
+  acceptance: string[]
+  nonGoals: string[]
+  readOnly?: boolean
+  repos: TaskPacketResourceInput[]
+  facts?: TaskPacketFactInput[]
+  permissions: TaskPacketPermissionsInput
+  signal?: AbortSignal
+}
+
+/** Task contract block of a validated Task Packet. */
+export interface TaskPacketContract {
+  id: string
+  title: string
+  goal: string
+  acceptance: string[]
+  nonGoals: string[]
+}
+
+/** One repository resource in a validated Task Packet. */
+export interface TaskPacketRepoResource {
+  repo: string
+  requirementWorktree: string
+  taskWorktree?: string
+  branch?: string
+  baseline?: string
+  writablePaths: string[]
+  writableModules: string[]
+  testEnvironment?: string
+  testEvidence?: string
+}
+
+/** Resources block of a validated Task Packet. */
+export interface TaskPacketResources {
+  readOnly: boolean
+  repos: TaskPacketRepoResource[]
+}
+
+/** One confirmed fact resolved from the context ledger. */
+export interface TaskPacketFact {
+  id: string
+  text: string
+  status: 'confirmed'
+  origin: 'human-confirmed'
+  date: string
+  author: string
+}
+
+/** Permissions and tools block of a validated Task Packet. */
+export interface TaskPacketPermissions {
+  tools: string[]
+  skills: string[]
+  readBoundary: string[]
+  writeBoundary: string[]
+  whenToReportOrAsk: string[]
+  modelRoute?: TaskPacketModelRoute
+}
+
+/** Delivery contract block of a validated Task Packet. */
+export interface TaskPacketDelivery {
+  report: {
+    tool: typeof TASK_PACKET_REPORT_TOOL
+    fields: string[]
+    statuses: string[]
+    rules: string[]
+  }
+}
+
+/** A validated Task Packet with its five fixed blocks. */
+export interface TaskPacket {
+  contract: TaskPacketContract
+  resources: TaskPacketResources
+  facts: TaskPacketFact[]
+  permissions: TaskPacketPermissions
+  delivery: TaskPacketDelivery
+}
+
+/** Result of validating and building one Task Packet. */
+export interface TaskPacketResult {
+  workspace: string
+  feature: string
+  taskId: string
+  readOnly: boolean
+  cwd: string
+  packet: TaskPacket
+  markdown: string
+}
+
+/** Operations exposed through the Task Packet tool and reused by T12. */
+export interface TaskPacketOperations {
+  validate(input: TaskPacketInput): Promise<TaskPacketResult>
+}
+
+const REPORT_RULES = [
+  'Submit exactly one Report through structured_output before finishing.',
+  'status must be one of done, blocked, needs-decision, failed.',
+  'A done Report must include non-empty verification evidence.',
+  'A non-done Report must state the reason and what was already completed.',
+  'List artifacts per repository, verification evidence, unresolved questions or risks, and continuation information.',
+  'If a required resource, fact, or instruction is missing, do not expand scope or context; report it as blocked or needs-decision.',
+] as const
+
+function fail(
+  code: TaskPacketErrorCode,
+  message: string,
+  details: Record<string, unknown> = {},
+): never {
+  throw new TaskPacketError(code, message, details)
+}
+
+function requireText(field: string, value: unknown): string {
+  if (typeof value !== 'string') {
+    fail('invalid-contract', `Task Packet ${field} must be a string.`)
+  }
+  if (value.includes('\0')) {
+    fail('invalid-contract', `Task Packet ${field} must not contain NUL characters.`)
+  }
+  const text = value.replace(/\r\n?/gu, '\n').trim()
+  if (text === '') {
+    fail('invalid-contract', `Task Packet ${field} must be a non-empty string.`)
+  }
+  return text
+}
+
+function requireTextList(field: string, value: unknown, code: TaskPacketErrorCode): string[] {
+  if (!Array.isArray(value)) {
+    fail(code, `Task Packet ${field} must be an array of strings.`)
+  }
+  return value.map((item, index) => {
+    if (typeof item !== 'string') {
+      fail(code, `Task Packet ${field}[${index}] must be a string.`)
+    }
+    if (item.includes('\0')) {
+      fail(code, `Task Packet ${field}[${index}] must not contain NUL characters.`)
+    }
+    const text = item.replace(/\r\n?/gu, '\n').trim()
+    if (text === '') {
+      fail(code, `Task Packet ${field}[${index}] must be a non-empty string.`)
+    }
+    return text
+  })
+}
+
+function optionalText(field: string, value: unknown, code: TaskPacketErrorCode): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') {
+    fail(code, `Task Packet ${field} must be a string when provided.`)
+  }
+  if (value.includes('\0')) {
+    fail(code, `Task Packet ${field} must not contain NUL characters.`)
+  }
+  const text = value.replace(/\r\n?/gu, '\n').trim()
+  return text === '' ? undefined : text
+}
+
+function normalizeWritablePath(value: unknown, index: number, repo: string): string {
+  if (typeof value !== 'string') {
+    fail('invalid-resources', `Repository ${JSON.stringify(repo)} writablePaths[${index}] must be a string.`)
+  }
+  if (value.includes('\0')) {
+    fail('invalid-resources', `Repository ${JSON.stringify(repo)} writablePaths[${index}] must not contain NUL characters.`)
+  }
+  const text = value.trim()
+  if (text === '') {
+    fail('invalid-resources', `Repository ${JSON.stringify(repo)} writablePaths[${index}] must be non-empty.`)
+  }
+  if (isAbsolute(text) || /^[A-Za-z]:[\\/]/u.test(text)) {
+    fail(
+      'invalid-resources',
+      `Repository ${JSON.stringify(repo)} writable path ${JSON.stringify(text)} must be relative to the repository worktree.`,
+    )
+  }
+  if (text.split(/[\\/]/u).includes('..')) {
+    fail(
+      'invalid-resources',
+      `Repository ${JSON.stringify(repo)} writable path ${JSON.stringify(text)} must not escape the repository worktree with '..'.`,
+    )
+  }
+  return text
+}
+
+interface NormalizedResourceInput {
+  repo: string
+  writablePaths: string[]
+  writableModules: string[]
+  testEnvironment?: string
+  testEvidence?: string
+}
+
+function normalizeResourceInput(raw: unknown, index: number): NormalizedResourceInput {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('invalid-resources', `Task Packet repos[${index}] must be an object.`)
+  }
+  const candidate = raw as Partial<TaskPacketResourceInput>
+  const repo = typeof candidate.repo === 'string' ? candidate.repo.trim() : ''
+  if (repo === '' || repo.includes('\0')) {
+    fail('invalid-resources', `Task Packet repos[${index}].repo must be a non-empty repository name.`)
+  }
+  const rawPaths = candidate.writablePaths ?? []
+  if (!Array.isArray(rawPaths)) {
+    fail('invalid-resources', `Repository ${JSON.stringify(repo)} writablePaths must be an array.`)
+  }
+  const writablePaths = rawPaths.map((entry, pathIndex) => normalizeWritablePath(entry, pathIndex, repo))
+  const rawModules = candidate.writableModules ?? []
+  if (!Array.isArray(rawModules)) {
+    fail('invalid-resources', `Repository ${JSON.stringify(repo)} writableModules must be an array.`)
+  }
+  if (rawModules.some(entry => typeof entry !== 'string')) {
+    fail('invalid-resources', `Repository ${JSON.stringify(repo)} writableModules must be an array of strings.`)
+  }
+  const writableModules = rawModules.map((entry, moduleIndex) => {
+    const text = (entry as string).trim()
+    if (text === '' || text.includes('\0')) {
+      fail(
+        'invalid-resources',
+        `Repository ${JSON.stringify(repo)} writableModules[${moduleIndex}] must be a non-empty string.`,
+      )
+    }
+    return text
+  })
+  const testEnvironment = optionalText(`repos[${index}].testEnvironment`, candidate.testEnvironment, 'invalid-resources')
+  const testEvidence = optionalText(`repos[${index}].testEvidence`, candidate.testEvidence, 'invalid-resources')
+  return {
+    repo,
+    writablePaths,
+    writableModules,
+    ...(testEnvironment === undefined ? {} : { testEnvironment }),
+    ...(testEvidence === undefined ? {} : { testEvidence }),
+  }
+}
+
+interface NormalizedFactInput {
+  id: string
+  excerpt?: string
+}
+
+function normalizeFactInputs(raw: unknown): NormalizedFactInput[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    fail('invalid-facts', 'Task Packet facts must be an array of context record references.')
+  }
+  const facts: NormalizedFactInput[] = []
+  const seen = new Set<string>()
+  for (const [index, entry] of raw.entries()) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail('invalid-facts', `Task Packet facts[${index}] must be an object.`)
+    }
+    const candidate = entry as Partial<TaskPacketFactInput>
+    const id = typeof candidate.id === 'string' ? candidate.id.trim() : ''
+    if (id === '' || !CONTEXT_RECORD_ID_PATTERN.test(id)) {
+      fail(
+        'invalid-facts',
+        `Invalid context record reference ${JSON.stringify(candidate.id)} in facts[${index}]: ids must match ${CONTEXT_RECORD_ID_PATTERN.source}.`,
+      )
+    }
+    if (seen.has(id)) {
+      fail('invalid-facts', `Context record ${JSON.stringify(id)} is referenced more than once in the Task Packet facts.`)
+    }
+    seen.add(id)
+    let excerpt: string | undefined
+    if (candidate.excerpt !== undefined) {
+      if (typeof candidate.excerpt !== 'string') {
+        fail('invalid-facts', `Task Packet facts[${index}].excerpt must be a string when provided.`)
+      }
+      const text = candidate.excerpt.replace(/\r\n?/gu, '\n').trim()
+      if (text === '') {
+        fail('invalid-facts', `Task Packet facts[${index}].excerpt must be non-empty when provided.`)
+      }
+      excerpt = text
+    }
+    facts.push({ id, ...(excerpt === undefined ? {} : { excerpt }) })
+  }
+  return facts
+}
+
+async function resolveFact(
+  workspaceRoot: string,
+  input: NormalizedFactInput,
+): Promise<TaskPacketFact> {
+  let content: string
+  try {
+    content = await readFile(contextLedgerPath(workspaceRoot), 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      fail(
+        'fact-missing',
+        `Context record ${JSON.stringify(input.id)} cannot be cited: the Workspace has no docs/notes/context.md ledger.`,
+        { id: input.id },
+      )
+    }
+    throw error
+  }
+  let parsed
+  try {
+    parsed = parseContextLedger(content)
+  } catch (error) {
+    if (error instanceof ContextRecordError) {
+      fail(
+        'invalid-facts',
+        `Context ledger docs/notes/context.md cannot be read for Task Packet facts: ${error.message}`,
+      )
+    }
+    throw error
+  }
+  const stored = parsed.byId.get(input.id)?.record
+  if (stored === undefined) {
+    fail(
+      'fact-missing',
+      `Context record ${JSON.stringify(input.id)} does not exist in docs/notes/context.md; refusing the Task Packet fact reference.`,
+      { id: input.id },
+    )
+  }
+  // Reuse the context brief's authority classification: a confirmed decision is
+  // superseded only by a human-confirmed record. A legacy agent-inferred
+  // pending supersession cannot downgrade a human-confirmed record, while the
+  // agent-inferred record itself never becomes authoritative.
+  const selection = classifyContextRecords(parsed.records.map(entry => entry.record))
+  const classified = selection.entries.find(entry => entry.id === input.id)
+  if (classified === undefined || classified.status !== 'confirmed' || classified.origin !== 'human-confirmed') {
+    const supersededBy = stored.supersededBy === undefined
+      ? ''
+      : `, superseded by ${JSON.stringify(stored.supersededBy)}`
+    fail(
+      'fact-not-authoritative',
+      `Context record ${JSON.stringify(input.id)} cannot be an authoritative Task Packet fact: `
+        + `status=${stored.status}, origin=${stored.origin}${supersededBy}. `
+        + 'Only human-confirmed records with status confirmed may be cited; pending, superseded, and agent-inferred records are not authoritative constraints.',
+      { id: input.id, status: stored.status, origin: stored.origin },
+    )
+  }
+  let text = stored.statement
+  if (input.excerpt !== undefined) {
+    if (!stored.statement.includes(input.excerpt)) {
+      fail(
+        'invalid-facts',
+        `Task Packet excerpt for context record ${JSON.stringify(input.id)} does not match that record's confirmed statement.`,
+        { id: input.id },
+      )
+    }
+    text = input.excerpt
+  }
+  return {
+    id: stored.id,
+    text,
+    status: 'confirmed',
+    origin: 'human-confirmed',
+    date: stored.date,
+    author: stored.author,
+  }
+}
+
+function normalizeModelRoute(raw: unknown): TaskPacketModelRoute | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('invalid-model-route', 'Task Packet permissions.modelRoute must be an object when provided.')
+  }
+  const candidate = raw as Partial<TaskPacketModelRoute>
+  const provider = typeof candidate.provider === 'string' ? candidate.provider.trim() : ''
+  const model = typeof candidate.model === 'string' ? candidate.model.trim() : ''
+  if (provider === '' || model === '') {
+    fail(
+      'invalid-model-route',
+      'Task Packet permissions.modelRoute must name both a non-empty provider and model.',
+    )
+  }
+  let reasoningEffort: string | undefined
+  if (candidate.reasoningEffort !== undefined) {
+    if (typeof candidate.reasoningEffort !== 'string' || candidate.reasoningEffort.trim() === '') {
+      fail(
+        'invalid-model-route',
+        'Task Packet permissions.modelRoute.reasoningEffort must be a non-empty string when provided.',
+      )
+    }
+    reasoningEffort = candidate.reasoningEffort.trim()
+  }
+  return {
+    provider,
+    model,
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+  }
+}
+
+function normalizePermissions(raw: unknown): TaskPacketPermissions {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('invalid-permissions', 'Task Packet permissions must be an object.')
+  }
+  const candidate = raw as Partial<TaskPacketPermissionsInput>
+  const tools = requireTextList('permissions.tools', candidate.tools, 'invalid-tools')
+  if (tools.length === 0) {
+    fail(
+      'invalid-tools',
+      'Task Packet permissions.tools must list at least one permitted tool; the allowed tool list cannot be empty.',
+    )
+  }
+  for (const tool of tools) {
+    if (tool.startsWith('superagent_')) {
+      fail(
+        'invalid-tools',
+        `Worker cannot be assigned plugin tool ${JSON.stringify(tool)}: Superagent Task/Context/Workspace/init/orchestration tools stay with the main Session.`,
+        { tool },
+      )
+    }
+    if (tool === TASK_PACKET_REPORT_TOOL) {
+      fail(
+        'invalid-tools',
+        `${TASK_PACKET_REPORT_TOOL} is provided automatically by the Worker runtime and must not be listed in permissions.tools.`,
+        { tool },
+      )
+    }
+  }
+  const skills = candidate.skills === undefined
+    ? fail('invalid-permissions', 'Task Packet permissions.skills must be an explicit array of skill ids (it may be empty).')
+    : requireTextList('permissions.skills', candidate.skills, 'invalid-permissions')
+  const readBoundary = requireTextList('permissions.readBoundary', candidate.readBoundary, 'invalid-permissions')
+  if (readBoundary.length === 0) {
+    fail('invalid-permissions', 'Task Packet permissions.readBoundary must describe the read boundary.')
+  }
+  const writeBoundary = requireTextList('permissions.writeBoundary', candidate.writeBoundary, 'invalid-permissions')
+  if (writeBoundary.length === 0) {
+    fail('invalid-permissions', 'Task Packet permissions.writeBoundary must describe the write boundary.')
+  }
+  const whenToReportOrAsk = requireTextList(
+    'permissions.whenToReportOrAsk',
+    candidate.whenToReportOrAsk,
+    'invalid-permissions',
+  )
+  if (whenToReportOrAsk.length === 0) {
+    fail(
+      'invalid-permissions',
+      'Task Packet permissions.whenToReportOrAsk must state when the Worker reports or asks a human.',
+    )
+  }
+  const modelRoute = normalizeModelRoute(candidate.modelRoute)
+  return {
+    tools,
+    skills,
+    readBoundary,
+    writeBoundary,
+    whenToReportOrAsk,
+    ...(modelRoute === undefined ? {} : { modelRoute }),
+  }
+}
+
+function requireTaskIdText(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    fail('invalid-contract', 'Task Packet task must be a feature-qualified task id such as <feature>/<NN>.')
+  }
+  return value.trim()
+}
+
+function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
+  const lines: string[] = [
+    `# Task Packet ${packet.contract.id} — ${packet.contract.title}`,
+    '',
+    '## Task contract',
+    `- Id: ${packet.contract.id}`,
+    `- Title: ${packet.contract.title}`,
+    `- Goal: ${packet.contract.goal}`,
+    '- Acceptance:',
+    ...packet.contract.acceptance.map(item => `  - ${item}`),
+    '- Non-goals:',
+    ...packet.contract.nonGoals.map(item => `  - ${item}`),
+    '',
+    '## Assigned resources',
+    `- Mode: ${packet.resources.readOnly ? 'read-only Task' : 'write Task'}`,
+    `- Working directory: ${cwd}`,
+  ]
+  if (packet.resources.repos.length === 0) {
+    lines.push('- Repositories: (none assigned)')
+  }
+  for (const repo of packet.resources.repos) {
+    lines.push(`- Repository \`${repo.repo}\``)
+    lines.push(`  - Requirement worktree: ${repo.requirementWorktree}`)
+    if (repo.taskWorktree !== undefined) lines.push(`  - Task worktree: ${repo.taskWorktree}`)
+    if (repo.branch !== undefined) lines.push(`  - Branch: ${repo.branch}`)
+    if (repo.baseline !== undefined) lines.push(`  - Baseline: ${repo.baseline}`)
+    if (repo.writablePaths.length === 0) {
+      lines.push('  - Writable paths: (none)')
+    } else {
+      lines.push('  - Writable paths:')
+      for (const path of repo.writablePaths) lines.push(`    - ${path}`)
+    }
+    if (repo.writableModules.length === 0) {
+      lines.push('  - Writable modules: (none)')
+    } else {
+      lines.push('  - Writable modules:')
+      for (const module of repo.writableModules) lines.push(`    - ${module}`)
+    }
+    if (repo.testEnvironment !== undefined) lines.push(`  - Test environment: ${repo.testEnvironment}`)
+    if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
+  }
+  lines.push('', '## Confirmed facts')
+  if (packet.facts.length === 0) {
+    lines.push('- (none cited)')
+  }
+  for (const fact of packet.facts) {
+    const text = fact.text.split('\n')
+    lines.push(`- \`${fact.id}\` (${fact.status}, ${fact.origin}, ${fact.date}, ${fact.author}): ${text[0] ?? ''}`)
+    for (const continuation of text.slice(1)) lines.push(`  ${continuation}`)
+  }
+  lines.push('', '## Permissions and tools')
+  lines.push(`- Tools: ${packet.permissions.tools.join(', ')}`)
+  lines.push(`- Skills: ${packet.permissions.skills.length === 0 ? '(none)' : packet.permissions.skills.join(', ')}`)
+  lines.push('- Read boundary:')
+  for (const entry of packet.permissions.readBoundary) lines.push(`  - ${entry}`)
+  lines.push('- Write boundary:')
+  for (const entry of packet.permissions.writeBoundary) lines.push(`  - ${entry}`)
+  lines.push('- When to report or ask:')
+  for (const entry of packet.permissions.whenToReportOrAsk) lines.push(`  - ${entry}`)
+  if (packet.permissions.modelRoute === undefined) {
+    lines.push('- Model route: inherit the main Session model')
+  } else {
+    const effort = packet.permissions.modelRoute.reasoningEffort
+    lines.push(
+      `- Model route: ${packet.permissions.modelRoute.provider}/${packet.permissions.modelRoute.model}`
+        + (effort === undefined ? '' : ` (reasoning effort ${effort})`),
+    )
+  }
+  lines.push('', '## Delivery contract', `- Submit the Report through ${packet.delivery.report.tool}.`)
+  lines.push(`- Fields: ${packet.delivery.report.fields.join(', ')}`)
+  lines.push(`- Statuses: ${packet.delivery.report.statuses.join(', ')}`)
+  lines.push('- Rules:')
+  for (const rule of packet.delivery.report.rules) lines.push(`  - ${rule}`)
+  return lines.join('\n')
+}
+
+function deliveryContract(): TaskPacketDelivery {
+  return {
+    report: {
+      tool: TASK_PACKET_REPORT_TOOL,
+      fields: [...TASK_PACKET_REPORT_FIELDS],
+      statuses: [...REPORT_STATUSES],
+      rules: [...REPORT_RULES],
+    },
+  }
+}
+
+/**
+ * Create the Task Packet validation/build operation surface.
+ * @param deps - shared Workspace, Task, and Task worktree operations.
+ * @returns Task Packet operations for the bound main Session.
+ */
+export function createTaskPacketOperations(deps: {
+  workspace: WorkspaceOperations
+  tasks: TaskOperations
+  worktrees: TaskWorktreeOperations
+}): TaskPacketOperations {
+  const { workspace, tasks, worktrees } = deps
+
+  return {
+    async validate(input) {
+      input.signal?.throwIfAborted()
+      const bound = await workspace.requireBoundMain({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const root = bound.workspace.root
+      input.signal?.throwIfAborted()
+
+      if (input.feature === undefined || input.task === undefined) {
+        fail('invalid-contract', 'Task Packet validation requires feature and task id (<feature>/<NN>).')
+      }
+      const taskId = requireTaskIdText(input.task)
+      const read = await tasks.read({
+        agent: input.agent,
+        feature: input.feature,
+        task: taskId,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (read.workspace !== root) {
+        fail(
+          'workspace-changed',
+          `The Session's bound Workspace changed from ${root} to ${read.workspace} while validating the Task Packet.`,
+        )
+      }
+
+      const goal = requireText('goal', input.goal)
+      const acceptance = requireTextList('acceptance', input.acceptance, 'invalid-contract')
+      if (acceptance.length === 0) {
+        fail('invalid-contract', 'Task Packet acceptance must contain at least one acceptance criterion.')
+      }
+      const nonGoals = requireTextList('nonGoals', input.nonGoals, 'invalid-contract')
+      if (nonGoals.length === 0) {
+        fail('invalid-contract', 'Task Packet nonGoals must state at least one non-goal.')
+      }
+
+      const readOnly = input.readOnly ?? false
+      if (typeof readOnly !== 'boolean') {
+        fail('invalid-read-only', 'Task Packet readOnly must be a boolean.')
+      }
+      if (!Array.isArray(input.repos)) {
+        fail('invalid-resources', 'Task Packet repos must be an array of per-repository resources.')
+      }
+      const resources = input.repos.map((entry, index) => normalizeResourceInput(entry, index))
+      const seenRepos = new Set<string>()
+      for (const resource of resources) {
+        if (seenRepos.has(resource.repo)) {
+          fail(
+            'invalid-resources',
+            `Repository ${JSON.stringify(resource.repo)} is listed more than once in the Task Packet resources.`,
+          )
+        }
+        seenRepos.add(resource.repo)
+      }
+      if (!readOnly && resources.length === 0) {
+        fail(
+          'invalid-resources',
+          'A Task Packet must assign at least one write repository, or be explicitly marked readOnly.',
+        )
+      }
+      if (readOnly) {
+        for (const resource of resources) {
+          if (resource.writablePaths.length > 0 || resource.writableModules.length > 0) {
+            fail(
+              'invalid-read-only',
+              `A read-only Task Packet cannot assign writable paths or modules (repository ${JSON.stringify(resource.repo)}).`,
+            )
+          }
+        }
+      } else {
+        for (const resource of resources) {
+          if (resource.writablePaths.length === 0 && resource.writableModules.length === 0) {
+            fail(
+              'invalid-resources',
+              `Write repository ${JSON.stringify(resource.repo)} must list at least one allowed writable path or module.`,
+              { repo: resource.repo },
+            )
+          }
+          if (resource.testEnvironment === undefined && resource.testEvidence === undefined) {
+            fail(
+              'invalid-resources',
+              `Write repository ${JSON.stringify(resource.repo)} must provide a test environment or test evidence.`,
+              { repo: resource.repo },
+            )
+          }
+        }
+      }
+
+      const layout = await inspectWorkspaceLayout(root)
+      for (const resource of resources) {
+        const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+        if (repo === undefined) {
+          fail(
+            'resource-missing',
+            `Repository ${JSON.stringify(resource.repo)} is not listed in the Workspace repository table (WORKSPACE.md).`,
+            { repo: resource.repo },
+          )
+        }
+        if (!repo.isWorktree) {
+          fail(
+            'resource-missing',
+            `Requirement worktree for repository ${JSON.stringify(resource.repo)} is missing or is not a Git worktree at ${repo.path}.`,
+            { repo: resource.repo, path: repo.path },
+          )
+        }
+      }
+
+      const factsInput = normalizeFactInputs(input.facts)
+      const permissions = normalizePermissions(input.permissions)
+
+      let cwd = root
+      const resolvedRepos: TaskPacketRepoResource[] = []
+      if (readOnly) {
+        for (const resource of resources) {
+          const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+          resolvedRepos.push({
+            repo: resource.repo,
+            requirementWorktree: repo?.path ?? '',
+            writablePaths: [],
+            writableModules: [],
+            ...(resource.testEnvironment === undefined ? {} : { testEnvironment: resource.testEnvironment }),
+            ...(resource.testEvidence === undefined ? {} : { testEvidence: resource.testEvidence }),
+          })
+        }
+      } else {
+        const inspection = await worktrees.inspect({
+          agent: input.agent,
+          feature: read.feature,
+          task: read.task.id,
+          repos: resources.map(resource => resource.repo),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        if (inspection.workspace !== root || inspection.taskId !== read.task.id) {
+          fail(
+            'workspace-changed',
+            `The Task ${read.task.id} changed Workspace while validating the Task Packet.`,
+          )
+        }
+        cwd = inspection.taskRoot
+        for (const resource of resources) {
+          const repoState = inspection.repos.find(candidate => candidate.repo === resource.repo)
+          if (repoState === undefined || !repoState.present) {
+            const reason = repoState?.reason ?? 'the task worktree was not reported by the Task worktree inspection'
+            fail(
+              'resource-missing',
+              `Task worktree for repository ${JSON.stringify(resource.repo)} is not created and ready: ${reason}. `
+                + 'The Task Packet does not create or expand resources; create the task worktree first.',
+              { repo: resource.repo, reason },
+            )
+          }
+          if (repoState.baseline === undefined) {
+            fail(
+              'resource-missing',
+              `Task worktree for repository ${JSON.stringify(resource.repo)} has no baseline commit.`,
+              { repo: resource.repo },
+            )
+          }
+          resolvedRepos.push({
+            repo: resource.repo,
+            requirementWorktree: repoState.requirementPath,
+            taskWorktree: repoState.worktreePath,
+            branch: repoState.branch,
+            baseline: repoState.baseline,
+            writablePaths: resource.writablePaths,
+            writableModules: resource.writableModules,
+            ...(resource.testEnvironment === undefined ? {} : { testEnvironment: resource.testEnvironment }),
+            ...(resource.testEvidence === undefined ? {} : { testEvidence: resource.testEvidence }),
+          })
+        }
+      }
+
+      const facts: TaskPacketFact[] = []
+      for (const fact of factsInput) {
+        facts.push(await resolveFact(root, fact))
+      }
+
+      const packet: TaskPacket = {
+        contract: {
+          id: read.task.id,
+          title: read.task.title,
+          goal,
+          acceptance,
+          nonGoals,
+        },
+        resources: {
+          readOnly,
+          repos: resolvedRepos,
+        },
+        facts,
+        permissions,
+        delivery: deliveryContract(),
+      }
+      return {
+        workspace: root,
+        feature: read.feature,
+        taskId: read.task.id,
+        readOnly,
+        cwd,
+        packet,
+        markdown: renderTaskPacketMarkdown(packet, cwd),
+      }
+    },
+  }
+}
