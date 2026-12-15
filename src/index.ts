@@ -36,6 +36,8 @@ import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
 import { createWorkspaceRunOperations } from './workspace-run-operations.js'
 import { registerWorkspaceRunTools } from './workspace-run-tools.js'
+import { createFinalReviewOperations } from './final-review-operations.js'
+import { registerFinalReviewTools } from './final-review-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -48,6 +50,38 @@ export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export { WORKSPACE_INIT_SKILL_NAME, WORKSPACE_RUN_SKILL_NAME } from './skills.js'
 export { WORKSPACE_RUN_TOOL_NAME } from './workspace-run-tools.js'
+export { FINAL_REVIEW_TOOL_NAME } from './final-review-tools.js'
+export {
+  AUXILIARY_REVIEW_JSON_SCHEMA,
+  FinalReviewError,
+  createFinalReviewOperations,
+} from './final-review-operations.js'
+export type {
+  FinalReviewAuxiliaryInput,
+  FinalReviewAuxiliaryOutcome,
+  FinalReviewAuxiliaryResult,
+  FinalReviewCloseout,
+  FinalReviewErrorCode,
+  FinalReviewFindingTaskInput,
+  FinalReviewOperations,
+  FinalReviewRecordInput,
+  FinalReviewRecordResult,
+  FinalReviewStatusInput,
+  FinalReviewStatusResult,
+  FinalReviewSummary,
+  FinalReviewTaskSummary,
+} from './final-review-operations.js'
+export {
+  FinalReviewStore,
+  finalReviewStateKey,
+  finalReviewStatePath,
+} from './final-review.js'
+export type {
+  FinalReviewRecord,
+  FinalReviewState,
+  FinalReviewVerdict,
+  FinalReviewerKind,
+} from './final-review.js'
 export {
   WorkspaceRunError,
   createWorkspaceRunOperations,
@@ -228,6 +262,13 @@ export function apply(ctx: Context, config: Config): void {
     policies: workerPolicies,
   })
   registerWorkerTools(ctx, workerOperations)
+  const finalReviewOperations = createFinalReviewOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+    policies: workerPolicies,
+  })
+  registerFinalReviewTools(ctx, finalReviewOperations)
   const workspaceRunOperations = createWorkspaceRunOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
