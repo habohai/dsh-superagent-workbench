@@ -36,6 +36,10 @@ export interface ExecutionEntry {
   time?: string
   summary?: string
   reference?: string
+  artifacts?: string[]
+  verification?: string[]
+  unresolved?: string[]
+  continuation?: string
 }
 
 /** Parsed fields of one Task ticket. */
@@ -103,24 +107,52 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
   }
   const entries: ExecutionEntry[] = []
   let current: ExecutionEntry | undefined
+  let listField: 'artifacts' | 'verification' | 'unresolved' | undefined
   for (let index = headingIndex + 1; index < end; index += 1) {
     const line = lines[index] ?? ''
     const heading = /^### Execution (\d+)\s*$/u.exec(line)
     if (heading !== null) {
       if (current !== undefined) entries.push(current)
       current = { execution: Number(heading[1]), status: '', worker: '' }
+      listField = undefined
       continue
     }
     if (current === undefined) continue
-    const field = /^- \*\*(Status|Worker|Time|Summary|Reference):\*\*\s*(.*)$/u.exec(line)
-    if (field === null) continue
-    const value = field[2] ?? ''
-    switch (field[1]) {
-      case 'Status': current.status = value; break
-      case 'Worker': current.worker = value; break
-      case 'Time': current.time = value; break
-      case 'Summary': current.summary = value; break
-      case 'Reference': current.reference = value; break
+    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
+    if (field !== null) {
+      listField = undefined
+      const value = field[2] ?? ''
+      const trimmed = value.trim()
+      const listValue = trimmed === '' || /^\(none\)$/iu.test(trimmed) ? [] : [trimmed]
+      switch (field[1]) {
+        case 'Status': current.status = value; break
+        case 'Worker': current.worker = value; break
+        case 'Time': current.time = value; break
+        case 'Summary': current.summary = value; break
+        case 'Reference': current.reference = value; break
+        case 'Artifacts':
+          current.artifacts = listValue
+          if (trimmed === '') listField = 'artifacts'
+          break
+        case 'Verification':
+          current.verification = listValue
+          if (trimmed === '') listField = 'verification'
+          break
+        case 'Unresolved':
+          current.unresolved = listValue
+          if (trimmed === '') listField = 'unresolved'
+          break
+        case 'Continuation': current.continuation = value; break
+      }
+      continue
+    }
+    if (listField !== undefined) {
+      const item = /^\s{2,}-\s+(.*)$/u.exec(line)
+      if (item !== null) {
+        current[listField]?.push((item[1] ?? '').trim())
+        continue
+      }
+      if (line.trim() !== '') listField = undefined
     }
   }
   if (current !== undefined) entries.push(current)
@@ -293,8 +325,18 @@ function appendExecutionEntryBlock(lines: string[], entry: ExecutionEntry): void
     ...(entry.time === undefined ? [] : [`- **Time:** ${entry.time}`]),
     ...(entry.summary === undefined ? [] : [`- **Summary:** ${entry.summary}`]),
     ...(entry.reference === undefined ? [] : [`- **Reference:** ${entry.reference}`]),
+    ...reportListLines('Artifacts', entry.artifacts),
+    ...reportListLines('Verification', entry.verification),
+    ...reportListLines('Unresolved', entry.unresolved),
+    ...(entry.continuation === undefined ? [] : [`- **Continuation:** ${entry.continuation}`]),
   ]
   lines.splice(at, 0, ...block)
+}
+
+function reportListLines(label: string, values: string[] | undefined): string[] {
+  if (values === undefined) return []
+  if (values.length === 0) return [`- **${label}:** (none)`]
+  return [`- **${label}:**`, ...values.map(item => `  - ${item}`)]
 }
 
 function reportIdentity(entry: {
@@ -302,12 +344,20 @@ function reportIdentity(entry: {
   worker: string
   summary?: string
   reference?: string
+  artifacts?: string[]
+  verification?: string[]
+  unresolved?: string[]
+  continuation?: string
 }): string {
   return [
     entry.status,
     entry.worker,
     entry.summary ?? '',
     entry.reference ?? '',
+    JSON.stringify(entry.artifacts ?? null),
+    JSON.stringify(entry.verification ?? null),
+    JSON.stringify(entry.unresolved ?? null),
+    entry.continuation ?? '',
   ].join('\u0000')
 }
 
@@ -317,8 +367,15 @@ function singleLine(value: string | undefined): string | undefined {
   return cleaned === '' ? undefined : cleaned
 }
 
+function singleLineList(values: string[] | undefined): string[] | undefined {
+  if (values === undefined) return undefined
+  return values
+    .map(item => singleLine(item))
+    .filter((item): item is string => item !== undefined)
+}
+
 /**
- * Append a Report summary/reference under `## Executions` and update the
+ * Append a Report under `## Executions` and update the
  * `**Reports:**` summary field. Repeating an identical Report is idempotent and
  * returns the existing execution entry without changing the ticket.
  * @param content - current ticket markdown.
@@ -332,16 +389,28 @@ export function appendExecutionReport(
     worker: string
     summary?: string
     reference?: string
+    artifacts?: string[]
+    verification?: string[]
+    unresolved?: string[]
+    continuation?: string
     time: string
   },
 ): { content: string; entry: ExecutionEntry; changed: boolean } {
   const parsed = parseTicketContent(content)
   const entries = [...parsed.executionEntries]
+  const artifacts = singleLineList(values.artifacts)
+  const verification = singleLineList(values.verification)
+  const unresolved = singleLineList(values.unresolved)
+  const continuation = singleLine(values.continuation)
   const candidate = {
     status: values.status,
     worker: values.worker,
     summary: singleLine(values.summary),
     reference: singleLine(values.reference),
+    ...(artifacts === undefined ? {} : { artifacts }),
+    ...(verification === undefined ? {} : { verification }),
+    ...(unresolved === undefined ? {} : { unresolved }),
+    ...(continuation === undefined ? {} : { continuation }),
   }
   let entry = entries.find(existing => reportIdentity(existing) === reportIdentity(candidate))
   let appended = false
@@ -354,6 +423,10 @@ export function appendExecutionReport(
       time: values.time,
       ...(candidate.summary === undefined ? {} : { summary: candidate.summary }),
       ...(candidate.reference === undefined ? {} : { reference: candidate.reference }),
+      ...(candidate.artifacts === undefined ? {} : { artifacts: candidate.artifacts }),
+      ...(candidate.verification === undefined ? {} : { verification: candidate.verification }),
+      ...(candidate.unresolved === undefined ? {} : { unresolved: candidate.unresolved }),
+      ...(candidate.continuation === undefined ? {} : { continuation: candidate.continuation }),
     }
     entries.push(entry)
     appended = true

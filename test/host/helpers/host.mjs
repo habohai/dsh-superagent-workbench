@@ -15,8 +15,10 @@ import { pathToFileURL } from 'node:url'
  * workspace registry/controller needed by the plugin's later tickets.
  * @param options - set `bundle` to load the local package as an official
  * profile bundle instead of mounting its module directly; set `home` to boot a
- * later Host on an existing DSH home, and `keepHome` to leave a fresh temp home
- * on disk for such a restart.
+ * later Host on an existing DSH home, `keepHome` to leave a fresh temp home on
+ * disk for such a restart, and `extraPatch` to append profile patch rows after
+ * the required service inserts (used to exercise host settings such as the
+ * subagent delegation depth).
  * @returns the live Host context, installation path, and a cleanup function.
  */
 export async function openRealHost(options = {}) {
@@ -73,7 +75,7 @@ export async function openRealHost(options = {}) {
   config:
     provider: harness-fake
     model: fake-model
-`)
+${typeof options.extraPatch === 'string' ? `${options.extraPatch.trimEnd()}\n` : ''}`)
 
   const { runProfile } = await import(pathToFileURL(join(install, 'lib', 'profile-boot.js')).href)
   const { createLaunchEnvironmentSnapshot } = await import(

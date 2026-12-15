@@ -10,6 +10,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type { TaskListResult, TaskOperations, TaskReadinessResult, TaskView } from './task-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const TASK_TOOL_NAME = 'superagent_task'
@@ -24,6 +25,10 @@ const EXECUTION_ENTRY_SCHEMA = {
     time: { type: 'string' },
     summary: { type: 'string' },
     reference: { type: 'string' },
+    artifacts: { type: 'array', items: { type: 'string' } },
+    verification: { type: 'array', items: { type: 'string' } },
+    unresolved: { type: 'array', items: { type: 'string' } },
+    continuation: { type: 'string' },
   },
 } as const
 
@@ -349,4 +354,10 @@ export function registerTaskTools(
       throw new Error(`unsupported action ${String(action)}`)
     },
   }))
+
+  guardToolFromWorkers(ctx, {
+    toolName: TASK_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_task; Task tickets are written by the main Session.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_TASK_FORBIDDEN' },
+  })
 }
