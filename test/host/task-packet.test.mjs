@@ -1,0 +1,718 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const CONTEXT_TOOL = 'superagent_context'
+const TASK_TOOL = 'superagent_task'
+const PACKET_TOOL = 'superagent_task_packet'
+
+let host
+let ctx
+let pluginModule
+const handles = []
+
+before(async () => {
+  host = await openRealHost()
+  ctx = host.ctx
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd, meta = {}) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd, ...meta },
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function createBoundWorkspaceWithRepos(label, slots = ['repo-a']) {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  const repos = slots.map((slot, index) => ({
+    slot,
+    main: join(base, `${slot}-main`),
+    branch: `feature/${label}-${index}`,
+  }))
+  await createWorkbenchWorkspace(workspace, {
+    title: `${label} workbench`,
+    repos,
+  })
+  const agent = await newAgent(`${label}-main`, base)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { base, workspace: await realpath(workspace), repos, agent }
+}
+
+async function writeTicket(workspace, feature, fileName, content) {
+  const directory = join(workspace, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  const path = join(directory, fileName)
+  await writeFile(
+    path,
+    content ?? `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n`,
+    'utf8',
+  )
+  return path
+}
+
+async function createTaskWorktree(agent, feature, task, repos) {
+  const result = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'create_worktree',
+    feature,
+    task,
+    repos,
+  })
+  assert.equal(result.isError, false, result.text)
+  return result.result.value
+}
+
+function contextRecord(overrides = {}) {
+  return {
+    id: 'ctx-blue-widget',
+    date: '2026-12-15',
+    author: 'user',
+    origin: 'human-confirmed',
+    status: 'confirmed',
+    scope: [{ kind: 'repo', value: 'repo-a' }],
+    statement: 'Use the blue widget for the header.',
+    ...overrides,
+  }
+}
+
+async function addContext(agent, overrides = {}) {
+  const result = await callTool(ctx, agent, CONTEXT_TOOL, contextRecord(overrides))
+  assert.equal(result.isError, false, result.text)
+  return result
+}
+
+function packetArgs(overrides = {}) {
+  return {
+    feature: 'demo',
+    task: 'demo/01',
+    goal: 'Build the header widget.',
+    acceptance: ['The header renders the blue widget.', 'The test command passes.'],
+    nonGoals: ['Do not change unrelated components.'],
+    readOnly: false,
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEnvironment: 'pnpm test',
+      testEvidence: 'pnpm test passes',
+    }],
+    facts: [],
+    permissions: {
+      tools: ['read', 'write', 'bash'],
+      skills: [],
+      readBoundary: ['Read the assigned task worktree and Workspace docs.'],
+      writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
+      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+    },
+    ...overrides,
+  }
+}
+
+async function callPacket(agent, args) {
+  return await callTool(ctx, agent, PACKET_TOOL, args)
+}
+
+async function readTask(agent, feature, task) {
+  const result = await callTool(ctx, agent, TASK_TOOL, { action: 'list', feature })
+  assert.equal(result.isError, false, result.text)
+  const view = result.result.value.tasks.find(candidate => candidate.id === task)
+  assert.ok(view, `task ${task} is listed`)
+  return view
+}
+
+async function pathExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+test('validates and builds a transient Task Packet with all five blocks from real resources', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-happy')
+  const ticket = '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n'
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticket)
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  const requirementHeads = {}
+  for (const slot of ['repo-a']) {
+    requirementHeads[slot] = runGit(['rev-parse', 'HEAD'], join(workspace, slot)).trim()
+  }
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  await addContext(agent, {
+    id: 'ctx-blue-widget',
+    statement: 'Use the blue widget for the header.',
+  })
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')
+  const branch = 'task/demo/01-build-widget'
+  const beforeEntries = (await readdir(join(workspace, '.scratch', 'demo'))).sort()
+  const agentsBefore = ctx.agents.list().map(entry => entry.id).sort()
+
+  const validated = await callPacket(agent, packetArgs({
+    facts: [{ id: 'ctx-blue-widget', excerpt: 'Use the blue widget' }],
+    permissions: {
+      ...packetArgs().permissions,
+      modelRoute: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    },
+  }))
+  assert.equal(validated.isError, false, validated.text)
+  const value = validated.result.value
+
+  assert.equal(value.workspace, workspace)
+  assert.equal(value.feature, 'demo')
+  assert.equal(value.taskId, 'demo/01')
+  assert.equal(value.readOnly, false)
+  assert.equal(value.cwd, taskRoot, 'a write Task executes at the task root')
+
+  const { contract, resources, facts, permissions, delivery } = value.packet
+  assert.deepEqual(contract, {
+    id: 'demo/01',
+    title: 'Build widget',
+    goal: 'Build the header widget.',
+    acceptance: ['The header renders the blue widget.', 'The test command passes.'],
+    nonGoals: ['Do not change unrelated components.'],
+  })
+  assert.equal(resources.readOnly, false)
+  assert.equal(resources.repos.length, 1)
+  assert.deepEqual(resources.repos[0], {
+    repo: 'repo-a',
+    requirementWorktree: join(workspace, 'repo-a'),
+    taskWorktree: join(taskRoot, 'repo-a'),
+    branch,
+    baseline: requirementHeads['repo-a'],
+    writablePaths: ['src/widget.ts'],
+    writableModules: ['widget'],
+    testEnvironment: 'pnpm test',
+    testEvidence: 'pnpm test passes',
+  })
+  assert.deepEqual(facts, [{
+    id: 'ctx-blue-widget',
+    text: 'Use the blue widget',
+    status: 'confirmed',
+    origin: 'human-confirmed',
+    date: '2026-12-15',
+    author: 'user',
+  }])
+  assert.deepEqual(permissions.tools, ['read', 'write', 'bash'])
+  assert.deepEqual(permissions.skills, [])
+  assert.deepEqual(permissions.readBoundary, ['Read the assigned task worktree and Workspace docs.'])
+  assert.deepEqual(permissions.writeBoundary, ['Write only the listed paths in the assigned task worktree.'])
+  assert.deepEqual(permissions.whenToReportOrAsk, ['Ask the main Session before widening the scope.'])
+  assert.deepEqual(permissions.modelRoute, { provider: 'deepseek-official', model: 'deepseek-flash' })
+  assert.equal(delivery.report.tool, 'structured_output')
+  assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation'])
+  assert.deepEqual(delivery.report.statuses, ['done', 'blocked', 'needs-decision', 'failed'])
+  assert.ok(delivery.report.rules.some(rule => /verification/i.test(rule)))
+
+  for (const heading of [
+    '## Task contract',
+    '## Assigned resources',
+    '## Confirmed facts',
+    '## Permissions and tools',
+    '## Delivery contract',
+  ]) {
+    assert.ok(value.markdown.includes(heading), `Task Packet markdown includes ${heading}`)
+  }
+  assert.match(value.markdown, /demo\/01/)
+  assert.match(value.markdown, /Build widget/)
+  assert.match(value.markdown, /ctx-blue-widget/)
+  assert.match(value.markdown, /task\/demo\/01-build-widget/)
+
+  assert.deepEqual(
+    ctx.agents.list().map(entry => entry.id).sort(),
+    agentsBefore,
+    'validating a Task Packet starts no Worker',
+  )
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'validation leaves the ticket unchanged')
+  assert.deepEqual(
+    (await readdir(join(workspace, '.scratch', 'demo'))).sort(),
+    beforeEntries,
+    'no Task Packet file is persisted',
+  )
+})
+
+test('only confirmed human-origin context records can authorize Task Packet facts', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-facts')
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  await addContext(agent, { id: 'ctx-confirmed', statement: 'Use the blue widget.' })
+  await addContext(agent, {
+    id: 'ctx-human-pending',
+    status: 'pending',
+    statement: 'Maybe use the green widget.',
+  })
+  await addContext(agent, {
+    id: 'ctx-agent-inferred',
+    origin: 'agent-inferred',
+    status: 'pending',
+    statement: 'An agent thinks the widget should be purple.',
+  })
+  await addContext(agent, {
+    id: 'ctx-old',
+    status: 'confirmed',
+    statement: 'The widget is red.',
+  })
+  await addContext(agent, {
+    id: 'ctx-agent-supersession',
+    origin: 'agent-inferred',
+    status: 'pending',
+    statement: 'The widget might be orange instead.',
+    supersedes: ['ctx-old'],
+  })
+  const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
+  assert.match(ledger, /ctx-old[\s\S]*Status\*\*: superseded[\s\S]*Superseded by\*\*: ctx-agent-supersession/)
+
+  const rejected = [
+    ['ctx-human-pending', /pending/],
+    ['ctx-agent-inferred', /agent-inferred/],
+    ['ctx-old', /superseded/],
+    ['ctx-agent-supersession', /agent-inferred|pending/],
+  ]
+  for (const [id, pattern] of rejected) {
+    const result = await callPacket(agent, packetArgs({ facts: [{ id }] }))
+    assert.equal(result.isError, true, `${id} must not be authoritative`)
+    assert.match(result.text, /not an authoritative Task Packet fact|cannot be an authoritative/i)
+    assert.match(result.text, pattern)
+    assert.match(result.text, /human-confirmed.*confirmed|Only human-confirmed/i)
+  }
+
+  const missing = await callPacket(agent, packetArgs({ facts: [{ id: 'ctx-missing' }] }))
+  assert.equal(missing.isError, true)
+  assert.match(missing.text, /does not exist in docs\/notes\/context\.md/)
+
+  const invalid = await callPacket(agent, packetArgs({ facts: [{ id: 'Not Valid!' }] }))
+  assert.equal(invalid.isError, true)
+  assert.match(invalid.text, /Invalid context record reference|ids must match/)
+
+  const badExcerpt = await callPacket(agent, packetArgs({
+    facts: [{ id: 'ctx-confirmed', excerpt: 'Use the green widget.' }],
+  }))
+  assert.equal(badExcerpt.isError, true)
+  assert.match(badExcerpt.text, /excerpt.*does not match/i)
+
+  const accepted = await callPacket(agent, packetArgs({
+    facts: [{ id: 'ctx-confirmed', excerpt: 'Use the blue widget.' }],
+  }))
+  assert.equal(accepted.isError, false, accepted.text)
+  assert.deepEqual(accepted.result.value.packet.facts, [{
+    id: 'ctx-confirmed',
+    text: 'Use the blue widget.',
+    status: 'confirmed',
+    origin: 'human-confirmed',
+    date: '2026-12-15',
+    author: 'user',
+  }])
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'rejected and accepted validation leave the ticket unchanged')
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('a missing context ledger rejects fact references with an explanation', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-no-ledger')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const result = await callPacket(agent, packetArgs({
+    readOnly: true,
+    repos: [],
+    facts: [{ id: 'ctx-missing' }],
+  }))
+  assert.equal(result.isError, true)
+  assert.match(result.text, /has no docs\/notes\/context\.md ledger/i)
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('missing Task worktrees or repositories reject without creating resources or changing Task state', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-missing', ['repo-a', 'repo-b'])
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')
+
+  const noWorktree = await callPacket(agent, packetArgs())
+  assert.equal(noWorktree.isError, true)
+  assert.match(noWorktree.text, /Task worktree for repository "repo-a" is not created and ready/i)
+  assert.match(noWorktree.text, /does not create or expand resources/i)
+  assert.equal(await pathExists(taskRoot), false, 'validation does not create the Task root')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  assert.equal(await pathExists(join(taskRoot, 'repo-b')), false)
+  const accepted = await callPacket(agent, packetArgs())
+  assert.equal(accepted.isError, false, accepted.text)
+  assert.deepEqual(accepted.result.value.packet.resources.repos.map(repo => repo.repo), ['repo-a'])
+  assert.equal(await pathExists(join(taskRoot, 'repo-b')), false, 'validation does not expand assigned repositories')
+
+  const missingFromTable = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-z',
+      writablePaths: ['src/widget.ts'],
+      writableModules: [],
+      testEnvironment: 'pnpm test',
+    }],
+  }))
+  assert.equal(missingFromTable.isError, true)
+  assert.match(missingFromTable.text, /not listed in the Workspace repository table/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+
+  await rm(join(workspace, 'repo-b'), { recursive: true, force: true })
+  const missingRequirement = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-b',
+      writablePaths: ['src/widget.ts'],
+      writableModules: [],
+      testEnvironment: 'pnpm test',
+    }],
+  }))
+  assert.equal(missingRequirement.isError, true)
+  assert.match(missingRequirement.text, /Requirement worktree for repository "repo-b" is missing|not a Git worktree/i)
+  assert.equal(await pathExists(join(taskRoot, 'repo-b')), false)
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('validates allowed write paths, test evidence, and resource completeness', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-resources')
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+
+  const noWritable = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: [],
+      writableModules: [],
+      testEnvironment: 'pnpm test',
+    }],
+  }))
+  assert.equal(noWritable.isError, true)
+  assert.match(noWritable.text, /must list at least one allowed writable path or module/i)
+
+  const absolute = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['/tmp/widget.ts'],
+      writableModules: [],
+      testEnvironment: 'pnpm test',
+    }],
+  }))
+  assert.equal(absolute.isError, true)
+  assert.match(absolute.text, /must be relative to the repository worktree/i)
+
+  const escape = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['../widget.ts'],
+      writableModules: [],
+      testEnvironment: 'pnpm test',
+    }],
+  }))
+  assert.equal(escape.isError, true)
+  assert.match(escape.text, /must not escape the repository worktree/i)
+
+  const noTestEvidence = await callPacket(agent, packetArgs({
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: [],
+    }],
+  }))
+  assert.equal(noTestEvidence.isError, true)
+  assert.match(noTestEvidence.text, /must provide a test environment or test evidence/i)
+
+  const duplicate = await callPacket(agent, packetArgs({
+    repos: [
+      {
+        repo: 'repo-a',
+        writablePaths: ['src/widget.ts'],
+        writableModules: [],
+        testEnvironment: 'pnpm test',
+      },
+      {
+        repo: 'repo-a',
+        writablePaths: ['src/other.ts'],
+        writableModules: [],
+        testEnvironment: 'pnpm test',
+      },
+    ],
+  }))
+  assert.equal(duplicate.isError, true)
+  assert.match(duplicate.text, /listed more than once/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+})
+
+test('read-only Tasks run at the Workspace root without task worktrees or writable paths', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-read-only')
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')
+
+  const emptyReadOnly = await callPacket(agent, packetArgs({ readOnly: true, repos: [] }))
+  assert.equal(emptyReadOnly.isError, false, emptyReadOnly.text)
+  assert.equal(emptyReadOnly.result.value.readOnly, true)
+  assert.equal(emptyReadOnly.result.value.cwd, workspace)
+  assert.deepEqual(emptyReadOnly.result.value.packet.resources.repos, [])
+  assert.equal(await pathExists(taskRoot), false)
+
+  const repoReadOnly = await callPacket(agent, packetArgs({
+    readOnly: true,
+    repos: [{ repo: 'repo-a' }],
+  }))
+  assert.equal(repoReadOnly.isError, false, repoReadOnly.text)
+  const resource = repoReadOnly.result.value.packet.resources.repos[0]
+  assert.equal(resource.repo, 'repo-a')
+  assert.equal(resource.requirementWorktree, join(workspace, 'repo-a'))
+  assert.equal('taskWorktree' in resource, false)
+  assert.equal('branch' in resource, false)
+  assert.equal('baseline' in resource, false)
+  assert.deepEqual(resource.writablePaths, [])
+  assert.deepEqual(resource.writableModules, [])
+  assert.equal(await pathExists(taskRoot), false)
+
+  const writableReadOnly = await callPacket(agent, packetArgs({
+    readOnly: true,
+    repos: [{ repo: 'repo-a', writablePaths: ['src/widget.ts'] }],
+  }))
+  assert.equal(writableReadOnly.isError, true)
+  assert.match(writableReadOnly.text, /read-only Task Packet cannot assign writable paths or modules/i)
+
+  const noWriteRepo = await callPacket(agent, packetArgs({ readOnly: false, repos: [] }))
+  assert.equal(noWriteRepo.isError, true)
+  assert.match(noWriteRepo.text, /must assign at least one write repository, or be explicitly marked readOnly/i)
+
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('rejects a Task worktree that is not on the Task branch', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-branch')
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  const taskWorktree = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a')
+  runGit(['checkout', '-q', '-b', 'wrong-branch'], taskWorktree)
+
+  const rejected = await callPacket(agent, packetArgs())
+  assert.equal(rejected.isError, true)
+  assert.match(rejected.text, /checked out on refs\/heads\/wrong-branch|not task\/demo\/01-build-widget/i)
+  assert.equal(await pathExists(taskWorktree), true, 'the foreign worktree is preserved')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('rejects invalid contract, task id, permission, model route, and tool list input', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-invalid')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const base = packetArgs({ readOnly: true, repos: [] })
+
+  const noAcceptance = await callPacket(agent, { ...base, acceptance: [] })
+  assert.equal(noAcceptance.isError, true)
+  assert.match(noAcceptance.text, /acceptance must contain at least one acceptance criterion/i)
+
+  const noNonGoals = await callPacket(agent, { ...base, nonGoals: [] })
+  assert.equal(noNonGoals.isError, true)
+  assert.match(noNonGoals.text, /nonGoals must state at least one non-goal/i)
+
+  const emptyGoal = await callPacket(agent, { ...base, goal: '  ' })
+  assert.equal(emptyGoal.isError, true)
+  assert.match(emptyGoal.text, /goal must be a non-empty string/i)
+
+  const badTask = await callPacket(agent, { ...base, task: 'demo/99' })
+  assert.equal(badTask.isError, true)
+  assert.match(badTask.text, /not found|Task .* was not found/i)
+
+  const badTaskId = await callPacket(agent, { ...base, task: 'not-a-task-id' })
+  assert.equal(badTaskId.isError, true)
+  assert.match(badTaskId.text, /Task id must be/i)
+
+  const noTools = await callPacket(agent, {
+    ...base,
+    permissions: { ...base.permissions, tools: [] },
+  })
+  assert.equal(noTools.isError, true)
+  assert.match(noTools.text, /tools must list at least one permitted tool/i)
+
+  const pluginTool = await callPacket(agent, {
+    ...base,
+    permissions: { ...base.permissions, tools: ['read', 'superagent_task'] },
+  })
+  assert.equal(pluginTool.isError, true)
+  assert.match(pluginTool.text, /plugin tool "superagent_task"/i)
+
+  const structured = await callPacket(agent, {
+    ...base,
+    permissions: { ...base.permissions, tools: ['read', 'structured_output'] },
+  })
+  assert.equal(structured.isError, true)
+  assert.match(structured.text, /structured_output is provided automatically/i)
+
+  const noSkills = await callPacket(agent, {
+    ...base,
+    permissions: { tools: ['read'], readBoundary: ['x'], writeBoundary: ['x'], whenToReportOrAsk: ['x'] },
+  })
+  assert.equal(noSkills.isError, true)
+
+  const noBoundary = await callPacket(agent, {
+    ...base,
+    permissions: { ...base.permissions, readBoundary: [] },
+  })
+  assert.equal(noBoundary.isError, true)
+  assert.match(noBoundary.text, /readBoundary must describe the read boundary/i)
+
+  const partialRoute = await callPacket(agent, {
+    ...base,
+    permissions: {
+      ...base.permissions,
+      modelRoute: { provider: 'deepseek-official' },
+    },
+  })
+  assert.equal(partialRoute.isError, true)
+  assert.match(partialRoute.text, /provider and model|missing required property "permissions\.modelRoute\.model"/i)
+})
+
+test('only the bound main Session can validate a Task Packet; Workers and other Sessions are rejected', async () => {
+  const { workspace, agent: mainAgent } = await createBoundWorkspaceWithRepos('packet-auth')
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await createTaskWorktree(mainAgent, 'demo', 'demo/01', ['repo-a'])
+  const worker = await newAgent('packet-worker', workspace, { origin: 'subagent' })
+  const other = await newAgent('packet-other', workspace)
+
+  for (const actor of [worker, other]) {
+    const rejected = await callPacket(actor, packetArgs())
+    assert.equal(rejected.isError, true)
+    assert.match(rejected.text, /Worker|subagent|main Session/i)
+  }
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+  assert.equal((await readTask(mainAgent, 'demo', 'demo/01')).execution, 'pending')
+
+  const agentsBefore = ctx.agents.list().map(entry => entry.id).sort()
+  const accepted = await callPacket(mainAgent, packetArgs())
+  assert.equal(accepted.isError, false, accepted.text)
+  assert.deepEqual(ctx.agents.list().map(entry => entry.id).sort(), agentsBefore, 'no Worker is started')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
+  assert.equal((await readTask(mainAgent, 'demo', 'demo/01')).execution, 'pending')
+})
+
+test('the exported Task Packet operation can be reused directly with real Host services', async () => {
+  const base = await freshDir('packet-export')
+  const workspacePath = join(base, 'workspace')
+  const repos = [{
+    slot: 'repo-a',
+    main: join(base, 'repo-a-main'),
+    branch: 'feature/export-0',
+  }]
+  await createWorkbenchWorkspace(workspacePath, { title: 'Export workbench', repos })
+  const workspaceRoot = await realpath(workspacePath)
+  const load = async name => await import(pathToFileURL(join(host.workspace, 'lib', name)).href)
+  const [
+    { WorkspaceStore },
+    { createWorkspaceOperations },
+    { createTaskOperations },
+    { createTaskWorktreeOperations },
+    { createGitRunner },
+  ] = await Promise.all([
+    load('workspace-store.js'),
+    load('workspace-operations.js'),
+    load('task-operations.js'),
+    load('task-worktree-operations.js'),
+    load('git-runner.js'),
+  ])
+  const store = new WorkspaceStore()
+  const workspaceOperations = createWorkspaceOperations(ctx, store)
+  const agent = await newAgent('packet-export-main', base)
+  const entered = await workspaceOperations.enter({ path: workspacePath, agent })
+  assert.equal(entered.workspace.root, workspaceRoot)
+  await writeTicket(
+    workspaceRoot,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const git = createGitRunner({ timeoutMs: 120_000, concurrency: 4 })
+  const taskOperations = createTaskOperations(ctx, workspaceOperations)
+  const worktreeOperations = createTaskWorktreeOperations({
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git,
+  })
+  const created = await worktreeOperations.create({
+    agent,
+    feature: 'demo',
+    task: 'demo/01',
+    repos: ['repo-a'],
+  })
+  assert.equal(created.taskId, 'demo/01')
+  const packetOperations = pluginModule.createTaskPacketOperations({
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+  })
+  const result = await packetOperations.validate({ agent, ...packetArgs() })
+  assert.equal(result.taskId, 'demo/01')
+  assert.equal(result.cwd, join(workspaceRoot, '.scratch', 'demo', 'worktrees', '01-build-widget'))
+  assert.equal(result.packet.resources.repos[0].branch, 'task/demo/01-build-widget')
+  assert.match(result.markdown, /## Task contract/)
+  assert.match(result.markdown, /## Delivery contract/)
+  assert.equal((await taskOperations.read({ agent, feature: 'demo', task: 'demo/01' })).task.execution, 'pending')
+})
