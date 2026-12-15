@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -29,6 +30,7 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import { registerWorkspaceInitSkill } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
+import { createTaskIntegrationOperations } from './task-integration-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
@@ -55,6 +57,39 @@ export {
 } from './initialization-record.js'
 export type { InitializationRecordInput } from './initialization-record.js'
 export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
+export { parseTaskPacketMarkdown } from './task-packet-operations.js'
+export type { ParsedTaskPacket } from './task-packet-operations.js'
+export {
+  WorkerSessionRecordError,
+  readWorkerSessionEvidence,
+} from './worker-session-record.js'
+export type {
+  WorkerSessionEvidence,
+  WorkerSessionRecordErrorCode,
+} from './worker-session-record.js'
+export {
+  TaskIntegrationError,
+  createTaskIntegrationOperations,
+} from './task-integration-operations.js'
+export type {
+  TaskIntegrationCleanupResult,
+  TaskIntegrationErrorCode,
+  TaskIntegrationInput,
+  TaskIntegrationOperations,
+  TaskIntegrationRepoResult,
+  TaskIntegrationResult,
+} from './task-integration-operations.js'
+export {
+  isPathInScope,
+  mergeTaskBranch,
+  outOfScopePaths,
+  preflightTaskRepoMerge,
+} from './task-integration.js'
+export type {
+  TaskRepoMergeResult,
+  TaskRepoPreflight,
+  TaskRepoPreflightInput,
+} from './task-integration.js'
 export { WORKER_TOOL_NAME } from './worker-tools.js'
 export {
   WORKER_REPORT_FIELDS,
@@ -100,6 +135,7 @@ export const inject = [
   'agents',
   'commands',
   'sessionController',
+  'sessionQuery',
   'skills',
   'subagents',
   'tools',
@@ -141,7 +177,13 @@ export function apply(ctx: Context, config: Config): void {
     tasks: taskOperations,
     git,
   })
-  registerTaskTools(ctx, taskOperations, worktreeOperations)
+  const taskIntegrationOperations = createTaskIntegrationOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+    git,
+  })
+  registerTaskTools(ctx, taskOperations, worktreeOperations, taskIntegrationOperations)
   const taskPacketOperations = createTaskPacketOperations({
     workspace: operations,
     tasks: taskOperations,
