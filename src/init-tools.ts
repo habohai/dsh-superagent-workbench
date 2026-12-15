@@ -37,6 +37,8 @@ const INIT_RESULT_SCHEMA = {
     notePath: { type: 'string' },
     recordId: { type: 'string' },
     links: { type: 'array', items: { type: 'string' } },
+    generatedDocs: { type: 'array', items: { type: 'string' } },
+    skippedDocs: { type: 'array', items: { type: 'string' } },
     pending: { type: 'boolean' },
     recordPath: { type: 'string' },
     askedSlots: { type: 'array', items: { type: 'string' } },
@@ -65,6 +67,8 @@ type InitToolResult = {
   notePath?: string
   recordId?: string
   links?: string[]
+  generatedDocs?: string[]
+  skippedDocs?: string[]
   pending?: boolean
   recordPath?: string
   askedSlots?: string[]
@@ -93,9 +97,13 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
       + '(and the fixed optional requirement source question for range 2) only when no range is selected, and returns '
       + 'the fixed instruction to follow the workspace-init skill. Call with action "execute" to run the selected '
       + 'range: for range 1 the tool owns the fixed five-question interview plus the probed start-command '
-      + 'confirmation, fills only fillable AGENTS.md slots, and appends the initialization context record. Do not '
-      + 'ask the initialization range, requirement source, or requirements interview through any other tool and do '
-      + 'not choose a range yourself. Action "recon" executes the selected range-3 '
+      + 'confirmation, fills only fillable AGENTS.md slots, and appends the initialization context record. For range '
+      + '2 it runs the same fixed interview and AGENTS.md completion, then drafts docs/prd.md and docs/design.md only '
+      + 'when they are missing (existing files are never overwritten and are reported skipped), writes the recorded '
+      + 'requirement source or 待补 into the missing drafts and the range-2 initialization context record, marks '
+      + 'unknown items 待补, and asks no extra questions. Do not ask the initialization range, requirement source, '
+      + 'or requirements interview through any other tool and do '
+      + 'not choose a range yourself or write the source/PRD/design yourself. Action "recon" executes the selected range-3 '
       + 'reconnaissance: it reads existing repos and docs, writes a unique dated current-state note, and appends the '
       + 'range-3 initialization context record; it asks no interview questions and never changes PRD or design. '
       + 'Action "status" reports the recorded state.',
@@ -104,7 +112,7 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
         type: 'string',
         enum: ['prepare', 'execute', 'status', 'recon'],
         required: true,
-        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (range 1 runs the fixed interview); recon executes the selected range-3 reconnaissance; status reports the recorded state.',
+        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (ranges 1 and 2 run the fixed interview; range 2 also drafts missing PRD/design); recon executes the selected range-3 reconnaissance; status reports the recorded state.',
       },
     },
     output: {
@@ -190,6 +198,13 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
           autoPrompt: result.init.autoPrompt,
           ...(result.recordId === undefined ? {} : { recordId: result.recordId }),
           ...(result.recordPath === undefined ? {} : { recordPath: result.recordPath }),
+          ...(result.requirementSource === undefined ? {} : { requirementSource: result.requirementSource }),
+          ...(result.requirementSourcePending === undefined
+            ? {}
+            : { requirementSourcePending: result.requirementSourcePending }),
+          ...(result.generatedDocs === undefined ? {} : { generatedDocs: result.generatedDocs }),
+          ...(result.skippedDocs === undefined ? {} : { skippedDocs: result.skippedDocs }),
+          ...(result.links === undefined ? {} : { links: result.links }),
           ...(result.asked === undefined ? {} : { askedSlots: result.asked }),
           ...(result.filled === undefined ? {} : { filledSlots: result.filled }),
           ...(result.skipped === undefined ? {} : { skippedSlots: result.skipped }),

@@ -50,6 +50,7 @@ import { writeCurrentStateNote } from './init-recon.js'
 import { appendInitializationRecord, localDateString } from './initialization-record.js'
 import type { SlotKey } from './agents-md.js'
 import { runRange1Interview } from './range1-interview.js'
+import { runRange2Docs } from './init-range2-docs.js'
 
 /** How long a fixed initialization question waits for a human answer. */
 export const INIT_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
@@ -127,6 +128,11 @@ export interface InitExecuteResult {
   answered?: SlotKey[]
   createdAgents?: boolean
   pending?: boolean
+  requirementSource?: string
+  requirementSourcePending?: boolean
+  generatedDocs?: string[]
+  skippedDocs?: string[]
+  links?: string[]
 }
 
 /** Operations exposed to the init tool and panel command. */
@@ -767,25 +773,89 @@ export function createInitOperations(
           message: prepared.message,
         }
       }
-      if (prepared.range !== 1) {
-        if (prepared.range === 4) {
-          return {
-            action: 'execute',
-            outcome: 'noop',
-            workspace: prepared.workspace,
-            init: prepared.init,
-            message: `Initialization range 4 (No initialization) for ${prepared.workspace.title}; `
-              + 'no Workspace files or context record were changed.',
-            range: 4,
-            rangeLabel: initRangeDefinition(4).label,
-          }
+      if (prepared.range === 4) {
+        return {
+          action: 'execute',
+          outcome: 'noop',
+          workspace: prepared.workspace,
+          init: prepared.init,
+          message: `Initialization range 4 (No initialization) for ${prepared.workspace.title}; `
+            + 'no Workspace files or context record were changed.',
+          range: 4,
+          rangeLabel: initRangeDefinition(4).label,
         }
+      }
+      if (prepared.range === 3) {
         throw new WorkspaceOperationError(
           'invalid-request',
-          `Initialization range ${prepared.range} execution is not implemented yet; only range 1 can execute in this version.`,
+          'Initialization range 3 reconnaissance must be run with action "recon", not action "execute".',
         )
       }
       const root = prepared.workspace.root
+      if (prepared.range === 2) {
+        const result = await runRange2Docs({
+          root,
+          title: prepared.workspace.title,
+          agent: input.agent,
+          context,
+          ask: (questions, signal) => askFixed(input.agent, questions, signal),
+          ...(prepared.requirementSource === undefined ? {} : { requirementSource: prepared.requirementSource }),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const record = await readRecord(root)
+        const facts = await readInitializationFacts(root)
+        const status = statusView(record, facts)
+        if (result.pending) {
+          return {
+            action: 'execute',
+            outcome: 'pending',
+            workspace: prepared.workspace,
+            init: status,
+            range: 2,
+            rangeLabel: initRangeDefinition(2).label,
+            message: `The fixed range 2 requirements interview timed out or was skipped for ${prepared.workspace.title}; `
+              + 'no answers were written to AGENTS.md and no PRD/design draft or initialization record was added.',
+            asked: result.asked,
+            filled: result.filled,
+            skipped: result.skipped,
+            answered: result.answered,
+            createdAgents: result.created,
+            pending: true,
+            requirementSourcePending: result.requirementSourcePending,
+            ...(result.requirementSource === undefined ? {} : { requirementSource: result.requirementSource }),
+            generatedDocs: [],
+            skippedDocs: [],
+            links: [],
+          }
+        }
+        const docsMessage = result.docs
+          .map(doc => `${doc.status === 'generated' ? 'generated' : 'skipped existing'} ${doc.path}`)
+          .join('; ')
+        return {
+          action: 'execute',
+          outcome: 'executed',
+          workspace: prepared.workspace,
+          init: status,
+          range: 2,
+          rangeLabel: initRangeDefinition(2).label,
+          message: `Initialization range 2 completed for ${prepared.workspace.title}: asked ${result.asked.length} slot(s), `
+            + `filled ${result.filled.length}, skipped ${result.skipped.length}, already answered ${result.answered.length}. `
+            + `PRD/design: ${docsMessage}. `
+            + `Appended initialization context record ${result.recordId}.`,
+          ...(result.recordId === undefined ? {} : { recordId: result.recordId }),
+          ...(result.recordPath === undefined ? {} : { recordPath: result.recordPath }),
+          asked: result.asked,
+          filled: result.filled,
+          skipped: result.skipped,
+          answered: result.answered,
+          createdAgents: result.created,
+          ...(result.requirementSource === undefined ? {} : { requirementSource: result.requirementSource }),
+          requirementSourcePending: result.requirementSourcePending,
+          generatedDocs: result.generatedDocs,
+          skippedDocs: result.skippedDocs,
+          links: result.links,
+        }
+      }
       const result = await runRange1Interview({
         root,
         title: prepared.workspace.title,

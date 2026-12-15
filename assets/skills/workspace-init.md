@@ -24,9 +24,17 @@ never invent them.
      confirmation, writes only fillable slots in `AGENTS.md`, and appends the
      range-1 initialization context record. Do not ask those questions
      yourself and do not write or edit `AGENTS.md` yourself.
-   - Range 2: not available in this version: stop and tell the user the
-     selected range cannot run yet. Never draft PRD/design or ask extra
-     questions yourself.
+   - Range 2: call `superagent_init` with `{"action": "execute"}`. It first
+     runs the exact same fixed five human-answer slots plus probed start-command
+     confirmation as range 1, filling only fillable `AGENTS.md` slots. It then
+     drafts `docs/prd.md` and `docs/design.md` only when they are missing:
+     existing files are never overwritten and are reported skipped, missing
+     drafts are assembled only from the range form, the fixed requirements
+     interview, existing repositories, and existing documents, unknown items
+     are marked `待补` (TBD), and the recorded requirement source (or `待补`)
+     is written into the drafts and the range-2 initialization context record.
+     Do not ask extra/deep questions and do not write or edit PRD, design, or
+     the requirement source yourself; the plugin owns those writes.
    - Range 3: reconnaissance only. Call `superagent_init` with
      `{"action": "recon"}` after prepare selected range 3. It reads existing
      repos and docs, writes a unique dated current-state note without
@@ -36,7 +44,8 @@ never invent them.
    - Range 4: no initialization; do not create or modify any Workspace file
      and do not write a context record.
 3. Use only the plugin's initialization tools for the range work. Never widen
-   the selected range, never ask extra interview questions for range 3 or 4,
-   and never ask for the range or requirement source through another tool.
+   the selected range, never invent extra interview questions for range 2 or
+   ask any for range 3 or 4, and never ask for the range or requirement source
+   through another tool.
 4. Stop when the selected range is finished. Do not continue to
    `/workspace-run`, create tasks, or start Workers.

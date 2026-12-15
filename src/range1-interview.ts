@@ -38,8 +38,8 @@ export interface Range1InterviewInput {
   now?: Date
 }
 
-/** Result of one range-1 execution. */
-export interface Range1InterviewResult {
+/** Result of the shared fixed requirements interview (`AGENTS.md` completion). */
+export interface RequirementsInterviewResult {
   /** True when the fixed question wait timed out or was skipped; nothing was written. */
   pending: boolean
   /** Fillable slots put to the human. */
@@ -52,6 +52,10 @@ export interface Range1InterviewResult {
   answered: SlotKey[]
   /** Whether the entry file was created by this run. */
   created: boolean
+}
+
+/** Result of one range-1 execution. */
+export interface Range1InterviewResult extends RequirementsInterviewResult {
   /** Appended initialization record id, when the range finished. */
   recordId?: string
   /** Path of the appended context record ledger, when the range finished. */
@@ -141,11 +145,13 @@ function hasCode(error: unknown, code: string): boolean {
 }
 
 /**
- * Run the fixed range-1 interview and fill only fillable `AGENTS.md` slots.
+ * Run the fixed requirements interview shared by ranges 1 and 2 and fill only
+ * fillable `AGENTS.md` slots. It does not append an initialization record; the
+ * calling range owns the single record that describes the completed range.
  * @param input - Workspace identity, fixed ask port, Context writer, and Agent.
  * @returns which slots were asked, filled, skipped, or already answered.
  */
-export async function runRange1Interview(input: Range1InterviewInput): Promise<Range1InterviewResult> {
+export async function runRequirementsInterview(input: Range1InterviewInput): Promise<RequirementsInterviewResult> {
   const agentsPath = join(input.root, AGENTS_FILE)
   const created = await ensureAgentsFile(input.root, input.title)
   let content = await readFile(agentsPath, 'utf8')
@@ -188,11 +194,23 @@ export async function runRange1Interview(input: Range1InterviewInput): Promise<R
     }
   }
 
+  return { pending: false, asked, filled, skipped, answered, created }
+}
+
+/**
+ * Run the fixed range-1 interview and fill only fillable `AGENTS.md` slots,
+ * then append the range-1 initialization Context record.
+ * @param input - Workspace identity, fixed ask port, Context writer, and Agent.
+ * @returns which slots were asked, filled, skipped, or already answered.
+ */
+export async function runRange1Interview(input: Range1InterviewInput): Promise<Range1InterviewResult> {
+  const outcome = await runRequirementsInterview(input)
+  if (outcome.pending) return outcome
   const now = input.now ?? new Date()
   const date = localDateString(now)
-  const details = filled.length === 0
+  const details = outcome.filled.length === 0
     ? 'Completed range 1: no AGENTS.md slot was filled.'
-    : `Completed range 1: AGENTS.md slots filled: ${filled.join(', ')}.`
+    : `Completed range 1: AGENTS.md slots filled: ${outcome.filled.join(', ')}.`
   const appended = await appendInitializationRecord(input.context, {
     agent: input.agent,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -204,12 +222,7 @@ export async function runRange1Interview(input: Range1InterviewInput): Promise<R
     details,
   })
   return {
-    pending: false,
-    asked,
-    filled,
-    skipped,
-    answered,
-    created,
+    ...outcome,
     recordId: appended.record.id,
     recordPath: appended.ledgerPath,
   }
