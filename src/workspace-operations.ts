@@ -25,7 +25,7 @@ export type WorkspaceOperationErrorCode =
   | 'layout-invalid'
   | 'session-required'
   | 'worker-not-eligible'
-  | 'takeover-required'
+  | 'user-action-required'
   | 'not-main-session'
 
 /** Typed operation failure carrying a stable code for callers. */
@@ -272,8 +272,9 @@ export function createWorkspaceOperations(ctx: Context): WorkspaceOperations {
         const currentMain = existing?.mainSessionId
         if (currentMain !== undefined && currentMain !== sessionId && input.takeover !== true) {
           throw new WorkspaceOperationError(
-            'takeover-required',
-            `Workspace ${root} is bound to main Session ${currentMain}; set takeover: true to take it over explicitly.`,
+            'user-action-required',
+            `user-action-required: Workspace ${root} is bound to main Session ${currentMain}. `
+              + 'Ask the user to use the Superagent Workbench panel\'s Take over control.',
             { mainSessionId: currentMain },
           )
         }

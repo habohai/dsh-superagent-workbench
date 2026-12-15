@@ -227,7 +227,7 @@ test('a Worker Session can never create a workspace as its main Session', async 
   )
 })
 
-test('enter binds an unowned existing Workspace, requires explicit takeover, keeps one main Session, and allows one Session to own several Workspaces', async () => {
+test('enter binds an unowned existing Workspace, requires human takeover, keeps one main Session, and allows one Session to own several Workspaces', async () => {
   const base = await freshDir('entry-enter')
   const one = join(base, 'feat-enter-one')
   await createWorkbenchWorkspace(one, { title: 'Enter One' })
@@ -248,14 +248,25 @@ test('enter binds an unowned existing Workspace, requires explicit takeover, kee
 
   const blocked = await callTool(ctx, sessionB, TOOL, { action: 'enter', path: one })
   assert.equal(blocked.isError, true)
-  assert.match(blocked.text, /takeover/i)
+  assert.match(blocked.text, /user-action-required/i)
+  assert.match(blocked.text, /panel/i)
   assert.match(blocked.text, /entry-enter-a/)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   record = listed.value.workspaces.find(row => row.root === canonicalOne)
   assert.equal(record.mainSessionId, 'entry-enter-a', 'silent replacement is refused')
 
-  const taken = await callTool(ctx, sessionB, TOOL, { action: 'enter', path: one, takeover: true })
-  assert.equal(taken.isError, false, taken.text)
+  const toolTakeover = await callTool(ctx, sessionB, TOOL, { action: 'enter', path: one, takeover: true })
+  assert.equal(toolTakeover.isError, true, 'the Agent tool cannot supply takeover')
+  assert.match(toolTakeover.text, /user-action-required/i)
+  assert.match(toolTakeover.text, /panel/i)
+  const toolDefinition = ctx.tools.getAll().find(entry => entry.name === TOOL)
+  assert.equal(toolDefinition?.parameters?.properties?.takeover, undefined)
+  listed = await callPanel(ctx, sessionA, { action: 'list' })
+  record = listed.value.workspaces.find(row => row.root === canonicalOne)
+  assert.equal(record.mainSessionId, 'entry-enter-a', 'the Agent tool leaves the binding unchanged')
+
+  const taken = await callPanel(ctx, sessionB, { action: 'enter', path: one, takeover: true })
+  assert.equal(taken.ok, true, taken.text)
   assert.equal(ctx.workingDirectory.get(sessionB.session), canonicalOne)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   record = listed.value.workspaces.find(row => row.root === canonicalOne)
@@ -285,7 +296,7 @@ test('enter binds an unowned existing Workspace, requires explicit takeover, kee
   )
 
   const worker = await newAgent('entry-worker-enter', base, { origin: 'subagent' })
-  const workerEnter = await callTool(ctx, worker, TOOL, { action: 'enter', path: one, takeover: true })
+  const workerEnter = await callTool(ctx, worker, TOOL, { action: 'enter', path: one })
   assert.equal(workerEnter.isError, true)
   assert.match(workerEnter.text, /Worker|subagent/i)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
@@ -343,7 +354,8 @@ test('the panel session command and Agent tool share the same Host operations an
 
   const blocked = await callPanel(ctx, sessionA, { action: 'enter', path: importedPath })
   assert.equal(blocked.ok, false)
-  assert.match(blocked.text, /takeover/i)
+  assert.match(blocked.text, /user-action-required/i)
+  assert.match(blocked.text, /panel/i)
   assert.match(blocked.text, /entry-command-b/)
   listed = await callPanel(ctx, sessionB, { action: 'list' })
   record = listed.value.workspaces.find(row => row.root === canonicalImported)

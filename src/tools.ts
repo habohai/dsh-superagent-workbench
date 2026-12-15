@@ -68,7 +68,7 @@ const WORKSPACE_RESULT_SCHEMA = {
 export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperations): void {
   ctx.tools.register(defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations.',
+    description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.',
     parameters: {
       action: {
         type: 'string',
@@ -84,16 +84,12 @@ export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperat
         type: 'string',
         description: 'Display title used when creating a new Workspace.',
       },
-      takeover: {
-        type: 'boolean',
-        description: 'Take over an existing main Session binding after the human explicitly agrees.',
-      },
     },
     output: {
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title, takeover }, exec) {
+    async execute({ action, path, title }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -166,7 +162,6 @@ export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperat
         if (path === undefined) throw new Error('path is required for enter')
         const result = await operations.enter({
           path,
-          ...(takeover === undefined ? {} : { takeover }),
           agent,
           signal: exec.signal,
         })
