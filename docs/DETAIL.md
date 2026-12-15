@@ -7,4 +7,4 @@
 - **Task / Worker**：Task 复用 `.scratch/<feature>/issues` 的票；主控为每次执行生成最小 Task Packet，Worker 在独立任务工作树中执行并返回结构化 Report。
 - **运行**：人显式调用 `/workspace-run` 后，主控按任务图和并发上限循环派工、集成和记录；失败保留现场，最终由人决定 PR 和合并。
 
-当前已实现 Workspace 入口、上下文记录账本与 Task 票状态：识别并校验现有 Workbench 布局、只读导入、创建最小布局并注册 DSH 项目、主会话绑定与显式接管、右侧栏面板的创建/导入/进入入口，绑定主会话向 `docs/notes/context.md` 追加记录并原子标记取代关系（Worker 不能使用上下文写工具），以及 `.scratch/<feature>/issues` 的 Task 票执行状态、`Blocked by` 就绪解析和 Report 摘要/引用追加。初始化范围与 context brief、Task Packet 与 Worker 能力按后续票实现。
+当前已实现 Workspace 入口、上下文记录账本、context brief 与 Task 票状态：识别并校验现有 Workbench 布局、只读导入、创建最小布局并注册 DSH 项目、主会话绑定与显式接管、右侧栏面板的创建/导入/进入入口，绑定主会话向 `docs/notes/context.md` 追加记录并原子标记取代关系（Worker 不能使用上下文写工具），绑定主会话在进入/激活 Workspace 时收到一次不超过 500 token 的 context brief（只含仓库/分支、关键文档与索引指针、最近最多 5 条上下文记录；Worker 永不接收或获得只读 brief 工具；也可通过 `superagent_context_brief` 按需读取同一份规则生成的 brief），以及 `.scratch/<feature>/issues` 的 Task 票执行状态、`Blocked by` 就绪解析和 Report 摘要/引用追加。权威规则补充：已确认记录不能被 agent 推断记录取代；旧文件中若有此类取代，brief 会把原人确认记录视为有效并标记不一致。初始化范围、Task Packet 与 Worker 能力按后续票实现。
