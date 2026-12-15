@@ -14,8 +14,10 @@ import type { Config } from './config.js'
 import { Config as ConfigSchema } from './config.js'
 import { registerWorkspaceCommand } from './command.js'
 import { registerWorkspaceTools } from './tools.js'
+import { createGitRunner } from './git-runner.js'
 import { createTaskOperations } from './task-operations.js'
 import { registerTaskTools } from './task-tools.js'
+import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 
 export { Config } from './config.js'
@@ -38,11 +40,16 @@ export function apply(ctx: Context, config: Config): void {
   // The loader validates Config, but direct mounting must not silently accept a
   // hand-built invalid object and fall back to defaults.
   const effective = ConfigSchema(config)
-  void effective
 
   const operations = createWorkspaceOperations(ctx)
   registerWorkspaceTools(ctx, operations)
   registerWorkspaceCommand(ctx, operations)
+  const git = createGitRunner(effective.git)
   const taskOperations = createTaskOperations(ctx, operations)
-  registerTaskTools(ctx, taskOperations)
+  const worktreeOperations = createTaskWorktreeOperations({
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
+  registerTaskTools(ctx, taskOperations, worktreeOperations)
 }
