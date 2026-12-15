@@ -1,0 +1,257 @@
+/**
+ * Host-bound Task worktree operations for the bound main Session.
+ *
+ * Repository names are resolved through T02's Workspace layout/repository
+ * table, Task identity and execution state come from T09's Task operations,
+ * and main-Session binding is always resolved through T02's Workspace
+ * operations. Git work runs through the plugin's configured Git runner.
+ */
+
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { basename } from 'node:path'
+import type { GitRunner } from './git-runner.js'
+import type { TaskOperations } from './task-operations.js'
+import {
+  TaskWorktreeError,
+  cleanupTaskWorktrees,
+  createTaskWorktrees,
+  taskBranchName,
+  taskRootPath,
+  validateTaskBranch,
+} from './task-worktrees.js'
+import type { TaskWorktreeState } from './task-worktrees.js'
+export type { TaskWorktreeRepoState } from './task-worktrees.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+import { inspectWorkspaceLayout } from './workspace-layout.js'
+
+/** Input common to Task worktree operations. */
+export interface TaskWorktreeQueryInput {
+  agent: Agent
+  feature: string
+  task: string
+  signal?: AbortSignal
+}
+
+/** Input for creating a Task's worktrees for its assigned repositories. */
+export interface TaskWorktreeCreateInput extends TaskWorktreeQueryInput {
+  repos: string[]
+}
+
+/** Result of a Task worktree operation. */
+export interface TaskWorktreeResult extends TaskWorktreeState {
+  workspace: string
+  feature: string
+  taskId: string
+}
+
+/** Operations exposed through the task tool and reusable by later tickets. */
+export interface TaskWorktreeOperations {
+  create(input: TaskWorktreeCreateInput): Promise<TaskWorktreeResult>
+  cleanup(input: TaskWorktreeQueryInput): Promise<TaskWorktreeResult>
+}
+
+interface ResolvedRepo {
+  repo: string
+  requirementPath: string
+}
+
+function ticketStem(file: string, feature: string): string {
+  const fileName = basename(file)
+  if (file !== `.scratch/${feature}/issues/${fileName}` || !/^\d+-.+\.md$/u.test(fileName)) {
+    throw new TaskWorktreeError(
+      'invalid-task',
+      `Task ticket path ${JSON.stringify(file)} does not match .scratch/${feature}/issues/<NN>-<slug>.md.`,
+      { file },
+    )
+  }
+  return fileName.replace(/\.md$/u, '')
+}
+
+function normalizeRepos(input: unknown): string[] {
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new TaskWorktreeError(
+      'invalid-request',
+      'Assign at least one repository from the Workspace repository table to create task worktrees.',
+    )
+  }
+  const repos: string[] = []
+  const seen = new Set<string>()
+  for (const value of input) {
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new TaskWorktreeError(
+        'invalid-request',
+        'Every assigned repository must be a non-empty repository name from the Workspace repository table.',
+      )
+    }
+    const repo = value.trim()
+    if (seen.has(repo)) {
+      throw new TaskWorktreeError(
+        'invalid-request',
+        `Repository ${JSON.stringify(repo)} is listed more than once in the assignment.`,
+        { repo },
+      )
+    }
+    seen.add(repo)
+    repos.push(repo)
+  }
+  return repos
+}
+
+async function resolveRepos(root: string, requested: string[]): Promise<ResolvedRepo[]> {
+  const layout = await inspectWorkspaceLayout(root)
+  const resolved: ResolvedRepo[] = []
+  for (const name of requested) {
+    const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === name)
+    if (repo === undefined) {
+      throw new TaskWorktreeError(
+        'repo-not-in-table',
+        `Repository ${JSON.stringify(name)} is not listed in the Workspace repository table (WORKSPACE.md).`,
+        {
+          repo: name,
+          available: layout.repos.filter(candidate => candidate.listed).map(candidate => candidate.slot),
+        },
+      )
+    }
+    if (!repo.isWorktree) {
+      throw new TaskWorktreeError(
+        'requirement-worktree-missing',
+        `Requirement worktree for repository ${name} is missing or is not a Git worktree at ${repo.path}.`,
+        { repo: name, path: repo.path },
+      )
+    }
+    resolved.push({ repo: name, requirementPath: repo.path })
+  }
+  return resolved
+}
+
+/**
+ * Create Task worktree operations bound to the real Host and plugin config.
+ * @param deps - shared Workspace/Task operations plus the configured Git runner.
+ * @returns Task worktree operations for the bound main Session.
+ */
+export function createTaskWorktreeOperations(deps: {
+  workspace: WorkspaceOperations
+  tasks: TaskOperations
+  git: GitRunner
+}): TaskWorktreeOperations {
+  const { workspace, tasks, git } = deps
+  const queues = new Map<string, Promise<void>>()
+
+  function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
+    const previous = queues.get(root) ?? Promise.resolve()
+    const next = previous.then(task, task)
+    queues.set(root, next.then(() => undefined, () => undefined))
+    return next
+  }
+
+  async function locked<T>(
+    input: { agent: Agent; signal?: AbortSignal },
+    task: (root: string) => Promise<T>,
+  ): Promise<T> {
+    const root = (await workspace.requireBoundMain({
+      agent: input.agent,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })).workspace.root
+    return await runExclusive(root, async () => {
+      const current = (await workspace.requireBoundMain({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })).workspace.root
+      if (current !== root) {
+        throw new TaskWorktreeError(
+          'workspace-changed',
+          `The Session's bound Workspace changed from ${root} to ${current} while the operation was waiting.`,
+        )
+      }
+      return await task(root)
+    })
+  }
+
+  return {
+    async create(input) {
+      return await locked(input, async (root) => {
+        const read = await tasks.read({
+          agent: input.agent,
+          feature: input.feature,
+          task: input.task,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        if (read.workspace !== root) {
+          throw new TaskWorktreeError(
+            'workspace-changed',
+            `The Session's bound Workspace changed from ${root} to ${read.workspace} while reading the Task.`,
+          )
+        }
+        const feature = read.feature
+        const stem = ticketStem(read.task.file, feature)
+        const branch = taskBranchName(feature, stem)
+        const taskRoot = taskRootPath(root, feature, stem)
+        const requested = normalizeRepos(input.repos)
+        const repos = await resolveRepos(root, requested)
+        await validateTaskBranch(git, root, branch, input.signal)
+        const state = await createTaskWorktrees({
+          branch,
+          taskRoot,
+          repos,
+          runner: git,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        return {
+          workspace: root,
+          feature,
+          taskId: read.task.id,
+          ...state,
+        }
+      })
+    },
+
+    async cleanup(input) {
+      return await locked(input, async (root) => {
+        const read = await tasks.read({
+          agent: input.agent,
+          feature: input.feature,
+          task: input.task,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        if (read.workspace !== root) {
+          throw new TaskWorktreeError(
+            'workspace-changed',
+            `The Session's bound Workspace changed from ${root} to ${read.workspace} while reading the Task.`,
+          )
+        }
+        if (read.task.execution !== 'done') {
+          throw new TaskWorktreeError(
+            'task-not-integrated',
+            `Task ${read.task.id} execution is ${read.task.execution}; Task worktrees and branches can only be cleaned `
+              + 'after integration (execution done). The scene is preserved.',
+            { task: read.task.id, execution: read.task.execution },
+          )
+        }
+        const feature = read.feature
+        const stem = ticketStem(read.task.file, feature)
+        const branch = taskBranchName(feature, stem)
+        const taskRoot = taskRootPath(root, feature, stem)
+        const layout = await inspectWorkspaceLayout(root)
+        const tableSlots = layout.repos.filter(repo => repo.listed).map(repo => repo.slot)
+        const repos: ResolvedRepo[] = layout.repos
+          .filter(repo => repo.listed && repo.isWorktree)
+          .map(repo => ({ repo: repo.slot, requirementPath: repo.path }))
+        await validateTaskBranch(git, root, branch, input.signal)
+        const state = await cleanupTaskWorktrees({
+          branch,
+          taskRoot,
+          repos,
+          tableSlots,
+          runner: git,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        return {
+          workspace: root,
+          feature,
+          taskId: read.task.id,
+          ...state,
+        }
+      })
+    },
+  }
+}

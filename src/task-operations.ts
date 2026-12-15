@@ -114,6 +114,18 @@ export interface TaskReadinessResult extends TaskListResult {
   ineligible: string[]
 }
 
+/** Input for reading one Task's execution state. */
+export interface TaskReadInput extends TaskQueryInput {
+  task: string
+}
+
+/** Result of reading one Task. */
+export interface TaskReadResult {
+  workspace: string
+  feature: string
+  task: TaskView
+}
+
 /** Input for changing one Task's execution state. */
 export interface TaskSetExecutionInput extends TaskQueryInput {
   task: string
@@ -143,6 +155,7 @@ export interface TaskMutationResult {
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
+  read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
 }
@@ -571,6 +584,19 @@ export function createTaskOperations(
           tasks,
           ready: tasks.filter(task => task.ready).map(task => task.id),
           ineligible: tasks.filter(task => task.eligibility === 'ineligible').map(task => task.id),
+        }
+      })
+    },
+
+    async read(input) {
+      const feature = normalizeFeature(input.feature)
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(ticket, tickets, feature),
         }
       })
     },
