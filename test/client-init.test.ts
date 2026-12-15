@@ -1,0 +1,552 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import React, { act } from 'react'
+import { JSDOM } from 'jsdom'
+
+const require = createRequire(import.meta.url)
+const COMMAND_PREFIX = '/superagent-workspace '
+
+interface Registration {
+  spec: { name: string; key?: string; id?: string }
+  component: React.ComponentType<{ sessionId?: string }>
+}
+
+interface ClientModule {
+  name: string
+  inject: readonly string[]
+  apply(ctx: unknown): void
+}
+
+interface WorkspaceRecord {
+  root: string
+  title: string
+  initEligible: boolean
+  origin: string
+  mainSessionId?: string
+  projectId?: string
+  registered: boolean
+}
+
+interface InitStatus {
+  promptShown: boolean
+  promptShownAt?: string
+  eligible: boolean
+  autoPrompt: boolean
+  pendingRecord: boolean
+  source: 'file' | 'state' | 'none'
+  range?: number
+  rangeLabel?: string
+  requirementSource?: string
+  selectedAt?: string
+  state: Record<string, unknown>
+}
+
+interface InitWorkspace {
+  root: string
+  title: string
+  initEligible: boolean
+  origin: string
+  mainSessionId?: string
+  projectId?: string
+  registered: boolean
+}
+
+interface PanelRequest {
+  agentId: string
+  line: string
+  attachments: readonly unknown[]
+}
+
+type RemoteResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; message: string } }
+
+interface CommandExecution {
+  commandId: string
+  result:
+    | { kind: 'success'; text?: string }
+    | { kind: 'error'; text: string }
+}
+
+function loadClient(): { mod: ClientModule; required: string[] } {
+  let factory: ((require: NodeRequire) => ClientModule) | undefined
+  let id: string | undefined
+  const window = {
+    __ModuleLoader__: {
+      load(entry: { id: string; factory: (require: NodeRequire) => ClientModule }) {
+        id = entry.id
+        factory = entry.factory
+      },
+    },
+  }
+  const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
+  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  assert.equal(id, 'dsh-superagent-workbench', 'module id is the package name')
+  assert.ok(factory, 'the module loader factory is registered')
+  const required: string[] = []
+  const recordingRequire = ((moduleId: string) => {
+    required.push(moduleId)
+    if (moduleId === 'fs' || moduleId === 'node:fs' || moduleId === 'node:fs/promises') {
+      throw new Error(`the Client must not read the filesystem (${moduleId})`)
+    }
+    return require(moduleId)
+  }) as NodeRequire
+  return { mod: factory(recordingRequire), required }
+}
+
+function commandSuccess(value: unknown): RemoteResult<CommandExecution> {
+  return {
+    ok: true,
+    value: { commandId: 'cmd-test', result: { kind: 'success', text: JSON.stringify(value) } },
+  }
+}
+
+function initWorkspace(workspace: WorkspaceRecord): InitWorkspace {
+  return {
+    root: workspace.root,
+    title: workspace.title,
+    initEligible: workspace.initEligible,
+    origin: workspace.origin,
+    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.projectId === undefined ? {} : { projectId: workspace.projectId }),
+    registered: workspace.registered,
+  }
+}
+
+function createInitHarness(initialWorkspaces: WorkspaceRecord[], initialStatuses: Record<string, InitStatus>) {
+  const requests: PanelRequest[] = []
+  const workspaces = initialWorkspaces.map(workspace => ({ ...workspace }))
+  const statuses: Record<string, InitStatus> = {}
+  for (const [root, status] of Object.entries(initialStatuses)) {
+    statuses[root] = { ...status, state: { ...status.state } }
+  }
+  const find = (root: string | undefined, agentId: string): WorkspaceRecord | undefined => {
+    if (root !== undefined) return workspaces.find(workspace => workspace.root === root)
+    return workspaces.find(workspace => workspace.mainSessionId === agentId)
+  }
+  const statusFor = (root: string): InitStatus => {
+    const status = statuses[root]
+    assert.ok(status, `status exists for ${root}`)
+    return status
+  }
+  const execute = async (
+    agentId: string,
+    line: string,
+    attachments: readonly unknown[],
+  ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    requests.push({ agentId, line, attachments: [...attachments] })
+    assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
+    const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
+    if (request.action === 'list') return commandSuccess({ workspaces })
+    if (request.action === 'init-status') {
+      const workspace = find(request.path, agentId)
+      if (workspace === undefined) return commandSuccess({ found: false })
+      return commandSuccess({
+        found: true,
+        workspace: initWorkspace(workspace),
+        init: statusFor(workspace.root),
+      })
+    }
+    if (request.action === 'init-claim') {
+      const workspace = find(request.path, agentId)
+      if (workspace === undefined) return commandSuccess({ found: false, claimed: false })
+      const status = statusFor(workspace.root)
+      const claimed = status.promptShown !== true
+      if (claimed) {
+        status.promptShown = true
+        status.autoPrompt = false
+        status.promptShownAt = '2026-12-15T00:00:00.000Z'
+        status.state.promptShown = true
+      }
+      return commandSuccess({
+        found: true,
+        claimed,
+        workspace: initWorkspace(workspace),
+        init: status,
+      })
+    }
+    if (request.action === 'init-select') {
+      const workspace = find(request.path, agentId)
+      if (workspace === undefined) return commandSuccess({ found: false })
+      const range = request.range
+      if (![1, 2, 3, 4].includes(range)) {
+        return { ok: true, value: { commandId: 'cmd-test', result: { kind: 'error', text: 'range is required for init-select.' } } }
+      }
+      if (request.requirementSource !== undefined && range !== 2) {
+        return { ok: true, value: { commandId: 'cmd-test', result: { kind: 'error', text: 'requirementSource is only supported for range 2.' } } }
+      }
+      const status = statusFor(workspace.root)
+      const label = ['AGENTS basic info only', 'Basic info + PRD/design draft', 'Reconnaissance / current-state notes only', 'No initialization'][range - 1]
+      status.promptShown = true
+      status.autoPrompt = false
+      status.pendingRecord = range !== 4
+      status.source = 'state'
+      status.range = range
+      status.rangeLabel = label
+      status.selectedAt = '2026-12-15T12:00:00.000Z'
+      if (range === 2 && request.requirementSource !== undefined) {
+        status.requirementSource = request.requirementSource
+      } else {
+        delete status.requirementSource
+      }
+      status.state = {
+        promptShown: true,
+        lastRange: range,
+        lastSelectedAt: status.selectedAt,
+        ...(status.requirementSource === undefined ? {} : { requirementSource: status.requirementSource }),
+      }
+      const selectedAt = status.selectedAt
+      return commandSuccess({
+        status: 'selected',
+        workspace: initWorkspace(workspace),
+        init: status,
+        range,
+        ...(status.requirementSource === undefined ? {} : { requirementSource: status.requirementSource }),
+        selectedAt,
+        prompted: range !== 4,
+        ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+        instruction: 'fixed initialization prompt',
+        message: 'selected',
+      })
+    }
+    return { ok: true, value: { commandId: 'cmd-test', result: { kind: 'error', text: `Unsupported Workspace action ${request.action}` } } }
+  }
+  const parsedRequests = () => requests.map(
+    request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)),
+  )
+  return { execute, requests, parsedRequests, statuses }
+}
+
+function installDom() {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  const globals = globalThis as unknown as Record<string, unknown>
+  const saved = {
+    window: globals.window,
+    document: globals.document,
+    HTMLElement: globals.HTMLElement,
+    HTMLInputElement: globals.HTMLInputElement,
+    Event: globals.Event,
+    MouseEvent: globals.MouseEvent,
+    Node: globals.Node,
+    IS_REACT_ACT_ENVIRONMENT: globals.IS_REACT_ACT_ENVIRONMENT,
+  }
+  globals.window = dom.window
+  globals.document = dom.window.document
+  globals.HTMLElement = dom.window.HTMLElement
+  globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.Event = dom.window.Event
+  globals.MouseEvent = dom.window.MouseEvent
+  globals.Node = dom.window.Node
+  globals.IS_REACT_ACT_ENVIRONMENT = true
+  return {
+    dom,
+    restore() {
+      for (const [key, value] of Object.entries(saved)) globals[key] = value
+      dom.window.close()
+    },
+  }
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+}
+
+async function typeInto(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLInputElement value setter exists')
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+    input.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+  })
+}
+
+async function click(element: HTMLElement) {
+  await act(async () => {
+    element.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+  })
+  await settle()
+}
+
+function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll('button'))
+    .find(candidate => candidate.getAttribute('aria-label') === label)
+  assert.ok(button, `button ${label} exists`)
+  return button as HTMLButtonElement
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll('button'))
+    .find(candidate => candidate.textContent?.trim() === text)
+  assert.ok(button, `button ${text} exists`)
+  return button as HTMLButtonElement
+}
+
+function radioByLabel(container: HTMLElement, label: string): HTMLInputElement {
+  const radio = Array.from(container.querySelectorAll('input[type="radio"]'))
+    .find(candidate => candidate.getAttribute('aria-label') === label)
+  assert.ok(radio, `radio ${label} exists`)
+  return radio as HTMLInputElement
+}
+
+function radios(container: HTMLElement): HTMLInputElement[] {
+  return Array.from(container.querySelectorAll('input[type="radio"]'))
+}
+
+function createClientContext(harness: ReturnType<typeof createInitHarness>, options: { mountedSession?: string } = {}) {
+  const registrations: Registration[] = []
+  const tabs: Array<{ id: string; kind: string }> = []
+  const opened: string[] = []
+  let listener: (() => void) | undefined
+  let mountedSession = options.mountedSession
+  const mounted = {
+    getSnapshot: () => mountedSession,
+    subscribe(next: () => void) {
+      listener = next
+      return () => { listener = undefined }
+    },
+  }
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRight: {
+      openTab(kind: string) {
+        opened.push(kind)
+      },
+      mounted,
+    },
+    sidebarRightTabs: {
+      register(definition: { id: string; kind: string }) {
+        tabs.push(definition)
+        return () => {}
+      },
+    },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  return {
+    ctx,
+    registrations,
+    tabs,
+    opened,
+    setMounted(next: string | undefined) {
+      mountedSession = next
+      listener?.()
+    },
+  }
+}
+
+function newWorkspace(overrides: Partial<WorkspaceRecord> = {}): WorkspaceRecord {
+  return {
+    root: '/w/new',
+    title: 'New Workbench',
+    initEligible: true,
+    origin: 'created',
+    mainSessionId: 'session-1',
+    projectId: 'project-1',
+    registered: true,
+    ...overrides,
+  }
+}
+
+function initialStatus(overrides: Partial<InitStatus> = {}): InitStatus {
+  return {
+    promptShown: false,
+    eligible: true,
+    autoPrompt: true,
+    pendingRecord: false,
+    source: 'none',
+    state: { promptShown: false },
+    ...overrides,
+  }
+}
+
+async function withPanel(
+  harness: ReturnType<typeof createInitHarness>,
+  run: (container: HTMLElement) => Promise<void>,
+  options: { mountedSession?: string } = {},
+) {
+  const { mod, required } = loadClient()
+  const client = createClientContext(harness, options)
+  mod.apply(client.ctx)
+  const Body = client.registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+    await run(container)
+    for (const request of harness.requests) {
+      assert.equal(request.agentId, 'session-1')
+      assert.deepEqual([...request.attachments], [])
+      assert.match(request.line, /^\/superagent-workspace /)
+    }
+    for (const action of harness.parsedRequests().map(request => request.action)) {
+      assert.ok(
+        ['list', 'init-status', 'init-claim', 'init-select'].includes(action),
+        `unexpected Client action ${action}`,
+      )
+    }
+    assert.equal(
+      required.some(moduleId => moduleId === 'fs' || moduleId === 'node:fs' || moduleId === 'node:fs/promises'),
+      false,
+      'the Client never requires a filesystem module',
+    )
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+}
+
+test('the panel shows the fixed init form with no default range, conditional source field, status, and reinitialize entry', async () => {
+  const workspace = newWorkspace()
+  const harness = createInitHarness([workspace], { '/w/new': initialStatus() })
+  await withPanel(harness, async (container) => {
+    const alerts = container.querySelectorAll('[role="alert"]')
+    assert.equal(alerts.length, 0)
+    assert.equal(container.querySelectorAll('[data-init-section]').length, 1)
+    assert.match(container.textContent ?? '', /Initialization · New Workbench/)
+
+    const choiceRadios = radios(container)
+    assert.equal(choiceRadios.length, 4, 'four fixed ranges are offered')
+    assert.deepEqual(
+      choiceRadios.map(radio => radio.getAttribute('aria-label')),
+      [
+        '1. AGENTS basic info only',
+        '2. Basic info + PRD/design draft',
+        '3. Reconnaissance / current-state notes only',
+        '4. No initialization',
+      ],
+    )
+    assert.equal(choiceRadios.every(radio => radio.checked === false), true, 'there is no default range')
+    assert.equal(container.querySelector('input[aria-label="Requirement source"]'), null, 'source is hidden unless range 2 is selected')
+    assert.equal(buttonByText(container, 'Start initialization').disabled, true, 'submit waits for an explicit range')
+    assert.ok(buttonByLabel(container, 'Skip initialization'))
+    assert.ok(buttonByLabel(container, 'Close initialization'))
+
+    await click(radioByLabel(container, '2. Basic info + PRD/design draft'))
+    const source = container.querySelector<HTMLInputElement>('input[aria-label="Requirement source"]')
+    assert.ok(source, 'range 2 shows the optional requirement source field')
+    await typeInto(source, 'https://example.invalid/req')
+    assert.equal(buttonByText(container, 'Start initialization').disabled, false)
+
+    await click(radioByLabel(container, '3. Reconnaissance / current-state notes only'))
+    assert.equal(container.querySelector('input[aria-label="Requirement source"]'), null, 'source hides again for non-2 ranges')
+
+    await click(radioByLabel(container, '2. Basic info + PRD/design draft'))
+    await typeInto(
+      container.querySelector<HTMLInputElement>('input[aria-label="Requirement source"]') as HTMLInputElement,
+      'https://example.invalid/req',
+    )
+    await click(buttonByText(container, 'Start initialization'))
+
+    const selected = harness.parsedRequests().find(request => request.action === 'init-select')
+    assert.deepEqual(selected, {
+      action: 'init-select',
+      path: '/w/new',
+      range: 2,
+      requirementSource: 'https://example.invalid/req',
+    })
+    assert.equal(harness.parsedRequests().some(request => request.requirementSource === 'not allowed'), false)
+    assert.match(container.textContent ?? '', /Recent initialization: Range 2/)
+    assert.match(container.textContent ?? '', /Requirement source: https:\/\/example\.invalid\/req/)
+    assert.match(container.textContent ?? '', /Selected at: 2026-12-15T12:00:00\.000Z/)
+    assert.ok(buttonByLabel(container, 'Reinitialize New Workbench'))
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 0, 'form closed after selection')
+
+    await click(buttonByLabel(container, 'Reinitialize New Workbench'))
+    const reopened = radios(container)
+    assert.equal(reopened.length, 4)
+    assert.equal(reopened.every(radio => radio.checked === false), true, 'reinitialize also has no default')
+    assert.equal(container.querySelector('input[aria-label="Requirement source"]'), null)
+  })
+})
+
+test('skip and close hide the prompt and a remounted panel does not auto-show it again', async () => {
+  for (const label of ['Skip initialization', 'Close initialization']) {
+    const workspace = newWorkspace({ root: '/w/skip', title: 'Skip Workbench' })
+    const harness = createInitHarness([workspace], { '/w/skip': initialStatus() })
+    await withPanel(harness, async (container) => {
+      assert.equal(radios(container).length, 4, 'auto prompt is shown on mount')
+      await click(buttonByLabel(container, label))
+      assert.equal(radios(container).length, 0, `${label} hides the form`)
+      assert.equal(harness.statuses['/w/skip']?.promptShown, true)
+      assert.equal(harness.statuses['/w/skip']?.autoPrompt, false)
+    })
+    // A second mount sees promptShown=true, so it offers only the manual entry.
+    await withPanel(harness, async (container) => {
+      assert.equal(radios(container).length, 0, 'the prompt is not auto-shown a second time')
+      assert.ok(buttonByLabel(container, 'Initialize Skip Workbench'))
+      await click(buttonByLabel(container, 'Initialize Skip Workbench'))
+      assert.equal(radios(container).length, 4, 'manual entry reopens the fixed form')
+      assert.equal(radios(container).every(radio => radio.checked === false), true)
+    })
+  }
+})
+
+test('an uninitialized imported Workspace has a manual init entry and never auto-prompts', async () => {
+  const workspace = newWorkspace({
+    root: '/w/old',
+    title: 'Old Workbench',
+    initEligible: false,
+    origin: 'imported',
+    mainSessionId: undefined,
+  })
+  const harness = createInitHarness([workspace], {
+    '/w/old': initialStatus({ eligible: false, autoPrompt: false }),
+  })
+  await withPanel(harness, async (container) => {
+    assert.equal(radios(container).length, 0, 'no automatic form for an existing Workspace')
+    assert.equal(container.querySelectorAll('[data-init-section]').length, 0)
+    await click(buttonByLabel(container, 'Initialize workspace Old Workbench'))
+    assert.equal(radios(container).length, 4, 'manual entry opens the fixed form')
+    assert.equal(radios(container).every(radio => radio.checked === false), true)
+  })
+})
+
+test('the Client auto-opens the plugin tab when the mounted Session needs the initialization prompt', async () => {
+  const needing = newWorkspace({ root: '/w/needing', title: 'Needing', mainSessionId: 'session-1' })
+  const quiet = newWorkspace({ root: '/w/quiet', title: 'Quiet', mainSessionId: 'session-2' })
+  const harness = createInitHarness([needing, quiet], {
+    '/w/needing': initialStatus({ promptShown: false, autoPrompt: true }),
+    '/w/quiet': initialStatus({ promptShown: true, autoPrompt: false, range: 1, rangeLabel: 'AGENTS basic info only', selectedAt: '2026-12-15', source: 'state' }),
+  })
+  const { mod } = loadClient()
+  const client = createClientContext(harness, { mountedSession: 'session-1' })
+  mod.apply(client.ctx)
+  await settle()
+  assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the tab auto-opens for the new Workspace prompt')
+
+  client.setMounted('session-2')
+  await settle()
+  assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'an already shown Workspace does not auto-open')
+
+  harness.statuses['/w/needing']!.promptShown = true
+  harness.statuses['/w/needing']!.autoPrompt = false
+  client.setMounted('session-1')
+  await settle()
+  assert.equal(client.opened.length, 1, 'a claimed prompt does not auto-open the tab again')
+})

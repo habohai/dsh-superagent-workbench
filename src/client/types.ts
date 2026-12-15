@@ -8,9 +8,17 @@
 
 import type { ReactNode } from 'react'
 
+/** Read-only observable snapshot owned by an official Client service. */
+export interface ClientObservableSnapshot<T> {
+  getSnapshot(): T
+  subscribe(listener: () => void): () => void
+}
+
 /** Right-sidebar navigation surface. */
 export interface ClientSidebarRight {
   openTab(kind: string, options?: { params?: Record<string, unknown> }): void
+  /** On-screen Session; changes before React renders the new selection. */
+  mounted?: ClientObservableSnapshot<string | undefined>
 }
 
 /** One guide row opening a page tab. */

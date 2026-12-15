@@ -109,6 +109,11 @@ export interface WorkspaceOperations {
    * binding is durable. The returned function removes the listener.
    */
   onBound(listener: (agent: Agent) => void | Promise<void>): () => void
+  /**
+   * Notify binding listeners for a main Session that another plugin path just
+   * bound to a Workspace (for example the panel's initialization selection).
+   */
+  notifyBound(agent: Agent): Promise<void>
 }
 
 function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
@@ -133,7 +138,7 @@ function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
 export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): WorkspaceOperations {
   const boundListeners = new Set<(agent: Agent) => void | Promise<void>>()
 
-  async function notifyBound(agent: Agent): Promise<void> {
+  async function notifyBoundListeners(agent: Agent): Promise<void> {
     for (const listener of [...boundListeners]) {
       try {
         await listener(agent)
@@ -273,7 +278,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         }
         return { workspace: summarize(ctx, state.workspaces[root]) }
       })
-      await notifyBound(agent)
+      await notifyBoundListeners(agent)
       return result
     },
 
@@ -323,7 +328,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
         state.workspaces[root] = record
         return { workspace: summarize(ctx, record) }
       })
-      await notifyBound(agent)
+      await notifyBoundListeners(agent)
       return result
     },
 
@@ -396,6 +401,10 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
       return () => {
         boundListeners.delete(listener)
       }
+    },
+
+    async notifyBound(agent) {
+      await notifyBoundListeners(agent)
     },
   }
 }

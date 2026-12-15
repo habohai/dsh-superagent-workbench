@@ -7,21 +7,46 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import { isInitRange } from './init-contract.js'
+import type { InitOperations } from './init-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
-type WorkspaceAction = 'list' | 'inspect' | 'create' | 'import' | 'enter' | 'release'
+type WorkspaceAction =
+  | 'list'
+  | 'inspect'
+  | 'create'
+  | 'import'
+  | 'enter'
+  | 'release'
+  | 'init-status'
+  | 'init-claim'
+  | 'init-select'
 
-const ACTIONS: readonly WorkspaceAction[] = ['list', 'inspect', 'create', 'import', 'enter', 'release']
+const ACTIONS: readonly WorkspaceAction[] = [
+  'list',
+  'inspect',
+  'create',
+  'import',
+  'enter',
+  'release',
+  'init-status',
+  'init-claim',
+  'init-select',
+]
+
+const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
 
 interface WorkspaceCommandRequest {
   action: WorkspaceAction
   path?: string
   title?: string
   takeover?: boolean
+  range?: 1 | 2 | 3 | 4
+  requirementSource?: string
 }
 
 function requestError(message: string): WorkspaceOperationError {
@@ -46,7 +71,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError('Workspace command input must be a JSON object.')
   }
   const record = parsed as Record<string, unknown>
-  const allowed = new Set(['action', 'path', 'title', 'takeover'])
+  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource'])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
   }
@@ -67,9 +92,29 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (takeover !== undefined && typeof takeover !== 'boolean') {
     throw requestError('takeover must be a boolean.')
   }
+  const range = record.range
+  if (range !== undefined && !isInitRange(range)) {
+    throw requestError('range must be one of the integers 1, 2, 3, or 4.')
+  }
+  const requirementSource = record.requirementSource
+  if (requirementSource !== undefined) {
+    if (typeof requirementSource !== 'string' || requirementSource.length > 2000) {
+      throw requestError('requirementSource must be a string of at most 2000 characters.')
+    }
+  }
   if (typedAction === 'list') {
-    if (path !== undefined || title !== undefined || takeover !== undefined) {
-      throw requestError('The list action accepts no path, title, or takeover.')
+    if (path !== undefined || title !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined) {
+      throw requestError('The list action accepts no path, title, takeover, range, or requirementSource.')
+    }
+  } else if (INIT_ACTIONS.has(typedAction)) {
+    if (typedAction === 'init-select') {
+      if (range === undefined) throw requestError('range is required for init-select.')
+      if (requirementSource !== undefined && range !== 2) {
+        throw requestError('requirementSource is only supported for init-select with range 2.')
+      }
+    } else if (range !== undefined || requirementSource !== undefined) {
+      throw requestError(`range and requirementSource are only supported for init-select, not ${typedAction}.`)
     }
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
@@ -80,16 +125,25 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (takeover !== undefined && typedAction !== 'enter') {
     throw requestError(`takeover is only supported for enter, not ${typedAction}.`)
   }
+  if (range !== undefined && typedAction !== 'init-select') {
+    throw requestError(`range is only supported for init-select, not ${typedAction}.`)
+  }
+  if (requirementSource !== undefined && typedAction !== 'init-select') {
+    throw requestError(`requirementSource is only supported for init-select, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
     ...(title === undefined ? {} : { title }),
     ...(takeover === undefined ? {} : { takeover }),
+    ...(range === undefined ? {} : { range }),
+    ...(requirementSource === undefined ? {} : { requirementSource }),
   }
 }
 
 async function executeRequest(
   operations: WorkspaceOperations,
+  initOperations: InitOperations,
   agent: Agent,
   request: WorkspaceCommandRequest,
   signal: AbortSignal,
@@ -122,6 +176,26 @@ async function executeRequest(
       })
     case 'release':
       return await operations.release({ path: request.path ?? '', agent, signal })
+    case 'init-status':
+      return await initOperations.status({
+        agent,
+        signal,
+        ...(request.path === undefined ? {} : { path: request.path }),
+      })
+    case 'init-claim':
+      return await initOperations.claimPrompt({
+        agent,
+        signal,
+        ...(request.path === undefined ? {} : { path: request.path }),
+      })
+    case 'init-select':
+      return await initOperations.selectFromPanel({
+        agent,
+        signal,
+        range: request.range ?? 1,
+        ...(request.path === undefined ? {} : { path: request.path }),
+        ...(request.requirementSource === undefined ? {} : { requirementSource: request.requirementSource }),
+      })
   }
 }
 
@@ -130,7 +204,11 @@ async function executeRequest(
  * @param ctx - Host context carrying commands.
  * @param operations - shared Workspace operations.
  */
-export function registerWorkspaceCommand(ctx: Context, operations: WorkspaceOperations): void {
+export function registerWorkspaceCommand(
+  ctx: Context,
+  operations: WorkspaceOperations,
+  initOperations: InitOperations,
+): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
     description: 'Inspect, create, import, enter, or release Superagent Workspaces',
@@ -138,7 +216,7 @@ export function registerWorkspaceCommand(ctx: Context, operations: WorkspaceOper
     handler: async (invocation): Promise<CommandResult> => {
       try {
         const request = parseWorkspaceCommandInput(invocation.rawInput)
-        const value = await executeRequest(operations, invocation.agent, request, invocation.signal)
+        const value = await executeRequest(operations, initOperations, invocation.agent, request, invocation.signal)
         return { kind: 'success', text: JSON.stringify(value) }
       } catch (error) {
         return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
