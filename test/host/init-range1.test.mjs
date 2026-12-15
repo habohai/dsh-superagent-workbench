@@ -294,6 +294,49 @@ Custom conventions are mine.
   assert.doesNotMatch(agents, /待确认/u)
 })
 
+test('range 1 keeps human edits made while the interview is on screen', async () => {
+  const { workspace, agent } = await createWorkspace('range1-during-wait', 'During Wait')
+  const agentsPath = join(workspace, 'AGENTS.md')
+  const template = await readFile(agentsPath, 'utf8')
+  const handEdited = template
+    .replace(
+      '<!-- wb:test.env.front --> <!-- TODO -->',
+      '<!-- wb:test.env.front --> http://hand.example.invalid',
+    )
+    .replace(
+      '## 约定与禁忌\n\n<!-- wb:conventions --> <!-- TODO -->\n',
+      '## 约定与禁忌\n\n人工接管。\n',
+    )
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    await writeFile(agentsPath, handEdited, 'utf8')
+    return {
+      answers: request.questions.map(question => ({
+        id: question.id,
+        selected: [],
+        custom: `answer-${question.id}`,
+      })),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.equal(questions.length, 6, 'the snapshot before the wait decided what to ask')
+  const agents = await readFile(agentsPath, 'utf8')
+  assert.match(agents, /<!-- wb:test\.env\.front --> http:\/\/hand\.example\.invalid/u)
+  assert.doesNotMatch(agents, /answer-test\.env\.front/u, 'a hand-written value is never overwritten')
+  assert.match(agents, /人工接管。/u)
+  assert.doesNotMatch(agents, /<!-- wb:conventions -->/u, 'a marker deleted during the wait stays deleted')
+  assert.doesNotMatch(agents, /answer-conventions/u)
+  assert.match(agents, /<!-- wb:proto\.link --> answer-proto\.link/u, 'untouched slots still take their answers')
+})
+
 test('range 1 still asks for the start command without candidates and a skip keeps the slot open', async () => {
   const { workspace, agent } = await createWorkspace('range1-no-candidates', 'No Candidates')
   await selectRange(agent, workspace, 1)
