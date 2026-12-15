@@ -20,6 +20,7 @@ import {
   ContextRecordError,
   contextLedgerPath,
 } from './context-record.js'
+import { classifyContextRecords } from './context-brief.js'
 import { parseContextLedger } from './context-ledger-format.js'
 import { REPORT_STATUSES } from './task-tickets.js'
 import type { TaskOperations } from './task-operations.js'
@@ -206,6 +207,7 @@ const REPORT_RULES = [
   'A done Report must include non-empty verification evidence.',
   'A non-done Report must state the reason and what was already completed.',
   'List artifacts per repository, verification evidence, unresolved questions or risks, and continuation information.',
+  'If a required resource, fact, or instruction is missing, do not expand scope or context; report it as blocked or needs-decision.',
 ] as const
 
 function fail(
@@ -418,7 +420,13 @@ async function resolveFact(
       { id: input.id },
     )
   }
-  if (stored.status !== 'confirmed' || stored.origin !== 'human-confirmed') {
+  // Reuse the context brief's authority classification: a confirmed decision is
+  // superseded only by a human-confirmed record. A legacy agent-inferred
+  // pending supersession cannot downgrade a human-confirmed record, while the
+  // agent-inferred record itself never becomes authoritative.
+  const selection = classifyContextRecords(parsed.records.map(entry => entry.record))
+  const classified = selection.entries.find(entry => entry.id === input.id)
+  if (classified === undefined || classified.status !== 'confirmed' || classified.origin !== 'human-confirmed') {
     const supersededBy = stored.supersededBy === undefined
       ? ''
       : `, superseded by ${JSON.stringify(stored.supersededBy)}`
@@ -623,12 +631,6 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
   lines.push(`- Statuses: ${packet.delivery.report.statuses.join(', ')}`)
   lines.push('- Rules:')
   for (const rule of packet.delivery.report.rules) lines.push(`  - ${rule}`)
-  lines.push(
-    '',
-    '## Facts and resource limits',
-    '- Only the assigned resources and the facts listed above are authorized input.',
-    '- If a required resource, fact, or instruction is missing, report it instead of expanding scope or context.',
-  )
   return lines.join('\n')
 }
 

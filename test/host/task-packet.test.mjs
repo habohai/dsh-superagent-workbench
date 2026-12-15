@@ -151,6 +151,21 @@ async function pathExists(path) {
   }
 }
 
+function markLegacyAgentSupersession(ledger, oldId, byId) {
+  const marker = `<!-- superagent:context-record ${oldId} -->`
+  const start = ledger.indexOf(marker)
+  assert.notEqual(start, -1, `ledger contains ${oldId}`)
+  const next = ledger.indexOf('<!-- superagent:context-record ', start + marker.length)
+  const end = next === -1 ? ledger.length : next
+  let section = ledger.slice(start, end)
+  assert.match(section, /- \*\*Status\*\*: confirmed/)
+  assert.match(section, /- \*\*Superseded by\*\*: \(none\)/)
+  section = section
+    .replace('- **Status**: confirmed', '- **Status**: superseded')
+    .replace('- **Superseded by**: (none)', `- **Superseded by**: ${byId}`)
+  return `${ledger.slice(0, start)}${section}${ledger.slice(end)}`
+}
+
 test('validates and builds a transient Task Packet with all five blocks from real resources', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-happy')
   const ticket = '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n'
@@ -282,19 +297,34 @@ test('only confirmed human-origin context records can authorize Task Packet fact
     statement: 'The widget is red.',
   })
   await addContext(agent, {
+    id: 'ctx-superseded',
+    status: 'confirmed',
+    statement: 'The widget is yellow.',
+  })
+  await addContext(agent, {
+    id: 'ctx-replacement',
+    status: 'confirmed',
+    statement: 'The widget is white.',
+    supersedes: ['ctx-superseded'],
+  })
+  await addContext(agent, {
     id: 'ctx-agent-supersession',
     origin: 'agent-inferred',
     status: 'pending',
     statement: 'The widget might be orange instead.',
-    supersedes: ['ctx-old'],
   })
-  const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
-  assert.match(ledger, /ctx-old[\s\S]*Status\*\*: superseded[\s\S]*Superseded by\*\*: ctx-agent-supersession/)
+  const ledgerPath = join(workspace, 'docs', 'notes', 'context.md')
+  const ledgerBeforeLegacy = await readFile(ledgerPath, 'utf8')
+  const legacyLedger = markLegacyAgentSupersession(ledgerBeforeLegacy, 'ctx-old', 'ctx-agent-supersession')
+  assert.notEqual(legacyLedger, ledgerBeforeLegacy)
+  assert.match(legacyLedger, /ctx-old[\s\S]*Status\*\*: superseded[\s\S]*Superseded by\*\*: ctx-agent-supersession/)
+  assert.match(legacyLedger, /ctx-superseded[\s\S]*Status\*\*: superseded[\s\S]*Superseded by\*\*: ctx-replacement/)
+  await writeFile(ledgerPath, legacyLedger, 'utf8')
 
   const rejected = [
     ['ctx-human-pending', /pending/],
     ['ctx-agent-inferred', /agent-inferred/],
-    ['ctx-old', /superseded/],
+    ['ctx-superseded', /superseded/],
     ['ctx-agent-supersession', /agent-inferred|pending/],
   ]
   for (const [id, pattern] of rejected) {
@@ -326,6 +356,21 @@ test('only confirmed human-origin context records can authorize Task Packet fact
   assert.deepEqual(accepted.result.value.packet.facts, [{
     id: 'ctx-confirmed',
     text: 'Use the blue widget.',
+    status: 'confirmed',
+    origin: 'human-confirmed',
+    date: '2026-12-15',
+    author: 'user',
+  }])
+
+  // A legacy agent-inferred pending supersession is not authoritative: the
+  // human-confirmed decision stays active and the agent record stays rejected.
+  const legacyHuman = await callPacket(agent, packetArgs({
+    facts: [{ id: 'ctx-old' }],
+  }))
+  assert.equal(legacyHuman.isError, false, legacyHuman.text)
+  assert.deepEqual(legacyHuman.result.value.packet.facts, [{
+    id: 'ctx-old',
+    text: 'The widget is red.',
     status: 'confirmed',
     origin: 'human-confirmed',
     date: '2026-12-15',
