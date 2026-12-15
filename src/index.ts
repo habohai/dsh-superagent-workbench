@@ -40,6 +40,17 @@ export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export { WORKSPACE_INIT_SKILL_NAME } from './skills.js'
+export {
+  INIT_AUTHOR,
+  REQUIREMENT_SOURCE_PENDING,
+  initializationStatement,
+  parseInitializationStatement,
+} from './init-contract.js'
+export {
+  appendInitializationRecord,
+  renderInitializationStatement,
+} from './initialization-record.js'
+export type { InitializationRecordInput } from './initialization-record.js'
 export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
 export {
   TASK_PACKET_REPORT_FIELDS,

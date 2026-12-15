@@ -35,6 +35,7 @@ import type {
   InitConflict,
   InitFileFacts,
   InitRange,
+  InitSelectionFacts,
   InitSelectResult,
   InitStateFacts,
   InitStatusResult,
@@ -47,6 +48,13 @@ import type { WorkspaceInitState, WorkspaceRecord, WorkspaceStore } from './work
 
 /** How long a fixed initialization question waits for a human answer. */
 export const INIT_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
+
+/** Official user-questions rejection codes that mean no usable answer arrived. */
+const NORMAL_NO_ANSWER_CODES: ReadonlySet<string> = new Set([
+  'ASK_ABORTED',
+  'ASK_CANCELLED',
+  'ASK_TIMED_OUT',
+])
 
 /** Input shared by status/claim callers. */
 export interface InitTargetInput {
@@ -121,6 +129,27 @@ function stateFactsOf(init: WorkspaceInitState | undefined): InitStateFacts {
     ...(state.lastRange === undefined ? {} : { lastRange: state.lastRange }),
     ...(state.lastSelectedAt === undefined ? {} : { lastSelectedAt: state.lastSelectedAt }),
     ...(state.requirementSource === undefined ? {} : { requirementSource: state.requirementSource }),
+  }
+}
+
+function selectionFactsOf(init: WorkspaceInitState | undefined): InitSelectionFacts | undefined {
+  if (init?.lastRange === undefined) return undefined
+  return {
+    range: init.lastRange,
+    ...(init.lastRange === 2 && init.requirementSource !== undefined
+      ? { requirementSource: init.requirementSource }
+      : {}),
+    ...(init.lastSelectedAt === undefined ? {} : { selectedAt: init.lastSelectedAt }),
+  }
+}
+
+function completedSelectionOf(facts: InitializationFacts): InitSelectionFacts | undefined {
+  const file = facts.record
+  if (file === undefined) return undefined
+  return {
+    range: file.range,
+    ...(file.requirementSource === undefined ? {} : { requirementSource: file.requirementSource }),
+    selectedAt: file.date,
   }
 }
 
@@ -244,6 +273,7 @@ function conflictOf(
 
 function statusView(record: WorkspaceRecord, facts: InitializationFacts): InitStatusView {
   const state = stateFactsOf(record.init)
+  const selection = selectionFactsOf(record.init)
   const file = facts.record
   const conflict = conflictOf(record.init, facts)
   let range: InitRange | undefined
@@ -278,6 +308,7 @@ function statusView(record: WorkspaceRecord, facts: InitializationFacts): InitSt
     ...(selectedAt === undefined ? {} : { selectedAt }),
     state,
     ...(file === undefined ? {} : { file }),
+    ...(selection === undefined ? {} : { selection }),
     ...(conflict === undefined ? {} : { conflict }),
   }
 }
@@ -377,8 +408,16 @@ export function createInitOperations(
     const combined = signal === undefined ? timeout.signal : AbortSignal.any([signal, timeout.signal])
     try {
       return await ctx.userQuestions.ask({ questions, agent, signal: combined })
-    } catch {
-      return undefined
+    } catch (error) {
+      if (error !== null && typeof error === 'object') {
+        const candidate = error as { name?: unknown; code?: unknown }
+        if (candidate.name === 'UserQuestionError'
+          && typeof candidate.code === 'string'
+          && NORMAL_NO_ANSWER_CODES.has(candidate.code)) {
+          return undefined
+        }
+      }
+      throw error
     } finally {
       clearTimeout(timer)
     }
@@ -577,9 +616,13 @@ export function createInitOperations(
       const { workspace } = await workspaces.requireBoundMain({ agent: input.agent, signal: input.signal })
       const root = workspace.root
       let record = await readRecord(root)
-      let status = statusView(record, await readInitializationFacts(root))
-      let range = status.range
-      let requirementSource = range === 2 ? status.requirementSource : undefined
+      let facts = await readInitializationFacts(root)
+      let status = statusView(record, facts)
+      // Prepare executes the latest user selection. The completed context
+      // record is authoritative only while no newer plugin selection exists.
+      const latestSelection = status.selection ?? completedSelectionOf(facts)
+      let range = latestSelection?.range
+      let requirementSource = latestSelection?.range === 2 ? latestSelection.requirementSource : undefined
       if (range === undefined) {
         const shownAt = new Date().toISOString()
         await store.run(async (state) => {
@@ -593,7 +636,8 @@ export function createInitOperations(
         range = await askRange(input.agent, root, record.title, input.signal)
         if (range === undefined) {
           record = await readRecord(root)
-          status = statusView(record, await readInitializationFacts(root))
+          facts = await readInitializationFacts(root)
+          status = statusView(record, facts)
           return {
             action: 'prepare',
             outcome: 'skipped',
@@ -616,7 +660,8 @@ export function createInitOperations(
           current.updatedAt = selectedAt
         })
         record = await readRecord(root)
-        status = statusView(record, await readInitializationFacts(root))
+        facts = await readInitializationFacts(root)
+        status = statusView(record, facts)
       }
       if (range === undefined) {
         return {

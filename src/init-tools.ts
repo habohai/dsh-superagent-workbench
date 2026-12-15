@@ -9,6 +9,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { initRangeDefinition } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -121,6 +122,18 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
           if (init.range === 2) {
             parts.push(`Requirement source: ${init.requirementSource ?? '待补'}.`)
           }
+        }
+        if (init.selection !== undefined
+          && (init.selection.range !== init.range
+            || (init.selection.range === 2
+              && (init.selection.requirementSource ?? '') !== (init.requirementSource ?? '')))) {
+          parts.push(
+            `Latest user selection: range ${init.selection.range} `
+            + `(${initRangeDefinition(init.selection.range).label})`
+            + (init.selection.range === 2
+              ? `, requirement source: ${init.selection.requirementSource ?? '待补'}.`
+              : '.'),
+          )
         }
         if (init.conflict !== undefined) parts.push(init.conflict.message)
         return {

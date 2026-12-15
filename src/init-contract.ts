@@ -174,6 +174,13 @@ export interface InitFileFacts {
   date: string
 }
 
+/** Latest plugin-recorded user selection for one Workspace. */
+export interface InitSelectionFacts {
+  range: InitRange
+  requirementSource?: string
+  selectedAt?: string
+}
+
 /** Difference between own state and the latest initialization record. */
 export interface InitConflict {
   /** Conflicting field names: range, time, requirementSource, or record. */
@@ -198,6 +205,8 @@ export interface InitStatusView {
   selectedAt?: string
   state: InitStateFacts
   file?: InitFileFacts
+  /** Latest user selection, which may be newer than the completed record in `file`. */
+  selection?: InitSelectionFacts
   conflict?: InitConflict
 }
 

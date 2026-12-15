@@ -314,6 +314,21 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                 </div>
               )}
 
+            {init?.selection === undefined
+              ? null
+              : (init.selection.range !== init.range
+                || (init.selection.range === 2
+                  && (init.selection.requirementSource ?? '') !== (init.requirementSource ?? '')))
+                ? (
+                  <div data-init-selection style={{ color: labelSecondary, fontSize: 12, marginTop: 4 }}>
+                    Latest selection: Range {init.selection.range} — {initRangeDefinition(init.selection.range).label}
+                    {init.selection.range === 2
+                      ? ` · Requirement source: ${init.selection.requirementSource ?? '待补'}`
+                      : ''}
+                  </div>
+                )
+                : null}
+
             {init?.conflict === undefined
               ? null
               : (

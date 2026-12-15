@@ -58,6 +58,16 @@ async function freshDir(label) {
   return mkdtemp(join(host.home, `${label}-`))
 }
 
+async function createSharedContextOperations() {
+  const [{ createContextOperations }, { createWorkspaceOperations }, { WorkspaceStore }] = await Promise.all([
+    import(pathToFileURL(join(host.workspace, 'lib', 'context-operations.js')).href),
+    import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href),
+    import(pathToFileURL(join(host.workspace, 'lib', 'workspace-store.js')).href),
+  ])
+  const store = new WorkspaceStore()
+  return createContextOperations(createWorkspaceOperations(ctx, store))
+}
+
 async function createWorkspace(label, title = `${label} workbench`) {
   const base = await freshDir(label)
   const workspace = join(base, 'workspace')
@@ -492,6 +502,176 @@ test('initialization state and the latest initialization context record are comp
   assert.equal(conflicted.value.init.range, 2, 'the Workspace file is authoritative for the displayed range')
   assert.equal(conflicted.value.init.requirementSource, 'first source')
   assert.equal(conflicted.value.init.state.lastRange, 3, 'plugin state is not silently overwritten')
+  assert.equal(conflicted.value.init.selection.range, 3, 'the latest user selection is reported separately')
+})
+
+test('re-initialization executes the latest user selection while status keeps file facts and conflict', async () => {
+  const { workspace, agent } = await createWorkspace('init-reinit-latest')
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(request)
+    return { answers: request.questions.map(question => ({ id: question.id, selected: [] })) }
+  })
+  try {
+    assert.equal(typeof pluginModule.initializationStatement, 'function')
+    assert.equal(typeof pluginModule.parseInitializationStatement, 'function')
+    assert.equal(typeof pluginModule.appendInitializationRecord, 'function')
+
+    const first = await callPanel(ctx, agent, { action: 'init-select', path: workspace, range: 1 })
+    assert.equal(first.ok, true, first.text)
+    await waitIdle(agent)
+    const selectedDate = new Date(first.value.selectedAt)
+    const date = `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, '0')}-${String(selectedDate.getDate()).padStart(2, '0')}`
+
+    const contextOperations = await createSharedContextOperations()
+    const recordA = await pluginModule.appendInitializationRecord(contextOperations, {
+      agent,
+      id: 'init-reinit-a',
+      date,
+      range: 1,
+      scope: [{ kind: 'doc', value: 'AGENTS.md' }],
+      links: ['AGENTS.md'],
+      details: 'Completed range 1.',
+    })
+    assert.equal(recordA.record.author, 'workspace-init')
+    assert.equal(recordA.record.origin, 'human-confirmed')
+    assert.equal(recordA.record.status, 'confirmed')
+    assert.equal(
+      recordA.record.statement,
+      'Workspace initialization (range 1).\nRequirement source: 待补\nCompleted range 1.',
+    )
+    assert.deepEqual(
+      pluginModule.parseInitializationStatement(recordA.record.statement),
+      { range: 1 },
+    )
+
+    const stranger = await newAgent('init-reinit-stranger', workspace)
+    await assert.rejects(
+      async () => await pluginModule.appendInitializationRecord(contextOperations, {
+        agent: stranger,
+        id: 'init-reinit-stranger-record',
+        date,
+        range: 2,
+        requirementSource: 'nope',
+        scope: [{ kind: 'doc', value: 'AGENTS.md' }],
+      }),
+      /not-main-session/i,
+      'the shared writer preserves T03 main-Session authority',
+    )
+    await assert.rejects(
+      async () => await pluginModule.appendInitializationRecord(contextOperations, {
+        agent,
+        id: 'init-reinit-range4',
+        date,
+        range: 4,
+        scope: [{ kind: 'doc', value: 'AGENTS.md' }],
+      }),
+      /range 4/i,
+    )
+
+    const afterA = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
+    assert.equal(afterA.ok, true, afterA.text)
+    assert.equal(afterA.value.init.range, 1)
+    assert.equal(afterA.value.init.source, 'file')
+    assert.equal(afterA.value.init.conflict, undefined)
+    assert.equal(afterA.value.init.selection.range, 1)
+
+    const questionsBeforeA = questions.length
+    const manualA = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    assert.equal(manualA.isError, false, manualA.text)
+    assert.match(manualA.text, /Selected initialization range: 1/)
+    assert.equal(questions.length, questionsBeforeA, 'an existing selection executes without asking again')
+
+    const reselect = await callPanel(ctx, agent, {
+      action: 'init-select',
+      path: workspace,
+      range: 2,
+      requirementSource: 'source B',
+    })
+    assert.equal(reselect.ok, true, reselect.text)
+    assert.equal(reselect.value.prompted, true)
+    await waitIdle(agent)
+
+    const conflicted = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
+    assert.equal(conflicted.ok, true, conflicted.text)
+    assert.equal(conflicted.value.init.range, 1, 'status still reports the completed file record')
+    assert.equal(conflicted.value.init.file.range, 1)
+    assert.equal(conflicted.value.init.selection.range, 2)
+    assert.equal(conflicted.value.init.selection.requirementSource, 'source B')
+    assert.equal(conflicted.value.init.state.lastRange, 2)
+    assert.ok(conflicted.value.init.conflict)
+    assert.ok(conflicted.value.init.conflict.fields.includes('range'))
+    assert.ok(conflicted.value.init.conflict.fields.includes('requirementSource'))
+
+    const questionsBeforeB = questions.length
+    const manualB = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    assert.equal(manualB.isError, false, manualB.text)
+    assert.match(manualB.text, /Initialization range 2 \(Basic info \+ PRD\/design draft\) is selected/)
+    assert.match(manualB.text, /Selected initialization range: 2/)
+    assert.match(manualB.text, /Requirement source: source B/)
+    assert.match(manualB.text, /conflict|authoritative/i)
+    assert.equal(questions.length, questionsBeforeB, 'prepare does not ask again for a stored selection')
+
+    assert.ok(
+      promptTexts(agent).some(text => (
+        text.includes('Selected initialization range: 2')
+        && text.includes('Requirement source: source B')
+      )),
+      'the panel prompt sent for the re-selection uses range B and its source',
+    )
+
+    const statusTool = await callTool(ctx, agent, INIT_TOOL, { action: 'status' })
+    assert.equal(statusTool.isError, false, statusTool.text)
+    assert.match(statusTool.text, /Initialization range 1/)
+    assert.match(statusTool.text, /Latest user selection: range 2/)
+    assert.match(statusTool.text, /source B/)
+
+    const finalStatus = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
+    assert.equal(finalStatus.value.init.range, 1)
+    assert.equal(finalStatus.value.init.selection.range, 2)
+  } finally {
+    off()
+  }
+})
+
+test('unexpected user-question failures surface while close and timeout remain normal skips', async () => {
+  const { workspace, agent } = await createWorkspace('init-question-errors')
+  const { UserQuestionError } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-user-questions', 'lib', 'index.js')).href
+  )
+  let off = ctx.on('user-questions/request', async () => {
+    throw new UserQuestionError('question UI failed to render', 'PROVIDER_ERROR')
+  })
+  try {
+    const failed = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    assert.equal(failed.isError, true, 'a broken question provider is not a silent skip')
+    assert.match(failed.text, /question UI failed to render/)
+    const status = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
+    assert.equal(status.value.init.range, undefined)
+  } finally {
+    off()
+  }
+
+  const noProvider = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+  assert.equal(noProvider.isError, true, 'a missing question answerer is reported')
+  assert.match(noProvider.text, /answerer/i)
+
+  for (const code of ['ASK_CANCELLED', 'ASK_TIMED_OUT']) {
+    off = ctx.on('user-questions/request', async () => {
+      throw new UserQuestionError(`normal no-answer: ${code}`, code)
+    })
+    try {
+      const skipped = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+      assert.equal(skipped.isError, false, skipped.text)
+      assert.match(skipped.text, /skipped or timed out/i)
+    } finally {
+      off()
+    }
+  }
+
+  const finalStatus = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
+  assert.equal(finalStatus.value.init.range, undefined)
+  assert.equal(finalStatus.value.init.promptShown, true)
 })
 
 test('Workers cannot use initialization tools or panel selection', async () => {
