@@ -6,6 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
@@ -187,4 +188,10 @@ export function registerWorkspaceTools(ctx: Context, operations: WorkspaceOperat
       throw new Error(`unsupported action ${action}`)
     },
   }))
+
+  guardToolFromWorkers(ctx, {
+    toolName: WORKSPACE_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the main Session.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_WORKSPACE_FORBIDDEN' },
+  })
 }

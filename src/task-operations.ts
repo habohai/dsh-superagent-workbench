@@ -140,6 +140,10 @@ export interface TaskAppendReportInput extends TaskQueryInput {
   worker?: string
   summary?: string
   reference?: string
+  artifacts?: string[]
+  verification?: string[]
+  unresolved?: string[]
+  continuation?: string
 }
 
 /** Result of one Task mutation. */
@@ -719,6 +723,10 @@ export function createTaskOperations(
           worker,
           ...(summary === '' ? {} : { summary }),
           ...(reference === '' ? {} : { reference }),
+          ...(input.artifacts === undefined ? {} : { artifacts: input.artifacts }),
+          ...(input.verification === undefined ? {} : { verification: input.verification }),
+          ...(input.unresolved === undefined ? {} : { unresolved: input.unresolved }),
+          ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
           time: new Date().toISOString(),
         })
         if (appended.changed) await writeAtomic(ticket.filePath, appended.content)

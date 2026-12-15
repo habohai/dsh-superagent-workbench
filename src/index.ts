@@ -23,6 +23,9 @@ import { createTaskPacketOperations } from './task-packet-operations.js'
 import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
+import { createWorkerOperations } from './worker-operations.js'
+import { createWorkerPolicyRegistry } from './worker-policy.js'
+import { registerWorkerTools } from './worker-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 
@@ -33,6 +36,20 @@ export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
 export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
+export { WORKER_TOOL_NAME } from './worker-tools.js'
+export {
+  WORKER_REPORT_FIELDS,
+  validateWorkerReport,
+} from './worker-report.js'
+export type { WorkerReport } from './worker-report.js'
+export {
+  createWorkerOperations,
+} from './worker-operations.js'
+export type {
+  WorkerDispatchOutcome,
+  WorkerDispatchResult,
+  WorkerOperations,
+} from './worker-operations.js'
 export {
   TASK_PACKET_REPORT_FIELDS,
   TASK_PACKET_REPORT_TOOL,
@@ -60,7 +77,16 @@ export type {
 export const name = 'superagent-workbench'
 
 /** Host services this bundle needs before it activates. */
-export const inject = ['agents', 'commands', 'tools', 'tokenMeter', 'workspaceRegistry', 'workingDirectory'] as const
+export const inject = [
+  'agents',
+  'commands',
+  'skills',
+  'subagents',
+  'tools',
+  'tokenMeter',
+  'workspaceRegistry',
+  'workingDirectory',
+] as const
 
 /**
  * Mount the plugin's Workspace operations and their tool and command entries.
@@ -98,4 +124,11 @@ export function apply(ctx: Context, config: Config): void {
     worktrees: worktreeOperations,
   })
   registerTaskPacketTools(ctx, taskPacketOperations)
+  const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const workerOperations = createWorkerOperations(ctx, {
+    tasks: taskOperations,
+    taskPackets: taskPacketOperations,
+    policies: workerPolicies,
+  })
+  registerWorkerTools(ctx, workerOperations)
 }
