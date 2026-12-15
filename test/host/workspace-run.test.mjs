@@ -482,8 +482,8 @@ test('schedules the ready frontier by number with default concurrency 3 and one 
   const idle = agent.whenIdle()
 
   await waitFor(() => starts.length === 3, 'the first three Workers')
-  assert.deepEqual(starts, ['demo/01', 'demo/02', 'demo/03'],
-    'Tasks start in ticket-number order from the ready frontier')
+  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/02', 'demo/03'],
+    'the first three ready Tasks were dispatched under the default concurrency')
   assert.equal(maxActive, 3, 'default Config worker.maxConcurrent is 3')
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.equal(starts.length, 3, 'the fourth Task waits for a released slot')

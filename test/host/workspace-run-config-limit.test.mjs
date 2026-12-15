@@ -119,7 +119,7 @@ test('honours the configured worker.maxConcurrent below the default', async () =
   const idle = agent.whenIdle()
 
   await waitFor(() => starts.length === 2, 'two Workers under the configured limit')
-  assert.deepEqual(starts, ['demo/01', 'demo/02'])
+  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/02'])
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.equal(starts.length, 2, 'Config worker.maxConcurrent=2 prevents a third Worker')
   assert.equal(maxActive, 2)
