@@ -1,12 +1,16 @@
 /**
  * Browser-side Workspace operations.
  *
- * The panel never reads the filesystem or computes Workspace facts. It sends a
- * small JSON request to the Host session command through the official Client
- * `remote.commands` service and parses the command's JSON text result.
+ * The panel never reads the filesystem or computes Workspace facts. Writes and
+ * `init-claim` send a small JSON request to the Host session command through
+ * the official Client `remote.commands` service and parse the command's JSON
+ * text result; read-only overview/init-status requests may instead use the
+ * Host's read-only HTTP route and fall back to that same command.
  */
 
 import type { ClientCommandsRemote } from './types.js'
+import { readWorkspacePanel } from './remote-read.js'
+import type { WorkspaceReadTransport } from './remote-read.js'
 import type {
   InitClaimResult,
   InitRange,
@@ -126,6 +130,38 @@ export async function runWorkspaceCommand(
   } catch {
     throw new WorkspaceClientError(text)
   }
+}
+
+/**
+ * Run one panel request. Read-only `overview` and `init-status` requests first
+ * use the Host's read route when the Client has a transport; every write and
+ * `init-claim` never goes through that route.
+ * @param commands - Client `remote.commands` face.
+ * @param sessionId - Session the panel belongs to.
+ * @param request - explicit operation and its user-provided fields.
+ * @param readTransport - optional read-only route transport.
+ * @returns the operation's parsed JSON success value.
+ */
+export async function runWorkspaceRequest(
+  commands: ClientCommandsRemote | undefined,
+  sessionId: string | undefined,
+  request: WorkspaceRequest,
+  readTransport?: WorkspaceReadTransport,
+): Promise<unknown> {
+  if (sessionId === undefined || sessionId === '') {
+    throw new WorkspaceClientError('Open a Session to use Superagent Workbench.', 'noSession')
+  }
+  if (readTransport !== undefined && (request.action === 'overview' || request.action === 'init-status')) {
+    const outcome = await readWorkspacePanel(readTransport, sessionId, {
+      action: request.action,
+      ...(request.path === undefined ? {} : { path: request.path }),
+    })
+    if (outcome.kind === 'value') return outcome.value
+    if (outcome.kind === 'error') {
+      throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+    }
+  }
+  return await runWorkspaceCommand(commands, sessionId, request)
 }
 
 /**

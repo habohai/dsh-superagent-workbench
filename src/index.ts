@@ -2,7 +2,8 @@
  * Superagent Workbench Host entry.
  *
  * Provides the shared Workspace entry operations through the model-facing
- * `superagent_workspace` tool and the panel's session command.
+ * `superagent_workspace` tool, the panel's session command (writes and claims),
+ * and the optional read-only WebServer route for panel reads.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -16,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import type { Config } from './config.js'
 import { Config as ConfigSchema } from './config.js'
 import { registerWorkspaceCommand } from './command.js'
+import { registerWorkspaceReadRoute } from './workspace-read-route.js'
 import { createContextBriefOperations, registerContextBriefInjection } from './context-brief-operations.js'
 import { registerContextBriefTools } from './context-brief-tools.js'
 import { createContextOperations } from './context-operations.js'
@@ -51,6 +53,7 @@ import { WorkspaceStore } from './workspace-store.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
+export { WORKSPACE_PANEL_READ_PATH } from './panel-read-contract.js'
 export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
@@ -262,6 +265,7 @@ export function apply(ctx: Context, config: Config): void {
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
   registerWorkspaceCommand(ctx, operations, initOperations)
+  registerWorkspaceReadRoute(ctx, operations, initOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
   registerWorkspaceRunSkill(ctx)

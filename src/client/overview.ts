@@ -4,13 +4,13 @@
  * The auto-open check and the panel mount need the same Workspace list and
  * bound initialization status. One store per Client activation shares the
  * in-flight read and the current Session's result, so a mount produces one
- * Host command rather than one per consumer.
+ * Host read (remote route or fallback command) rather than one per consumer.
  */
 
 import { readWorkspaceOverview } from './api.js'
 import type { WorkspaceOverviewResult, WorkspaceRequest } from './api.js'
 
-/** Run one panel command against the Host. */
+/** Run one panel request against the Host. */
 export type WorkspaceCommandRunner = (
   sessionId: string | undefined,
   request: WorkspaceRequest,

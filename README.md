@@ -25,7 +25,7 @@
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
-- 面板挂载/切换会话时只做一次只读 `overview` 读取，自动打开检查与面板共享；DSH 没有 silent/hidden 命令，这次 attach 读取会出现在会话时间线（已知限制）。
+- 在 Web/Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；`webServer` 或路由不可用时，只读读取回退到同一会话命令。全局 Workspace 列表的可见范围未改变。
 - 工具/参数 description、skill description 和命令 description 在插件加载时按 DSH 已保存的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 
 ### 初始化（`workspace-init` skill）
