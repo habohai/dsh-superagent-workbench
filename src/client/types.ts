@@ -8,6 +8,15 @@
 
 import type { ReactNode } from 'react'
 
+/** Translator handed to a slot component through the DSH locale seat. */
+export type Translator = (key: string, params?: Record<string, string | number>) => string
+
+/** Locale service subset used by this client bundle. */
+export interface ClientLocale {
+  register(namespace: string, dictionaries: { zh: object; en: object }): () => void
+  bind(namespace: string): Translator
+}
+
 /** Read-only observable snapshot owned by an official Client service. */
 export interface ClientObservableSnapshot<T> {
   getSnapshot(): T
@@ -54,6 +63,7 @@ export interface ClientSlots {
       id?: string
       order?: number
       label?: () => string
+      locale?: string
     },
     component: unknown,
   ): () => void
@@ -88,6 +98,7 @@ export interface ClientContext {
   readonly sidebarRight?: ClientSidebarRight
   readonly sidebarRightTabs?: ClientSidebarRightTabs
   readonly remote?: { readonly commands?: ClientCommandsRemote }
+  readonly locale?: ClientLocale
   effect?(callback: () => (() => void) | void, label?: string): void
   get?(name: string): unknown
 }

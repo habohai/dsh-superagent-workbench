@@ -9,14 +9,17 @@
 import type { ReactNode } from 'react'
 import { readInitStatus, runWorkspaceCommand } from './api.js'
 import type { WorkspaceRequest } from './api.js'
+import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { WorkspacePanel } from './panel.js'
-import type { ClientContext } from './types.js'
+import type { ClientContext, Translator } from './types.js'
+
+export { LOCALE_NAMESPACE, messages } from './messages.js'
 
 /** Cordis client plugin name. */
 export const name = 'dsh-superagent-workbench'
 
 /** Client services the tab needs; the Host drops the tab when they are absent. */
-export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'] as const
+export const inject = ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'] as const
 
 /** Tab type id and the key of the body registration. */
 export const TAB_ID = 'dsh-superagent-workbench'
@@ -47,11 +50,12 @@ function SuperagentIcon({ size = 16 }: { size?: number }): ReactNode {
 }
 
 /** Tab chip content. */
-function TabTitle(): ReactNode {
+function TabTitle({ t }: { t?: Translator } = {}): ReactNode {
+  const translate = t ?? fallbackTranslator
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
       <SuperagentIcon size={16} />
-      <span style={{ lineHeight: '16px', whiteSpace: 'nowrap' }}>Superagent</span>
+      <span style={{ lineHeight: '16px', whiteSpace: 'nowrap' }}>{translate('tab.title')}</span>
     </span>
   )
 }
@@ -64,7 +68,8 @@ function TabTitle(): ReactNode {
  */
 function registerPanel(
   ctx: ClientContext,
-  Body: React.ComponentType<{ sessionId?: string }>,
+  Body: React.ComponentType<{ sessionId?: string; t?: Translator }>,
+  t: Translator,
 ): () => void {
   const tabs = ctx.sidebarRightTabs
   if (tabs === undefined) {
@@ -77,12 +82,12 @@ function registerPanel(
       id: TAB_ID,
       kind: TAB_ID,
       priority: 'extension',
-      title: () => 'Superagent',
+      title: () => t('tab.title'),
       guide: [{
         id: TAB_ID,
         order: 50,
-        title: () => 'Superagent',
-        description: () => 'Workspace facts, context handoff, and task orchestration',
+        title: () => t('tab.title'),
+        description: () => t('tab.guide.description'),
         icon: SuperagentIcon,
       }],
     }))
@@ -92,13 +97,13 @@ function registerPanel(
   }
   try {
     disposers.push(ctx.slots.inject('sidebar.right.pane.tab', () =>
-      ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, Body)))
+      ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, locale: LOCALE_NAMESPACE }, Body)))
   } catch (error) {
     console.warn('[dsh-superagent-workbench] 页签正文槽位注册失败：', error)
   }
   try {
     disposers.push(ctx.slots.inject('sidebar.right.pane.tab.title', () =>
-      ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: TAB_ID }, TabTitle)))
+      ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: TAB_ID, locale: LOCALE_NAMESPACE }, TabTitle)))
   } catch (error) {
     console.warn('[dsh-superagent-workbench] 页签标题槽位注册失败：', error)
   }
@@ -164,14 +169,21 @@ function registerAutoOpen(
  * @param ctx - client plugin context.
  */
 export function apply(ctx: ClientContext): void {
+  const locale = ctx.locale
+  if (locale !== undefined) {
+    const registerDictionaries = () => locale.register(LOCALE_NAMESPACE, messages)
+    if (typeof ctx.effect === 'function') ctx.effect(registerDictionaries, 'superagent-workbench: dictionaries')
+    else registerDictionaries()
+  }
+  const t = locale === undefined ? fallbackTranslator : locale.bind(LOCALE_NAMESPACE)
   const commands = ctx.remote?.commands
   const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
     runWorkspaceCommand(commands, sessionId, request)
-  const PanelBody = (props: { sessionId?: string }): ReactNode => (
-    <WorkspacePanel sessionId={props.sessionId} run={run} />
+  const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => (
+    <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} />
   )
   const register = (): (() => void) => {
-    const disposePanel = registerPanel(ctx, PanelBody)
+    const disposePanel = registerPanel(ctx, PanelBody, t)
     const disposeAutoOpen = registerAutoOpen(ctx, run)
     return () => {
       disposeAutoOpen()

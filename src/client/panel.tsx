@@ -8,14 +8,17 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { INIT_RANGES, initRangeDefinition, initRangeOptionLabel } from '../init-contract.js'
+import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
-import { readInitClaim, readInitSelect, readInitStatus, readWorkspaceList } from './api.js'
+import { WorkspaceClientError, readInitClaim, readInitSelect, readInitStatus, readWorkspaceList } from './api.js'
 import type { WorkspaceRequest, WorkspaceSummary } from './api.js'
+import { fallbackTranslator } from './messages.js'
+import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
   sessionId?: string
   run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>
+  t?: Translator
 }
 
 const labelPrimary = 'var(--dsw-alias-label-primary)'
@@ -45,8 +48,13 @@ const quietButton = {
   borderRadius: 4,
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+type PanelError = { key: string } | { text: string }
+
+function errorOf(error: unknown): PanelError {
+  if (error instanceof WorkspaceClientError && error.code !== undefined) {
+    return { key: `error.${error.code}` }
+  }
+  return { text: error instanceof Error ? error.message : String(error) }
 }
 
 /**
@@ -54,10 +62,11 @@ function messageOf(error: unknown): string {
  * @param props - session scope and the command runner supplied by the Client entry.
  * @returns the panel content.
  */
-export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNode {
+export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelProps): ReactNode {
+  const t = providedT ?? fallbackTranslator
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
   const [loaded, setLoaded] = useState(false)
-  const [error, setError] = useState<string | undefined>()
+  const [error, setError] = useState<PanelError | undefined>()
   const [busy, setBusy] = useState<string | undefined>()
   const [path, setPath] = useState('')
   const [title, setTitle] = useState('')
@@ -122,7 +131,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
         // Host composition without the init command must not break the panel.
       }
     } catch (caught) {
-      setError(messageOf(caught))
+      setError(errorOf(caught))
     } finally {
       setLoaded(true)
     }
@@ -140,7 +149,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
       setInitTarget(undefined)
       await refresh()
     } catch (caught) {
-      setError(messageOf(caught))
+      setError(errorOf(caught))
     } finally {
       setBusy(undefined)
     }
@@ -149,7 +158,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
   const submitNew = (action: 'create' | 'import'): void => {
     const target = path.trim()
     if (target === '') {
-      setError('Workspace path is required.')
+      setError({ key: 'error.workspacePathRequired' })
       return
     }
     const displayTitle = title.trim()
@@ -188,18 +197,18 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
       }
       openForm()
     } catch (caught) {
-      setError(messageOf(caught))
+      setError(errorOf(caught))
     }
   }
 
   const submitInit = async (): Promise<void> => {
     const root = initState?.workspace?.root
     if (sessionId === undefined || sessionId === '' || root === undefined) {
-      setError('Choose a Workspace before selecting an initialization range.')
+      setError({ key: 'error.chooseWorkspace' })
       return
     }
     if (selectedRange === undefined) {
-      setError('Choose an initialization range first; there is no default.')
+      setError({ key: 'error.chooseRange' })
       return
     }
     setBusy('init-select')
@@ -216,7 +225,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
       dismissForm()
       await refresh()
     } catch (caught) {
-      setError(messageOf(caught))
+      setError(errorOf(caught))
     } finally {
       setBusy(undefined)
     }
@@ -225,32 +234,40 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
   const init = initState?.found === true ? initState.init : undefined
   const initWorkspace = initState?.found === true ? initState.workspace : undefined
   const initialized = init?.range !== undefined
+  const rangeLabel = (range: InitRange): string => t(`range.${range}.label`)
+  const rangeDescription = (range: InitRange): string => t(`range.${range}.description`)
+  const rangeOptionLabel = (range: InitRange): string => t('range.option', { range, label: rangeLabel(range) })
+  const sourceLabel = (source: string | undefined): string => (
+    source === undefined || source === '' || source === REQUIREMENT_SOURCE_PENDING
+      ? t('common.pending')
+      : source
+  )
 
   return (
     <div style={{ padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
-      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>Superagent Workbench</div>
+      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
       <div style={{ color: labelSecondary, marginBottom: 12 }}>
-        Requirement Workspaces: identify, create, import, enter, and initialize.
+        {t('panel.subtitle')}
       </div>
 
       {sessionId === undefined || sessionId === ''
-        ? <div style={{ color: labelSecondary }}>Open a Session to manage Workspaces.</div>
+        ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
         : (
           <>
             <label style={{ display: 'block', marginBottom: 6 }}>
-              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>Workspace path</span>
+              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.pathLabel')}</span>
               <input
-                aria-label="Workspace path"
+                aria-label={t('workspace.pathLabel')}
                 value={path}
                 onChange={event => setPath(event.target.value)}
-                placeholder="Absolute path or a path relative to this Session"
+                placeholder={t('workspace.pathPlaceholder')}
                 style={inputStyle}
               />
             </label>
             <label style={{ display: 'block', marginBottom: 8 }}>
-              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>Workspace title (optional)</span>
+              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.titleLabel')}</span>
               <input
-                aria-label="Workspace title"
+                aria-label={t('workspace.titleAria')}
                 value={title}
                 onChange={event => setTitle(event.target.value)}
                 style={inputStyle}
@@ -263,7 +280,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                 onClick={() => submitNew('create')}
                 style={secondaryButton}
               >
-                {busy === 'create' ? 'Creating…' : 'Create'}
+                {busy === 'create' ? t('action.creating') : t('action.create')}
               </button>
               <button
                 type="button"
@@ -271,7 +288,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                 onClick={() => submitNew('import')}
                 style={secondaryButton}
               >
-                {busy === 'import' ? 'Importing…' : 'Import'}
+                {busy === 'import' ? t('action.importing') : t('action.import')}
               </button>
             </div>
           </>
@@ -279,7 +296,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
 
       {error === undefined ? null : (
         <div role="alert" style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
-          {error}
+          {'key' in error ? t(error.key) : error.text}
         </div>
       )}
 
@@ -290,27 +307,30 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
             data-init-section={initWorkspace.root}
             style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
           >
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>Initialization · {initWorkspace.title}</div>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('init.title', { title: initWorkspace.title })}</div>
             {initialized
               ? (
                 <div data-init-recent style={{ color: labelSecondary, fontSize: 12 }}>
                   <div>
-                    Recent initialization: Range {init?.range} — {init?.rangeLabel ?? (init?.range === undefined ? '' : initRangeDefinition(init.range).label)}
+                    {t('init.recent', {
+                      range: init?.range ?? '',
+                      label: init?.range === undefined ? '' : rangeLabel(init.range),
+                    })}
                   </div>
-                  <div>Selected at: {init?.selectedAt ?? 'unknown'}</div>
+                  <div>{t('init.selectedAt', { time: init?.selectedAt ?? t('common.unknown') })}</div>
                   {init?.range === 2
-                    ? <div>Requirement source: {init?.requirementSource ?? '待补'}</div>
+                    ? <div>{t('init.requirementSource', { source: sourceLabel(init?.requirementSource) })}</div>
                     : null}
                   {init?.pendingRecord
-                    ? <div>Not yet recorded in docs/notes/context.md.</div>
+                    ? <div>{t('init.pendingRecord')}</div>
                     : null}
                 </div>
               )
               : (
                 <div style={{ color: labelSecondary, fontSize: 12 }}>
                   {init?.pendingRecord
-                    ? 'No initialization range has been recorded in docs/notes/context.md yet.'
-                    : 'Not initialized yet.'}
+                    ? t('init.noRangeRecorded')
+                    : t('init.notInitialized')}
                 </div>
               )}
 
@@ -321,10 +341,16 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                   && (init.selection.requirementSource ?? '') !== (init.requirementSource ?? '')))
                 ? (
                   <div data-init-selection style={{ color: labelSecondary, fontSize: 12, marginTop: 4 }}>
-                    Latest selection: Range {init.selection.range} — {initRangeDefinition(init.selection.range).label}
                     {init.selection.range === 2
-                      ? ` · Requirement source: ${init.selection.requirementSource ?? '待补'}`
-                      : ''}
+                      ? t('init.latestSelectionWithSource', {
+                        range: init.selection.range,
+                        label: rangeLabel(init.selection.range),
+                        source: sourceLabel(init.selection.requirementSource),
+                      })
+                      : t('init.latestSelection', {
+                        range: init.selection.range,
+                        label: rangeLabel(init.selection.range),
+                      })}
                   </div>
                 )
                 : null}
@@ -352,7 +378,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                 >
                   <fieldset style={{ border: 'none', padding: 0, margin: '0 0 8px' }}>
                     <legend style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
-                      Initialization range (no default)
+                      {t('init.rangeLegend')}
                     </legend>
                     {INIT_RANGES.map(definition => (
                       <label
@@ -364,16 +390,16 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                           name="superagent-init-range"
                           value={definition.id}
                           checked={selectedRange === definition.id}
-                          aria-label={initRangeOptionLabel(definition.id)}
+                          aria-label={rangeOptionLabel(definition.id)}
                           onChange={() => {
                             setSelectedRange(definition.id)
                             if (definition.id !== 2) setRequirementSource('')
                           }}
                         />
                         <span>
-                          <span style={{ display: 'block' }}>{initRangeOptionLabel(definition.id)}</span>
+                          <span style={{ display: 'block' }}>{rangeOptionLabel(definition.id)}</span>
                           <span style={{ display: 'block', color: labelSecondary, fontSize: 11.5 }}>
-                            {definition.description}
+                            {rangeDescription(definition.id)}
                           </span>
                         </span>
                       </label>
@@ -384,13 +410,13 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                     ? (
                       <label style={{ display: 'block', marginBottom: 8 }}>
                         <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
-                          Requirement source (optional)
+                          {t('init.requirementSourceLabel')}
                         </span>
                         <input
-                          aria-label="Requirement source"
+                          aria-label={t('init.requirementSourceAria')}
                           value={requirementSource}
                           onChange={event => setRequirementSource(event.target.value)}
-                          placeholder="Leave blank to mark 待补"
+                          placeholder={t('init.requirementSourcePlaceholder')}
                           style={inputStyle}
                         />
                       </label>
@@ -403,25 +429,25 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                       disabled={selectedRange === undefined || busy !== undefined}
                       style={secondaryButton}
                     >
-                      {busy === 'init-select' ? 'Starting…' : 'Start initialization'}
+                      {busy === 'init-select' ? t('action.starting') : t('action.startInitialization')}
                     </button>
                     <button
                       type="button"
-                      aria-label="Skip initialization"
+                      aria-label={t('action.skipInitialization')}
                       disabled={busy !== undefined}
                       onClick={dismissForm}
                       style={quietButton}
                     >
-                      Skip
+                      {t('action.skip')}
                     </button>
                     <button
                       type="button"
-                      aria-label="Close initialization"
+                      aria-label={t('action.closeInitialization')}
                       disabled={busy !== undefined}
                       onClick={dismissForm}
                       style={quietButton}
                     >
-                      Close
+                      {t('action.close')}
                     </button>
                   </div>
                 </form>
@@ -430,12 +456,12 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
                 <div style={{ marginTop: 8 }}>
                   <button
                     type="button"
-                    aria-label={`${initialized ? 'Reinitialize' : 'Initialize'} ${initWorkspace.title}`}
+                    aria-label={t(initialized ? 'aria.reinitializeTitle' : 'aria.initializeTitle', { title: initWorkspace.title })}
                     disabled={busy !== undefined}
                     onClick={() => { void openInit(initWorkspace.root) }}
                     style={secondaryButton}
                   >
-                    {initialized ? 'Reinitialize' : 'Initialize'}
+                    {initialized ? t('action.reinitialize') : t('action.initialize')}
                   </button>
                 </div>
               )}
@@ -443,7 +469,7 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
         )}
 
       <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 6 }}>
-        {loaded ? `${workspaces.length} Workspace(s)` : 'Loading Workspaces…'}
+        {loaded ? t('workspace.count', { count: workspaces.length }) : t('workspace.loading')}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {workspaces.map((workspace) => {
@@ -459,59 +485,62 @@ export function WorkspacePanel({ sessionId, run }: WorkspacePanelProps): ReactNo
               <div style={{ fontWeight: 600 }}>{workspace.title}</div>
               <div style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>{workspace.root}</div>
               <div style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
-                {workspace.initEligible ? 'New · initialization eligible' : 'Existing'}
+                {workspace.initEligible ? t('workspace.newEligible') : t('workspace.existing')}
                 {' · '}
                 {workspace.mainSessionId === undefined
-                  ? 'No main Session'
+                  ? t('workspace.noMainSession')
                   : currentMain
-                    ? 'Main Session: current Session'
-                    : `Main Session: ${workspace.mainSessionId}`}
+                    ? t('workspace.mainSessionCurrent')
+                    : t('workspace.mainSession', { sessionId: workspace.mainSessionId })}
               </div>
               <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                 {otherMain
                   ? (
                     <button
                       type="button"
-                      aria-label={`Take over ${workspace.title}`}
+                      aria-label={t('aria.takeOver', { title: workspace.title })}
                       disabled={busy !== undefined}
                       onClick={() => enter(workspace, true)}
                       style={secondaryButton}
                     >
-                      Take over
+                      {t('action.takeOver')}
                     </button>
                   )
                   : (
                     <button
                       type="button"
-                      aria-label={`Enter ${workspace.title}`}
+                      aria-label={t('aria.enter', { title: workspace.title })}
                       disabled={busy !== undefined || sessionId === undefined}
                       onClick={() => enter(workspace, false)}
                       style={secondaryButton}
                     >
-                      Enter
+                      {t('action.enter')}
                     </button>
                   )}
                 {currentMain
                   ? (
                     <button
                       type="button"
-                      aria-label={`Release ${workspace.title}`}
+                      aria-label={t('aria.release', { title: workspace.title })}
                       disabled={busy !== undefined}
                       onClick={() => { void perform(`release:${workspace.root}`, { action: 'release', path: workspace.root }) }}
                       style={quietButton}
                     >
-                      Release
+                      {t('action.release')}
                     </button>
                   )
                   : null}
                 <button
                   type="button"
-                  aria-label={`${targetInitialized ? 'Reinitialize' : 'Initialize'} workspace ${workspace.title}`}
+                  aria-label={t(
+                    targetInitialized ? 'aria.reinitializeWorkspace' : 'aria.initializeWorkspace',
+                    { title: workspace.title },
+                  )}
                   disabled={busy !== undefined || sessionId === undefined}
                   onClick={() => { void openInit(workspace.root) }}
                   style={secondaryButton}
                 >
-                  {targetInitialized ? 'Reinitialize' : 'Initialize'}
+                  {targetInitialized ? t('action.reinitialize') : t('action.initialize')}
                 </button>
               </div>
             </div>

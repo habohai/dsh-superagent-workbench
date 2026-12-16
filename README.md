@@ -22,6 +22,7 @@
 - 识别并校验现有 Workbench 布局，只读导入，或创建最小布局并注册为 DSH 项目。
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
+- 面板、页签、初始化范围名称/描述和客户端错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）；Host 操作错误与工具/skill 描述仍为英文。
 
 ### 初始化（`workspace-init` skill）
 
