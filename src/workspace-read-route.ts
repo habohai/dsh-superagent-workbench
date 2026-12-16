@@ -1,0 +1,196 @@
+/**
+ * Read-only panel HTTP channel.
+ *
+ * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
+ * module registers one prefix route on it when present. The route accepts only
+ * `overview` and `init-status`, resolves the live Agent from the request's
+ * current Session id, and calls the same Workspace/Init operations the panel
+ * session command uses. It never creates an Agent, mutates Workspace state, or
+ * exposes a write action. When WebServer is absent the plugin still loads and
+ * the Client keeps its session-command fallback.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { InitOperations } from './init-operations.js'
+import {
+  WORKSPACE_PANEL_READ_PATH,
+  isWorkspacePanelReadAction,
+} from './panel-read-contract.js'
+import type { WorkspacePanelReadQuery } from './panel-read-contract.js'
+import { WorkspaceOperationError } from './workspace-operations.js'
+import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+
+/** Minimal WebServer face used here; the installed package remains the authority. */
+interface WorkspaceReadWebServer {
+  register(route: {
+    readonly kind: 'prefix'
+    readonly path: string
+    readonly resource: (request: Request, peer?: unknown) => Promise<Response>
+  }): () => void
+}
+
+const MAX_SESSION_ID_LENGTH = 1024
+const MAX_PATH_LENGTH = 4096
+
+function errorResponse(status: number, code: string, message: string): Response {
+  return new Response(JSON.stringify({ error: { code, message } }), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+function successResponse(value: unknown): Response {
+  return new Response(JSON.stringify(value), {
+    status: 200,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+function invalidRequest(message: string): WorkspaceOperationError {
+  return new WorkspaceOperationError('invalid-request', message)
+}
+
+function parseQuery(url: URL): WorkspacePanelReadQuery {
+  if (url.pathname !== WORKSPACE_PANEL_READ_PATH) {
+    throw invalidRequest('Unknown Superagent Workbench read route.')
+  }
+  const allowed = new Set(['sessionId', 'action', 'path'])
+  for (const key of new Set(url.searchParams.keys())) {
+    if (!allowed.has(key)) throw invalidRequest(`Unsupported read query field ${JSON.stringify(key)}.`)
+    if (url.searchParams.getAll(key).length > 1) {
+      throw invalidRequest(`Read query field ${JSON.stringify(key)} must appear at most once.`)
+    }
+  }
+  const sessionId = url.searchParams.get('sessionId')
+  if (sessionId === null || sessionId === '' || sessionId.length > MAX_SESSION_ID_LENGTH) {
+    throw invalidRequest('sessionId must be a non-empty string of at most 1024 characters.')
+  }
+  const action = url.searchParams.get('action')
+  if (!isWorkspacePanelReadAction(action)) {
+    throw invalidRequest(`Unsupported Workspace read action ${JSON.stringify(action)}.`)
+  }
+  const path = url.searchParams.get('path')
+  if (path !== null && (path === '' || path.length > MAX_PATH_LENGTH)) {
+    throw invalidRequest('path must be a non-empty string of at most 4096 characters.')
+  }
+  if (action === 'overview' && path !== null) {
+    throw invalidRequest('The overview read accepts no path.')
+  }
+  return {
+    sessionId,
+    action,
+    ...(path === null ? {} : { path }),
+  }
+}
+
+async function executeRead(
+  ctx: Context,
+  operations: WorkspaceOperations,
+  initOperations: InitOperations,
+  query: WorkspacePanelReadQuery,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const agent: Agent | undefined = ctx.agents.get(query.sessionId as Agent['id'])
+  if (agent === undefined) {
+    throw new WorkspaceOperationError(
+      'session-not-live',
+      `Session ${query.sessionId} is not live on the Host; it was not found and no Agent was created.`,
+    )
+  }
+  if (query.action === 'overview') {
+    const [listing, init] = await Promise.all([
+      operations.list(),
+      initOperations.status({ agent, signal }),
+    ])
+    return { workspaces: listing.workspaces, init }
+  }
+  return await initOperations.status({
+    agent,
+    signal,
+    ...(query.path === undefined ? {} : { path: query.path }),
+  })
+}
+
+function statusForCode(code: WorkspaceOperationErrorCode): number {
+  switch (code) {
+    case 'workspace-not-found':
+    case 'session-not-live':
+      return 404
+    case 'workspace-exists':
+      return 409
+    case 'worker-not-eligible':
+    case 'user-action-required':
+    case 'not-main-session':
+      return 403
+    default:
+      return 400
+  }
+}
+
+/**
+ * Answer one read-route request.
+ * @param ctx - Host context carrying the live Agent registry.
+ * @param operations - shared Workspace operations.
+ * @param initOperations - shared initialization operations.
+ * @param request - admitted Fetch request from WebServer.
+ * @returns JSON success or a stable typed error envelope.
+ */
+export async function handleWorkspaceReadRequest(
+  ctx: Context,
+  operations: WorkspaceOperations,
+  initOperations: InitOperations,
+  request: Request,
+): Promise<Response> {
+  try {
+    const query = parseQuery(new URL(request.url))
+    const value = await executeRead(ctx, operations, initOperations, query, request.signal)
+    return successResponse(value)
+  } catch (error) {
+    if (error instanceof WorkspaceOperationError) {
+      return errorResponse(statusForCode(error.code), error.code, error.message)
+    }
+    return errorResponse(
+      500,
+      'internal-error',
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+}
+
+/**
+ * Register the read-only prefix route when the optional WebServer is present.
+ * @param ctx - Host plugin context.
+ * @param operations - shared Workspace operations.
+ * @param initOperations - shared initialization operations.
+ */
+export function registerWorkspaceReadRoute(
+  ctx: Context,
+  operations: WorkspaceOperations,
+  initOperations: InitOperations,
+): void {
+  if (typeof ctx.inject !== 'function') return
+  // A child fiber waits for the optional service; a base-only Host leaves it
+  // inactive and the plugin's command path continues to work unchanged.
+  ctx.inject(['webServer'], (scope) => {
+    const webServer = (scope as unknown as { webServer?: WorkspaceReadWebServer }).webServer
+    if (webServer === undefined) return
+    const route = {
+      kind: 'prefix' as const,
+      path: WORKSPACE_PANEL_READ_PATH,
+      resource: (request: Request) => handleWorkspaceReadRequest(ctx, operations, initOperations, request),
+    }
+    if (typeof scope.effect === 'function') {
+      scope.effect(() => webServer.register(route), 'superagent-workbench: read-only panel route')
+    } else {
+      webServer.register(route)
+    }
+  })
+}

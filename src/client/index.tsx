@@ -7,12 +7,13 @@
  */
 
 import type { ReactNode } from 'react'
-import { runWorkspaceCommand } from './api.js'
+import { runWorkspaceRequest } from './api.js'
 import type { WorkspaceRequest } from './api.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
+import { createBrowserWorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, Translator } from './types.js'
 
 export { LOCALE_NAMESPACE, messages } from './messages.js'
@@ -178,8 +179,9 @@ export function apply(ctx: ClientContext): void {
   }
   const t = locale === undefined ? fallbackTranslator : locale.bind(LOCALE_NAMESPACE)
   const commands = ctx.remote?.commands
+  const readTransport = createBrowserWorkspaceReadTransport()
   const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
-    runWorkspaceCommand(commands, sessionId, request)
+    runWorkspaceRequest(commands, sessionId, request, readTransport)
   const overview = createWorkspaceOverviewStore(run)
   const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => (
     <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} overview={overview} />
