@@ -1,0 +1,192 @@
+# Superagent Workbench
+
+[中文](DETAIL.md) | English
+
+In DeepSeek Harness, turn a requirement into a Workspace that can be initialized, handed off, and orchestrated.
+
+It is a complete successor to `dsh-feature-workbench`, developed from scratch according to the official DSH plugin contract; it has no runtime dependency on the legacy plugin, and the plugin id, data directory, tool prefix, and right-sidebar tab are independent of each other.
+
+## What it solves
+
+| Problem | This plugin's approach |
+| --- | --- |
+| Building a new requirement's Workspace from scratch, filling in AGENTS/PRD/design | Four fixed initialization ranges; panel/tool/skill share the same Host operation |
+| Decisions scattered across chats; context lost at handoff | `docs/notes/context.md` durable ledger + ≤500-token context brief |
+| Once a requirement is split into tasks, execution state and scheduling basis are missing | Task ticket execution state, `Blocked by` ready frontier, concurrency limits |
+| Doing a large requirement all at once is risky | One temporary Worker per Task, an independent Task worktree, structured Report then main Session acceptance |
+| Execution needs human monitoring | Deterministic loop after explicit `/workspace-run`; stops only on failure/needs decision/needs authorization |
+| No one performs overall gatekeeping at the end | One overall review after all Tasks are done; wrap-up summary handed to the human |
+
+## Core model
+
+- **Workspace**: the requirement directory, holding repository worktrees, `AGENTS.md`, `WORKSPACE.md`, `docs/`, `.scratch/<feature>/`, and context records.
+- **main Session**: the primary session bound to a Workspace. It handles initialization, task breakdown, resource allocation, Task Packets, acceptance, and integration, and does not directly write implementation.
+- **Worker**: a one-off temporary subagent execution. It receives only the Task Packet and its assigned context and returns a structured Report; it has no long-lived identity or semantic memory.
+- **Human**: decides the final PR and merge; explicitly triggers `/workspace-run`; handles Workspace takeover or authorization changes.
+
+## Design principles
+
+Aim to accomplish more and more precise tasks with fewer tokens (token efficiency); the superagent workbench is a means, not the goal. Context, briefs, Task Packets, and Worker input carry only the necessary information; the design and acceptance of every new feature must pass this test.
+
+## Capabilities
+
+### Workspace entry and panel
+
+- Detects and validates an existing Workbench layout; explicit import is a read-only check and does not modify existing repositories or documents.
+- Creates a minimal Workspace layout and registers it as a DSH project; supports docs-only.
+- Main Session binding and explicit takeover: a Workspace has only one main Session at a time; a Session can own multiple Workspaces.
+- A Worker (a subagent-origin Session) can never become the main Session; Agent tools cannot take over on behalf of a human and can only prompt the user to act in the panel.
+- Workspaces created by the new plugin are marked as auto-initializable; imported/discovered existing Workspaces are marked as existing and are not auto-prompted.
+- A separate right-sidebar tab: create, import, enter, and release Workspaces, show initialization status, and provide a re-initialization entry; the panel only calls Host operations and does not read the filesystem.
+- Panel, tab, initialization range names/descriptions, Client errors, and panel Host operation errors follow the DSH global language (zh/en; other languages fall back to English); Host command errors keep the original English message: en shows the source text, zh shows a Chinese explanation.
+- Tool/parameter descriptions, skill descriptions, and command descriptions read the DSH settings' `locale.preference` at plugin load time to choose zh/en; switching language takes effect after a DSH restart. Skill body text, tool results/errors, and non-panel Host errors remain in English.
+- Panel mount/Session switch sends exactly one read-only `overview` command; the auto-open check and panel refresh share it; `init-claim` is no longer sent after promptShown.
+
+### Initialization (`workspace-init`)
+
+Four fixed ranges with no default value; the panel's fixed form, the `superagent_init` tool, and the `/workspace-init` skill share the same Host operation.
+
+| Range | Content |
+| --- | --- |
+| 1 | Five fixed human-answer slots (prototype, front-end/back-end test environments, account sources, conventions and prohibitions) + start command detection confirmation, completing `AGENTS.md` |
+| 2 | On top of range 1, draft `docs/prd.md` / `docs/design.md` only when missing, marking unknown items TBD |
+| 3 | Read existing repositories and documents only; write a dated status note that does not overwrite a same-named one |
+| 4 | No initialization; only record the chosen state |
+
+- Fixed questions are asked only by plugin tools during an Agent turn; the model cannot invent questions or default the range.
+- Only fill empty slots or slots that still contain TBD markers; existing values are not overwritten; deleting a slot marker is treated as human takeover.
+- Requirement sources for range 2 are taken only from the form/persisted state; empty values are marked TBD and are not generated or overwritten by the model.
+- Every completed range 1/2/3 appends an initialization Context record through the shared writer; range 4 writes no files and no records.
+- For a new Workspace, the prompt is shown automatically at most once: skip, close, and timeout all count as shown; afterward it can only be reopened manually.
+- Initialization state is stored in the plugin's own data and compared against the most recent initialization Context record; conflicts are reported, with workspace files as the source of truth.
+
+### Requirement Grill (`workspace-grill-with-docs`)
+
+- Optional, human-triggered only: before a spec, the human explicitly runs `/workspace-grill-with-docs`; it is not a mandatory gate, does not block `/implement-spec`, and neither the model nor a Worker can invoke it.
+- Runs in the main Session bound to the Workspace; if unbound, it stops and asks the user to enter from the panel. Handles one feature at a time: auto-locate when unique, list for human selection when multiple, ask for the feature name when none; at the end, create a missing `spec.md` skeleton (`Status: draft`, without changing an existing Status).
+- First reads `AGENTS.md`, `WORKSPACE.md`, `GLOSSARY.md`, `docs/prd.md`, `docs/design.md`, `docs/notes/context.md`, `docs/adr/*`; existing specs and tickets are read as needed; each document is read once, and questions cite sections instead of repeating the text; code facts are investigated by dispatching subagents as needed.
+- Reuses the global `grilling` and `domain-modeling` skills; if either is unavailable, the missing part follows the embedded compact fallback: a design tree, a per-round frontier, a recommended answer for each question, and ending only when the frontier is empty; terminology comes from `GLOSSARY.md`, and an ADR is proposed when necessary.
+- Human-directed questions are asked one at a time with a recommended answer; subagents concurrently handle only mutually independent questions, and their answers are facts or opinions—writes to Context can only be `agent-inferred` + `pending`, while a human's answer yields `human-confirmed`.
+- After each human confirmation round, immediately append the decision to "Decisions / Non-goals" in `spec.md`, and append conflicts confirmed in that round to "Impact on existing docs" (conflicting object, judgment, and suggested change); at the end, use `superagent_context` to record the execution-affecting `human-confirmed` decisions and suggest the next step; do not automatically change `docs/prd.md` / `docs/design.md`; GLOSSARY/ADR are updated immediately per domain-modeling.
+- Does not save the Q&A process and does not create `grill.md`; independent of initialization range 2, and does not change initialization, `/workspace-run`, or the legacy plugin; at the end, suggest the next step `/to-spec`, or `/to-tickets` after the spec is completed.
+
+### Context
+
+- `docs/notes/context.md` uses a human-readable, machine-parseable stable record format: stable id, date, source/author, source nature, status, impact scope, decision/question, open questions, supersession relationships, and links.
+- Authority rules: `confirmed` can only come from human confirmation; agent inference can only be pending or superseded; a human-confirmed record cannot be superseded by an agent-inferred record; history is append-only and never deleted.
+- Serialized + atomic writes avoid lost updates under concurrency; when an older Workspace already has the file, append or update only according to supersession rules, without overwriting unrelated text.
+- context brief: injected once into the bound main Session when entering/activating a Workspace, ≤500 tokens; includes repositories/current branches, key documents and full-index pointers, and at most the 5 most recent context records; excludes PR status, chat transcripts, and Worker content.
+- Injected only once per (Session, Workspace) and not repeated after a Host restart/recovery; injection does not wake the Session or change the working directory; a Worker never receives it.
+- `superagent_context_brief` can read on demand the brief generated by the same rules.
+
+### Task and Worker
+
+- Tasks reuse the tickets in `.scratch/<feature>/issues`; the triage `Status` is never changed; the plugin only adds `Execution` / `Worker` / `Reports` and an `## Executions` section.
+- Execution states: `pending / running / review / done / blocked / needs-decision / failed`; `review` and `done` are explicitly distinct; the `Worker` field points to the active Worker while running and is `none` when idle.
+- Older tickets lacking execution fields are treated as `pending`; `Blocked by` accepts ticket numbers, feature-qualified ids, or unique titles; unresolved/ambiguous blockers make a Task ineligible and are reported.
+- Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, one per repository, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD at creation time; no fetch/rebase/push.
+- Before creation, check that the requirement worktree is clean (including untracked files, excluding ignore rules); if not clean, refuse; do not stash/commit/reset.
+- Task Packet five-block validation: task contract, per-repo resources, human-confirmed facts only, permissions and tools, delivery contract; no persistent file is created—the Worker Session log is the actual input record.
+- Workers are spawned through the official subagent `spawn` as non-inherited, with cwd at the task root (Workspace root for read-only Tasks); the initial input contains only the Task Packet.
+- Worker tools/skills are determined by the Task Packet and restricted through the official `tools.restrict`/`guard`; plugin task/context/initialization/orchestration tools are disabled for Workers, `structured_output` is preserved; Workers cannot write tickets or Context.
+- Report: `done` must have non-empty verification evidence; non-`done` must state the reason and completed portion; an invalid or missing Report is marked failed, without faking success.
+- Worker `done` → the ticket enters `review`; other states map to the corresponding execution state; the Report is appended under `## Executions` without overwriting other ticket content.
+
+### Integration and cleanup
+
+- Integrates only Tasks whose execution state is `review`, whose latest Worker Report is `done`, and that have verification evidence.
+- Pre-merge checks: the requirement worktree is clean, the task branch/worktree still exists and belongs to that Task, and all changed paths remain within the scope allocated by the Task Packet; any failed check blocks the merge.
+- Uses a non-fast-forward merge commit to merge into the current branch of the requirement worktree; no rebase/cherry-pick/force overwrite/branch switching.
+- On conflict, abort the merge and keep the requirement worktree clean; multiple repositories are integrated per repo; on any failed step, stop and report integrated/unintegrated repositories; already integrated repositories are not rolled back, and the Task becomes `blocked`.
+- After successful integration and verification, the Task becomes `done` and clean task worktrees/branches are cleaned up; if there are uncommitted changes or cleanup fails, the scene is preserved.
+- `blocked` / `needs-decision` / `failed` are not automatically cleaned up; no per-ticket independent code review; no push, no PR creation, no merge to trunk.
+
+### `/workspace-run` orchestration
+
+- `workspace-run` is a human-invocable-only skill (model-invocable=false); it must be started with an explicit `/workspace-run` and handles one feature at a time; with multiple features, one must be selected first.
+- After the main Session submits a plan, the Host schedules deterministically: find the ready frontier in ticket-number order, default concurrency 3, constrained by `worker.maxConcurrent` and DSH subagent capacity; at most one active Worker per Task at a time.
+- Fixed order: read task graph/ready set → check requirement worktree → create task worktree → generate and validate Task Packet → start Worker → collect Report → main Session acceptance/integration → update ticket and Context record → next.
+- After a non-`done` Report, automatically redispatch at most once, and only when the main Session performs a **pre-authorized bounded repair**: only adding confirmed Context fact references and/or re-ensuring the existing Task worktree is allowed; it cannot change scope/acceptance/permissions/repositories/read-only flag/write boundaries; stop when no repair is available or new authorization is needed.
+- Stop conditions preserve the scene: a Task ultimately `blocked`/`needs-decision`/`failed`, a need to change scope/acceptance/permissions, no ready Tasks but unfinished work remaining, or inability to repair within existing authorization.
+- Each Task result appends one agent-inferred, pending Context record; no implementation is written, no PR is raised, no push, no merge to trunk.
+- run and recovery share a per-Workspace active lease: recovery and overlapping starts are rejected while a run is live.
+
+### Recovery
+
+`superagent_recover` handles Host restart or plugin reload:
+
+- Scans `running` tasks of this Workspace/feature and their Worker Session references; missing process state is never treated as success.
+- Reads the final structured Report of the Worker Session: if valid, append per Report rules and map the execution state (`done` → `review`); if invalid or missing, mark `failed`.
+- Idempotent: repeated entry does not append duplicate Reports, clean up, merge, or start Workers; already `done` Tasks are skipped.
+- Does not change triage `Status`, does not roll back already integrated merges, does not delete uncommitted content; preserves worktrees/branches, and writes conditions requiring human follow-up into the result and Context record.
+
+### Overall review and wrap-up
+
+`superagent_review` can only be recorded after all Tasks are `done` and integrated, and it is performed only once per completed Task set:
+
+- The main Session performs the review itself, or calls `auxiliary` to dispatch a read-only auxiliary reviewer through the official subagent runtime (no Task ticket, not a Worker, only read-only tools and `structured_output` allowed).
+- Reviews are written to disk according to workspace conventions: before a PR, `.scratch/<feature>/reviews/<agent>.md`; when a PR exists, `docs/pr/<n>/review-<agent>.md`; and a `review:` reference is appended to the `## Executions` of the last completed Task.
+- Findings must become new Tasks (using `findingTasks` if available) or be left for humans; never report pass while findings remain.
+- The wrap-up summary includes completed Tasks, open issues, preserved worktrees/branches, and human next steps; it does not automatically change implementation, create a PR, push, or merge to trunk.
+
+## Tools and skills
+
+| Name | Purpose |
+| --- | --- |
+| `superagent_workspace` | List, inspect, create, import, enter, and release Workspaces |
+| `superagent_init` | Query initialization state, execute after range selection (`execute`), range 3 reconnaissance (`recon`) |
+| `superagent_context` | Main Session appends records to `docs/notes/context.md` and marks supersession (disabled for Workers) |
+| `superagent_context_brief` | Read-only; retrieve on demand the context brief generated by the same rules (disabled for Workers) |
+| `superagent_task` | Read Tasks, ready frontier, change execution state, append Reports, integrate (`integrate`) |
+| `superagent_task_packet` | Validate and generate the five-block Task Packet (does not start a Worker) |
+| `superagent_worker` | Start a temporary Worker per the Task Packet, receive and write back its Report |
+| `superagent_run` | Start/query one deterministic `/workspace-run` loop |
+| `superagent_recover` | Recover interrupted tasks after Host restart/plugin reload |
+| `superagent_review` | Overall review state query, record, read-only auxiliary review |
+| `workspace-init` skill | Initialization flow; callable by both humans and the model |
+| `workspace-grill-with-docs` skill | Optional Requirement Grill before a spec; human-only |
+| `workspace-run` skill | Orchestration loop; human-only |
+
+All tools carry the `superagent_` prefix and are available only to the main Session; Workers are explicitly denied, or the tools are removed from the Worker's tool list.
+
+## Data and state
+
+- Plugin-owned state lives in `$DSH_HOME/data/dsh-superagent-workbench/` (Workspace binding and initialization state, run state, review state), written atomically with serialization + temp-file rename.
+- Documents, tickets, and `docs/notes/context.md` inside the Workspace are the shared source of truth; conflicts between plugin state and files are reported, with files taking precedence.
+- Does not read or migrate legacy plugin state; the two plugins can be installed at the same time, with no ownership coordination.
+
+## Permissions and security boundaries
+
+- Main Session binding is an ownership change: entering an already bound Workspace requires the human to explicitly take over in the panel; Agent tools can only return `user-action-required`.
+- Workers inherit the main Session's DSH permission/approval policy and cannot elevate privileges; the plugin does not claim OS-level isolation under `danger-full-access`.
+- Worker tools/skills are restricted by the Task Packet; `structured_output` must be preserved; Workers cannot write tickets or Context.
+- Before integration, validate the actual changed paths against the Task Packet's allocated scope; out-of-scope commits must not be integrated.
+- All external actions (PR, push, trunk merge, release) are not performed by the plugin.
+
+## Host configuration requirements
+
+A Worker itself sits at subagent delegation depth 1; if a Worker also needs auxiliary subagents, the Host profile must set `subagent.maxDepth` to at least 2 (DSH default is 1). In the profile's `cordis.patch.yml`:
+
+```yaml
+- id: subagent
+  config:
+    maxDepth: 2
+```
+
+The plugin obeys the Host's depth and capacity policy and never raises it on its own; without this setting a Worker can still execute normally, it just cannot spawn auxiliary subagents.
+
+`worker.maxConcurrent` (default 3, positive integer), `git.timeoutMs` (default 120000, minimum 5000), and `git.concurrency` (default 4, maximum 32) are validated by the plugin Config; invalid configuration fails at load time. The 500-token brief, 10-minute question wait, and at most one automatic replanning are fixed constraints and are not exposed as configuration.
+
+## Known limitations
+
+- Redispatch is awaited inside the scheduler's `handleSettled`: during a retry, other completed Tasks are not processed and empty slots are not filled (concurrency limits, duplication, and retry counts are still bounded).
+- DSH subagent capacity is sampled once at startup and then controlled by Host admission.
+- The Task Packet is validated twice: once in run and once at Worker dispatch.
+- The read-only auxiliary review reviewer has no shell/git and cannot run `git diff`; when a diff must be inspected, the main Session does the review itself.
+- Pre-PR review files are not automatically migrated to the PR directory; the human migrates them after creating the PR.
+- The run/recovery active lease is in-process state and does not span multiple Host processes; single-machine, single-process use is safe.
+- Integration only performs a local merge; PRs, pushes, and trunk merges are always decided by humans.
+- In Requirement Grill, when either the global `grilling` or `domain-modeling` is unavailable, the missing part uses the plugin's embedded compact fallback; keeping the fallback in sync with the global skills is left for later.
+- A measurable token-efficiency metric is not implemented yet; currently only design constraints apply (documents read once, input carries only necessary information, no Q&A saved, etc.).
+- Tool/skill description language is determined at plugin load time; switching the DSH language requires a DSH restart; Host descriptions only recognize the DSH-saved `locale.preference` and fall back to English when unset; skill body text, tool results/errors, and non-panel Host errors remain in English.
+- The panel's single `overview` read on attach still goes through the `superagent-workspace` Session command; DSH 0.3.0-rc.2 has no silent/hidden command, so it appears in the Session timeline (known limitation).

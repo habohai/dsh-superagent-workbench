@@ -1,5 +1,7 @@
 # Superagent 工作台
 
+[English](DETAIL.en.md) | 中文
+
 在 DeepSeek Harness 里，把一个需求做成可初始化、可交接、可编排的工作区。
 
 它是 `dsh-feature-workbench` 的完整继任者，按官方 DSH 插件契约从零开发；不在运行时依赖旧插件，插件 id、数据目录、工具前缀和右侧栏页签互相独立。
