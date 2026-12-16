@@ -41,6 +41,21 @@ test('the official profile bundle patch loads the plugin and its validated confi
   const runSkillDetail = await host.ctx.skills.get('workspace-run')
   assert.match(runSkillDetail.content, /superagent_review/, 'the run skill tells the main Session to close out with the overall review')
 
+  const grillSkill = skills.find(skill => skill.name === 'workspace-grill-with-docs')
+  assert.ok(grillSkill, 'the plugin registers the workspace-grill-with-docs skill')
+  assert.equal(grillSkill.provider, 'dsh-superagent-workbench')
+  assert.equal(grillSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-grill-with-docs')
+  assert.equal(grillSkill.invocation.userInvocable, true, 'the human can invoke /workspace-grill-with-docs')
+  const grillSkillDetail = await host.ctx.skills.get('workspace-grill-with-docs')
+  assert.ok(grillSkillDetail.content.trim().length > 0, 'the grill skill has content')
+  assert.match(grillSkillDetail.content, /grilling/, 'the grill skill points at the global grilling skill')
+  assert.match(grillSkillDetail.content, /domain-modeling/, 'the grill skill points at the global domain-modeling skill')
+  assert.match(grillSkillDetail.content, /fallback/i, 'the grill skill carries an embedded fallback')
+  assert.match(grillSkillDetail.content, /superagent_context/, 'the grill skill writes Context records with the plugin tool')
+  assert.match(grillSkillDetail.content, /human-confirmed/)
+  assert.match(grillSkillDetail.content, /决策 \/ 非目标/)
+  assert.match(grillSkillDetail.content, /对既有文档的影响/)
+
   const handle = await host.ctx.agents.create({
     sessionId: 'bundle-command-agent',
     agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },

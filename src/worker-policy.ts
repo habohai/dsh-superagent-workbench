@@ -16,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
 
 /** Plugin skill ids that must never be available to Workers. */
-export const PLUGIN_SKILL_IDS = ['workspace-init', 'workspace-run'] as const
+export const PLUGIN_SKILL_IDS = ['workspace-init', 'workspace-run', 'workspace-grill-with-docs'] as const
 
 /**
  * Tools a read-only auxiliary reviewer may call. The reviewer has no Task
