@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
+import { encodeWorkspaceCommandError } from '../src/workspace-error-contract.js'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
@@ -105,6 +106,13 @@ function commandSuccess(value: unknown): RemoteResult<CommandExecution> {
   }
 }
 
+function commandError(text: string): RemoteResult<CommandExecution> {
+  return {
+    ok: true,
+    value: { commandId: 'cmd-test', result: { kind: 'error', text } },
+  }
+}
+
 function translator(dictionary: Record<string, string>) {
   return (key: string, params?: Record<string, string | number>): string => {
     const template = dictionary[key] ?? key
@@ -127,7 +135,11 @@ function initWorkspace(workspace: WorkspaceRecord): InitWorkspace {
   }
 }
 
-function createInitHarness(initialWorkspaces: WorkspaceRecord[], initialStatuses: Record<string, InitStatus>) {
+function createInitHarness(
+  initialWorkspaces: WorkspaceRecord[],
+  initialStatuses: Record<string, InitStatus>,
+  options: { error?: { action: string; text: string } } = {},
+) {
   const requests: PanelRequest[] = []
   const workspaces = initialWorkspaces.map(workspace => ({ ...workspace }))
   const statuses: Record<string, InitStatus> = {}
@@ -151,6 +163,9 @@ function createInitHarness(initialWorkspaces: WorkspaceRecord[], initialStatuses
     requests.push({ agentId, line, attachments: [...attachments] })
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
+    if (options.error !== undefined && options.error.action === request.action) {
+      return commandError(options.error.text)
+    }
     if (request.action === 'list') return commandSuccess({ workspaces })
     if (request.action === 'init-status') {
       const workspace = find(request.path, agentId)
@@ -589,5 +604,39 @@ test('the panel follows the Chinese locale through the slot translator', async (
     assert.ok(buttonByLabel(container, '关闭初始化'))
     await click(buttonByText(container, '创建'))
     assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /Workspace 路径不能为空。/)
+  }, { locale: 'zh' })
+})
+
+test('the panel localizes a Host operation error in Chinese and keeps the Host text in English', async () => {
+  const message = 'Workspace is already known to this plugin: /w/duplicate'
+  const text = encodeWorkspaceCommandError('workspace-exists', message)
+  const harnessZh = createInitHarness([], {}, { error: { action: 'list', text } })
+  await withPanel(harnessZh, async (container) => {
+    assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /该 Workspace 已存在。/)
+  }, { locale: 'zh' })
+  const harnessEn = createInitHarness([], {}, { error: { action: 'list', text } })
+  await withPanel(harnessEn, async (container) => {
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
+    assert.ok(alert.includes(message), `expected the original Host message, got ${alert}`)
+  }, { locale: 'en' })
+})
+
+test('the panel keeps an unstructured Host error text as-is', async () => {
+  const harness = createInitHarness([], {}, {
+    error: { action: 'list', text: 'Host is temporarily unavailable.' },
+  })
+  await withPanel(harness, async (container) => {
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
+    assert.ok(alert.includes('Host is temporarily unavailable.'), `expected raw Host text, got ${alert}`)
+  }, { locale: 'zh' })
+})
+
+test('the panel falls back to the message for an unknown Host error code', async () => {
+  const message = 'A future Host error.'
+  const text = JSON.stringify({ error: { code: 'future-code', message } })
+  const harness = createInitHarness([], {}, { error: { action: 'list', text } })
+  await withPanel(harness, async (container) => {
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
+    assert.equal(alert, message)
   }, { locale: 'zh' })
 })

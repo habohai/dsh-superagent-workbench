@@ -7,10 +7,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import { localizeHostText } from './host-i18n.js'
 import { isInitRange } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -211,7 +213,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: 'Inspect, create, import, enter, or release Superagent Workspaces',
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, or release Superagent Workspaces'),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {
@@ -219,7 +221,12 @@ export function registerWorkspaceCommand(
         const value = await executeRequest(operations, initOperations, invocation.agent, request, invocation.signal)
         return { kind: 'success', text: JSON.stringify(value) }
       } catch (error) {
-        return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+        return {
+          kind: 'error',
+          text: error instanceof WorkspaceOperationError
+            ? encodeWorkspaceCommandError(error.code, error.message)
+            : error instanceof Error ? error.message : String(error),
+        }
       }
     },
   })

@@ -8,6 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { RunRecoveryOperations } from './run-recovery-operations.js'
 
@@ -69,7 +70,7 @@ const RECOVERY_RESULT_SCHEMA = {
  * @param operations - recovery operations bound to the real Host.
  */
 export function registerRunRecoveryTools(ctx: Context, operations: RunRecoveryOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: RUN_RECOVERY_TOOL_NAME,
     description: 'Recover interrupted Superagent running Tasks after a Host restart or plugin reload. '
       + 'Scans the bound Workspace feature for Tasks whose persisted execution is running with a Worker Session reference, '

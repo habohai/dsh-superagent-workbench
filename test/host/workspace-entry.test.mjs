@@ -375,6 +375,9 @@ test('the panel session command and Agent tool share the same Host operations an
   )
   assert.equal(badJson?.result.kind, 'error')
   assert.match(badJson.result.text, /JSON/i)
+  const badJsonEnvelope = JSON.parse(badJson.result.text)
+  assert.equal(badJsonEnvelope.error.code, 'invalid-request')
+  assert.match(badJsonEnvelope.error.message, /JSON/i)
   const spoofed = await callPanel(ctx, sessionA, {
     action: 'enter',
     path: importedPath,

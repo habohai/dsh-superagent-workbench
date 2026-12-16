@@ -7,6 +7,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type { TaskListResult, TaskOperations, TaskReadinessResult, TaskView } from './task-operations.js'
 import type { TaskIntegrationOperations } from './task-integration-operations.js'
@@ -237,7 +238,7 @@ export function registerTaskTools(
   worktrees: TaskWorktreeOperations,
   integration: TaskIntegrationOperations,
 ): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
     description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
     parameters: {

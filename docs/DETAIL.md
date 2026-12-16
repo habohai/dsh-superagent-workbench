@@ -36,7 +36,8 @@
 - Worker（subagent-origin Session）永远不能成为主会话；Agent 工具不能替人接管，只能提示用户到面板操作。
 - 新插件创建的 Workspace 标记为可自动初始化；导入/发现的既有 Workspace 标记为既有，不自动提示。
 - 独立右侧栏页签：创建、导入、进入、释放 Workspace，展示初始化状态并提供重新初始化入口；面板只调用 Host 操作，不读文件系统。
-- 面板、页签、初始化范围名称/描述和客户端错误跟随 DSH 全局语言（zh/en；其他语言回退英文）；Host 操作错误与工具/skill 描述尚未本地化。
+- 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（zh/en；其他语言回退英文）；Host 命令错误保留原始英文 message，en 显示原文、zh 显示中文说明。
+- 工具/参数 description、skill description 和命令 description 在插件加载时读取 DSH settings 的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 
 ### 初始化（`workspace-init`）
 
@@ -184,4 +185,4 @@ Worker 本身位于 delegation depth 1；若 Worker 还需要辅助 subagent，H
 - 集成只做本地 merge；PR、推送与主干合并始终由人决定。
 - 需求 Grill 在全局 `grilling` / `domain-modeling` 任一不可用时，缺失部分使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
 - 可衡量的 token 有效比指标尚未实现，当前只靠设计约束（文档只读一次、输入只带必要信息、不保存问答等）。
-- Host 操作错误文本、工具与 skill 描述仍为英文；当前仅客户端面板支持中文（zh/en）。
+- 工具/skill 描述的语言在插件加载时确定，切换 DSH 语言后需重启 DSH；Host 描述只认 DSH 已保存的 `locale.preference`，未保存时回退英文；skill 正文、工具结果/错误与非面板 Host 错误仍为英文。

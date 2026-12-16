@@ -6,6 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import type { TaskPacketOperations } from './task-packet-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -284,7 +285,7 @@ export const TASK_PACKET_INPUT_PARAMETERS = {
  * @param operations - shared Task Packet operations.
  */
 export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: TASK_PACKET_TOOL_NAME,
     description: 'Validate and build a transient Task Packet for a Superagent Task. The five fixed blocks are task contract, per-repository resources, confirmed human-origin context facts, permissions/tools, and the Report delivery contract. Only the main Session bound to the Workspace may call this tool; Worker/subagent and non-main Sessions are rejected. A Task Packet is not persisted: the Worker Session log is the actual input record. This tool never creates task worktrees, expands resources, changes task state, or starts a Worker.',
     parameters: TASK_PACKET_INPUT_PARAMETERS,

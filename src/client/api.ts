@@ -13,6 +13,8 @@ import type {
   InitSelectResult,
   InitStatusResult,
 } from '../init-contract.js'
+import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
+import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -64,7 +66,11 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedSelect'
 
 export class WorkspaceClientError extends Error {
-  constructor(message: string, readonly code?: WorkspaceClientErrorCode) {
+  constructor(
+    message: string,
+    readonly code?: WorkspaceClientErrorCode,
+    readonly hostCode?: WorkspaceOperationErrorCode,
+  ) {
     super(message)
     this.name = 'WorkspaceClientError'
   }
@@ -100,6 +106,10 @@ export async function runWorkspaceCommand(
     throw new WorkspaceClientError('The Superagent Workbench Host command is not registered.', 'commandNotRegistered')
   }
   if (result.value.result.kind === 'error') {
+    const hostError = decodeWorkspaceCommandError(result.value.result.text)
+    if (hostError !== undefined) {
+      throw new WorkspaceClientError(hostError.message, undefined, hostError.code)
+    }
     throw new WorkspaceClientError(result.value.result.text)
   }
   const text = result.value.result.text ?? ''

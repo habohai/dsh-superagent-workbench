@@ -6,6 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import { TASK_PACKET_INPUT_PARAMETERS } from './task-packet-tools.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceRunOperations } from './workspace-run-operations.js'
@@ -123,7 +124,7 @@ const RUN_RESULT_SCHEMA = {
  * @param operations - shared run operations.
  */
 export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRunOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: WORKSPACE_RUN_TOOL_NAME,
     description: 'Start or inspect one deterministic /workspace-run loop for a single Superagent feature. '
       + 'Starting requires a real human /workspace-run invocation in the calling main Session log; the invocation is consumed once. '
