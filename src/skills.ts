@@ -32,24 +32,40 @@ const GRILL_DESCRIPTION = 'Optional requirement grill before a spec, run only af
   + 'Grill one feature with the human, reusing the global grilling and domain-modeling skills when available or an embedded fallback, '
   + 'write confirmed decisions into spec.md, and record execution-affecting decisions as human-confirmed Context records.'
 
-/**
- * Register the packaged `workspace-init` skill for the plugin's lifetime.
- * @param ctx - real DSH Host context carrying the skill registry.
- */
-export function registerWorkspaceInitSkill(ctx: Context): void {
-  const path = fileURLToPath(new URL('../assets/skills/workspace-init.md', import.meta.url))
+interface WorkspaceSkillRegistration {
+  readonly name: string
+  readonly description: string
+  readonly assetFile: string
+  readonly modelInvocable: boolean
+}
+
+function registerWorkspaceSkill(ctx: Context, registration: WorkspaceSkillRegistration): void {
+  const path = fileURLToPath(new URL(`../assets/skills/${registration.assetFile}`, import.meta.url))
   ctx.skills.register({
-    name: WORKSPACE_INIT_SKILL_NAME,
-    description: DESCRIPTION,
+    name: registration.name,
+    description: registration.description,
     source: 'runtime',
     provider: 'dsh-superagent-workbench',
     path,
     resourceBase: { kind: 'directory', path: dirname(path) },
     content: readFileSync(path, 'utf8').trimEnd(),
     invocation: {
-      modelInvocable: true,
+      modelInvocable: registration.modelInvocable,
       userInvocable: true,
     },
+  })
+}
+
+/**
+ * Register the packaged `workspace-init` skill for the plugin's lifetime.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceInitSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_INIT_SKILL_NAME,
+    description: DESCRIPTION,
+    assetFile: 'workspace-init.md',
+    modelInvocable: true,
   })
 }
 
@@ -60,19 +76,11 @@ export function registerWorkspaceInitSkill(ctx: Context): void {
  * @param ctx - real DSH Host context carrying the skill registry.
  */
 export function registerWorkspaceRunSkill(ctx: Context): void {
-  const path = fileURLToPath(new URL('../assets/skills/workspace-run.md', import.meta.url))
-  ctx.skills.register({
+  registerWorkspaceSkill(ctx, {
     name: WORKSPACE_RUN_SKILL_NAME,
     description: RUN_DESCRIPTION,
-    source: 'runtime',
-    provider: 'dsh-superagent-workbench',
-    path,
-    resourceBase: { kind: 'directory', path: dirname(path) },
-    content: readFileSync(path, 'utf8').trimEnd(),
-    invocation: {
-      modelInvocable: false,
-      userInvocable: true,
-    },
+    assetFile: 'workspace-run.md',
+    modelInvocable: false,
   })
 }
 
@@ -83,18 +91,10 @@ export function registerWorkspaceRunSkill(ctx: Context): void {
  * @param ctx - real DSH Host context carrying the skill registry.
  */
 export function registerWorkspaceGrillWithDocsSkill(ctx: Context): void {
-  const path = fileURLToPath(new URL('../assets/skills/workspace-grill-with-docs.md', import.meta.url))
-  ctx.skills.register({
+  registerWorkspaceSkill(ctx, {
     name: WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
     description: GRILL_DESCRIPTION,
-    source: 'runtime',
-    provider: 'dsh-superagent-workbench',
-    path,
-    resourceBase: { kind: 'directory', path: dirname(path) },
-    content: readFileSync(path, 'utf8').trimEnd(),
-    invocation: {
-      modelInvocable: false,
-      userInvocable: true,
-    },
+    assetFile: 'workspace-grill-with-docs.md',
+    modelInvocable: false,
   })
 }

@@ -13,7 +13,7 @@
 
 ## 设计原则
 
-追求用更少的 token 完成更多、更精准的任务（token 有效比）。superagent 工作台是手段，不是目标；上下文、brief、Task Packet、Worker 输入只带必要信息，新能力的设计与验收都要过这一条。
+追求用更少的 token 完成更多、更精准的任务（token 有效比）；superagent 工作台是实现手段，不是目标。上下文、brief、Task Packet、Worker 输入只带必要信息，新功能的设计和验收都要过这一条。
 
 ## 功能
 
@@ -44,8 +44,8 @@
 
 - 运行在绑定 Workspace 的主会话；一次只处理一个 feature（唯一自动定位、多个让人选、没有就问），未绑定则停止并提示从面板进入。
 - 先读工作区文档（`AGENTS.md`、`WORKSPACE.md`、`GLOSSARY.md`、`docs/prd.md`、`docs/design.md`、`docs/notes/context.md`、`docs/adr/*`）；文档只读一次，提问引用章节而不复述原文。
-- 复用全局 `grilling` 与 `domain-modeling`，未安装时用插件内嵌的精简 fallback；对人一次只问一个问题并给推荐答案，subagent 只并发查互不依赖的问题且其回答不算人的确认。
-- 每轮确认的决定立刻追加到 `spec.md` 的「决策 / 非目标」；结束时写「对既有文档的影响」和影响执行的 `human-confirmed` Context records。与 PRD/design 的冲突只记录判断与修改建议，不自动修改。
+- 复用全局 `grilling` 与 `domain-modeling`；任一不可用时，缺失部分用插件内嵌的精简 fallback；对人一次只问一个问题并给推荐答案，subagent 只并发查互不依赖的问题且其回答不算人的确认。
+- 每轮确认的决定立刻追加到 `spec.md` 的「决策 / 非目标」，冲突随轮次追加到「对既有文档的影响」（写清冲突对象、判断与修改建议，不自动修改 PRD/design）；结束时写影响执行的 `human-confirmed` Context records 并提示下一步。
 - 不保存问答过程，不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件。
 
 ### 上下文

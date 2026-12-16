@@ -24,7 +24,7 @@
 
 ## 设计原则
 
-追求用更少的 token 完成更多、更精准的任务（token 有效比）；superagent 工作台是手段，不是目标。上下文、brief、Task Packet、Worker 输入只带必要信息，新能力的设计与验收都要过这一条。
+追求用更少的 token 完成更多、更精准的任务（token 有效比）；superagent 工作台是实现手段，不是目标。上下文、brief、Task Packet、Worker 输入只带必要信息，新功能的设计和验收都要过这一条。
 
 ## 能力
 
@@ -60,9 +60,9 @@
 - 可选、仅人触发：spec 前由人显式 `/workspace-grill-with-docs` 启动；不做强制闸门，不拦 `/implement-spec`，模型与 Worker 都不能调用。
 - 运行在绑定 Workspace 的主会话；未绑定即停止并提示从面板进入。一次只处理一个 feature：唯一自动定位、多个列出供人选择、没有就问 feature 名；结束时创建缺失的 `spec.md` 骨架（`Status: draft`，不改已有 Status）。
 - 先读 `AGENTS.md`、`WORKSPACE.md`、`GLOSSARY.md`、`docs/prd.md`、`docs/design.md`、`docs/notes/context.md`、`docs/adr/*`，已有 spec 与票按需读；文档只读一次，提问引用章节不复述原文；代码事实按需派 subagent 查。
-- 复用全局 `grilling` 与 `domain-modeling`；不可用时按内嵌精简 fallback 执行：设计树、逐轮 frontier、每题附推荐答案、frontier 为空才结束；术语看 `GLOSSARY.md`，必要时提议 ADR。
+- 复用全局 `grilling` 与 `domain-modeling`；任一不可用时，缺失部分按内嵌精简 fallback 执行：设计树、逐轮 frontier、每题附推荐答案、frontier 为空才结束；术语看 `GLOSSARY.md`，必要时提议 ADR。
 - 人对人的问题一次一个并给推荐答案；subagent 只并发互不依赖的问题，回答只是事实或意见，写入 Context 只能是 `agent-inferred` + `pending`，人的回答才是 `human-confirmed`。
-- 每轮人确认后立即把决定追加到 `spec.md` 的「决策 / 非目标」；结束时写「对既有文档的影响」（冲突对象、判断与修改建议），并通过 `superagent_context` 记录影响执行的 `human-confirmed` 决定；不自动改 `docs/prd.md` / `docs/design.md`，GLOSSARY/ADR 按 domain-modeling 即时更新。
+- 每轮人确认后立即把决定追加到 `spec.md` 的「决策 / 非目标」，并把当轮确认的冲突追加到「对既有文档的影响」（冲突对象、判断与修改建议）；结束时通过 `superagent_context` 记录影响执行的 `human-confirmed` 决定并提示下一步；不自动改 `docs/prd.md` / `docs/design.md`，GLOSSARY/ADR 按 domain-modeling 即时更新。
 - 不保存问答过程、不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件；结束时提示下一步 `/to-spec` 或补全 spec 后 `/to-tickets`。
 
 ### 上下文
@@ -181,5 +181,5 @@ Worker 本身位于 delegation depth 1；若 Worker 还需要辅助 subagent，H
 - 预 PR 的 review 文件不自动迁移到 PR 目录，由人在建 PR 后迁移。
 - run/recovery 的活动租约是进程内状态，不跨多个 Host 进程；单机单进程使用是安全的。
 - 集成只做本地 merge；PR、推送与主干合并始终由人决定。
-- 需求 Grill 在未安装全局 `grilling` / `domain-modeling` 时使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
+- 需求 Grill 在全局 `grilling` / `domain-modeling` 任一不可用时，缺失部分使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
 - 可衡量的 token 有效比指标尚未实现，当前只靠设计约束（文档只读一次、输入只带必要信息、不保存问答等）。
