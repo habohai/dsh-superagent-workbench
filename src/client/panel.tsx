@@ -10,14 +10,16 @@ import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
-import { WorkspaceClientError, readInitClaim, readInitSelect, readInitStatus, readWorkspaceList } from './api.js'
+import { WorkspaceClientError, readInitClaim, readInitSelect, readInitStatus } from './api.js'
 import type { WorkspaceRequest, WorkspaceSummary } from './api.js'
 import { fallbackTranslator } from './messages.js'
+import type { WorkspaceOverviewStore } from './overview.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
   sessionId?: string
   run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>
+  overview: WorkspaceOverviewStore
   t?: Translator
 }
 
@@ -65,10 +67,10 @@ function errorOf(error: unknown): PanelError {
 
 /**
  * Render the Workspace entry and initialization panel.
- * @param props - session scope and the command runner supplied by the Client entry.
+ * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
  */
-export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelProps): ReactNode {
+export function WorkspacePanel({ sessionId, run, overview, t: providedT }: WorkspacePanelProps): ReactNode {
   const t = providedT ?? fallbackTranslator
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -97,29 +99,36 @@ export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelP
     resetForm()
   }, [resetForm])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     if (sessionId === undefined || sessionId === '') {
       setLoaded(true)
       return
     }
     try {
-      const result = await run(sessionId, { action: 'list' })
-      const listed = readWorkspaceList(result)
-      setWorkspaces(listed)
+      const value = await overview.load(sessionId, force)
+      setWorkspaces(value.workspaces)
       setError(undefined)
-      const active = listed.find(workspace => workspace.mainSessionId === sessionId)
-      const target = initTarget !== undefined && listed.some(workspace => workspace.root === initTarget)
+      const active = value.workspaces.find(workspace => workspace.mainSessionId === sessionId)
+      const target = initTarget !== undefined && value.workspaces.some(workspace => workspace.root === initTarget)
         ? initTarget
         : active?.root
       if (target === undefined) {
         setInitState(undefined)
         return
       }
-      try {
-        const statusValue = await run(sessionId, { action: 'init-status', path: target })
-        const status = readInitStatus(statusValue)
-        setInitState(status)
-        if (initTarget === undefined && status.found && status.init?.autoPrompt === true) {
+      let status = value.init
+      if (target !== active?.root) {
+        try {
+          status = readInitStatus(await run(sessionId, { action: 'init-status', path: target }))
+        } catch {
+          // Initialization UI is optional for the manual Workspace entry flow.
+          setInitState(undefined)
+          return
+        }
+      }
+      setInitState(status)
+      if (initTarget === undefined && status.found && status.init?.autoPrompt === true) {
+        try {
           const claimValue = await run(sessionId, { action: 'init-claim', path: target })
           const claim = readInitClaim(claimValue)
           if (claim.init !== undefined) {
@@ -131,17 +140,18 @@ export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelP
             })
           }
           if (claim.claimed) openForm()
+        } catch {
+          // A failed claim leaves the list usable; the next read rechecks.
+        } finally {
+          overview.invalidate(sessionId)
         }
-      } catch {
-        // Initialization UI is optional for the Workspace entry flow; an older
-        // Host composition without the init command must not break the panel.
       }
     } catch (caught) {
       setError(errorOf(caught))
     } finally {
       setLoaded(true)
     }
-  }, [initTarget, openForm, run, sessionId])
+  }, [initTarget, openForm, overview, run, sessionId])
 
   useEffect(() => {
     void refresh()
@@ -153,7 +163,7 @@ export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelP
     try {
       await run(sessionId, request)
       setInitTarget(undefined)
-      await refresh()
+      await refresh(true)
     } catch (caught) {
       setError(errorOf(caught))
     } finally {
@@ -191,15 +201,21 @@ export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelP
       const statusValue = await run(sessionId, { action: 'init-status', path: root })
       const status = readInitStatus(statusValue)
       setInitState(status)
-      const claimValue = await run(sessionId, { action: 'init-claim', path: root })
-      const claim = readInitClaim(claimValue)
-      if (claim.init !== undefined) {
-        const workspaceInfo = claim.workspace ?? status.workspace
-        setInitState({
-          found: claim.found,
-          ...(workspaceInfo === undefined ? {} : { workspace: workspaceInfo }),
-          init: claim.init,
-        })
+      if (status.found && status.init?.promptShown !== true) {
+        try {
+          const claimValue = await run(sessionId, { action: 'init-claim', path: root })
+          const claim = readInitClaim(claimValue)
+          if (claim.init !== undefined) {
+            const workspaceInfo = claim.workspace ?? status.workspace
+            setInitState({
+              found: claim.found,
+              ...(workspaceInfo === undefined ? {} : { workspace: workspaceInfo }),
+              init: claim.init,
+            })
+          }
+        } finally {
+          overview.invalidate(sessionId)
+        }
       }
       openForm()
     } catch (caught) {
@@ -229,7 +245,7 @@ export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelP
       })
       readInitSelect(result)
       dismissForm()
-      await refresh()
+      await refresh(true)
     } catch (caught) {
       setError(errorOf(caught))
     } finally {

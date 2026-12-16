@@ -94,6 +94,9 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
     if (request.action === 'list') return commandSuccess({ workspaces })
+    if (request.action === 'overview') {
+      return commandSuccess({ workspaces, init: { found: false } })
+    }
     if (request.action === 'create') {
       if (request.path === '/w/fail-command') return commandFailure('command failed')
       if (request.path === '/w/fail-transport') {
