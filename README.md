@@ -98,6 +98,8 @@ pnpm check
 
 `pnpm check` 包含类型检查、Client 构建、单元/Client 测试，以及在真实 DSH 运行时中运行的 Host 契约测试；后者需要当前 DSH 环境提供的 `DSH_NODE_EXECUTABLE`。本插件不需要 Python 或 uv。
 
+`main` 是保护分支：任何改动（包括文档）都从 `feat/*` 或 `fix/*` 分支提交 PR 合并，不要直接 push 到 `main`。
+
 ## 需求文档
 
 需求、spec 与决策记录存放在本插件的需求 Workspace 中，不放在本仓库。

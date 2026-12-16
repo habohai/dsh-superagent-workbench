@@ -2,12 +2,167 @@
 
 在 DeepSeek Harness 里，把一个需求做成可初始化、可交接、可编排的工作区。
 
-- **Workspace**：需求目录持有仓库 Worktree、文档和上下文记录；面板提供固定的初始化入口。
-- **Context**：初始化写首条上下文记录；主会话进入 Workspace 时得到一份有预算的 context brief，而不是整份聊天记录。
-- **Task / Worker**：Task 复用 `.scratch/<feature>/issues` 的票；主控为每次执行生成最小 Task Packet，Worker 在独立任务工作树中执行并返回结构化 Report。
-- **运行**：人显式调用 `/workspace-run` 后，主控按任务图和并发上限循环派工、集成和记录；失败保留现场，最终由人决定 PR 和合并。
-- **收尾**：所有 Task 完成后只做一次整体 code review（主控或只读辅助 subagent），按工作区评审约定落盘并在完成 Task 中引用；发现的问题转成新 Task 或报告给人，最终 PR/合并由人决定。
+它是 `dsh-feature-workbench` 的完整继任者，按官方 DSH 插件契约从零开发；不在运行时依赖旧插件，插件 id、数据目录、工具前缀和右侧栏页签互相独立。
 
-当前已实现 Workspace 入口、初始化范围与提示生命周期、上下文记录账本与 context brief、Task 票状态与任务工作树：识别并校验现有 Workbench 布局、只读导入、创建最小布局并注册 DSH 项目、主会话绑定与显式接管、右侧栏面板的创建/导入/进入入口；固定的四类初始化范围（无默认值，范围 2 可选需求来源）由面板固定表单、`superagent_init` 工具和 `/workspace-init` skill 共用同一 Host 操作，新 Workspace 的提示最多自动展示一次，跳过/关闭/超时都记为已展示，面板路径创建或复用绑定主会话并发送固定初始化 prompt，Agent 工具路径用固定问题询问后返回继续 `workspace-init` skill 的固定指令；范围 4 只记录选择状态，不写工作区文件或上下文记录；插件状态会与最近初始化 Context record 比对并在冲突时报告，保留文件事实。范围 1 的内容执行由 `superagent_init execute` 完成：插件发起固定五个人答槽位加启动命令探测确认的结构化提问（10 分钟超时按跳过处理、迟到答案不回填），只填 `AGENTS.md` 中仍为空或含 `<!-- TODO -->` 且标记仍在的槽位，已有值不覆盖、删除标记视为人接管，缺失文件才创建模板，完成后经共享写入器追加一条范围 1 初始化 Context record，不创建/修改 PRD、design 或现状笔记。范围 3 侦察已实现：`superagent_init` 的 `recon` 动作只读现有仓库与文档，写一份不覆盖同名的带日期现状笔记，并通过共享初始化记录 helper 追加范围 3 的初始化 Context record（笔记发现保持 agent 推断），不调用需求引导也不创建或修改 PRD/design。绑定主会话向 `docs/notes/context.md` 追加记录并原子标记取代关系（Worker 不能使用上下文写工具）；绑定主会话在进入/激活 Workspace 时收到一次不超过 500 token 的 context brief（只含仓库/分支、关键文档与索引指针、最近最多 5 条上下文记录；Worker 永不接收或获得只读 brief 工具；也可通过 `superagent_context_brief` 按需读取同一份规则生成的 brief）；权威规则补充：已确认记录不能被 agent 推断记录取代，旧文件中若有此类取代，brief 会把原人确认记录视为有效并标记不一致；`.scratch/<feature>/issues` 的 Task 票执行状态、`Blocked by` 就绪解析和 Report 摘要/引用追加；也实现了按 Task × repo 创建/复用/清理隔离任务工作树与 `task/<feature>/<NN>-<slug>` 分支（创建前检查需求工作树干净、任务分支从需求 HEAD 建立、只有集成成功且工作树干净时才清理），以及按 Task 校验/生成五块 Task Packet（真实资源、仅人确认的 Context record 事实、权限/工具与只读任务）；Worker 启动与结构化 Report 已实现（官方 spawn 非继承启动、任务根 cwd、Task Packet 最小输入、工具/skill 限制、done→review）；Task 集成已实现（只对 review 且 latest Worker Report 为 done 并有证据的 Task 做非 fast-forward 本地合并、路径范围/干净/冲突预检、失败保留现场并 blocked、成功后清理）。`/workspace-run` 由本插件的 `workspace-run` skill 承载（仅人类可调用），主会话显式 `/workspace-run` 后调用 `superagent_run`：Host 按 Task 图就绪 frontier 确定性调度，默认并发 3 且受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 最多一次活动 Worker；非 done Report 后只有 main 在 plan 中预先授权的有界 repair（增加已确认 Context fact 引用和/或重新确保既有 T10 Task worktree）时才做一次修复重派，repair 不能改变 scope/验收/权限/仓库/只读标记/写边界，无可用 repair 或需要新授权即停止并保留旧 Report 与现场；run 与 recovery 共享 per-Workspace 活动租约，live run 期间 recovery 与重叠 start 被拒绝；done 经 T13 集成，失败/阻塞/需决策、无就绪但未完成或需要新授权时停止并保留现场；每次 Task 结果追加 agent 推断、待确认的 Context record；不写实现、不提 PR、不 push、不合并主干。整体 code review 与人工收尾由本插件的 `workspace-run` skill 和 `superagent_review` 工具承载：所有 Task 都 done 且带集成记录后才允许记录整体 review，每个完成的 Task 集只记录一次（新 Task 会重新打开，不把未完成/新增 Task 说成 all-done）；主控可以做 review 后调用 `record` 传 verdict/summary/findings，或调用 `auxiliary` 通过官方 subagent runtime 派发只读辅助审阅者（无 Task 票、不是 Worker，只允许只读工具与 `structured_output`，插件工具/票/Context 写入均被拒绝）；评审按工作区约定写入 `.scratch/<feature>/reviews/<agent>.md`（已有 PR 时可写到 `docs/pr/<n>/review-<agent>.md`），在最后一个完成 Task 的 `## Executions` 里追加 `review:` 引用；findings 必须转成新 Task（可用 `findingTasks`）或留给人工，绝不伪装 pass；收尾摘要包含已完成 Task、未决问题、保留的工作树/分支和人工下一步，不自动修改实现、创建 PR、push 或合并主干。Host 重启/插件重载恢复由 `superagent_recover` 实现（扫描本 Workspace/feature 的 running Task 及其 Worker Session 引用，读取 Worker Session 最终结构化 Report，有效则按 T12 规则追加并映射执行状态（done→review），无效/缺失则记录 failed；幂等、跳过已 done Task，不启动 Worker、不合并、不回滚已集成合并提交、不清理工作树/分支/未提交内容、不改 triage Status，保留现场并在结果与 agent 推断待确认 Context record 中明确人工跟进条件；与 `/workspace-run` 共用 per-Workspace 活动租约，live run 期间拒绝恢复，避免重分类活动 running Task 或重复 Report）。
+## 它解决什么
 
-Worker 辅助 subagent 依赖 Host 的 delegation depth：Worker 本身在 depth 1，DSH 默认 `subagent.maxDepth=1`，因此需要在 Host profile 设置至少 `subagent.maxDepth: 2` 才能让 Worker 再派辅助 subagent；插件遵守 Host 策略、不自行提高深度，未设置时 Worker 仍可执行但不能派生辅助 subagent。
+| 问题 | 本插件的做法 |
+| --- | --- |
+| 新需求从零搭工作区、补 AGENTS/PRD/design | 固定四类初始化范围，面板/工具/skill 共用同一 Host 操作 |
+| 决定散落在聊天里，交接时丢上下文 | `docs/notes/context.md` 耐久账本 + ≤500 token 的 context brief |
+| 需求拆成任务后缺执行状态和调度依据 | Task 票执行状态、`Blocked by` 就绪 frontier、并发上限 |
+| 大需求一次性做完风险高 | 每个 Task 一个临时 Worker，独立任务工作树，结构化 Report 后主控验收 |
+| 执行过程需要人盯 | 显式 `/workspace-run` 后确定性循环；只在失败/需决策/需授权时停下 |
+| 结束后没人做整体把关 | 所有 Task 完成后只做一次整体 review，收尾摘要交给人 |
+
+## 核心模型
+
+- **Workspace**：需求目录，持有仓库 Worktree、`AGENTS.md`、`WORKSPACE.md`、`docs/`、`.scratch/<feature>/` 和上下文记录。
+- **主控**：绑定 Workspace 的主会话。负责初始化、任务拆分、资源分配、Task Packet、验收和集成，不直接写实现。
+- **Worker**：一次临时 subagent 执行。只拿 Task Packet 和分配的上下文，返回结构化 Report，没有长期身份或语义记忆。
+- **人**：决定最终 PR 与合并；显式触发 `/workspace-run`；需要接管 Workspace 或改变授权时由人操作。
+
+## 能力
+
+### Workspace 入口与面板
+
+- 识别并校验现有 Workbench 布局；显式导入是只读检查，不修改现有仓库或文档。
+- 创建最小 Workspace 布局并注册为 DSH 项目；支持 docs-only。
+- 主会话绑定与显式接管：一个 Workspace 同一时刻只有一个主会话，一个 Session 可以拥有多个 Workspace。
+- Worker（subagent-origin Session）永远不能成为主会话；Agent 工具不能替人接管，只能提示用户到面板操作。
+- 新插件创建的 Workspace 标记为可自动初始化；导入/发现的既有 Workspace 标记为既有，不自动提示。
+- 独立右侧栏页签：创建、导入、进入、释放 Workspace，展示初始化状态并提供重新初始化入口；面板只调用 Host 操作，不读文件系统。
+
+### 初始化（`workspace-init`）
+
+四类范围固定、无默认值；面板固定表单、`superagent_init` 工具和 `/workspace-init` skill 共用同一 Host 操作。
+
+| 范围 | 内容 |
+| --- | --- |
+| 1 | 固定五个人答槽位（原型、前后端测试环境、账号来源、约定与禁忌）+ 启动命令探测确认，补齐 `AGENTS.md` |
+| 2 | 在范围 1 基础上，仅缺失时起草 `docs/prd.md` / `docs/design.md`，未知项标待补 |
+| 3 | 只读现有仓库与文档，写一份带日期、不覆盖同名的现状笔记 |
+| 4 | 不初始化，只记录选择状态 |
+
+- 固定问题只由插件工具在 Agent 回合内发起，模型不能自拟问题或默认填写范围。
+- 只填空槽或仍含待补标记的槽位；已有值不覆盖；删除槽位标记视为人接管。
+- 范围 2 的需求来源只从表单/持久化状态带入，空值标为待补，不让模型生成或覆盖。
+- 每次范围 1/2/3 完成都经共享写入器追加一条初始化 Context record；范围 4 不写文件、不写记录。
+- 新 Workspace 的提示最多自动展示一次：跳过、关闭、超时都记为已展示；之后只能手动重新打开。
+- 初始化状态保存在插件自有数据中，并与最近初始化 Context record 比对；冲突时报告，以工作区文件为事实。
+
+### 上下文
+
+- `docs/notes/context.md` 使用人类可读、机器可解析的稳定记录格式：稳定 id、日期、来源/作者、来源性质、状态、影响范围、决定/问题、未决问题、取代关系、链接。
+- 权威规则：`已确认` 只能来自人确认；agent 推断只能是待确认或已取代；人确认记录不能被 agent 推断记录取代；历史只追加，不删除。
+- 串行化 + 原子写入，避免并发丢失更新；旧 Workspace 已有文件时只追加或按取代规则更新，不覆盖无关正文。
+- context brief：绑定主会话在进入/激活 Workspace 时注入一次，≤500 token；含仓库/当前分支、关键文档与完整索引指针、最近最多 5 条上下文记录；不含 PR 状态、聊天流水或 Worker 内容。
+- 同一 (Session, Workspace) 只注入一次，Host 重启/恢复后不重复；注入不唤醒会话、不改变工作目录；Worker 永不接收。
+- `superagent_context_brief` 可按需读取同一份规则生成的 brief。
+
+### Task 与 Worker
+
+- Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports` 和 `## Executions` 区。
+- 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 明确区分，`Worker` 字段在运行时指向活动 Worker、空闲时为 `none`。
+- 旧票缺少执行字段时按 `pending` 处理；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
+- Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立，不 fetch/rebase/push。
+- 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。
+- Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；不建持久化文件，Worker Session log 是实际输入记录。
+- Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。
+- Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用，`structured_output` 保留；Worker 不能写票或 Context。
+- Report：`done` 必须有非空验证证据；非 `done` 必须说明原因与已完成部分；无效或缺失 Report 记为 failed，不伪造成功。
+- Worker `done` → 票进入 `review`，其余状态映射为对应执行状态；Report 追加在 `## Executions`，不覆盖票上其他内容。
+
+### 集成与清理
+
+- 只集成执行状态为 `review`、最新 Worker Report 为 `done` 且有验证证据的 Task。
+- 合并前预检：需求 Worktree 干净、任务分支/worktree 仍存在且属于该 Task、所有变更路径仍在 Task Packet 分配范围内；任何检查失败不合并。
+- 采用非 fast-forward 的 merge 提交合入需求 Worktree 当前分支；不使用 rebase/cherry-pick/强制覆盖/切换分支。
+- 冲突时中止 merge 并保持需求 Worktree clean；多仓库按 repo 集成，任一步失败就停止并报告已集成/未集成仓库，已集成仓库不回滚，任务转 `blocked`。
+- 成功集成并验证后任务转 `done`，清理干净的任务工作树/分支；有未提交内容或清理失败则保留现场。
+- `blocked` / `needs-decision` / `failed` 不做自动清理；不做每题独立 code review；不 push、不创建 PR、不合并主干。
+
+### `/workspace-run` 编排
+
+- `workspace-run` 是仅人类可调用的 skill（model-invocable=false）；必须显式 `/workspace-run` 才能启动，一次只处理一个 feature，多 feature 必须先选定。
+- 主会话提交计划后由 Host 确定性调度：按票号顺序找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个活动 Worker。
+- 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树 → 生成并校验 Task Packet → 启动 Worker → 收 Report → 主控验收/集成 → 更新票和 Context record → 下一个。
+- 非 `done` Report 后最多自动重派一次，且只在主控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
+- 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复。
+- 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 push、不合并主干。
+- run 与 recovery 共享 per-Workspace 活动租约：live run 期间 recovery 与重叠 start 被拒绝。
+
+### 恢复
+
+`superagent_recover` 处理 Host 重启或插件重载：
+
+- 扫描本 Workspace/feature 的 `running` 任务及其 Worker Session 引用；缺失的进程状态绝不当作成功。
+- 读取 Worker Session 的最终结构化 Report：有效则按 Report 规则追加并映射执行状态（`done` → `review`）；无效或缺失则记为 `failed`。
+- 幂等：重复进入不会重复追加 Report、清理、合并或启动 Worker；已 `done` 的任务跳过。
+- 不改变 triage `Status`、不回滚已集成的 merge、不删除未提交内容；保留工作树/分支，并把需要人跟进的条件写进结果与 Context record。
+
+### 整体 review 与收尾
+
+`superagent_review` 只在所有 Task 都 `done` 且已集成后允许记录，且每个完成的 Task 集只做一次：
+
+- 主控自己做 review，或调用 `auxiliary` 通过官方 subagent runtime 派只读辅助审阅者（无 Task 票、不是 Worker，只允许只读工具与 `structured_output`）。
+- 评审按工作区约定落盘：PR 前 `.scratch/<feature>/reviews/<agent>.md`，有 PR 时 `docs/pr/<n>/review-<agent>.md`，并在最后完成的 Task 的 `## Executions` 中追加 `review:` 引用。
+- findings 必须转成新 Task（可用 `findingTasks`）或留给人工，绝不能带着 findings 报 pass。
+- 收尾摘要包含已完成 Task、未决问题、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
+
+## 工具与 skill
+
+| 名称 | 作用 |
+| --- | --- |
+| `superagent_workspace` | 列出、检查、创建、导入、进入、释放 Workspace |
+| `superagent_init` | 初始化状态查询、范围选择后的执行（`execute`）、范围 3 侦察（`recon`） |
+| `superagent_context` | 主会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
+| `superagent_context_brief` | 只读，按需获取同一规则生成的 context brief（Worker 禁用） |
+| `superagent_task` | 读取 Task、就绪 frontier、改执行状态、追加 Report、集成（`integrate`） |
+| `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
+| `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
+| `superagent_run` | 启动/查询一次确定性的 `/workspace-run` 循环 |
+| `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
+| `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅 |
+| `workspace-init` skill | 初始化流程；人和模型都可调用 |
+| `workspace-run` skill | 编排循环；仅人可调用 |
+
+所有工具带 `superagent_` 前缀，仅主会话可用；Worker 被显式拒绝或从工具列表中移除。
+
+## 数据与状态
+
+- 插件自有状态在 `$DSH_HOME/data/dsh-superagent-workbench/`（Workspace 绑定与初始化状态、run 状态、review 状态），用串行化 + 临时文件 rename 原子写入。
+- Workspace 内的文档、票、`docs/notes/context.md` 是共同事实；插件状态与文件冲突时报告，以文件为准。
+- 不读取、不迁移旧插件状态；两个插件可以同时安装，互不协调所有权。
+
+## 权限与安全边界
+
+- 主会话绑定是所有权变更：进入已绑定 Workspace 需要人类在面板显式接管，Agent 工具只能返回 `user-action-required`。
+- Worker 继承主控的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
+- Worker 工具/skill 由 Task Packet 限制；`structured_output` 必须保留；Worker 不能写票或 Context。
+- 集成前按实际变更路径校验 Task Packet 分配范围；范围外提交不得集成。
+- 所有外部动作（PR、push、主干合并、发布）都不由插件执行。
+
+## Host 配置要求
+
+Worker 本身位于 delegation depth 1；若 Worker 还需要辅助 subagent，Host profile 必须设置 `subagent.maxDepth` 至少为 2（DSH 默认 1）。在 profile 的 `cordis.patch.yml` 中：
+
+```yaml
+- id: subagent
+  config:
+    maxDepth: 2
+```
+
+插件遵守 Host 的深度与容量策略，不会自行提高；没有这个设置时 Worker 仍可正常执行，只是不能派生辅助 subagent。
+
+`worker.maxConcurrent`（默认 3，正整数）、`git.timeoutMs`（默认 120000，最低 5000）、`git.concurrency`（默认 4，上限 32）由插件 Config 校验，非法配置在加载时失败。500 token brief、10 分钟提问等待、最多一次自动重规划是固定约束，不暴露为配置。
+
+## 已知限制
+
+- 重派在调度的 `handleSettled` 内 await：重试期间不处理其他已完成 Task 或填充空槽（并发上限、重复与重试次数仍被约束）。
+- DSH subagent 容量在启动时采样一次，之后由 Host 准入控制。
+- Task Packet 在 run 与 Worker 派发两处各校验一次。
+- 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由主控自己 review。
+- 预 PR 的 review 文件不自动迁移到 PR 目录，由人在建 PR 后迁移。
+- run/recovery 的活动租约是进程内状态，不跨多个 Host 进程；单机单进程使用是安全的。
+- 集成只做本地 merge；PR、推送与主干合并始终由人决定。
