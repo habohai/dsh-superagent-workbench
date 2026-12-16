@@ -50,7 +50,8 @@
 
 - 运行在绑定 Workspace 的主会话；一次只处理一个 feature（唯一自动定位、多个让人选、没有就问），未绑定则停止并提示从面板进入。
 - 先读工作区文档（`AGENTS.md`、`WORKSPACE.md`、`GLOSSARY.md`、`docs/prd.md`、`docs/design.md`、`docs/notes/context.md`、`docs/adr/*`）；文档只读一次，提问引用章节而不复述原文。
-- 复用全局 `grilling` 与 `domain-modeling`；任一不可用时，缺失部分用插件内嵌的精简 fallback；对人一次只问一个问题并给推荐答案，subagent 只并发查互不依赖的问题且其回答不算人的确认。
+- 复用全局 `grilling` 与 `domain-modeling`；任一不可用时，缺失部分用插件内嵌的精简 fallback；subagent 只并发查互不依赖的问题且其回答不算人的确认。
+- 所有对人问题（feature 选择、feature 命名与每道 grill 问题）都以 DSH 原生 `ask_user_question` 卡片呈现：一次调用只带一个问题，带清晰 header；推荐答案放第一项并标 `(Recommended)`/`（推荐）`，有意义的备选附 tradeoff 说明；卡片返回的 `selected`/自定义回答才是人的回答，跳过不算确认。全局 `grilling` 的纯文字 Q1/Q2 格式与此冲突时以卡片规则为准；`ask_user_question` 不可用时回退原有文字提问协议。
 - 每轮确认的决定立刻追加到 `spec.md` 的「决策 / 非目标」，冲突随轮次追加到「对既有文档的影响」（写清冲突对象、判断与修改建议，不自动修改 PRD/design）；结束时写影响执行的 `human-confirmed` Context records 并提示下一步。
 - 不保存问答过程，不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件。
 
