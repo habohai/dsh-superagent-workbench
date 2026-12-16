@@ -13,10 +13,19 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SkillRegistry } from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import {
+  WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+  WORKSPACE_INIT_SKILL_NAME,
+  WORKSPACE_RUN_SKILL_NAME,
+} from './skills.js'
 import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
 
 /** Plugin skill ids that must never be available to Workers. */
-export const PLUGIN_SKILL_IDS = ['workspace-init', 'workspace-run', 'workspace-grill-with-docs'] as const
+export const PLUGIN_SKILL_IDS = [
+  WORKSPACE_INIT_SKILL_NAME,
+  WORKSPACE_RUN_SKILL_NAME,
+  WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+] as const
 
 /**
  * Tools a read-only auxiliary reviewer may call. The reviewer has no Task

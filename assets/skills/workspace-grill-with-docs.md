@@ -28,27 +28,28 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    skills are available, load them first with the skill tool and follow them.
    When either is unavailable, follow the matching part of the embedded
    fallback below. Where they differ from this skill, this skill's Workspace
-   rules win: ask the human one question at a time, and write files as
-   described here.
+   rules win.
 5. Work the design tree in rounds.
+   - Map the requirement as a design tree: each decision branches into the
+     decisions that depend on it. A round's frontier is the questions whose
+     prerequisites are settled; a question that depends on an open question
+     waits for a later round.
    - Ask the human one question at a time, one question per message, and wait
      for the answer. Each question gives your recommended answer and is worded
      so "yes" accepts it.
-   - A question whose answer depends on another open question waits for a
-     later round.
    - Facts are yours, not the human's. Dispatch subagents for lookups, and
      batch only mutually independent frontier questions into one concurrent
-     dispatch; dependent questions wait until their prerequisites settle.
+     dispatch. Do not ask the human for anything a lookup can answer.
    - A subagent's answer is a fact or opinion, not the human's confirmation.
      Only the human's answer confirms a decision. If a subagent's conclusion is
      written to Context before the human confirms it, record it as
      `agent-inferred` with status `pending`.
+   - The session is done only when the frontier is empty and the human confirms
+     a shared understanding.
 6. Keep the domain model and document conflicts current as decisions settle.
-   - Follow `domain-modeling` (or its fallback): challenge terms against
-     `GLOSSARY.md`, sharpen vague or overloaded terms, and update `GLOSSARY.md`
-     immediately when a term is resolved. Offer an ADR only when the decision
-     is hard to reverse, surprising without context, and a real trade-off;
-     write an accepted ADR to `docs/adr/NNNN-slug.md`.
+   - Follow `domain-modeling`, or the embedded fallback when it is unavailable,
+     for terms, `GLOSSARY.md`, and ADRs; update as soon as a term or decision
+     settles.
    - Treat a conflict with `docs/prd.md`, `docs/design.md`, or another
      Workspace document as a grill question. Once the human decides, append it
      to the spec's 「对既有文档的影响」: the conflicting document, your judgement
@@ -66,9 +67,7 @@ You are the main Session bound to one Workspace. Workers never run this skill.
      `User Stories`, `Implementation Decisions`, and `Testing Decisions` to
      `/to-spec` or the human.
    - Keep the Q&A in the conversation: write no transcript and no `grill.md`.
-8. Finish only when the frontier is empty and the human confirms you reached a
-   shared understanding. Do not claim completion before the frontier is empty.
-   Then:
+8. On completion:
    - Write Context records through `superagent_context`: one
      `human-confirmed` and `confirmed` record per decision that affects
      execution, with a unique stable id, the decision date, an accurate scope,
@@ -79,39 +78,26 @@ You are the main Session bound to one Workspace. Workers never run this skill.
 
 ## Embedded fallback
 
-Use this when the global `grilling` or `domain-modeling` skill cannot be
-loaded.
+Use the missing part of this protocol when the global `grilling` or
+`domain-modeling` skill cannot be loaded.
 
-- Map the work as a **design tree**: each decision branches into the decisions
-  that depend on it.
-- Work in rounds. The **frontier** is every decision whose prerequisites are
-  settled: the questions you can settle now without guessing at unanswered
-  questions. A question that depends on another open question waits for a later
-  round.
-- Ask the human one question at a time with your recommended answer, worded so
-  "yes" accepts it.
-- Dispatch subagents for facts you cannot know; batch only independent
-  questions. Do not ask the human for anything a lookup can answer.
-- Model the domain as decisions settle: challenge terms that conflict with
-  `GLOSSARY.md`, sharpen vague or overloaded terms, and check claims against
-  the code with a subagent. When a term is resolved, update `GLOSSARY.md`
-  immediately; create it lazily if missing, and keep it definition-only.
-- Offer an ADR only when the decision is hard to reverse, surprising without
-  context, and the result of a real trade-off. When accepted, write it to
-  `docs/adr/NNNN-slug.md` (increment the highest existing number) with a short
-  title and one to three sentences of context, decision, and why.
-- The session is done only when the frontier is empty and the human confirms a
-  shared understanding.
+- **grilling**: follow the round rules in step 5.
+- **domain-modeling**: challenge terms that conflict with `GLOSSARY.md`,
+  sharpen vague or overloaded terms, and check claims against the code with a
+  subagent. When a term is resolved, update `GLOSSARY.md` immediately; create
+  it lazily if missing, and keep it definition-only. Offer an ADR only when the
+  decision is hard to reverse, surprising without context, and the result of a
+  real trade-off. When accepted, write it to `docs/adr/NNNN-slug.md` (increment
+  the highest existing number) with a short title and one to three sentences of
+  context, decision, and why.
 
 ## Boundary and token discipline
 
-- This flow is optional and never blocks `/implement-spec`.
-- It does not run or change `/workspace-init` (including range 2) or
-  `/workspace-run`, and does not touch the old plugin.
-- Write only the two grill sections of `.scratch/<feature>/spec.md`, the
-  GLOSSARY/ADR updates that `domain-modeling` requires, and Context records.
-  PRD and design stay unchanged.
-- Read each Workspace document once, cite sections instead of quoting them, ask
-  the human one question at a time, batch only independent subagent questions,
-  keep the Q&A out of files, and write Context records only for decisions that
-  affect execution.
+- Scope: this flow does not run or change `/workspace-init` (including range 2)
+  or `/workspace-run`, and does not touch the old plugin. Writes are limited to
+  what steps 6–8 name: the two grill sections of `.scratch/<feature>/spec.md`,
+  GLOSSARY/ADR updates, and final Context records.
+- Token discipline is built into the steps: documents are read once (step 3),
+  the human is asked one question at a time with independent-only subagent
+  batching (step 5), no transcript is written (step 7), and Context records
+  cover only execution-affecting decisions (step 8).
