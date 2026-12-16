@@ -22,7 +22,8 @@
     "icon.svg",
     "README.md",
     "docs",
-    "assets"
+    "assets",
+    "README.en.md"
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",

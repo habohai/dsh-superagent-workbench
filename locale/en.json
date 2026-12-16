@@ -2,6 +2,6 @@
   "meta": {
     "title": "Superagent workbench",
     "description": "Workspace facts, initialization and context handoff, and ephemeral Workers for DeepSeek Harness.",
-    "detail": "docs/DETAIL.md"
+    "detail": "docs/DETAIL.en.md"
   }
 }

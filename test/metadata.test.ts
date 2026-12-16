@@ -26,7 +26,7 @@ test('package metadata, locales, icon, detail and skill assets are shippable', (
   assert.ok(exports['./locale/*.json'])
   assert.ok(exports['./icon'])
   const files = pkg.files as string[]
-  for (const entry of ['lib', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'docs', 'assets']) {
+  for (const entry of ['lib', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'docs', 'assets', 'README.en.md']) {
     assert.ok(files.includes(entry), `package files include ${entry}`)
   }
 
@@ -36,13 +36,20 @@ test('package metadata, locales, icon, detail and skill assets are shippable', (
     }).meta
     assert.ok(meta?.title && meta.title.length > 0, `${locale} title`)
     assert.ok(meta?.description && meta.description.length > 0, `${locale} description`)
-    assert.equal(meta?.detail, 'docs/DETAIL.md')
+    assert.ok(meta?.detail, `${locale} detail path`)
+    const detailUrl = new URL(meta.detail, root)
+    assert.ok(existsSync(detailUrl), `${locale} detail file exists`)
+    const detail = readFileSync(detailUrl, 'utf8')
+    assert.ok(detail.includes('Superagent'), `${locale} detail content`)
+    assert.ok(detail.includes(locale === 'zh' ? 'DETAIL.en.md' : 'DETAIL.md'), `${locale} language switch`)
   }
 
   assert.match(readFileSync(new URL('icon.svg', root), 'utf8'), /<svg\b/)
-  const detail = readFileSync(new URL('docs/DETAIL.md', root), 'utf8')
-  assert.ok(detail.includes('Superagent'))
-  assert.ok(readFileSync(new URL('README.md', root), 'utf8').includes('dsh-superagent-workbench'))
+  for (const readme of ['README.md', 'README.en.md']) {
+    const text = readFileSync(new URL(readme, root), 'utf8')
+    assert.ok(text.includes('dsh-superagent-workbench'), `${readme} contains the package name`)
+    assert.ok(text.includes(readme === 'README.md' ? 'README.en.md' : 'README.md'), `${readme} language switch`)
+  }
   assert.ok(existsSync(new URL('assets/skills/workspace-init.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-run.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-grill-with-docs.md', root)))

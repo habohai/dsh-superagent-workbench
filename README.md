@@ -1,5 +1,7 @@
 # dsh-superagent-workbench
 
+[English](README.en.md) | 中文
+
 `dsh-feature-workbench` 的完整继任者，按 DeepSeek Harness 官方插件契约从零开发。
 
 **Workspace** 是需求的资源事实层；**主控**是绑定 Workspace 的主会话；**Worker** 是一次临时 subagent 执行。旧插件 `dsh-feature-workbench` 保持稳定、只修 bug，本插件不在运行时依赖它。
@@ -114,6 +116,8 @@ pnpm check
 ```
 
 `pnpm check` 包含类型检查、Client 构建、单元/Client 测试，以及在真实 DSH 运行时中运行的 Host 契约测试；后者需要当前 DSH 环境提供的 `DSH_NODE_EXECUTABLE`。本插件不需要 Python 或 uv。
+
+`pnpm test` 会先清理 `.test-build` 再编译测试，避免已删除测试的旧编译产物继续执行。
 
 `main` 是保护分支：任何改动（包括文档）都从 `feat/*` 或 `fix/*` 分支提交 PR 合并，不要直接 push 到 `main`。
 
