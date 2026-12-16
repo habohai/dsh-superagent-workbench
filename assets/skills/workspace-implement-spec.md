@@ -1,0 +1,51 @@
+# Workspace implement spec
+
+This is the `workspace-implement-spec` skill, a thin alias of `workspace-run`.
+It starts the same Superagent Task graph through the same Host
+`superagent_run` loop: one authorization, one run state, the same lease,
+integration, recovery, and review. It is not a second orchestrator or run
+store. The human starts it by explicitly invoking
+`/workspace-implement-spec`; the model never starts it on its own. This is the
+plugin's own local workflow; it never uses an external issue tracker or Gitee
+work items.
+
+You are the main Session bound to one Workspace. Workers never run this skill.
+
+1. Confirm the invocation and the Workspace. Stop, and say why, unless the
+   human explicitly invoked `/workspace-implement-spec` (or `/workspace-run`)
+   in this Session and this Session is bound to a Workspace. When no Workspace
+   is bound, tell the human to enter or bind one from the panel first.
+2. Choose exactly one feature the same way `workspace-run` does. A human
+   invocation authorizes one feature. Use the feature named by the human; with
+   exactly one `.scratch/<feature>/issues` directory that is the only choice;
+   with several, ask and pass that exact name. Never cross features. This alias
+   does not skip the spec and tickets: if the feature's `spec.md` is missing,
+   stop and point to `/workspace-to-spec`; if the `.scratch/<feature>/issues/`
+   tickets are missing, stop and point to `/workspace-to-tickets`.
+3. Check the spec's `## 未决问题` before starting the loop. If it has items,
+   list every unresolved item and the scope it affects (spec sections, tickets,
+   repositories, or modules). Tell the human they can stop, go back to
+   re-grill with `/workspace-grill-with-docs`, or explicitly confirm continuing
+   with the risk. Continue only after that explicit confirmation; a skip or no
+   answer is not confirmation. This is a warning and confirmation step, not a
+   hard gate, and it does not claim shared understanding. Leave the items in
+   place; do not settle or remove them here.
+4. Follow the same run steps as `workspace-run`. Read `workspace-run.md` in this
+   skill's base directory and follow it exactly as if the human had invoked
+   `/workspace-run`, starting with recovering interrupted work and preparing
+   Task Packet inputs and calling `superagent_run`. All `workspace-run`
+   boundaries apply unchanged: the Host schedules and integrates Workers, the
+   plan must cover every dispatchable pending Task, and you never write
+   implementation or call `superagent_worker` directly.
+5. Share the authorization. A human invocation of either
+   `/workspace-implement-spec` or `/workspace-run` authorizes the same one-shot
+   `superagent_run` loop and is consumed once. Do not start another run without
+   a new explicit invocation of one of those commands. `/workspace-run` remains
+   available unchanged. Having both names does not create a second run state,
+   lease, integration, or review path, and does not authorize the model or a
+   Worker to start a run.
+6. Report the returned result to the human and close out exactly as
+   `workspace-run` describes, including `superagent_review` after every Task
+   is done and integrated. The final PR/merge remains with the human; no
+   external issue tracker, Gitee API, Gitee work item, or PR is created by this
+   skill.

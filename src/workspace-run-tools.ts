@@ -127,7 +127,7 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_RUN_TOOL_NAME,
     description: 'Start or inspect one deterministic /workspace-run loop for a single Superagent feature. '
-      + 'Starting requires a real human /workspace-run invocation in the calling main Session log; the invocation is consumed once. '
+      + 'Starting requires a real human /workspace-run or /workspace-implement-spec invocation in the calling main Session log; the invocation is consumed once. '
       + 'Pass Task Packet inputs for every pending Task that may become dispatchable. '
       + 'The Host schedules the ready frontier from Task execution/Blocked by, creates task worktrees, validates Task Packets, dispatches Workers up to Config worker.maxConcurrent and DSH subagent capacity, collects Reports, integrates done Tasks, updates Task tickets and pending agent-inferred Context records, and after a non-done Report applies at most one pre-authorized bounded repair before the one automatic re-dispatch: the plan repair may add confirmed Context facts and/or re-ensure the already-assigned Task worktrees, and cannot widen scope, acceptance, permissions, repositories, or write boundaries. Without an applicable repair the run stops and preserves the scene. '
       + 'It stops and preserves the scene on blocked/needs-decision/failed Tasks, missing authorization, no ready Task with unfinished Tasks, or an explicit stop condition. '

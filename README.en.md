@@ -46,7 +46,7 @@ Four fixed ranges with no default value; a new Workspace auto-prompts at most on
 
 ### Requirement Grill (`workspace-grill-with-docs` skill)
 
-Optional, human-triggered only: launched before a spec is written when the human explicitly enters `/workspace-grill-with-docs`; it is not a mandatory gate and does not block `/implement-spec`.
+Optional, human-triggered only: launched before a spec is written when the human explicitly enters `/workspace-grill-with-docs`; it is not a mandatory gate and does not block `/workspace-implement-spec`.
 
 - Runs in the main Session bound to the Workspace; handles one feature at a time (auto-locate when unique, let the human choose when there are several, ask when there are none); if unbound, it stops and asks the user to enter from the panel.
 - First reads the workspace documents (`AGENTS.md`, `WORKSPACE.md`, `GLOSSARY.md`, `docs/prd.md`, `docs/design.md`, `docs/notes/context.md`, `docs/adr/*`); each document is read once, and questions cite sections instead of repeating the text.
@@ -55,6 +55,15 @@ Optional, human-triggered only: launched before a spec is written when the human
 - Unresolved-question lifecycle: the moment a question is skipped (empty `selected`, no `custom`) or left pending by a timed preset, write the question and why it is unresolved into `## 未决问题` in `spec.md` (question and reason only, no Q&A transcript); do not retry immediately, and continue the other independent frontier questions. Before closing, retry each still-unresolved question once; if it is still unanswered, keep it. The next explicit `/workspace-grill-with-docs` invocation re-asks unresolved items first, and an answer records the decision and removes the item. An unresolved item is not written as a `human-confirmed` Context record, and shared understanding is not claimed while items remain. The default blocking mode returns no pending result; a timed-preset pending is not an answer and the original card remains answerable, with an item still unanswered at closing following the same unresolved path.
 - Each decision confirmed in a round is immediately appended to "Decisions / Non-goals" in `spec.md`; conflicts are appended to "Impact on existing docs" as rounds proceed (stating the conflicting object, the judgment, and the suggested change, without automatically modifying the PRD/design); at the end, write `human-confirmed` Context records that affect execution and suggest the next step.
 - Does not save the Q&A process and does not create `grill.md`; independent of initialization range 2, and does not change initialization, `/workspace-run`, or the legacy plugin.
+
+### Local workflow skills (`workspace-to-spec` / `workspace-to-tickets` / `workspace-implement-spec`)
+
+These three commands ship with the plugin and are human-only (`modelInvocable: false`), covering the full spec → tickets → run loop. They do not require installing external Matt Pocock skills, and none of his short names is registered. The global `grilling` / `domain-modeling` skills remain optional.
+
+- `workspace-to-spec`: reads the current conversation, Workspace documents, existing grill decisions, and existing spec/tickets, then fills in the missing spec sections (Problem Statement / Solution / User Stories / Implementation Decisions / Testing Decisions / Out of Scope / Further Notes); it does not re-interview or ask extra requirement questions. It preserves the existing "Decisions / Non-goals", "Impact on existing docs", and "Open questions" sections and never overwrites confirmed decisions; material that cannot be derived is marked `待补`/unresolved rather than invented; it does not edit PRD/design and writes no Q&A transcript or `grill.md`; it reports the spec path and the next step `workspace-to-tickets`.
+- `workspace-to-tickets`: reads the spec and existing tickets (stop and point to `workspace-to-spec` when the spec is missing); first shows a proposed breakdown (title, Blocked by, delivery scope/granularity, vertical slices numbered from dependency upstream) and writes local `.scratch/<feature>/issues/NN-*.md` (Task ticket format: What to build / Blocked by / Status / checkable acceptance) only after explicit human confirmation. It uses only local files: no Gitee API, Gitee work item/PR, or external tracker, and it creates no Task worktree, dispatches no Worker, and starts no run.
+- `workspace-implement-spec`: a thin alias of `workspace-run`, not a second orchestrator or state. The Host accepts an explicit human `workspace-implement-spec` invocation (skill-invocation event or user text first line) and `/workspace-run` as the same one-shot run authorization; they share `superagent_run`, state, lease, integration, and review, and `/workspace-run` still works.
+- Unresolved questions: when the spec's `## 未决问题` section is non-empty, `workspace-to-tickets` and `workspace-implement-spec` list every unresolved item and its affected scope and continue only after explicit human confirmation (the human may refuse or go back to `workspace-grill-with-docs`). This is not a hard gate and does not claim shared understanding.
 
 ### Context
 
@@ -83,7 +92,7 @@ Optional, human-triggered only: launched before a spec is written when the human
 
 ### `/workspace-run` orchestration
 
-- The `workspace-run` skill is human-invocable only; it must be started with an explicit `/workspace-run` and handles one feature at a time.
+- The `workspace-run` skill (and its thin alias `workspace-implement-spec`) is human-invocable only; it must be started with an explicit `/workspace-run` or `/workspace-implement-spec` and handles one feature at a time.
 - Deterministic Host scheduling: find the ready frontier in ticket-number order, default concurrency 3, constrained by `worker.maxConcurrent` and DSH subagent capacity; at most one Worker per Task at a time.
 - After a non-`done` Report, automatically redispatch at most once, and only for **pre-authorized bounded repair** (adding confirmed Context fact references or re-ensuring the existing Task worktree); it cannot expand scope/acceptance/permissions/repositories/write boundaries; stop when no repair is available.
 - Stop conditions preserve the scene: `blocked`/`needs-decision`/`failed`, no ready frontier but still unfinished work, or new authorization is needed.

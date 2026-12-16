@@ -532,6 +532,14 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     assert.equal(runSkill?.invocation.modelInvocable, false, 'plugin orchestration skills are shadowed for the Worker')
     const grillSkill = await ctx.skills.get('workspace-grill-with-docs', { scope: childAgent, cwd: taskRoot })
     assert.equal(grillSkill?.invocation.modelInvocable, false, 'plugin grill skills are shadowed for the Worker')
+    for (const name of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec']) {
+      const shadowed = await ctx.skills.get(name, { scope: childAgent, cwd: taskRoot })
+      assert.equal(shadowed?.invocation.modelInvocable, false, `${name} is shadowed for the Worker`)
+      assert.equal(shadowed?.invocation.userInvocable, false, `${name} is not user-invocable for the Worker`)
+      const deniedCall = await callTool(ctx, childAgent, 'skill', { name })
+      assert.equal(deniedCall.isError, true, `${name} is unavailable to the Worker`)
+      assert.match(deniedCall.text, /Plugin skill|unavailable/i)
+    }
     const unlistedSkill = await ctx.skills.get('unlisted-skill', { scope: childAgent, cwd: taskRoot })
     assert.equal(unlistedSkill?.invocation.modelInvocable, false, 'unlisted skills are shadowed for the Worker')
     const allowedSkill = await ctx.skills.get('worker-style', { scope: childAgent, cwd: taskRoot })
@@ -584,6 +592,9 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   assert.equal(messageText.includes('workspace-init'), false, 'the Worker skill catalog excludes plugin init skills')
   assert.equal(messageText.includes('workspace-run'), false, 'the Worker skill catalog excludes plugin orchestration skills')
   assert.equal(messageText.includes('workspace-grill-with-docs'), false, 'the Worker skill catalog excludes plugin grill skills')
+  for (const hiddenName of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec']) {
+    assert.equal(messageText.includes(hiddenName), false, `the Worker skill catalog excludes ${hiddenName}`)
+  }
   assert.equal(messageText.includes('unlisted-skill'), false, 'the Worker skill catalog excludes unassigned skills')
   const ticketAfter = await readFile(ticketPath, 'utf8')
   assert.match(ticketAfter, /^\*\*Execution:\*\* review$/m)
