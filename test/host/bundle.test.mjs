@@ -59,6 +59,31 @@ test('the official profile bundle patch loads the plugin and its validated confi
   assert.match(grillSkillDetail.content, /决策 \/ 非目标/)
   assert.match(grillSkillDetail.content, /对既有文档的影响/)
 
+  const prefixedWorkflowSkills = {
+    'workspace-to-spec': /Do not ask additional requirement questions/,
+    'workspace-to-tickets': /Do not write anything until the human explicitly confirms/,
+    'workspace-implement-spec': /thin alias of `workspace-run`/,
+  }
+  for (const [name, semantics] of Object.entries(prefixedWorkflowSkills)) {
+    const skill = skills.find(candidate => candidate.name === name)
+    assert.ok(skill, `the plugin registers the ${name} skill`)
+    assert.equal(skill.provider, 'dsh-superagent-workbench', `${name} keeps the plugin provider`)
+    assert.equal(skill.invocation.modelInvocable, false, `the model cannot invoke ${name}`)
+    assert.equal(skill.invocation.userInvocable, true, `the human can invoke /${name}`)
+    const detail = await host.ctx.skills.get(name)
+    assert.ok(detail.content.trim().length > 0, `${name} has content`)
+    assert.match(detail.content, semantics, `${name} carries its key workflow semantics`)
+    assert.match(skill.description, /plugin-local/i, `${name} description is plugin-local`)
+    assert.match(skill.description, /Gitee/, `${name} description says external Gitee work is not part of the flow`)
+  }
+  for (const shortName of ['to-spec', 'to-tickets', 'implement-spec']) {
+    assert.equal(
+      skills.some(skill => skill.name === shortName),
+      false,
+      `the plugin does not register the external short name ${shortName}`,
+    )
+  }
+
   const handle = await host.ctx.agents.create({
     sessionId: 'bundle-command-agent',
     agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },

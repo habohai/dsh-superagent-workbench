@@ -63,14 +63,23 @@
 
 ### 需求 Grill（`workspace-grill-with-docs`）
 
-- 可选、仅人触发：spec 前由人显式 `/workspace-grill-with-docs` 启动；不做强制闸门，不拦 `/implement-spec`，模型与 Worker 都不能调用。
+- 可选、仅人触发：spec 前由人显式 `/workspace-grill-with-docs` 启动；不做强制闸门，不拦 `/workspace-implement-spec`，模型与 Worker 都不能调用。
 - 运行在绑定 Workspace 的主会话；未绑定即停止并提示从面板进入。一次只处理一个 feature：唯一自动定位、多个列出供人选择、没有就问 feature 名；结束时创建缺失的 `spec.md` 骨架（`Status: draft`，不改已有 Status）。
 - 先读 `AGENTS.md`、`WORKSPACE.md`、`GLOSSARY.md`、`docs/prd.md`、`docs/design.md`、`docs/notes/context.md`、`docs/adr/*`，已有 spec 与票按需读；文档只读一次，提问引用章节不复述原文；代码事实按需派 subagent 查。
 - 复用全局 `grilling` 与 `domain-modeling`；任一不可用时，缺失部分按内嵌精简 fallback 执行：设计树、逐轮 frontier、每题附推荐答案、frontier 为空才结束；术语看 `GLOSSARY.md`，必要时提议 ADR。
 - 人对人的问题一次一个：feature 选择、feature 命名和每道 grill 问题都通过 DSH 原生 `ask_user_question` 卡片提问，一次调用只带一个问题；卡片带清晰 header，推荐答案放第一项并标 `(Recommended)`/`（推荐）`，有意义的备选附 tradeoff 说明。卡片返回的 `selected`/自定义回答才是人的回答，跳过（`selected` 为空且无 `custom`）或 pending 不算确认。全局 `grilling` 的纯文字 Q1/Q2 格式与此冲突时，以本 skill 的卡片规则为准；`ask_user_question` 不可用时回退原有的文字提问协议。subagent 只并发互不依赖的问题，回答只是事实或意见，写入 Context 只能是 `agent-inferred` + `pending`，人的回答才是 `human-confirmed`。
 - 未决题生命周期：跳过或 timed pending 当下就把问题与未决原因（skipped，或尚未回答的 timed pending）写进 `spec.md` 的 `## 未决问题`，只写问题与原因，不写选项、推荐或问答过程，也不写成已确认的 Context record。不立刻重问，继续其余互不依赖的 frontier（依赖它的分支继续等待）；收尾前把仍未决的题各再问一次，仍无答案则保留；下次显式 `/workspace-grill-with-docs` 先复问这些题，回答后把决定写入「决策 / 非目标」并移除该项。默认 blocking 模式不产生 pending，只有 timed preset 会；pending 不是答案、原卡仍可回答，迟到回答按答案结算，到收尾仍未回答按未决处理。还有未决题时不宣称达成共识。
 - 每轮人确认后立即把决定追加到 `spec.md` 的「决策 / 非目标」，并把当轮确认的冲突追加到「对既有文档的影响」（冲突对象、判断与修改建议）；结束时通过 `superagent_context` 记录影响执行的 `human-confirmed` 决定并提示下一步；不自动改 `docs/prd.md` / `docs/design.md`，GLOSSARY/ADR 按 domain-modeling 即时更新。
-- 不保存问答过程、不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件；结束时提示下一步 `/to-spec` 或补全 spec 后 `/to-tickets`。
+- 不保存问答过程、不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件；结束时提示下一步：用 `/workspace-to-spec` 整理 spec，再用 `/workspace-to-tickets` 拆票，然后 `/workspace-implement-spec`。
+
+### 本地工作流（`workspace-to-spec` / `workspace-to-tickets` / `workspace-implement-spec`）
+
+- 三个 skill 由插件自带、仅人类可调用（`userInvocable: true`、`modelInvocable: false`），并加入 Worker 的插件 skill 禁用列表；provider 保持 `dsh-superagent-workbench`，描述随 `localizeHostText` 走中英文。插件不注册外部短名，也不需要安装 Matt Pocock skills；全局 `grilling` / `domain-modeling` 仍可选复用。
+- `workspace-to-spec`：选择一个 feature（唯一自动定位，多个列给人选，没有则问名并建目录/spec 骨架），只综合当前对话、工作区文档、已有 `spec.md` / tickets 和 grill 结论；补全缺失的 Problem Statement、Solution、User Stories、Implementation Decisions、Testing Decisions、Out of Scope、Further Notes。保留已有「决策 / 非目标」「对既有文档的影响」「未决问题」及已确认决定，只补缺失不覆盖；无法从现有材料得出的事实标 `待补`/未决，不编造、不把未确认推荐写成决定、不自动改 `docs/prd.md` / `docs/design.md`；不重新访谈（除 feature 选择外不发 `ask_user_question`）、不存问答过程、不建 `grill.md`；结束时提示 spec 路径与下一步 `workspace-to-tickets`。
+- `workspace-to-tickets`：读 spec 与现有 tickets；spec 缺失即停止并提示先 `workspace-to-spec`。拆票前先展示方案——每张票的标题、`Blocked by`、交付范围、切片粒度——经人明确确认或调整后才写本地文件，不直接落盘；切成可端到端验证的垂直小切片，按依赖上游编号并保留 `Blocked by`。一票一文件写 `.scratch/<feature>/issues/NN-*.md`，用插件 Task 票格式（What to build / Blocked by / Status / 可勾选验收）；不创建/关闭父 issue、不建 Task worktree、不派 Worker、不启动 run；写完后提示 `workspace-implement-spec`。
+- `workspace-to-tickets` 只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不读写外部 issue tracker、不需要 Gitee 凭据；本地 `.scratch` 是唯一 tracker。
+- `workspace-implement-spec` 是 `workspace-run` 的薄别名：不是第二套 orchestrator、run store、Worker 调度或 review 路径，而是读取同目录的 `workspace-run.md` 并走同一套 `superagent_run` 循环、状态、租约、集成与 review。Host 在 `workspace-run-operations` 的显式调用判断里同时接受 `workspace-run` 与 `workspace-implement-spec`（skill-invocation 事件，或用户消息首行 `/workspace-implement-spec` 命令形式），仍是一次消费一次；`/workspace-run` 保持可用。
+- spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 与 `workspace-implement-spec` 先列出每条未决项及其影响范围，由人明确确认后才继续（也可拒绝或先回 `workspace-grill-with-docs`）；这不是硬闸门，不宣称达成共识，也不在本 feature 里结算或移除未决项。
 
 ### 上下文
 
@@ -105,7 +114,7 @@
 
 ### `/workspace-run` 编排
 
-- `workspace-run` 是仅人类可调用的 skill（model-invocable=false）；必须显式 `/workspace-run` 才能启动，一次只处理一个 feature，多 feature 必须先选定。
+- `workspace-run`（以及薄别名 `workspace-implement-spec`）是仅人类可调用的 skill（model-invocable=false）；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature，多 feature 必须先选定。
 - 主会话提交计划后由 Host 确定性调度：按票号顺序找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个活动 Worker。
 - 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树 → 生成并校验 Task Packet → 启动 Worker → 收 Report → 主控验收/集成 → 更新票和 Context record → 下一个。
 - 非 `done` Report 后最多自动重派一次，且只在主控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
@@ -148,6 +157,9 @@
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
 | `workspace-grill-with-docs` skill | spec 前的可选需求 Grill；仅人可调用 |
 | `workspace-run` skill | 编排循环；仅人可调用 |
+| `workspace-implement-spec` skill | `workspace-run` 的薄别名，共用同一 `superagent_run` 循环与授权；仅人可调用 |
+| `workspace-to-spec` skill | 从现有对话/文档/grill 结论整理一个 feature 的 spec；仅人可调用 |
+| `workspace-to-tickets` skill | 先给方案再写本地 `.scratch` Task 票；仅人可调用 |
 
 所有工具带 `superagent_` 前缀，仅主会话可用；Worker 被显式拒绝或从工具列表中移除。
 

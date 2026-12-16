@@ -4,7 +4,7 @@ This is the `workspace-grill-with-docs` skill. It is an optional requirement
 grill that runs before a spec: you challenge the requirement with the human and
 record the confirmed decisions. The human starts it by explicitly invoking
 `/workspace-grill-with-docs`; the model never starts it on its own. It is not a
-gate, so it never blocks `/implement-spec`.
+gate, so it never blocks `/workspace-implement-spec`.
 
 You are the main Session bound to one Workspace. Workers never run this skill.
 
@@ -148,7 +148,7 @@ another question tool or question UI.
      it when a later answer to the original pending card settles it.
    - Write only those three sections. Leave `Problem Statement`, `Solution`,
      `User Stories`, `Implementation Decisions`, and `Testing Decisions` to
-     `/to-spec` or the human.
+     `/workspace-to-spec` or the human.
    - Keep the Q&A in the conversation: write no transcript and no `grill.md`.
      An unresolved item carries only the question and the reason, never the
      conversation.
@@ -159,10 +159,11 @@ another question tool or question UI.
      and the decision statement. Do not record process notes or the interview.
      Do not write a Context record for an unresolved item — a skipped or
      pending question stays out of Context until a human answer confirms it.
-   - Report the spec path and the next step: complete the spec with `/to-spec`,
-     or finish it and run `/to-tickets`. This skill runs neither of those flows
-     nor `/workspace-run`. If items remain in `## 未决问题`, report them and
-     say shared understanding is not reached; the next explicit
+   - Report the spec path and the next step: synthesize the spec with
+     `/workspace-to-spec`, then split it with `/workspace-to-tickets`, then run
+     `/workspace-implement-spec`. This skill runs none of those flows nor
+     `/workspace-run`. If items remain in `## 未决问题`, report them and say
+     shared understanding is not reached; the next explicit
      `/workspace-grill-with-docs` invocation re-asks them first.
 
 ## Embedded fallback

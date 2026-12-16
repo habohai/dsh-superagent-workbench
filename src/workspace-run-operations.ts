@@ -20,7 +20,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ContextOperations } from './context-operations.js'
 import type { ContextScopeEntry } from './context-record.js'
-import { WORKSPACE_RUN_SKILL_NAME } from './skills.js'
+import { WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES } from './skills.js'
 import { isWorkerReportEntry } from './task-integration-operations.js'
 import type { TaskIntegrationOperations, TaskIntegrationResult } from './task-integration-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
@@ -251,7 +251,7 @@ async function resolveFeature(root: string, requested: string | undefined): Prom
   if (features.length > 1) {
     throw new WorkspaceRunError(
       'feature-required',
-      `Multiple features exist (${features.join(', ')}); select exactly one feature for /workspace-run. `
+      `Multiple features exist (${features.join(', ')}); select exactly one feature for /workspace-run or /workspace-implement-spec. `
         + 'The run never crosses features automatically.',
       { available: features },
     )
@@ -274,12 +274,14 @@ async function latestInvocationSeq(
     const source = message.source
     if (source === undefined || source === null || typeof source !== 'object') continue
     let matches = false
-    if (source.kind === 'skill-invocation' && source.name === WORKSPACE_RUN_SKILL_NAME) {
-      matches = true
+    if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
+      matches = WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES.some(name => name === source.name)
     } else if (source.kind === 'user') {
       const text = contentText(message.content ?? []).trim()
       const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
-      matches = firstLine === '/workspace-run' || firstLine.startsWith('/workspace-run ')
+      matches = WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES.some(name => (
+        firstLine === `/${name}` || firstLine.startsWith(`/${name} `)
+      ))
     }
     if (!matches) continue
     const seq = Number(event.seq)
@@ -563,8 +565,8 @@ export function createWorkspaceRunOperations(
       if (invocationSeq === undefined) {
         throw new WorkspaceRunError(
           'explicit-invocation-required',
-          'A run starts only after the human explicitly invokes /workspace-run in this Session. '
-            + 'The model cannot start the loop on its own; ask the human to invoke /workspace-run.',
+          'A run starts only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
+            + 'The model cannot start the loop on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
         )
       }
       const before = await store.read()
@@ -572,8 +574,8 @@ export function createWorkspaceRunOperations(
       if (invocationSeq <= consumed) {
         throw new WorkspaceRunError(
           'explicit-invocation-required',
-          'This /workspace-run invocation has already been consumed by a started run. '
-            + 'A new run requires a new explicit human invocation of /workspace-run.',
+          'This run invocation has already been consumed by a started run. '
+            + 'A new run requires a new explicit human invocation of /workspace-run or /workspace-implement-spec.',
           { invocationSeq, consumedInvocationSeq: consumed },
         )
       }
@@ -629,7 +631,7 @@ export function createWorkspaceRunOperations(
           if (invocationSeq <= currentConsumed) {
             throw new WorkspaceRunError(
               'explicit-invocation-required',
-              'This /workspace-run invocation was consumed by another start. A new explicit human invocation is required.',
+              'This run invocation was consumed by another start. A new explicit human invocation of /workspace-run or /workspace-implement-spec is required.',
               { invocationSeq, consumedInvocationSeq: currentConsumed },
             )
           }

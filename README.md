@@ -46,7 +46,7 @@
 
 ### 需求 Grill（`workspace-grill-with-docs` skill）
 
-可选、仅人触发：写 spec 前由人显式输入 `/workspace-grill-with-docs` 启动，不做强制闸门，不拦截 `/implement-spec`。
+可选、仅人触发：写 spec 前由人显式输入 `/workspace-grill-with-docs` 启动，不做强制闸门，不拦截 `/workspace-implement-spec`。
 
 - 运行在绑定 Workspace 的主会话；一次只处理一个 feature（唯一自动定位、多个让人选、没有就问），未绑定则停止并提示从面板进入。
 - 先读工作区文档（`AGENTS.md`、`WORKSPACE.md`、`GLOSSARY.md`、`docs/prd.md`、`docs/design.md`、`docs/notes/context.md`、`docs/adr/*`）；文档只读一次，提问引用章节而不复述原文。
@@ -55,6 +55,15 @@
 - 未决题生命周期：跳过（`selected` 为空且无 `custom`）或 timed pending 当下，就把问题与未决原因写进 `spec.md` 的 `## 未决问题`（只写问题和原因，不写问答）、不立刻重问，继续其余互不依赖的 frontier；收尾前对仍未决的题再问一次，仍无答案则保留；下次显式 `/workspace-grill-with-docs` 先复问未决题，回答后记录决定并移除该项。未决题不写 `human-confirmed` Context record，还有未决题时不宣称达成共识。默认 blocking 模式不返回 pending；timed preset 的 pending 不是答案，原卡仍可回答，到收尾仍未回答按未决处理。
 - 每轮确认的决定立刻追加到 `spec.md` 的「决策 / 非目标」，冲突随轮次追加到「对既有文档的影响」（写清冲突对象、判断与修改建议，不自动修改 PRD/design）；结束时写影响执行的 `human-confirmed` Context records 并提示下一步。
 - 不保存问答过程，不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件。
+
+### 本地工作流 skills（`workspace-to-spec` / `workspace-to-tickets` / `workspace-implement-spec`）
+
+三个命令由插件自带、仅人类可调用（`modelInvocable: false`），覆盖 spec → tickets → 派活的完整闭环；不需要安装外部 Matt Pocock skills，也不注册它的短名。全局 `grilling` / `domain-modeling` 仍可选复用。
+
+- `workspace-to-spec`：读取当前对话、工作区文档、已有 grill 结论和既有 spec/tickets，把缺失的 spec 章节补齐（Problem Statement / Solution / User Stories / Implementation Decisions / Testing Decisions / Out of Scope / Further Notes）；不重新访谈、不追加需求问题。保留已有「决策 / 非目标」「对既有文档的影响」「未决问题」，不覆盖已确认决定；无法从现有材料得出的写 `待补`/未决，不编造，不自动修改 PRD/design，不写问答过程或 `grill.md`；结束时给出 spec 路径和下一步 `workspace-to-tickets`。
+- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）。只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
+- `workspace-implement-spec`：现有 `workspace-run` 的薄别名，不是第二套编排/状态。Host 把人类显式调用 `workspace-implement-spec`（skill invocation 或用户消息首行命令）和 `/workspace-run` 都认作同一套一次消费的 run 授权；两者共享 `superagent_run`、状态、租约、集成与 review，`/workspace-run` 仍然可用。
+- 未决问题：spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 和 `workspace-implement-spec` 先列出未决项及其影响范围，由人明确确认后才继续（可拒绝或先回去 `workspace-grill-with-docs`），不是硬闸门，也不宣称达成共识。
 
 ### 上下文
 
@@ -83,7 +92,7 @@
 
 ### `/workspace-run` 编排
 
-- `workspace-run` skill 仅人类可调用；必须显式 `/workspace-run` 才能启动，一次只处理一个 feature。
+- `workspace-run`（及其薄别名 `workspace-implement-spec`）仅人类可调用；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature。
 - Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权。

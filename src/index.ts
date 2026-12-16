@@ -32,8 +32,11 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import {
   registerWorkspaceGrillWithDocsSkill,
+  registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
   registerWorkspaceRunSkill,
+  registerWorkspaceToSpecSkill,
+  registerWorkspaceToTicketsSkill,
 } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createTaskIntegrationOperations } from './task-integration-operations.js'
@@ -61,8 +64,12 @@ export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
+  WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES,
   WORKSPACE_RUN_SKILL_NAME,
+  WORKSPACE_TO_SPEC_SKILL_NAME,
+  WORKSPACE_TO_TICKETS_SKILL_NAME,
 } from './skills.js'
 export { WORKSPACE_RUN_TOOL_NAME } from './workspace-run-tools.js'
 export { FINAL_REVIEW_TOOL_NAME } from './final-review-tools.js'
@@ -270,6 +277,9 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceInitSkill(ctx)
   registerWorkspaceRunSkill(ctx)
   registerWorkspaceGrillWithDocsSkill(ctx)
+  registerWorkspaceToSpecSkill(ctx)
+  registerWorkspaceToTicketsSkill(ctx)
+  registerWorkspaceImplementSpecSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
