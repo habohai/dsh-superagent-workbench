@@ -665,3 +665,52 @@ test('the panel falls back to the message for an unknown Host error code', async
     assert.equal(alert, message)
   }, { locale: 'zh' })
 })
+
+test('a claimed prompt invalidates the overview cache for the next panel mount', async () => {
+  const workspace = newWorkspace({ root: '/w/cache', title: 'Cache Workbench' })
+  const harness = createInitHarness([workspace], { '/w/cache': initialStatus() })
+  const { mod } = loadClient()
+  const client = createClientContext(harness, { mountedSession: 'session-1' })
+  mod.apply(client.ctx)
+  const Body = client.registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const mount = async () => {
+    const container = dom.window.document.createElement('div')
+    dom.window.document.body.appendChild(container)
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+    return { root, container }
+  }
+  let first: { root: ReturnType<typeof createRoot>; container: HTMLDivElement } | undefined
+  let second: { root: ReturnType<typeof createRoot>; container: HTMLDivElement } | undefined
+  try {
+    first = await mount()
+    assert.equal(radios(first.container).length, 4, 'the first mount claims and shows the prompt')
+    assert.equal(harness.parsedRequests().filter(request => request.action === 'overview').length, 1)
+    assert.equal(harness.parsedRequests().filter(request => request.action === 'init-claim').length, 1)
+
+    await act(async () => {
+      first?.root.unmount()
+    })
+    first?.container.remove()
+
+    second = await mount()
+    assert.equal(radios(second.container).length, 0, 'the claimed prompt is not shown again')
+    assert.ok(buttonByLabel(second.container, 'Initialize Cache Workbench'))
+    assert.equal(harness.parsedRequests().filter(request => request.action === 'overview').length, 2)
+    assert.equal(harness.parsedRequests().filter(request => request.action === 'init-claim').length, 1)
+  } finally {
+    await act(async () => {
+      first?.root.unmount()
+      second?.root.unmount()
+    })
+    first?.container.remove()
+    second?.container.remove()
+    restore()
+  }
+})
