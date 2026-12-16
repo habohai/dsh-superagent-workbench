@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Superagent 工作台",
+    "description": "为 DeepSeek Harness 提供需求 Workspace 的事实、初始化与上下文交接，以及临时 Worker 编排。",
+    "detail": "docs/DETAIL.md"
+  }
+}

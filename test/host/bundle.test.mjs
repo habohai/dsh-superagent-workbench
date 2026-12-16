@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+
+let host
+
+before(async () => {
+  host = await openRealHost({ bundle: true })
+})
+
+after(async () => {
+  await host?.close()
+})
+
+test('the official profile bundle patch loads the plugin and its validated config', async () => {
+  const names = host.ctx.tools.getAll().map(entry => entry.name)
+  assert.ok(names.includes('superagent_workspace'), 'bundle patch registered the Host tool')
+  assert.ok(names.includes('superagent_run'), 'bundle patch registered the run orchestration tool')
+  assert.ok(names.includes('superagent_review'), 'bundle patch registered the overall review tool')
+  assert.equal(names.includes('superagent_probe'), false, 'the T01 probe tool is gone')
+
+  const batch = await host.ctx.tools.execute({
+    calls: [{
+      type: 'tool-call',
+      id: 'bundle-workspace-call',
+      name: 'superagent_workspace',
+      arguments: JSON.stringify({ action: 'list' }),
+    }],
+    signal: new AbortController().signal,
+  })
+  const text = batch.results[0].result.content.map(block => block.text ?? '').join('')
+  assert.equal(batch.results[0].result.isError, false)
+  assert.match(text, /Workspace/i)
+
+  const skills = await host.ctx.skills.list()
+  assert.equal(skills.some(skill => skill.name === 'superagent-probe'), false)
+  const runSkill = skills.find(skill => skill.name === 'workspace-run')
+  assert.ok(runSkill, 'the plugin registers the workspace-run skill')
+  assert.equal(runSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-run')
+  assert.equal(runSkill.invocation.userInvocable, true, 'the human can invoke /workspace-run')
+  const runSkillDetail = await host.ctx.skills.get('workspace-run')
+  assert.match(runSkillDetail.content, /superagent_review/, 'the run skill tells the main Session to close out with the overall review')
+
+  const handle = await host.ctx.agents.create({
+    sessionId: 'bundle-command-agent',
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  try {
+    assert.ok(
+      host.ctx.commands.find(handle.agent, 'superagent-workspace'),
+      'bundle patch registered the panel session command',
+    )
+  } finally {
+    await handle.dispose()
+  }
+})

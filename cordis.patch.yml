@@ -1,0 +1,11 @@
+# Superagent Workbench: mounted as one Host row over the profile's core.
+# All values here are defaults; the plugin's Config validates them on load.
+- insert:
+    - id: superagent-workbench
+      name: 'dsh-superagent-workbench'
+      config:
+        worker:
+          maxConcurrent: 3
+        git:
+          timeoutMs: 120000
+          concurrency: 4

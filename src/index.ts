@@ -1,0 +1,326 @@
+/**
+ * Superagent Workbench Host entry.
+ *
+ * Provides the shared Workspace entry operations through the model-facing
+ * `superagent_workspace` tool and the panel's session command.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-commands'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-session-query'
+import type {} from '@deepseek-ai/dsh-user-questions'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import type {} from '@deepseek-ai/dsh-workspace'
+import type { Config } from './config.js'
+import { Config as ConfigSchema } from './config.js'
+import { registerWorkspaceCommand } from './command.js'
+import { createContextBriefOperations, registerContextBriefInjection } from './context-brief-operations.js'
+import { registerContextBriefTools } from './context-brief-tools.js'
+import { createContextOperations } from './context-operations.js'
+import { registerContextTools } from './context-tools.js'
+import { createInitOperations } from './init-operations.js'
+import { registerInitTools } from './init-tools.js'
+import { registerWorkspaceTools } from './tools.js'
+import { createGitRunner } from './git-runner.js'
+import { createTaskOperations } from './task-operations.js'
+import { createTaskPacketOperations } from './task-packet-operations.js'
+import { registerTaskPacketTools } from './task-packet-tools.js'
+import { registerTaskTools } from './task-tools.js'
+import { registerWorkspaceInitSkill, registerWorkspaceRunSkill } from './skills.js'
+import { createTaskWorktreeOperations } from './task-worktree-operations.js'
+import { createTaskIntegrationOperations } from './task-integration-operations.js'
+import { createWorkerOperations } from './worker-operations.js'
+import { createWorkerPolicyRegistry } from './worker-policy.js'
+import { registerWorkerTools } from './worker-tools.js'
+import { createWorkspaceRunOperations } from './workspace-run-operations.js'
+import { registerWorkspaceRunTools } from './workspace-run-tools.js'
+import { createFinalReviewOperations } from './final-review-operations.js'
+import { registerFinalReviewTools } from './final-review-tools.js'
+import { WorkspaceRunActivity } from './workspace-run-activity.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import { createRunRecoveryOperations } from './run-recovery-operations.js'
+import { registerRunRecoveryTools } from './run-recovery-tools.js'
+import { createWorkspaceOperations } from './workspace-operations.js'
+import { WorkspaceStore } from './workspace-store.js'
+
+export { Config } from './config.js'
+export { WORKSPACE_COMMAND_NAME } from './command.js'
+export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
+export { CONTEXT_TOOL_NAME } from './context-tools.js'
+export { WORKSPACE_TOOL_NAME } from './tools.js'
+export { TASK_TOOL_NAME } from './task-tools.js'
+export { INIT_TOOL_NAME } from './init-tools.js'
+export { WORKSPACE_INIT_SKILL_NAME, WORKSPACE_RUN_SKILL_NAME } from './skills.js'
+export { WORKSPACE_RUN_TOOL_NAME } from './workspace-run-tools.js'
+export { FINAL_REVIEW_TOOL_NAME } from './final-review-tools.js'
+export {
+  AUXILIARY_REVIEW_JSON_SCHEMA,
+  FinalReviewError,
+  createFinalReviewOperations,
+} from './final-review-operations.js'
+export type {
+  FinalReviewAuxiliaryInput,
+  FinalReviewAuxiliaryOutcome,
+  FinalReviewAuxiliaryResult,
+  FinalReviewCloseout,
+  FinalReviewErrorCode,
+  FinalReviewFindingTaskInput,
+  FinalReviewOperations,
+  FinalReviewRecordInput,
+  FinalReviewRecordResult,
+  FinalReviewStatusInput,
+  FinalReviewStatusResult,
+  FinalReviewSummary,
+  FinalReviewTaskSummary,
+} from './final-review-operations.js'
+export {
+  FinalReviewStore,
+  finalReviewStateKey,
+  finalReviewStatePath,
+} from './final-review.js'
+export type {
+  FinalReviewRecord,
+  FinalReviewState,
+  FinalReviewVerdict,
+  FinalReviewerKind,
+} from './final-review.js'
+export { RUN_RECOVERY_TOOL_NAME } from './run-recovery-tools.js'
+export {
+  RunRecoveryError,
+  createRunRecoveryOperations,
+} from './run-recovery-operations.js'
+export type {
+  RunRecoveryErrorCode,
+  RunRecoveryInput,
+  RunRecoveryOperations,
+  RunRecoveryResult,
+  RunRecoverySkippedTask,
+  RunRecoveryTaskResult,
+} from './run-recovery-operations.js'
+export {
+  WorkspaceRunError,
+  createWorkspaceRunOperations,
+} from './workspace-run-operations.js'
+export type {
+  WorkspaceRunErrorCode,
+  WorkspaceRunOperations,
+  WorkspaceRunResult,
+  WorkspaceRunStartInput,
+  WorkspaceRunStatusInput,
+  WorkspaceRunStatusResult,
+  WorkspaceRunTaskPlan,
+  WorkspaceRunTaskRepair,
+  WorkspaceRunTaskResult,
+  WorkspaceRunTaskSummary,
+} from './workspace-run-operations.js'
+export {
+  WorkspaceRunActivity,
+  defaultWorkspaceRunActivity,
+} from './workspace-run-activity.js'
+export type {
+  WorkspaceRunActivityKind,
+  WorkspaceRunActivityLease,
+} from './workspace-run-activity.js'
+export {
+  WorkspaceRunStore,
+  workspaceRunStateKey,
+  workspaceRunStatePath,
+} from './workspace-run.js'
+export type {
+  WorkspaceRunRecord,
+  WorkspaceRunSessionState,
+  WorkspaceRunState,
+  WorkspaceRunTaskState,
+} from './workspace-run.js'
+export {
+  INIT_AUTHOR,
+  REQUIREMENT_SOURCE_PENDING,
+  initializationStatement,
+  parseInitializationStatement,
+} from './init-contract.js'
+export {
+  appendInitializationRecord,
+  renderInitializationStatement,
+} from './initialization-record.js'
+export type { InitializationRecordInput } from './initialization-record.js'
+export { TASK_PACKET_TOOL_NAME } from './task-packet-tools.js'
+export { parseTaskPacketMarkdown } from './task-packet-operations.js'
+export type { ParsedTaskPacket } from './task-packet-operations.js'
+export {
+  WorkerSessionRecordError,
+  readWorkerSessionEvidence,
+} from './worker-session-record.js'
+export type {
+  WorkerSessionEvidence,
+  WorkerSessionRecordErrorCode,
+} from './worker-session-record.js'
+export {
+  TaskIntegrationError,
+  createTaskIntegrationOperations,
+} from './task-integration-operations.js'
+export type {
+  TaskIntegrationCleanupResult,
+  TaskIntegrationErrorCode,
+  TaskIntegrationInput,
+  TaskIntegrationOperations,
+  TaskIntegrationRepoResult,
+  TaskIntegrationResult,
+} from './task-integration-operations.js'
+export {
+  isPathInScope,
+  mergeTaskBranch,
+  outOfScopePaths,
+  preflightTaskRepoMerge,
+  taskBranchMergeState,
+} from './task-integration.js'
+export type {
+  TaskBranchMergeState,
+  TaskBranchMergeStateResult,
+  TaskRepoMergeResult,
+  TaskRepoPreflight,
+  TaskRepoPreflightInput,
+} from './task-integration.js'
+export { WORKER_TOOL_NAME } from './worker-tools.js'
+export {
+  WORKER_REPORT_FIELDS,
+  validateWorkerReport,
+} from './worker-report.js'
+export type { WorkerReport } from './worker-report.js'
+export {
+  createWorkerOperations,
+} from './worker-operations.js'
+export type {
+  WorkerDispatchInput,
+  WorkerDispatchOutcome,
+  WorkerDispatchResult,
+  WorkerOperations,
+} from './worker-operations.js'
+export {
+  TASK_PACKET_REPORT_FIELDS,
+  TASK_PACKET_REPORT_TOOL,
+  TaskPacketError,
+  createTaskPacketOperations,
+} from './task-packet-operations.js'
+export type {
+  TaskPacket,
+  TaskPacketContract,
+  TaskPacketDelivery,
+  TaskPacketFact,
+  TaskPacketFactInput,
+  TaskPacketInput,
+  TaskPacketModelRoute,
+  TaskPacketOperations,
+  TaskPacketPermissions,
+  TaskPacketPermissionsInput,
+  TaskPacketRepoResource,
+  TaskPacketResourceInput,
+  TaskPacketResources,
+  TaskPacketResult,
+} from './task-packet-operations.js'
+
+/** Cordis plugin name. */
+export const name = 'superagent-workbench'
+
+/** Host services this bundle needs before it activates. */
+export const inject = [
+  'agents',
+  'commands',
+  'sessionController',
+  'sessionQuery',
+  'skills',
+  'subagents',
+  'tools',
+  'tokenMeter',
+  'userQuestions',
+  'workspaceRegistry',
+  'workingDirectory',
+] as const
+
+/**
+ * Mount the plugin's Workspace operations and their tool and command entries.
+ * @param ctx - real DSH Host context.
+ * @param config - validated plugin configuration.
+ */
+export function apply(ctx: Context, config: Config): void {
+  // The loader validates Config, but direct mounting must not silently accept a
+  // hand-built invalid object and fall back to defaults.
+  const effective = ConfigSchema(config)
+
+  const store = new WorkspaceStore()
+  const operations = createWorkspaceOperations(ctx, store)
+  const contextOperations = createContextOperations(operations)
+  const initOperations = createInitOperations(ctx, store, operations, contextOperations)
+  registerWorkspaceTools(ctx, operations, initOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations)
+  registerInitTools(ctx, initOperations)
+  registerWorkspaceInitSkill(ctx)
+  registerWorkspaceRunSkill(ctx)
+  const git = createGitRunner(effective.git)
+  registerContextTools(ctx, contextOperations)
+  const briefOperations = createContextBriefOperations(ctx, operations)
+  operations.onBound(async (agent) => {
+    await briefOperations.maybeInject({ agent })
+  })
+  registerContextBriefTools(ctx, briefOperations)
+  registerContextBriefInjection(ctx, briefOperations)
+  const taskOperations = createTaskOperations(ctx, operations)
+  const worktreeOperations = createTaskWorktreeOperations({
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
+  const taskIntegrationOperations = createTaskIntegrationOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+    git,
+  })
+  registerTaskTools(ctx, taskOperations, worktreeOperations, taskIntegrationOperations)
+  const taskPacketOperations = createTaskPacketOperations({
+    workspace: operations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+  })
+  registerTaskPacketTools(ctx, taskPacketOperations)
+  const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const workerOperations = createWorkerOperations(ctx, {
+    tasks: taskOperations,
+    taskPackets: taskPacketOperations,
+    policies: workerPolicies,
+  })
+  registerWorkerTools(ctx, workerOperations)
+  const runStore = new WorkspaceRunStore()
+  const runActivity = new WorkspaceRunActivity()
+  const finalReviewOperations = createFinalReviewOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+    policies: workerPolicies,
+    runStore,
+  })
+  registerFinalReviewTools(ctx, finalReviewOperations)
+  const workspaceRunOperations = createWorkspaceRunOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+    taskPackets: taskPacketOperations,
+    workers: workerOperations,
+    integration: taskIntegrationOperations,
+    context: contextOperations,
+    maxConcurrent: effective.worker.maxConcurrent,
+    store: runStore,
+    activity: runActivity,
+  })
+  registerWorkspaceRunTools(ctx, workspaceRunOperations)
+  const runRecoveryOperations = createRunRecoveryOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    context: contextOperations,
+    git,
+    store: runStore,
+    activity: runActivity,
+  })
+  registerRunRecoveryTools(ctx, runRecoveryOperations)
+}

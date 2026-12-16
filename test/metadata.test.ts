@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { test } from 'node:test'
+
+const root = new URL('../../', import.meta.url)
+
+function json(path: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(new URL(path, root), 'utf8')) as Record<string, unknown>
+}
+
+test('package metadata, locales, icon, detail and skill assets are shippable', () => {
+  const pkg = json('package.json')
+  assert.equal(pkg.name, 'dsh-superagent-workbench')
+  assert.deepEqual(pkg.engines, { node: '^24.22.3 || >=26.13.1', dsh: '0.3.0-rc.2' })
+
+  const dsh = pkg.dsh as {
+    bundle?: { patch?: string }
+    client?: { platform?: string; external?: string[] }
+  }
+  assert.equal(dsh.bundle?.patch, './cordis.patch.yml')
+  assert.equal(dsh.client?.platform, 'web')
+  assert.ok(dsh.client?.external?.includes('react'))
+
+  const exports = pkg.exports as Record<string, unknown>
+  assert.ok(exports['./client'])
+  assert.ok(exports['./locale/*.json'])
+  assert.ok(exports['./icon'])
+  const files = pkg.files as string[]
+  for (const entry of ['lib', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'docs', 'assets']) {
+    assert.ok(files.includes(entry), `package files include ${entry}`)
+  }
+
+  for (const locale of ['en', 'zh']) {
+    const meta = (json(`locale/${locale}.json`) as {
+      meta?: { title?: string; description?: string; detail?: string }
+    }).meta
+    assert.ok(meta?.title && meta.title.length > 0, `${locale} title`)
+    assert.ok(meta?.description && meta.description.length > 0, `${locale} description`)
+    assert.equal(meta?.detail, 'docs/DETAIL.md')
+  }
+
+  assert.match(readFileSync(new URL('icon.svg', root), 'utf8'), /<svg\b/)
+  const detail = readFileSync(new URL('docs/DETAIL.md', root), 'utf8')
+  assert.ok(detail.includes('Superagent'))
+  assert.ok(readFileSync(new URL('README.md', root), 'utf8').includes('dsh-superagent-workbench'))
+  assert.ok(existsSync(new URL('assets/skills/workspace-init.md', root)))
+  assert.ok(existsSync(new URL('assets/skills/workspace-run.md', root)))
+})

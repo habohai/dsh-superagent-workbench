@@ -1,0 +1,740 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import {
+  emitStructured,
+  emitText,
+  report,
+  runPlan,
+  scriptedWorker,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const TASK_TOOL = 'superagent_task'
+const RUN_TOOL = 'superagent_run'
+const CONTEXT_TOOL = 'superagent_context'
+const REVIEW_TOOL = 'superagent_review'
+const REVIEW_HEADING = '# Read-only auxiliary review'
+
+let host
+let ctx
+let LlmAdapter
+const handles = []
+const disposers = []
+let counter = 0
+
+before(async () => {
+  host = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  ctx = host.ctx
+  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  ;({ LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  ))
+})
+
+after(async () => {
+  for (const dispose of disposers.reverse()) {
+    try {
+      dispose()
+    } catch {
+      // The Host may already have disposed the registration.
+    }
+  }
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+function nextProvider(label) {
+  counter += 1
+  return `review-${label}-${counter}`
+}
+
+function promptText(options) {
+  return (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+}
+
+function registerAdapter(provider, handler) {
+  const calls = []
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream(options) {
+      calls.push(options)
+      yield* handler(options)
+    }
+  }
+  const dispose = ctx.llm.registerAdapter([provider], new ScriptedAdapter())
+  disposers.push(dispose)
+  return calls
+}
+
+function providerHandler({ worker = scriptedWorker(), reviewer } = {}) {
+  return async function* handler(options) {
+    const toolNames = (options.tools ?? []).map(tool => tool.name)
+    if (!toolNames.includes('structured_output')) {
+      yield* emitText('acknowledged')
+      return
+    }
+    if (promptText(options).includes(REVIEW_HEADING)) {
+      if (reviewer === undefined) throw new Error('the test was not prepared for an auxiliary reviewer turn')
+      yield* reviewer(options)
+      return
+    }
+    yield* worker(options)
+  }
+}
+
+async function freshDir(label) {
+  return await mkdtemp(join(host.home, `${label}-`))
+}
+
+async function newAgent(sessionId, cwd, provider) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider, model: 'fake-model' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function createBoundWorkspace(label, provider) {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  const repos = [{
+    slot: 'repo-a',
+    main: join(base, 'repo-a-main'),
+    branch: `feature/${label}`,
+  }]
+  await createWorkbenchWorkspace(workspace, { title: `${label} workbench`, repos })
+  const agent = await newAgent(`${label}-main`, base, provider)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { base, workspace: await realpath(workspace), repos, agent }
+}
+
+async function writeTicket(workspace, feature, fileName, content) {
+  const directory = join(workspace, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  const path = join(directory, fileName)
+  await writeFile(path, content, 'utf8')
+  return path
+}
+
+async function pathExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+async function followupUser(agent, text) {
+  agent.followup({
+    id: `user-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+}
+
+async function runFeature(agent, feature, numbers) {
+  await followupUser(agent, '/workspace-run')
+  const started = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature,
+    plan: numbers.map(number => runPlan(feature, number)),
+  })
+  assert.equal(started.isError, false, started.text)
+  assert.equal(started.result.value.status, 'completed', started.result.value.message)
+  return started.result.value
+}
+
+function reviewRecord(overrides = {}) {
+  return {
+    action: 'record',
+    feature: 'demo',
+    reviewer: 'code-review',
+    verdict: 'pass',
+    summary: 'The completed Tasks match the spec and the repository standards; no findings.',
+    findings: [],
+    ...overrides,
+  }
+}
+
+function manualDoneTicket(number, title) {
+  return `# ${number}: ${title}
+
+**What to build:** ${title}.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** none
+
+- [ ] Preserve this checklist item
+`
+}
+
+test('the overall review is refused until every Task is done and integrated, and it creates no Review Task', async () => {
+  const provider = nextProvider('gate')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-gate', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await writeTicket(workspace, 'demo', '02-build-footer.md', ticketBody('02', 'Build footer'))
+  await writeTicket(workspace, 'manual', '01-manual-done.md', manualDoneTicket('01', 'Manual done'))
+
+  assert.ok(
+    ctx.tools.getAll().some(entry => entry.name === REVIEW_TOOL),
+    'the Host registers the overall review tool',
+  )
+
+  const starts = []
+  const release = ctx.on('subagent/start', info => { starts.push(info) }, { global: true })
+  try {
+    const notStarted = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+    assert.equal(notStarted.isError, false, notStarted.text)
+    assert.equal(notStarted.result.value.allDone, false)
+    assert.equal(notStarted.result.value.reviewable, false)
+    assert.deepEqual(
+      notStarted.result.value.closeout.completedTasks,
+      [],
+      'no Task is complete before the run',
+    )
+    assert.ok(notStarted.result.value.closeout.unresolved.length >= 2)
+
+    const refused = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'demo' }))
+    assert.equal(refused.isError, true, 'the review cannot run while Tasks are not done')
+    assert.match(refused.text, /done|integrat/i)
+    assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false)
+
+    const manual = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'manual' })
+    assert.equal(manual.isError, false, manual.text)
+    assert.equal(manual.result.value.allDone, false, 'done without an integration record is not integrated')
+    assert.equal(manual.result.value.tasks[0].integrated, false)
+    const manualRefused = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'manual' }))
+    assert.equal(manualRefused.isError, true)
+    assert.match(manualRefused.text, /integrat/i)
+    assert.equal(await pathExists(join(workspace, '.scratch', 'manual', 'reviews')), false)
+    assert.equal(starts.length, 0, 'a refused review starts no subagent')
+  } finally {
+    release()
+  }
+
+  const completed = await runFeature(agent, 'demo', ['01', '02'])
+  assert.deepEqual([...completed.completedTaskIds].sort(), ['demo/01', 'demo/02'])
+  const ready = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(ready.isError, false, ready.text)
+  assert.equal(ready.result.value.allDone, true)
+  assert.equal(ready.result.value.reviewable, true)
+  assert.equal(ready.result.value.tasks.length, 2)
+  assert.ok(ready.result.value.tasks.every(task => task.execution === 'done' && task.integrated === true))
+  assert.equal(ready.result.value.closeout.completedTasks.length, 2)
+
+  const issueFilesBefore = await readdir(join(workspace, '.scratch', 'demo', 'issues'))
+  const reviewStarts = []
+  const releaseReview = ctx.on('subagent/start', info => { reviewStarts.push(info) }, { global: true })
+  let recorded
+  try {
+    recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'demo' }))
+  } finally {
+    releaseReview()
+  }
+  assert.equal(recorded.isError, false, recorded.text)
+  assert.equal(reviewStarts.length, 0, 'a main-controller review creates no auxiliary subagent or Worker')
+  assert.equal(recorded.result.value.alreadyRecorded, false)
+  assert.equal(recorded.result.value.changed, true)
+  assert.equal(recorded.result.value.review.reviewer, 'code-review')
+  assert.equal(recorded.result.value.review.verdict, 'pass')
+  assert.deepEqual([...recorded.result.value.review.reviewedTaskIds].sort(), ['demo/01', 'demo/02'])
+  assert.equal(recorded.result.value.allDone, true)
+  assert.equal(
+    await readFile(join(workspace, recorded.result.value.review.file), 'utf8')
+      .then(text => text.includes('Verdict:** pass')),
+    true,
+  )
+  assert.deepEqual(
+    await readdir(join(workspace, '.scratch', 'demo', 'issues')),
+    issueFilesBefore,
+    'the overall review is not a Review Task',
+  )
+  const reference = `review:${recorded.result.value.review.file}`
+  const ticketFiles = await Promise.all(issueFilesBefore.map(file => readFile(join(workspace, '.scratch', 'demo', 'issues', file), 'utf8')))
+  assert.equal(ticketFiles.join('\n').split(reference).length - 1, 1,
+    'the review is referenced once from the last completed Task record')
+})
+
+test('an overall review is recorded exactly once and never pushes, merges a trunk branch, or opens a PR', async () => {
+  const provider = nextProvider('once')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { base, workspace, repos, agent } = await createBoundWorkspace('review-once', provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const requirement = join(workspace, 'repo-a')
+  const remote = join(base, 'remote.git')
+  await mkdir(remote, { recursive: true })
+  runGit(['init', '--bare', '-q'], remote)
+  runGit(['remote', 'add', 'origin', remote], requirement)
+  const mainHeadBefore = runGit(['rev-parse', 'main'], repos[0].main).trim()
+  const requirementHeadBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  const first = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(first.isError, false, first.text)
+  const value = first.result.value
+  assert.equal(value.alreadyRecorded, false)
+  assert.equal(value.changed, true)
+  assert.equal(value.review.file, '.scratch/demo/reviews/code-review.md')
+  assert.equal(value.review.cycle, 1)
+  assert.equal(value.review.reviewedTaskIds.length, 1)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews', 'code-review.md')), true)
+  const fileAfterFirst = await readFile(join(workspace, value.review.file), 'utf8')
+  assert.match(fileAfterFirst, /Reviewer:\*\* code-review/)
+  assert.match(fileAfterFirst, /Verdict:\*\* pass/)
+  assert.match(fileAfterFirst, /Reviewed Tasks:\*\* demo\/01/)
+  assert.match(fileAfterFirst, /Review cycle 1/)
+  assert.ok(fileAfterFirst.includes('The completed Tasks match the spec'))
+
+  const ticketAfterFirst = await readFile(ticketPath, 'utf8')
+  const reference = `review:${value.review.file}`
+  assert.equal(ticketAfterFirst.split(reference).length - 1, 1, 'the review is referenced once')
+  assert.match(ticketAfterFirst, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticketAfterFirst, /^\*\*Worker:\*\* none$/m)
+
+  const starts = []
+  const release = ctx.on('subagent/start', info => { starts.push(info) }, { global: true })
+  let second
+  try {
+    second = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  } finally {
+    release()
+  }
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.alreadyRecorded, true)
+  assert.equal(second.result.value.changed, false)
+  assert.equal(second.result.value.review.cycle, 1)
+  assert.equal(starts.length, 0, 'idempotent re-entry spawns no reviewer')
+  assert.equal(await readFile(join(workspace, value.review.file), 'utf8'), fileAfterFirst,
+    'idempotent re-entry does not duplicate the review file')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketAfterFirst,
+    'idempotent re-entry does not duplicate the ticket reference')
+
+  const conflict = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ summary: 'A different review summary.' }))
+  assert.equal(conflict.isError, true, 'a second different review over the same completed Task set is refused')
+  assert.equal(await readFile(join(workspace, value.review.file), 'utf8'), fileAfterFirst)
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketAfterFirst)
+
+  assert.equal(runGit(['rev-parse', 'main'], repos[0].main).trim(), mainHeadBefore,
+    'the trunk main branch is not moved')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHeadBefore,
+    'recording a review does not create a merge commit')
+  assert.equal(runGit(['ls-remote', 'origin'], requirement).trim(), '', 'nothing is pushed')
+  assert.equal(await pathExists(join(workspace, 'docs', 'pr')), false, 'no PR artifact is created')
+})
+
+test('review findings create new Tasks and a human-readable closeout without touching implementation', async () => {
+  const provider = nextProvider('findings')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, repos, agent } = await createBoundWorkspace('review-findings', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+  const requirement = join(workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const mainBefore = runGit(['rev-parse', 'main'], repos[0].main).trim()
+
+  const invalidPass = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    summary: 'Claimed pass with findings.',
+    findings: ['A finding cannot be part of a pass.'],
+  }))
+  assert.equal(invalidPass.isError, true, 'a pass with findings is refused')
+  assert.match(invalidPass.text, /pass|finding/i)
+  const invalidFindings = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'Findings verdict without findings.',
+    findings: [],
+  }))
+  assert.equal(invalidFindings.isError, true)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false)
+  assert.equal((await readdir(join(workspace, '.scratch', 'demo', 'issues'))).length, 1)
+
+  const findings = [
+    'The header input validation required by the Task acceptance criteria is missing.',
+    'The spec asks for a documented test command that the completed Task did not record.',
+  ]
+  const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'The implementation is incomplete against two acceptance criteria.',
+    findings,
+    findingTasks: [
+      {
+        title: 'Validate the header input',
+        whatToBuild: 'Add input validation for the header and cover it with tests.',
+      },
+      {
+        title: 'Record the documented test command',
+        whatToBuild: 'Document the test command required by the spec acceptance criteria.',
+      },
+    ],
+  }))
+  assert.equal(recorded.isError, false, recorded.text)
+  const value = recorded.result.value
+  assert.equal(value.review.verdict, 'findings')
+  assert.deepEqual(value.review.findings, findings)
+  assert.equal(value.review.findingTaskIds.length, 2)
+  assert.deepEqual([...value.createdTaskIds].sort(), ['demo/02', 'demo/03'])
+  assert.equal(value.allDone, false, 'new Tasks mean the feature is not all done')
+  assert.equal(value.changed, true)
+
+  const issueFiles = await readdir(join(workspace, '.scratch', 'demo', 'issues'))
+  assert.equal(issueFiles.length, 3, 'one new Task ticket per finding task')
+  assert.ok(issueFiles.includes('02-validate-the-header-input.md'))
+  assert.ok(issueFiles.includes('03-record-the-documented-test-command.md'))
+  const reviewFile = await readFile(join(workspace, value.review.file), 'utf8')
+  assert.match(reviewFile, /Verdict:\*\* findings/)
+  for (const finding of findings) assert.ok(reviewFile.includes(finding))
+  for (const taskId of ['demo/02', 'demo/03']) assert.ok(reviewFile.includes(taskId))
+
+  const listed = await callTool(ctx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
+  assert.equal(listed.isError, false, listed.text)
+  const tasks = listed.result.value.tasks
+  assert.equal(tasks.length, 3)
+  for (const taskId of ['demo/02', 'demo/03']) {
+    const task = tasks.find(candidate => candidate.id === taskId)
+    assert.ok(task, `${taskId} is a real Task ticket`)
+    assert.equal(task.execution, 'pending')
+    assert.equal(task.triageStatus, 'ready-for-agent')
+  }
+
+  assert.ok(value.closeout.message.includes('Completed Tasks'))
+  assert.ok(value.closeout.message.includes('demo/01'))
+  assert.ok(value.closeout.unresolved.some(item => item.includes(findings[0])))
+  assert.ok(value.closeout.unresolved.some(item => item.includes(findings[1])))
+  assert.ok(value.closeout.nextActions.some(action => /new Task|finding|review/i.test(action)))
+  assert.ok(value.closeout.nextActions.some(action => /PR|merge/i.test(action)))
+  assert.match(value.closeout.message, /Final PR\/merge remains the human/i)
+  assert.match(value.closeout.message, /no PR was created/i)
+
+  const reviewFileBeforeRepeat = reviewFile
+  const ticketAfterFirst = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-header.md'), 'utf8')
+  const repeat = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'The implementation is incomplete against two acceptance criteria.',
+    findings,
+    findingTasks: [
+      {
+        title: 'Validate the header input',
+        whatToBuild: 'Add input validation for the header and cover it with tests.',
+      },
+      {
+        title: 'Record the documented test command',
+        whatToBuild: 'Document the test command required by the spec acceptance criteria.',
+      },
+    ],
+  }))
+  assert.equal(repeat.isError, false, repeat.text)
+  assert.equal(repeat.result.value.alreadyRecorded, true)
+  assert.equal(repeat.result.value.changed, false)
+  assert.equal((await readdir(join(workspace, '.scratch', 'demo', 'issues'))).length, 3,
+    'idempotent re-entry creates no duplicate finding Tasks')
+  assert.equal(await readFile(join(workspace, value.review.file), 'utf8'), reviewFileBeforeRepeat)
+  assert.equal(await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-header.md'), 'utf8'), ticketAfterFirst)
+
+  const secondTask = tasks.find(candidate => candidate.id === 'demo/02')
+  const created = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'create_worktree',
+    feature: 'demo',
+    task: 'demo/02',
+    repos: ['repo-a'],
+  })
+  assert.equal(created.isError, false, created.text)
+  const secondStem = basename(secondTask.file, '.md')
+  const status = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  assert.equal(status.result.value.allDone, false)
+  assert.equal(status.result.value.reviewStale, true)
+  assert.deepEqual(status.result.value.closeout.preservedWorktrees,
+    [`.scratch/demo/worktrees/${secondStem}/repo-a`])
+  assert.deepEqual(status.result.value.closeout.preservedBranches, [`task/demo/${secondStem}`])
+  assert.ok(status.result.value.closeout.nextActions.some(action => /worktree|branch|preserv/i.test(action)))
+  assert.match(status.result.value.closeout.message, /Preserved worktrees/)
+
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), headBefore,
+    'recording a review does not modify the requirement branch')
+  assert.equal(runGit(['rev-parse', 'main'], repos[0].main).trim(), mainBefore,
+    'recording a review does not merge the trunk branch')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '',
+    'the Workspace remains clean after the review and finding Tasks')
+})
+
+test('a new Task reopens the review and the next completed Task set gets its own cycle appended', async () => {
+  const provider = nextProvider('reopen')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-reopen', provider)
+  const firstTicket = await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const first = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.review.cycle, 1)
+  const reviewFile = first.result.value.review.file
+  const fileAfterFirst = await readFile(join(workspace, reviewFile), 'utf8')
+  const firstTicketAfterReview = await readFile(firstTicket, 'utf8')
+
+  const secondTicket = await writeTicket(workspace, 'demo', '02-follow-up.md', ticketBody('02', 'Follow up'))
+  const reopened = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(reopened.isError, false, reopened.text)
+  assert.equal(reopened.result.value.allDone, false, 'a new Task means the feature is not all done')
+  assert.equal(reopened.result.value.reviewable, false)
+  assert.equal(reopened.result.value.reviewStale, true)
+  assert.ok(reopened.result.value.review, 'the earlier review record stays traceable')
+  assert.ok(reopened.result.value.closeout.unresolved.some(item => item.includes('demo/02')))
+
+  const refused = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord())
+  assert.equal(refused.isError, true, 'no review is recorded while the new Task is unfinished')
+  assert.equal(await readFile(join(workspace, reviewFile), 'utf8'), fileAfterFirst)
+  assert.equal(await readFile(firstTicket, 'utf8'), firstTicketAfterReview)
+
+  await runFeature(agent, 'demo', ['02'])
+  const ready = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(ready.isError, false, ready.text)
+  assert.equal(ready.result.value.allDone, true)
+  assert.equal(ready.result.value.reviewable, true)
+  assert.equal(ready.result.value.reviewStale, true)
+
+  const second = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    summary: 'The follow-up Task also matches the spec; the overall review passes.',
+  }))
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.alreadyRecorded, false)
+  assert.equal(second.result.value.changed, true)
+  assert.equal(second.result.value.review.cycle, 2)
+  assert.equal(second.result.value.reviewStale, false)
+  const fileAfterSecond = await readFile(join(workspace, reviewFile), 'utf8')
+  assert.ok(fileAfterSecond.startsWith(fileAfterFirst), 'the earlier review history is preserved')
+  assert.match(fileAfterSecond, /Review cycle 2/)
+  assert.match(fileAfterSecond, /The follow-up Task also matches the spec/)
+  assert.equal(await readdir(join(workspace, '.scratch', 'demo', 'reviews')).then(entries => entries.length), 1,
+    'one reviewer keeps one review file')
+
+  const firstAfterSecond = await readFile(firstTicket, 'utf8')
+  const secondAfterSecond = await readFile(secondTicket, 'utf8')
+  const reference = `review:${reviewFile}`
+  assert.equal(firstAfterSecond.split(reference).length - 1, 1, 'the first Task keeps its single reference')
+  assert.equal(secondAfterSecond.split(reference).length - 1, 1, 'the new last completed Task carries the new reference')
+})
+
+test('an auxiliary reviewer is read-only, has no Task ticket, and records the review once', async () => {
+  const provider = nextProvider('auxiliary')
+  let reviewerGate
+  let reviewerStarted
+  let reviewerOptions
+  let reviewerStreams = 0
+  registerAdapter(provider, async function* handler(options) {
+    const toolNames = (options.tools ?? []).map(tool => tool.name)
+    if (!toolNames.includes('structured_output')) {
+      yield* emitText('acknowledged')
+      return
+    }
+    if (promptText(options).includes(REVIEW_HEADING)) {
+      reviewerOptions = options
+      reviewerStreams += 1
+      reviewerStarted.resolve()
+      await reviewerGate.promise
+      yield* emitStructured({
+        verdict: 'pass',
+        summary: 'The read-only auxiliary review found no issues.',
+        findings: [],
+      })
+      return
+    }
+    yield* scriptedWorker()(options)
+  })
+  const { workspace, repos, agent } = await createBoundWorkspace('review-aux', provider)
+  await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'demo', 'spec.md'), '# Spec placeholder\n', 'utf8')
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+  const requirement = join(workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  reviewerGate = (() => {
+    let release
+    const promise = new Promise(resolve => { release = resolve })
+    return { promise, release }
+  })()
+  reviewerStarted = (() => {
+    let resolve
+    const promise = new Promise(grant => { resolve = grant })
+    return { promise, resolve }
+  })()
+
+  const watcher = []
+  let reviewerAgent
+  const releaseCreated = ctx.on('agent/created', ({ agent: created }) => {
+    if (created.session.header.origin === 'subagent') {
+      watcher.push(created)
+      reviewerAgent = created
+    }
+    return undefined
+  }, { global: true })
+  const starts = []
+  const releaseStarted = ctx.on('subagent/start', info => { starts.push(info) }, { global: true })
+
+  let pending
+  try {
+    pending = callTool(ctx, agent, REVIEW_TOOL, {
+      action: 'auxiliary',
+      feature: 'demo',
+      reviewer: 'aux-review',
+    })
+    await reviewerStarted.promise
+    assert.equal(watcher.length, 1, 'the auxiliary reviewer is the only new subagent')
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].provider, 'spawn')
+    assert.equal(String(starts[0].parentSessionId), String(agent.id))
+    const child = watcher[0]
+    assert.equal(child.session.header.origin, 'subagent')
+    assert.equal(child.session.header.parentSession, agent.id)
+
+    const visible = ctx.tools.getAll(reviewerAgent).map(entry => entry.name)
+    for (const allowed of ['read', 'glob', 'grep', 'structured_output']) {
+      assert.ok(visible.includes(allowed), `read-only reviewer includes ${allowed}: ${visible.join(', ')}`)
+    }
+    for (const denied of [
+      'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill',
+      'superagent_workspace', 'superagent_context', 'superagent_context_brief',
+      'superagent_init', 'superagent_task', 'superagent_task_packet', 'superagent_worker',
+      'superagent_run', REVIEW_TOOL,
+    ]) {
+      assert.equal(visible.includes(denied), false, `read-only reviewer excludes ${denied}`)
+    }
+    assert.ok(promptText(reviewerOptions).includes('.scratch/demo/spec.md'),
+      'the auxiliary reviewer is pointed at the spec contract')
+    assert.ok(promptText(reviewerOptions).includes('docs/agents/review.md'),
+      'the auxiliary reviewer is pointed at the Workspace review convention')
+
+    const ticketPath = join(workspace, '.scratch', 'demo', 'issues', '01-build-header.md')
+    const ticketBefore = await readFile(ticketPath, 'utf8')
+    const ledgerPath = join(workspace, 'docs', 'notes', 'context.md')
+    const ledgerBefore = await readFile(ledgerPath, 'utf8')
+    const forbiddenCalls = [
+      [REVIEW_TOOL, { action: 'status', feature: 'demo' }],
+      [TASK_TOOL, { action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'failed' }],
+      [CONTEXT_TOOL, {
+        id: 'ctx-review-escape',
+        date: '2026-12-15',
+        author: 'aux-review',
+        origin: 'agent-inferred',
+        status: 'pending',
+        scope: [{ kind: 'repo', value: 'repo-a' }],
+        statement: 'A reviewer cannot write a Context record.',
+      }],
+    ]
+    for (const [tool, args] of forbiddenCalls) {
+      const rejected = await callTool(ctx, reviewerAgent, tool, args)
+      assert.equal(rejected.isError, true, `${tool} is unavailable to a read-only auxiliary reviewer`)
+    }
+    const ticketAfterAttempts = await readFile(ticketPath, 'utf8')
+    assert.equal(ticketAfterAttempts, ticketBefore, 'the reviewer cannot modify a Task ticket')
+    assert.equal(await readFile(ledgerPath, 'utf8'), ledgerBefore,
+      'the reviewer cannot modify the Context ledger')
+  } finally {
+    reviewerGate.release()
+  }
+  let result
+  try {
+    result = await pending
+  } finally {
+    releaseCreated()
+    releaseStarted()
+  }
+  assert.equal(result.isError, false, result.text)
+  const value = result.result.value
+  assert.equal(value.outcome, 'recorded')
+  assert.equal(value.alreadyRecorded, false)
+  assert.equal(value.changed, true)
+  assert.equal(value.review.reviewer, 'aux-review')
+  assert.equal(value.review.reviewerKind, 'auxiliary-read-only')
+  assert.equal(value.review.reviewerSessionId, String(watcher[0].id))
+  assert.equal(value.review.verdict, 'pass')
+  assert.equal(value.review.file, '.scratch/demo/reviews/aux-review.md')
+  const reviewFile = await readFile(join(workspace, value.review.file), 'utf8')
+  assert.match(reviewFile, /Reviewer Kind:\*\* auxiliary-read-only/)
+  assert.match(reviewFile, /Reviewer Session:\*\*/)
+  assert.ok(reviewFile.includes(String(watcher[0].id)))
+
+  const listed = await callTool(ctx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
+  assert.equal(listed.isError, false, listed.text)
+  assert.equal(listed.result.value.tasks.length, 1, 'the auxiliary reviewer has no Task ticket')
+  const task = listed.result.value.tasks[0]
+  assert.equal(task.execution, 'done')
+  assert.equal(task.worker, 'none', 'the reviewer never appears as an active Worker')
+  assert.equal(
+    (await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-header.md'), 'utf8'))
+      .split(`review:${value.review.file}`).length - 1,
+    1,
+  )
+
+  const second = await callTool(ctx, agent, REVIEW_TOOL, {
+    action: 'auxiliary',
+    feature: 'demo',
+    reviewer: 'aux-review',
+  })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.alreadyRecorded, true)
+  assert.equal(second.result.value.changed, false)
+  assert.equal(second.result.value.outcome, 'already-recorded')
+  assert.equal(reviewerStreams, 1, 'idempotent auxiliary re-entry does not spawn a second reviewer')
+  assert.equal(starts.length, 1)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), headBefore,
+    'the review itself modifies no implementation')
+})
+
+test('a review can be recorded in the PR review directory when a PR already exists', async () => {
+  const provider = nextProvider('pr')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-pr', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    reviewer: 'pr-review',
+    pr: '12',
+  }))
+  assert.equal(recorded.isError, false, recorded.text)
+  assert.equal(recorded.result.value.review.file, 'docs/pr/12/review-pr-review.md')
+  assert.equal(await pathExists(join(workspace, 'docs', 'pr', '12', 'review-pr-review.md')), true)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false,
+    'a PR review is written to the PR directory instead of the pre-PR location')
+  assert.match(
+    await readFile(join(workspace, 'docs', 'pr', '12', 'review-pr-review.md'), 'utf8'),
+    /Reviewer:\*\* pr-review/,
+  )
+  assert.equal(
+    await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-header.md'), 'utf8')
+      .then(text => text.includes('review:docs/pr/12/review-pr-review.md')),
+    true,
+  )
+})

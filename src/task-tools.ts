@@ -1,0 +1,459 @@
+/**
+ * Model-facing Task tool for the bound main Session. It reads Task tickets and
+ * their readiness, changes execution state, and appends Report summaries.
+ * Worker (subagent-origin) Sessions and Sessions that are not the Workspace's
+ * bound main Session are rejected by the shared Host operations.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ExecutionState, ReportStatus } from './task-tickets.js'
+import type { TaskListResult, TaskOperations, TaskReadinessResult, TaskView } from './task-operations.js'
+import type { TaskIntegrationOperations } from './task-integration-operations.js'
+import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import { guardToolFromWorkers } from './worker-tool-visibility.js'
+
+/** Tool name, kept under the plugin's `superagent_` prefix. */
+export const TASK_TOOL_NAME = 'superagent_task'
+
+const EXECUTION_ENTRY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    execution: { type: 'integer', required: true },
+    status: { type: 'string', required: true },
+    worker: { type: 'string', required: true },
+    time: { type: 'string' },
+    summary: { type: 'string' },
+    reference: { type: 'string' },
+    artifacts: { type: 'array', items: { type: 'string' } },
+    verification: { type: 'array', items: { type: 'string' } },
+    unresolved: { type: 'array', items: { type: 'string' } },
+    continuation: { type: 'string' },
+  },
+} as const
+
+const BLOCKER_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    raw: { type: 'string', required: true },
+    resolved: { type: 'boolean', required: true },
+    taskId: { type: 'string' },
+    title: { type: 'string' },
+    execution: { type: 'string' },
+    reason: { type: 'string' },
+  },
+} as const
+
+const UNRESOLVED_BLOCKER_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    raw: { type: 'string', required: true },
+    reason: { type: 'string', required: true },
+  },
+} as const
+
+const TASK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    number: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    file: { type: 'string', required: true },
+    triageStatus: { type: 'string' },
+    execution: { type: 'string', required: true },
+    worker: { type: 'string', required: true },
+    reportsSummary: { type: 'string', required: true },
+    blockedBy: { type: 'string', required: true },
+    blockers: { type: 'array', required: true, items: BLOCKER_SCHEMA },
+    unresolvedBlockers: { type: 'array', required: true, items: UNRESOLVED_BLOCKER_SCHEMA },
+    executionEntries: { type: 'array', required: true, items: EXECUTION_ENTRY_SCHEMA },
+    eligibility: { type: 'string', required: true },
+    ready: { type: 'boolean', required: true },
+    reasons: { type: 'array', required: true, items: { type: 'string' } },
+    errors: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+const INTEGRATION_REPO_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    repo: { type: 'string', required: true },
+    requirementPath: { type: 'string', required: true },
+    requirementBranch: { type: 'string' },
+    taskWorktree: { type: 'string' },
+    taskBranch: { type: 'string' },
+    baseline: { type: 'string' },
+    taskHead: { type: 'string' },
+    previousHead: { type: 'string' },
+    mergeCommit: { type: 'string' },
+    status: { type: 'string', required: true },
+    reason: { type: 'string' },
+  },
+} as const
+
+const INTEGRATION_CLEANUP_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    changed: { type: 'boolean' },
+    taskRoot: { type: 'string' },
+    branch: { type: 'string' },
+    error: { type: 'string' },
+    repos: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          repo: { type: 'string', required: true },
+          requirementPath: { type: 'string', required: true },
+          worktreePath: { type: 'string', required: true },
+          branch: { type: 'string', required: true },
+          baseline: { type: 'string' },
+          status: { type: 'string', required: true },
+        },
+      },
+    },
+  },
+} as const
+
+const INTEGRATION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    taskId: { type: 'string', required: true },
+    outcome: { type: 'string', required: true },
+    execution: { type: 'string', required: true },
+    integratedRepos: { type: 'array', required: true, items: { type: 'string' } },
+    notIntegratedRepos: { type: 'array', required: true, items: { type: 'string' } },
+    repos: { type: 'array', required: true, items: INTEGRATION_REPO_SCHEMA },
+    cleanup: INTEGRATION_CLEANUP_SCHEMA,
+    recordExecution: { type: 'integer' },
+  },
+} as const
+
+const TASK_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+    workspace: { type: 'string' },
+    feature: { type: 'string' },
+    tasks: { type: 'array', items: TASK_SCHEMA },
+    ready: { type: 'array', items: { type: 'string' } },
+    ineligible: { type: 'array', items: { type: 'string' } },
+    task: TASK_SCHEMA,
+    changed: { type: 'boolean' },
+    execution: { type: 'integer' },
+    worktree: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        taskId: { type: 'string', required: true },
+        taskRoot: { type: 'string', required: true },
+        branch: { type: 'string', required: true },
+        repos: {
+          type: 'array',
+          required: true,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              repo: { type: 'string', required: true },
+              requirementPath: { type: 'string', required: true },
+              worktreePath: { type: 'string', required: true },
+              branch: { type: 'string', required: true },
+              baseline: { type: 'string' },
+              status: { type: 'string', required: true },
+            },
+          },
+        },
+        changed: { type: 'boolean', required: true },
+      },
+    },
+    integration: INTEGRATION_SCHEMA,
+  },
+} as const
+
+function describeTask(task: TaskView): string {
+  const triage = task.triageStatus === undefined ? '' : `, triage Status ${task.triageStatus}`
+  return `${task.id} ${JSON.stringify(task.title)}: execution=${task.execution}, worker=${task.worker}, `
+    + `eligibility=${task.eligibility}${triage}`
+}
+
+function describeList(result: TaskListResult): string {
+  if (result.tasks.length === 0) {
+    return `Feature ${result.feature} has no Task tickets.`
+  }
+  const lines = result.tasks.map(task => `- ${describeTask(task)}`)
+  for (const task of result.tasks) {
+    for (const blocker of task.unresolvedBlockers) {
+      lines.push(`  unresolved blocker on ${task.id}: ${JSON.stringify(blocker.raw)} — ${blocker.reason}`)
+    }
+    for (const error of task.errors) {
+      lines.push(`  ticket error on ${task.id}: ${error}`)
+    }
+  }
+  return `Feature ${result.feature} has ${result.tasks.length} Task ticket(s):\n${lines.join('\n')}`
+}
+
+function describeReadiness(result: TaskReadinessResult): string {
+  const parts: string[] = []
+  if (result.ready.length === 0) {
+    parts.push(`No tasks are ready in feature ${result.feature}.`)
+  } else {
+    parts.push(`Ready tasks in feature ${result.feature}: ${result.ready.join(', ')}.`)
+  }
+  if (result.ineligible.length > 0) {
+    parts.push(`Ineligible tasks: ${result.ineligible.join(', ')}.`)
+  }
+  for (const task of result.tasks) {
+    for (const blocker of task.unresolvedBlockers) {
+      parts.push(`Unresolved blocker on ${task.id}: ${JSON.stringify(blocker.raw)} — ${blocker.reason}`)
+    }
+    for (const error of task.errors) {
+      parts.push(`Ticket error on ${task.id}: ${error}`)
+    }
+  }
+  return parts.join('\n')
+}
+
+/**
+ * Register the plugin's Task tool.
+ * @param ctx - real DSH Host context.
+ * @param operations - shared Task operations.
+ * @param worktrees - shared Task worktree operations.
+ */
+export function registerTaskTools(
+  ctx: Context,
+  operations: TaskOperations,
+  worktrees: TaskWorktreeOperations,
+  integration: TaskIntegrationOperations,
+): void {
+  ctx.tools.register(defineTool({
+    name: TASK_TOOL_NAME,
+    description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['list', 'readiness', 'set_execution', 'append_report', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        required: true,
+        description: 'Task operation to perform.',
+      },
+      feature: {
+        type: 'string',
+        required: true,
+        description: 'Feature directory name under .scratch/ whose issues/ tickets are read.',
+      },
+      task: {
+        type: 'string',
+        description: 'Feature-qualified task id <feature>/<NN> (or <NN> within the feature) for mutations.',
+      },
+      state: {
+        type: 'string',
+        enum: ['pending', 'running', 'review', 'done', 'blocked', 'needs-decision', 'failed'],
+        description: 'Target execution state for set_execution. Legal transitions only.',
+      },
+      worker: {
+        type: 'string',
+        description: 'Active Worker name/id when setting running; must be omitted or none otherwise. Also the Worker name for append_report when not defaulted.',
+      },
+      reportStatus: {
+        type: 'string',
+        enum: ['done', 'blocked', 'needs-decision', 'failed'],
+        description: 'Report status for append_report.',
+      },
+      summary: {
+        type: 'string',
+        description: 'Short Report summary appended under ## Executions for append_report.',
+      },
+      reference: {
+        type: 'string',
+        description: 'Report reference (path, commit, or link) for append_report.',
+      },
+      repos: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Assigned repository names from the Workspace repository table (WORKSPACE.md); required for create_worktree.',
+      },
+    },
+    output: {
+      schema: TASK_RESULT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    async execute(args, exec) {
+      if (exec.agent === undefined) {
+        throw new Error('superagent_task requires a calling Agent (the Workspace main Session).')
+      }
+      const agent = exec.agent
+      const { action, feature } = args
+      if (action === 'list') {
+        const result = await operations.list({ agent, feature, signal: exec.signal })
+        return {
+          action,
+          message: describeList(result),
+          workspace: result.workspace,
+          feature: result.feature,
+          tasks: result.tasks,
+        }
+      }
+      if (action === 'readiness') {
+        const result = await operations.readiness({ agent, feature, signal: exec.signal })
+        return {
+          action,
+          message: describeReadiness(result),
+          workspace: result.workspace,
+          feature: result.feature,
+          tasks: result.tasks,
+          ready: result.ready,
+          ineligible: result.ineligible,
+        }
+      }
+      if (action === 'set_execution') {
+        if (args.task === undefined) throw new Error('task is required for set_execution.')
+        if (args.state === undefined) throw new Error('state is required for set_execution.')
+        const result = await operations.setExecution({
+          agent,
+          feature,
+          task: args.task,
+          state: args.state as ExecutionState,
+          ...(args.worker === undefined ? {} : { worker: args.worker }),
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Task ${result.task.id} execution is ${result.task.execution} (Worker ${result.task.worker}).`
+            + (result.changed ? ' Ticket fields updated.' : ' No ticket changes were needed.'),
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+        }
+      }
+      if (action === 'append_report') {
+        if (args.task === undefined) throw new Error('task is required for append_report.')
+        if (args.reportStatus === undefined) throw new Error('reportStatus is required for append_report.')
+        const result = await operations.appendReport({
+          agent,
+          feature,
+          task: args.task,
+          status: args.reportStatus as ReportStatus,
+          ...(args.worker === undefined ? {} : { worker: args.worker }),
+          ...(args.summary === undefined ? {} : { summary: args.summary }),
+          ...(args.reference === undefined ? {} : { reference: args.reference }),
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Task ${result.task.id} recorded Report execution ${result.execution ?? result.task.executionEntries.length} `
+            + `(${result.task.reportsSummary}).`
+            + (result.changed ? ' Report appended under ## Executions.' : ' The same Report was already recorded.'),
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+          ...(result.execution === undefined ? {} : { execution: result.execution }),
+        }
+      }
+      if (action === 'create_worktree') {
+        if (args.task === undefined) throw new Error('task is required for create_worktree.')
+        const result = await worktrees.create({
+          agent,
+          feature,
+          task: args.task,
+          repos: args.repos ?? [],
+          signal: exec.signal,
+        })
+        const summary = result.repos.map(repo => `${repo.repo} (${repo.status})`).join(', ')
+        return {
+          action,
+          message: `Task ${result.taskId} worktrees at ${result.taskRoot} on branch ${result.branch}: ${summary}.`,
+          workspace: result.workspace,
+          feature: result.feature,
+          changed: result.changed,
+          worktree: {
+            taskId: result.taskId,
+            taskRoot: result.taskRoot,
+            branch: result.branch,
+            repos: result.repos,
+            changed: result.changed,
+          },
+        }
+      }
+      if (action === 'cleanup_worktree') {
+        if (args.task === undefined) throw new Error('task is required for cleanup_worktree.')
+        const result = await worktrees.cleanup({
+          agent,
+          feature,
+          task: args.task,
+          signal: exec.signal,
+        })
+        const summary = result.repos.map(repo => `${repo.repo} (${repo.status})`).join(', ')
+        return {
+          action,
+          message: result.changed
+            ? `Cleaned task worktrees for ${result.taskId}: ${summary}.`
+            : `No task worktrees or branches to clean for ${result.taskId}: ${summary}.`,
+          workspace: result.workspace,
+          feature: result.feature,
+          changed: result.changed,
+          worktree: {
+            taskId: result.taskId,
+            taskRoot: result.taskRoot,
+            branch: result.branch,
+            repos: result.repos,
+            changed: result.changed,
+          },
+        }
+      }
+      if (action === 'integrate') {
+        if (args.task === undefined) throw new Error('task is required for integrate.')
+        const result = await integration.integrate({
+          agent,
+          feature,
+          task: args.task,
+          signal: exec.signal,
+        })
+        const integrated = result.integratedRepos.length === 0
+          ? 'none'
+          : result.integratedRepos.join(', ')
+        const notIntegrated = result.notIntegratedRepos.length === 0
+          ? 'none'
+          : result.notIntegratedRepos.join(', ')
+        return {
+          action,
+          message: `${result.message} Integrated repositories: ${integrated}. Not integrated: ${notIntegrated}.`,
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: true,
+          execution: result.recordExecution,
+          integration: {
+            taskId: result.taskId,
+            outcome: result.outcome,
+            execution: result.execution,
+            integratedRepos: result.integratedRepos,
+            notIntegratedRepos: result.notIntegratedRepos,
+            repos: result.repos,
+            ...(result.cleanup === undefined ? {} : { cleanup: result.cleanup }),
+            ...(result.recordExecution === undefined ? {} : { recordExecution: result.recordExecution }),
+          },
+        }
+      }
+      throw new Error(`unsupported action ${String(action)}`)
+    },
+  }))
+
+  guardToolFromWorkers(ctx, {
+    toolName: TASK_TOOL_NAME,
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_task; Task tickets are written by the main Session.',
+    denialInfo: { name: 'SuperagentError', code: 'WORKER_TASK_FORBIDDEN' },
+  })
+}
