@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+
+const root = new URL('../../', import.meta.url)
+
+function read(path: string): string {
+  return readFileSync(new URL(path, root), 'utf8')
+}
+
+const toSpec = read('assets/skills/workspace-to-spec.md')
+const toTickets = read('assets/skills/workspace-to-tickets.md')
+const implementSpec = read('assets/skills/workspace-implement-spec.md')
+
+test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
+  assert.match(toSpec, /current conversation/i)
+  assert.match(toSpec, /Workspace documents/i)
+  assert.match(toSpec, /grill decisions/i)
+  assert.match(toSpec, /Do not ask additional requirement questions/)
+  assert.match(toSpec, /do not run the grill again/)
+  assert.match(toSpec, /待补/)
+  assert.match(toSpec, /instead of inventing a decision/i)
+  assert.match(toSpec, /Do not write an interview or a `grill\.md`/)
+  assert.match(toSpec, /## 决策 \/ 非目标/)
+  assert.match(toSpec, /## 对既有文档的影响/)
+  assert.match(toSpec, /## 未决问题/)
+  assert.match(toSpec, /Never overwrite an existing confirmed decision/)
+  for (const heading of [
+    'Problem Statement', 'Solution', 'User Stories', 'Implementation Decisions',
+    'Testing Decisions', 'Out of Scope', 'Further Notes',
+  ]) {
+    assert.ok(toSpec.includes(`\`${heading}\``), `workspace-to-spec names the ${heading} section`)
+  }
+  assert.match(toSpec, /docs\/prd\.md/)
+  assert.match(toSpec, /docs\/design\.md/)
+  assert.match(toSpec, /workspace-to-tickets/)
+  assert.equal(toSpec.includes('workspace-to-tickets invocation'), false, 'synthesis does not start tickets')
+})
+
+test('workspace-to-tickets confirms a vertical-slice proposal before writing local files', () => {
+  assert.match(toTickets, /If the spec is missing/)
+  assert.match(toTickets, /workspace-to-spec/)
+  assert.match(toTickets, /## 未决问题/)
+  assert.match(toTickets, /explicit confirmation/)
+  assert.match(toTickets, /a\s+skip or no answer is not confirmation/)
+  assert.match(toTickets, /not a hard gate/)
+  assert.match(toTickets, /does not claim shared understanding/)
+  assert.match(toTickets, /vertical slices/)
+  assert.match(toTickets, /Blocked by/)
+  assert.match(toTickets, /Do not write anything until the human explicitly confirms/)
+  assert.match(toTickets, /\.scratch\/<feature>\/issues\/NN-<slug>\.md/)
+  assert.match(toTickets, /\.scratch\/<feature>\/issues\/NN-\*\.md/)
+  assert.match(toTickets, /\*\*What to build:\*\*/)
+  assert.match(toTickets, /What to build/)
+  assert.match(toTickets, /\*\*Status:\*\* ready-for-agent/)
+  assert.match(toTickets, /checkable acceptance/)
+  assert.match(toTickets, /- \[ \]/)
+  assert.match(toTickets, /Gitee API/)
+  assert.match(toTickets, /external issue tracker/)
+  assert.match(toTickets, /does not create Task worktrees/)
+  assert.match(toTickets, /dispatch Workers/)
+  assert.match(toTickets, /workspace-implement-spec/)
+})
+
+test('workspace-implement-spec is a thin alias of the shared workspace-run loop and authorization', () => {
+  assert.match(implementSpec, /thin alias of `workspace-run`/)
+  assert.match(implementSpec, /same Host\s+`superagent_run` loop/)
+  assert.match(implementSpec, /not a second orchestrator or run\s+store/)
+  assert.match(implementSpec, /one authorization, one run state, the same lease/)
+  assert.match(implementSpec, /workspace-run\.md/)
+  assert.match(implementSpec, /## 未决问题/)
+  assert.match(implementSpec, /explicit confirmation/)
+  assert.match(implementSpec, /not a\s+hard gate/)
+  assert.match(implementSpec, /does not claim shared understanding/)
+  assert.match(implementSpec, /consumed once/)
+  assert.match(implementSpec, /`\/workspace-run` remains\s+available/)
+  assert.match(implementSpec, /does not create a second run state/)
+  assert.match(implementSpec, /never uses an external issue tracker or Gitee/)
+})
+
+test('active plugin docs and the grill handoff use the prefixed workflow commands', () => {
+  for (const path of [
+    'README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md',
+    'assets/skills/workspace-grill-with-docs.md',
+  ]) {
+    const text = read(path)
+    for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
+      assert.equal(text.includes(`/${bare}`), false, `${path} does not send users to the external short command ${bare}`)
+    }
+    for (const name of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec']) {
+      assert.ok(text.includes(name), `${path} names ${name}`)
+    }
+  }
+  const runSkill = read('assets/skills/workspace-run.md')
+  assert.ok(runSkill.includes('workspace-implement-spec'), 'the run skill names its thin alias')
+  for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
+    assert.equal(runSkill.includes(`/${bare}`), false, `assets/skills/workspace-run.md does not send users to the external short command ${bare}`)
+  }
+
+  for (const path of ['README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md']) {
+    const text = read(path)
+    assert.match(text, /未决问题|unresolved questions/i, `${path} documents unresolved-question handling`)
+    assert.match(text, /Gitee/, `${path} says external Gitee work belongs outside this flow`)
+    assert.match(text, /\.scratch\/<feature>\/issues\/NN-/, `${path} names the local ticket path`)
+    assert.match(text, /Blocked by/, `${path} names the ticket dependency field`)
+    assert.match(text, /vertical|垂直/, `${path} requires vertical slicing`)
+  }
+})

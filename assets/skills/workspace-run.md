@@ -4,14 +4,17 @@ This is the `workspace-run` skill. It runs one feature's Task graph in the
 Workspace through the plugin's deterministic Host loop. You are the main
 Session: you prepare each Task Packet input, and the Host decides order,
 concurrency, retries, integration, and records. You never write implementation
-yourself.
+yourself. `workspace-implement-spec` is a thin alias for the same loop: both
+names use this same procedure, the same Host `superagent_run` state, and the
+same one-shot human authorization.
 
-1. Choose one feature. A human invocation of `/workspace-run` authorizes one
-   feature. Use the feature named by the human. If the Workspace has exactly
-   one `.scratch/<feature>/issues` directory, that feature is the only choice;
+1. Choose one feature. A human invocation of `/workspace-run` or its thin
+   alias `/workspace-implement-spec` authorizes one feature. Use the feature
+   named by the human. If the Workspace has exactly one
+   `.scratch/<feature>/issues` directory, that feature is the only choice;
    with several features, ask the human which one to run and pass that exact
    name. The run stops rather than crossing features. If the human has not
-   explicitly invoked `/workspace-run`, stop.
+   explicitly invoked `/workspace-run` or `/workspace-implement-spec`, stop.
 2. Recover interrupted work first. If a Host restart or plugin reload left any
    Task `running` with a Worker reference, call `superagent_recover` for this
    feature before preparing a new plan. Recovery reads each Worker Session's
@@ -59,8 +62,8 @@ yourself.
 5. Report the returned result to the human. When the run stops, name the stop
    reason, the Task, and the preserved scene (worktrees/branches/reports), then
    wait for the human. Do not start another run without a new explicit
-   `/workspace-run` invocation. Never claim a Task is done unless the Host
-   integrated and recorded it as done.
+   `/workspace-run` or `/workspace-implement-spec` invocation. Never claim a
+   Task is done unless the Host integrated and recorded it as done.
 6. Close out the run. Call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
    closeout to the human: completed Tasks, unresolved items, preserved

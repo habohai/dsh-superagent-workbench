@@ -312,7 +312,7 @@ function scriptedMain({ mainRunArgs, worker }) {
 }
 
 
-async function followupUser(agent, text) {
+async function followupUser(agent, text, skillName = 'workspace-run') {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -326,8 +326,8 @@ async function followupUser(agent, text) {
   assert.ok(
     events.some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-run'),
-    'the real Host injected the workspace-run skill instructions for the user message',
+      && event.data.source?.name === skillName),
+    `the real Host injected the ${skillName} skill instructions for the user message`,
   )
 }
 
@@ -378,6 +378,83 @@ test('workspace-run is a human-only skill and a run cannot start without an expl
 
   // Entering/binding the Workspace and loading the plugin never starts the loop.
   assert.equal(started.length, 0)
+})
+
+test('workspace-implement-spec is a human-only alias with the same one-shot run authorization as workspace-run', async () => {
+  const provider = nextProvider('alias-entry')
+  registerAdapter(provider, async function* () {
+    yield* emitText('acknowledged')
+  })
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-alias-entry', ['repo-a'], provider)
+  await mkdir(join(workspace, '.scratch', 'demo', 'issues'), { recursive: true })
+
+  const alias = await ctx.skills.get('workspace-implement-spec')
+  assert.ok(alias, 'the plugin registers its own workspace-implement-spec skill')
+  assert.equal(alias.provider, 'dsh-superagent-workbench')
+  assert.equal(alias.invocation.modelInvocable, false, 'the model cannot invoke workspace-implement-spec')
+  assert.equal(alias.invocation.userInvocable, true, 'a human can invoke /workspace-implement-spec')
+  assert.equal(await ctx.skills.get('implement-spec'), undefined, 'the external short name is not registered')
+  const modelCall = await callTool(ctx, agent, 'skill', { name: 'workspace-implement-spec' })
+  assert.equal(modelCall.isError, true)
+  assert.match(modelCall.text, /not available for model invocation/i)
+
+  await followupUser(agent, '/workspace-implement-spec', 'workspace-implement-spec')
+  const first = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'completed')
+  assert.equal(first.result.value.feature, 'demo')
+
+  const consumed = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  assert.equal(consumed.isError, true, 'the alias invocation is consumed once')
+  assert.match(consumed.text, /already been consumed|explicit/i)
+
+  await followupUser(agent, '/workspace-run')
+  const second = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+
+  await followupUser(agent, '/workspace-grill-with-docs', 'workspace-grill-with-docs')
+  const denied = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  assert.equal(denied.isError, true, 'another command does not grant run authorization')
+  assert.match(denied.text, /explicit|invocation|consumed/i)
+
+  const { WorkspaceRunStore, workspaceRunStateKey } = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href
+  )
+  const record = (await new WorkspaceRunStore().read()).runs[workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(record?.mainSessionId, String(agent.id), 'both names write the same Workspace-feature run record')
+  assert.equal(record?.status, 'completed')
+})
+
+test('a workspace-implement-spec skill-invocation event authorizes the run without a user command line', async () => {
+  const provider = nextProvider('alias-event')
+  const calls = registerAdapter(provider, async function* () {
+    yield* emitText('acknowledged')
+  })
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-alias-event', ['repo-a'], provider)
+  await mkdir(join(workspace, '.scratch', 'demo', 'issues'), { recursive: true })
+
+  agent.session.append([[
+    'user/message',
+    {
+      id: 'alias-skill-invocation-event',
+      role: 'user',
+      content: [{ type: 'text', text: '<skill_content name="workspace-implement-spec">test injection</skill_content>' }],
+      source: { kind: 'skill-invocation', name: 'workspace-implement-spec', form: 'instructions' },
+    },
+    { surfaceOp: 'append' },
+  ]])
+  assert.equal(
+    agent.session.snapshotEvents().some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'user'),
+    false,
+    'no user text message supplies a command first line',
+  )
+
+  const started = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  assert.equal(started.isError, false, started.text)
+  assert.equal(started.result.value.status, 'completed')
+  assert.equal(calls.length, 0, 'starting from the recorded invocation needs no model turn')
 })
 
 test('an explicitly invoked run dispatches a Worker, integrates the Task, and records pending agent-inferred Context', async () => {

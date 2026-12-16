@@ -1,0 +1,59 @@
+/**
+ * Shared Host/Client contract for the panel's read-only HTTP channel.
+ *
+ * Keep this module free of Node-only imports and DSH runtime packages so the
+ * browser bundle can build the same route request the Host validates. The
+ * channel only carries the two reads the panel needs; write actions and
+ * `init-claim` stay on the existing session command. The Client reaches it
+ * same-origin over HTTP(S) in Web or through the DSH Desktop `dsh-app`
+ * protocol bridge for the `dsh-app://app` application origin.
+ */
+
+/** Prefix route the Host registers on the optional WebServer service. */
+export const WORKSPACE_PANEL_READ_PATH = '/superagent-workbench/api/read'
+
+/** Read actions the route accepts. */
+export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status'] as const
+
+/** One read the panel may make through the remote route. */
+export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[number]
+
+/** Read request fields mirrored from the existing panel command grammar. */
+export interface WorkspacePanelReadRequest {
+  action: WorkspacePanelReadAction
+  /** Required for `init-status` only when targeting a Workspace other than the bound one. */
+  path?: string
+}
+
+/** Query fields the Host route accepts, including the acting Session id. */
+export interface WorkspacePanelReadQuery extends WorkspacePanelReadRequest {
+  sessionId: string
+}
+
+/** Whether a value is one of the read-only actions this channel supports. */
+export function isWorkspacePanelReadAction(value: unknown): value is WorkspacePanelReadAction {
+  return typeof value === 'string'
+    && (WORKSPACE_PANEL_READ_ACTIONS as readonly string[]).includes(value)
+}
+
+/**
+ * Build the URL of one read for the browser Client.
+ * @param origin - same-origin origin of the running Web/Desktop Host: an
+ * HTTP(S) origin in Web, or `dsh-app://app` in DSH Desktop.
+ * @param sessionId - Session the panel belongs to; the Host resolves the Agent.
+ * @param request - read action and its optional explicit Workspace path.
+ * @returns the absolute route URL with query parameters.
+ */
+export function workspacePanelReadUrl(
+  origin: string,
+  sessionId: string,
+  request: WorkspacePanelReadRequest,
+): string {
+  const base = origin.endsWith('/') ? origin.slice(0, -1) : origin
+  const query = [
+    `sessionId=${encodeURIComponent(sessionId)}`,
+    `action=${encodeURIComponent(request.action)}`,
+    ...(request.path === undefined ? [] : [`path=${encodeURIComponent(request.path)}`]),
+  ].join('&')
+  return `${base}${WORKSPACE_PANEL_READ_PATH}?${query}`
+}

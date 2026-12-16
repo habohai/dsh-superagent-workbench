@@ -1,0 +1,51 @@
+# Workspace to tickets
+
+This is the `workspace-to-tickets` skill. It turns one feature's local spec
+into local Task tickets. The human starts it by explicitly invoking
+`/workspace-to-tickets`; the model never starts it on its own. This is the
+plugin's own local workflow: it reads and writes only Workspace files and never
+calls Gitee APIs, creates Gitee work items or PRs, or uses an external issue
+tracker.
+
+You are the main Session bound to one Workspace. Workers never run this skill.
+
+1. Confirm the invocation and the Workspace. Stop, and say why, unless the
+   human explicitly invoked `/workspace-to-tickets` in this Session and this
+   Session is bound to a Workspace.
+2. Choose exactly one feature. Look for feature directories under `.scratch/`
+   (a directory with `spec.md` or `issues/`). One: use it. Several: list them
+   and ask the human to pick one with one `ask_user_question` card (or one
+   prose question when that tool is unavailable). Never cross features.
+3. Read the spec first. Read `.scratch/<feature>/spec.md` and the existing
+   tickets under `.scratch/<feature>/issues/`. If the spec is missing, stop and
+   tell the human to run `/workspace-to-spec` first; do not split tickets from
+   nothing. Do not rewrite the spec or existing tickets.
+4. Check `## 未决问题` before proposing a breakdown. If the section has items,
+   list every item and the scope it affects (the spec sections, tickets,
+   repositories, or modules it touches). Tell the human they can stop, go back
+   to re-grill with `/workspace-grill-with-docs`, or explicitly confirm
+   continuing with the risk. Continue only after that explicit confirmation; a
+   skip or no answer is not confirmation. This is a warning and confirmation
+   step, not a hard gate, and it does not claim shared understanding. Do not
+   remove or settle unresolved items here.
+5. Propose the breakdown and wait for confirmation. Show, for every proposed
+   ticket: its title, `Blocked by`, its delivery scope (what end-to-end result
+   it delivers), and its slicing granularity. Prefer small vertical slices that
+   each deliver an end-to-end verifiable outcome; do not create layer-only
+   horizontal tickets. Number tickets from the dependency upstream (blockers
+   first) and keep the `Blocked by` relations between slices. Show the intended
+   local file names. Do not write anything until the human explicitly confirms
+   the proposal or asks for changes; revise and show it again until confirmed.
+6. Write the confirmed tickets locally. Create one file per ticket at
+   `.scratch/<feature>/issues/NN-<slug>.md` using the plugin Task ticket
+   format: a `# NN: <title>` heading, `**What to build:**`,
+   `**Blocked by:**`, `**Status:** ready-for-agent`, and checkable acceptance
+   criteria as `- [ ]` items. Do not create or close a parent issue, and do not
+   create or modify an external work item.
+7. Report the written ticket paths and the next step:
+   `/workspace-implement-spec`. This skill does not create Task worktrees,
+   dispatch Workers, or start a run; it does not change the spec.
+
+Boundary: local `.scratch/<feature>/issues/NN-*.md` is the only ticket store.
+Never call Gitee APIs, never create Gitee work items or PRs, and never read or
+write an external issue tracker or require Gitee credentials.

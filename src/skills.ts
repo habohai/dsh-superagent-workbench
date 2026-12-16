@@ -22,16 +22,45 @@ export const WORKSPACE_RUN_SKILL_NAME = 'workspace-run'
 /** Human-only pre-spec requirement grill fixed by the product spec. */
 export const WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME = 'workspace-grill-with-docs'
 
+/** Human-only spec synthesis workflow. */
+export const WORKSPACE_TO_SPEC_SKILL_NAME = 'workspace-to-spec'
+
+/** Human-only local ticket split workflow. */
+export const WORKSPACE_TO_TICKETS_SKILL_NAME = 'workspace-to-tickets'
+
+/** Human-only thin alias of `workspace-run`. */
+export const WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME = 'workspace-implement-spec'
+
+/**
+ * Skill ids whose explicit human invocation authorizes the same one-shot
+ * `superagent_run` loop. They share one authorization and consumption record.
+ */
+export const WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES = [
+  WORKSPACE_RUN_SKILL_NAME,
+  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
+] as const
+
 const DESCRIPTION = 'Initialize a Superagent Workbench Workspace with its fixed four-range choice. '
   + 'Call superagent_init to resolve the selected range (it asks the fixed question only when no range is stored), '
   + 'then execute only that range. Use for /workspace-init, the fixed panel initialization prompt, or after an Agent tool selection.'
 
-const RUN_DESCRIPTION = 'Run one feature\'s Superagent Task graph after the human explicitly invokes /workspace-run. '
+const RUN_DESCRIPTION = 'Run one feature\'s Superagent Task graph after the human explicitly invokes /workspace-run or /workspace-implement-spec. '
   + 'Prepare the Task Packet inputs, then call superagent_run to let the Host schedule and integrate Workers.'
 
 const GRILL_DESCRIPTION = 'Optional requirement grill before a spec, run only after the human explicitly invokes /workspace-grill-with-docs. '
   + 'Grill one feature with the human, reusing the global grilling and domain-modeling skills when available or an embedded fallback, '
   + 'write confirmed decisions into spec.md, and record execution-affecting decisions as human-confirmed Context records.'
+
+const TO_SPEC_DESCRIPTION = 'Plugin-local spec workflow: after the human explicitly invokes /workspace-to-spec, synthesize one feature\'s .scratch/<feature>/spec.md from the current conversation, Workspace documents, and existing grill decisions. '
+  + 'Do not interview again; preserve confirmed Decisions / Non-goals, Impact on existing docs, and Open questions, fill missing spec sections, and mark unknown content 待补. '
+  + 'Uses only local Workspace files, never an external issue tracker or Gitee work items.'
+
+const TO_TICKETS_DESCRIPTION = 'Plugin-local ticket workflow: after the human explicitly invokes /workspace-to-tickets, read one feature\'s spec and existing tickets, show a proposed vertical-slice breakdown with Blocked by, delivery scope, and granularity, wait for explicit human confirmation, then write one local .scratch/<feature>/issues/NN-*.md Task ticket per ticket. '
+  + 'Never call Gitee APIs, create Gitee work items or PRs, or use an external issue tracker.'
+
+const IMPLEMENT_SPEC_DESCRIPTION = 'Plugin-local implement workflow: after the human explicitly invokes /workspace-implement-spec, follow the same Superagent Task graph loop through superagent_run as /workspace-run. '
+  + 'It is a thin alias sharing the same run state, lease, integration, and review, not a second orchestrator. '
+  + 'Uses only the local .scratch workflow, never an external issue tracker or Gitee work items.'
 
 interface WorkspaceSkillRegistration {
   readonly name: string
@@ -96,6 +125,49 @@ export function registerWorkspaceGrillWithDocsSkill(ctx: Context): void {
     name: WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
     description: GRILL_DESCRIPTION,
     assetFile: 'workspace-grill-with-docs.md',
+    modelInvocable: false,
+  })
+}
+
+/**
+ * Register the packaged `workspace-to-spec` skill. It is human-invocable only
+ * and synthesizes one feature's spec from existing material without an
+ * interview.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceToSpecSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_TO_SPEC_SKILL_NAME,
+    description: TO_SPEC_DESCRIPTION,
+    assetFile: 'workspace-to-spec.md',
+    modelInvocable: false,
+  })
+}
+
+/**
+ * Register the packaged `workspace-to-tickets` skill. It is human-invocable
+ * only and writes local `.scratch` Task tickets after human confirmation.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceToTicketsSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_TO_TICKETS_SKILL_NAME,
+    description: TO_TICKETS_DESCRIPTION,
+    assetFile: 'workspace-to-tickets.md',
+    modelInvocable: false,
+  })
+}
+
+/**
+ * Register the packaged `workspace-implement-spec` skill. It is
+ * human-invocable only and is a thin alias of the same `workspace-run` loop.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceImplementSpecSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
+    description: IMPLEMENT_SPEC_DESCRIPTION,
+    assetFile: 'workspace-implement-spec.md',
     modelInvocable: false,
   })
 }

@@ -12,6 +12,7 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'workspace-exists',
   'layout-invalid',
   'session-required',
+  'session-not-live',
   'worker-not-eligible',
   'user-action-required',
   'not-main-session',

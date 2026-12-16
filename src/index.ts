@@ -2,7 +2,8 @@
  * Superagent Workbench Host entry.
  *
  * Provides the shared Workspace entry operations through the model-facing
- * `superagent_workspace` tool and the panel's session command.
+ * `superagent_workspace` tool, the panel's session command (writes and claims),
+ * and the optional read-only WebServer route for panel reads.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -16,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import type { Config } from './config.js'
 import { Config as ConfigSchema } from './config.js'
 import { registerWorkspaceCommand } from './command.js'
+import { registerWorkspaceReadRoute } from './workspace-read-route.js'
 import { createContextBriefOperations, registerContextBriefInjection } from './context-brief-operations.js'
 import { registerContextBriefTools } from './context-brief-tools.js'
 import { createContextOperations } from './context-operations.js'
@@ -30,8 +32,11 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import {
   registerWorkspaceGrillWithDocsSkill,
+  registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
   registerWorkspaceRunSkill,
+  registerWorkspaceToSpecSkill,
+  registerWorkspaceToTicketsSkill,
 } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createTaskIntegrationOperations } from './task-integration-operations.js'
@@ -51,6 +56,7 @@ import { WorkspaceStore } from './workspace-store.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
+export { WORKSPACE_PANEL_READ_PATH } from './panel-read-contract.js'
 export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
@@ -58,8 +64,12 @@ export { TASK_TOOL_NAME } from './task-tools.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
+  WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES,
   WORKSPACE_RUN_SKILL_NAME,
+  WORKSPACE_TO_SPEC_SKILL_NAME,
+  WORKSPACE_TO_TICKETS_SKILL_NAME,
 } from './skills.js'
 export { WORKSPACE_RUN_TOOL_NAME } from './workspace-run-tools.js'
 export { FINAL_REVIEW_TOOL_NAME } from './final-review-tools.js'
@@ -262,10 +272,14 @@ export function apply(ctx: Context, config: Config): void {
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
   registerWorkspaceCommand(ctx, operations, initOperations)
+  registerWorkspaceReadRoute(ctx, operations, initOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
   registerWorkspaceRunSkill(ctx)
   registerWorkspaceGrillWithDocsSkill(ctx)
+  registerWorkspaceToSpecSkill(ctx)
+  registerWorkspaceToTicketsSkill(ctx)
+  registerWorkspaceImplementSpecSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)

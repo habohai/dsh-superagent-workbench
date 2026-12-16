@@ -1,0 +1,779 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import React, { act } from 'react'
+import { JSDOM } from 'jsdom'
+
+const require = createRequire(import.meta.url)
+const COMMAND_PREFIX = '/superagent-workspace '
+const READ_PATH = '/superagent-workbench/api/read'
+
+interface Registration {
+  spec: { name: string; key?: string; id?: string }
+  component: React.ComponentType<{ sessionId?: string; t?: (key: string, params?: Record<string, string | number>) => string }>
+}
+
+interface ClientModule {
+  name: string
+  inject: readonly string[]
+  apply(ctx: unknown): void
+}
+
+interface WorkspaceRecord {
+  root: string
+  title: string
+  initEligible: boolean
+  origin: string
+  mainSessionId?: string
+  projectId?: string
+  registered: boolean
+}
+
+interface InitStatus {
+  promptShown: boolean
+  promptShownAt?: string
+  eligible: boolean
+  autoPrompt: boolean
+  pendingRecord: boolean
+  source: 'file' | 'state' | 'none'
+  range?: number
+  rangeLabel?: string
+  requirementSource?: string
+  selectedAt?: string
+  state: Record<string, unknown>
+}
+
+interface PanelRequest {
+  agentId: string
+  line: string
+  attachments: readonly unknown[]
+}
+
+interface FetchCall {
+  url: string
+  init?: RequestInit
+}
+
+type RemoteResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; message: string } }
+
+interface CommandExecution {
+  commandId: string
+  result:
+    | { kind: 'success'; text?: string }
+    | { kind: 'error'; text: string }
+}
+
+type FakeResponse = {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
+function loadClient(options: { fetch?: FakeFetch; origin?: string } = {}) {
+  let factory: ((require: NodeRequire) => ClientModule) | undefined
+  let id: string | undefined
+  const window = {
+    __ModuleLoader__: {
+      load(entry: { id: string; factory: (require: NodeRequire) => ClientModule }) {
+        id = entry.id
+        factory = entry.factory
+      },
+    },
+    location: { origin: options.origin ?? 'http://host.test' },
+  }
+  const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
+  assert.equal(id, 'dsh-superagent-workbench')
+  assert.ok(factory)
+  return factory(require)
+}
+
+function commandSuccess(value: unknown): RemoteResult<CommandExecution> {
+  return {
+    ok: true,
+    value: { commandId: 'cmd-test', result: { kind: 'success', text: JSON.stringify(value) } },
+  }
+}
+
+function commandError(text: string): RemoteResult<CommandExecution> {
+  return {
+    ok: true,
+    value: { commandId: 'cmd-test', result: { kind: 'error', text } },
+  }
+}
+
+function initWorkspace(workspace: WorkspaceRecord) {
+  return {
+    root: workspace.root,
+    title: workspace.title,
+    initEligible: workspace.initEligible,
+    origin: workspace.origin,
+    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.projectId === undefined ? {} : { projectId: workspace.projectId }),
+    registered: workspace.registered,
+  }
+}
+
+function createHarness(
+  initialWorkspaces: WorkspaceRecord[],
+  initialStatuses: Record<string, InitStatus>,
+) {
+  const requests: PanelRequest[] = []
+  let workspaces = initialWorkspaces.map(workspace => ({ ...workspace }))
+  const statuses: Record<string, InitStatus> = {}
+  for (const [root, status] of Object.entries(initialStatuses)) {
+    statuses[root] = { ...status, state: { ...status.state } }
+  }
+  const find = (root: string | undefined, agentId: string): WorkspaceRecord | undefined => {
+    if (root !== undefined) return workspaces.find(workspace => workspace.root === root)
+    return workspaces.find(workspace => workspace.mainSessionId === agentId)
+  }
+  const statusFor = (root: string): InitStatus => {
+    const status = statuses[root]
+    assert.ok(status, `status exists for ${root}`)
+    return status
+  }
+  const statusResult = (agentId: string, root?: string) => {
+    const workspace = find(root, agentId)
+    if (workspace === undefined) return { found: false }
+    return {
+      found: true,
+      workspace: initWorkspace(workspace),
+      init: statusFor(workspace.root),
+    }
+  }
+  const execute = async (
+    agentId: string,
+    line: string,
+    attachments: readonly unknown[],
+  ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    requests.push({ agentId, line, attachments: [...attachments] })
+    assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
+    const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
+    if (request.action === 'overview') {
+      return commandSuccess({ workspaces, init: statusResult(agentId) })
+    }
+    if (request.action === 'init-status') {
+      return commandSuccess(statusResult(agentId, request.path))
+    }
+    if (request.action === 'init-claim') {
+      const workspace = find(request.path, agentId)
+      if (workspace === undefined) return commandSuccess({ found: false, claimed: false })
+      const status = statusFor(workspace.root)
+      const claimed = status.promptShown !== true
+      if (claimed) {
+        status.promptShown = true
+        status.autoPrompt = false
+        status.promptShownAt = '2026-12-15T00:00:00.000Z'
+        status.state.promptShown = true
+      }
+      return commandSuccess({
+        found: true,
+        claimed,
+        workspace: initWorkspace(workspace),
+        init: status,
+      })
+    }
+    if (request.action === 'init-select') {
+      const workspace = find(request.path, agentId)
+      if (workspace === undefined) return commandSuccess({ found: false })
+      if (![1, 2, 3, 4].includes(request.range)) {
+        return commandError('range is required for init-select.')
+      }
+      const status = statusFor(workspace.root)
+      const label = ['AGENTS basic info only', 'Basic info + PRD/design draft', 'Reconnaissance / current-state notes only', 'No initialization'][request.range - 1]
+      status.promptShown = true
+      status.autoPrompt = false
+      status.pendingRecord = request.range !== 4
+      status.source = 'state'
+      status.range = request.range
+      status.rangeLabel = label
+      status.selectedAt = '2026-12-15T12:00:00.000Z'
+      status.state = {
+        promptShown: true,
+        lastRange: request.range,
+        lastSelectedAt: status.selectedAt,
+      }
+      return commandSuccess({
+        status: 'selected',
+        workspace: initWorkspace(workspace),
+        init: status,
+        range: request.range,
+        selectedAt: status.selectedAt,
+        prompted: request.range !== 4,
+        ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+        instruction: 'fixed initialization prompt',
+        message: 'selected',
+      })
+    }
+    if (request.action === 'create') {
+      const workspace: WorkspaceRecord = {
+        root: request.path,
+        title: request.title ?? request.path.split('/').pop(),
+        initEligible: true,
+        origin: 'created',
+        mainSessionId: agentId,
+        projectId: `project-${workspaces.length + 1}`,
+        registered: true,
+      }
+      workspaces = [...workspaces, workspace]
+      statuses[workspace.root] = {
+        promptShown: true,
+        promptShownAt: '2026-12-15T00:00:00.000Z',
+        eligible: true,
+        autoPrompt: false,
+        pendingRecord: false,
+        source: 'none',
+        state: { promptShown: true },
+      }
+      return commandSuccess({ workspace })
+    }
+    return commandError(`Unsupported Workspace action ${request.action}`)
+  }
+  const parsedRequests = () => requests.map(
+    request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)),
+  )
+  return { execute, requests, parsedRequests, statuses, statusResult, find, list: () => workspaces }
+}
+
+function installDom() {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  const globals = globalThis as unknown as Record<string, unknown>
+  const saved = {
+    window: globals.window,
+    document: globals.document,
+    HTMLElement: globals.HTMLElement,
+    HTMLInputElement: globals.HTMLInputElement,
+    Event: globals.Event,
+    MouseEvent: globals.MouseEvent,
+    Node: globals.Node,
+    IS_REACT_ACT_ENVIRONMENT: globals.IS_REACT_ACT_ENVIRONMENT,
+  }
+  globals.window = dom.window
+  globals.document = dom.window.document
+  globals.HTMLElement = dom.window.HTMLElement
+  globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.Event = dom.window.Event
+  globals.MouseEvent = dom.window.MouseEvent
+  globals.Node = dom.window.Node
+  globals.IS_REACT_ACT_ENVIRONMENT = true
+  return {
+    dom,
+    restore() {
+      for (const [key, value] of Object.entries(saved)) globals[key] = value
+      dom.window.close()
+    },
+  }
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+}
+
+async function click(element: HTMLElement) {
+  await act(async () => {
+    element.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+  })
+  await settle()
+}
+
+async function typeInto(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value')?.set
+  assert.ok(setter)
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+    input.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+  })
+}
+
+function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll('button'))
+    .find(candidate => candidate.getAttribute('aria-label') === label)
+  assert.ok(button, `button ${label} exists`)
+  return button as HTMLButtonElement
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll('button'))
+    .find(candidate => candidate.textContent?.trim() === text)
+  assert.ok(button, `button ${text} exists`)
+  return button as HTMLButtonElement
+}
+
+function radioByLabel(container: HTMLElement, label: string): HTMLInputElement {
+  const radio = Array.from(container.querySelectorAll('input[type="radio"]'))
+    .find(candidate => candidate.getAttribute('aria-label') === label)
+  assert.ok(radio, `radio ${label} exists`)
+  return radio as HTMLInputElement
+}
+
+function createClientContext(
+  commands: ReturnType<typeof createHarness>,
+  options: { mountedSession?: string } = {},
+) {
+  const registrations: Registration[] = []
+  const opened: string[] = []
+  let listener: (() => void) | undefined
+  let mountedSession = options.mountedSession
+  const mounted = {
+    getSnapshot: () => mountedSession,
+    subscribe(next: () => void) {
+      listener = next
+      return () => { listener = undefined }
+    },
+  }
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRight: {
+      openTab(kind: string) {
+        opened.push(kind)
+      },
+      mounted,
+    },
+    sidebarRightTabs: {
+      register() {
+        return () => {}
+      },
+    },
+    remote: { commands: { execute: commands.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  return {
+    ctx,
+    registrations,
+    opened,
+    setMounted(next: string | undefined) {
+      mountedSession = next
+      listener?.()
+    },
+  }
+}
+
+function newWorkspace(overrides: Partial<WorkspaceRecord> = {}): WorkspaceRecord {
+  return {
+    root: '/w/remote',
+    title: 'Remote Workbench',
+    initEligible: true,
+    origin: 'created',
+    mainSessionId: 'session-1',
+    projectId: 'project-1',
+    registered: true,
+    ...overrides,
+  }
+}
+
+function initialStatus(overrides: Partial<InitStatus> = {}): InitStatus {
+  return {
+    promptShown: false,
+    eligible: true,
+    autoPrompt: true,
+    pendingRecord: false,
+    source: 'none',
+    state: { promptShown: false },
+    ...overrides,
+  }
+}
+
+function createFetch(
+  handler: (url: URL, call: FetchCall) => Promise<FakeResponse>,
+  calls: FetchCall[],
+): FakeFetch {
+  return async (input, init) => {
+    const call = { url: input, ...(init === undefined ? {} : { init }) }
+    calls.push(call)
+    return await handler(new URL(input), call)
+  }
+}
+
+async function renderPanel(
+  mod: ClientModule,
+  commands: ReturnType<typeof createHarness>,
+  options: { mountedSession?: string } = {},
+  run: (container: HTMLElement) => Promise<void>,
+) {
+  const client = createClientContext(commands, options)
+  mod.apply(client.ctx)
+  const Body = client.registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+  const { restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = globalThis.document.createElement('div')
+  globalThis.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+    await run(container)
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+  return client
+}
+
+test('auto-open and panel reads use the read route and keep init-claim/init-select on commands', async () => {
+  const workspace = newWorkspace()
+  const harness = createHarness([workspace], { '/w/remote': initialStatus() })
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    const action = url.searchParams.get('action')
+    const sessionId = url.searchParams.get('sessionId')
+    assert.equal(action, 'overview')
+    assert.equal(sessionId, 'session-1')
+    return jsonResponse({
+      workspaces: harness.list(),
+      init: harness.statusResult(sessionId ?? ''),
+    })
+  }, calls)
+  const mod = loadClient({ fetch })
+  const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(calls.length, 1, 'auto-open and panel share one read request')
+    const url = new URL(calls[0]!.url)
+    assert.equal(url.pathname, READ_PATH)
+    assert.equal(url.searchParams.get('action'), 'overview')
+    assert.equal(url.searchParams.get('sessionId'), 'session-1')
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['init-claim'],
+      'only the claim uses a session command',
+    )
+
+    await click(radioByLabel(container, '1. AGENTS basic info only'))
+    await click(buttonByText(container, 'Start initialization'))
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['init-claim', 'init-select'],
+      'init-select remains a session command',
+    )
+    assert.equal(calls.length, 2, 'the post-write refresh uses the read route, not a command')
+    assert.ok(calls.every(call => new URL(call.url).searchParams.get('action') === 'overview'))
+  })
+  assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the automatic-open check found the prompt')
+})
+
+test('the read transport accepts HTTP(S) and the DSH Desktop origin and keeps other origins on commands', async () => {
+  const accepted = [
+    'http://localhost:3000',
+    'https://host.test',
+    'dsh-app://app',
+  ]
+  for (const origin of accepted) {
+    const workspace = newWorkspace({ title: `Accepted ${origin}` })
+    const harness = createHarness([workspace], {
+      '/w/remote': initialStatus({
+        promptShown: true,
+        autoPrompt: false,
+        range: 1,
+        rangeLabel: 'AGENTS basic info only',
+        selectedAt: '2026-12-15',
+        source: 'state',
+      }),
+    })
+    const calls: FetchCall[] = []
+    const fetch = createFetch(async (url) => {
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      assert.equal(url.searchParams.get('action'), 'overview', origin)
+      return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
+    }, calls)
+    const mod = loadClient({ origin, fetch })
+    await renderPanel(mod, harness, {}, async (container) => {
+      assert.ok((container.textContent ?? '').includes(`Accepted ${origin}`), `${origin}: panel rendered`)
+      assert.equal(calls.length, 1, `${origin}: overview uses the read route`)
+      assert.equal(
+        calls[0]!.url,
+        `${origin}${READ_PATH}?sessionId=session-1&action=overview`,
+        `${origin}: same-origin route URL`,
+      )
+      assert.equal(harness.parsedRequests().length, 0, `${origin}: no read-only command`)
+    })
+  }
+
+  const rejected = ['file:///tmp/page.html', 'data:text/html,<html></html>', 'null', 'dsh-app://shell']
+  for (const origin of rejected) {
+    const workspace = newWorkspace({ title: `Rejected ${origin}` })
+    const harness = createHarness([workspace], {
+      '/w/remote': initialStatus({
+        promptShown: true,
+        autoPrompt: false,
+        range: 1,
+        rangeLabel: 'AGENTS basic info only',
+        selectedAt: '2026-12-15',
+        source: 'state',
+      }),
+    })
+    const calls: FetchCall[] = []
+    const fetch = createFetch(async () => {
+      throw new Error('an unsupported origin must not fetch the read route')
+    }, calls)
+    const mod = loadClient({ origin, fetch })
+    await renderPanel(mod, harness, {}, async (container) => {
+      assert.ok((container.textContent ?? '').includes(`Rejected ${origin}`), `${origin}: panel rendered`)
+      assert.equal(calls.length, 0, `${origin}: no read route request`)
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action),
+        ['overview'],
+        `${origin}: overview falls back to the command`,
+      )
+      await click(buttonByLabel(container, `Reinitialize Rejected ${origin}`))
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action),
+        ['overview', 'init-status'],
+        `${origin}: init-status falls back to the command`,
+      )
+    })
+  }
+})
+
+test('Desktop dsh-app auto-open and panel reads use the protocol bridge and keep writes on commands', async () => {
+  const workspace = newWorkspace()
+  const harness = createHarness([workspace], { '/w/remote': initialStatus() })
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    const action = url.searchParams.get('action')
+    const sessionId = url.searchParams.get('sessionId')
+    assert.equal(url.protocol, 'dsh-app:')
+    assert.equal(url.hostname, 'app')
+    assert.equal(action, 'overview')
+    assert.equal(sessionId, 'session-1')
+    return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId ?? '') })
+  }, calls)
+  const mod = loadClient({ origin: 'dsh-app://app', fetch })
+  const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(calls.length, 1, 'auto-open and panel share one protocol bridge read')
+    const url = new URL(calls[0]!.url)
+    assert.equal(url.pathname, READ_PATH)
+    assert.equal(url.searchParams.get('action'), 'overview')
+    assert.equal(url.searchParams.get('sessionId'), 'session-1')
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['init-claim'],
+      'only the claim uses a session command',
+    )
+
+    await click(radioByLabel(container, '1. AGENTS basic info only'))
+    await click(buttonByText(container, 'Start initialization'))
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['init-claim', 'init-select'],
+      'init-select remains a session command',
+    )
+    assert.equal(calls.length, 2, 'the post-write refresh uses the protocol bridge, not a command')
+    assert.ok(calls.every(call => call.url.startsWith('dsh-app://app/superagent-workbench/api/read?')))
+  })
+  assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the automatic-open check found the prompt')
+})
+
+test('Desktop dsh-app panel init-status reads use the protocol bridge without a read-only command', async () => {
+  const workspace = newWorkspace({ title: 'Desktop Status' })
+  const harness = createHarness([workspace], {
+    '/w/remote': initialStatus({
+      promptShown: true,
+      autoPrompt: false,
+      range: 1,
+      rangeLabel: 'AGENTS basic info only',
+      selectedAt: '2026-12-15',
+      source: 'state',
+    }),
+  })
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    const action = url.searchParams.get('action')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    assert.equal(url.protocol, 'dsh-app:')
+    assert.equal(url.hostname, 'app')
+    if (action === 'overview') {
+      return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
+    }
+    if (action === 'init-status') {
+      return jsonResponse(harness.statusResult(sessionId, url.searchParams.get('path') ?? undefined))
+    }
+    return jsonResponse({ error: { code: 'invalid-request', message: 'unexpected action' } }, 400)
+  }, calls)
+  const mod = loadClient({ origin: 'dsh-app://app', fetch })
+  await renderPanel(mod, harness, {}, async (container) => {
+    assert.equal(calls.length, 1)
+    assert.equal(new URL(calls[0]!.url).searchParams.get('action'), 'overview')
+    await click(buttonByLabel(container, 'Reinitialize Desktop Status'))
+    assert.equal(calls.length, 2, 'manual init opens with one protocol bridge init-status read')
+    const statusUrl = new URL(calls[1]!.url)
+    assert.equal(statusUrl.pathname, READ_PATH)
+    assert.equal(statusUrl.searchParams.get('action'), 'init-status')
+    assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
+    assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+  })
+})
+
+test('panel init-status reads use the read route when only that status is refreshed', async () => {
+  const workspace = newWorkspace({ title: 'Status Workbench' })
+  const harness = createHarness([workspace], {
+    '/w/remote': initialStatus({ promptShown: true, autoPrompt: false, range: 1, rangeLabel: 'AGENTS basic info only', selectedAt: '2026-12-15', source: 'state' }),
+  })
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    const action = url.searchParams.get('action')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    if (action === 'overview') {
+      return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
+    }
+    if (action === 'init-status') {
+      return jsonResponse(harness.statusResult(sessionId, url.searchParams.get('path') ?? undefined))
+    }
+    return jsonResponse({ error: { code: 'invalid-request', message: 'unexpected action' } }, 400)
+  }, calls)
+  const mod = loadClient({ fetch })
+  await renderPanel(mod, harness, {}, async (container) => {
+    assert.equal(calls.length, 1)
+    assert.equal(new URL(calls[0]!.url).searchParams.get('action'), 'overview')
+    await click(buttonByLabel(container, 'Reinitialize Status Workbench'))
+    assert.equal(calls.length, 2, 'manual init opens with one remote init-status read')
+    const statusUrl = new URL(calls[1]!.url)
+    assert.equal(statusUrl.pathname, READ_PATH)
+    assert.equal(statusUrl.searchParams.get('action'), 'init-status')
+    assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
+    assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+  })
+})
+
+test('a missing or unreachable read route falls back to the existing session commands', async () => {
+  const cases: Array<{ name: string; fetch: (url: URL, call: FetchCall) => Promise<FakeResponse> }> = [
+    {
+      name: '404 route not registered',
+      fetch: async () => ({ ok: false, status: 404, text: async () => '' }),
+    },
+    {
+      name: 'SPA HTML response',
+      fetch: async () => ({ ok: true, status: 200, text: async () => '<!doctype html><div id="root"></div>' }),
+    },
+    {
+      name: 'transport failure',
+      fetch: async () => { throw new Error('network unavailable') },
+    },
+    {
+      name: '503 unavailable',
+      fetch: async () => ({ ok: false, status: 503, text: async () => 'unavailable' }),
+    },
+  ]
+  for (const scenario of cases) {
+    const workspace = newWorkspace({ title: 'Fallback Workbench' })
+    const harness = createHarness([workspace], {
+      '/w/remote': initialStatus({ promptShown: true, autoPrompt: false, range: 1, source: 'state' }),
+    })
+    const calls: FetchCall[] = []
+    const fetch = createFetch(scenario.fetch, calls)
+    const mod = loadClient({ fetch })
+    await renderPanel(mod, harness, {}, async (container) => {
+      assert.match(container.textContent ?? '', /Fallback Workbench/, scenario.name)
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action),
+        ['overview'],
+        `${scenario.name}: overview falls back to the command`,
+      )
+      await click(buttonByLabel(container, 'Reinitialize Fallback Workbench'))
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action),
+        ['overview', 'init-status'],
+        `${scenario.name}: init-status falls back to the command`,
+      )
+      assert.ok(calls.length >= 2, `${scenario.name}: both reads tried the route first`)
+    })
+  }
+})
+
+test('a real read-route error is reported and never falls back to a command', async () => {
+  const cases: Array<{ name: string; response: FakeResponse; expected: RegExp }> = [
+    {
+      name: 'typed Host error',
+      response: jsonResponse({
+        error: {
+          code: 'session-not-live',
+          message: 'Session session-1 is not live on the Host; it was not found and no Agent was created.',
+        },
+      }, 404),
+      expected: /not live on the Host/,
+    },
+    {
+      name: 'auth rejection',
+      response: { ok: false, status: 401, text: async () => '' },
+      expected: /HTTP 401/,
+    },
+  ]
+  for (const scenario of cases) {
+    const harness = createHarness([], {})
+    const calls: FetchCall[] = []
+    const fetch = createFetch(async () => scenario.response, calls)
+    const mod = loadClient({ fetch })
+    await renderPanel(mod, harness, {}, async (container) => {
+      const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
+      assert.match(alert, scenario.expected, scenario.name)
+      assert.equal(harness.parsedRequests().length, 0, `${scenario.name}: no command fallback`)
+      assert.equal(calls.length, 1, `${scenario.name}: one remote attempt`)
+    })
+  }
+})
+
+test('write actions stay on the session command while the read route is available', async () => {
+  const harness = createHarness([], {})
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    assert.equal(url.searchParams.get('action'), 'overview')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
+  }, calls)
+  const mod = loadClient({ fetch })
+  await renderPanel(mod, harness, {}, async (container) => {
+    assert.equal(calls.length, 1, 'the initial panel read uses the route')
+    await typeInto(
+      container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement,
+      '/w/created',
+    )
+    await typeInto(
+      container.querySelector<HTMLInputElement>('input[aria-label="Workspace title"]') as HTMLInputElement,
+      'Created Through Command',
+    )
+    await click(buttonByText(container, 'Create'))
+    assert.deepEqual(harness.parsedRequests().map(request => request.action), ['create'])
+    assert.equal(calls.length, 2, 'only the post-write overview refresh uses the read route')
+    assert.match(container.textContent ?? '', /Created Through Command/)
+    assert.ok(calls.every(call => new URL(call.url).searchParams.get('action') === 'overview'))
+  })
+})

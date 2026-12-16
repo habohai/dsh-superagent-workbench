@@ -7,12 +7,14 @@
  */
 
 import type { ReactNode } from 'react'
-import { runWorkspaceCommand } from './api.js'
+import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest } from './api.js'
 import type { WorkspaceRequest } from './api.js'
+import { WorkspaceCommandRow } from './command-view.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
+import { createBrowserWorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, Translator } from './types.js'
 
 export { LOCALE_NAMESPACE, messages } from './messages.js'
@@ -166,6 +168,26 @@ function registerAutoOpen(
 }
 
 /**
+ * Register the keyed custom Chat row for the plugin's own command records.
+ * Other command names remain with DSH's generic command card.
+ * @param ctx - client plugin context.
+ * @returns disposer that removes the slot entry.
+ */
+function registerCommandView(ctx: ClientContext): () => void {
+  try {
+    return ctx.slots.inject('conversation.chat.commandview', () =>
+      ctx.slots.register({
+        name: 'conversation.chat.commandview',
+        key: WORKSPACE_COMMAND_NAME,
+        locale: LOCALE_NAMESPACE,
+      }, WorkspaceCommandRow))
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] 命令行视图槽位注册失败：', error)
+    return () => {}
+  }
+}
+
+/**
  * Mount the client half for the plugin's lifetime.
  * @param ctx - client plugin context.
  */
@@ -178,8 +200,9 @@ export function apply(ctx: ClientContext): void {
   }
   const t = locale === undefined ? fallbackTranslator : locale.bind(LOCALE_NAMESPACE)
   const commands = ctx.remote?.commands
+  const readTransport = createBrowserWorkspaceReadTransport()
   const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
-    runWorkspaceCommand(commands, sessionId, request)
+    runWorkspaceRequest(commands, sessionId, request, readTransport)
   const overview = createWorkspaceOverviewStore(run)
   const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => (
     <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} overview={overview} />
@@ -187,7 +210,9 @@ export function apply(ctx: ClientContext): void {
   const register = (): (() => void) => {
     const disposePanel = registerPanel(ctx, PanelBody, t)
     const disposeAutoOpen = registerAutoOpen(ctx, overview)
+    const disposeCommandView = registerCommandView(ctx)
     return () => {
+      disposeCommandView()
       disposeAutoOpen()
       disposePanel()
       overview.invalidate()
