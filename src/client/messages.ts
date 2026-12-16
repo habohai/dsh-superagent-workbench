@@ -70,7 +70,7 @@ export const en = {
   'init.rangeLegend': 'Initialization range (no default)',
   'init.requirementSourceLabel': 'Requirement source (optional)',
   'init.requirementSourceAria': 'Requirement source',
-  'init.requirementSourcePlaceholder': 'Leave blank to mark 待补',
+  'init.requirementSourcePlaceholder': 'Leave blank to mark TBD',
   'common.unknown': 'unknown',
   'common.pending': 'TBD',
   'tab.title': 'Superagent',
