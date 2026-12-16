@@ -1,5 +1,5 @@
 # Single source of truth for this repository's toolchain.
-# DSH 0.3.0-rc.2 is built with Node 24.22.3; keep local development on the
+# DSH 0.3.0-rc.2/rc.3 is built with Node 24.22.3; keep local development on the
 # runtime the plugin actually runs in. Python/uv are not needed by this plugin.
 [tools]
 node = "24.22.3"

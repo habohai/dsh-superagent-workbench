@@ -1,5 +1,5 @@
 /**
- * Boot a real DSH 0.3.0-rc.2 Host for contract tests.
+ * Boot a real DSH Host from DSH_INSTALL_DIR for contract tests.
  *
  * This uses the installation's own profile boot, base bundle, plugin loader,
  * tools, skills, agents, subagents, token meter and workspace registry. It

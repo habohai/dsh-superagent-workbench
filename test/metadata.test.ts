@@ -11,7 +11,7 @@ function json(path: string): Record<string, unknown> {
 test('package metadata, locales, icon, detail and skill assets are shippable', () => {
   const pkg = json('package.json')
   assert.equal(pkg.name, 'dsh-superagent-workbench')
-  assert.deepEqual(pkg.engines, { node: '^24.22.3 || >=26.13.1', dsh: '0.3.0-rc.2' })
+  assert.deepEqual(pkg.engines, { node: '^24.22.3 || >=26.13.1', dsh: '^0.3.0-rc.2' })
 
   const dsh = pkg.dsh as {
     bundle?: { patch?: string }
