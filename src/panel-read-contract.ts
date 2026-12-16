@@ -4,7 +4,9 @@
  * Keep this module free of Node-only imports and DSH runtime packages so the
  * browser bundle can build the same route request the Host validates. The
  * channel only carries the two reads the panel needs; write actions and
- * `init-claim` stay on the existing session command.
+ * `init-claim` stay on the existing session command. The Client reaches it
+ * same-origin over HTTP(S) in Web or through the DSH Desktop `dsh-app`
+ * protocol bridge for the `dsh-app://app` application origin.
  */
 
 /** Prefix route the Host registers on the optional WebServer service. */
@@ -36,7 +38,8 @@ export function isWorkspacePanelReadAction(value: unknown): value is WorkspacePa
 
 /**
  * Build the URL of one read for the browser Client.
- * @param origin - same-origin HTTP(S) origin of the running Web/Desktop Host.
+ * @param origin - same-origin origin of the running Web/Desktop Host: an
+ * HTTP(S) origin in Web, or `dsh-app://app` in DSH Desktop.
  * @param sessionId - Session the panel belongs to; the Host resolves the Agent.
  * @param request - read action and its optional explicit Workspace path.
  * @returns the absolute route URL with query parameters.

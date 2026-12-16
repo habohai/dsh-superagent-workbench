@@ -40,7 +40,7 @@
 - 独立右侧栏页签：创建、导入、进入、释放 Workspace，展示初始化状态并提供重新初始化入口；面板只调用 Host 操作，不读文件系统。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（zh/en；其他语言回退英文）；Host 命令错误保留原始英文 message，en 显示原文、zh 显示中文说明。
 - 工具/参数 description、skill description 和命令 description 在插件加载时读取 DSH settings 的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
-- 在 Web/Desktop 上，面板自动打开检查与挂载/切换会话的只读 `overview`、`init-status` 走可选 `webServer` 注册的只读前缀路由 `GET /superagent-workbench/api/read`；route 只接受 `overview` 与 `init-status`，按请求中的当前 Session id 解析 live Agent（不创建 Agent），复用 `WorkspaceOperations` / `InitOperations` 的现有读取且不写状态；自动打开与面板仍共享 overview store 和一次 attach 读取，只读读取不产生 `command/run`。`webServer` 缺失、route 未注册/不可用或传输失败时，Client 回退到现有 `superagent-workspace` 会话命令（base-only Host 行为不变）；认证失败、无效请求、Session 不在线等真实错误直接显示、不回退。写操作（创建/导入/进入/接管/释放）与 `init-claim`/`init-select` 仍走会话命令并保留命令记录；全局 Workspace 列表仍对整个插件可见，未按当前 Session 过滤。
+- 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载/切换会话的只读 `overview`、`init-status` 走可选 `webServer` 注册的只读前缀路由 `GET /superagent-workbench/api/read`；route 只接受 `overview` 与 `init-status`，按请求中的当前 Session id 解析 live Agent（不创建 Agent），复用 `WorkspaceOperations` / `InitOperations` 的现有读取且不写状态；自动打开与面板仍共享 overview store 和一次 attach 读取，只读读取不产生 `command/run`。Client 只在 HTTP(S) origin 或 DSH Desktop 应用 origin `dsh-app://app` 上建立同源读 transport：Web 用同源 HTTP(S) fetch，Desktop 用同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证 Host；其他 origin（`file:`、`data:` 等）不建立 transport。`webServer` 缺失、route 未注册/不可用或传输失败时，Client 回退到现有 `superagent-workspace` 会话命令（base-only Host 行为不变）；认证失败、无效请求、Session 不在线等真实错误直接显示、不回退。写操作（创建/导入/进入/接管/释放）与 `init-claim`/`init-select` 仍走会话命令并保留命令记录；全局 Workspace 列表仍对整个插件可见，未按当前 Session 过滤。
 
 ### 初始化（`workspace-init`）
 
@@ -189,4 +189,4 @@ Worker 本身位于 delegation depth 1；若 Worker 还需要辅助 subagent，H
 - 需求 Grill 在全局 `grilling` / `domain-modeling` 任一不可用时，缺失部分使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
 - 可衡量的 token 有效比指标尚未实现，当前只靠设计约束（文档只读一次、输入只带必要信息、不保存问答等）。
 - 工具/skill 描述的语言在插件加载时确定，切换 DSH 语言后需重启 DSH；Host 描述只认 DSH 已保存的 `locale.preference`，未保存时回退英文；skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
-- 只读远程通道依赖 profile 提供 `webServer` 且已注册该路由；`webServer` 不可用或旧 Host 未提供路由时，Client 回退到 `superagent-workspace` 会话命令，此时只读 `overview` / `init-status` 仍会出现在会话时间线。写操作与 `init-claim`/`init-select` 无论是否启用远程通道都仍会留下命令记录。全局 Workspace 列表仍对所有 Session 可见，未按当前 Session 作用域过滤。
+- 只读远程通道依赖 profile 提供 `webServer` 且已注册该路由；Client 只在 HTTP(S) origin 或 DSH Desktop 应用 origin `dsh-app://app` 上使用该路由（Desktop 经 `dsh-app` 协议桥）。`webServer` 不可用、旧 Host 未提供路由、传输失败或页面 origin 不受支持（如 `file:`、`data:`）时，Client 回退到 `superagent-workspace` 会话命令，此时只读 `overview` / `init-status` 仍会出现在会话时间线。写操作与 `init-claim`/`init-select` 无论是否启用远程通道都仍会留下命令记录。全局 Workspace 列表仍对所有 Session 可见，未按当前 Session 作用域过滤。
