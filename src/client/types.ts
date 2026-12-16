@@ -92,6 +92,30 @@ export interface ClientCommandsRemote {
   ): Promise<ClientRemoteResult<ClientCommandExecution | undefined>>
 }
 
+/** Settlement outcome the Chat command node records for one execution. */
+export interface ClientCommandOutcome {
+  readonly kind: 'success' | 'error'
+  readonly text?: string
+}
+
+/**
+ * One recorded Chat command node, narrowed to the members this Client reads.
+ * `args` is the raw text after the command name; `outcome` is null while the
+ * command is still running.
+ */
+export interface ClientCommandNode {
+  readonly kind?: string
+  readonly name?: string | null
+  readonly args?: string | null
+  readonly outcome?: ClientCommandOutcome | null
+}
+
+/** Owner payload and locale seat of one `conversation.chat.commandview` entry. */
+export interface ClientCommandViewProps {
+  readonly node?: ClientCommandNode
+  readonly t?: Translator
+}
+
 /** Client plugin context: services declared in the client `inject` list. */
 export interface ClientContext {
   readonly slots: ClientSlots

@@ -41,6 +41,7 @@
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（zh/en；其他语言回退英文）；Host 命令错误保留原始英文 message，en 显示原文、zh 显示中文说明。
 - 工具/参数 description、skill description 和命令 description 在插件加载时读取 DSH settings 的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 - 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载/切换会话的只读 `overview`、`init-status` 走可选 `webServer` 注册的只读前缀路由 `GET /superagent-workbench/api/read`；route 只接受 `overview` 与 `init-status`，按请求中的当前 Session id 解析 live Agent（不创建 Agent），复用 `WorkspaceOperations` / `InitOperations` 的现有读取且不写状态；自动打开与面板仍共享 overview store 和一次 attach 读取，只读读取不产生 `command/run`。Client 只在 HTTP(S) origin 或 DSH Desktop 应用 origin `dsh-app://app` 上建立同源读 transport：Web 用同源 HTTP(S) fetch，Desktop 用同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证 Host；其他 origin（`file:`、`data:` 等）不建立 transport。`webServer` 缺失、route 未注册/不可用或传输失败时，Client 回退到现有 `superagent-workspace` 会话命令（base-only Host 行为不变）；认证失败、无效请求、Session 不在线等真实错误直接显示、不回退。写操作（创建/导入/进入/接管/释放）与 `init-claim`/`init-select` 仍走会话命令并保留命令记录；全局 Workspace 列表仍对整个插件可见，未按当前 Session 过滤。
+- 会话时间线中保留的 `superagent-workspace` 写命令（创建/导入/进入/接管/释放）与 `init-claim`/`init-select` 记录使用 `conversation.chat.commandview` 槽位按命令名注册的自定义行，只改 Client 展示：标题为本地化「Superagent 工作台」，摘要按 action 给出，成功/运行中/错误/坏 JSON 均有可读回退且不把原始单行 JSON 当作默认摘要；每行的原生 button 可键盘展开/收起，展开后显示操作说明、格式化请求 JSON 与格式化返回 JSON。未注册其他命令的视图，不改变命令输入/输出、错误信封、记录内容、写/claim 路由与只读远程通道；Client 仍不导入 DSH Client runtime 包。
 
 ### 初始化（`workspace-init`）
 
