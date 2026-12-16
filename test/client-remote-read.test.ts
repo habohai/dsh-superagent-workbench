@@ -488,6 +488,160 @@ test('auto-open and panel reads use the read route and keep init-claim/init-sele
   assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the automatic-open check found the prompt')
 })
 
+test('the read transport accepts HTTP(S) and the DSH Desktop origin and keeps other origins on commands', async () => {
+  const accepted = [
+    'http://localhost:3000',
+    'https://host.test',
+    'dsh-app://app',
+  ]
+  for (const origin of accepted) {
+    const workspace = newWorkspace({ title: `Accepted ${origin}` })
+    const harness = createHarness([workspace], {
+      '/w/remote': initialStatus({
+        promptShown: true,
+        autoPrompt: false,
+        range: 1,
+        rangeLabel: 'AGENTS basic info only',
+        selectedAt: '2026-12-15',
+        source: 'state',
+      }),
+    })
+    const calls: FetchCall[] = []
+    const fetch = createFetch(async (url) => {
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      assert.equal(url.searchParams.get('action'), 'overview', origin)
+      return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
+    }, calls)
+    const mod = loadClient({ origin, fetch })
+    await renderPanel(mod, harness, {}, async (container) => {
+      assert.ok((container.textContent ?? '').includes(`Accepted ${origin}`), `${origin}: panel rendered`)
+      assert.equal(calls.length, 1, `${origin}: overview uses the read route`)
+      assert.equal(
+        calls[0]!.url,
+        `${origin}${READ_PATH}?sessionId=session-1&action=overview`,
+        `${origin}: same-origin route URL`,
+      )
+      assert.equal(harness.parsedRequests().length, 0, `${origin}: no read-only command`)
+    })
+  }
+
+  const rejected = ['file:///tmp/page.html', 'data:text/html,<html></html>', 'null', 'dsh-app://shell']
+  for (const origin of rejected) {
+    const workspace = newWorkspace({ title: `Rejected ${origin}` })
+    const harness = createHarness([workspace], {
+      '/w/remote': initialStatus({
+        promptShown: true,
+        autoPrompt: false,
+        range: 1,
+        rangeLabel: 'AGENTS basic info only',
+        selectedAt: '2026-12-15',
+        source: 'state',
+      }),
+    })
+    const calls: FetchCall[] = []
+    const fetch = createFetch(async () => {
+      throw new Error('an unsupported origin must not fetch the read route')
+    }, calls)
+    const mod = loadClient({ origin, fetch })
+    await renderPanel(mod, harness, {}, async (container) => {
+      assert.ok((container.textContent ?? '').includes(`Rejected ${origin}`), `${origin}: panel rendered`)
+      assert.equal(calls.length, 0, `${origin}: no read route request`)
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action),
+        ['overview'],
+        `${origin}: overview falls back to the command`,
+      )
+      await click(buttonByLabel(container, `Reinitialize Rejected ${origin}`))
+      assert.deepEqual(
+        harness.parsedRequests().map(request => request.action),
+        ['overview', 'init-status'],
+        `${origin}: init-status falls back to the command`,
+      )
+    })
+  }
+})
+
+test('Desktop dsh-app auto-open and panel reads use the protocol bridge and keep writes on commands', async () => {
+  const workspace = newWorkspace()
+  const harness = createHarness([workspace], { '/w/remote': initialStatus() })
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    const action = url.searchParams.get('action')
+    const sessionId = url.searchParams.get('sessionId')
+    assert.equal(url.protocol, 'dsh-app:')
+    assert.equal(url.hostname, 'app')
+    assert.equal(action, 'overview')
+    assert.equal(sessionId, 'session-1')
+    return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId ?? '') })
+  }, calls)
+  const mod = loadClient({ origin: 'dsh-app://app', fetch })
+  const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(calls.length, 1, 'auto-open and panel share one protocol bridge read')
+    const url = new URL(calls[0]!.url)
+    assert.equal(url.pathname, READ_PATH)
+    assert.equal(url.searchParams.get('action'), 'overview')
+    assert.equal(url.searchParams.get('sessionId'), 'session-1')
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['init-claim'],
+      'only the claim uses a session command',
+    )
+
+    await click(radioByLabel(container, '1. AGENTS basic info only'))
+    await click(buttonByText(container, 'Start initialization'))
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['init-claim', 'init-select'],
+      'init-select remains a session command',
+    )
+    assert.equal(calls.length, 2, 'the post-write refresh uses the protocol bridge, not a command')
+    assert.ok(calls.every(call => call.url.startsWith('dsh-app://app/superagent-workbench/api/read?')))
+  })
+  assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the automatic-open check found the prompt')
+})
+
+test('Desktop dsh-app panel init-status reads use the protocol bridge without a read-only command', async () => {
+  const workspace = newWorkspace({ title: 'Desktop Status' })
+  const harness = createHarness([workspace], {
+    '/w/remote': initialStatus({
+      promptShown: true,
+      autoPrompt: false,
+      range: 1,
+      rangeLabel: 'AGENTS basic info only',
+      selectedAt: '2026-12-15',
+      source: 'state',
+    }),
+  })
+  const calls: FetchCall[] = []
+  const fetch = createFetch(async (url) => {
+    const action = url.searchParams.get('action')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    assert.equal(url.protocol, 'dsh-app:')
+    assert.equal(url.hostname, 'app')
+    if (action === 'overview') {
+      return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
+    }
+    if (action === 'init-status') {
+      return jsonResponse(harness.statusResult(sessionId, url.searchParams.get('path') ?? undefined))
+    }
+    return jsonResponse({ error: { code: 'invalid-request', message: 'unexpected action' } }, 400)
+  }, calls)
+  const mod = loadClient({ origin: 'dsh-app://app', fetch })
+  await renderPanel(mod, harness, {}, async (container) => {
+    assert.equal(calls.length, 1)
+    assert.equal(new URL(calls[0]!.url).searchParams.get('action'), 'overview')
+    await click(buttonByLabel(container, 'Reinitialize Desktop Status'))
+    assert.equal(calls.length, 2, 'manual init opens with one protocol bridge init-status read')
+    const statusUrl = new URL(calls[1]!.url)
+    assert.equal(statusUrl.pathname, READ_PATH)
+    assert.equal(statusUrl.searchParams.get('action'), 'init-status')
+    assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
+    assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
+    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+  })
+})
+
 test('panel init-status reads use the read route when only that status is refreshed', async () => {
   const workspace = newWorkspace({ title: 'Status Workbench' })
   const harness = createHarness([workspace], {
