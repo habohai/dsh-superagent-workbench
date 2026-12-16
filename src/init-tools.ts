@@ -9,6 +9,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import { initRangeDefinition } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -90,7 +91,7 @@ function render(result: InitToolResult): string {
  * @param operations - shared initialization operations.
  */
 export function registerInitTools(ctx: Context, operations: InitOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: INIT_TOOL_NAME,
     description: 'Resolve the Superagent Workbench initialization range for the bound Workspace. '
       + 'Call with action "prepare" to continue workspace initialization: it asks the user the fixed range question '

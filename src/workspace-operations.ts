@@ -15,18 +15,9 @@ import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
 import { WorkspaceStore } from './workspace-store.js'
 import type { WorkspaceOrigin, WorkspaceRecord } from './workspace-store.js'
+import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
-/** Stable failure codes the panel and tool paths can act on. */
-export type WorkspaceOperationErrorCode =
-  | 'invalid-request'
-  | 'invalid-path'
-  | 'workspace-not-found'
-  | 'workspace-exists'
-  | 'layout-invalid'
-  | 'session-required'
-  | 'worker-not-eligible'
-  | 'user-action-required'
-  | 'not-main-session'
+export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
 /** Typed operation failure carrying a stable code for callers. */
 export class WorkspaceOperationError extends Error {

@@ -4,6 +4,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import type { ContextOperations } from './context-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -46,7 +47,7 @@ const CONTEXT_RESULT_SCHEMA = {
  * @param operations - context record operations.
  */
 export function registerContextTools(ctx: Context, operations: ContextOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: CONTEXT_TOOL_NAME,
     description: 'Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Only the bound main Session may write. Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed and cannot supersede a confirmed record.',
     isConcurrencySafe: () => true,

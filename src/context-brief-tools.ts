@@ -6,6 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import type { ContextBriefOperations } from './context-brief-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -28,7 +29,7 @@ const BRIEF_RESULT_SCHEMA = {
  * @param operations - context brief operations.
  */
 export function registerContextBriefTools(ctx: Context, operations: ContextBriefOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: CONTEXT_BRIEF_TOOL_NAME,
     description: 'Read the current bounded context brief for the bound Workspace: Workspace identity and path, repositories and current branches, key documents with the complete index pointer, and at most the five most recent confirmed or pending context records within 500 tokens. Read-only: it does not inject, wake the Session, change the working directory, or write files. Only the bound main Session may call this tool; Worker/subagent Sessions never receive it.',
     isConcurrencySafe: () => true,

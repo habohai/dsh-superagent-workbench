@@ -7,6 +7,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import { TASK_PACKET_INPUT_PARAMETERS } from './task-packet-tools.js'
 import type { WorkerOperations } from './worker-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -55,7 +56,7 @@ const WORKER_RESULT_SCHEMA = {
  * @param operations - shared Worker operations.
  */
 export function registerWorkerTools(ctx: Context, operations: WorkerOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: WORKER_TOOL_NAME,
     description: 'Dispatch a validated Superagent Task Packet to a fresh temporary Worker. The Worker is a new spawn subagent (never a fork), executes at the Task root (or the Workspace root for a read-only Task), receives only the Task Packet as initial input, and must submit a structured Report with status, artifacts, verification evidence, unresolved questions/risks, and continuation information. The tool waits for the Report, validates it, appends it under the Task ticket ## Executions section, and moves the Task execution state (done Report -> review; blocked/needs-decision/failed map to their states). Invalid or missing Reports are recorded as failed without faking success; worktrees and branches are never cleaned here. Only the Workspace main Session may call this tool; Workers and their auxiliary subagents cannot.',
     parameters: TASK_PACKET_INPUT_PARAMETERS,

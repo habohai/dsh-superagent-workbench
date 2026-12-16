@@ -85,6 +85,15 @@ export const en = {
   'error.unexpectedStatus': 'Unexpected response from the initialization status operation.',
   'error.unexpectedClaim': 'Unexpected response from the initialization claim operation.',
   'error.unexpectedSelect': 'Unexpected response from the initialization selection operation.',
+  'error.host.invalid-request': '{message}',
+  'error.host.invalid-path': '{message}',
+  'error.host.workspace-not-found': '{message}',
+  'error.host.workspace-exists': '{message}',
+  'error.host.layout-invalid': '{message}',
+  'error.host.session-required': '{message}',
+  'error.host.worker-not-eligible': '{message}',
+  'error.host.user-action-required': '{message}',
+  'error.host.not-main-session': '{message}',
 } as const
 
 export type MessageKey = keyof typeof en
@@ -163,6 +172,15 @@ export const zh: Record<MessageKey, string> = {
   'error.unexpectedStatus': '初始化状态操作返回了意外响应。',
   'error.unexpectedClaim': '初始化提示领取操作返回了意外响应。',
   'error.unexpectedSelect': '初始化选择操作返回了意外响应。',
+  'error.host.invalid-request': '请求参数无效。',
+  'error.host.invalid-path': 'Workspace 路径无效。',
+  'error.host.workspace-not-found': '未找到 Workspace。',
+  'error.host.workspace-exists': '该 Workspace 已存在。',
+  'error.host.layout-invalid': 'Workspace 布局无效。',
+  'error.host.session-required': '需要先打开一个 Session。',
+  'error.host.worker-not-eligible': '该操作不能由 Worker 执行。',
+  'error.host.user-action-required': '该操作需要在面板中由用户确认。',
+  'error.host.not-main-session': '只有主会话可以执行该操作。',
 }
 
 /** Locale bundles handed to the DSH locale runtime. */

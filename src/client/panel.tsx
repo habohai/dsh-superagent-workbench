@@ -48,11 +48,17 @@ const quietButton = {
   borderRadius: 4,
 }
 
-type PanelError = { key: string } | { text: string }
+type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
 
 function errorOf(error: unknown): PanelError {
-  if (error instanceof WorkspaceClientError && error.code !== undefined) {
-    return { key: `error.${error.code}` }
+  if (error instanceof WorkspaceClientError) {
+    if (error.hostCode !== undefined) {
+      return {
+        key: `error.host.${error.hostCode}`,
+        params: { message: error.message },
+      }
+    }
+    if (error.code !== undefined) return { key: `error.${error.code}` }
   }
   return { text: error instanceof Error ? error.message : String(error) }
 }
@@ -296,7 +302,7 @@ export function WorkspacePanel({ sessionId, run, t: providedT }: WorkspacePanelP
 
       {error === undefined ? null : (
         <div role="alert" style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
-          {'key' in error ? t(error.key) : error.text}
+          {'key' in error ? t(error.key, error.params) : error.text}
         </div>
       )}
 

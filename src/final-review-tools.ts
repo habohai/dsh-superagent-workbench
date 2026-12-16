@@ -8,6 +8,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import type { FinalReviewOperations } from './final-review-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
@@ -100,7 +101,7 @@ const REVIEW_RESULT_SCHEMA = {
  * @param operations - shared final-review operations.
  */
 export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOperations): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: FINAL_REVIEW_TOOL_NAME,
     description: 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated. '
       + 'Use action status for the all-done gate, review state, and the human-readable closeout summary (completed Tasks, unresolved items, preserved worktrees/branches, next actions). '

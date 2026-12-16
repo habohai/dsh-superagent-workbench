@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+
+const CJK = /[\u3400-\u9fff]/
+
+const ZH_LOCALE_PATCH = `- insert:
+    - id: locale
+      name: '@deepseek-ai/dsh-client-locale'
+      config:
+        preference: zh
+`
+
+function descriptions(value, out = []) {
+  if (Array.isArray(value)) {
+    for (const item of value) descriptions(item, out)
+    return out
+  }
+  if (value === null || typeof value !== 'object') return out
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'description' && typeof child === 'string') out.push(child)
+    else descriptions(child, out)
+  }
+  return out
+}
+
+function superagentTools(ctx) {
+  return ctx.tools.getAll().filter(tool => tool.name.startsWith('superagent_'))
+}
+
+test('Host tool, skill and command descriptions follow a stored Chinese locale', async () => {
+  const host = await openRealHost({ bundle: true, extraPatch: ZH_LOCALE_PATCH })
+  try {
+    const tools = superagentTools(host.ctx)
+    assert.equal(tools.length, 10)
+    for (const tool of tools) {
+      assert.match(tool.description, CJK, `${tool.name} description is Chinese`)
+      const parameters = descriptions(tool.parameters)
+      for (const description of parameters) {
+        assert.match(description, CJK, `${tool.name} parameter description is Chinese: ${description}`)
+      }
+    }
+    const workspace = tools.find(tool => tool.name === 'superagent_workspace')
+    assert.equal(workspace.name, 'superagent_workspace')
+    assert.deepEqual(workspace.parameters.properties.action.enum, [
+      'list', 'inspect', 'create', 'import', 'enter', 'release',
+    ], 'identifiers and enum values stay unchanged')
+
+    const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
+    assert.equal(skills.length, 3)
+    for (const skill of skills) {
+      assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
+    }
+
+    const command = host.ctx.commands.find(undefined, 'superagent-workspace')
+    assert.ok(command)
+    assert.match(command.description, CJK)
+  } finally {
+    await host.close()
+  }
+})
+
+test('Host descriptions stay English without a stored Chinese locale', async () => {
+  const host = await openRealHost({ bundle: true })
+  try {
+    const workspace = host.ctx.tools.get('superagent_workspace')
+    assert.match(workspace.description, /^Recognize, create, import/)
+    assert.equal(descriptions(workspace.parameters).some(description => CJK.test(description)), false)
+    const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
+    assert.match(skill.description, /^Initialize a Superagent Workbench Workspace/)
+  } finally {
+    await host.close()
+  }
+})

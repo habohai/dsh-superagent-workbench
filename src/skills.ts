@@ -11,6 +11,7 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-skill'
+import { localizeHostText } from './host-i18n.js'
 
 /** Skill id fixed by the product spec. */
 export const WORKSPACE_INIT_SKILL_NAME = 'workspace-init'
@@ -43,7 +44,7 @@ function registerWorkspaceSkill(ctx: Context, registration: WorkspaceSkillRegist
   const path = fileURLToPath(new URL(`../assets/skills/${registration.assetFile}`, import.meta.url))
   ctx.skills.register({
     name: registration.name,
-    description: registration.description,
+    description: localizeHostText(ctx, registration.description),
     source: 'runtime',
     provider: 'dsh-superagent-workbench',
     path,

@@ -5,6 +5,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerHostTool } from './host-i18n.js'
 import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -72,7 +73,7 @@ export function registerWorkspaceTools(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
 ): void {
-  ctx.tools.register(defineTool({
+  registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
     description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.',
     parameters: {
