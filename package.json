@@ -32,7 +32,7 @@
     "build": "tsc -p tsconfig.json && pnpm build:client",
     "build:client": "tsc -p tsconfig.client.json && node scripts/build-client.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json",
-    "test": "tsc -p tsconfig.test.json && node --test \".test-build/test/*.test.js\"",
+    "test": "node scripts/clean-test-build.mjs && tsc -p tsconfig.test.json && node --test \".test-build/test/*.test.js\"",
     "test:host": "ELECTRON_RUN_AS_NODE=1 \"$DSH_NODE_EXECUTABLE\" --test --test-concurrency=1 \"test/host/*.test.mjs\"",
     "pretest": "pnpm build:client",
     "check": "pnpm build && pnpm typecheck && pnpm test && pnpm test:host"
