@@ -11,6 +11,10 @@
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
 - **收尾**：所有 Task 完成后只做一次整体 code review，最终 PR 和合并由人决定。
 
+## 设计原则
+
+追求用更少的 token 完成更多、更精准的任务（token 有效比）；superagent 工作台是实现手段，不是目标。上下文、brief、Task Packet、Worker 输入只带必要信息，新功能的设计和验收都要过这一条。
+
 ## 功能
 
 ### Workspace 入口与面板
@@ -33,6 +37,16 @@
 - 只填空槽或仍含待补标记的槽位；已有值不覆盖，删除标记视为人接管。
 - 范围 2 的需求来源来自表单/状态，空值标为待补，不让模型生成。
 - 范围 1/2/3 完成后都经共享写入器追加一条初始化 Context record。
+
+### 需求 Grill（`workspace-grill-with-docs` skill）
+
+可选、仅人触发：写 spec 前由人显式输入 `/workspace-grill-with-docs` 启动，不做强制闸门，不拦截 `/implement-spec`。
+
+- 运行在绑定 Workspace 的主会话；一次只处理一个 feature（唯一自动定位、多个让人选、没有就问），未绑定则停止并提示从面板进入。
+- 先读工作区文档（`AGENTS.md`、`WORKSPACE.md`、`GLOSSARY.md`、`docs/prd.md`、`docs/design.md`、`docs/notes/context.md`、`docs/adr/*`）；文档只读一次，提问引用章节而不复述原文。
+- 复用全局 `grilling` 与 `domain-modeling`；任一不可用时，缺失部分用插件内嵌的精简 fallback；对人一次只问一个问题并给推荐答案，subagent 只并发查互不依赖的问题且其回答不算人的确认。
+- 每轮确认的决定立刻追加到 `spec.md` 的「决策 / 非目标」，冲突随轮次追加到「对既有文档的影响」（写清冲突对象、判断与修改建议，不自动修改 PRD/design）；结束时写影响执行的 `human-confirmed` Context records 并提示下一步。
+- 不保存问答过程，不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件。
 
 ### 上下文
 

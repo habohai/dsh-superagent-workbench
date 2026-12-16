@@ -45,4 +45,5 @@ test('package metadata, locales, icon, detail and skill assets are shippable', (
   assert.ok(readFileSync(new URL('README.md', root), 'utf8').includes('dsh-superagent-workbench'))
   assert.ok(existsSync(new URL('assets/skills/workspace-init.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-run.md', root)))
+  assert.ok(existsSync(new URL('assets/skills/workspace-grill-with-docs.md', root)))
 })
