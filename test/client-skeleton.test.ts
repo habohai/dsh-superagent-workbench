@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 const require = createRequire(import.meta.url)
 
 interface Registration {
-  spec: { name: string; key?: string; id?: string }
+  spec: { name: string; key?: string; id?: string; locale?: string }
   component: unknown
 }
 
@@ -42,10 +42,11 @@ function loadClient(): ClientModule {
 test('client registers an independent tab type and its body/title slots', () => {
   const mod = loadClient()
   assert.equal(mod.name, 'dsh-superagent-workbench')
-  assert.deepEqual([...mod.inject], ['slots', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'])
+  assert.deepEqual([...mod.inject], ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'])
 
   const tabs: Array<{ id: string; kind: string; guide?: Array<{ icon?: unknown }> }> = []
   const registrations: Registration[] = []
+  const dictionaries: Array<{ namespace: string; bundles: Record<string, Record<string, string>> }> = []
   const ctx = {
     slots: {
       inject(_name: string, register: () => () => void) {
@@ -62,6 +63,15 @@ test('client registers an independent tab type and its body/title slots', () => 
         return () => {}
       },
     },
+    locale: {
+      register(namespace: string, bundles: Record<string, Record<string, string>>) {
+        dictionaries.push({ namespace, bundles })
+        return () => {}
+      },
+      bind() {
+        return (key: string) => key
+      },
+    },
   }
 
   mod.apply(ctx)
@@ -72,7 +82,18 @@ test('client registers an independent tab type and its body/title slots', () => 
   assert.equal(registrations.length, 2)
   assert.equal(registrations[0]?.spec.name, 'sidebar.right.pane.tab')
   assert.equal(registrations[0]?.spec.key, 'dsh-superagent-workbench')
+  assert.equal(registrations[0]?.spec.locale, 'superagent-workbench')
   assert.equal(registrations[1]?.spec.name, 'sidebar.right.pane.tab.title')
+  assert.equal(registrations[1]?.spec.locale, 'superagent-workbench')
+  assert.equal(dictionaries.length, 1, 'the Client registers one locale namespace')
+  assert.equal(dictionaries[0]?.namespace, 'superagent-workbench')
+  assert.deepEqual(
+    Object.keys(dictionaries[0]?.bundles.zh ?? {}).sort(),
+    Object.keys(dictionaries[0]?.bundles.en ?? {}).sort(),
+    'the Chinese and English dictionaries carry the same keys',
+  )
+  assert.equal(dictionaries[0]?.bundles.en['panel.title'], 'Superagent Workbench')
+  assert.equal(dictionaries[0]?.bundles.zh['panel.title'], 'Superagent 工作台')
 
   const Body = registrations[0]?.component as React.ComponentType
   const Title = registrations[1]?.component as React.ComponentType

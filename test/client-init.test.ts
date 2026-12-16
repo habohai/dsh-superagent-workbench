@@ -11,13 +11,14 @@ const COMMAND_PREFIX = '/superagent-workspace '
 
 interface Registration {
   spec: { name: string; key?: string; id?: string }
-  component: React.ComponentType<{ sessionId?: string }>
+  component: React.ComponentType<{ sessionId?: string; t?: (key: string, params?: Record<string, string | number>) => string }>
 }
 
 interface ClientModule {
   name: string
   inject: readonly string[]
   apply(ctx: unknown): void
+  messages?: { zh: Record<string, string>; en: Record<string, string> }
 }
 
 interface WorkspaceRecord {
@@ -101,6 +102,16 @@ function commandSuccess(value: unknown): RemoteResult<CommandExecution> {
   return {
     ok: true,
     value: { commandId: 'cmd-test', result: { kind: 'success', text: JSON.stringify(value) } },
+  }
+}
+
+function translator(dictionary: Record<string, string>) {
+  return (key: string, params?: Record<string, string | number>): string => {
+    const template = dictionary[key] ?? key
+    if (params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name: string) => (
+      name in params ? String(params[name]) : match
+    ))
   }
 }
 
@@ -378,13 +389,15 @@ function initialStatus(overrides: Partial<InitStatus> = {}): InitStatus {
 async function withPanel(
   harness: ReturnType<typeof createInitHarness>,
   run: (container: HTMLElement) => Promise<void>,
-  options: { mountedSession?: string } = {},
+  options: { mountedSession?: string; locale?: 'zh' | 'en' } = {},
 ) {
   const { mod, required } = loadClient()
-  const client = createClientContext(harness, options)
+  const client = createClientContext(harness, { mountedSession: options.mountedSession })
   mod.apply(client.ctx)
   const Body = client.registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
   assert.ok(Body, 'panel body is registered')
+  const dictionary = options.locale === undefined ? undefined : mod.messages?.[options.locale]
+  const t = dictionary === undefined ? undefined : translator(dictionary)
   const { dom, restore } = installDom()
   const { createRoot } = await import('react-dom/client')
   const container = dom.window.document.createElement('div')
@@ -392,7 +405,10 @@ async function withPanel(
   const root = createRoot(container)
   try {
     await act(async () => {
-      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+      root.render(React.createElement(Body, {
+        sessionId: 'session-1',
+        ...(t === undefined ? {} : { t }),
+      }))
     })
     await settle()
     await run(container)
@@ -549,4 +565,29 @@ test('the Client auto-opens the plugin tab when the mounted Session needs the in
   client.setMounted('session-1')
   await settle()
   assert.equal(client.opened.length, 1, 'a claimed prompt does not auto-open the tab again')
+})
+
+test('the panel follows the Chinese locale through the slot translator', async () => {
+  const workspace = newWorkspace({ root: '/w/zh', title: '中文需求' })
+  const harness = createInitHarness([workspace], { '/w/zh': initialStatus() })
+  await withPanel(harness, async (container) => {
+    assert.match(container.textContent ?? '', /Superagent 工作台/)
+    assert.match(container.textContent ?? '', /需求 Workspace：识别、创建、导入、进入与初始化。/)
+    assert.ok(container.querySelector('input[aria-label="Workspace 路径"]'))
+    assert.ok(buttonByText(container, '创建'))
+    assert.ok(buttonByText(container, '导入'))
+    assert.deepEqual(
+      radios(container).map(radio => radio.getAttribute('aria-label')),
+      [
+        '1. 只补 AGENTS 基本信息',
+        '2. 基本信息 + PRD/design 初稿',
+        '3. 仅侦察 / 现状笔记',
+        '4. 不初始化',
+      ],
+    )
+    assert.ok(buttonByLabel(container, '跳过初始化'))
+    assert.ok(buttonByLabel(container, '关闭初始化'))
+    await click(buttonByText(container, '创建'))
+    assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /Workspace 路径不能为空。/)
+  }, { locale: 'zh' })
 })

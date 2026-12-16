@@ -54,8 +54,17 @@ export interface WorkspaceRequest {
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
+export type WorkspaceClientErrorCode =
+  | 'noSession'
+  | 'commandUnavailable'
+  | 'commandNotRegistered'
+  | 'unexpectedList'
+  | 'unexpectedStatus'
+  | 'unexpectedClaim'
+  | 'unexpectedSelect'
+
 export class WorkspaceClientError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly code?: WorkspaceClientErrorCode) {
     super(message)
     this.name = 'WorkspaceClientError'
   }
@@ -74,10 +83,10 @@ export async function runWorkspaceCommand(
   request: WorkspaceRequest,
 ): Promise<unknown> {
   if (sessionId === undefined || sessionId === '') {
-    throw new WorkspaceClientError('Open a Session to use Superagent Workbench.')
+    throw new WorkspaceClientError('Open a Session to use Superagent Workbench.', 'noSession')
   }
   if (commands === undefined) {
-    throw new WorkspaceClientError('The Superagent Workbench Host command is unavailable in this Client.')
+    throw new WorkspaceClientError('The Superagent Workbench Host command is unavailable in this Client.', 'commandUnavailable')
   }
   const result = await commands.execute(
     sessionId,
@@ -88,7 +97,7 @@ export async function runWorkspaceCommand(
     throw new WorkspaceClientError(`${result.error.code}: ${result.error.message}`)
   }
   if (result.value === undefined) {
-    throw new WorkspaceClientError('The Superagent Workbench Host command is not registered.')
+    throw new WorkspaceClientError('The Superagent Workbench Host command is not registered.', 'commandNotRegistered')
   }
   if (result.value.result.kind === 'error') {
     throw new WorkspaceClientError(result.value.result.text)
@@ -112,7 +121,7 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
     const workspaces = value.workspaces
     if (Array.isArray(workspaces)) return workspaces as WorkspaceSummary[]
   }
-  throw new WorkspaceClientError('Unexpected response from the Workspace list operation.')
+  throw new WorkspaceClientError('Unexpected response from the Workspace list operation.', 'unexpectedList')
 }
 
 /**
@@ -125,7 +134,7 @@ export function readInitStatus(value: unknown): InitStatusResult {
     const found = (value as { found?: unknown }).found
     if (typeof found === 'boolean') return value as InitStatusResult
   }
-  throw new WorkspaceClientError('Unexpected response from the initialization status operation.')
+  throw new WorkspaceClientError('Unexpected response from the initialization status operation.', 'unexpectedStatus')
 }
 
 /**
@@ -139,7 +148,7 @@ export function readInitClaim(value: unknown): InitClaimResult {
     && typeof (value as { claimed?: unknown }).claimed === 'boolean') {
     return value as InitClaimResult
   }
-  throw new WorkspaceClientError('Unexpected response from the initialization claim operation.')
+  throw new WorkspaceClientError('Unexpected response from the initialization claim operation.', 'unexpectedClaim')
 }
 
 /**
@@ -153,5 +162,5 @@ export function readInitSelect(value: unknown): InitSelectResult {
     && typeof (value as { range?: unknown }).range === 'number') {
     return value as InitSelectResult
   }
-  throw new WorkspaceClientError('Unexpected response from the initialization selection operation.')
+  throw new WorkspaceClientError('Unexpected response from the initialization selection operation.', 'unexpectedSelect')
 }

@@ -217,7 +217,7 @@ test('the panel Client calls the Host session command for create, import, enter,
   const mod = loadClient()
   assert.deepEqual(
     [...mod.inject],
-    ['slots', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'],
+    ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.commands'],
     'the Client declares only the services it uses',
   )
 
