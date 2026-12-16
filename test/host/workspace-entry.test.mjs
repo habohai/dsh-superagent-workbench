@@ -191,6 +191,14 @@ test('creates a minimal workspace, registers the DSH project, binds the Session,
   assert.equal(record.mainSessionId, 'entry-create-agent')
   assert.equal(record.registered, true)
   assert.equal(record.projectId, String(project.id))
+
+  const overview = await callPanel(ctx, agent, { action: 'overview' })
+  assert.equal(overview.ok, true, overview.text)
+  assert.equal(overview.value.workspaces.some(row => row.root === canonical), true)
+  assert.equal(overview.value.init.found, true)
+  assert.equal(overview.value.init.workspace.root, canonical)
+  assert.equal(overview.value.init.init?.promptShown, true)
+  assert.equal(overview.value.init.init?.autoPrompt, false)
 })
 
 test('create refuses an existing non-empty directory without touching it', async () => {

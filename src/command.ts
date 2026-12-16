@@ -19,6 +19,7 @@ export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 type WorkspaceAction =
   | 'list'
+  | 'overview'
   | 'inspect'
   | 'create'
   | 'import'
@@ -30,6 +31,7 @@ type WorkspaceAction =
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
+  'overview',
   'inspect',
   'create',
   'import',
@@ -104,10 +106,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('requirementSource must be a string of at most 2000 characters.')
     }
   }
-  if (typedAction === 'list') {
+  if (typedAction === 'list' || typedAction === 'overview') {
     if (path !== undefined || title !== undefined || takeover !== undefined
       || range !== undefined || requirementSource !== undefined) {
-      throw requestError('The list action accepts no path, title, takeover, range, or requirementSource.')
+      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, or requirementSource.`)
     }
   } else if (INIT_ACTIONS.has(typedAction)) {
     if (typedAction === 'init-select') {
@@ -153,6 +155,13 @@ async function executeRequest(
   switch (request.action) {
     case 'list':
       return await operations.list()
+    case 'overview': {
+      const [listing, init] = await Promise.all([
+        operations.list(),
+        initOperations.status({ agent, signal }),
+      ])
+      return { workspaces: listing.workspaces, init }
+    }
     case 'inspect':
       return await operations.inspect({ path: request.path ?? '', agent, signal })
     case 'create':

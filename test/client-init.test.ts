@@ -155,6 +155,15 @@ function createInitHarness(
     assert.ok(status, `status exists for ${root}`)
     return status
   }
+  const statusResult = (agentId: string, root?: string) => {
+    const workspace = find(root, agentId)
+    if (workspace === undefined) return { found: false }
+    return {
+      found: true,
+      workspace: initWorkspace(workspace),
+      init: statusFor(workspace.root),
+    }
+  }
   const execute = async (
     agentId: string,
     line: string,
@@ -167,15 +176,10 @@ function createInitHarness(
       return commandError(options.error.text)
     }
     if (request.action === 'list') return commandSuccess({ workspaces })
-    if (request.action === 'init-status') {
-      const workspace = find(request.path, agentId)
-      if (workspace === undefined) return commandSuccess({ found: false })
-      return commandSuccess({
-        found: true,
-        workspace: initWorkspace(workspace),
-        init: statusFor(workspace.root),
-      })
+    if (request.action === 'overview') {
+      return commandSuccess({ workspaces, init: statusResult(agentId) })
     }
+    if (request.action === 'init-status') return commandSuccess(statusResult(agentId, request.path))
     if (request.action === 'init-claim') {
       const workspace = find(request.path, agentId)
       if (workspace === undefined) return commandSuccess({ found: false, claimed: false })
@@ -434,7 +438,7 @@ async function withPanel(
     }
     for (const action of harness.parsedRequests().map(request => request.action)) {
       assert.ok(
-        ['list', 'init-status', 'init-claim', 'init-select'].includes(action),
+        ['list', 'overview', 'init-status', 'init-claim', 'init-select'].includes(action),
         `unexpected Client action ${action}`,
       )
     }
@@ -535,6 +539,11 @@ test('skip and close hide the prompt and a remounted panel does not auto-show it
       assert.equal(radios(container).length, 4, 'manual entry reopens the fixed form')
       assert.equal(radios(container).every(radio => radio.checked === false), true)
     })
+    assert.equal(
+      harness.parsedRequests().filter(request => request.action === 'init-claim').length,
+      1,
+      'the prompt is claimed once; reopening the form does not claim again',
+    )
   }
 })
 
@@ -580,6 +589,22 @@ test('the Client auto-opens the plugin tab when the mounted Session needs the in
   client.setMounted('session-1')
   await settle()
   assert.equal(client.opened.length, 1, 'a claimed prompt does not auto-open the tab again')
+  assert.equal(
+    harness.parsedRequests().filter(request => request.action === 'overview').length,
+    3,
+    'each Session check reads one overview',
+  )
+})
+
+test('auto-open and panel share one overview read and one initial claim', async () => {
+  const workspace = newWorkspace({ root: '/w/shared', title: 'Shared Workbench' })
+  const harness = createInitHarness([workspace], { '/w/shared': initialStatus() })
+  await withPanel(harness, async (container) => {
+    assert.equal(radios(container).length, 4, 'the prompt form opens')
+  }, { mountedSession: 'session-1' })
+  const actions = harness.parsedRequests().map(request => request.action)
+  assert.equal(actions.filter(action => action === 'overview').length, 1)
+  assert.equal(actions.filter(action => action === 'init-claim').length, 1)
 })
 
 test('the panel follows the Chinese locale through the slot translator', async () => {
@@ -610,11 +635,11 @@ test('the panel follows the Chinese locale through the slot translator', async (
 test('the panel localizes a Host operation error in Chinese and keeps the Host text in English', async () => {
   const message = 'Workspace is already known to this plugin: /w/duplicate'
   const text = encodeWorkspaceCommandError('workspace-exists', message)
-  const harnessZh = createInitHarness([], {}, { error: { action: 'list', text } })
+  const harnessZh = createInitHarness([], {}, { error: { action: 'overview', text } })
   await withPanel(harnessZh, async (container) => {
     assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /该 Workspace 已存在。/)
   }, { locale: 'zh' })
-  const harnessEn = createInitHarness([], {}, { error: { action: 'list', text } })
+  const harnessEn = createInitHarness([], {}, { error: { action: 'overview', text } })
   await withPanel(harnessEn, async (container) => {
     const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
     assert.ok(alert.includes(message), `expected the original Host message, got ${alert}`)
@@ -623,7 +648,7 @@ test('the panel localizes a Host operation error in Chinese and keeps the Host t
 
 test('the panel keeps an unstructured Host error text as-is', async () => {
   const harness = createInitHarness([], {}, {
-    error: { action: 'list', text: 'Host is temporarily unavailable.' },
+    error: { action: 'overview', text: 'Host is temporarily unavailable.' },
   })
   await withPanel(harness, async (container) => {
     const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
@@ -634,7 +659,7 @@ test('the panel keeps an unstructured Host error text as-is', async () => {
 test('the panel falls back to the message for an unknown Host error code', async () => {
   const message = 'A future Host error.'
   const text = JSON.stringify({ error: { code: 'future-code', message } })
-  const harness = createInitHarness([], {}, { error: { action: 'list', text } })
+  const harness = createInitHarness([], {}, { error: { action: 'overview', text } })
   await withPanel(harness, async (container) => {
     const alert = container.querySelector('[role="alert"]')?.textContent ?? ''
     assert.equal(alert, message)

@@ -7,9 +7,11 @@
  */
 
 import type { ReactNode } from 'react'
-import { readInitStatus, runWorkspaceCommand } from './api.js'
+import { runWorkspaceCommand } from './api.js'
 import type { WorkspaceRequest } from './api.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
+import { createWorkspaceOverviewStore } from './overview.js'
+import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
 import type { ClientContext, Translator } from './types.js'
 
@@ -117,12 +119,12 @@ function registerPanel(
  * Workspace whose automatic initialization prompt has not been shown.
  * The panel body itself claims the prompt when it renders the form.
  * @param ctx - client plugin context.
- * @param run - shared Host command runner.
+ * @param overview - shared overview read used by the panel as well.
  * @returns disposer that stops watching the mounted Session.
  */
 function registerAutoOpen(
   ctx: ClientContext,
-  run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>,
+  overview: WorkspaceOverviewStore,
 ): () => void {
   const sidebar = ctx.sidebarRight
   const mounted = sidebar?.mounted
@@ -134,9 +136,8 @@ function registerAutoOpen(
     if (disposed || sessionId === undefined || sessionId === '') return
     let autoPrompt = false
     try {
-      const value = await run(sessionId, { action: 'init-status' })
-      const status = readInitStatus(value)
-      autoPrompt = status.found === true && status.init?.autoPrompt === true
+      const value = await overview.load(sessionId)
+      autoPrompt = value.init.found === true && value.init.init?.autoPrompt === true
     } catch {
       return
     }
@@ -179,15 +180,17 @@ export function apply(ctx: ClientContext): void {
   const commands = ctx.remote?.commands
   const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
     runWorkspaceCommand(commands, sessionId, request)
+  const overview = createWorkspaceOverviewStore(run)
   const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => (
-    <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} />
+    <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} overview={overview} />
   )
   const register = (): (() => void) => {
     const disposePanel = registerPanel(ctx, PanelBody, t)
-    const disposeAutoOpen = registerAutoOpen(ctx, run)
+    const disposeAutoOpen = registerAutoOpen(ctx, overview)
     return () => {
       disposeAutoOpen()
       disposePanel()
+      overview.invalidate()
     }
   }
   if (typeof ctx.effect === 'function') ctx.effect(register, 'superagent-workbench: panel')

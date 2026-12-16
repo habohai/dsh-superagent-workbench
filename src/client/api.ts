@@ -33,6 +33,11 @@ export interface WorkspaceListResult {
   workspaces: WorkspaceSummary[]
 }
 
+export interface WorkspaceOverviewResult {
+  workspaces: WorkspaceSummary[]
+  init: InitStatusResult
+}
+
 export interface WorkspaceResult {
   workspace: WorkspaceSummary
 }
@@ -40,6 +45,7 @@ export interface WorkspaceResult {
 export interface WorkspaceRequest {
   action:
     | 'list'
+    | 'overview'
     | 'inspect'
     | 'create'
     | 'import'
@@ -61,6 +67,7 @@ export type WorkspaceClientErrorCode =
   | 'commandUnavailable'
   | 'commandNotRegistered'
   | 'unexpectedList'
+  | 'unexpectedOverview'
   | 'unexpectedStatus'
   | 'unexpectedClaim'
   | 'unexpectedSelect'
@@ -132,6 +139,30 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
     if (Array.isArray(workspaces)) return workspaces as WorkspaceSummary[]
   }
   throw new WorkspaceClientError('Unexpected response from the Workspace list operation.', 'unexpectedList')
+}
+
+/**
+ * Read the combined Workspace list and bound-init status shape from one
+ * command result.
+ * @param value - parsed command result.
+ * @returns the Workspace summaries and the bound init status.
+ */
+export function readWorkspaceOverview(value: unknown): WorkspaceOverviewResult {
+  if (value !== null && typeof value === 'object') {
+    const record = value as { workspaces?: unknown; init?: unknown }
+    try {
+      return {
+        workspaces: readWorkspaceList({ workspaces: record.workspaces }),
+        init: readInitStatus(record.init),
+      }
+    } catch {
+      // Report one stable overview error for either malformed half.
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the Workspace overview operation.',
+    'unexpectedOverview',
+  )
 }
 
 /**
