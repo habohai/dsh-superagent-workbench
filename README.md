@@ -124,6 +124,7 @@
 - 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
 - run 与 recovery 共享 per-Workspace 活动租约，租约持久记录在 run state 的 `leases`（按 Workspace 根路径）里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；live run 期间拒绝恢复和重叠 start。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
+- 给人看的时间按 DSH 显示时区格式化：`superagent_run` 状态消息里的 `heartbeatAt`、`startedAt`、`updatedAt`、`stoppedAt` 走同一个格式化器，输出带数值偏移与 IANA 时区名的 `2026-12-17 20:40:38 +08:00 (Asia/Shanghai)`。显示时区优先本轮用户消息上的 `source.clientTimeZone`（唯一且有效时），缺失、多个或无效时用 `@deepseek-ai/dsh-time-context` 配置的 `timeZone`，再缺失用进程时区，不写死偏移。`runs.json` 与工具结果里的原始时间字段仍是 ISO UTC。
 
 ### 编排者会话与 run grant
 

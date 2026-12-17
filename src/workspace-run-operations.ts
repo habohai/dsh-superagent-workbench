@@ -31,6 +31,7 @@ import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskPacketFactInput, TaskPacketInput, TaskPacketOperations } from './task-packet-operations.js'
 import { normalizeNumberKey } from './task-tickets.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import { resolveTimeDisplay } from './time-display.js'
 import type { WorkerDispatchResult, WorkerOperations } from './worker-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import {
@@ -1699,16 +1700,22 @@ export function createWorkspaceRunOperations(
           + `${unfinished.length} unfinished Task(s).`,
       ]
       if (record !== undefined) {
+        const display = await resolveTimeDisplay(ctx, input.agent)
         lines.push(
           `Last run ${record.status}${record.stopReason === undefined ? '' : ` (${record.stopReason})`}`
             + `${record.stopMessage === undefined ? '' : `: ${record.stopMessage}`}`,
         )
         if (record.owner !== undefined || record.heartbeatAt !== undefined) {
           lines.push(
-            `Run owner: ${record.owner ?? '(not recorded)'}; last heartbeat: ${record.heartbeatAt ?? '(none)'}`
+            `Run owner: ${record.owner ?? '(not recorded)'}; last heartbeat: `
+              + `${record.heartbeatAt === undefined ? '(none)' : display.format(record.heartbeatAt)}`
               + `${record.heartbeatCount === undefined ? '' : ` (${record.heartbeatCount} total)`}.`,
           )
         }
+        lines.push(
+          `Run times: started ${display.format(record.startedAt)}; updated ${display.format(record.updatedAt)}`
+            + `${record.stoppedAt === undefined ? '' : `; stopped ${display.format(record.stoppedAt)}`}.`,
+        )
       }
       return {
         workspace: root,
