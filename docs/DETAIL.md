@@ -93,6 +93,7 @@
 - issue 标题取票标题，正文只映射现象、复现步骤、期望与实际、原 Task（`Originating Task`），不读 Workspace 其他文件、Worker Report 或 Context，避免泄漏无关内容；渲染时对当前 token 做一次替换脱敏。
 - 凭据先走 DSH `ctx.credentials`（托管文件优先，随后启动环境 / 项目 `.env` / harness-home `.env`），再读进程环境（`GITEE_TOKEN`、`GITEE_ACCESS_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`GITLAB_TOKEN`、`GLAB_TOKEN` 等），最后回退到本机已登录的 `gitee auth token` / `gh auth token` / `glab auth status --show-token`。token 只放请求头，不写入仓库、票、Report 或日志；401/403/404/422/429 分别说明凭据被拒、缺 issue 写权限、仓库不可见、payload 无效或限流，任何失败都不报成功。
 - 推送不关闭、不重开、不添加标签/指派或修改外部 issue 状态，也不调用 Gitee/GitHub/GitLab 工作项 API；只创建或更新已记录的 issue 标题/正文。`done` Task 状态不变，最终由人确认修好并关闭 bug。
+- 关闭（外部 issue）：只在 `superagent_review` 收尾后由人显式授权，通过 `close_issues` 执行。收尾整体列出仍未修复的 bug 票（票号 + 标题 + `Regression of` 原 Task，不逐票提醒）与挂在本地已修复（`done`）bug 票上的可关闭 issue；不做 bug 数量统计，不新增阻塞发布标记。`close_issues` 只接受收尾列出的可关闭 selection 或人明确同意的整批 `closeAllCloseable`，未修复 bug 票上的 issue 一律跳过；授权前不发任何外部写请求。Gitee/GitHub 用 `PATCH /issues/<n>` `{ state: "closed" }`，GitLab 用 `PUT /issues/<iid>` `{ state_event: "close" }`；成功后票内 `## Executions` 追加 `external-close:<platform>:<owner/repo>#<n>` 引用，失败写 `external-close-failed:` 与原因。已记录 `external-close:` 的 issue 不再二次请求，重复执行幂等。
 - 导入（外部 → 本地）：`superagent_task` 的 `import_issue_preview` 接受 Gitee（优先）/GitHub/GitLab issue URL 或 `<owner>/<repo>#<number>`；短引用用 `repo` 指定仓库 worktree，Host 从该 worktree 的 Git remote 识别平台与 host。解析结果包含 `platform`、`owner/repo`、正数编号，非法 URL、pull/merge request、缺编号、未知 host、缺省 short 引用都在发请求前拒绝并说明原因。
 - 读取只走 GET：Gitee/GitHub 为 `/repos/<owner>/<repo>/issues/<n>`，GitLab 为 `/projects/<url-encoded owner/repo>/issues/<iid>`，评论分别为 `/comments`、`/notes`。凭据复用 `push_issue` 的 resolver（DSH 凭据存储/环境层，再回退 `gitee`/`gh`/`glab` CLI），token 只进请求头；默认只取首帖，`includeComments: true` 才追加评论，标题/正文/作者和评论都会对当前 token 脱敏，正文超长会截断。预览返回内容绑定的 `approvalToken`，不写任何文件；已导入的 issue 只报告已有票，不重复拉取。
 - 主控预判：必须返回 `yes` / `no` / `needs-more-info`、非空 reasoning、至少一个具体代码/文档引用（如 `src/task-tools.ts:517`、`docs/DETAIL.md`）；只复述 issue 标题/正文的 verdict 会被拒绝。Host 不替人判断，verdict 只作为写入内容的一部分。
@@ -156,7 +157,8 @@
 - 主控自己做 review，或调用 `auxiliary` 通过官方 subagent runtime 派只读辅助审阅者（无 Task 票、不是 Worker，只允许只读工具与 `structured_output`）。
 - 评审按工作区约定落盘：PR 前 `.scratch/<feature>/reviews/<agent>.md`，有 PR 时 `docs/pr/<n>/review-<agent>.md`，并在最后完成的 Task 的 `## Executions` 中追加 `review:` 引用。
 - findings 必须转成新 Task（可用 `findingTasks`）或留给人工，绝不能带着 findings 报 pass。
-- 收尾摘要包含已完成 Task、未决问题、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
+- 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
+- `close_issues` 只在人显式授权后关闭外部 issue：人可勾选收尾列出的具体 issue，或明确同意整批 `closeAllCloseable`；未授权时只返回可关闭列表且不动外部状态。关闭结果/失败原因回写票内，已关闭的 issue 不重复调用。
 
 ## 工具与 skill
 
@@ -171,7 +173,7 @@
 | `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
 | `superagent_run` | 启动/查询一次确定性的 `/workspace-run` 循环 |
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
-| `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅 |
+| `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
 | `workspace-grill-with-docs` skill | spec 前的可选需求 Grill；仅人可调用 |
 | `workspace-run` skill | 编排循环；仅人可调用 |

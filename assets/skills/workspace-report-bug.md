@@ -128,6 +128,11 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    closes the bug after the regression evidence is recorded; this skill does
    not dispatch a Worker, start a run, integrate, or close anything, and it
    never closes or changes the state of an external issue or a work item.
+   After the fix, the `superagent_review` closeout lists the still-open external
+   issues of locally fixed bug tickets; close them only when the human
+   explicitly selects them or approves the whole closeable batch, through
+   `superagent_review` action `close_issues`. Without that authorization,
+   nothing external changes.
 
 ## Embedded diagnosis protocol
 
