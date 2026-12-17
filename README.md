@@ -128,12 +128,12 @@
 ### `/workspace-run` 编排
 
 - `workspace-run`（及其薄别名 `workspace-implement-spec`）仅人类可调用；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature。
-- Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个 Worker。
+- Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发排队（不报错），run 记录 `waitReason` 并在结果 `warnings` 给出可读等待原因；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权；集成后验证失败以 `stopReason: verification-failed` 停止（票 blocked，合并结果保留）。
 - 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
-- run 与 recovery 共享 per-Workspace 活动租约，租约持久记录在 run state 的 `leases`（按 Workspace 根路径）里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；live run 期间拒绝恢复和重叠 start。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
+- run 与 recovery 共享 feature 级活动租约（key = Workspace 根路径 + feature），租约持久记录在 run state 的 `leases` 里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；同一 Workspace 的不同 feature 可并行，同一 feature 的 live run 期间拒绝恢复和重叠 start。旧版本写入的 `{root}` Workspace 级租约记录仍兼容读取：有效时阻挡该 Workspace 的每个 feature，陈旧时被回收并写明原因。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
 - 给人看的时间按 DSH 显示时区格式化：`superagent_run` 状态消息里的 `heartbeatAt`、`startedAt`、`updatedAt`、`stoppedAt` 走同一个格式化器，输出带数值偏移与 IANA 时区名的 `2026-12-17 20:40:38 +08:00 (Asia/Shanghai)`。显示时区优先本轮用户消息上的 `source.clientTimeZone`（唯一且有效时），缺失、多个或无效时用 `@deepseek-ai/dsh-time-context` 配置的 `timeZone`，再缺失用进程时区，不写死偏移。`runs.json` 与工具结果里的原始时间字段仍是 ISO UTC。
 
 ### 编排者会话与 run grant
@@ -183,6 +183,8 @@
 插件遵守 Host 的深度与容量策略，不会自行提高。不足时 `superagent_run action delegate` 会返回可读错误 `subagent-depth-insufficient`（说明当前 `subagent.maxDepth` 值并提示至少 2），不会静默失败，也不会签发 grant 或启动任何子会话。Worker 自己还需要辅助 subagent 时同样依赖这个 ≥ 2 的设置。
 
 插件 Config 还提供运行租约心跳参数：`run.heartbeatIntervalMs`（默认 10000，最小 100）和 `run.heartbeatTimeoutMs`（默认 30000，最小 200，必须大于间隔）。live run 按间隔写入 run state 与租约心跳；超过超时即视为陈旧租约，可被回收并报告原因。
+
+Worker 并发由 `worker.maxConcurrent`（默认 3，正整数）与 `worker.globalMaxConcurrent`（默认 6，正整数）共同约束：前者限制单个 run 的在飞 Worker 数，后者限制本 Host 内跨所有 run 的 Worker 总数（含直接 `superagent_worker` 派发）；DSH subagent 容量限制照旧独立生效。超过全局上限的派发进入 FIFO 队列而不是报错，run 记录的 `waitReason` 与结果 `warnings` 写明等待原因。
 
 插件 Config 的 `verify` 按仓库槽位配置集成后的全量验证：
 

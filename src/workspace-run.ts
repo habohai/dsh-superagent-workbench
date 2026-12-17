@@ -128,6 +128,12 @@ export interface WorkspaceRunRecord {
   stopReason?: string
   stopTaskId?: string
   stopMessage?: string
+  /**
+   * Readable reason while one or more dispatches of this run are queued
+   * behind the Host-wide `worker.globalMaxConcurrent` cap. Cleared when the
+   * affected Workers get a slot.
+   */
+  waitReason?: string
   maxConcurrent: number
   tasks: Record<string, WorkspaceRunTaskState>
   /** Task Packet plan fixed when the run started; kept so a suspended run can resume. */
@@ -146,13 +152,14 @@ export interface WorkspaceRunSessionState {
 }
 
 /**
- * Durable per-Workspace activity lease.
+ * Durable per-feature activity lease.
  *
- * The run and recovery paths share one exclusive lease per Workspace root.
- * Its validity comes from the holder's activity in the Host plus heartbeat
- * freshness, never from the process-local map alone: a lease whose holder is
- * gone, or whose heartbeat has fallen behind the configured timeout, is stale
- * and may be reclaimed with an explicit reason.
+ * The run and recovery paths share one exclusive lease per Workspace root plus
+ * feature. Its validity comes from the holder's activity in the Host plus
+ * heartbeat freshness, never from the process-local map alone: a lease whose
+ * holder is gone, or whose heartbeat has fallen behind the configured timeout,
+ * is stale and may be reclaimed with an explicit reason. Legacy `{root}` lease
+ * records written before feature-level leasing are still read.
  */
 export interface WorkspaceRunLeaseRecord {
   /** Unique id of this acquisition; a reclaimed lease gets a new one. */
@@ -171,7 +178,11 @@ export interface WorkspaceRunState {
   version: 1
   sessions: Record<string, WorkspaceRunSessionState>
   runs: Record<string, WorkspaceRunRecord>
-  /** Durable activity leases keyed by canonical Workspace root. */
+  /**
+   * Durable activity leases keyed by canonical Workspace root plus feature
+   * (`workspaceRunLeaseKey(root, feature)`). A legacy Workspace-root key is
+   * still read as the old Workspace-level lease.
+   */
   leases: Record<string, WorkspaceRunLeaseRecord>
 }
 
