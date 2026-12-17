@@ -38,6 +38,7 @@ import type {
   ReportStatus,
   TicketExternalReference,
 } from './task-tickets.js'
+import { missingRegressionEvidence } from './task-packet-operations.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -808,6 +809,39 @@ function allowedTargets(from: string): string[] {
   return ['running']
 }
 
+function isWorkerReportEntry(entry: ExecutionEntry): boolean {
+  if (typeof entry.reference === 'string' && entry.reference.startsWith('worker-session:')) return true
+  const worker = typeof entry.worker === 'string' ? entry.worker.trim() : ''
+  return worker !== '' && worker !== 'none'
+}
+
+/**
+ * Describe the regression evidence a bug fix Task is missing before it may
+ * enter done. A bug fix Task is executed by a Worker, so its latest Worker
+ * Report is the Report the evidence must live in; an integration report
+ * (worker none) never substitutes for it.
+ * @param ticket - parsed bug ticket.
+ * @returns one human-readable missing-evidence description per gap.
+ */
+function regressionEvidenceGap(ticket: ParsedTicket): string[] {
+  let latest: ExecutionEntry | undefined
+  for (const entry of ticket.executionEntries) {
+    if (!isWorkerReportEntry(entry)) continue
+    if (latest === undefined || entry.execution >= latest.execution) latest = entry
+  }
+  if (latest === undefined) {
+    return [
+      'a done Worker Report containing reproduction evidence and the post-fix result '
+        + '(the ticket has no Worker Report)',
+    ]
+  }
+  const status = typeof latest.status === 'string' ? latest.status.trim() : ''
+  if (status !== 'done') {
+    return [`a done Worker Report (the latest Worker Report status is ${JSON.stringify(status || 'unknown')})`]
+  }
+  return missingRegressionEvidence(latest.verification ?? [])
+}
+
 async function writeAtomic(path: string, content: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
@@ -955,6 +989,17 @@ export function createTaskOperations(
               + 'a running task cannot replace its active Worker in place.',
             { from: current, to: state },
           )
+        }
+        if (state === 'done' && current !== 'done' && isBugKind(ticket.parsed.kind)) {
+          const missing = regressionEvidenceGap(ticket.parsed)
+          if (missing.length > 0) {
+            throw new TaskOperationError(
+              'invalid-report',
+              `Bug fix Task ${feature}/${ticket.number} cannot reach done without regression evidence in its Report. `
+                + `Missing: ${missing.join('; ')}. The ticket is unchanged.`,
+              { task: `${feature}/${ticket.number}`, missing },
+            )
+          }
         }
         const reports = ticket.parsed.reports ?? 'none'
         const content = writeExecutionState(ticket.content, {

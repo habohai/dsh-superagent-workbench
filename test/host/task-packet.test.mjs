@@ -761,3 +761,132 @@ test('the exported Task Packet operation can be reused directly with real Host s
   assert.match(result.markdown, /## Delivery contract/)
   assert.equal((await taskOperations.read({ agent, feature: 'demo', task: 'demo/01' })).task.execution, 'pending')
 })
+
+const regressionDoneTicket = `# 01: Build save button
+
+**What to build:** Build the save button.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+const regressionBugTicket = `# 02: Save button loses input
+
+**What to build:** Fix the reported bug: Save button loses input
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** demo/01
+
+## Bug report
+
+**Phenomenon:** The save button clears the form.
+**Reproduction:** 1) open the form 2) type a value 3) press Save
+**Expected:** The value is saved.
+**Actual:** The form clears.
+**Originating Task:** demo/01
+`
+
+test('a Kind: bug Task Packet carries the diagnosis protocol and evidence requirements while an ordinary packet stays unchanged', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-bug-regression')
+  const donePath = await writeTicket(workspace, 'demo', '01-save-button.md', regressionDoneTicket)
+  const doneBefore = await readFile(donePath, 'utf8')
+  const bugPath = await writeTicket(workspace, 'demo', '02-save-button.md', regressionBugTicket)
+  const bugBefore = await readFile(bugPath, 'utf8')
+  const ordinaryPath = await writeTicket(
+    workspace,
+    'demo',
+    '03-ordinary.md',
+    '# 03: Ordinary task\n\n**What to build:** Keep the normal path unchanged.\n\n'
+      + '**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ordinaryBefore = await readFile(ordinaryPath, 'utf8')
+  await createTaskWorktree(agent, 'demo', 'demo/02', ['repo-a'])
+  await createTaskWorktree(agent, 'demo', 'demo/03', ['repo-a'])
+
+  const ordinary = await callPacket(agent, packetArgs({
+    task: 'demo/03',
+    goal: 'Keep the ordinary Task behavior unchanged.',
+  }))
+  assert.equal(ordinary.isError, false, ordinary.text)
+  assert.equal(ordinary.result.value.taskId, 'demo/03')
+  assert.equal(ordinary.result.value.packet.regression, undefined,
+    'an ordinary Task Packet carries no bug diagnosis or regression plan')
+  assert.equal(ordinary.result.value.markdown.includes('## Bug diagnosis and regression'), false)
+  assert.equal(
+    ordinary.result.value.packet.delivery.report.rules.some(rule => /reproduction:|post-fix:/.test(rule)),
+    false,
+    'ordinary Task delivery rules are unchanged',
+  )
+
+  const bug = await callPacket(agent, packetArgs({
+    task: 'demo/02',
+    goal: 'Fix the reported save button bug.',
+    acceptance: ['The saved value survives the save.', 'The regression evidence is recorded.'],
+  }))
+  assert.equal(bug.isError, false, bug.text)
+  const value = bug.result.value
+  assert.equal(value.taskId, 'demo/02')
+  const regression = value.packet.regression
+  assert.ok(regression, 'a Kind: bug Task Packet carries the regression plan')
+  assert.match(regression.protocolReference, /workspace-report-bug/)
+  assert.match(regression.protocolReference, /diagnosis/)
+  assert.equal(regression.protocolSteps.length, 5)
+  assert.match(regression.protocolSteps.join('\n'), /Reproduce/)
+  assert.match(regression.protocolSteps.join('\n'), /Locate layer/)
+  assert.match(regression.protocolSteps.join('\n'), /Root-cause hypothesis/)
+  assert.match(regression.protocolSteps.join('\n'), /Minimal verification/)
+  assert.match(regression.protocolSteps.join('\n'), /Fix scope/)
+  assert.equal(regression.phenomenon, 'The save button clears the form.')
+  assert.equal(regression.reproduction, '1) open the form 2) type a value 3) press Save')
+  assert.equal(regression.expected, 'The value is saved.')
+  assert.equal(regression.actual, 'The form clears.')
+  assert.match(regression.requirements.reproductionEvidence, /reproduction:/)
+  assert.match(regression.requirements.postFixResult, /post-fix:/)
+  assert.doesNotMatch(regression.requirements.reproductionEvidence, /post-fix:/)
+  assert.doesNotMatch(regression.requirements.postFixResult, /reproduction:/)
+
+  for (const text of [
+    '## Bug diagnosis and regression',
+    'Diagnosis protocol: assets/skills/workspace-report-bug.md#embedded-diagnosis-protocol',
+    'Protocol steps:',
+    'Reproduce:',
+    'Reported phenomenon: The save button clears the form.',
+    'Reported reproduction: 1) open the form 2) type a value 3) press Save',
+    'Expected: The value is saved.',
+    'Actual: The form clears.',
+    'Required regression evidence in the done Report:',
+    'Reproduction evidence:',
+    'Post-fix result:',
+    'reproduction:',
+    'post-fix:',
+  ]) {
+    assert.ok(value.markdown.includes(text), `bug Task Packet markdown includes ${text}`)
+  }
+  const rules = value.packet.delivery.report.rules
+  assert.ok(rules.some(rule => /reproduction:/.test(rule)))
+  assert.ok(rules.some(rule => /post-fix:/.test(rule)))
+  assert.ok(rules.some(rule => /unresolved/.test(rule)))
+  assert.deepEqual(value.packet.delivery.report.fields,
+    ['status', 'artifacts', 'verification', 'unresolved', 'continuation'])
+  assert.deepEqual(value.packet.delivery.report.statuses,
+    ['done', 'blocked', 'needs-decision', 'failed'])
+
+  assert.equal(await readFile(bugPath, 'utf8'), bugBefore, 'validating the bug Task Packet leaves the ticket unchanged')
+  assert.equal(await readFile(donePath, 'utf8'), doneBefore, 'the original done Task is untouched')
+  assert.equal(await readFile(ordinaryPath, 'utf8'), ordinaryBefore)
+  assert.equal((await readTask(agent, 'demo', 'demo/02')).execution, 'pending')
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'done')
+})

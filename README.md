@@ -73,6 +73,7 @@
 - 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。
 - 建票前先列相近票：同 feature 且 `Regression of` 指向同一原 Task 的票优先，其次按标题与现象文本相似度；只提示由人决定新建或追加，不阻断建票。
 - 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
+- fix Task 的 Task Packet 自动带同一份诊断协议与回归验证要求；其 done Report 必须含 `reproduction:`（复现证据）和 `post-fix:`（修复后结果）两条 verification，否则不能进入 `done`：集成会拒绝并说明缺哪一条，同时保留 task worktree、task branch 与票面现场。普通 Task 的 Packet 与完成路径不变。
 - 单一事实源仍是这张本地 Task 票：不额外写 `docs/bugs/`。建票绝不自动推送；人显式触发 `superagent_task` 的 `push_issue` 时，Host 才从目标仓库 git remote 识别 Gitee（优先）/GitHub/GitLab 与 `owner/repo`（SSH 与 HTTPS 形态），创建或更新 issue，并把 `**External:** <platform>:<owner>/<repo>#<number> <url>` 回写票头。同一 `platform + owner/repo + number` 重复推送只更新已记录的 issue，不产生重复；不同仓库可有多条 `External`。
 - 推送凭据按 DSH 凭据存储/环境层（如 `GITEE_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`GITLAB_TOKEN`、`GLAB_TOKEN`）解析，最后回退到本机已登录的 `gitee` / `gh` / `glab` CLI；token 不写入仓库、票或日志。缺少凭据或 issue 写权限时明确报出缺哪一项，不报假成功。推送只写票头 `External` 字段与 issue 标题/正文，不关闭或改外部 issue 状态，也不调用 Gitee/GitHub/GitLab 工作项。
 - 导入（外部 → 本地）：人给出 Gitee（优先）/GitHub/GitLab 的 issue URL 或 `<owner>/<repo>#<number>`，先调用 `superagent_task` 的 `import_issue_preview` 只读拉取标题、正文与作者（默认只取首帖，显式 `includeComments: true` 才取评论），复用与推送相同的凭据解析与 HTTP 传输，并返回内容绑定的 `approvalToken`；已导入的 issue 只报告、不重复拉取或建票，且不写任何文件。主控读相关代码后必须给出 `yes` / `no` / `needs-more-info` 预判、理由和具体代码/文档位置，不能只复述 issue。

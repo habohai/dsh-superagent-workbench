@@ -711,3 +711,170 @@ test('only the bound main Session can integrate a Task', async () => {
   assert.equal(integrated.isError, false, integrated.text)
   assert.equal(integrated.result.value.integration.outcome, 'integrated')
 })
+
+const bugOriginDoneTicket = `# 01: Build save button
+
+**What to build:** Build the save button.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+const bugFixTicket = `# 02: Save button loses input
+
+**What to build:** Fix the reported bug: Save button loses input
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** demo/01
+
+## Bug report
+
+**Phenomenon:** The save button clears the form.
+**Reproduction:** 1) open the form 2) type a value 3) press Save
+**Expected:** The value is saved.
+**Actual:** The form clears.
+**Originating Task:** demo/01
+`
+
+async function setupBugFixTask({ label, reportValue }) {
+  const provider = nextProvider(label)
+  const calls = registerAdapter(provider, await reportOnce(reportValue))
+  const { base, workspace, agent } = await createBoundWorkspaceWithRepos(label, ['repo-a'], provider)
+  const originPath = await writeTicket(workspace, 'demo', '01-build-widget.md', bugOriginDoneTicket)
+  const originBefore = await readFile(originPath, 'utf8')
+  const bugPath = await writeTicket(workspace, 'demo', '02-save-button.md', bugFixTicket)
+  const created = await callTask(agent, {
+    action: 'create_worktree',
+    feature: 'demo',
+    task: 'demo/02',
+    repos: ['repo-a'],
+  })
+  assert.equal(created.isError, false, created.text)
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '02-save-button')
+  const taskBranch = 'task/demo/02-save-button'
+  await commitWidget(join(taskRoot, 'repo-a'), 'repo-a')
+  const dispatched = await callTool(ctx, agent, WORKER_TOOL, packetArgs(['repo-a'], {
+    task: 'demo/02',
+    goal: 'Fix the reported save button bug.',
+    acceptance: ['The saved value survives a save.', 'The regression evidence is recorded.'],
+  }))
+  assert.equal(dispatched.isError, false, dispatched.text)
+  assert.equal(dispatched.result.value.outcome, reportValue.status)
+  assert.equal(dispatched.result.value.execution, 'review')
+  return { base, workspace, agent, originPath, originBefore, bugPath, taskRoot, taskBranch, calls }
+}
+
+test('refuses to complete a bug fix Task without regression evidence and preserves the scene', async () => {
+  const { workspace, agent, originPath, originBefore, bugPath, taskRoot, taskBranch } = await setupBugFixTask({
+    label: 'integrate-bug-missing',
+    reportValue: report({ verification: ['pnpm test passes'] }),
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+  const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const bugBefore = await readFile(bugPath, 'utf8')
+  assert.match(bugBefore, /^\*\*Execution:\*\* review$/m)
+
+  const refused = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/02' })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /regression evidence/i)
+  assert.match(refused.text, /reproduction evidence/i)
+  assert.match(refused.text, /post-fix result/i)
+  assert.match(refused.text, /preserved/i)
+
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead,
+    'a bug fix Task without regression evidence never merges')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(taskRoot, 'repo-a')), true, 'the task worktree is preserved')
+  assert.equal(branchExists(requirement, taskBranch), true, 'the task branch is preserved')
+  assert.equal(await readFile(bugPath, 'utf8'), bugBefore,
+    'the fix ticket stays in review without a blocked or done rewrite')
+  assert.equal(await readFile(originPath, 'utf8'), originBefore,
+    'the original done Task execution, Worker, and Reports stay as they were')
+
+  const listed = await callTask(agent, { action: 'list', feature: 'demo' })
+  assert.equal(listed.isError, false, listed.text)
+  const fixTask = listed.result.value.tasks.find(task => task.id === 'demo/02')
+  assert.equal(fixTask.execution, 'review')
+})
+
+test('completes a bug fix Task only with reproduction evidence and the post-fix result, leaving the original done Task untouched', async () => {
+  const evidenceReport = report({
+    verification: [
+      'reproduction: 1) open the form 2) type a value 3) press Save — the form clears before the fix.',
+      'post-fix: the same steps keep the value and show Saved after the fix.',
+      'pnpm test passes',
+    ],
+  })
+  const { workspace, agent, originPath, originBefore, bugPath, taskRoot, taskBranch } = await setupBugFixTask({
+    label: 'integrate-bug-evidence',
+    reportValue: evidenceReport,
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+
+  const integrated = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/02' })
+  assert.equal(integrated.isError, false, integrated.text)
+  const value = integrated.result.value
+  assert.equal(value.integration.outcome, 'integrated')
+  assert.equal(value.integration.execution, 'done')
+  assert.deepEqual(value.integration.integratedRepos, ['repo-a'])
+  assert.equal(value.integration.cleanup.changed, true)
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await readFile(join(requirement, 'src', 'widget.ts'), 'utf8'), 'finished work repo-a\n')
+  assert.equal(await pathExists(taskRoot), false)
+  assert.equal(branchExists(requirement, taskBranch), false)
+
+  const ticket = await readFile(bugPath, 'utf8')
+  assert.match(ticket, /^\*\*Kind:\*\* bug$/m)
+  assert.match(ticket, /^\*\*Regression of:\*\* demo\/01$/m)
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /reproduction: 1\) open the form/)
+  assert.match(ticket, /post-fix: the same steps keep the value/)
+  assert.ok(ticket.indexOf('## Bug report') < ticket.indexOf('## Executions'))
+
+  assert.equal(await readFile(originPath, 'utf8'), originBefore,
+    'the original done Task execution state, Worker, and Reports are never mutated')
+  assert.match(originBefore, /^\*\*Execution:\*\* done$/m)
+  assert.equal(await readFile(originPath, 'utf8').then(text => text.includes('reproduction:')), false,
+    'only the bug ticket keeps the regression evidence and Regression of relationship')
+})
+
+test('names only the missing post-fix result when a bug fix Report already has reproduction evidence', async () => {
+  const { workspace, agent, originPath, originBefore, bugPath, taskRoot, taskBranch } = await setupBugFixTask({
+    label: 'integrate-bug-partial',
+    reportValue: report({
+      verification: [
+        'reproduction: 1) open the form 2) type a value 3) press Save — the form clears before the fix.',
+        'pnpm test passes',
+      ],
+    }),
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+  const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const bugBefore = await readFile(bugPath, 'utf8')
+
+  const refused = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/02' })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /post-fix result/i)
+  assert.equal(/Missing: reproduction evidence/.test(refused.text), false,
+    'already-recorded reproduction evidence is not reported as missing')
+
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead)
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
+  assert.equal(branchExists(requirement, taskBranch), true)
+  assert.equal(await readFile(bugPath, 'utf8'), bugBefore)
+  assert.equal(await readFile(originPath, 'utf8'), originBefore)
+})

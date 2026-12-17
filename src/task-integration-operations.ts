@@ -4,12 +4,15 @@
  * Only a Task whose execution state is `review` and whose latest Worker Report
  * is `done` with verification evidence enters integration. The Task Packet
  * resources are recovered from the authoritative Worker Session log, never
- * invented. Each assigned repository is preflighted before any merge and then
- * merged with a non-fast-forward merge commit into the requirement worktree's
- * current branch. A failure stops the integration, marks the Task `blocked`,
- * reports integrated/not-integrated repositories, and preserves the scene.
- * Success marks the Task `done`, verifies the merged result, and cleans clean
- * task worktrees/task branches through T10. Nothing is pushed or opened as a PR.
+ * invented. A bug fix Task's done Report must also carry reproduction evidence
+ * and the post-fix result; otherwise integration refuses before any merge and
+ * preserves the scene. Each assigned repository is preflighted before any
+ * merge and then merged with a non-fast-forward merge commit into the
+ * requirement worktree's current branch. A failure stops the integration,
+ * marks the Task `blocked`, reports integrated/not-integrated repositories,
+ * and preserves the scene. Success marks the Task `done`, verifies the merged
+ * result, and cleans clean task worktrees/task branches through T10. Nothing is
+ * pushed or opened as a PR.
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -17,12 +20,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { ExecutionEntry } from './task-tickets.js'
 import type { ExecutionState } from './task-tickets.js'
+import { isBugKind } from './task-tickets.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import { ticketStem } from './task-worktree-operations.js'
 import { taskBranchName, taskRootPath } from './task-worktrees.js'
 import type { TaskWorktreeRepoState } from './task-worktrees.js'
-import { TaskPacketError } from './task-packet-operations.js'
+import { TaskPacketError, missingRegressionEvidence } from './task-packet-operations.js'
 import { WorkerSessionRecordError, readWorkerSessionEvidence } from './worker-session-record.js'
 import {
   mergeTaskBranch,
@@ -40,6 +44,7 @@ export type TaskIntegrationErrorCode =
   | 'task-not-review'
   | 'invalid-worker-report'
   | 'invalid-task-packet'
+  | 'missing-regression-evidence'
 
 /** Typed Task integration failure for preconditions that never enter merge. */
 export class TaskIntegrationError extends Error {
@@ -323,6 +328,21 @@ export function createTaskIntegrationOperations(
             'invalid-task-packet',
             `The recovered Task Packet names ${packet.taskId}, not ${task.id}.`,
           )
+        }
+        // A bug fix Task only reaches done with the regression evidence the
+        // packet required. The check runs before any merge or ticket write, so
+        // a refusal preserves the task worktree, branch, and ticket scene.
+        if (isBugKind(task.kind)) {
+          const missing = missingRegressionEvidence(evidence.report.verification)
+          if (missing.length > 0) {
+            throw new TaskIntegrationError(
+              'missing-regression-evidence',
+              `Bug fix Task ${task.id} cannot reach done without regression evidence in its done Report. `
+                + `Missing: ${missing.join('; ')}. `
+                + 'No merge or cleanup happened; the task worktree, task branch, and ticket are preserved.',
+              { task: task.id, missing, worker: session.id },
+            )
+          }
         }
         const stem = ticketStem(task.file, feature)
         const taskRoot = taskRootPath(root, feature, stem)
