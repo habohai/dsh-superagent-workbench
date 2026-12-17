@@ -351,6 +351,7 @@ export function createRunRecoveryOperations(
       verification: report.verification,
       unresolved: report.unresolved,
       continuation: report.continuation,
+      ...(report.needs === undefined ? {} : { needs: report.needs }),
       ...signalOption,
     })
     const mutated = await applyState(nextState)

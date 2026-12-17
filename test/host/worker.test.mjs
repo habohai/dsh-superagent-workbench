@@ -1016,3 +1016,46 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
   assert.match(ticket, /^\*\*Reports:\*\* 1:done$/m)
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a')), true)
 })
+
+test('a structured needs value survives the Worker Report into the ticket and need_you', async () => {
+  const value = report({ needs: ['review'] })
+  const { agent, ticketPath } = await prepareTask(
+    'worker-needs-review',
+    'harness-worker-needs-review',
+    await reportOnce(value),
+  )
+  const result = await callTool(ctx, agent, WORKER_TOOL, packetArgs())
+  assert.equal(result.isError, false, result.text)
+  const outcome = result.result.value
+  assert.equal(outcome.outcome, 'done')
+  assert.equal(outcome.execution, 'review')
+  assert.deepEqual(outcome.report.needs, ['review'])
+  assert.match(await readFile(ticketPath, 'utf8'), /^- \*\*Needs:\*\* review$/m)
+  const task = await ticketText(agent, 'demo', 'demo/01')
+  assert.equal(task.stage, 'person')
+  assert.equal(task.waitsFor, 'review')
+  assert.deepEqual(task.needs, ['review'])
+  const needYou = await callTask(agent, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.deepEqual(needYou.result.value.tasks.map(row => row.id), ['demo/01'])
+})
+
+test('a Worker Report whose needs conflict with its status is an invalid Report, never success', async () => {
+  const value = report({ needs: ['blocked'] })
+  const { agent, ticketPath } = await prepareTask(
+    'worker-needs-conflict',
+    'harness-worker-needs-conflict',
+    await reportOnce(value),
+  )
+  const result = await callTool(ctx, agent, WORKER_TOOL, packetArgs())
+  assert.equal(result.isError, false, result.text)
+  const outcome = result.result.value
+  assert.equal(outcome.outcome, 'invalid-report')
+  assert.equal(outcome.execution, 'failed')
+  assert.match(outcome.message, /conflicts with Report status "done"/)
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* failed$/m)
+  assert.match(ticket, /^- \*\*Status:\*\* failed$/m)
+  assert.match(ticket, /^- \*\*Summary:\*\* Invalid structured Report:/m)
+  assert.equal(ticket.includes('**Needs:**'), false)
+})

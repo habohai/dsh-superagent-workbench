@@ -31,6 +31,8 @@ import {
   validateWorkerReport,
 } from './worker-report.js'
 import type { WorkerReport } from './worker-report.js'
+import { executionStateForReportStatus } from './task-stage.js'
+export { executionStateForReportStatus } from './task-stage.js'
 
 /** Outcome of one Worker dispatch attempt. */
 export type WorkerDispatchOutcome =
@@ -75,24 +77,6 @@ export interface WorkerDispatchInput extends TaskPacketInput {
 /** Operations exposed through the Worker tool and reusable by later tickets. */
 export interface WorkerOperations {
   dispatch(input: WorkerDispatchInput): Promise<WorkerDispatchResult>
-}
-
-const REPORT_EXECUTION_STATE: Record<ReportStatus, ExecutionState> = {
-  done: 'review',
-  blocked: 'blocked',
-  'needs-decision': 'needs-decision',
-  failed: 'failed',
-}
-
-/**
- * T12 mapping from a valid Worker Report status to the Task execution state.
- * A done Report enters `review` (never directly `done`); the other statuses
- * map to their own execution states.
- * @param status - validated Worker Report status.
- * @returns the Task execution state the Report moves to.
- */
-export function executionStateForReportStatus(status: ReportStatus): ExecutionState {
-  return REPORT_EXECUTION_STATE[status]
 }
 
 function errorText(error: unknown): string {
@@ -158,6 +142,7 @@ export function createWorkerOperations(
       verification?: string[]
       unresolved?: string[]
       continuation?: string
+      needs?: WorkerReport['needs']
     },
     state: ExecutionState,
   ): Promise<{ execution: ExecutionState; executionNumber: number }> {
@@ -173,6 +158,7 @@ export function createWorkerOperations(
       ...(values.verification === undefined ? {} : { verification: values.verification }),
       ...(values.unresolved === undefined ? {} : { unresolved: values.unresolved }),
       ...(values.continuation === undefined ? {} : { continuation: values.continuation }),
+      ...(values.needs === undefined ? {} : { needs: values.needs }),
     })
     const mutated = await tasks.setExecution({
       ...query,
@@ -315,6 +301,7 @@ export function createWorkerOperations(
             verification: validated.verification,
             unresolved: validated.unresolved,
             continuation: validated.continuation,
+            ...(validated.needs === undefined ? {} : { needs: validated.needs }),
           },
           nextState,
         )

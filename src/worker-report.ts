@@ -9,8 +9,9 @@
  */
 
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import { REPORT_STATUSES } from './task-tickets.js'
-import type { ReportStatus } from './task-tickets.js'
+import { REPORT_NEEDS, REPORT_STATUSES, normalizeReportNeeds } from './task-tickets.js'
+import type { ReportNeed, ReportStatus } from './task-tickets.js'
+import { conflictingReportNeeds, executionStateForReportStatus } from './task-stage.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const WORKER_REPORT_FIELDS = [
@@ -27,7 +28,7 @@ export const WORKER_REPORT_FIELDS = [
  * the task branch history; it is optional at the transport level because a
  * read-only Task has no commit.
  */
-export const WORKER_REPORT_OPTIONAL_FIELDS = ['commits'] as const
+export const WORKER_REPORT_OPTIONAL_FIELDS = ['commits', 'needs'] as const
 
 /** Validated structured Report returned by a Worker. */
 export interface WorkerReport {
@@ -38,6 +39,12 @@ export interface WorkerReport {
   continuation: string
   /** Commit SHA(s) produced by a write Task; required for integration of a done Report. */
   commits?: string[]
+  /**
+   * Structured human needs. answer pairs with a needs-decision Report, review
+   * with a done Report, blocked with a blocked or failed Report; the Host
+   * rejects any other combination.
+   */
+  needs?: ReportNeed[]
 }
 
 /** Raw object-rooted JSON Schema requested from the official subagent runtime. */
@@ -72,6 +79,11 @@ export const WORKER_REPORT_JSON_SCHEMA: ObjectJsonSchema = {
       type: 'array',
       items: { type: 'string' },
       description: 'Commit SHA(s) produced by this Task; a done Report for a write Task must list at least one, and every SHA must be on the task branch after the baseline.',
+    },
+    needs: {
+      type: 'array',
+      items: { type: 'string', enum: [...REPORT_NEEDS] },
+      description: 'Optional structured human needs: answer with a needs-decision Report, review with a done Report, blocked with a blocked or failed Report. The Host rejects conflicting combinations.',
     },
   },
   required: [...WORKER_REPORT_FIELDS],
@@ -139,6 +151,18 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
     if (!normalized.ok) return normalized
     commits = normalized.items
   }
+  let needs: ReportNeed[] | undefined
+  if (value.needs !== undefined) {
+    const normalized = normalizeReportNeeds(value.needs)
+    if (!normalized.ok) return normalized
+    const conflict = conflictingReportNeeds({
+      needs: normalized.needs,
+      reportStatus: status as ReportStatus,
+      execution: executionStateForReportStatus(status as ReportStatus),
+    })
+    if (conflict !== undefined) return { ok: false, reason: conflict }
+    if (normalized.needs.length > 0) needs = normalized.needs
+  }
   if (typeof value.continuation !== 'string') {
     return { ok: false, reason: 'Report continuation must be a string.' }
   }
@@ -164,6 +188,7 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
       unresolved: unresolved.items,
       continuation,
       ...(commits === undefined ? {} : { commits }),
+      ...(needs === undefined ? {} : { needs }),
     },
   }
 }

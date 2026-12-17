@@ -58,6 +58,7 @@ function bugTask(overrides: Partial<TaskView> = {}): TaskView {
     ready: true,
     reasons: [],
     errors: [],
+    stage: 'idle',
     ...overrides,
   }
 }

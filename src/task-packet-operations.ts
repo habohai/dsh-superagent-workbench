@@ -38,6 +38,7 @@ export const TASK_PACKET_REPORT_FIELDS = [
   'unresolved',
   'continuation',
   'commits',
+  'needs',
 ] as const
 
 /** Reserved model-facing tool through which the Worker submits its Report. */
@@ -330,6 +331,7 @@ const REPORT_RULES = [
   'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
   'List artifacts per repository, commits for write Tasks, verification evidence, unresolved questions or risks, and continuation information.',
+  'needs is optional. When a human must still act, set it to an array of answer (a human answer), review (human acceptance), or blocked (human handling); use answer with a needs-decision Report, review with a done Report, and blocked with a blocked or failed Report. A conflicting needs value is rejected by the Host; omit needs when no human action is requested.',
   'If a required resource, fact, or instruction is missing, do not expand scope or context; report it as blocked or needs-decision.',
 ] as const
 
