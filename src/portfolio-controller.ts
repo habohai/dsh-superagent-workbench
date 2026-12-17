@@ -1,0 +1,1480 @@
+/**
+ * The Portfolio Controller: one persistent, Workspace-unbound Session that
+ * only schedules across Workspaces.
+ *
+ * The controller is a normal (never subagent-origin) Session whose one durable
+ * identity lives in plugin data (`portfolio-controller.json`). It is never a
+ * Workspace main Session and never resolves a Workspace from its working
+ * directory: every cross-Workspace read or delegate names the Workspace root
+ * explicitly. It may read need_you / run status across Workspaces and delegate
+ * any (workspace, feature) to a fresh Run Orchestrator under its own grant,
+ * whose `workspace` is that root and whose `authorizedBy` is the controller.
+ *
+ * It never defines: it cannot create tickets, change acceptance criteria, write
+ * Context authority or change a permission boundary. That boundary is enforced
+ * by its exact-Session-id role whitelist in worker-policy (only the read-only
+ * tools and `superagent_portfolio`) plus the action whitelist below.
+ */
+
+import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
+import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
+import type { TaskOperations } from './task-operations.js'
+import { normalizeTaskFeature } from './task-operations.js'
+import { WorkspaceOperationError } from './workspace-operations.js'
+import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
+import { WORKSPACE_BATCH_SKILL_NAME } from './skills.js'
+import { readOrchestratorFailures } from './orchestrator.js'
+import { workspaceRunStateKey } from './workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunStore } from './workspace-run.js'
+import {
+  BatchAuthorizationError,
+  BatchStore,
+  createBatchRecord,
+  findBatchItem,
+  revokeUnstartedBatchItems,
+  sweepExpiredBatchItems,
+} from './batch-authorization.js'
+import type {
+  BatchAuthorizationState,
+  BatchItemRecord,
+  BatchItemStatus,
+  BatchRecord,
+} from './batch-authorization.js'
+import type {
+  WorkspaceRunDelegateResult,
+  WorkspaceRunOperations,
+  WorkspaceRunTaskPlan,
+} from './workspace-run-operations.js'
+
+/** Model-facing tool reserved for the one Portfolio Controller Session. */
+export const PORTFOLIO_CONTROLLER_TOOL_NAME = 'superagent_portfolio'
+
+/** The one line the controller uses to name its own role. */
+export const PORTFOLIO_CONTROLLER_PROMPT_MARKER = 'Superagent Portfolio Controller'
+
+/** Deterministic Session name of the one Portfolio Controller. */
+export const PORTFOLIO_CONTROLLER_SESSION_NAME = 'portfolio-controller'
+
+/** Read-only tools the controller may call in addition to its own tool. */
+export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
+
+/** Every tool name a Portfolio Controller Session may call. */
+export const PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST = [
+  ...PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS,
+  PORTFOLIO_CONTROLLER_TOOL_NAME,
+] as const
+
+/** `superagent_portfolio` actions that only schedule or read. */
+export const PORTFOLIO_CONTROLLER_ACTIONS = [
+  'workspaces',
+  'need_you',
+  'status',
+  'delegate',
+  'batch_authorize',
+  'batch_status',
+  'batch_open',
+  'batch_revoke',
+] as const
+
+/**
+ * The initial instruction of the one Portfolio Controller Session.
+ * @returns the controller's initial briefing text.
+ */
+export function portfolioControllerPrompt(): string {
+  return [
+    `# ${PORTFOLIO_CONTROLLER_PROMPT_MARKER}`,
+    '',
+    'You are the one persistent Portfolio Controller Session of Superagent Workbench. You are not bound to any Workspace.',
+    'You schedule work across Workspaces; you never define it.',
+    '',
+    'You may use only the read-only tools (read, glob, grep) and `superagent_portfolio`:',
+    '- action "workspaces": list the Superagent Workspaces and their roots.',
+    '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
+    '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
+    '- action "batch_authorize": after the human explicitly invokes /workspace-batch in this Session, authorize the (workspace, feature) pairs they listed (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
+    '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
+    '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
+    '- action "batch_revoke": after the human explicitly invokes /workspace-batch revoke in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
+    '- action "delegate": schedule one pending item of an authorized batch by naming the explicit Workspace root, the feature, the batch id (batchId) and its Task Packet plan. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it; a feature that no authorized batch names is refused.',
+    '',
+    'Always pass the Workspace root explicitly. Never rely on or report a working directory.',
+    'A batch exists only after a human /workspace-batch invocation in this Session. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
+    'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
+    '',
+    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
+    'Only schedule what the human has asked for.',
+  ].join('\n')
+}
+
+/** A guard refusal for one controller Session's model-facing call. */
+export interface PortfolioControllerDenial {
+  reason: string
+  info: { name: string; code: string }
+}
+
+/**
+ * Role-aware guard for a Portfolio Controller Session's model-facing calls.
+ * Every definition-authority tool or action is refused with an explicit error
+ * instead of silently disappearing or widening Worker permissions.
+ * @param sessionId - calling Session id.
+ * @param toolName - model-facing tool name.
+ * @param args - validated call arguments.
+ * @returns a denial, or undefined when the call stays inside the whitelist.
+ */
+export function portfolioControllerToolDenial(
+  sessionId: string,
+  toolName: string,
+  args: unknown,
+): ToolGuardDenial | undefined {
+  if (!portfolioControllerScopes.has(sessionId)) return undefined
+  if (!(PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
+    return {
+      reason: `Tool ${JSON.stringify(toolName)} is not in the Portfolio Controller whitelist `
+        + '(superagent_portfolio and read-only tools). The Portfolio Controller schedules only: creating tickets, '
+        + 'changing acceptance criteria, writing Context authority and changing permission boundaries belong to '
+        + 'each Workspace main Session.',
+      info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED' },
+    }
+  }
+  if (toolName !== PORTFOLIO_CONTROLLER_TOOL_NAME) return undefined
+  const record = args !== null && typeof args === 'object' && !Array.isArray(args)
+    ? args as Record<string, unknown>
+    : {}
+  const action = typeof record.action === 'string' ? record.action : ''
+  if (!(PORTFOLIO_CONTROLLER_ACTIONS as readonly string[]).includes(action)) {
+    return {
+      reason: `Portfolio Controller Sessions may only call superagent_portfolio actions `
+        + '"workspaces", "need_you", "status", "delegate", "batch_authorize", "batch_status", '
+        + '"batch_open" and "batch_revoke"; action '
+        + `${JSON.stringify(action)} is not allowed. The controller schedules only and never defines tickets, `
+        + 'acceptance criteria, Context authority or permission boundaries.',
+      info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN' },
+    }
+  }
+  return undefined
+}
+
+/** Durable identity of the one Portfolio Controller Session. */
+export interface PortfolioControllerRecord {
+  /** The one controller Session id for this installation/profile. */
+  sessionId: string
+  /** Deterministic Session name. */
+  name: string
+  createdAt: string
+  updatedAt: string
+  /** ISO timestamp after which the initial controller briefing was accepted. */
+  promptedAt?: string
+}
+
+/** The plugin-owned Portfolio Controller identity file. */
+export interface PortfolioControllerState {
+  version: 1
+  controller?: PortfolioControllerRecord
+}
+
+/** Absolute path of the plugin's Portfolio Controller identity file. */
+export function portfolioControllerStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'portfolio-controller.json')
+}
+
+/** Working directory of the controller: plugin data, never a Workspace root. */
+export function portfolioControllerWorkingDirectory(): string {
+  return dshPath('data', 'dsh-superagent-workbench')
+}
+
+function emptyControllerState(): PortfolioControllerState {
+  return { version: 1 }
+}
+
+/** Serialized, atomic access to the Portfolio Controller identity record. */
+export class PortfolioControllerStore {
+  private tail = Promise.resolve()
+
+  /** Read the state without creating the file. */
+  async read(): Promise<PortfolioControllerState> {
+    let raw
+    try {
+      raw = await readFile(portfolioControllerStatePath(), 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyControllerState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as Partial<PortfolioControllerState> | null
+    } catch {
+      throw new Error(
+        `superagent-workbench: portfolio controller state at ${portfolioControllerStatePath()} is not valid JSON`,
+      )
+    }
+    if (parsed === null || typeof parsed !== 'object' || parsed.version !== 1
+      || (parsed.controller !== undefined
+        && (parsed.controller === null || typeof parsed.controller !== 'object' || Array.isArray(parsed.controller)
+          || typeof parsed.controller.sessionId !== 'string'))) {
+      throw new Error(
+        `superagent-workbench: portfolio controller state at ${portfolioControllerStatePath()} has an unsupported shape`,
+      )
+    }
+    return {
+      version: 1,
+      ...(parsed.controller === undefined ? {} : { controller: parsed.controller }),
+    }
+  }
+
+  /** Run one state mutation exclusively and persist it when the callback settles. */
+  run<T>(mutate: (state: PortfolioControllerState) => Promise<T>): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async write(state: PortfolioControllerState): Promise<void> {
+    const target = portfolioControllerStatePath()
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+const controllerStore = new PortfolioControllerStore()
+
+/** Process-wide store for the human-authorized batch records. */
+const batchStore = new BatchStore()
+
+/**
+ * The exact-Session-id membership of the one Portfolio Controller. Membership
+ * is durable (the record in plugin data), not a live-orchestrator style scope:
+ * the controller keeps its role across Session resume and Host restart.
+ */
+export class PortfolioControllerScopes {
+  private current: string | undefined
+
+  /** Set the one controller Session id; undefined clears membership. */
+  set(sessionId: string | undefined): void {
+    this.current = sessionId
+  }
+
+  /** The current controller Session id, when one is recorded. */
+  sessionId(): string | undefined {
+    return this.current
+  }
+
+  /** Whether the exact Session id is the recorded Portfolio Controller. */
+  has(sessionId: string): boolean {
+    return this.current !== undefined && this.current === sessionId
+  }
+
+  /** Drop membership (used only when controller creation fails). */
+  clear(): void {
+    this.current = undefined
+  }
+}
+
+/** Process-wide controller membership read by the Worker policy guards. */
+export const portfolioControllerScopes = new PortfolioControllerScopes()
+
+/**
+ * Load the durable controller identity into the in-memory membership.
+ * @returns the recorded controller Session id, when any.
+ */
+export async function refreshPortfolioControllerScopes(): Promise<string | undefined> {
+  const state = await controllerStore.read()
+  const sessionId = state.controller?.sessionId
+  portfolioControllerScopes.set(sessionId)
+  return sessionId
+}
+
+/** Whether one Session id is the durable Portfolio Controller Session. */
+export async function isPortfolioControllerSession(sessionId: string): Promise<boolean> {
+  if (portfolioControllerScopes.has(sessionId)) return true
+  if (typeof sessionId !== 'string' || sessionId === '') return false
+  try {
+    const state = await controllerStore.read()
+    if (state.controller?.sessionId === sessionId) {
+      portfolioControllerScopes.set(sessionId)
+      return true
+    }
+  } catch {
+    // An unreadable controller record cannot authorize anything.
+  }
+  return false
+}
+
+/**
+ * Make Workspace operations accept the Portfolio Controller with an explicit
+ * Workspace root. The controller is never bound to a Workspace: omitting the
+ * root is refused, and the root is looked up in the plugin's own Workspace
+ * records rather than resolved from the Session's working directory.
+ * @param workspace - the controller-aware Workspace operations beneath this layer.
+ * @returns Workspace operations with the controller-scope delegation layer.
+ */
+export function withPortfolioControllerWorkspaceBinding(
+  workspace: WorkspaceOperations,
+): WorkspaceOperations {
+  return {
+    ...workspace,
+    async requireBoundMain(input): Promise<Awaited<ReturnType<WorkspaceOperations['requireBoundMain']>>> {
+      const agentId = String(input.agent.id)
+      if (!portfolioControllerScopes.has(agentId)) return workspace.requireBoundMain(input)
+      const requested = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (requested === '') {
+        throw new WorkspaceOperationError(
+          'not-main-session',
+          'not-main-session: The Portfolio Controller is not bound to any Workspace. '
+            + 'Name the explicit Workspace root (the "workspace" field); it never resolves a Workspace from its working directory.',
+        )
+      }
+      let root
+      try {
+        root = await realpath(requested)
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'workspace-not-found',
+          `workspace-not-found: Workspace directory does not exist: ${requested}`,
+          { error: error instanceof Error ? error.message : String(error) },
+        )
+      }
+      const listing = await workspace.list()
+      const record = listing.workspaces.find(candidate => candidate.root === root)
+      if (record === undefined) {
+        throw new WorkspaceOperationError(
+          'workspace-not-found',
+          `workspace-not-found: ${root} is not a Superagent Workspace known to this plugin.`,
+        )
+      }
+      return { workspace: record }
+    },
+  }
+}
+
+/** One Workspace row the controller can see. */
+export interface PortfolioControllerWorkspaceRow {
+  root: string
+  title: string
+  mainSessionId?: string
+  registered: boolean
+}
+
+/** One person-stage ticket row the controller aggregates across Workspaces. */
+export interface PortfolioControllerNeedYouRow {
+  workspace: string
+  feature: string
+  id: string
+  title: string
+  execution: string
+  waitsFor?: string
+}
+
+/** One run-status row the controller reads across Workspaces. */
+export interface PortfolioControllerRunRow {
+  workspace: string
+  feature: string
+  status: string
+  stopReason?: string
+  stopTaskId?: string
+  stopMessage?: string
+  ready: string[]
+  running: string[]
+  review: string[]
+  unfinished: string[]
+  message: string
+}
+
+/** Result of ensuring the one persistent Portfolio Controller Session. */
+export interface PortfolioControllerSessionResult {
+  sessionId: string
+  name: string
+  created: boolean
+  prompted: boolean
+  workspaceBound: false
+  message: string
+}
+
+/** Result of the controller's cross-Workspace `workspaces` read. */
+export interface PortfolioControllerWorkspacesResult {
+  workspaces: PortfolioControllerWorkspaceRow[]
+  message: string
+}
+
+/** Result of the controller's cross-Workspace `need_you` read. */
+export interface PortfolioControllerNeedYouResult {
+  tasks: PortfolioControllerNeedYouRow[]
+  warnings: string[]
+  message: string
+}
+
+/** Result of the controller's cross-Workspace `status` read. */
+export interface PortfolioControllerStatusResult {
+  runs: PortfolioControllerRunRow[]
+  warnings: string[]
+  message: string
+}
+
+/** One `(workspace, feature)` pair named by a batch command. */
+export interface PortfolioControllerBatchItemInput {
+  workspace: string
+  feature: string
+  /** Task Packet inputs the controller prepared for the item's run. */
+  plan?: WorkspaceRunTaskPlan[]
+}
+
+/** Result of authorizing, opening or revoking one batch. */
+export interface PortfolioControllerBatchResult {
+  batch: BatchRecord
+  message: string
+}
+
+/** Result of reading one or every batch. */
+export interface PortfolioControllerBatchesResult {
+  batches: BatchRecord[]
+  message: string
+}
+
+/** Operations the controller Session and the panel entry share. */
+export interface PortfolioControllerOperations {
+  /** Ensure and return the one persistent controller Session; panel entry uses it too. */
+  ensure(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerSessionResult>
+  /** List Workspaces the controller may read or schedule. */
+  workspaces(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerWorkspacesResult>
+  /** Aggregate person-stage tickets across Workspaces (read-only). */
+  needYou(input: {
+    agent: Agent
+    workspace?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerNeedYouResult>
+  /** Read run status across Workspaces (read-only). */
+  status(input: {
+    agent: Agent
+    workspace?: string
+    feature?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerStatusResult>
+  /**
+   * Authorize one batch after the human explicitly invoked /workspace-batch in
+   * this Session: the listed items, or all ready features across Workspaces.
+   */
+  authorizeBatch(input: {
+    agent: Agent
+    items?: { workspace: string; feature: string }[]
+    allReady?: boolean
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerBatchResult>
+  /** Read all batches, or one batch; sweeps expiry and folds terminal results. */
+  batchStatus(input: {
+    agent: Agent
+    batchId?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerBatchesResult>
+  /** Open the pending items of one authorized batch with their Task Packet plans. */
+  openBatch(input: {
+    agent: Agent
+    batchId: string
+    items?: PortfolioControllerBatchItemInput[]
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerBatchResult>
+  /** Revoke still-pending items of one batch after a human /workspace-batch revoke. */
+  revokeBatch(input: {
+    agent: Agent
+    batchId: string
+    reason?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerBatchResult>
+  /** Schedule one pending item of an authorized batch through the run delegate operation. */
+  delegate(input: {
+    agent: Agent
+    workspace: string
+    feature: string
+    /** The authorized batch the item belongs to; optional when only one names the pair. */
+    batchId?: string
+    plan: WorkspaceRunTaskPlan[]
+    signal?: AbortSignal
+  }): Promise<WorkspaceRunDelegateResult>
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function signalOption(signal: AbortSignal | undefined): { signal?: AbortSignal } {
+  return signal === undefined ? {} : { signal }
+}
+
+function assertController(agent: Agent): void {
+  if (!portfolioControllerScopes.has(String(agent.id))) {
+    throw new WorkspaceOperationError(
+      'not-main-session',
+      'not-main-session: Only the Portfolio Controller Session may read or schedule across Workspaces through superagent_portfolio.',
+    )
+  }
+}
+
+function isNotFound(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+async function listFeatureDirectories(root: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (isNotFound(error)) return []
+    throw error
+  }
+  const features: string[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    try {
+      const info = await stat(join(root, '.scratch', entry.name, 'issues'))
+      if (info.isDirectory()) features.push(entry.name)
+    } catch (error) {
+      if (!isNotFound(error)) throw error
+    }
+  }
+  return features.sort((left, right) => left.localeCompare(right))
+}
+
+function messageContentText(content: readonly unknown[]): string {
+  const lines: string[] = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const candidate = block as { type?: unknown; text?: unknown }
+    if (candidate.type === 'text' && typeof candidate.text === 'string') lines.push(candidate.text)
+  }
+  return lines.join('')
+}
+
+/**
+ * Sequence of the latest explicit human `/workspace-batch` invocation in one
+ * Session. Like `/workspace-run`, the command is the authorization evidence:
+ * the Host accepts it either as a real skill invocation or as a user message
+ * whose first line names the skill.
+ */
+async function latestBatchInvocationSeq(ctx: Context, sessionId: string): Promise<number | undefined> {
+  const snapshot = await ctx.sessionQuery.readSession(SessionId(sessionId))
+  let latest: number | undefined
+  for (const event of snapshot.events) {
+    if (event.type !== 'user/message') continue
+    const message = event.data as {
+      source?: { kind?: unknown; name?: unknown }
+      content?: readonly unknown[]
+    }
+    const source = message.source
+    if (source === undefined || source === null || typeof source !== 'object') continue
+    let matches = false
+    if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
+      matches = source.name === WORKSPACE_BATCH_SKILL_NAME
+    } else if (source.kind === 'user') {
+      const text = messageContentText(message.content ?? []).trim()
+      const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
+      matches = firstLine === `/${WORKSPACE_BATCH_SKILL_NAME}`
+        || firstLine.startsWith(`/${WORKSPACE_BATCH_SKILL_NAME} `)
+    }
+    if (!matches) continue
+    const seq = Number(event.seq)
+    if (!Number.isFinite(seq)) continue
+    latest = latest === undefined ? seq : Math.max(latest, seq)
+  }
+  return latest
+}
+
+function batchStatusCounts(batch: BatchRecord): string {
+  const counts = new Map<BatchItemStatus, number>()
+  for (const item of batch.items) counts.set(item.status, (counts.get(item.status) ?? 0) + 1)
+  const parts = [...counts.entries()].map(([status, count]) => `${count} ${status}`)
+  return parts.length === 0 ? 'no items' : parts.join(', ')
+}
+
+function batchSummary(batch: BatchRecord): string {
+  return `Batch ${batch.id}: ${batch.items.length} item(s) (${batchStatusCounts(batch)}).`
+    + batch.items.map(item => `\n- ${item.workspace} ${item.feature}: ${item.status}`
+      + `${item.grantId === undefined ? '' : ` grant ${item.grantId}`}`
+      + `${item.result === undefined ? '' : ` (${item.result})`}`).join('')
+}
+
+function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspaceRow {
+  return {
+    root: workspace.root,
+    title: workspace.title,
+    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    registered: workspace.registered,
+  }
+}
+
+/**
+ * Create the Portfolio Controller Host operations.
+ * @param ctx - real Host context with the Session controller service.
+ * @param deps - shared Workspace, Task and run operations.
+ * @returns the controller operations shared by the panel entry and the tool.
+ */
+export function createPortfolioControllerOperations(
+  ctx: Context,
+  deps: {
+    workspace: WorkspaceOperations
+    tasks: TaskOperations
+    runs: WorkspaceRunOperations
+    store?: PortfolioControllerStore
+    batches?: BatchStore
+    runStore?: WorkspaceRunStore
+  },
+): PortfolioControllerOperations {
+  const { workspace, tasks, runs } = deps
+  const store = deps.store ?? controllerStore
+  const batches = deps.batches ?? batchStore
+  const runStore = deps.runStore
+  let priming: Promise<boolean> | undefined
+
+  async function controllerPayload(record: PortfolioControllerRecord): Promise<PortfolioControllerSessionResult> {
+    return {
+      sessionId: record.sessionId,
+      name: record.name,
+      created: false,
+      prompted: record.promptedAt !== undefined,
+      workspaceBound: false,
+      message: `Portfolio Controller Session ${record.sessionId} (${record.name}) is the one persistent controller. `
+        + 'It is not bound to a Workspace; every call names the Workspace root explicitly.',
+    }
+  }
+
+  /**
+   * Send the initial controller briefing once. Concurrent ensure calls share
+   * one in-flight prompt; a failed prompt is retried by the next ensure.
+   */
+  async function prime(record: PortfolioControllerRecord, signal: AbortSignal | undefined): Promise<boolean> {
+    if (record.promptedAt !== undefined) return false
+    if (priming !== undefined) {
+      try {
+        await priming
+      } catch {
+        // The next ensure may retry.
+      }
+      return false
+    }
+    const attempt = (async () => {
+      await ctx.sessionController.prompt({
+        requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+        sessionId: brandString<SessionPromptRequest['sessionId']>(record.sessionId),
+        mode: 'queue',
+        content: [{ type: 'text', text: portfolioControllerPrompt() }],
+      }, signal ?? new AbortController().signal)
+      const at = new Date().toISOString()
+      await store.run(async (state) => {
+        if (state.controller?.sessionId !== record.sessionId) return
+        state.controller.promptedAt = at
+        state.controller.updatedAt = at
+      })
+      return true
+    })()
+    priming = attempt
+    try {
+      return await attempt
+    } finally {
+      if (priming === attempt) priming = undefined
+    }
+  }
+
+  async function targets(requested: string | undefined): Promise<WorkspaceSummary[]> {
+    const listing = await workspace.list()
+    if (requested === undefined || requested.trim() === '') return listing.workspaces
+    const raw = requested.trim()
+    let canonical: string = raw
+    try {
+      canonical = await realpath(raw)
+    } catch {
+      // Fall through to the exact stored-root comparison below.
+    }
+    const record = listing.workspaces.find(candidate => candidate.root === raw || candidate.root === canonical)
+    if (record === undefined) {
+      throw new WorkspaceOperationError(
+        'workspace-not-found',
+        `workspace-not-found: ${raw} is not a Superagent Workspace known to this plugin.`,
+      )
+    }
+    return [record]
+  }
+
+  /**
+   * Fold the terminal state of a started item's run (or the Host failure that
+   * prevented its orchestrator from starting) into the batch record. A
+   * `running` run leaves the item `started`.
+   */
+  async function reconcileBatchState(state: BatchAuthorizationState): Promise<void> {
+    if (runStore === undefined) return
+    let runState
+    try {
+      runState = await runStore.read()
+    } catch (error) {
+      ctx.logger.warn('superagent: reading run state for batch reconciliation failed: %o', error)
+      return
+    }
+    const failuresByWorkspace = new Map<string, Awaited<ReturnType<typeof readOrchestratorFailures>>>()
+    for (const batch of Object.values(state.batches)) {
+      for (const item of batch.items) {
+        if (item.status !== 'started' || item.grantId === undefined) continue
+        const record: WorkspaceRunRecord | undefined = runState.runs[workspaceRunStateKey(item.workspace, item.feature)]
+        if (record !== undefined && record.grantId === item.grantId) {
+          // A run suspended in waiting-integration is not terminal: the grant
+          // stays valid and a Host wake message resumes the same run. Keep the
+          // batch item started until the run really completes or stops.
+          if (record.status === 'running' || record.status === 'waiting-integration') continue
+          item.status = record.status === 'completed' ? 'completed' : 'stopped'
+          item.result = record.status === 'completed'
+            ? 'completed'
+            : record.stopReason === undefined ? 'stopped' : `stopped: ${record.stopReason}`
+          if (record.stopReason !== undefined) item.stopReason = record.stopReason
+          item.finishedAt = record.stoppedAt ?? record.updatedAt
+          batch.updatedAt = item.finishedAt
+          continue
+        }
+        // No run record consumed this grant: an orchestrator may have failed
+        // before it could start the run. Fold that Host failure in as well.
+        let failures = failuresByWorkspace.get(item.workspace)
+        if (failures === undefined) {
+          try {
+            failures = await readOrchestratorFailures(item.workspace)
+          } catch {
+            failures = []
+          }
+          failuresByWorkspace.set(item.workspace, failures)
+        }
+        const failure = failures.find(row => row.grantId === item.grantId)
+        if (failure !== undefined) {
+          item.status = 'failed'
+          item.result = `failed: ${failure.kind}`
+          item.reason = failure.message
+          item.finishedAt = failure.at
+          batch.updatedAt = failure.at
+        }
+      }
+    }
+  }
+
+  /** Sweep expiry and fold terminal run results, persisting both. */
+  async function settleBatchState(now: number = Date.now()): Promise<void> {
+    await batches.run(async (state) => {
+      sweepExpiredBatchItems(state, now)
+      await reconcileBatchState(state)
+    })
+  }
+
+  /**
+   * Read-only checks shared by batch_authorize, batch_open and delegate: the
+   * Workspace root must be a known Superagent Workspace, the feature must
+   * have a spec and at least one ready ticket.
+   */
+  async function requireReadyBatchPair(
+    agent: Agent,
+    requestedWorkspace: string | undefined,
+    requestedFeature: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<{ workspace: string; feature: string }> {
+    const requestedRoot = typeof requestedWorkspace === 'string' ? requestedWorkspace.trim() : ''
+    if (requestedRoot === '') {
+      throw new WorkspaceOperationError(
+        'invalid-request',
+        'The Portfolio Controller must name an explicit Workspace root; it has no cwd binding.',
+      )
+    }
+    const bound = await workspace.requireBoundMain({
+      agent,
+      workspace: requestedRoot,
+      ...signalOption(signal),
+    })
+    const root = bound.workspace.root
+    const feature = normalizeTaskFeature(requestedFeature ?? '')
+    try {
+      const spec = await stat(join(root, '.scratch', feature, 'spec.md'))
+      if (!spec.isFile()) throw new Error('not a file')
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Feature ${JSON.stringify(feature)} cannot be scheduled: no spec at .scratch/${feature}/spec.md. `
+            + 'The Portfolio Controller only schedules a feature that already has a spec.',
+        )
+      }
+      throw error
+    }
+    const readiness = await tasks.readiness({
+      agent,
+      feature,
+      workspace: root,
+      ...signalOption(signal),
+    })
+    if (readiness.ready.length === 0) {
+      throw new WorkspaceOperationError(
+        'invalid-request',
+        `Feature ${JSON.stringify(feature)} has no ready Task to schedule; the controller delegates only when the feature has a ready ticket.`,
+        { ready: readiness.ready, ineligible: readiness.ineligible },
+      )
+    }
+    return { workspace: root, feature }
+  }
+
+  /**
+   * Resolve the human's "all ready" command: every known Workspace feature
+   * that has a spec and at least one ready ticket. Features already named by
+   * a pending or started batch item are excluded when the batch is written.
+   */
+  async function allReadyBatchPairs(
+    agent: Agent,
+    signal: AbortSignal | undefined,
+  ): Promise<Array<{ workspace: string; feature: string }>> {
+    const listing = await workspace.list()
+    const pairs: Array<{ workspace: string; feature: string }> = []
+    for (const target of listing.workspaces) {
+      signal?.throwIfAborted()
+      let features: string[]
+      try {
+        features = await listFeatureDirectories(target.root)
+      } catch (error) {
+        ctx.logger.warn(`superagent: listing features of ${target.root} for all-ready failed: %o`, error)
+        continue
+      }
+      for (const feature of features) {
+        signal?.throwIfAborted()
+        try {
+          const spec = await stat(join(target.root, '.scratch', feature, 'spec.md'))
+          if (!spec.isFile()) continue
+          const readiness = await tasks.readiness({
+            agent,
+            feature,
+            workspace: target.root,
+            ...signalOption(signal),
+          })
+          if (readiness.ready.length > 0) pairs.push({ workspace: target.root, feature })
+        } catch (error) {
+          ctx.logger.warn(
+            `superagent: skipping ${target.root} ${feature} while resolving all-ready: %o`,
+            error,
+          )
+        }
+      }
+    }
+    return pairs
+  }
+
+  /** Record one item as started with the controller's own grant. */
+  async function markBatchItemStarted(
+    batchId: string,
+    itemId: string,
+    result: WorkspaceRunDelegateResult,
+  ): Promise<void> {
+    const at = new Date().toISOString()
+    await batches.run(async (state) => {
+      const batch = state.batches[batchId]
+      const item = batch?.items.find(candidate => candidate.id === itemId)
+      if (batch === undefined || item === undefined) return
+      item.status = 'started'
+      item.grantId = result.grantId
+      item.orchestrator = result.orchestrator
+      item.orchestratorName = result.orchestratorName
+      item.startedAt = at
+      batch.updatedAt = at
+    })
+  }
+
+  /** Record a failed attempt to open a pending item, preserving its reason. */
+  async function markBatchItemFailed(batchId: string, itemId: string, error: unknown): Promise<void> {
+    const at = new Date().toISOString()
+    const message = errorText(error)
+    try {
+      await batches.run(async (state) => {
+        const batch = state.batches[batchId]
+        const item = batch?.items.find(candidate => candidate.id === itemId)
+        if (batch === undefined || item === undefined || item.status !== 'pending') return
+        item.status = 'failed'
+        item.reason = message
+        item.result = `failed: ${message}`
+        item.finishedAt = at
+        batch.updatedAt = at
+      })
+    } catch (recordError) {
+      ctx.logger.warn('superagent: recording a failed batch item failed: %o', recordError)
+    }
+  }
+
+  return {
+    async ensure(input) {
+      input.signal?.throwIfAborted()
+      const existing = await store.read()
+      if (existing.controller !== undefined) {
+        portfolioControllerScopes.set(existing.controller.sessionId)
+        const prompted = existing.controller.promptedAt === undefined
+          ? await prime(existing.controller, input.signal).catch((error) => {
+            ctx.logger.warn('superagent: priming the Portfolio Controller failed: %o', error)
+            return false
+          })
+          : false
+        return { ...await controllerPayload(existing.controller), prompted }
+      }
+      const outcome = await store.run(async (state) => {
+        if (state.controller !== undefined) {
+          portfolioControllerScopes.set(state.controller.sessionId)
+          return { record: state.controller, created: false as const }
+        }
+        const sessionId = String(SessionId(randomUUID()))
+        const now = new Date().toISOString()
+        // Reserve the exact Session id before creating the Agent so the
+        // agent/created policy handler recognizes it immediately.
+        portfolioControllerScopes.set(sessionId)
+        await mkdir(portfolioControllerWorkingDirectory(), { recursive: true })
+        let created
+        try {
+          created = await ctx.sessionController.create({
+            sessionId: SessionId(sessionId),
+            cwd: portfolioControllerWorkingDirectory(),
+          })
+        } catch (error) {
+          portfolioControllerScopes.clear()
+          throw error
+        }
+        const actualId = String(created.sessionId)
+        const record: PortfolioControllerRecord = {
+          sessionId: actualId,
+          name: PORTFOLIO_CONTROLLER_SESSION_NAME,
+          createdAt: now,
+          updatedAt: now,
+        }
+        state.controller = record
+        portfolioControllerScopes.set(actualId)
+        return { record, created: true as const }
+      })
+      let prompted = false
+      try {
+        prompted = await prime(outcome.record, input.signal)
+      } catch (error) {
+        ctx.logger.warn('superagent: priming the Portfolio Controller failed: %o', error)
+      }
+      const payload = await controllerPayload(outcome.record)
+      return {
+        ...payload,
+        created: outcome.created,
+        prompted,
+        message: outcome.created
+          ? `Created the one persistent Portfolio Controller Session ${outcome.record.sessionId} (${outcome.record.name}); it is not bound to a Workspace.`
+          : payload.message,
+      }
+    },
+
+    async workspaces(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const listing = await workspace.list()
+      return {
+        workspaces: listing.workspaces.map(workspaceRow),
+        message: listing.workspaces.length === 0
+          ? 'No Superagent Workspace is known to this plugin.'
+          : `${listing.workspaces.length} Workspace(s): ${listing.workspaces.map(row => row.title).join(', ')}.`,
+      }
+    },
+
+    async needYou(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const listing = await targets(input.workspace)
+      const rows: PortfolioControllerNeedYouRow[] = []
+      const warnings: string[] = []
+      for (const target of listing) {
+        try {
+          const result = await tasks.needYou({
+            agent: input.agent,
+            workspace: target.root,
+            ...signalOption(input.signal),
+          })
+          for (const task of result.tasks) {
+            rows.push({
+              workspace: target.root,
+              feature: task.feature,
+              id: task.id,
+              title: task.title,
+              execution: task.execution,
+              ...(task.waitsFor === undefined ? {} : { waitsFor: task.waitsFor }),
+            })
+          }
+        } catch (error) {
+          warnings.push(`${target.root}: ${errorText(error)}`)
+        }
+      }
+      return {
+        tasks: rows,
+        warnings,
+        message: rows.length === 0
+          ? `No person-stage ticket across ${listing.length} Workspace(s).`
+          : `${rows.length} person-stage ticket(s) across ${listing.length} Workspace(s): `
+            + rows.map(row => `${row.workspace} ${row.id}`).join(', ') + '.',
+      }
+    },
+
+    async status(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const listing = await targets(input.workspace)
+      const rows: PortfolioControllerRunRow[] = []
+      const warnings: string[] = []
+      for (const target of listing) {
+        let features: string[]
+        if (input.feature !== undefined && input.feature.trim() !== '') {
+          features = [normalizeTaskFeature(input.feature)]
+        } else {
+          try {
+            features = await listFeatureDirectories(target.root)
+          } catch (error) {
+            warnings.push(`${target.root}: ${errorText(error)}`)
+            continue
+          }
+        }
+        for (const feature of features) {
+          try {
+            const result = await runs.status({
+              agent: input.agent,
+              workspace: target.root,
+              feature,
+              ...signalOption(input.signal),
+            })
+            rows.push({
+              workspace: result.workspace,
+              feature: result.feature,
+              status: result.run?.status ?? 'idle',
+              ...(result.run?.stopReason === undefined ? {} : { stopReason: result.run.stopReason }),
+              ...(result.run?.stopTaskId === undefined ? {} : { stopTaskId: result.run.stopTaskId }),
+              ...(result.run?.stopMessage === undefined ? {} : { stopMessage: result.run.stopMessage }),
+              ready: result.ready,
+              running: result.running,
+              review: result.review,
+              unfinished: result.unfinished,
+              message: result.message,
+            })
+          } catch (error) {
+            warnings.push(`${target.root} ${feature}: ${errorText(error)}`)
+          }
+        }
+      }
+      return {
+        runs: rows,
+        warnings,
+        message: rows.length === 0
+          ? `No run status across ${listing.length} Workspace(s).`
+          : rows.map(row => `${row.workspace} ${row.feature}: ${row.status}`
+            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '),
+      }
+    },
+
+    async authorizeBatch(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const sessionId = String(input.agent.id)
+      const invocationSeq = await latestBatchInvocationSeq(ctx, sessionId)
+      if (invocationSeq === undefined) {
+        throw new BatchAuthorizationError(
+          'human-invocation-required',
+          'A batch is authorized only after the human explicitly invokes /workspace-batch in the Portfolio Controller Session. '
+            + 'The model cannot authorize a batch on its own; ask the human to issue /workspace-batch.',
+        )
+      }
+      const allReady = input.allReady === true
+      const rawItems = Array.isArray(input.items) ? input.items : []
+      if (allReady && rawItems.length > 0) {
+        throw new BatchAuthorizationError('invalid-request', 'Pass either an items list or allReady: true, not both.')
+      }
+      if (!allReady && rawItems.length === 0) {
+        throw new BatchAuthorizationError(
+          'invalid-request',
+          'A batch needs at least one (workspace, feature) item or allReady: true.',
+        )
+      }
+      let resolved: Array<{ workspace: string; feature: string }>
+      if (allReady) {
+        resolved = await allReadyBatchPairs(input.agent, input.signal)
+        if (resolved.length === 0) {
+          throw new BatchAuthorizationError(
+            'invalid-request',
+            'No ready feature exists across the known Workspaces: none has a spec and a ready ticket.',
+          )
+        }
+      } else {
+        resolved = []
+        const seen = new Set<string>()
+        for (const [index, raw] of rawItems.entries()) {
+          if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new BatchAuthorizationError(
+              'invalid-request',
+              `items[${index}] must be a { workspace, feature } object.`,
+            )
+          }
+          const pair = await requireReadyBatchPair(input.agent, raw.workspace, raw.feature, input.signal)
+          const key = `${pair.workspace}\u0000${pair.feature}`
+          if (seen.has(key)) {
+            throw new BatchAuthorizationError(
+              'invalid-request',
+              `items lists (${pair.workspace}, ${pair.feature}) more than once; each (workspace, feature) may appear once in a batch.`,
+            )
+          }
+          seen.add(key)
+          resolved.push(pair)
+        }
+      }
+      const now = Date.now()
+      const batch = await batches.run(async (state) => {
+        sweepExpiredBatchItems(state, now)
+        const consumed = state.sessions[sessionId]?.consumedInvocationSeq ?? 0
+        if (invocationSeq <= consumed) {
+          throw new BatchAuthorizationError(
+            'human-invocation-consumed',
+            'This /workspace-batch invocation was already consumed by a batch authorization or revoke. '
+              + 'A new batch command needs a new explicit human /workspace-batch invocation.',
+            { invocationSeq, consumedInvocationSeq: consumed },
+          )
+        }
+        const active = (item: BatchItemRecord) => item.status === 'pending' || item.status === 'started'
+        let chosen = resolved
+        if (allReady) {
+          chosen = resolved.filter(pair => !Object.values(state.batches).some(candidate => (
+            candidate.items.some(item => active(item)
+              && item.workspace === pair.workspace && item.feature === pair.feature)
+          )))
+          if (chosen.length === 0) {
+            throw new BatchAuthorizationError(
+              'invalid-request',
+              'Every ready feature is already named by a pending or started batch item; nothing new to authorize.',
+            )
+          }
+        } else {
+          for (const pair of chosen) {
+            const record = Object.values(state.batches).find(candidate => candidate.items.some(item => (
+              active(item) && item.workspace === pair.workspace && item.feature === pair.feature
+            )))
+            if (record !== undefined) {
+              throw new BatchAuthorizationError(
+                'invalid-request',
+                `(${pair.workspace}, ${pair.feature}) is already authorized by batch ${record.id}; `
+                  + 'finish, revoke or let that batch expire before authorizing it again.',
+                { batchId: record.id, workspace: pair.workspace, feature: pair.feature },
+              )
+            }
+          }
+        }
+        const record = createBatchRecord({
+          authorizedBy: sessionId,
+          invocationSeq,
+          allReady,
+          items: chosen,
+          now,
+        })
+        state.batches[record.id] = record
+        state.sessions[sessionId] = { consumedInvocationSeq: invocationSeq }
+        return record
+      })
+      return {
+        batch,
+        message: `Authorized batch ${batch.id} with ${batch.items.length} item(s): `
+          + `${batch.items.map(item => `${item.workspace} ${item.feature}`).join(', ')}. `
+          + 'Each item is pending until the controller opens it or its 24 hour deadline expires.',
+      }
+    },
+
+    async batchStatus(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      await settleBatchState()
+      const state = await batches.read()
+      const requested = typeof input.batchId === 'string' ? input.batchId.trim() : ''
+      if (requested !== '') {
+        const batch = state.batches[requested]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(requested)} does not exist.`,
+            { batchId: requested },
+          )
+        }
+        return { batches: [batch], message: batchSummary(batch) }
+      }
+      const list = Object.values(state.batches)
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+      return {
+        batches: list,
+        message: list.length === 0
+          ? 'No batch is recorded.'
+          : list.map(batch => batchSummary(batch)).join('\n'),
+      }
+    },
+
+    async revokeBatch(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const sessionId = String(input.agent.id)
+      const batchId = typeof input.batchId === 'string' ? input.batchId.trim() : ''
+      if (batchId === '') {
+        throw new BatchAuthorizationError('invalid-request', 'batchId is required for batch_revoke.')
+      }
+      const invocationSeq = await latestBatchInvocationSeq(ctx, sessionId)
+      if (invocationSeq === undefined) {
+        throw new BatchAuthorizationError(
+          'human-invocation-required',
+          'A batch revoke needs an explicit human /workspace-batch revoke invocation in the Portfolio Controller Session.',
+        )
+      }
+      const now = Date.now()
+      const at = new Date(now).toISOString()
+      const reason = typeof input.reason === 'string' && input.reason.trim() !== ''
+        ? input.reason.trim()
+        : 'revoked by the human'
+      const outcome = await batches.run(async (state) => {
+        sweepExpiredBatchItems(state, now)
+        await reconcileBatchState(state)
+        const batch = state.batches[batchId]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(batchId)} does not exist.`,
+            { batchId },
+          )
+        }
+        const consumed = state.sessions[sessionId]?.consumedInvocationSeq ?? 0
+        if (invocationSeq <= consumed) {
+          throw new BatchAuthorizationError(
+            'human-invocation-consumed',
+            'This /workspace-batch invocation was already consumed by a batch authorization or revoke. '
+              + 'A new batch command needs a new explicit human /workspace-batch invocation.',
+            { invocationSeq, consumedInvocationSeq: consumed },
+          )
+        }
+        const revoked = revokeUnstartedBatchItems(batch, { at, reason })
+        state.sessions[sessionId] = { consumedInvocationSeq: invocationSeq }
+        return { batch, revoked: revoked.length }
+      })
+      return {
+        batch: outcome.batch,
+        message: `Revoked ${outcome.revoked} unstarted item(s) of batch ${batchId}; `
+          + 'started runs are untouched and continue to completion.',
+      }
+    },
+
+    async openBatch(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const batchId = typeof input.batchId === 'string' ? input.batchId.trim() : ''
+      if (batchId === '') {
+        throw new BatchAuthorizationError('invalid-request', 'batchId is required for batch_open.')
+      }
+      await settleBatchState()
+      const state = await batches.read()
+      const batch = state.batches[batchId]
+      if (batch === undefined) {
+        throw new BatchAuthorizationError(
+          'batch-not-found',
+          `Batch ${JSON.stringify(batchId)} does not exist.`,
+          { batchId },
+        )
+      }
+      const selectors = input.items
+      const chosen: Array<{ item: BatchItemRecord; plan: WorkspaceRunTaskPlan[] }> = []
+      const skipped: string[] = []
+      if (selectors === undefined) {
+        for (const item of batch.items) {
+          if (item.status === 'pending') chosen.push({ item, plan: [] })
+          else skipped.push(`${item.workspace} ${item.feature}: ${item.status}`)
+        }
+      } else if (!Array.isArray(selectors)) {
+        throw new BatchAuthorizationError('invalid-request', 'batch_open items must be an array when provided.')
+      } else {
+        const seen = new Set<string>()
+        for (const selector of selectors) {
+          if (selector === null || typeof selector !== 'object' || Array.isArray(selector)) {
+            throw new BatchAuthorizationError(
+              'invalid-request',
+              'Each batch_open item must be a { workspace, feature, plan } object.',
+            )
+          }
+          const requestedWorkspace = typeof selector.workspace === 'string' ? selector.workspace.trim() : ''
+          const requestedFeature = typeof selector.feature === 'string' ? selector.feature.trim() : ''
+          if (requestedWorkspace === '' || requestedFeature === '') {
+            throw new BatchAuthorizationError('invalid-request', 'Each batch_open item needs a workspace and feature.')
+          }
+          let canonicalRoot = requestedWorkspace
+          try {
+            canonicalRoot = await realpath(requestedWorkspace)
+          } catch {
+            // An exact stored root can still match without realpath.
+          }
+          const item = batch.items.find(candidate => (
+            (candidate.workspace === requestedWorkspace || candidate.workspace === canonicalRoot)
+            && candidate.feature === requestedFeature
+          ))
+          if (item === undefined) {
+            throw new BatchAuthorizationError(
+              'batch-item-not-authorized',
+              `(${requestedWorkspace}, ${requestedFeature}) is not an authorized item of batch ${batchId}. `
+                + 'The controller opens only the items of the authorized batch and never crosses outside it.',
+              { batchId, workspace: requestedWorkspace, feature: requestedFeature },
+            )
+          }
+          if (seen.has(item.id)) {
+            throw new BatchAuthorizationError(
+              'invalid-request',
+              `batch_open lists ${item.workspace} ${item.feature} more than once.`,
+            )
+          }
+          seen.add(item.id)
+          if (item.status !== 'pending') {
+            skipped.push(`${item.workspace} ${item.feature}: ${item.status}`)
+            continue
+          }
+          chosen.push({ item, plan: Array.isArray(selector.plan) ? selector.plan : [] })
+        }
+      }
+      if (chosen.length === 0) {
+        const after = await batches.read()
+        return {
+          batch: after.batches[batchId] ?? batch,
+          message: `Batch ${batchId} has no pending item to open.`
+            + (skipped.length === 0 ? '' : ` Skipped: ${skipped.join('; ')}.`),
+        }
+      }
+      const started: string[] = []
+      const failed: string[] = []
+      for (const entry of chosen) {
+        input.signal?.throwIfAborted()
+        try {
+          const fresh = await batches.read()
+          const currentItem = fresh.batches[batchId]?.items.find(candidate => candidate.id === entry.item.id)
+          if (currentItem === undefined || currentItem.status !== 'pending') {
+            skipped.push(`${entry.item.workspace} ${entry.item.feature}: ${currentItem?.status ?? 'missing'}`)
+            continue
+          }
+          const ready = await requireReadyBatchPair(
+            input.agent,
+            entry.item.workspace,
+            entry.item.feature,
+            input.signal,
+          )
+          const result = await runs.delegate({
+            agent: input.agent,
+            workspace: ready.workspace,
+            feature: ready.feature,
+            plan: entry.plan,
+            ...signalOption(input.signal),
+          })
+          await markBatchItemStarted(batchId, entry.item.id, result)
+          started.push(`${ready.workspace} ${ready.feature} (grant ${result.grantId})`)
+        } catch (error) {
+          await markBatchItemFailed(batchId, entry.item.id, error)
+          failed.push(`${entry.item.workspace} ${entry.item.feature}: ${errorText(error)}`)
+        }
+      }
+      const after = await batches.read()
+      const current = after.batches[batchId] ?? batch
+      const lines = [`Batch ${batchId}: started ${started.length} item(s).`]
+      if (started.length > 0) lines.push(`Started: ${started.join('; ')}.`)
+      if (failed.length > 0) lines.push(`Failed: ${failed.join('; ')}.`)
+      if (skipped.length > 0) lines.push(`Skipped: ${skipped.join('; ')}.`)
+      return { batch: current, message: lines.join(' ') }
+    },
+
+    async delegate(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const ready = await requireReadyBatchPair(
+        input.agent,
+        input.workspace,
+        input.feature,
+        input.signal,
+      )
+      const batchIdInput = typeof input.batchId === 'string' ? input.batchId.trim() : ''
+      const now = Date.now()
+      const claim = await batches.run(async (state) => {
+        sweepExpiredBatchItems(state, now)
+        await reconcileBatchState(state)
+        if (batchIdInput !== '') {
+          const batch = state.batches[batchIdInput]
+          if (batch === undefined) {
+            throw new BatchAuthorizationError(
+              'batch-not-found',
+              `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
+              { batchId: batchIdInput },
+            )
+          }
+          const item = findBatchItem(batch, ready.workspace, ready.feature)
+          if (item === undefined) {
+            throw new BatchAuthorizationError(
+              'batch-item-not-authorized',
+              `Batch ${batch.id} does not authorize (${ready.workspace}, ${ready.feature}); `
+                + 'the controller opens only items of the authorized batch and never crosses outside it.',
+              { batchId: batch.id, workspace: ready.workspace, feature: ready.feature },
+            )
+          }
+          return { batch, item }
+        }
+        const matches: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
+        for (const batch of Object.values(state.batches)) {
+          const item = findBatchItem(batch, ready.workspace, ready.feature)
+          if (item !== undefined) matches.push({ batch, item })
+        }
+        const pending = matches.filter(match => match.item.status === 'pending')
+        if (pending.length === 1) return pending[0]!
+        if (pending.length > 1) {
+          throw new BatchAuthorizationError(
+            'invalid-request',
+            `(${ready.workspace}, ${ready.feature}) is pending in more than one batch; pass batchId to choose.`,
+            { batches: pending.map(match => match.batch.id) },
+          )
+        }
+        if (matches.length > 0) {
+          throw new BatchAuthorizationError(
+            'batch-item-unavailable',
+            `The authorized item (${ready.workspace}, ${ready.feature}) is not pending `
+              + `(${matches.map(match => match.item.status).join(', ')}); `
+              + 'only a pending item of an authorized batch can be opened.',
+            { statuses: matches.map(match => match.item.status) },
+          )
+        }
+        throw new BatchAuthorizationError(
+          'batch-item-not-authorized',
+          `No authorized batch names (${ready.workspace}, ${ready.feature}). `
+            + 'The controller opens only items a human authorized with /workspace-batch; the Host refuses a delegate outside the batch.',
+          { workspace: ready.workspace, feature: ready.feature },
+        )
+      })
+      if (claim.item.status !== 'pending') {
+        throw new BatchAuthorizationError(
+          'batch-item-unavailable',
+          `Batch ${claim.batch.id} item (${ready.workspace}, ${ready.feature}) is ${claim.item.status}, not pending; `
+            + 'only an unstarted, unexpired, unrevoked authorized item can be opened.',
+          { batchId: claim.batch.id, status: claim.item.status },
+        )
+      }
+      try {
+        const result = await runs.delegate({
+          agent: input.agent,
+          workspace: ready.workspace,
+          feature: ready.feature,
+          plan: input.plan,
+          ...signalOption(input.signal),
+        })
+        await markBatchItemStarted(claim.batch.id, claim.item.id, result)
+        return result
+      } catch (error) {
+        await markBatchItemFailed(claim.batch.id, claim.item.id, error)
+        throw error
+      }
+    },
+  }
+}

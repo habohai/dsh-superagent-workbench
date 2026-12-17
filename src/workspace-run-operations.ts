@@ -78,6 +78,10 @@ import {
   sameTaskPlan,
 } from './orchestrator.js'
 import type { OrchestratorScope } from './orchestrator.js'
+import {
+  isPortfolioControllerSession,
+  portfolioControllerScopes,
+} from './portfolio-controller.js'
 
 /** Pre-authorized bounded repair applied only to the one automatic retry. */
 export interface WorkspaceRunTaskRepair {
@@ -139,6 +143,12 @@ export interface WorkspaceRunDelegateInput {
   feature?: string
   /** The Task Packet plan chosen by the main Session; the Host fixes it for the run. */
   plan: WorkspaceRunTaskPlan[]
+  /**
+   * Explicit Workspace root for the Portfolio Controller's delegate. The
+   * controller is never bound to a Workspace, so it always names the root;
+   * a bound main Session omits it.
+   */
+  workspace?: string
   signal?: AbortSignal
 }
 
@@ -162,6 +172,8 @@ export interface WorkspaceRunDelegateResult {
 export interface WorkspaceRunStatusInput {
   agent: Agent
   feature?: string
+  /** Explicit Workspace root for a Portfolio Controller read (no cwd binding). */
+  workspace?: string
   signal?: AbortSignal
 }
 
@@ -893,9 +905,14 @@ export function createWorkspaceRunOperations(
     return false
   }
 
-  async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
+  async function boundRoot(
+    agent: Agent,
+    signal: AbortSignal | undefined,
+    workspaceRoot?: string,
+  ): Promise<string> {
     const bound = await workspace.requireBoundMain({
       agent,
+      ...(workspaceRoot === undefined ? {} : { workspace: workspaceRoot }),
       ...signalOption(signal),
     })
     return bound.workspace.root
@@ -950,7 +967,8 @@ export function createWorkspaceRunOperations(
         { grantId: grant.id, workspace: grant.workspace },
       )
     }
-    if (record.mainSessionId !== grant.authorizedBy) {
+    if (record.mainSessionId !== grant.authorizedBy
+      && !(await isPortfolioControllerSession(grant.authorizedBy))) {
       throw new WorkspaceRunError(
         'workspace-changed',
         `Run grant ${grant.id} was authorized by Session ${grant.authorizedBy}, but Workspace ${grant.workspace} `
@@ -2469,9 +2487,14 @@ export function createWorkspaceRunOperations(
   }
 
   async function statusInternal(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult> {
-      const root = await boundRoot(input.agent, input.signal)
+      const root = await boundRoot(input.agent, input.signal, input.workspace)
       const feature = await resolveFeature(root, input.feature)
-      const listed = await tasks.list({ agent: input.agent, feature, ...signalOption(input.signal) })
+      const listed = await tasks.list({
+        agent: input.agent,
+        feature,
+        workspace: root,
+        ...signalOption(input.signal),
+      })
       const state = await store.read()
       const record = state.runs[workspaceRunStateKey(root, feature)]
       const taskSummaries: WorkspaceRunTaskSummary[] = listed.tasks.map(task => ({
@@ -2698,6 +2721,48 @@ export function createWorkspaceRunOperations(
     orchestratorScopes.release(sessionId)
   }
 
+  /**
+   * Issue the Portfolio Controller's own grant for one (workspace, feature).
+   * The controller's authority is the durable controller identity, not a
+   * /workspace-run invocation in its Session log: the Host still records the
+   * exact Workspace root on the grant, and the orchestrator validates it
+   * through that root. There is no cwd resolution and no consumed invocation.
+   */
+  async function issueControllerGrant(
+    agent: Agent,
+    root: string,
+    feature: string,
+    orchestrator: string,
+  ): Promise<WorkspaceRunGrantIssueResult> {
+    const sessionId = String(agent.id)
+    const outcome = await grants.run(async (grantState) => (
+      issueRunGrant(grantState, {
+        workspace: root,
+        feature,
+        authorizedBy: sessionId,
+        orchestrator,
+        now: Date.now(),
+      })
+    ))
+    if (!outcome.ok) {
+      throw new WorkspaceRunError(outcome.code, outcome.message, outcome.details)
+    }
+    const grant: RunGrantRecord = outcome.grant
+    return {
+      workspace: root,
+      feature,
+      grantId: grant.id,
+      authorizedBy: grant.authorizedBy,
+      ...(grant.orchestrator === undefined ? {} : { orchestrator: grant.orchestrator }),
+      issuedAt: grant.issuedAt,
+      expiresAt: grant.expiresAt,
+      status: grant.status,
+      message: `Portfolio Controller Session ${sessionId} issued run grant ${grant.id} for Workspace ${root} `
+        + `feature ${feature}${grant.orchestrator === undefined ? '' : ` for orchestrator Session ${grant.orchestrator}`}. `
+        + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state.`,
+    }
+  }
+
   async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
     input.signal?.throwIfAborted()
     const agent = input.agent
@@ -2708,17 +2773,35 @@ export function createWorkspaceRunOperations(
         'An orchestrator Session cannot delegate another orchestrator. Call superagent_run action start with its grantId instead.',
       )
     }
-    const root = await boundRoot(agent, input.signal)
-    const invocationSeq = await latestInvocationSeq(ctx, agent)
-    if (invocationSeq === undefined) {
-      throw new WorkspaceRunError(
-        'explicit-invocation-required',
-        'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
-          + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
-      )
+    const controller = portfolioControllerScopes.has(sessionId)
+    let root: string
+    if (controller) {
+      const requested = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (requested === '') {
+        throw new WorkspaceRunError(
+          'invalid-request',
+          'The Portfolio Controller must name an explicit Workspace root for delegate; it is not bound to a Workspace and has no cwd to resolve from.',
+        )
+      }
+      root = await boundRoot(agent, input.signal, requested)
+    } else {
+      root = await boundRoot(agent, input.signal)
+      const invocationSeq = await latestInvocationSeq(ctx, agent)
+      if (invocationSeq === undefined) {
+        throw new WorkspaceRunError(
+          'explicit-invocation-required',
+          'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
+            + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
+        )
+      }
     }
     const feature = await resolveFeature(root, input.feature)
-    const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+    const listed = await tasks.list({
+      agent,
+      feature,
+      ...(controller ? { workspace: root } : {}),
+      ...signalOption(input.signal),
+    })
     const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
 
     // Depth budget: main Session (0) -> orchestrator (1) -> Worker (2).
@@ -2748,12 +2831,14 @@ export function createWorkspaceRunOperations(
     }
 
     const orchestratorId = String(SessionId(randomUUID()))
-    const issued = await issueGrantInternal({
-      agent,
-      ...(input.feature === undefined ? {} : { feature: input.feature }),
-      orchestrator: orchestratorId,
-      ...signalOption(input.signal),
-    })
+    const issued = controller
+      ? await issueControllerGrant(agent, root, feature, orchestratorId)
+      : await issueGrantInternal({
+        agent,
+        ...(input.feature === undefined ? {} : { feature: input.feature }),
+        orchestrator: orchestratorId,
+        ...signalOption(input.signal),
+      })
     const name = orchestratorSessionName(feature, issued.grantId)
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
     orchestratorScopes.register({
@@ -2761,7 +2846,7 @@ export function createWorkspaceRunOperations(
       workspace: root,
       feature,
       grantId: issued.grantId,
-      authorizedBy: sessionId,
+      authorizedBy: issued.authorizedBy,
       name,
       plan: delegatedPlan,
       startedAt: new Date().toISOString(),
@@ -2900,7 +2985,7 @@ export function createWorkspaceRunOperations(
       expiresAt: issued.expiresAt,
       status: 'delegated',
       message: `Delegated the run for feature ${feature} to orchestrator Session ${orchestratorId} (${name}) `
-        + `under run grant ${issued.grantId}. The main Session is free immediately; the orchestrator runs the same `
+        + `under run grant ${issued.grantId}. The authorizing Session is free immediately; the orchestrator runs the same `
         + 'superagent_run Host loop in its own Session and the grant is revoked when that run reaches a terminal state.',
     }
   }

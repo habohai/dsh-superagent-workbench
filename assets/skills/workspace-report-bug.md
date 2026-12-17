@@ -137,7 +137,8 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    After the fix, the `superagent_review` closeout lists the still-open external
    issues of locally fixed bug tickets; close them only when the human
    explicitly selects them or approves the whole closeable batch, through
-   `superagent_review` action `close_issues`. Without that authorization,
+   `superagent_review` action `close_issues`. Only the main Session may call
+   `close_issues`; the orchestrator is refused. Without that authorization,
    nothing external changes.
 
 ## Embedded diagnosis protocol

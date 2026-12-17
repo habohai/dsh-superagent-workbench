@@ -31,7 +31,8 @@ const RUN_REPAIR_PARAMETERS = {
   },
 } as const
 
-const RUN_PLAN_PARAMETERS = {
+/** Task Packet plan item parameters shared by `superagent_run` and the controller's `superagent_portfolio`. */
+export const RUN_PLAN_PARAMETERS = {
   task: TASK_PACKET_INPUT_PARAMETERS.task,
   goal: TASK_PACKET_INPUT_PARAMETERS.goal,
   acceptance: TASK_PACKET_INPUT_PARAMETERS.acceptance,

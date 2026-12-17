@@ -34,6 +34,7 @@ const WORKSPACE_ACTIONS = [
   'init-claim',
   'init-select',
   'need-you',
+  'controller-session',
 ] as const
 
 type WorkspaceAction = typeof WORKSPACE_ACTIONS[number]
@@ -207,6 +208,8 @@ function actionSummary(
         : t('command.summary.initStatus', { workspace: target })
     case 'need-you':
       return t('command.summary.needYou')
+    case 'controller-session':
+      return t('command.summary.controllerSession')
     default:
       return t('command.summary.fallback')
   }
@@ -258,6 +261,8 @@ function explanationOf(args: ArgsView, t: Translator): string {
       return t('command.detail.initSelect')
     case 'need-you':
       return t('command.detail.needYou')
+    case 'controller-session':
+      return t('command.detail.controllerSession')
     default:
       return t('command.detail.fallback')
   }

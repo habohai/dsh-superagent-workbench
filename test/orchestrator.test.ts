@@ -75,14 +75,17 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
   assert.match(prompt, /grant-1/u)
   assert.match(prompt, /"action": "start"/u)
   assert.match(prompt, /Do not call action "issue"/u)
-  assert.match(prompt, /scheduling authority only/u)
+  assert.match(prompt, /scheduling authority plus this feature's overall review/u)
   assert.match(prompt, /cannot create tickets, change acceptance criteria/u)
+  assert.match(prompt, /superagent_review/u)
+  assert.match(prompt, /findingTasks/u)
+  assert.match(prompt, /close_issues/u)
 })
 
-test('the orchestrator tool whitelist is read-only tools plus the four scheduling families', () => {
+test('the orchestrator tool whitelist is read-only tools plus the scheduling and review families', () => {
   assert.deepEqual(
     [...ORCHESTRATOR_TOOL_ALLOWLIST].sort(),
-    ['glob', 'grep', 'read', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
+    ['glob', 'grep', 'read', 'superagent_review', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
   )
   assert.equal(ORCHESTRATOR_MIN_SUBAGENT_DEPTH, 2)
 })
@@ -97,12 +100,54 @@ test('a registered orchestrator may use scheduling authority but no definition a
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_task', { action: 'list', feature: 'demo' }), undefined)
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_task_packet', { ...plan[0], feature: 'demo' }), undefined)
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_worker', { ...plan[0], feature: 'demo' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_review', { action: 'status', feature: 'demo' }), undefined)
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_review', {
+        action: 'record',
+        feature: 'demo',
+        verdict: 'findings',
+        summary: 'The header is missing its acceptance-criteria test.',
+        findings: ['No test for the header widget.'],
+      }),
+      undefined,
+    )
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_review', { action: 'auxiliary', feature: 'demo' }), undefined)
 
     assert.equal(orchestratorToolDenial(sessionId, 'write', {} )?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'run_code', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_context', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
-    assert.equal(orchestratorToolDenial(sessionId, 'superagent_review', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_workspace', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_review', { action: 'close_issues', feature: 'demo' })?.info?.code,
+      'ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN',
+    )
+    assert.match(
+      orchestratorToolDenial(sessionId, 'superagent_review', { action: 'close_issues', feature: 'demo' })?.reason ?? '',
+      /close_issues|external issue/u,
+    )
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_review', {
+        action: 'record',
+        feature: 'demo',
+        verdict: 'findings',
+        summary: 's',
+        findings: ['f'],
+        findingTasks: [{ title: 'A follow-up Task' }],
+      })?.info?.code,
+      'ORCHESTRATOR_DEFINITION_FORBIDDEN',
+    )
+    assert.match(
+      orchestratorToolDenial(sessionId, 'superagent_review', {
+        action: 'record',
+        feature: 'demo',
+        verdict: 'findings',
+        summary: 's',
+        findings: ['f'],
+        findingTasks: [],
+      })?.reason ?? '',
+      /findingTasks|definition authority/u,
+    )
 
     assert.equal(
       orchestratorToolDenial(sessionId, 'superagent_run', { action: 'issue' })?.info?.code,

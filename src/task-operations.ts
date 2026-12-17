@@ -148,6 +148,12 @@ export interface TaskQueryInput {
   agent: Agent
   feature: string
   signal?: AbortSignal
+  /**
+   * Explicit Workspace root for a Portfolio Controller call: the controller is
+   * never bound to a Workspace and never resolves a root from its cwd. A bound
+   * main Session omits it and keeps the cwd binding.
+   */
+  workspace?: string
 }
 
 /** Result of listing a feature's Tasks. */
@@ -309,7 +315,7 @@ export interface TaskBugReportResult extends TaskMutationResult {
 /** Operations exposed through the task tool and reusable by later tickets. */
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
-  needYou(input: { agent: Agent; signal?: AbortSignal }): Promise<TaskNeedYouResult>
+  needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<TaskNeedYouResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
@@ -952,13 +958,13 @@ export function createTaskOperations(
     return next
   }
 
-  async function binding(input: { agent: Agent; signal?: AbortSignal }): Promise<string> {
+  async function binding(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<string> {
     const result = await workspaceOperations.requireBoundMain(input)
     return result.workspace.root
   }
 
   async function locked<T>(
-    input: { agent: Agent; signal?: AbortSignal },
+    input: { agent: Agent; signal?: AbortSignal; workspace?: string },
     task: (root: string) => Promise<T>,
   ): Promise<T> {
     const root = await binding(input)

@@ -28,6 +28,12 @@ import {
   orchestratorScopes,
   orchestratorToolDenial,
 } from './orchestrator.js'
+import {
+  PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST,
+  portfolioControllerScopes,
+  portfolioControllerToolDenial,
+  refreshPortfolioControllerScopes,
+} from './portfolio-controller.js'
 
 /** Plugin skill ids that must never be available to Workers. */
 export const PLUGIN_SKILL_IDS = [
@@ -219,13 +225,32 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
 
   async function handleAgentCreated(agent: Agent): Promise<void> {
     const agentId = String(agent.id)
+    if (!portfolioControllerScopes.has(agentId)) {
+      // The durable controller identity is persisted in plugin data. Refresh
+      // once per unknown Agent so a controller Session resumed after a Host
+      // restart keeps its exact-Session-id role.
+      await refreshPortfolioControllerScopes().catch((error: unknown) => {
+        ctx.logger.warn('superagent: reading the Portfolio Controller identity failed: %o', error)
+      })
+    }
+    const controller = portfolioControllerScopes.has(agentId)
     const isSubagent = agent.session.header.origin === 'subagent'
     const orchestrator = isSubagent && orchestratorScopes.has(agentId)
     const reviewer = pendingReviewers.get(agentId)
     let policy = reviewer ?? pendingRoots.get(agentId)
-    if (orchestrator) {
+    if (controller) {
+      // The one Portfolio Controller is a normal Session, never a Worker or a
+      // Workspace main Session. Its whitelist is its scheduling/read tool plus
+      // read-only tools; it has no definition authority, so every ticket,
+      // acceptance, Context and permission tool is hidden and guarded.
+      policy = {
+        allowedTools: new Set(PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST),
+        allowedSkills: new Set(),
+      }
+      policies.set(agentId, policy)
+    } else if (orchestrator) {
       // The run orchestrator is a role, never a Worker: its whitelist is the
-      // scheduling tools plus read-only tools, with no skill and no
+      // scheduling/review tools plus read-only tools, with no skill and no
       // definition authority. Membership is by exact Session id, so Workers
       // and auxiliary reviewers keep their stricter policy.
       policy = {
@@ -279,13 +304,17 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   // descendants whose scopes do not inherit their Worker parent's restriction.
   ctx.tools.guard(exec => {
     const agent = exec.agent
-    if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
+    if (agent === undefined) return undefined
+    if (portfolioControllerScopes.has(String(agent.id))) {
+      return portfolioControllerToolDenial(String(agent.id), exec.name, exec.arguments)
+    }
+    if (agent.session.header.origin !== 'subagent') return undefined
     if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
     if (orchestratorScopes.has(String(agent.id))) {
-      // Role-aware whitelist: the orchestrator may use the scheduling tool
-      // families and read-only tools, but every definition-authority tool or
-      // action is refused with an explicit error. Workers never reach this
-      // branch, so they still cannot call any plugin tool.
+      // Role-aware whitelist: the orchestrator may use the scheduling and
+      // review tool families and read-only tools, but every definition-
+      // authority tool or action is refused with an explicit error. Workers
+      // never reach this branch, so they still cannot call any plugin tool.
       return orchestratorToolDenial(String(agent.id), exec.name, exec.arguments)
     }
     const reviewer = reviewerAgents.has(String(agent.id))

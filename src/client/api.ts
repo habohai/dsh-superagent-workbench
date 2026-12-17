@@ -74,6 +74,16 @@ export interface NeedYouResult {
   tasks: NeedYouTaskRow[]
 }
 
+/** The one persistent Portfolio Controller Session, ensured by the panel entry. */
+export interface ControllerSessionResult {
+  sessionId: string
+  name: string
+  created: boolean
+  prompted: boolean
+  workspaceBound: false
+  message: string
+}
+
 /** The four person-stage row kinds the panel distinguishes. */
 export type NeedYouKind = 'review' | 'blocked' | 'failed' | 'needs-decision'
 
@@ -118,6 +128,24 @@ export function readNeedYou(value: unknown): NeedYouResult {
   )
 }
 
+/**
+ * Read the controller-session shape from one command result.
+ * @param value - parsed command result.
+ * @returns the one persistent Portfolio Controller Session identity.
+ */
+export function readControllerSession(value: unknown): ControllerSessionResult {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as { sessionId?: unknown }
+    if (typeof record.sessionId === 'string' && record.sessionId !== '') {
+      return value as ControllerSessionResult
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the Portfolio Controller session operation.',
+    'unexpectedController',
+  )
+}
+
 export interface WorkspaceRequest {
   action:
     | 'list'
@@ -131,6 +159,7 @@ export interface WorkspaceRequest {
     | 'init-claim'
     | 'init-select'
     | 'need-you'
+    | 'controller-session'
   path?: string
   title?: string
   takeover?: boolean
@@ -147,6 +176,7 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedOverview'
   | 'unexpectedStatus'
   | 'unexpectedNeedYou'
+  | 'unexpectedController'
   | 'unexpectedClaim'
   | 'unexpectedSelect'
 

@@ -33,6 +33,7 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import {
   registerWorkspaceGrillWithDocsSkill,
+  registerWorkspaceBatchSkill,
   registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
   registerWorkspaceReportBugSkill,
@@ -54,6 +55,7 @@ import { registerFinalReviewTools } from './final-review-tools.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
+import { BatchStore } from './batch-authorization.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
@@ -62,6 +64,14 @@ import {
   orchestratorScopes,
   withOrchestratorWorkspaceBinding,
 } from './orchestrator.js'
+import {
+  PortfolioControllerStore,
+  createPortfolioControllerOperations,
+  portfolioControllerScopes,
+  refreshPortfolioControllerScopes,
+  withPortfolioControllerWorkspaceBinding,
+} from './portfolio-controller.js'
+import { registerPortfolioControllerTools } from './portfolio-controller-tools.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -175,6 +185,7 @@ export type { TicketExternalReference } from './task-tickets.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+  WORKSPACE_BATCH_SKILL_NAME,
   WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
@@ -294,6 +305,26 @@ export type {
   RunGrantState,
   RunGrantStatus,
 } from './run-grant.js'
+export {
+  BATCH_ITEM_TTL_MS,
+  BATCH_ITEM_STATUSES,
+  BatchAuthorizationError,
+  BatchStore,
+  batchAuthorizationStatePath,
+  createBatchRecord,
+  findBatchItem,
+  revokeUnstartedBatchItems,
+  sweepExpiredBatchItems,
+} from './batch-authorization.js'
+export type {
+  BatchAuthorizationErrorCode,
+  BatchAuthorizationState,
+  BatchItemRecord,
+  BatchItemStatus,
+  BatchRecord,
+  BatchSessionState,
+  CreateBatchInput,
+} from './batch-authorization.js'
 export {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_PLUGIN_TOOLS,
@@ -472,15 +503,21 @@ export function apply(ctx: Context, config: Config): void {
 
   const store = new WorkspaceStore()
   const baseOperations = createWorkspaceOperations(ctx, store)
+  // The Portfolio Controller is a normal Session that is never bound to a
+  // Workspace: its reads and delegation name the explicit Workspace root.
+  const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(baseOperations)
   // A live run orchestrator is a subagent-origin Session, never a bound main
   // Session; its Workspace check resolves through the grant root registered
   // at delegation time. Every other Agent keeps the normal main binding.
-  const operations = withOrchestratorWorkspaceBinding(baseOperations)
+  const operations = withOrchestratorWorkspaceBinding(controllerAwareOperations)
+  portfolioControllerScopes.clear()
+  void refreshPortfolioControllerScopes().catch((error: unknown) => {
+    ctx.logger.warn('superagent: reading the Portfolio Controller identity failed: %o', error)
+  })
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
   const taskOperations = createTaskOperations(ctx, operations)
-  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations)
   registerWorkspaceReadRoute(ctx, operations, initOperations, taskOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
@@ -490,6 +527,7 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceToTicketsSkill(ctx)
   registerWorkspaceImplementSpecSkill(ctx)
   registerWorkspaceReportBugSkill(ctx)
+  registerWorkspaceBatchSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
@@ -543,7 +581,12 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
   const runGrantStore = new RunGrantStore()
+  const batchStore = new BatchStore()
   const runActivity = new WorkspaceRunActivity({
+    // Share the one run store instance so lease writes (acquire / heartbeat /
+    // release) and run loop writes are serialized instead of racing two
+    // read-modify-write tails over the same runs.json.
+    store: runStore,
     isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
@@ -572,6 +615,16 @@ export function apply(ctx: Context, config: Config): void {
     verifyTiming: effective.verify.timing,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
+  const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    runs: workspaceRunOperations,
+    store: new PortfolioControllerStore(),
+    batches: batchStore,
+    runStore,
+  })
+  registerPortfolioControllerTools(ctx, portfolioControllerOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
