@@ -613,3 +613,51 @@ test('a human-confirmed import writes one local bug ticket and is idempotent', a
   }
   assert.deepEqual(importedTickets, [applied.file.split('/').pop()])
 })
+
+test('an issue imported into another feature is reported instead of duplicated', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-import-cross')
+  await writeTicket(workspace, 'other', '01-imported.md', `# 01: Imported elsewhere
+
+**What to build:** Fix the imported issue.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** 无
+**Discovery source:** External Gitee issue gitee:acme/widgets#42.
+**External:** gitee:acme/widgets#42 https://gitee.com/acme/widgets/issues/42
+`)
+
+  const load = async (name) => await import(pathToFileURL(join(host.workspace, 'lib', name)).href)
+  const { WorkspaceStore } = await load('workspace-store.js')
+  const { createWorkspaceOperations } = await load('workspace-operations.js')
+  const { createTaskOperations } = await load('task-operations.js')
+  const { createExternalIssueImportOperations } = await load('external-issue-import-operations.js')
+  const { createGitRunner } = await load('git-runner.js')
+
+  const workspaceOperations = createWorkspaceOperations(ctx, new WorkspaceStore())
+  const taskOperations = createTaskOperations(ctx, workspaceOperations)
+  const importOperations = createExternalIssueImportOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git: createGitRunner({ timeoutMs: 10_000, concurrency: 1 }),
+    resolveToken: async () => {
+      throw new Error('an already imported issue must not resolve a credential')
+    },
+    transport: async () => {
+      throw new Error('an already imported issue must not be fetched')
+    },
+  })
+
+  const result = await importOperations.preview({
+    agent,
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/issues/42',
+  })
+  assert.equal(result.status, 'already-imported')
+  assert.equal(result.existingTicket.id, 'other/01')
+  assert.equal(result.existingTicket.feature, 'other')
+  assert.equal(result.existingTicket.external.number, '42')
+})
