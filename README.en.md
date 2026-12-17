@@ -96,14 +96,20 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD; no fetch/rebase/push.
 - Task Packet five-block validation: task contract, per-repo resources, human-confirmed facts only, permissions and tools, delivery contract; missing resources cause refusal, and scope is not expanded automatically.
 - Workers are spawned through the official subagent `spawn` as non-inherited, with cwd at the task root; tools/skills are restricted by the Task Packet, plugin orchestration tools are disabled for Workers, and `structured_output` is preserved.
-- Report validation: `done` must have verification evidence, non-`done` must state the reason/completed portion; `done` is written back as `review`.
+- Report validation: `done` must have verification evidence, non-`done` must state the reason/completed portion; a write Task's `done` Report must also list at least one commit SHA in the optional `commits` field; `done` is written back as `review`.
 
 ### Integration and cleanup
 
 - Integrates only Tasks whose execution state is `review` and whose latest Report is `done`.
 - Pre-merge checks: the requirement worktree is clean, the task branch/worktree exists, and all changed paths are within the assigned scope.
+- Hard pre-merge gates (all skipped for read-only Tasks):
+  - Run `git rev-list --count <baseline>..<taskBranch>` per repository; 0 commits is refused with the stable code `no-new-commits`, naming the repository, branch, and baseline.
+  - The task worktree's `git status --porcelain --untracked-files=normal` must be empty; otherwise integration is refused with the stable code `dirty-task-worktree`, listing the first few dirty paths, and no merge commit is created.
+  - A write Task's `done` Report must carry at least one commit SHA in `commits`, and every SHA must exist in a task branch history inside its `baseline..taskBranch` range; a missing or unverifiable commit makes the done Report invalid (treated as failed) and it never enters a merge.
 - Uses a non-fast-forward local merge; on conflict, abort and preserve the scene, and set the Task to `blocked`; partial failure across repositories does not roll back already integrated repositories.
+- Post-merge fallback: the requirement branch must actually differ from the baseline; no change yields `verification-failed` and the Task is not marked done.
 - After successful integration, clean up clean task worktrees/branches; dirty worktrees or states `blocked`/`needs-decision`/`failed` are always preserved.
+- A failed pre-merge gate preserves the task worktree, task branch, and scene, and leaves the ticket in `review`.
 - No push, no PR creation, no merge to trunk.
 
 ### `/workspace-run` orchestration

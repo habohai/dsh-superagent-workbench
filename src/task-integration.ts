@@ -245,6 +245,281 @@ export async function preflightTaskRepoMerge(input: TaskRepoPreflightInput): Pro
   }
 }
 
+/** One repository's pre-merge gate facts collected without mutating anything. */
+export interface TaskRepoGateCheck {
+  repo: string
+  taskBranch: string
+  baseline: string
+  taskWorktree?: string
+  taskHead?: string
+  /** Commits between the recorded baseline and the task branch. */
+  newCommits?: number
+  /** Repository-relative paths reported dirty in the task worktree. */
+  dirtyPaths: string[]
+  /** Gate checks that could not be performed (Git failures). */
+  problems: string[]
+}
+
+/** Input for the pre-merge gates of one repository. */
+export interface TaskRepoGateInput {
+  repo: string
+  requirementPath: string
+  taskWorktree?: string
+  taskBranch: string
+  baseline: string
+  runner: GitRunner
+  signal?: AbortSignal
+}
+
+function porcelainPath(line: string): string {
+  const rest = line.length > 3 ? line.slice(3) : line
+  const renamed = rest.indexOf(' -> ')
+  return (renamed === -1 ? rest : rest.slice(renamed + 4)).trim()
+}
+
+/**
+ * Run the two repository-level pre-merge gates: the task branch must carry at
+ * least one commit after the baseline, and the task worktree must be clean.
+ * Nothing is mutated; the caller refuses integration when either gate fails.
+ * @param input - repository identity, task branch, baseline, task worktree, and runner.
+ * @returns the commit count, dirty paths, and any Git failure that prevented a check.
+ */
+export async function checkTaskRepoGates(input: TaskRepoGateInput): Promise<TaskRepoGateCheck> {
+  const { repo, requirementPath, taskWorktree, taskBranch, baseline, runner, signal } = input
+  const problems: string[] = []
+  let taskHead: string | undefined
+  let newCommits: number | undefined
+  const dirtyPaths: string[] = []
+
+  signal?.throwIfAborted()
+  if (baseline === '') {
+    problems.push(`repository ${JSON.stringify(repo)} has no recorded baseline to count commits from`)
+  } else {
+    const head = await tryRun(
+      runner,
+      ['rev-parse', '--verify', '--quiet', `refs/heads/${taskBranch}`],
+      requirementPath,
+      signal,
+    )
+    if (!head.ok) {
+      problems.push(
+        `cannot resolve task branch ${JSON.stringify(taskBranch)} for repository ${JSON.stringify(repo)}: `
+          + `${head.error?.message ?? 'git failed'}`,
+      )
+    } else {
+      taskHead = head.stdout.trim()
+    }
+    const count = await tryRun(
+      runner,
+      ['rev-list', '--count', `${baseline}..${taskBranch}`],
+      requirementPath,
+      signal,
+    )
+    if (!count.ok) {
+      problems.push(
+        `cannot count commits in ${baseline}..${taskBranch} for repository ${JSON.stringify(repo)}: `
+          + `${count.error?.message ?? 'git failed'}`,
+      )
+    } else {
+      const parsed = Number.parseInt(count.stdout.trim(), 10)
+      if (!Number.isFinite(parsed)) {
+        problems.push(
+          `git rev-list --count ${baseline}..${taskBranch} returned ${JSON.stringify(count.stdout.trim())} for repository ${JSON.stringify(repo)}`,
+        )
+      } else {
+        newCommits = parsed
+      }
+    }
+  }
+
+  const worktree = taskWorktree === undefined ? '' : taskWorktree.trim()
+  if (worktree === '') {
+    problems.push(`repository ${JSON.stringify(repo)} has no task worktree path to check for a clean status`)
+  } else {
+    const status = await tryRun(
+      runner,
+      ['status', '--porcelain', '--untracked-files=normal'],
+      worktree,
+      signal,
+    )
+    if (!status.ok) {
+      problems.push(
+        `cannot check task worktree ${JSON.stringify(worktree)} for repository ${JSON.stringify(repo)}: `
+          + `${status.error?.message ?? 'git failed'}`,
+      )
+    } else {
+      for (const line of status.stdout.split('\n')) {
+        if (line.trim() === '') continue
+        dirtyPaths.push(porcelainPath(line))
+      }
+    }
+  }
+
+  return {
+    repo,
+    taskBranch,
+    baseline,
+    ...(worktree === '' ? {} : { taskWorktree: worktree }),
+    ...(taskHead === undefined ? {} : { taskHead }),
+    ...(newCommits === undefined ? {} : { newCommits }),
+    dirtyPaths,
+    problems,
+  }
+}
+
+/** One repository used to verify a done Report's commit SHAs. */
+export interface TaskReportCommitRepo {
+  repo: string
+  requirementPath: string
+  taskBranch: string
+  baseline: string
+}
+
+/** Input for verifying a done Report's commit SHAs against the task branches. */
+export interface TaskReportCommitCheckInput {
+  commits: readonly string[]
+  repos: readonly TaskReportCommitRepo[]
+  runner: GitRunner
+  signal?: AbortSignal
+}
+
+/** Result of verifying a done Report's commit SHAs. */
+export interface TaskReportCommitCheck {
+  ok: boolean
+  /** Full commit SHAs that exist inside a baseline..taskBranch range. */
+  verified: string[]
+  problems: string[]
+}
+
+/**
+ * Verify that a done Report names at least one commit and that every SHA is a
+ * real commit inside a repository's `baseline..taskBranch` range. This is a
+ * read-only check used before any merge; a Report that fails it is treated as
+ * an invalid done Report.
+ * @param input - Report commits, assigned repositories, and Git runner.
+ * @returns verified full SHAs and one problem per missing or out-of-range commit.
+ */
+export async function verifyReportCommits(
+  input: TaskReportCommitCheckInput,
+): Promise<TaskReportCommitCheck> {
+  const { runner, signal } = input
+  const tokens = input.commits
+    .filter((value): value is string => typeof value === 'string')
+    .map(value => value.trim())
+    .filter(value => value !== '')
+  const problems: string[] = []
+  if (tokens.length === 0) {
+    return {
+      ok: false,
+      verified: [],
+      problems: ['the done Report lists no commits in commits'],
+    }
+  }
+
+  const ranges = new Map<string, Set<string>>()
+  for (const repo of input.repos) {
+    const range = await tryRun(
+      runner,
+      ['rev-list', `${repo.baseline}..${repo.taskBranch}`],
+      repo.requirementPath,
+      signal,
+    )
+    if (!range.ok) {
+      problems.push(
+        `cannot list ${repo.baseline}..${repo.taskBranch} for repository ${JSON.stringify(repo.repo)}: `
+          + `${range.error?.message ?? 'git failed'}`,
+      )
+      continue
+    }
+    ranges.set(
+      repo.repo,
+      new Set(range.stdout.split('\n').map(value => value.trim()).filter(value => value !== '')),
+    )
+  }
+  if (problems.length > 0) return { ok: false, verified: [], problems }
+
+  const verified = new Set<string>()
+  for (const token of tokens) {
+    if (!/^[0-9a-f]{4,64}$/iu.test(token)) {
+      problems.push(`commit ${JSON.stringify(token)} is not a commit SHA`)
+      continue
+    }
+    let resolved: string | undefined
+    for (const repo of input.repos) {
+      const commit = await tryRun(
+        runner,
+        ['rev-parse', '--verify', '--quiet', `${token}^{commit}`],
+        repo.requirementPath,
+        signal,
+      )
+      if (commit.ok) {
+        resolved = commit.stdout.trim()
+        break
+      }
+    }
+    if (resolved === undefined) {
+      problems.push(
+        `commit ${JSON.stringify(token)} does not exist in any assigned task branch `
+          + `(${input.repos.map(repo => `${repo.repo}:${repo.taskBranch}`).join(', ')})`,
+      )
+      continue
+    }
+    const inRange = [...ranges.values()].some(range => range.has(resolved))
+    if (!inRange) {
+      problems.push(
+        `commit ${JSON.stringify(token)} (${resolved}) is not inside `
+          + `${input.repos.map(repo => `${repo.repo}:${repo.baseline}..${repo.taskBranch}`).join(', ')}`,
+      )
+      continue
+    }
+    verified.add(resolved)
+  }
+  if (problems.length > 0) {
+    return { ok: false, verified: [...verified], problems }
+  }
+  return { ok: true, verified: [...verified], problems: [] }
+}
+
+/** Result of checking whether a requirement worktree changed after integration. */
+export interface RequirementChangeCheck {
+  changed: boolean
+  changedPaths: string[]
+  error?: string
+}
+
+/**
+ * Compare a recorded baseline with the requirement worktree's current HEAD.
+ * An empty changed-path list means the merge brought nothing into the
+ * requirement branch.
+ * @param runner - Git runner.
+ * @param requirementPath - requirement worktree path.
+ * @param baseline - recorded Task baseline.
+ * @param signal - optional abort signal.
+ * @returns whether any path differs and the changed paths.
+ */
+export async function requirementChangeSinceBaseline(
+  runner: GitRunner,
+  requirementPath: string,
+  baseline: string,
+  signal?: AbortSignal,
+): Promise<RequirementChangeCheck> {
+  const diff = await tryRun(
+    runner,
+    ['diff', '--name-only', '--no-renames', '-z', baseline, 'HEAD'],
+    requirementPath,
+    signal,
+  )
+  if (!diff.ok) {
+    return {
+      changed: false,
+      changedPaths: [],
+      error: diff.error?.message ?? 'git diff failed',
+    }
+  }
+  const changedPaths = diff.stdout.split('\0').filter(path => path !== '')
+  return { changed: changedPaths.length > 0, changedPaths }
+}
+
 /**
  * Merge one task branch into the requirement worktree's current branch with a
  * non-fast-forward merge commit. On conflict the merge is aborted and the

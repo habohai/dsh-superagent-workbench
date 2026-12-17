@@ -96,14 +96,20 @@
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立，不 fetch/rebase/push。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；缺资源拒绝，不自动扩范围。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用，`structured_output` 保留。
-- Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；`done` 回写为 `review`。
+- Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
 
 ### 集成与清理
 
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
+- 合并前硬闸门（只读 Task 全部跳过）：
+  - 每个仓库执行 `git rev-list --count <baseline>..<taskBranch>`，结果为 0 时拒绝并返回稳定标识 `no-new-commits`，消息写明仓库、分支和 baseline；
+  - 任务 worktree 的 `git status --porcelain --untracked-files=normal` 必须为空，否则拒绝并返回稳定标识 `dirty-task-worktree`，列出前若干个脏路径，且不产生合并提交；
+  - 写 Task 的 `done` Report 必须带至少一个 `commits` SHA，且每个 SHA 都存在于某个任务分支历史并落在其 `baseline..taskBranch` 区间内；缺失或不可验证时该 Report 视为无效 done（按 failed 处理），不进入合并。
 - 采用非 fast-forward 本地 merge；冲突中止并保留现场，任务转 `blocked`；多仓库部分失败不回滚已集成仓库。
+- 合并后兜底：需求分支必须相对 baseline 真的发生变化，完全没有变化时返回 `verification-failed`，不写 done。
 - 集成成功后清理干净的任务工作树/分支；脏现场或 `blocked`/`needs-decision`/`failed` 一律保留。
+- 合并前闸门失败保留任务 worktree、任务分支和现场，票停在 `review`。
 - 不 push、不创建 PR、不合并主干。
 
 ### `/workspace-run` 编排
