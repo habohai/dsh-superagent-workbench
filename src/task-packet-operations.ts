@@ -1,12 +1,15 @@
 /**
  * Task Packet validation and build operations for the bound main Session.
  *
- * A Task Packet is a transient dispatch input, not a persisted file. This
+ * A Task Packet is the validated dispatch input. Validation also materializes
+ * (or refreshes) the ticket's persistent context subset under
+ * `.scratch/<feature>/context/<NN>/`, beside the task worktrees, and points
+ * the Packet at those absolute files instead of copying their text. This
  * module validates the five fixed blocks against real Workspace, Task ticket,
  * Task worktree, and Context ledger state and returns the normalized packet
  * plus its Worker-facing markdown. A `Kind: bug` ticket additionally carries
  * the plugin's diagnosis protocol and the regression evidence its done Report
- * must contain. It never creates resources, changes Task execution state,
+ * must contain. It never creates task worktrees, changes Task execution state,
  * starts a Worker, or writes a packet file.
  *
  * T03 owns the context ledger format and parser, T09 owns Task identity and
@@ -16,7 +19,7 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { readFile } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
   CONTEXT_RECORD_ID_PATTERN,
   ContextRecordError,
@@ -29,6 +32,12 @@ import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
+import {
+  TaskContextError,
+  materializeTaskContext,
+  readRepositoryContractTable,
+} from './task-context.js'
+import type { TaskContextFiles } from './task-context.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const TASK_PACKET_REPORT_FIELDS = [
@@ -140,6 +149,8 @@ export type TaskPacketErrorCode =
   | 'invalid-permissions'
   | 'invalid-tools'
   | 'invalid-model-route'
+  | 'context-missing'
+  | 'context-write-failed'
   | 'workspace-changed'
 
 /** Typed Task Packet validation failure. */
@@ -215,6 +226,9 @@ export interface TaskPacketContract {
   nonGoals: string[]
 }
 
+/** Absolute file paths of the ticket context subset a Task Packet references. */
+export type TaskPacketContextFiles = TaskContextFiles
+
 /** One repository resource in a validated Task Packet. */
 export interface TaskPacketRepoResource {
   repo: string
@@ -232,6 +246,8 @@ export interface TaskPacketRepoResource {
 export interface TaskPacketResources {
   readOnly: boolean
   repos: TaskPacketRepoResource[]
+  /** Absolute paths of the persisted per-ticket context subset. */
+  context: TaskPacketContextFiles
 }
 
 /** One confirmed fact resolved from the context ledger. */
@@ -242,6 +258,16 @@ export interface TaskPacketFact {
   origin: 'human-confirmed'
   date: string
   author: string
+}
+
+/**
+ * One cited fact as the Task Packet carries it: the record id plus the
+ * absolute path of the materialized facts file. The record text itself is
+ * only in that file.
+ */
+export interface TaskPacketFactReference {
+  id: string
+  path: string
 }
 
 /** Permissions and tools block of a validated Task Packet. */
@@ -287,7 +313,9 @@ export interface TaskPacketDelivery {
 export interface TaskPacket {
   contract: TaskPacketContract
   resources: TaskPacketResources
-  facts: TaskPacketFact[]
+  /** Absolute context file paths, also reachable through `resources.context`. */
+  context: TaskPacketContextFiles
+  facts: TaskPacketFactReference[]
   permissions: TaskPacketPermissions
   /** Present only for a Kind: bug ticket; ordinary Tasks carry no plan. */
   regression?: TaskPacketRegressionPlan
@@ -301,6 +329,8 @@ export interface TaskPacketResult {
   taskId: string
   readOnly: boolean
   cwd: string
+  /** Absolute paths of the persisted per-ticket context subset. */
+  context: TaskPacketContextFiles
   packet: TaskPacket
   markdown: string
 }
@@ -320,7 +350,12 @@ export interface ParsedTaskPacket {
   title: string
   readOnly: boolean
   cwd: string
-  resources: TaskPacketResources
+  resources: {
+    readOnly: boolean
+    repos: TaskPacketRepoResource[]
+    /** Present when the recovered packet was written with context references. */
+    context?: TaskPacketContextFiles
+  }
 }
 
 const REPORT_RULES = [
@@ -697,6 +732,11 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
     '## Assigned resources',
     `- Mode: ${packet.resources.readOnly ? 'read-only Task' : 'write Task'}`,
     `- Working directory: ${cwd}`,
+    `- Context directory: ${packet.context.directory}`,
+    `- Ticket file: ${packet.context.ticket}`,
+    `- Spec excerpt file: ${packet.context.specExcerpt}`,
+    `- Facts file: ${packet.context.facts}`,
+    `- Contracts file: ${packet.context.contracts}`,
   ]
   if (packet.resources.repos.length === 0) {
     lines.push('- Repositories: (none assigned)')
@@ -723,13 +763,12 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
     if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
   }
   lines.push('', '## Confirmed facts')
+  lines.push(`- Facts file: ${packet.context.facts}`)
   if (packet.facts.length === 0) {
-    lines.push('- (none cited)')
-  }
-  for (const fact of packet.facts) {
-    const text = fact.text.split('\n')
-    lines.push(`- \`${fact.id}\` (${fact.status}, ${fact.origin}, ${fact.date}, ${fact.author}): ${text[0] ?? ''}`)
-    for (const continuation of text.slice(1)) lines.push(`  ${continuation}`)
+    lines.push('- Cited records: (none cited)')
+  } else {
+    lines.push('- Cited records:')
+    for (const fact of packet.facts) lines.push(`  - \`${fact.id}\`: ${fact.path}`)
   }
   if (packet.regression !== undefined) {
     const regression = packet.regression
@@ -808,6 +847,11 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
   const section = lines.slice(headingIndex + 1, end)
   let readOnly: boolean | undefined
   let cwd: string | undefined
+  let contextDirectory: string | undefined
+  let contextTicket: string | undefined
+  let contextSpecExcerpt: string | undefined
+  let contextFacts: string | undefined
+  let contextContracts: string | undefined
   const repos: TaskPacketRepoResource[] = []
   interface DraftRepo extends Partial<TaskPacketRepoResource> {
     repo: string
@@ -856,6 +900,26 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       }
       if (value.startsWith('Working directory:')) {
         cwd = value.slice('Working directory:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Context directory:')) {
+        contextDirectory = value.slice('Context directory:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Ticket file:')) {
+        contextTicket = value.slice('Ticket file:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Spec excerpt file:')) {
+        contextSpecExcerpt = value.slice('Spec excerpt file:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Facts file:')) {
+        contextFacts = value.slice('Facts file:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Contracts file:')) {
+        contextContracts = value.slice('Contracts file:'.length).trim()
         continue
       }
       const repoMatch = /^Repository `([^`]+)`$/u.exec(value)
@@ -921,12 +985,25 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       fail('invalid-resources', `Recovered read-only Task Packet ${taskId} assigns writable paths or modules to ${JSON.stringify(repo.repo)}.`)
     }
   }
+  const context = contextDirectory !== undefined
+    && contextTicket !== undefined
+    && contextSpecExcerpt !== undefined
+    && contextFacts !== undefined
+    && contextContracts !== undefined
+    ? {
+      directory: contextDirectory,
+      ticket: contextTicket,
+      specExcerpt: contextSpecExcerpt,
+      facts: contextFacts,
+      contracts: contextContracts,
+    }
+    : undefined
   return {
     taskId,
     title,
     readOnly,
     cwd,
-    resources: { readOnly, repos },
+    resources: { readOnly, repos, ...(context === undefined ? {} : { context }) },
   }
 }
 
@@ -1069,8 +1146,12 @@ export function createTaskPacketOperations(deps: {
       }
 
       const layout = await inspectWorkspaceLayout(root)
+      const listed = new Set(layout.repos.filter(candidate => candidate.listed).map(candidate => candidate.slot))
+      for (const row of (await readRepositoryContractTable(root)).rows) listed.add(row.repo)
       for (const resource of resources) {
-        const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+        const repo = layout.repos.find(
+          candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
+        )
         if (repo === undefined) {
           fail(
             'resource-missing',
@@ -1094,7 +1175,9 @@ export function createTaskPacketOperations(deps: {
       const resolvedRepos: TaskPacketRepoResource[] = []
       if (readOnly) {
         for (const resource of resources) {
-          const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+          const repo = layout.repos.find(
+            candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
+          )
           resolvedRepos.push({
             repo: resource.repo,
             requirementWorktree: repo?.path ?? '',
@@ -1156,6 +1239,31 @@ export function createTaskPacketOperations(deps: {
         facts.push(await resolveFact(root, fact))
       }
 
+      // The context subset is a persisted, per-ticket set of files next to the
+      // task worktrees. Refreshing it on every validated packet keeps the
+      // files current without appending duplicates; the Task Packet carries
+      // only absolute references to them.
+      let contextFiles: TaskContextFiles
+      try {
+        const ticketContent = await readFile(join(root, read.task.file), 'utf8')
+        contextFiles = await materializeTaskContext({
+          workspaceRoot: root,
+          feature: read.feature,
+          taskId: read.task.id,
+          ticketNumber: read.task.number,
+          ticketContent,
+          facts,
+          repos: resolvedRepos.map(repo => repo.repo),
+        })
+      } catch (error) {
+        if (error instanceof TaskContextError) fail(error.code, error.message, error.details)
+        throw error
+      }
+      const factReferences: TaskPacketFactReference[] = facts.map(fact => ({
+        id: fact.id,
+        path: contextFiles.facts,
+      }))
+
       // A Kind: bug ticket carries the plugin's diagnosis protocol and the
       // explicit regression evidence its done Report must contain. Ordinary
       // Tasks keep the exact packet shape and delivery rules they had before.
@@ -1171,8 +1279,10 @@ export function createTaskPacketOperations(deps: {
         resources: {
           readOnly,
           repos: resolvedRepos,
+          context: contextFiles,
         },
-        facts,
+        context: contextFiles,
+        facts: factReferences,
         permissions,
         ...(regression === undefined ? {} : { regression }),
         delivery: deliveryContract(regression !== undefined),
@@ -1183,6 +1293,7 @@ export function createTaskPacketOperations(deps: {
         taskId: read.task.id,
         readOnly,
         cwd,
+        context: contextFiles,
         packet,
         markdown: renderTaskPacketMarkdown(packet, cwd),
       }

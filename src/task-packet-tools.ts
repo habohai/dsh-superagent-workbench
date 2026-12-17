@@ -135,12 +135,25 @@ const RESOURCE_OUTPUT_SCHEMA = {
   },
 } as const
 
+const CONTEXT_FILES_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    directory: { type: 'string', required: true },
+    ticket: { type: 'string', required: true },
+    specExcerpt: { type: 'string', required: true },
+    facts: { type: 'string', required: true },
+    contracts: { type: 'string', required: true },
+  },
+} as const
+
 const RESOURCES_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     readOnly: { type: 'boolean', required: true },
     repos: { type: 'array', required: true, items: RESOURCE_OUTPUT_SCHEMA },
+    context: { ...CONTEXT_FILES_OUTPUT_SCHEMA, required: true },
   },
 } as const
 
@@ -149,11 +162,7 @@ const FACT_OUTPUT_SCHEMA = {
   additionalProperties: false,
   properties: {
     id: { type: 'string', required: true },
-    text: { type: 'string', required: true },
-    status: { type: 'string', required: true },
-    origin: { type: 'string', required: true },
-    date: { type: 'string', required: true },
-    author: { type: 'string', required: true },
+    path: { type: 'string', required: true },
   },
 } as const
 
@@ -226,6 +235,7 @@ const PACKET_OUTPUT_SCHEMA = {
   properties: {
     contract: { ...CONTRACT_OUTPUT_SCHEMA, required: true },
     resources: { ...RESOURCES_OUTPUT_SCHEMA, required: true },
+    context: { ...CONTEXT_FILES_OUTPUT_SCHEMA, required: true },
     facts: { type: 'array', required: true, items: FACT_OUTPUT_SCHEMA },
     permissions: { ...PERMISSIONS_OUTPUT_SCHEMA, required: true },
     regression: REGRESSION_OUTPUT_SCHEMA,
@@ -243,6 +253,7 @@ const TASK_PACKET_RESULT_SCHEMA = {
     taskId: { type: 'string', required: true },
     readOnly: { type: 'boolean', required: true },
     cwd: { type: 'string', required: true },
+    context: { ...CONTEXT_FILES_OUTPUT_SCHEMA, required: true },
     packet: { ...PACKET_OUTPUT_SCHEMA, required: true },
     markdown: { type: 'string', required: true },
   },
@@ -336,7 +347,7 @@ export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOper
       const mode = result.readOnly ? 'read-only Task' : 'write Task'
       return {
         ...result,
-        message: `Validated Task Packet for ${result.taskId} (${mode}, cwd ${result.cwd}) with five blocks; no Worker was started.`,
+        message: `Validated Task Packet for ${result.taskId} (${mode}, cwd ${result.cwd}) with five blocks and the context subset at ${result.context.directory}; no Worker was started.`,
       }
     },
   }))

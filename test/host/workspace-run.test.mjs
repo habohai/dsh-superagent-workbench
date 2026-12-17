@@ -1077,7 +1077,14 @@ test('a bounded repair adds the missing confirmed fact to the retried Task Packe
   assert.equal(packets[0].text.includes(factStatement), false)
   assert.equal(packets[1].attempt, 2)
   assert.ok(packets[1].text.includes(factId), 'the retried Task Packet contains the added confirmed fact')
-  assert.ok(packets[1].text.includes(factStatement), 'the retried Task Packet contains the confirmed fact statement')
+  assert.equal(packets[1].text.includes(factStatement), false, 'the Task Packet references facts.md instead of copying the fact statement')
+  const repairedFacts = await readFile(
+    join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md'),
+    'utf8',
+  )
+  assert.ok(repairedFacts.includes(factStatement), 'the repaired context subset carries the confirmed fact statement')
+  assert.ok(packets[1].text.includes(join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md')),
+    'the retried Task Packet points at the facts file')
   for (const heading of ['Task contract', 'Assigned resources', 'Permissions and tools', 'Delivery contract']) {
     assert.equal(
       markdownSection(packets[1].text, heading),

@@ -8,8 +8,10 @@
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { basename } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
+import { parseRepositoryContractTable } from './task-context.js'
 import type { TaskOperations } from './task-operations.js'
 import {
   TaskWorktreeError,
@@ -24,6 +26,29 @@ import type { TaskWorktreeInspection, TaskWorktreeState } from './task-worktrees
 export type { TaskWorktreeRepoState } from './task-worktrees.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
+
+type WorkspaceLayout = Awaited<ReturnType<typeof inspectWorkspaceLayout>>
+
+/**
+ * Repository slots listed in WORKSPACE.md. The layout parser owns the legacy
+ * four-column table; an extended table with a type/contract column is also
+ * accepted here through the tolerant repository-table parser so the contract
+ * column can be used before repository onboarding lands.
+ */
+async function listedSlots(root: string, layout: WorkspaceLayout): Promise<Set<string>> {
+  const slots = new Set(layout.repos.filter(repo => repo.listed).map(repo => repo.slot))
+  try {
+    const content = await readFile(join(root, 'WORKSPACE.md'), 'utf8')
+    for (const row of parseRepositoryContractTable(content).rows) slots.add(row.repo)
+  } catch (error) {
+    const missing = error !== null
+      && typeof error === 'object'
+      && 'code' in error
+      && (error as { code?: unknown }).code === 'ENOENT'
+    if (!missing) throw error
+  }
+  return slots
+}
 
 /** Input common to Task worktree operations. */
 export interface TaskWorktreeQueryInput {
@@ -113,10 +138,18 @@ function normalizeRepos(input: unknown): string[] {
 
 async function resolveRepos(root: string, requested: string[]): Promise<ResolvedRepo[]> {
   const layout = await inspectWorkspaceLayout(root)
+  const listed = await listedSlots(root, layout)
   const resolved: ResolvedRepo[] = []
   for (const name of requested) {
-    const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === name)
+    const repo = layout.repos.find(candidate => candidate.slot === name && (candidate.listed || listed.has(name)))
     if (repo === undefined) {
+      if (listed.has(name)) {
+        throw new TaskWorktreeError(
+          'requirement-worktree-missing',
+          `Requirement worktree for repository ${name} is missing or is not a Git worktree at ${join(root, name)}.`,
+          { repo: name, path: join(root, name) },
+        )
+      }
       throw new TaskWorktreeError(
         'repo-not-in-table',
         `Repository ${JSON.stringify(name)} is not listed in the Workspace repository table (WORKSPACE.md).`,
@@ -246,9 +279,10 @@ export function createTaskWorktreeOperations(deps: {
         const branch = taskBranchName(feature, stem)
         const taskRoot = taskRootPath(root, feature, stem)
         const layout = await inspectWorkspaceLayout(root)
-        const tableSlots = layout.repos.filter(repo => repo.listed).map(repo => repo.slot)
+        const listed = await listedSlots(root, layout)
+        const tableSlots = [...listed]
         const repos: ResolvedRepo[] = layout.repos
-          .filter(repo => repo.listed && repo.isWorktree)
+          .filter(repo => (repo.listed || listed.has(repo.slot)) && repo.isWorktree)
           .map(repo => ({ repo: repo.slot, requirementPath: repo.path }))
         await validateTaskBranch(git, root, branch, input.signal)
         const state = await cleanupTaskWorktrees({
