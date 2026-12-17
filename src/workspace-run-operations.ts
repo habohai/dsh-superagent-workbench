@@ -61,6 +61,7 @@ import {
   orchestratorPrompt,
   orchestratorScopes,
   orchestratorSessionName,
+  readOrchestratorFailures,
   recordOrchestratorFailure,
   sameTaskPlan,
 } from './orchestrator.js'
@@ -645,7 +646,7 @@ export function createWorkspaceRunOperations(
     verifyTiming?: VerificationTiming
   },
 ): WorkspaceRunOperations {
-  const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
+  const { workspace, tasks, taskPackets, workers, integration, context } = deps
   const verifyTiming: VerificationTiming = deps.verifyTiming ?? 'each'
   const store = deps.store ?? new WorkspaceRunStore()
   const grants = deps.grants ?? new RunGrantStore()
@@ -1109,7 +1110,7 @@ export function createWorkspaceRunOperations(
           let reservedWorker: string | undefined
           try {
             if (plan.readOnly !== true) {
-              await worktrees.create({
+              await integration.createWorktree({
                 agent,
                 feature,
                 task: taskId,
@@ -2166,15 +2167,23 @@ export function createWorkspaceRunOperations(
             at: new Date().toISOString(),
           })
         } else if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
-          await recordOrchestratorFailure({
-            workspace: root,
-            feature,
-            kind: 'run-start-failed',
-            message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
-            grantId: issued.grantId,
-            orchestrator: orchestratorId,
-            at: new Date().toISOString(),
-          })
+          // A failed `start` may already have recorded the specific reason (for
+          // example the Workspace check refusal) for this same orchestrator.
+          // Never replace that actionable message with this generic one.
+          const existing = (await readOrchestratorFailures(root)).find(row => (
+            row.feature === feature && row.orchestrator === orchestratorId && row.kind === 'run-start-failed'
+          ))
+          if (existing === undefined) {
+            await recordOrchestratorFailure({
+              workspace: root,
+              feature,
+              kind: 'run-start-failed',
+              message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
+              grantId: issued.grantId,
+              orchestrator: orchestratorId,
+              at: new Date().toISOString(),
+            })
+          }
         }
       } catch (error) {
         ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)

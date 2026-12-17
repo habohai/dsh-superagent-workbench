@@ -859,7 +859,7 @@ export function registerTaskTools(
       }
       if (action === 'create_worktree') {
         if (args.task === undefined) throw new Error('task is required for create_worktree.')
-        const result = await worktrees.create({
+        const result = await integration.createWorktree({
           agent,
           feature,
           task: args.task,

@@ -104,6 +104,7 @@
 
 ### 集成与清理
 
+- **Workspace 串行集成队列**：建 task worktree、集成 merge、集成后验证（含验证重跑与 closeout）都先提交到每 Workspace 一条的持久队列（`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`）；Host 后台消费者每 Workspace 一个、一次只消化一个请求，不创建也不占用模型 Session。请求记录 `id`、`workspace`、`feature`、`task`、`submitter`、`status`（`queued` / `running` / `done` / `blocked` / `failed`）、`attempts`、`result`，写入沿用串行读改写 + 临时文件 + rename。它是队列而不是锁：同一 `(kind, feature, task, repos, closeout)` 的重复提交加入现有请求（已完成的 `integrate` 结果直接复用，不会二次 merge）；一个请求失败/冲突记录可读原因并继续处理后面的请求；重启时把上次遗留的 `running` 请求重新排队。本版 run loop 提交后仍同步等队列结果（异步唤醒留给后续）。
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
 - 合并前硬闸门（只读 Task 全部跳过）：

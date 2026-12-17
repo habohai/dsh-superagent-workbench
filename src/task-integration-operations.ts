@@ -17,8 +17,15 @@
  * integrated/not-integrated repositories, and preserves the scene. Success
  * marks the Task `done`, verifies the merged result, and cleans clean task
  * worktrees/task branches through T10. Nothing is pushed or opened as a PR.
+ *
+ * Every integration, verification, and task-worktree creation request goes
+ * through the per-Workspace serial integration queue (`integration-queue.ts`)
+ * and (in this version) waits for the Host background consumer's result. The
+ * consumer runs no model Session; it resolves the Workspace through an internal
+ * principal and calls these same Task / worktree / integration operations.
  */
 
+import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-query'
@@ -26,7 +33,7 @@ import type { ExecutionEntry } from './task-tickets.js'
 import type { ExecutionState } from './task-tickets.js'
 import { isBugKind } from './task-tickets.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
-import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import type { TaskWorktreeCreateInput, TaskWorktreeOperations, TaskWorktreeResult } from './task-worktree-operations.js'
 import { ticketStem } from './task-worktree-operations.js'
 import { taskBranchName, taskRootPath } from './task-worktrees.js'
 import type { TaskWorktreeRepoState } from './task-worktrees.js'
@@ -45,6 +52,9 @@ import type {
   TaskReportCommitCheck,
 } from './task-integration.js'
 import type { GitRunner } from './git-runner.js'
+import { IntegrationQueue } from './integration-queue.js'
+import type { IntegrationQueueRequest, IntegrationQueueRequestKind } from './integration-queue.js'
+import { orchestratorScopes } from './orchestrator.js'
 import type { VerificationConfig } from './config.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -171,13 +181,21 @@ export interface TaskVerificationResult {
 
 /** Operations exposed through the Task tool and reusable by later tickets. */
 export interface TaskIntegrationOperations {
+  /** Enqueue the Task integration request on the per-Workspace serial queue and wait for its result. */
   integrate(input: TaskIntegrationInput): Promise<TaskIntegrationResult>
   /**
    * Re-run the post-integration verification for a Task whose earlier
    * verification failed (without re-dispatching its Worker), or run the
-   * configured closeout verification for an already integrated Task.
+   * configured closeout verification for an already integrated Task. It is
+   * queued on the same per-Workspace serial integration queue and awaited.
    */
   verify(input: TaskVerificationInput): Promise<TaskVerificationResult>
+  /**
+   * Enqueue Task-worktree creation on the same per-Workspace serial integration
+   * queue and wait for its result. This is the first of the three queued stages
+   * (create task worktree -> integration merge -> post-integration verification).
+   */
+  createWorktree(input: TaskWorktreeCreateInput): Promise<TaskWorktreeResult>
 }
 
 /** Whether the latest execution entry is a post-integration verification failure. */
@@ -258,39 +276,8 @@ export function createTaskIntegrationOperations(
     verify?: VerificationConfig
   },
 ): TaskIntegrationOperations {
-  const { workspace, tasks, worktrees, git } = deps
+  const { tasks, worktrees, git } = deps
   const verifyConfig: VerificationConfig = deps.verify ?? { timing: 'each', repos: {} }
-  const queues = new Map<string, Promise<void>>()
-
-  function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
-    const previous = queues.get(root) ?? Promise.resolve()
-    const next = previous.then(task, task)
-    queues.set(root, next.then(() => undefined, () => undefined))
-    return next
-  }
-
-  async function locked<T>(
-    input: { agent: Agent; signal?: AbortSignal },
-    task: (root: string) => Promise<T>,
-  ): Promise<T> {
-    const root = (await workspace.requireBoundMain({
-      agent: input.agent,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })).workspace.root
-    return await runExclusive(root, async () => {
-      const current = (await workspace.requireBoundMain({
-        agent: input.agent,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })).workspace.root
-      if (current !== root) {
-        throw new TaskIntegrationError(
-          'workspace-changed',
-          `The Session's bound Workspace changed from ${root} to ${current} while the operation was waiting.`,
-        )
-      }
-      return await task(root)
-    })
-  }
 
   async function recordOutcome(
     agent: Agent,
@@ -554,668 +541,866 @@ export function createTaskIntegrationOperations(
     }
   }
 
-  return {
-    async integrate(input) {
-      return await locked(input, async (root) => {
-        const read = await tasks.read({
+  async function integrateInternal(input: {
+    root: string
+    agent: Agent
+    feature: string
+    task: string
+    signal?: AbortSignal
+  }): Promise<TaskIntegrationResult> {
+    const root = input.root
+    const read = await tasks.read({
+      agent: input.agent,
+      feature: input.feature,
+      task: input.task,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (read.workspace !== root) {
+      throw new TaskIntegrationError(
+        'workspace-changed',
+        `The Session's bound Workspace changed from ${root} to ${read.workspace} while reading the Task.`,
+      )
+    }
+    const feature = read.feature
+    const task = read.task
+    if (task.execution !== 'review') {
+      if (isVerificationBlockedTask(task)) {
+        // A Task blocked only by the post-integration verification gate can
+        // re-run that verification after the next authorization. Nothing is
+        // merged again and no Worker is dispatched.
+        const verified = await verifyTaskInternal({
+          root,
           agent: input.agent,
-          feature: input.feature,
-          task: input.task,
+          feature,
+          task,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         })
-        if (read.workspace !== root) {
-          throw new TaskIntegrationError(
-            'workspace-changed',
-            `The Session's bound Workspace changed from ${root} to ${read.workspace} while reading the Task.`,
-          )
+        const retriedRepos: TaskIntegrationRepoResult[] = verified.repos.map(repo => ({
+          repo: repo.repo,
+          requirementPath: repo.requirementPath,
+          status: 'integrated' as const,
+          verification: repo,
+          ...(repo.status === 'passed' || repo.status === 'skipped' ? {} : { reason: repo.summary }),
+        }))
+        return {
+          workspace: root,
+          feature,
+          taskId: task.id,
+          outcome: verified.outcome === 'failed' ? 'blocked' : 'integrated',
+          execution: verified.task.execution as ExecutionState,
+          integratedRepos: retriedRepos.map(repo => repo.repo),
+          notIntegratedRepos: [],
+          repos: retriedRepos,
+          ...(verified.cleanup === undefined ? {} : { cleanup: verified.cleanup }),
+          verification: {
+            outcome: verified.outcome,
+            repos: verified.repos,
+            verification: verified.verification,
+            unresolved: verified.unresolved,
+            message: verified.message,
+          },
+          ...(verified.recordExecution === undefined ? {} : { recordExecution: verified.recordExecution }),
+          message: verified.message,
+          task: verified.task,
         }
-        const feature = read.feature
-        const task = read.task
-        if (task.execution !== 'review') {
-          if (isVerificationBlockedTask(task)) {
-            // A Task blocked only by the post-integration verification gate can
-            // re-run that verification after the next authorization. Nothing is
-            // merged again and no Worker is dispatched.
-            const verified = await verifyTaskInternal({
-              root,
-              agent: input.agent,
-              feature,
-              task,
-              ...(input.signal === undefined ? {} : { signal: input.signal }),
-            })
-            const retriedRepos: TaskIntegrationRepoResult[] = verified.repos.map(repo => ({
-              repo: repo.repo,
-              requirementPath: repo.requirementPath,
-              status: 'integrated' as const,
-              verification: repo,
-              ...(repo.status === 'passed' || repo.status === 'skipped' ? {} : { reason: repo.summary }),
-            }))
-            return {
-              workspace: root,
-              feature,
-              taskId: task.id,
-              outcome: verified.outcome === 'failed' ? 'blocked' : 'integrated',
-              execution: verified.task.execution as ExecutionState,
-              integratedRepos: retriedRepos.map(repo => repo.repo),
-              notIntegratedRepos: [],
-              repos: retriedRepos,
-              ...(verified.cleanup === undefined ? {} : { cleanup: verified.cleanup }),
-              verification: {
-                outcome: verified.outcome,
-                repos: verified.repos,
-                verification: verified.verification,
-                unresolved: verified.unresolved,
-                message: verified.message,
-              },
-              ...(verified.recordExecution === undefined ? {} : { recordExecution: verified.recordExecution }),
-              message: verified.message,
-              task: verified.task,
-            }
-          }
-          throw new TaskIntegrationError(
-            'task-not-review',
-            `Task ${task.id} execution is ${task.execution}; only a review Task with a done Worker Report and verification evidence can be integrated.`,
-            { task: task.id, execution: task.execution },
-          )
+      }
+      throw new TaskIntegrationError(
+        'task-not-review',
+        `Task ${task.id} execution is ${task.execution}; only a review Task with a done Worker Report and verification evidence can be integrated.`,
+        { task: task.id, execution: task.execution },
+      )
+    }
+    const entry = latestWorkerReportEntry(task.executionEntries)
+    if (entry === undefined) {
+      throw new TaskIntegrationError(
+        'invalid-worker-report',
+        `Task ${task.id} is in review but has no Worker Report execution entry to integrate.`,
+        { task: task.id },
+      )
+    }
+    if (entry.status !== 'done') {
+      throw new TaskIntegrationError(
+        'invalid-worker-report',
+        `Task ${task.id}'s latest Worker Report status is ${entry.status}; only a done Worker Report with verification evidence can be integrated.`,
+        { task: task.id, status: entry.status },
+      )
+    }
+    const session = workerSessionId(entry)
+    if (session.id === undefined) {
+      throw new TaskIntegrationError(
+        'invalid-worker-report',
+        session.problem ?? `Task ${task.id} has no Worker Session to verify its Report.`,
+        { task: task.id },
+      )
+    }
+    let evidence
+    try {
+      evidence = await readWorkerSessionEvidence(ctx.sessionQuery, session.id, task.id)
+    } catch (error) {
+      if (error instanceof TaskPacketError) {
+        throw new TaskIntegrationError('invalid-task-packet', error.message, { ...error.details, task: task.id })
+      }
+      if (error instanceof WorkerSessionRecordError) {
+        throw new TaskIntegrationError('invalid-worker-report', error.message, { ...error.details, task: task.id })
+      }
+      throw error
+    }
+    if (evidence.report.status !== 'done' || evidence.report.verification.length === 0) {
+      throw new TaskIntegrationError(
+        'invalid-worker-report',
+        `Worker Session ${JSON.stringify(session.id)} does not contain a done Report with verification evidence; Task ${task.id} does not enter merge.`,
+        { task: task.id, worker: session.id },
+      )
+    }
+    const packet = evidence.packet
+    if (packet.taskId !== task.id) {
+      throw new TaskIntegrationError(
+        'invalid-task-packet',
+        `The recovered Task Packet names ${packet.taskId}, not ${task.id}.`,
+      )
+    }
+    // A bug fix Task only reaches done with the regression evidence the
+    // packet required. The check runs before any merge or ticket write, so
+    // a refusal preserves the task worktree, branch, and ticket scene.
+    if (isBugKind(task.kind)) {
+      const missing = missingRegressionEvidence(evidence.report.verification)
+      if (missing.length > 0) {
+        throw new TaskIntegrationError(
+          'missing-regression-evidence',
+          `Bug fix Task ${task.id} cannot reach done without regression evidence in its done Report. `
+            + `Missing: ${missing.join('; ')}. `
+            + 'No merge or cleanup happened; the task worktree, task branch, and ticket are preserved.',
+          { task: task.id, missing, worker: session.id },
+        )
+      }
+    }
+    const stem = ticketStem(task.file, feature)
+    const taskRoot = taskRootPath(root, feature, stem)
+    const branchName = taskBranchName(feature, stem)
+    const repoResults: TaskIntegrationRepoResult[] = packet.resources.repos.map((resource) => ({
+      repo: resource.repo,
+      requirementPath: resource.requirementWorktree,
+      ...(resource.taskWorktree === undefined ? {} : { taskWorktree: resource.taskWorktree }),
+      ...(resource.branch === undefined ? {} : { taskBranch: resource.branch }),
+      ...(resource.baseline === undefined ? {} : { baseline: resource.baseline }),
+      status: packet.readOnly ? 'not-applicable' : 'not-integrated',
+      ...(packet.readOnly ? { reason: 'read-only Task has no task branch to merge' } : {}),
+    }))
+
+    const blocked = async (
+      reason: string,
+      unresolved: string[] = [],
+      extras: {
+        verification?: string[]
+        reference?: string
+        continuation?: string
+        gate?: VerificationGateResult
+      } = {},
+    ): Promise<TaskIntegrationResult> => {
+      const artifacts = repoResults.map(repoArtifact)
+      const recorded = await recordOutcome(
+        input.agent,
+        feature,
+        task.id,
+        'blocked',
+        {
+          summary: `Integration stopped for Task ${task.id}: ${reason}`,
+          reference: extras.reference ?? `integration:${task.id}`,
+          artifacts,
+          ...(extras.verification === undefined ? {} : { verification: extras.verification }),
+          unresolved: [reason, ...unresolved],
+          continuation: extras.continuation
+            ?? 'Task blocked; task worktrees and branches are preserved for the next follow-up.',
+        },
+        input.signal,
+      )
+      return {
+        workspace: root,
+        feature,
+        taskId: task.id,
+        outcome: 'blocked',
+        execution: recorded.task.execution as ExecutionState,
+        integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
+        notIntegratedRepos: repoResults
+          .filter(repo => repo.status === 'not-integrated')
+          .map(repo => repo.repo),
+        repos: repoResults,
+        ...(extras.gate === undefined ? {} : { verification: extras.gate }),
+        ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
+        message: `Task ${task.id} integration stopped and the Task is blocked: ${reason}. `
+          + 'Integrated repositories are not rolled back; task worktrees and branches are preserved.',
+        task: recorded.task,
+      }
+    }
+
+    const succeeded = async (
+      verification: string[],
+      summary: string,
+      artifacts: string[],
+      gate?: VerificationGateResult,
+    ): Promise<TaskIntegrationResult> => {
+      const recorded = await recordOutcome(
+        input.agent,
+        feature,
+        task.id,
+        'done',
+        {
+          summary,
+          reference: `integration:${task.id}`,
+          artifacts,
+          verification,
+          unresolved: [],
+          continuation: 'Task integrated and verified; clean task worktrees and task branches were cleaned up.',
+        },
+        input.signal,
+      )
+      let cleanup: TaskIntegrationCleanupResult
+      try {
+        const cleaned = await worktrees.cleanup({
+          agent: input.agent,
+          feature,
+          task: task.id,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        cleanup = {
+          changed: cleaned.changed,
+          taskRoot: cleaned.taskRoot,
+          branch: cleaned.branch,
+          repos: cleaned.repos,
         }
-        const entry = latestWorkerReportEntry(task.executionEntries)
-        if (entry === undefined) {
-          throw new TaskIntegrationError(
-            'invalid-worker-report',
-            `Task ${task.id} is in review but has no Worker Report execution entry to integrate.`,
-            { task: task.id },
-          )
+      } catch (error) {
+        cleanup = {
+          changed: false,
+          taskRoot,
+          branch: branchName,
+          error: errorText(error),
         }
-        if (entry.status !== 'done') {
-          throw new TaskIntegrationError(
-            'invalid-worker-report',
-            `Task ${task.id}'s latest Worker Report status is ${entry.status}; only a done Worker Report with verification evidence can be integrated.`,
-            { task: task.id, status: entry.status },
-          )
+      }
+      const cleanupText = cleanup.error === undefined
+        ? (cleanup.changed === true ? 'Task worktrees and task branches were cleaned up.' : 'No task worktree or branch needed cleanup.')
+        : `Cleanup did not remove the scene: ${cleanup.error}`
+      return {
+        workspace: root,
+        feature,
+        taskId: task.id,
+        outcome: 'integrated',
+        execution: recorded.task.execution as ExecutionState,
+        integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
+        notIntegratedRepos: [],
+        repos: repoResults,
+        cleanup,
+        ...(gate === undefined ? {} : { verification: gate }),
+        ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
+        message: `Task ${task.id} integrated and verified (execution ${recorded.task.execution}). ${cleanupText}`,
+        task: recorded.task,
+      }
+    }
+
+    if (packet.readOnly) {
+      const problems: string[] = []
+      if (packet.cwd !== root) {
+        problems.push(`the recovered read-only Task Packet working directory ${JSON.stringify(packet.cwd)} is not the Workspace root ${JSON.stringify(root)}`)
+      }
+      const layout = await inspectWorkspaceLayout(root)
+      for (const resource of packet.resources.repos) {
+        const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+        if (repo === undefined) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} is not listed in the Workspace repository table`)
+        } else if (!repo.isWorktree) {
+          problems.push(`requirement worktree for repository ${JSON.stringify(resource.repo)} is missing`)
+        } else if (repo.path !== resource.requirementWorktree) {
+          problems.push(`requirement worktree for repository ${JSON.stringify(resource.repo)} is ${repo.path}, not ${resource.requirementWorktree}`)
         }
-        const session = workerSessionId(entry)
-        if (session.id === undefined) {
-          throw new TaskIntegrationError(
-            'invalid-worker-report',
-            session.problem ?? `Task ${task.id} has no Worker Session to verify its Report.`,
-            { task: task.id },
-          )
+      }
+      if (problems.length > 0) {
+        for (const result of repoResults) result.reason = problems.join('; ')
+        return await blocked(problems.join('; '))
+      }
+      return await succeeded(
+        evidence.report.verification.map(item => `Worker Report verification: ${item}`),
+        `Integration verified read-only Task ${task.id}; no repository merge was needed.`,
+        repoResults.map(repoArtifact),
+      )
+    }
+
+    const problems: string[] = []
+    let inspection
+    try {
+      inspection = await worktrees.inspect({
+        agent: input.agent,
+        feature,
+        task: task.id,
+        repos: packet.resources.repos.map(resource => resource.repo),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    } catch (error) {
+      problems.push(`Task worktree inspection failed: ${errorText(error)}`)
+    }
+    if (inspection !== undefined) {
+      if (inspection.taskRoot !== taskRoot) {
+        problems.push(`Task worktree root is ${inspection.taskRoot}, not ${taskRoot}`)
+      }
+      if (inspection.taskRoot !== packet.cwd) {
+        problems.push(`the recovered Task Packet working directory ${JSON.stringify(packet.cwd)} does not match Task worktree root ${inspection.taskRoot}`)
+      }
+      if (inspection.branch !== branchName) {
+        problems.push(`Task worktree branch is ${inspection.branch}, not ${branchName}`)
+      }
+      for (const resource of packet.resources.repos) {
+        const state = inspection.repos.find(candidate => candidate.repo === resource.repo)
+        if (state === undefined) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} was not inspected for Task worktrees`)
+          continue
         }
-        let evidence
-        try {
-          evidence = await readWorkerSessionEvidence(ctx.sessionQuery, session.id, task.id)
-        } catch (error) {
-          if (error instanceof TaskPacketError) {
-            throw new TaskIntegrationError('invalid-task-packet', error.message, { ...error.details, task: task.id })
-          }
-          if (error instanceof WorkerSessionRecordError) {
-            throw new TaskIntegrationError('invalid-worker-report', error.message, { ...error.details, task: task.id })
-          }
-          throw error
+        if (!state.present) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} task worktree/branch is not ready: ${state.reason ?? 'missing'}`)
+          continue
         }
-        if (evidence.report.status !== 'done' || evidence.report.verification.length === 0) {
-          throw new TaskIntegrationError(
-            'invalid-worker-report',
-            `Worker Session ${JSON.stringify(session.id)} does not contain a done Report with verification evidence; Task ${task.id} does not enter merge.`,
-            { task: task.id, worker: session.id },
-          )
+        if (state.requirementPath !== resource.requirementWorktree) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} requirement worktree is ${state.requirementPath}, not ${resource.requirementWorktree}`)
         }
-        const packet = evidence.packet
-        if (packet.taskId !== task.id) {
-          throw new TaskIntegrationError(
-            'invalid-task-packet',
-            `The recovered Task Packet names ${packet.taskId}, not ${task.id}.`,
-          )
+        if (resource.taskWorktree !== state.worktreePath) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} task worktree is ${state.worktreePath}, not ${resource.taskWorktree}`)
         }
-        // A bug fix Task only reaches done with the regression evidence the
-        // packet required. The check runs before any merge or ticket write, so
-        // a refusal preserves the task worktree, branch, and ticket scene.
-        if (isBugKind(task.kind)) {
-          const missing = missingRegressionEvidence(evidence.report.verification)
-          if (missing.length > 0) {
-            throw new TaskIntegrationError(
-              'missing-regression-evidence',
-              `Bug fix Task ${task.id} cannot reach done without regression evidence in its done Report. `
-                + `Missing: ${missing.join('; ')}. `
-                + 'No merge or cleanup happened; the task worktree, task branch, and ticket are preserved.',
-              { task: task.id, missing, worker: session.id },
-            )
-          }
+        if (resource.branch !== state.branch) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} task branch is ${state.branch}, not ${resource.branch}`)
         }
-        const stem = ticketStem(task.file, feature)
-        const taskRoot = taskRootPath(root, feature, stem)
-        const branchName = taskBranchName(feature, stem)
-        const repoResults: TaskIntegrationRepoResult[] = packet.resources.repos.map((resource) => ({
+        if (resource.baseline !== state.baseline) {
+          problems.push(`repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}`)
+        }
+      }
+    }
+
+    const preflights = new Map<string, TaskRepoPreflight>()
+    for (const resource of packet.resources.repos) {
+      if (resource.branch === undefined || resource.baseline === undefined) {
+        problems.push(`the recovered Task Packet for repository ${JSON.stringify(resource.repo)} has no task branch or baseline`)
+        continue
+      }
+      let preflight: TaskRepoPreflight
+      try {
+        preflight = await preflightTaskRepoMerge({
+          repo: resource.repo,
+          requirementPath: resource.requirementWorktree,
+          taskBranch: resource.branch,
+          baseline: resource.baseline,
+          writablePaths: resource.writablePaths,
+          writableModules: resource.writableModules,
+          runner: git,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      } catch (error) {
+        problems.push(`preflight for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`)
+        continue
+      }
+      preflights.set(resource.repo, preflight)
+      const result = repoResults.find(candidate => candidate.repo === resource.repo)
+      if (result !== undefined) {
+        if (preflight.requirementBranch !== undefined) result.requirementBranch = preflight.requirementBranch
+        if (preflight.taskHead !== undefined) result.taskHead = preflight.taskHead
+        if (preflight.requirementHead !== undefined) result.previousHead = preflight.requirementHead
+      }
+      for (const problem of preflight.problems) problems.push(problem)
+    }
+
+    // Pre-merge gates: the task branch must carry new commits and the
+    // task worktree must be clean. All repositories are checked before any
+    // merge, so a refusal never leaves a partial integration or a merge
+    // commit behind.
+    const gateChecks: TaskRepoGateCheck[] = []
+    for (const resource of packet.resources.repos) {
+      if (resource.branch === undefined || resource.baseline === undefined) continue
+      let check: TaskRepoGateCheck
+      try {
+        check = await checkTaskRepoGates({
           repo: resource.repo,
           requirementPath: resource.requirementWorktree,
           ...(resource.taskWorktree === undefined ? {} : { taskWorktree: resource.taskWorktree }),
-          ...(resource.branch === undefined ? {} : { taskBranch: resource.branch }),
-          ...(resource.baseline === undefined ? {} : { baseline: resource.baseline }),
-          status: packet.readOnly ? 'not-applicable' : 'not-integrated',
-          ...(packet.readOnly ? { reason: 'read-only Task has no task branch to merge' } : {}),
-        }))
+          taskBranch: resource.branch,
+          baseline: resource.baseline,
+          runner: git,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      } catch (error) {
+        problems.push(
+          `pre-merge gate check for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`,
+        )
+        continue
+      }
+      gateChecks.push(check)
+      for (const problem of check.problems) problems.push(problem)
+    }
+    if (problems.length > 0) {
+      const joined = problems.join('; ')
+      for (const result of repoResults) {
+        if (result.status === 'not-integrated' && result.reason === undefined) result.reason = joined
+      }
+      return await blocked(joined, problems)
+    }
 
-        const blocked = async (
-          reason: string,
-          unresolved: string[] = [],
-          extras: {
-            verification?: string[]
-            reference?: string
-            continuation?: string
-            gate?: VerificationGateResult
-          } = {},
-        ): Promise<TaskIntegrationResult> => {
-          const artifacts = repoResults.map(repoArtifact)
-          const recorded = await recordOutcome(
-            input.agent,
-            feature,
-            task.id,
-            'blocked',
-            {
-              summary: `Integration stopped for Task ${task.id}: ${reason}`,
-              reference: extras.reference ?? `integration:${task.id}`,
-              artifacts,
-              ...(extras.verification === undefined ? {} : { verification: extras.verification }),
-              unresolved: [reason, ...unresolved],
-              continuation: extras.continuation
-                ?? 'Task blocked; task worktrees and branches are preserved for the next follow-up.',
-            },
-            input.signal,
-          )
-          return {
-            workspace: root,
-            feature,
-            taskId: task.id,
-            outcome: 'blocked',
-            execution: recorded.task.execution as ExecutionState,
-            integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
-            notIntegratedRepos: repoResults
-              .filter(repo => repo.status === 'not-integrated')
-              .map(repo => repo.repo),
-            repos: repoResults,
-            ...(extras.gate === undefined ? {} : { verification: extras.gate }),
-            ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
-            message: `Task ${task.id} integration stopped and the Task is blocked: ${reason}. `
-              + 'Integrated repositories are not rolled back; task worktrees and branches are preserved.',
-            task: recorded.task,
-          }
-        }
+    const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
+    if (emptyMerges.length > 0) {
+      const facts = emptyMerges.map(check => (
+        `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
+          + `0 commits after baseline ${check.baseline}`
+          + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
+      ))
+      throw new TaskIntegrationError(
+        'no-new-commits',
+        `no-new-commits: ${facts.join('; ')}. Refusing to integrate an empty merge; `
+          + 'the task worktree, task branch, and ticket stay in review.',
+        {
+          task: task.id,
+          repos: emptyMerges.map(check => ({
+            repo: check.repo,
+            branch: check.taskBranch,
+            baseline: check.baseline,
+            newCommits: check.newCommits,
+          })),
+        },
+      )
+    }
 
-        const succeeded = async (
-          verification: string[],
-          summary: string,
-          artifacts: string[],
-          gate?: VerificationGateResult,
-        ): Promise<TaskIntegrationResult> => {
-          const recorded = await recordOutcome(
-            input.agent,
-            feature,
-            task.id,
-            'done',
-            {
-              summary,
-              reference: `integration:${task.id}`,
-              artifacts,
-              verification,
-              unresolved: [],
-              continuation: 'Task integrated and verified; clean task worktrees and task branches were cleaned up.',
-            },
-            input.signal,
-          )
-          let cleanup: TaskIntegrationCleanupResult
-          try {
-            const cleaned = await worktrees.cleanup({
-              agent: input.agent,
-              feature,
-              task: task.id,
-              ...(input.signal === undefined ? {} : { signal: input.signal }),
-            })
-            cleanup = {
-              changed: cleaned.changed,
-              taskRoot: cleaned.taskRoot,
-              branch: cleaned.branch,
-              repos: cleaned.repos,
-            }
-          } catch (error) {
-            cleanup = {
-              changed: false,
-              taskRoot,
-              branch: branchName,
-              error: errorText(error),
-            }
-          }
-          const cleanupText = cleanup.error === undefined
-            ? (cleanup.changed === true ? 'Task worktrees and task branches were cleaned up.' : 'No task worktree or branch needed cleanup.')
-            : `Cleanup did not remove the scene: ${cleanup.error}`
-          return {
-            workspace: root,
-            feature,
-            taskId: task.id,
-            outcome: 'integrated',
-            execution: recorded.task.execution as ExecutionState,
-            integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
-            notIntegratedRepos: [],
-            repos: repoResults,
-            cleanup,
-            ...(gate === undefined ? {} : { verification: gate }),
-            ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
-            message: `Task ${task.id} integrated and verified (execution ${recorded.task.execution}). ${cleanupText}`,
-            task: recorded.task,
-          }
-        }
+    const dirtyWorktrees = gateChecks.filter(check => check.dirtyPaths.length > 0)
+    if (dirtyWorktrees.length > 0) {
+      const facts = dirtyWorktrees.map((check) => {
+        const shown = check.dirtyPaths.slice(0, 5)
+        const more = check.dirtyPaths.length > shown.length
+          ? ` (and ${check.dirtyPaths.length - shown.length} more)`
+          : ''
+        return `repository ${JSON.stringify(check.repo)} task worktree `
+          + `${JSON.stringify(check.taskWorktree ?? '')} is not clean: ${shown.join(', ')}${more}`
+      })
+      throw new TaskIntegrationError(
+        'dirty-task-worktree',
+        `dirty-task-worktree: ${facts.join('; ')}. Refusing to merge a partially committed task; `
+          + 'no merge commit was created and the task worktree, task branch, and ticket stay in review.',
+        {
+          task: task.id,
+          repos: dirtyWorktrees.map(check => ({
+            repo: check.repo,
+            branch: check.taskBranch,
+            taskWorktree: check.taskWorktree,
+            dirtyPaths: check.dirtyPaths,
+          })),
+        },
+      )
+    }
 
-        if (packet.readOnly) {
-          const problems: string[] = []
-          if (packet.cwd !== root) {
-            problems.push(`the recovered read-only Task Packet working directory ${JSON.stringify(packet.cwd)} is not the Workspace root ${JSON.stringify(root)}`)
-          }
-          const layout = await inspectWorkspaceLayout(root)
-          for (const resource of packet.resources.repos) {
-            const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
-            if (repo === undefined) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} is not listed in the Workspace repository table`)
-            } else if (!repo.isWorktree) {
-              problems.push(`requirement worktree for repository ${JSON.stringify(resource.repo)} is missing`)
-            } else if (repo.path !== resource.requirementWorktree) {
-              problems.push(`requirement worktree for repository ${JSON.stringify(resource.repo)} is ${repo.path}, not ${resource.requirementWorktree}`)
-            }
-          }
-          if (problems.length > 0) {
-            for (const result of repoResults) result.reason = problems.join('; ')
-            return await blocked(problems.join('; '))
-          }
-          return await succeeded(
-            evidence.report.verification.map(item => `Worker Report verification: ${item}`),
-            `Integration verified read-only Task ${task.id}; no repository merge was needed.`,
-            repoResults.map(repoArtifact),
-          )
-        }
+    // A done Report for a write Task must name at least one commit that is
+    // actually inside a task branch's baseline..taskBranch range. Anything
+    // else makes the done Report invalid, so it is treated as failed and
+    // never reaches a merge.
+    const reportCommits = evidence.report.commits ?? []
+    const commitRepos: {
+      repo: string
+      requirementPath: string
+      taskBranch: string
+      baseline: string
+    }[] = []
+    for (const resource of packet.resources.repos) {
+      if (resource.branch === undefined || resource.baseline === undefined) continue
+      commitRepos.push({
+        repo: resource.repo,
+        requirementPath: resource.requirementWorktree,
+        taskBranch: resource.branch,
+        baseline: resource.baseline,
+      })
+    }
+    let commitCheck: TaskReportCommitCheck
+    try {
+      commitCheck = await verifyReportCommits({
+        commits: reportCommits,
+        repos: commitRepos,
+        runner: git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    } catch (error) {
+      throw new TaskIntegrationError(
+        'invalid-worker-report',
+        `The done Worker Report for Task ${task.id} has commits that could not be verified: ${errorText(error)}. `
+          + 'The Report is treated as failed; no merge happened and the task worktree, task branch, and ticket stay in review.',
+        { task: task.id, worker: session.id, commits: reportCommits },
+      )
+    }
+    if (!commitCheck.ok) {
+      throw new TaskIntegrationError(
+        'invalid-worker-report',
+        `The done Worker Report for Task ${task.id} is invalid: ${commitCheck.problems.join('; ')}. `
+          + 'A done Report for a write Task must list at least one commit SHA inside '
+          + 'baseline..taskBranch; the Report is treated as failed and no merge happened. '
+          + 'The task worktree, task branch, and ticket stay in review.',
+        {
+          task: task.id,
+          worker: session.id,
+          commits: reportCommits,
+          problems: commitCheck.problems,
+        },
+      )
+    }
 
-        const problems: string[] = []
-        let inspection
-        try {
-          inspection = await worktrees.inspect({
-            agent: input.agent,
-            feature,
-            task: task.id,
-            repos: packet.resources.repos.map(resource => resource.repo),
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-          })
-        } catch (error) {
-          problems.push(`Task worktree inspection failed: ${errorText(error)}`)
-        }
-        if (inspection !== undefined) {
-          if (inspection.taskRoot !== taskRoot) {
-            problems.push(`Task worktree root is ${inspection.taskRoot}, not ${taskRoot}`)
-          }
-          if (inspection.taskRoot !== packet.cwd) {
-            problems.push(`the recovered Task Packet working directory ${JSON.stringify(packet.cwd)} does not match Task worktree root ${inspection.taskRoot}`)
-          }
-          if (inspection.branch !== branchName) {
-            problems.push(`Task worktree branch is ${inspection.branch}, not ${branchName}`)
-          }
-          for (const resource of packet.resources.repos) {
-            const state = inspection.repos.find(candidate => candidate.repo === resource.repo)
-            if (state === undefined) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} was not inspected for Task worktrees`)
-              continue
-            }
-            if (!state.present) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} task worktree/branch is not ready: ${state.reason ?? 'missing'}`)
-              continue
-            }
-            if (state.requirementPath !== resource.requirementWorktree) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} requirement worktree is ${state.requirementPath}, not ${resource.requirementWorktree}`)
-            }
-            if (resource.taskWorktree !== state.worktreePath) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} task worktree is ${state.worktreePath}, not ${resource.taskWorktree}`)
-            }
-            if (resource.branch !== state.branch) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} task branch is ${state.branch}, not ${resource.branch}`)
-            }
-            if (resource.baseline !== state.baseline) {
-              problems.push(`repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}`)
-            }
-          }
-        }
-
-        const preflights = new Map<string, TaskRepoPreflight>()
-        for (const resource of packet.resources.repos) {
-          if (resource.branch === undefined || resource.baseline === undefined) {
-            problems.push(`the recovered Task Packet for repository ${JSON.stringify(resource.repo)} has no task branch or baseline`)
-            continue
-          }
-          let preflight: TaskRepoPreflight
-          try {
-            preflight = await preflightTaskRepoMerge({
-              repo: resource.repo,
-              requirementPath: resource.requirementWorktree,
-              taskBranch: resource.branch,
-              baseline: resource.baseline,
-              writablePaths: resource.writablePaths,
-              writableModules: resource.writableModules,
-              runner: git,
-              ...(input.signal === undefined ? {} : { signal: input.signal }),
-            })
-          } catch (error) {
-            problems.push(`preflight for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`)
-            continue
-          }
-          preflights.set(resource.repo, preflight)
-          const result = repoResults.find(candidate => candidate.repo === resource.repo)
-          if (result !== undefined) {
-            if (preflight.requirementBranch !== undefined) result.requirementBranch = preflight.requirementBranch
-            if (preflight.taskHead !== undefined) result.taskHead = preflight.taskHead
-            if (preflight.requirementHead !== undefined) result.previousHead = preflight.requirementHead
-          }
-          for (const problem of preflight.problems) problems.push(problem)
-        }
-
-        // Pre-merge gates: the task branch must carry new commits and the
-        // task worktree must be clean. All repositories are checked before any
-        // merge, so a refusal never leaves a partial integration or a merge
-        // commit behind.
-        const gateChecks: TaskRepoGateCheck[] = []
-        for (const resource of packet.resources.repos) {
-          if (resource.branch === undefined || resource.baseline === undefined) continue
-          let check: TaskRepoGateCheck
-          try {
-            check = await checkTaskRepoGates({
-              repo: resource.repo,
-              requirementPath: resource.requirementWorktree,
-              ...(resource.taskWorktree === undefined ? {} : { taskWorktree: resource.taskWorktree }),
-              taskBranch: resource.branch,
-              baseline: resource.baseline,
-              runner: git,
-              ...(input.signal === undefined ? {} : { signal: input.signal }),
-            })
-          } catch (error) {
-            problems.push(
-              `pre-merge gate check for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`,
-            )
-            continue
-          }
-          gateChecks.push(check)
-          for (const problem of check.problems) problems.push(problem)
-        }
-        if (problems.length > 0) {
-          const joined = problems.join('; ')
-          for (const result of repoResults) {
-            if (result.status === 'not-integrated' && result.reason === undefined) result.reason = joined
-          }
-          return await blocked(joined, problems)
-        }
-
-        const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
-        if (emptyMerges.length > 0) {
-          const facts = emptyMerges.map(check => (
-            `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
-              + `0 commits after baseline ${check.baseline}`
-              + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
-          ))
-          throw new TaskIntegrationError(
-            'no-new-commits',
-            `no-new-commits: ${facts.join('; ')}. Refusing to integrate an empty merge; `
-              + 'the task worktree, task branch, and ticket stay in review.',
-            {
-              task: task.id,
-              repos: emptyMerges.map(check => ({
-                repo: check.repo,
-                branch: check.taskBranch,
-                baseline: check.baseline,
-                newCommits: check.newCommits,
-              })),
-            },
-          )
-        }
-
-        const dirtyWorktrees = gateChecks.filter(check => check.dirtyPaths.length > 0)
-        if (dirtyWorktrees.length > 0) {
-          const facts = dirtyWorktrees.map((check) => {
-            const shown = check.dirtyPaths.slice(0, 5)
-            const more = check.dirtyPaths.length > shown.length
-              ? ` (and ${check.dirtyPaths.length - shown.length} more)`
-              : ''
-            return `repository ${JSON.stringify(check.repo)} task worktree `
-              + `${JSON.stringify(check.taskWorktree ?? '')} is not clean: ${shown.join(', ')}${more}`
-          })
-          throw new TaskIntegrationError(
-            'dirty-task-worktree',
-            `dirty-task-worktree: ${facts.join('; ')}. Refusing to merge a partially committed task; `
-              + 'no merge commit was created and the task worktree, task branch, and ticket stay in review.',
-            {
-              task: task.id,
-              repos: dirtyWorktrees.map(check => ({
-                repo: check.repo,
-                branch: check.taskBranch,
-                taskWorktree: check.taskWorktree,
-                dirtyPaths: check.dirtyPaths,
-              })),
-            },
-          )
-        }
-
-        // A done Report for a write Task must name at least one commit that is
-        // actually inside a task branch's baseline..taskBranch range. Anything
-        // else makes the done Report invalid, so it is treated as failed and
-        // never reaches a merge.
-        const reportCommits = evidence.report.commits ?? []
-        const commitRepos: {
-          repo: string
-          requirementPath: string
-          taskBranch: string
-          baseline: string
-        }[] = []
-        for (const resource of packet.resources.repos) {
-          if (resource.branch === undefined || resource.baseline === undefined) continue
-          commitRepos.push({
-            repo: resource.repo,
-            requirementPath: resource.requirementWorktree,
-            taskBranch: resource.branch,
-            baseline: resource.baseline,
-          })
-        }
-        let commitCheck: TaskReportCommitCheck
-        try {
-          commitCheck = await verifyReportCommits({
-            commits: reportCommits,
-            repos: commitRepos,
-            runner: git,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-          })
-        } catch (error) {
-          throw new TaskIntegrationError(
-            'invalid-worker-report',
-            `The done Worker Report for Task ${task.id} has commits that could not be verified: ${errorText(error)}. `
-              + 'The Report is treated as failed; no merge happened and the task worktree, task branch, and ticket stay in review.',
-            { task: task.id, worker: session.id, commits: reportCommits },
-          )
-        }
-        if (!commitCheck.ok) {
-          throw new TaskIntegrationError(
-            'invalid-worker-report',
-            `The done Worker Report for Task ${task.id} is invalid: ${commitCheck.problems.join('; ')}. `
-              + 'A done Report for a write Task must list at least one commit SHA inside '
-              + 'baseline..taskBranch; the Report is treated as failed and no merge happened. '
-              + 'The task worktree, task branch, and ticket stay in review.',
-            {
-              task: task.id,
-              worker: session.id,
-              commits: reportCommits,
-              problems: commitCheck.problems,
-            },
-          )
-        }
-
-        let stopReason: string | undefined
-        for (const resource of packet.resources.repos) {
-          const preflight = preflights.get(resource.repo)
-          const result = repoResults.find(candidate => candidate.repo === resource.repo)
-          if (preflight === undefined || result === undefined
-            || resource.branch === undefined || resource.baseline === undefined) {
-            stopReason = `repository ${JSON.stringify(resource.repo)} has no preflight result`
-            if (result !== undefined) result.reason = stopReason
-            break
-          }
-          let merged
-          try {
-            merged = await mergeTaskBranch(git, resource.requirementWorktree, resource.branch, input.signal)
-          } catch (error) {
-            stopReason = `merge for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`
-            result.reason = stopReason
-            break
-          }
-          result.previousHead = merged.previousHead
-          if (merged.status === 'merged') {
-            if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
-            const change = await requirementChangeSinceBaseline(
-              git,
-              resource.requirementWorktree,
-              resource.baseline,
-              input.signal,
-            )
-            if (change.error !== undefined || !change.changed) {
-              result.status = 'integrated'
-              result.reason = change.error === undefined
-                ? `verification-failed: merging task branch ${JSON.stringify(resource.branch)} into `
-                  + `repository ${JSON.stringify(resource.repo)} produced no change between baseline `
-                  + `${resource.baseline} and requirement HEAD ${merged.mergeCommit ?? 'unknown'}`
-                : `verification-failed: cannot verify that baseline ${resource.baseline} differs from `
-                  + `the requirement HEAD for repository ${JSON.stringify(resource.repo)}: ${change.error}`
-              stopReason = result.reason
-              break
-            }
-            result.status = 'integrated'
-            continue
-          }
-          if (merged.status === 'verification-failed') {
-            if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
-            result.status = 'integrated'
-            result.reason = `verification-failed: ${merged.reason ?? 'merge verification failed'}`
-            stopReason = `verification-failed: merge verification failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? 'unknown reason'}`
-            break
-          }
-          result.status = 'not-integrated'
-          result.reason = merged.reason ?? merged.status
-          stopReason = merged.status === 'conflict'
-            ? `merge conflict for repository ${JSON.stringify(resource.repo)}; the merge was ${merged.aborted ? 'aborted' : 'not fully aborted'} and the requirement worktree is ${merged.clean ? 'clean' : 'not clean'}`
-            : `merge failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? merged.status}`
+    let stopReason: string | undefined
+    for (const resource of packet.resources.repos) {
+      const preflight = preflights.get(resource.repo)
+      const result = repoResults.find(candidate => candidate.repo === resource.repo)
+      if (preflight === undefined || result === undefined
+        || resource.branch === undefined || resource.baseline === undefined) {
+        stopReason = `repository ${JSON.stringify(resource.repo)} has no preflight result`
+        if (result !== undefined) result.reason = stopReason
+        break
+      }
+      let merged
+      try {
+        merged = await mergeTaskBranch(git, resource.requirementWorktree, resource.branch, input.signal)
+      } catch (error) {
+        stopReason = `merge for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`
+        result.reason = stopReason
+        break
+      }
+      result.previousHead = merged.previousHead
+      if (merged.status === 'merged') {
+        if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
+        const change = await requirementChangeSinceBaseline(
+          git,
+          resource.requirementWorktree,
+          resource.baseline,
+          input.signal,
+        )
+        if (change.error !== undefined || !change.changed) {
+          result.status = 'integrated'
+          result.reason = change.error === undefined
+            ? `verification-failed: merging task branch ${JSON.stringify(resource.branch)} into `
+              + `repository ${JSON.stringify(resource.repo)} produced no change between baseline `
+              + `${resource.baseline} and requirement HEAD ${merged.mergeCommit ?? 'unknown'}`
+            : `verification-failed: cannot verify that baseline ${resource.baseline} differs from `
+              + `the requirement HEAD for repository ${JSON.stringify(resource.repo)}: ${change.error}`
+          stopReason = result.reason
           break
         }
+        result.status = 'integrated'
+        continue
+      }
+      if (merged.status === 'verification-failed') {
+        if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
+        result.status = 'integrated'
+        result.reason = `verification-failed: ${merged.reason ?? 'merge verification failed'}`
+        stopReason = `verification-failed: merge verification failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? 'unknown reason'}`
+        break
+      }
+      result.status = 'not-integrated'
+      result.reason = merged.reason ?? merged.status
+      stopReason = merged.status === 'conflict'
+        ? `merge conflict for repository ${JSON.stringify(resource.repo)}; the merge was ${merged.aborted ? 'aborted' : 'not fully aborted'} and the requirement worktree is ${merged.clean ? 'clean' : 'not clean'}`
+        : `merge failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? merged.status}`
+      break
+    }
 
-        if (stopReason !== undefined) {
-          const remainingReason = stopReason
-          for (const result of repoResults) {
-            if (result.status === 'not-integrated' && result.reason === undefined) {
-              result.reason = `not integrated after stop: ${remainingReason}`
-            }
-          }
-          return await blocked(stopReason, repoResults.filter(repo => repo.status === 'not-integrated').map(repo => repo.reason ?? 'not integrated'))
+    if (stopReason !== undefined) {
+      const remainingReason = stopReason
+      for (const result of repoResults) {
+        if (result.status === 'not-integrated' && result.reason === undefined) {
+          result.reason = `not integrated after stop: ${remainingReason}`
         }
+      }
+      return await blocked(stopReason, repoResults.filter(repo => repo.status === 'not-integrated').map(repo => repo.reason ?? 'not integrated'))
+    }
 
-        // After the merge the Host runs the configured full verification in the
-        // requirement worktree of every repository the Task integrated. The
-        // ticket body may opt out explicitly with a reasoned `**Verify:** skip`.
-        let gate: VerificationGateResult | undefined
-        if (!packet.readOnly) {
-          const directive = task.verify
-          const skipReason = directive?.skip === true && (directive.reason ?? '').trim() !== ''
-            ? directive.reason
-            : undefined
-          if (skipReason !== undefined) {
-            gate = verificationGateResult(packet.resources.repos.map(resource => ({
-              repo: resource.repo,
-              requirementPath: resource.requirementWorktree,
-              status: 'skipped' as const,
-              durationMs: 0,
-              summary: `The ticket declares **Verify:** skip — ${skipReason}; the Host did not run verification.`,
-            })))
-          } else if (verifyConfig.timing === 'each') {
-            const results: VerificationRepoResult[] = []
-            for (const resource of packet.resources.repos) {
-              const result = await verifyRequirementWorktree({
-                repo: resource.repo,
-                requirementPath: resource.requirementWorktree,
-                config: verifyConfig.repos[resource.repo],
-                git,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-              })
-              results.push(result)
-              const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
-              if (repoResult !== undefined) repoResult.verification = result
-            }
-            gate = verificationGateResult(results)
-            if (gate.outcome === 'not-configured') {
-              // Unconfigured means the gate does not run and records nothing,
-              // exactly as before this feature existed.
-              gate = { ...gate, verification: [] }
-            }
-          }
-        }
-
-        if (gate !== undefined && gate.outcome === 'failed') {
-          for (const failedRepo of gate.repos) {
-            if (failedRepo.status !== 'failed' && failedRepo.status !== 'timeout'
-              && failedRepo.status !== 'dirty' && failedRepo.status !== 'invalid-config') continue
-            const repoResult = repoResults.find(candidate => candidate.repo === failedRepo.repo)
-            if (repoResult !== undefined) {
-              repoResult.reason = `post-integration verification failed: ${failedRepo.summary}`
-            }
-          }
-          return await blocked(gate.message, gate.unresolved, {
-            verification: gate.verification,
-            reference: `${VERIFICATION_REFERENCE_PREFIX}${task.id}`,
-            continuation: 'Task blocked after post-integration verification. Merged commits and the requirement '
-              + 'worktree are preserved (no rollback); after the next authorization the Host can re-run verification '
-              + 'without re-dispatching the Worker.',
-            gate,
+    // After the merge the Host runs the configured full verification in the
+    // requirement worktree of every repository the Task integrated. The
+    // ticket body may opt out explicitly with a reasoned `**Verify:** skip`.
+    let gate: VerificationGateResult | undefined
+    if (!packet.readOnly) {
+      const directive = task.verify
+      const skipReason = directive?.skip === true && (directive.reason ?? '').trim() !== ''
+        ? directive.reason
+        : undefined
+      if (skipReason !== undefined) {
+        gate = verificationGateResult(packet.resources.repos.map(resource => ({
+          repo: resource.repo,
+          requirementPath: resource.requirementWorktree,
+          status: 'skipped' as const,
+          durationMs: 0,
+          summary: `The ticket declares **Verify:** skip — ${skipReason}; the Host did not run verification.`,
+        })))
+      } else if (verifyConfig.timing === 'each') {
+        const results: VerificationRepoResult[] = []
+        for (const resource of packet.resources.repos) {
+          const result = await verifyRequirementWorktree({
+            repo: resource.repo,
+            requirementPath: resource.requirementWorktree,
+            config: verifyConfig.repos[resource.repo],
+            git,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
           })
+          results.push(result)
+          const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
+          if (repoResult !== undefined) repoResult.verification = result
         }
+        gate = verificationGateResult(results)
+        if (gate.outcome === 'not-configured') {
+          // Unconfigured means the gate does not run and records nothing,
+          // exactly as before this feature existed.
+          gate = { ...gate, verification: [] }
+        }
+      }
+    }
 
-        const verification = [
-          ...repoResults.map(result => (
-            `repository ${result.repo}: task ${result.taskBranch} (${result.taskHead}) is an ancestor of requirement HEAD `
-              + `(merge commit ${result.mergeCommit}) and the requirement worktree is clean`
-          )),
-          ...repoResults.map(result => (
-            `repository ${result.repo}: requirement HEAD ${result.mergeCommit} differs from baseline ${result.baseline}`
-          )),
-          `Worker Report commits verified inside baseline..taskBranch: ${commitCheck.verified.join(', ')}`,
-          ...(gate === undefined ? [] : gate.verification),
-        ]
-        return await succeeded(
-          verification,
-          `Integration verified for Task ${task.id}: integrated ${repoResults.map(repo => repo.repo).join(', ')}.`,
-          repoResults.map(repoArtifact),
-          gate,
-        )
+    if (gate !== undefined && gate.outcome === 'failed') {
+      for (const failedRepo of gate.repos) {
+        if (failedRepo.status !== 'failed' && failedRepo.status !== 'timeout'
+          && failedRepo.status !== 'dirty' && failedRepo.status !== 'invalid-config') continue
+        const repoResult = repoResults.find(candidate => candidate.repo === failedRepo.repo)
+        if (repoResult !== undefined) {
+          repoResult.reason = `post-integration verification failed: ${failedRepo.summary}`
+        }
+      }
+      return await blocked(gate.message, gate.unresolved, {
+        verification: gate.verification,
+        reference: `${VERIFICATION_REFERENCE_PREFIX}${task.id}`,
+        continuation: 'Task blocked after post-integration verification. Merged commits and the requirement '
+          + 'worktree are preserved (no rollback); after the next authorization the Host can re-run verification '
+          + 'without re-dispatching the Worker.',
+        gate,
       })
+    }
+
+    const verification = [
+      ...repoResults.map(result => (
+        `repository ${result.repo}: task ${result.taskBranch} (${result.taskHead}) is an ancestor of requirement HEAD `
+          + `(merge commit ${result.mergeCommit}) and the requirement worktree is clean`
+      )),
+      ...repoResults.map(result => (
+        `repository ${result.repo}: requirement HEAD ${result.mergeCommit} differs from baseline ${result.baseline}`
+      )),
+      `Worker Report commits verified inside baseline..taskBranch: ${commitCheck.verified.join(', ')}`,
+      ...(gate === undefined ? [] : gate.verification),
+    ]
+    return await succeeded(
+      verification,
+      `Integration verified for Task ${task.id}: integrated ${repoResults.map(repo => repo.repo).join(', ')}.`,
+      repoResults.map(repoArtifact),
+      gate,
+    )
+  }
+
+  const queuePrincipals = new Map<string, Agent>()
+  const queueScopeIds = new Set<string>()
+
+  /**
+   * The Host background consumer has no model Session. It resolves its
+   * Workspace through a dedicated internal scope (never a main or orchestrator
+   * Session) so the existing bound-main operations can run without a live
+   * Agent: the request itself records the canonical Workspace root.
+   */
+  function queuePrincipal(root: string): Agent {
+    const existing = queuePrincipals.get(root)
+    if (existing !== undefined) return existing
+    const sessionId = `superagent-integration-queue:${randomUUID()}`
+    orchestratorScopes.register({
+      sessionId,
+      workspace: root,
+      feature: '',
+      grantId: '',
+      authorizedBy: '',
+      name: sessionId,
+      plan: [],
+      startedAt: new Date().toISOString(),
+      started: true,
+    })
+    queueScopeIds.add(sessionId)
+    const principal = {
+      id: sessionId,
+      session: { header: { id: sessionId } },
+    } as unknown as Agent
+    queuePrincipals.set(root, principal)
+    return principal
+  }
+
+  const queue = new IntegrationQueue({
+    runner: async (request) => {
+      const agent = queuePrincipal(request.workspace)
+      if (request.kind === 'worktree') {
+        const result = await worktrees.create({
+          agent,
+          feature: request.feature,
+          task: request.task,
+          repos: request.repos ?? [],
+        })
+        const summary = result.repos.map(repo => `${repo.repo} (${repo.status})`).join(', ')
+        return {
+          status: 'done' as const,
+          result: {
+            outcome: 'created',
+            message: `Task ${request.task} worktrees ensured: ${summary === '' ? 'none' : summary}.`,
+            payload: result,
+          },
+        }
+      }
+      if (request.kind === 'integrate') {
+        const result = await integrateInternal({
+          root: request.workspace,
+          agent,
+          feature: request.feature,
+          task: request.task,
+        })
+        return {
+          status: result.outcome === 'integrated' ? 'done' as const : 'blocked' as const,
+          result: {
+            outcome: result.outcome,
+            message: result.message,
+            execution: result.execution,
+            payload: result,
+          },
+        }
+      }
+      const read = await tasks.read({ agent, feature: request.feature, task: request.task })
+      if (read.workspace !== request.workspace) {
+        throw new TaskIntegrationError(
+          'workspace-changed',
+          `The integration queue Workspace changed from ${request.workspace} to ${read.workspace} while verifying the Task.`,
+        )
+      }
+      const verified = await verifyTaskInternal({
+        root: request.workspace,
+        agent,
+        feature: read.feature,
+        task: read.task,
+        ...(request.repos === undefined ? {} : { repos: request.repos }),
+        ...(request.closeout === undefined ? {} : { closeout: request.closeout }),
+      })
+      return {
+        status: verified.outcome === 'failed' ? 'blocked' as const : 'done' as const,
+        result: {
+          outcome: verified.outcome,
+          message: verified.message,
+          ...(verified.task.execution === undefined ? {} : { execution: verified.task.execution }),
+          payload: verified,
+        },
+      }
+    },
+    log: (message, error) => ctx.logger.warn('%s: %o', message, error),
+  })
+
+  void queue.start().catch((error) => {
+    ctx.logger.warn('superagent: starting the integration queue consumer failed: %o', error)
+  })
+
+  ctx.effect(() => () => {
+    queue.stop()
+    for (const sessionId of queueScopeIds) orchestratorScopes.release(sessionId)
+    queueScopeIds.clear()
+    queuePrincipals.clear()
+  }, 'superagent: integration queue')
+
+  /** Turn a `failed` queue request back into the error the caller would have seen. */
+  function queueFailure(request: IntegrationQueueRequest): Error {
+    const failure = request.result?.failure
+    const message = failure?.message ?? request.result?.message
+      ?? `The integration queue request ${request.id} failed without a readable reason.`
+    if (failure?.name === 'TaskIntegrationError') {
+      return new TaskIntegrationError(
+        (failure.code ?? 'invalid-request') as TaskIntegrationErrorCode,
+        message,
+        failure.details ?? {},
+      )
+    }
+    const error = new Error(message) as Error & { code?: string }
+    if (failure?.name !== undefined && failure.name !== '') error.name = failure.name
+    if (failure?.code !== undefined) error.code = failure.code
+    return error
+  }
+
+  function finishedPayload<T>(request: IntegrationQueueRequest): T {
+    if (request.status === 'failed') throw queueFailure(request)
+    const payload = request.result?.payload as T | undefined
+    if (payload === undefined) {
+      throw new Error(`The integration queue request ${request.id} finished without a result payload.`)
+    }
+    return payload
+  }
+
+  async function submitAndWait(input: {
+    kind: IntegrationQueueRequestKind
+    workspace: string
+    feature: string
+    task: string
+    submitter: string
+    repos?: string[]
+    closeout?: boolean
+    signal?: AbortSignal
+  }): Promise<IntegrationQueueRequest> {
+    const { request } = await queue.submit({
+      kind: input.kind,
+      workspace: input.workspace,
+      feature: input.feature,
+      task: input.task,
+      submitter: input.submitter,
+      ...(input.repos === undefined ? {} : { repos: input.repos }),
+      ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
+    })
+    return await queue.wait(request.id, input.signal === undefined ? {} : { signal: input.signal })
+  }
+
+  function submitterOf(agent: Agent): string {
+    return String(agent.session?.header?.id ?? agent.id)
+  }
+
+  return {
+    async integrate(input) {
+      const read = await tasks.read({
+        agent: input.agent,
+        feature: input.feature,
+        task: input.task,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const finished = await submitAndWait({
+        kind: 'integrate',
+        workspace: read.workspace,
+        feature: read.feature,
+        task: read.task.id,
+        submitter: submitterOf(input.agent),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      return finishedPayload<TaskIntegrationResult>(finished)
     },
 
     async verify(input) {
-      return await locked(input, async (root) => {
-        const read = await tasks.read({
-          agent: input.agent,
-          feature: input.feature,
-          task: input.task,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-        if (read.workspace !== root) {
-          throw new TaskIntegrationError(
-            'workspace-changed',
-            `The Session's bound Workspace changed from ${root} to ${read.workspace} while reading the Task.`,
-          )
-        }
-        return await verifyTaskInternal({
-          root,
-          agent: input.agent,
-          feature: read.feature,
-          task: read.task,
-          ...(input.repos === undefined ? {} : { repos: input.repos }),
-          ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
+      const read = await tasks.read({
+        agent: input.agent,
+        feature: input.feature,
+        task: input.task,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
       })
+      const finished = await submitAndWait({
+        kind: 'verify',
+        workspace: read.workspace,
+        feature: read.feature,
+        task: read.task.id,
+        submitter: submitterOf(input.agent),
+        ...(input.repos === undefined ? {} : { repos: input.repos }),
+        ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      return finishedPayload<TaskVerificationResult>(finished)
+    },
+
+    async createWorktree(input) {
+      const read = await tasks.read({
+        agent: input.agent,
+        feature: input.feature,
+        task: input.task,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const finished = await submitAndWait({
+        kind: 'worktree',
+        workspace: read.workspace,
+        feature: read.feature,
+        task: read.task.id,
+        submitter: submitterOf(input.agent),
+        repos: input.repos,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      return finishedPayload<TaskWorktreeResult>(finished)
     },
   }
 }

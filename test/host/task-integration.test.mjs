@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
@@ -226,6 +226,7 @@ function registerAdapter(provider, handler) {
   }
   const dispose = ctx.llm.registerAdapter([provider], new ScriptedAdapter())
   disposers.push(dispose)
+  calls.dispose = dispose
   return calls
 }
 
@@ -287,6 +288,7 @@ async function setupWorkerTask({
     taskBranch,
     slots,
     calls,
+    provider,
     report: effectiveReport,
   }
 }
@@ -1044,4 +1046,192 @@ test('names only the missing post-fix result when a bug fix Report already has r
   assert.equal(branchExists(requirement, taskBranch), true)
   assert.equal(await readFile(bugPath, 'utf8'), bugBefore)
   assert.equal(await readFile(originPath, 'utf8'), originBefore)
+})
+
+
+async function readQueueState() {
+  return JSON.parse(await readFile(join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json'), 'utf8'))
+}
+
+async function waitForQueueState(predicate, label, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let state
+    try {
+      state = await readQueueState()
+    } catch (error) {
+      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error
+      state = undefined
+    }
+    if (state !== undefined && predicate(state)) return state
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+async function setupSecondWorkerTask({
+  workspace,
+  agent,
+  provider,
+  slot = 'repo-a',
+  file = '02-second.md',
+  writablePaths = ['src/second.ts'],
+  changedPath = 'src/second.ts',
+  content = 'second worker work\n',
+}) {
+  const stem = file.replace(/\.md$/u, '')
+  const taskId = 'demo/02'
+  const ticketPath = await writeTicket(workspace, 'demo', file, defaultTicket.replace(/^# 01:/u, '# 02:'))
+  const created = await callTask(agent, {
+    action: 'create_worktree',
+    feature: 'demo',
+    task: taskId,
+    repos: [slot],
+  })
+  assert.equal(created.isError, false, created.text)
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', stem)
+  const taskBranch = `task/demo/${stem}`
+  const worktree = join(taskRoot, slot)
+  await mkdir(join(worktree, dirname(changedPath)), { recursive: true })
+  await writeFile(join(worktree, changedPath), content, 'utf8')
+  runGit(['add', changedPath], worktree)
+  runGit(['commit', '-q', '-m', `worker commit ${taskId}`], worktree)
+  const taskHead = runGit(['rev-parse', 'HEAD'], worktree).trim()
+  const effectiveReport = report({ commits: [taskHead] })
+  const calls = registerAdapter(provider, await reportOnce(effectiveReport))
+  const dispatched = await callTool(ctx, agent, WORKER_TOOL, packetArgs([slot], {
+    task: taskId,
+    goal: 'Build the second widget.',
+    acceptance: ['The second widget renders.', 'The test command passes.'],
+    repos: [{
+      repo: slot,
+      writablePaths,
+      writableModules: ['widget'],
+      testEnvironment: 'pnpm test',
+      testEvidence: 'pnpm test passes',
+    }],
+  }))
+  assert.equal(dispatched.isError, false, dispatched.text)
+  assert.equal(dispatched.result.value.outcome, 'done')
+  return { ticketPath, taskRoot, taskBranch, taskId, taskHead, calls }
+}
+
+test('the Host integration queue records one done request for duplicate integrate submissions', async () => {
+  const { workspace, agent } = await setupWorkerTask({ label: 'queue-idempotent' })
+  const requirement = requirePath(workspace, 'repo-a')
+
+  const first = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.integration.outcome, 'integrated')
+  const headAfterFirst = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  const second = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.integration.outcome, 'integrated')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), headAfterFirst,
+    'a duplicate submission never merges the Task twice')
+
+  const state = await readQueueState()
+  const requests = state.workspaces[workspace].requests
+  const integrations = requests.filter(request => request.kind === 'integrate')
+  assert.equal(integrations.length, 1, 'duplicate submission joined the completed request')
+  assert.equal(integrations[0].workspace, workspace)
+  assert.equal(integrations[0].feature, 'demo')
+  assert.equal(integrations[0].task, 'demo/01')
+  assert.equal(integrations[0].status, 'done')
+  assert.equal(integrations[0].attempts, 1)
+  assert.equal(integrations[0].submitter, String(agent.id))
+  assert.equal(integrations[0].result.outcome, 'integrated')
+  assert.equal(typeof integrations[0].result.message, 'string')
+  assert.ok(requests.some(request => request.kind === 'worktree' && request.status === 'done'),
+    'task-worktree creation was the first queued stage')
+})
+
+test('two concurrent integrate requests are consumed one at a time by the Workspace queue', async () => {
+  const firstTask = await setupWorkerTask({ label: 'queue-serial' })
+  const { workspace, agent } = firstTask
+  firstTask.calls.dispose()
+  await setupSecondWorkerTask({
+    workspace,
+    agent,
+    provider: firstTask.provider,
+    label: 'queue-serial-second',
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+  const [first, second] = await Promise.all([
+    callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' }),
+    callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/02' }),
+  ])
+  for (const result of [first, second]) {
+    assert.equal(result.isError, false, result.text)
+    assert.equal(result.result.value.integration.outcome, 'integrated')
+  }
+  assert.equal(await readFile(join(requirement, 'src', 'widget.ts'), 'utf8'), 'finished work repo-a\n')
+  assert.equal(await readFile(join(requirement, 'src', 'second.ts'), 'utf8'), 'second worker work\n')
+
+  const state = await readQueueState()
+  const requests = state.workspaces[workspace].requests.filter(request => request.kind === 'integrate')
+  assert.equal(requests.length, 2)
+  assert.deepEqual(requests.map(request => request.status), ['done', 'done'])
+  assert.deepEqual(requests.map(request => request.attempts), [1, 1])
+  assert.deepEqual(requests.map(request => request.task).sort(), ['demo/01', 'demo/02'])
+  assert.ok(requests[0].finishedAt <= requests[1].startedAt,
+    'the second integration request starts only after the first reaches a terminal state')
+  assert.match(await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8'),
+    /^\*\*Execution:\*\* done$/m)
+  assert.match(await readFile(join(workspace, '.scratch', 'demo', 'issues', '02-second.md'), 'utf8'),
+    /^\*\*Execution:\*\* done$/m)
+})
+
+test('a blocked integration request does not block the next queued request and its reason is on the Ticket', async () => {
+  const firstTask = await setupWorkerTask({ label: 'queue-isolation' })
+  const { workspace, agent, ticketPath: ticket01 } = firstTask
+  firstTask.calls.dispose()
+  const second = await setupSecondWorkerTask({
+    workspace,
+    agent,
+    provider: firstTask.provider,
+    label: 'queue-isolation-second',
+    writablePaths: ['src/second.ts'],
+    changedPath: 'README.md',
+    content: 'out-of-scope worker change\n',
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+
+  const failingPromise = callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/02' })
+  await waitForQueueState((state) => state.workspaces[workspace]?.requests.some(request => (
+    request.kind === 'integrate' && request.task === 'demo/02'
+  )), 'the failing integration request to be queued')
+  const succeedingPromise = callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  const [failing, succeeding] = await Promise.all([failingPromise, succeedingPromise])
+
+  assert.equal(failing.isError, false, failing.text)
+  assert.equal(failing.result.value.integration.outcome, 'blocked')
+  assert.equal(failing.result.value.integration.execution, 'blocked')
+  const ticket02 = await readFile(second.ticketPath, 'utf8')
+  assert.match(ticket02, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket02, /integration:demo\/02/)
+  assert.match(ticket02, /outside the Task Packet's assigned scope/i)
+  assert.match(ticket02, /README\.md/)
+  assert.equal(await pathExists(join(second.taskRoot, 'repo-a')), true,
+    'the blocked Task keeps its task worktree')
+  assert.equal(branchExists(requirement, second.taskBranch), true,
+    'the blocked Task keeps its task branch')
+
+  assert.equal(succeeding.isError, false, succeeding.text)
+  assert.equal(succeeding.result.value.integration.outcome, 'integrated')
+  assert.match(await readFile(ticket01, 'utf8'), /^\*\*Execution:\*\* done$/m)
+  assert.equal(await readFile(join(requirement, 'src', 'widget.ts'), 'utf8'), 'finished work repo-a\n')
+
+  const state = await readQueueState()
+  const requests = state.workspaces[workspace].requests.filter(request => request.kind === 'integrate')
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0].task, 'demo/02')
+  assert.equal(requests[0].status, 'blocked')
+  assert.equal(requests[0].result.outcome, 'blocked')
+  assert.match(requests[0].result.message, /outside the Task Packet's assigned scope/i)
+  assert.equal(requests[1].task, 'demo/01')
+  assert.equal(requests[1].status, 'done')
+  assert.ok(requests[0].finishedAt <= requests[1].startedAt,
+    'the later queued request ran after the failed one, one at a time')
 })

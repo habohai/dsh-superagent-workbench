@@ -199,7 +199,7 @@ async function waitUntil(predicate, label, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs
   while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 5))
   }
 }
 
@@ -266,6 +266,11 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   // Every plugin tool plus the read-only tools is reachable through the same
   // Host adapter except that the worker is gated: the run cannot be finished.
   await waitUntil(() => orchestratorStep === 1, 'the orchestrator to call superagent_run')
+  // Capture the live orchestrator now: once its activation settles the Host
+  // removes the child Session from the agent registry, so a post-run lookup is
+  // a race. The captured Session carries the identity facts asserted below.
+  const orchestratorAgent = ctx.agents.get(value.orchestrator)
+  assert.ok(orchestratorAgent, 'the orchestrator Session exists')
   const ticketDuringRun = await readFile(ticketPath, 'utf8')
   assert.equal(ticketDuringRun.includes('**Execution:** done'), false)
 
@@ -306,8 +311,6 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const revoked = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
   assert.equal(revoked?.status, 'revoked', 'the terminal run revokes the orchestrator grant')
 
-  const orchestratorAgent = ctx.agents.get(value.orchestrator)
-  assert.ok(orchestratorAgent, 'the orchestrator Session exists')
   assert.equal(orchestratorAgent.session.header.origin, 'subagent')
   assert.equal(orchestratorAgent.session.header.parentSession, agent.id)
   assert.equal(orchestratorAgent.session.header.delegationDepth, 1)

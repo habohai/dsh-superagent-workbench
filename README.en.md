@@ -104,6 +104,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 
 ### Integration and cleanup
 
+- **Per-Workspace serial integration queue**: task-worktree creation, the integration merge, and post-integration verification (including verification retries and closeout) are submitted to one persistent queue per Workspace (`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`). A Host background consumer, one per Workspace, drains one request at a time with no model Session. A request records `id`, `workspace`, `feature`, `task`, `submitter`, `status` (`queued` / `running` / `done` / `blocked` / `failed`), `attempts`, and `result`; writes use the same serialized read-modify-write + temp-file + rename convention. It is a queue, not a lock: a duplicate submission with the same `(kind, feature, task, repos, closeout)` joins the existing request (a completed `integrate` result is reused and never merged twice); a failed/conflicting request records a readable reason and later requests still run; on restart a request left `running` is re-queued. In this version the run loop still waits for the queue result (async wake-up comes later).
 - Integrates only Tasks whose execution state is `review` and whose latest Report is `done`.
 - Pre-merge checks: the requirement worktree is clean, the task branch/worktree exists, and all changed paths are within the assigned scope.
 - Hard pre-merge gates (all skipped for read-only Tasks):
