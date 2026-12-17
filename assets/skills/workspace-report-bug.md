@@ -3,9 +3,10 @@
 This is the `workspace-report-bug` skill. It turns one human-reported bug into
 one local Task ticket that a fix Worker can pick up. The human starts it by
 explicitly invoking `/workspace-report-bug`; the model and Workers never start
-it or create bug tickets on their own. This is the plugin's own local workflow:
-it reads and writes only Workspace files and never calls Gitee, GitHub, GitLab,
-or any other external issue tracker.
+it or create bug tickets on their own. The default is local-only: reporting a
+bug writes a Workspace ticket and never pushes anywhere. Only a separate,
+explicit human request may push that ticket to one Gitee, GitHub, or GitLab
+issue; ticket creation itself never calls an external tracker.
 
 You are the main Session bound to one Workspace. Workers never run this skill.
 
@@ -51,11 +52,33 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    `**Blocked by:**`, and returns the ticket plus the near matches. Do not write
    the ticket by hand and do not write `docs/bugs/`: the Task ticket is the
    single source of truth for this bug.
-7. Report the written ticket path and the next step: `/workspace-run` (or
+7. Push to an external issue only when the human explicitly asks for it in this
+   Session. Name the target repository worktree when the Workspace has several
+   (`WORKSPACE.md` slot). Call `superagent_task` with
+   `{"action": "push_issue", "feature": "<feature>", "task": "<feature>/<NN>",
+   "repo": "<worktree slot>"}`. The Host reads that repository's Git remote and
+   detects Gitee, GitHub, or GitLab plus `owner/repo` from SSH (`git@host:...`,
+   `ssh://git@host/...`) or HTTPS remotes. It resolves the token from the DSH
+   credentials store or its environment layers (for example `GITEE_TOKEN`,
+   `GITEE_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`,
+   `GLAB_TOKEN`) and falls back to an existing `gitee`, `gh`, or `glab` CLI
+   login. It creates one issue and writes
+   `**External:** <platform>:<owner>/<repo>#<number> <url>` into the ticket
+   head. The issue body contains only the ticket title, phenomenon,
+   reproduction steps, expected vs actual behavior, and originating Task.
+   Pushing the same ticket to the same repository again updates the recorded
+   issue instead of creating a duplicate; multiple `External` entries are
+   allowed for different repositories. Never store a token in the ticket, the
+   repository, or a message. If the credential or its issue-write permission is
+   missing, report exactly which credential and permission are missing and do
+   not claim success.
+8. Report the written ticket path, any external issue link, and the next step:
+   `/workspace-run` (or
    `/workspace-implement-spec`) dispatches the fix Task through the existing
    loop. The original done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
-   not dispatch a Worker, start a run, integrate, or close anything.
+   not dispatch a Worker, start a run, integrate, or close anything, and it
+   never closes or changes the state of an external issue or a work item.
 
 ## Embedded diagnosis protocol
 
@@ -90,7 +113,14 @@ verification, and it does not block creating the ticket when a step is unknown.
   The fix Task references it through `Regression of`.
 - Do not write to `docs/bugs/` or keep a second bug record. The local
   `.scratch/<feature>/issues/` Task ticket is the only source of truth.
-- Do not call an external issue tracker, create an external issue, or require
-  tracker credentials in this workflow.
+- Never push automatically: creating the ticket, listing matches, and diagnosis
+  are local-only. Only the human-triggered `push_issue` action may create or
+  update an external issue, and only for the ticket the human named.
+- Do not close, reopen, label, assign, or otherwise change the state of an
+  external issue, and do not call Gitee/GitHub/GitLab work item APIs. An
+  update refreshes the title/body of the already recorded issue only.
+- Do not write a token to the repository, the ticket, a Report, or a log. Let
+  the Host resolve it from DSH credentials, the environment, or an existing
+  CLI login.
 - Do not create the fix Task's worktree, dispatch Workers, start the run, or
   perform the fix yourself.

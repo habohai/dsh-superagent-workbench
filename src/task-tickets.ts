@@ -3,9 +3,13 @@
  *
  * Tickets live in `.scratch/<feature>/issues/NN-slug.md`. Triage fields
  * (`What to build`, `Blocked by`, `Status`) are read-only for this module; the
- * plugin-owned execution fields and the `## Executions` section are the only
- * regions it rewrites. All other lines are preserved in place.
+ * plugin-owned execution fields, the human-triggered `External` links, and the
+ * `## Executions` section are the only regions it rewrites. All other lines are
+ * preserved in place.
  */
+
+import type { TrackerPlatform } from './issue-tracker.js'
+import { TRACKER_PLATFORMS } from './issue-tracker.js'
 
 export const EXECUTION_STATES = [
   'pending',
@@ -52,11 +56,16 @@ export interface ParsedTicket {
   kind?: string
   regressionOf?: string
   phenomenon?: string
+  reproduction?: string
+  expected?: string
+  actual?: string
+  originatingTask?: string
   discoverySource?: string
   execution?: string
   worker?: string
   reports?: string
   executionEntries: ExecutionEntry[]
+  externals: TicketExternalReference[]
 }
 
 /** Ticket kinds the plugin understands; an absent Kind is a normal Task. */
@@ -70,6 +79,96 @@ export interface RegressionReference {
   feature: string
   number: string
   id: string
+}
+
+/**
+ * One `**External:**` issue link recorded in a ticket head.
+ *
+ * The local ticket may carry several entries, one per remote repository. The
+ * `platform + owner/repo + number` triple is the idempotency key for pushes.
+ */
+export interface TicketExternalReference {
+  platform: TrackerPlatform
+  ownerRepo: string
+  number: string
+  url: string
+}
+
+const EXTERNAL_LINE_PATTERN = /^\*\*External:\*\*\s+([A-Za-z][A-Za-z0-9_-]*):(\S+?)#(\d+)\s+(\S+)\s*$/u
+
+function isTrackerPlatform(value: string): value is TrackerPlatform {
+  return (TRACKER_PLATFORMS as readonly string[]).includes(value)
+}
+
+function validOwnerRepo(value: string): boolean {
+  const segments = value.split('/')
+  if (segments.length < 2) return false
+  return segments.every(segment => segment !== '' && segment !== '.' && segment !== '..'
+    && !/[\s#]/u.test(segment))
+}
+
+function validExternalUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Normalize and validate one external issue reference.
+ * @param value - candidate reference.
+ * @returns the normalized reference, or undefined when invalid.
+ */
+export function normalizeTicketExternalReference(
+  value: TicketExternalReference,
+): TicketExternalReference | undefined {
+  if (!isTrackerPlatform(value.platform)) return undefined
+  if (!validOwnerRepo(value.ownerRepo)) return undefined
+  if (!/^\d+$/u.test(value.number)) return undefined
+  if (!validExternalUrl(value.url)) return undefined
+  return {
+    platform: value.platform,
+    ownerRepo: value.ownerRepo,
+    number: normalizeNumberKey(value.number),
+    url: value.url,
+  }
+}
+
+/**
+ * Parse one `**External:**` line.
+ * @param line - one ticket line.
+ * @returns the normalized reference, or undefined for any other line.
+ */
+export function parseExternalReferenceLine(line: string): TicketExternalReference | undefined {
+  const match = EXTERNAL_LINE_PATTERN.exec(line.trim())
+  if (match === null) return undefined
+  const platform = (match[1] ?? '').toLocaleLowerCase()
+  if (!isTrackerPlatform(platform)) return undefined
+  return normalizeTicketExternalReference({
+    platform,
+    ownerRepo: match[2] ?? '',
+    number: match[3] ?? '',
+    url: match[4] ?? '',
+  })
+}
+
+/**
+ * Format one external link exactly as it is stored in the ticket head.
+ * @param reference - normalized external reference.
+ * @returns the `**External:**` line.
+ */
+export function formatExternalReference(reference: TicketExternalReference): string {
+  return `**External:** ${reference.platform}:${reference.ownerRepo}#${reference.number} ${reference.url}`
+}
+
+function externalReferenceKey(reference: TicketExternalReference): string {
+  return [
+    reference.platform.toLocaleLowerCase(),
+    reference.ownerRepo.toLocaleLowerCase(),
+    normalizeNumberKey(reference.number),
+  ].join('\u0000')
 }
 
 /**
@@ -347,11 +446,25 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
   let kind: string | undefined
   let regressionOf: string | undefined
   let phenomenon: string | undefined
+  let reproduction: string | undefined
+  let expected: string | undefined
+  let actual: string | undefined
+  let originatingTask: string | undefined
   let discoverySource: string | undefined
   let execution: string | undefined
   let worker: string | undefined
   let reports: string | undefined
+  const externals: TicketExternalReference[] = []
+  let inHead = true
   for (const line of document.lines) {
+    if (/^## /u.test(line)) inHead = false
+    if (inHead) {
+      const external = parseExternalReferenceLine(line)
+      if (external !== undefined) {
+        externals.push(external)
+        continue
+      }
+    }
     if (heading === undefined) {
       const titleMatch = /^#\s+(.+?)\s*$/u.exec(line)
       if (titleMatch !== null) {
@@ -359,7 +472,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
         continue
       }
     }
-    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Kind|Regression of|Phenomenon|Discovery source|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
+    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Kind|Regression of|Phenomenon|Reproduction|Expected|Actual|Originating Task|Discovery source|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
     if (fieldMatch === null) continue
     const key = fieldMatch[1]
     const value = (fieldMatch[2] ?? '').trim()
@@ -370,6 +483,10 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
       case 'Kind': if (kind === undefined && value !== '') kind = value; break
       case 'Regression of': if (regressionOf === undefined && value !== '') regressionOf = value; break
       case 'Phenomenon': if (phenomenon === undefined && value !== '') phenomenon = value; break
+      case 'Reproduction': if (reproduction === undefined && value !== '') reproduction = value; break
+      case 'Expected': if (expected === undefined && value !== '') expected = value; break
+      case 'Actual': if (actual === undefined && value !== '') actual = value; break
+      case 'Originating Task': if (originatingTask === undefined && value !== '') originatingTask = value; break
       case 'Discovery source': if (discoverySource === undefined && value !== '') discoverySource = value; break
       case 'Execution': if (execution === undefined && value !== '') execution = value; break
       case 'Worker': if (worker === undefined && value !== '') worker = value; break
@@ -385,12 +502,62 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
     ...(kind === undefined ? {} : { kind }),
     ...(regressionOf === undefined ? {} : { regressionOf }),
     ...(phenomenon === undefined ? {} : { phenomenon }),
+    ...(reproduction === undefined ? {} : { reproduction }),
+    ...(expected === undefined ? {} : { expected }),
+    ...(actual === undefined ? {} : { actual }),
+    ...(originatingTask === undefined ? {} : { originatingTask }),
     ...(discoverySource === undefined ? {} : { discoverySource }),
     ...(execution === undefined ? {} : { execution }),
     ...(worker === undefined ? {} : { worker }),
     ...(reports === undefined ? {} : { reports }),
     executionEntries: parseExecutions(document.lines),
+    externals,
   }
+}
+
+/**
+ * Insert or replace one `**External:**` line in the ticket head. Other content
+ * is preserved byte-for-byte, and repeating the same triple/title/url is
+ * idempotent.
+ * @param content - current ticket markdown.
+ * @param reference - normalized external reference to record.
+ * @returns updated content and whether anything changed.
+ */
+export function upsertExternalReference(
+  content: string,
+  reference: TicketExternalReference,
+): { content: string; changed: boolean } {
+  const normalized = normalizeTicketExternalReference(reference)
+  if (normalized === undefined) {
+    throw new TypeError('External reference must name a supported platform, owner/repo, number, and http(s) URL.')
+  }
+  const document = splitDocument(content)
+  const formatted = formatExternalReference(normalized)
+  const key = externalReferenceKey(normalized)
+  for (let index = 0; index < document.lines.length; index += 1) {
+    const existing = parseExternalReferenceLine(document.lines[index] ?? '')
+    if (existing === undefined || externalReferenceKey(existing) !== key) continue
+    if (document.lines[index] === formatted) return { content, changed: false }
+    document.lines[index] = formatted
+    return { content: joinDocument(document), changed: true }
+  }
+  let headEnd = document.lines.findIndex(line => /^## /u.test(line))
+  if (headEnd === -1) headEnd = document.lines.length
+  let lastField = -1
+  for (let index = 0; index < headEnd; index += 1) {
+    if (/^\*\*[^*\n]+:\*\*/u.test(document.lines[index] ?? '')) lastField = index
+  }
+  let at = lastField === -1 ? 1 : lastField + 1
+  if (at > document.lines.length) at = document.lines.length
+  if (at > 0 && document.lines[at - 1] !== '') {
+    document.lines.splice(at, 0, '')
+    at += 1
+  }
+  document.lines.splice(at, 0, formatted)
+  if (document.lines[at + 1] !== undefined && document.lines[at + 1] !== '') {
+    document.lines.splice(at + 1, 0, '')
+  }
+  return { content: joinDocument(document), changed: true }
 }
 
 const RELATED_FIELDS = ['Execution', 'Worker', 'Reports'] as const

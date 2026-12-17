@@ -41,6 +41,7 @@ import {
 } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createTaskIntegrationOperations } from './task-integration-operations.js'
+import { createExternalIssueOperations } from './external-issue-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
@@ -62,6 +63,57 @@ export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
+export {
+  ExternalIssueError,
+  createExternalIssueOperations,
+  createFetchTransport,
+} from './external-issue-operations.js'
+export type {
+  ExternalIssueErrorCode,
+  ExternalIssueOperations,
+  ExternalIssueOperationsDependencies,
+  ExternalIssuePushInput,
+  ExternalIssuePushResult,
+  IssueTrackerTransport,
+  IssueTrackerTransportRequest,
+  IssueTrackerTransportResponse,
+  PushRepository,
+} from './external-issue-operations.js'
+export {
+  TRACKER_LABELS,
+  TRACKER_PLATFORMS,
+  apiFailureMessage,
+  issueRequest,
+  parseIssueResponse,
+  parseTrackerRemote,
+  sanitizeRemoteUrl,
+  trackerCliHint,
+  trackerCredentialRefs,
+} from './issue-tracker.js'
+export type {
+  IssueDraft,
+  IssueTrackerIssue,
+  IssueTrackerRequest,
+  TrackerPlatform,
+  TrackerRemote,
+} from './issue-tracker.js'
+export {
+  createTrackerTokenResolver,
+} from './credential-resolver.js'
+export type {
+  CredentialCommandResult,
+  CredentialCommandRunner,
+  TrackerCredential,
+  TrackerTokenResolver,
+  TrackerTokenResolverOptions,
+} from './credential-resolver.js'
+export {
+  formatExternalReference,
+  normalizeTicketExternalReference,
+  parseExternalReferenceLine,
+  upsertExternalReference,
+} from './task-tickets.js'
+export type { TicketExternalReference } from './task-tickets.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
@@ -303,7 +355,18 @@ export function apply(ctx: Context, config: Config): void {
     worktrees: worktreeOperations,
     git,
   })
-  registerTaskTools(ctx, taskOperations, worktreeOperations, taskIntegrationOperations)
+  const externalIssueOperations = createExternalIssueOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
+  registerTaskTools(
+    ctx,
+    taskOperations,
+    worktreeOperations,
+    taskIntegrationOperations,
+    externalIssueOperations,
+  )
   const taskPacketOperations = createTaskPacketOperations({
     workspace: operations,
     tasks: taskOperations,

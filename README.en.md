@@ -67,13 +67,15 @@ These three commands ship with the plugin and are human-only (`modelInvocable: f
 
 ### Bug feedback (`workspace-report-bug` skill)
 
-When a bug appears after a Task is done, the human explicitly invokes `/workspace-report-bug` to create one local fix Task ticket; the model and Workers cannot create one on their own. The ticket lives in `.scratch/<feature>/issues/` and reopens the feature's overall review through the existing mechanism.
+When a bug appears after a Task is done, the human explicitly invokes `/workspace-report-bug` to create one local fix Task ticket; the model and Workers cannot create one on their own. The ticket lives in `.scratch/<feature>/issues/` and reopens the feature's overall review through the existing mechanism. The default is local-only; a bug ticket reaches an external issue only when the human explicitly asks to push it.
 
 - The ticket head carries `**Kind:** bug` and `**Regression of:** <feature>/<NN>`. The originating Task must exist and its `execution` must be `done`; otherwise the report is rejected with the reason. When the origin truly cannot be traced, an explicit `无` is allowed only together with a recorded discovery source (who, when, and where).
 - The body records the phenomenon, reproduction steps, expected vs actual behavior, and the originating Task. The new ticket is always `Status: ready-for-agent` with an empty `Blocked by`, so it enters the `/workspace-run` dispatchable frontier directly.
 - Before writing, near-duplicate tickets are listed: tickets in the same feature with the same `Regression of` come first, then title/phenomenon text similarity. This only informs the human's choice between a new ticket and appending; it never blocks creation.
 - The skill embeds the plugin's own compact diagnosis protocol (reproduce → locate layer → root-cause hypothesis → minimal verification → fix scope), shared by the report and the later fix Task. It does not depend on or reference an external diagnosis skill, and diagnosis is not a hard gate.
-- The local Task ticket is the single source of truth: nothing is written to `docs/bugs/`, and no Gitee/GitHub/GitLab or other external issue tracker is called. The original `done` Task keeps its state, and the human confirms the fix and closes the bug.
+- The local Task ticket remains the single source of truth: nothing is written to `docs/bugs/`. Ticket creation never pushes. Only when the human explicitly triggers `superagent_task` action `push_issue` does the Host detect Gitee (first)/GitHub/GitLab and `owner/repo` from the target repository's Git remote (SSH or HTTPS), create or update one issue, and write `**External:** <platform>:<owner>/<repo>#<number> <url>` into the ticket head. Pushing the same `platform + owner/repo + number` updates the recorded issue instead of creating a duplicate, and different repositories may each add an `External` entry.
+- Push credentials resolve from the DSH credential store/environment layers (`GITEE_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GLAB_TOKEN`) and fall back to an existing `gitee` / `gh` / `glab` CLI login; tokens are never written to the repository, a ticket, or a log. A missing credential or issue-write permission is reported by name, never as a false success. The push only writes the title/body of the recorded issue, never closes or changes external issue state, and never calls Gitee/GitHub/GitLab work items.
+- The original `done` Task keeps its state, and the human confirms the fix and closes the bug.
 
 ### Context
 
@@ -84,7 +86,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 
 ### Task and Worker
 
-- Reuses tickets in `.scratch/<feature>/issues`; the triage `Status` remains unchanged; `Execution` / `Worker` / `Reports` and an `## Executions` section are added.
+- Reuses tickets in `.scratch/<feature>/issues`; the triage `Status` remains unchanged; `Execution` / `Worker` / `Reports`, an `## Executions` section, and the `External` links written back by an explicit human push are added.
 - Execution states: `pending / running / review / done / blocked / needs-decision / failed`; `review` and `done` are kept distinct.
 - Computes the ready frontier from `Blocked by` and execution state; unresolved blockers make a Task ineligible and are reported.
 - Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD; no fetch/rebase/push.

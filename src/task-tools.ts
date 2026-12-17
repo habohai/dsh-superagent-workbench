@@ -18,6 +18,8 @@ import type {
 } from './task-operations.js'
 import type { TaskIntegrationOperations } from './task-integration-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
+import type { ExternalIssueOperations } from './external-issue-operations.js'
+import { TRACKER_LABELS } from './issue-tracker.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
@@ -62,6 +64,17 @@ const UNRESOLVED_BLOCKER_SCHEMA = {
   },
 } as const
 
+const EXTERNAL_REFERENCE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    platform: { type: 'string', required: true },
+    ownerRepo: { type: 'string', required: true },
+    number: { type: 'string', required: true },
+    url: { type: 'string', required: true },
+  },
+} as const
+
 const TASK_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -74,6 +87,11 @@ const TASK_SCHEMA = {
     triageStatus: { type: 'string' },
     kind: { type: 'string' },
     regressionOf: { type: 'string' },
+    phenomenon: { type: 'string' },
+    reproduction: { type: 'string' },
+    expected: { type: 'string' },
+    actual: { type: 'string' },
+    originatingTask: { type: 'string' },
     execution: { type: 'string', required: true },
     worker: { type: 'string', required: true },
     reportsSummary: { type: 'string', required: true },
@@ -81,6 +99,7 @@ const TASK_SCHEMA = {
     blockers: { type: 'array', required: true, items: BLOCKER_SCHEMA },
     unresolvedBlockers: { type: 'array', required: true, items: UNRESOLVED_BLOCKER_SCHEMA },
     executionEntries: { type: 'array', required: true, items: EXECUTION_ENTRY_SCHEMA },
+    externals: { type: 'array', required: true, items: EXTERNAL_REFERENCE_SCHEMA },
     eligibility: { type: 'string', required: true },
     ready: { type: 'boolean', required: true },
     reasons: { type: 'array', required: true, items: { type: 'string' } },
@@ -179,6 +198,11 @@ const TASK_RESULT_SCHEMA = {
     execution: { type: 'integer' },
     file: { type: 'string' },
     matches: { type: 'array', items: BUG_MATCH_SCHEMA },
+    external: EXTERNAL_REFERENCE_SCHEMA,
+    created: { type: 'boolean' },
+    updated: { type: 'boolean' },
+    repo: { type: 'string' },
+    credentialSource: { type: 'string' },
     worktree: {
       type: 'object',
       additionalProperties: false,
@@ -270,20 +294,23 @@ function describeBugMatches(result: TaskBugMatchResult, title: string): string {
  * @param ctx - real DSH Host context.
  * @param operations - shared Task operations.
  * @param worktrees - shared Task worktree operations.
+ * @param integration - shared Task integration operations.
+ * @param externalIssues - explicit bug-ticket push operations.
  */
 export function registerTaskTools(
   ctx: Context,
   operations: TaskOperations,
   worktrees: TaskWorktreeOperations,
   integration: TaskIntegrationOperations,
+  externalIssues: ExternalIssueOperations,
 ): void {
   registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
-    description: 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
+    description: 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'readiness', 'set_execution', 'append_report', 'bug_matches', 'report_bug', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        enum: ['list', 'readiness', 'set_execution', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
         description: 'Task operation to perform.',
       },
@@ -345,6 +372,10 @@ export function registerTaskTools(
       discoverySource: {
         type: 'string',
         description: 'Who/when/where the bug was discovered; required when Regression of is 无.',
+      },
+      repo: {
+        type: 'string',
+        description: 'Repository worktree slot from WORKSPACE.md for push_issue; optional when the Workspace has exactly one repository.',
       },
       repos: {
         type: 'array',
@@ -481,6 +512,37 @@ export function registerTaskTools(
           changed: result.changed,
           file: result.file,
           matches: result.matches,
+        }
+      }
+      if (action === 'push_issue') {
+        if (args.task === undefined) throw new Error('task is required for push_issue.')
+        const result = await externalIssues.push({
+          agent,
+          feature,
+          task: args.task,
+          ...(args.repo === undefined ? {} : { repo: args.repo }),
+          signal: exec.signal,
+        })
+        const label = TRACKER_LABELS[result.platform]
+        const message = result.created
+          ? `Created ${label} issue ${result.ownerRepo}#${result.external.number} from bug ticket `
+            + `${result.task.id} and wrote External: ${result.platform}:${result.ownerRepo}`
+            + `#${result.external.number} ${result.external.url} back into the ticket head.`
+          : `Updated existing ${label} issue ${result.ownerRepo}#${result.external.number} for bug ticket `
+            + `${result.task.id} instead of creating a duplicate; External: ${result.platform}:`
+            + `${result.ownerRepo}#${result.external.number} ${result.external.url} is recorded.`
+        return {
+          action,
+          message,
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+          external: result.external,
+          created: result.created,
+          updated: result.updated,
+          repo: result.repo,
+          credentialSource: result.credentialSource,
         }
       }
       if (action === 'create_worktree') {
