@@ -65,6 +65,16 @@
 - `workspace-implement-spec`：现有 `workspace-run` 的薄别名，不是第二套编排/状态。Host 把人类显式调用 `workspace-implement-spec`（skill invocation 或用户消息首行命令）和 `/workspace-run` 都认作同一套一次消费的 run 授权；两者共享 `superagent_run`、状态、租约、集成与 review，`/workspace-run` 仍然可用。
 - 未决问题：spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 和 `workspace-implement-spec` 先列出未决项及其影响范围，由人明确确认后才继续（可拒绝或先回去 `workspace-grill-with-docs`），不是硬闸门，也不宣称达成共识。
 
+### Bug 反馈（`workspace-report-bug` skill）
+
+已完成 Task 之后发现 bug 时，由人显式输入 `/workspace-report-bug` 建一张本地 fix Task 票；模型和 Worker 都不能自建。新票进入 `.scratch/<feature>/issues/`，并让该 feature 的整体 review 按现有机制重新打开。
+
+- 票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。原 Task 必须存在且 `execution` 为 `done`，否则拒绝并说明原因；追溯不到时可显式写「无」，但必须同时记录发现来源（谁、何时、何处）。
+- 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。
+- 建票前先列相近票：同 feature 且 `Regression of` 指向同一原 Task 的票优先，其次按标题与现象文本相似度；只提示由人决定新建或追加，不阻断建票。
+- 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
+- 单一事实源是这张本地 Task 票：不额外写 `docs/bugs/`，不调用 Gitee/GitHub/GitLab 等外部 issue tracker。原 `done` Task 状态不变，最终由人确认修好并关闭 bug。
+
 ### 上下文
 
 - `docs/notes/context.md` 是耐久账本：稳定 id、日期、来源、性质、状态、影响范围、决定/问题、取代关系、链接。

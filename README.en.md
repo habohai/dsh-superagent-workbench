@@ -65,6 +65,16 @@ These three commands ship with the plugin and are human-only (`modelInvocable: f
 - `workspace-implement-spec`: a thin alias of `workspace-run`, not a second orchestrator or state. The Host accepts an explicit human `workspace-implement-spec` invocation (skill-invocation event or user text first line) and `/workspace-run` as the same one-shot run authorization; they share `superagent_run`, state, lease, integration, and review, and `/workspace-run` still works.
 - Unresolved questions: when the spec's `## 未决问题` section is non-empty, `workspace-to-tickets` and `workspace-implement-spec` list every unresolved item and its affected scope and continue only after explicit human confirmation (the human may refuse or go back to `workspace-grill-with-docs`). This is not a hard gate and does not claim shared understanding.
 
+### Bug feedback (`workspace-report-bug` skill)
+
+When a bug appears after a Task is done, the human explicitly invokes `/workspace-report-bug` to create one local fix Task ticket; the model and Workers cannot create one on their own. The ticket lives in `.scratch/<feature>/issues/` and reopens the feature's overall review through the existing mechanism.
+
+- The ticket head carries `**Kind:** bug` and `**Regression of:** <feature>/<NN>`. The originating Task must exist and its `execution` must be `done`; otherwise the report is rejected with the reason. When the origin truly cannot be traced, an explicit `无` is allowed only together with a recorded discovery source (who, when, and where).
+- The body records the phenomenon, reproduction steps, expected vs actual behavior, and the originating Task. The new ticket is always `Status: ready-for-agent` with an empty `Blocked by`, so it enters the `/workspace-run` dispatchable frontier directly.
+- Before writing, near-duplicate tickets are listed: tickets in the same feature with the same `Regression of` come first, then title/phenomenon text similarity. This only informs the human's choice between a new ticket and appending; it never blocks creation.
+- The skill embeds the plugin's own compact diagnosis protocol (reproduce → locate layer → root-cause hypothesis → minimal verification → fix scope), shared by the report and the later fix Task. It does not depend on or reference an external diagnosis skill, and diagnosis is not a hard gate.
+- The local Task ticket is the single source of truth: nothing is written to `docs/bugs/`, and no Gitee/GitHub/GitLab or other external issue tracker is called. The original `done` Task keeps its state, and the human confirms the fix and closes the bug.
+
 ### Context
 
 - `docs/notes/context.md` is a durable ledger: stable id, date, source, nature, status, impact scope, decision/question, supersession relationships, and links.

@@ -17,8 +17,14 @@ import {
   EXECUTION_STATES,
   REPORT_STATUSES,
   appendExecutionReport,
+  bugTextSimilarity,
+  isBugKind,
+  isNoRegression,
   normalizeNumberKey,
+  parseRegressionReference,
   parseTicketContent,
+  renderBugTicket,
+  ticketSlug,
   writeExecutionState,
 } from './task-tickets.js'
 import type { ExecutionEntry, ExecutionState, ParsedTicket, ReportStatus } from './task-tickets.js'
@@ -35,6 +41,8 @@ export type TaskOperationErrorCode =
   | 'invalid-transition'
   | 'invalid-worker'
   | 'invalid-report'
+  | 'invalid-bug-report'
+  | 'invalid-regression-of'
   | 'workspace-changed'
 
 /** Typed Task operation failure. */
@@ -81,6 +89,8 @@ export interface TaskView {
   title: string
   file: string
   triageStatus?: string
+  kind?: string
+  regressionOf?: string
   execution: string
   worker: string
   reportsSummary: string
@@ -155,6 +165,47 @@ export interface TaskMutationResult {
   execution?: number
 }
 
+/** One near-duplicate ticket shown before creating a bug ticket. */
+export interface TaskBugMatch {
+  id: string
+  feature: string
+  title: string
+  kind?: string
+  regressionOf?: string
+  execution: string
+  score: number
+  sameRegression: boolean
+  reasons: string[]
+}
+
+/** Input for listing near-duplicate tickets for a reported bug. */
+export interface TaskBugMatchInput extends TaskQueryInput {
+  title: string
+  phenomenon?: string
+  regressionOf?: string
+}
+
+/** Input for creating one local bug Task ticket. */
+export interface TaskBugReportInput extends TaskBugMatchInput {
+  reproduction: string
+  expected: string
+  actual: string
+  discoverySource?: string
+}
+
+/** Result of listing near-duplicate tickets. */
+export interface TaskBugMatchResult {
+  workspace: string
+  feature: string
+  matches: TaskBugMatch[]
+}
+
+/** Result of creating one bug ticket. */
+export interface TaskBugReportResult extends TaskMutationResult {
+  file: string
+  matches: TaskBugMatch[]
+}
+
 /** Operations exposed through the task tool and reusable by later tickets. */
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
@@ -162,6 +213,8 @@ export interface TaskOperations {
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
+  findBugMatches(input: TaskBugMatchInput): Promise<TaskBugMatchResult>
+  reportBug(input: TaskBugReportInput): Promise<TaskBugReportResult>
 }
 
 interface LoadedTicket {
@@ -221,6 +274,105 @@ function blockerCandidates(tickets: LoadedTicket[], feature: string): BlockerCan
 
 function normalizeTitleText(value: string): string {
   return value.trim().replace(/\s+/gu, ' ').toLocaleLowerCase()
+}
+
+const BUG_MATCH_LIMIT = 5
+const BUG_MATCH_THRESHOLD = 0.2
+
+function requiredBugText(value: unknown, label: string): string {
+  const text = typeof value === 'string'
+    ? value.trim().replace(/\s*\r?\n\s*/gu, ' ')
+    : ''
+  if (text === '') {
+    throw new TaskOperationError(
+      'invalid-bug-report',
+      `${label} is required for a bug ticket; describe what the human observed instead of leaving it empty.`,
+    )
+  }
+  return text
+}
+
+function optionalBugText(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replace(/\s*\r?\n\s*/gu, ' ') : ''
+}
+
+function regressionKey(value: string, feature: string): string | undefined {
+  const raw = value.trim()
+  if (raw === '') return undefined
+  if (isNoRegression(raw)) return 'none'
+  const reference = parseRegressionReference(raw, feature)
+  return reference === undefined
+    ? raw.toLocaleLowerCase()
+    : `${reference.feature}/${normalizeNumberKey(reference.number)}`.toLocaleLowerCase()
+}
+
+function matchText(ticket: LoadedTicket): string {
+  return [ticket.parsed.title, ticket.parsed.phenomenon ?? ticket.parsed.whatToBuild ?? ''].join(' ')
+}
+
+/**
+ * Rank existing tickets against a new bug report. Same-`Regression of` tickets
+ * always come first, then title/phenomenon text similarity. The list only
+ * informs the human; it never blocks creation.
+ * @param tickets - all tickets in the target feature.
+ * @param feature - feature owning the tickets.
+ * @param input - title, optional phenomenon, and optional Regression of.
+ * @returns at most five ranked near matches.
+ */
+function rankBugMatches(
+  tickets: readonly LoadedTicket[],
+  feature: string,
+  input: { title: string; phenomenon?: string; regressionOf?: string },
+): TaskBugMatch[] {
+  const requestedRegression = input.regressionOf === undefined
+    ? undefined
+    : regressionKey(input.regressionOf, feature)
+  const requestedText = [input.title, input.phenomenon ?? ''].join(' ')
+  const matches: TaskBugMatch[] = []
+  for (const ticket of tickets) {
+    const candidateRegression = ticket.parsed.regressionOf === undefined
+      ? undefined
+      : regressionKey(ticket.parsed.regressionOf, feature)
+    const sameRegression = requestedRegression !== undefined
+      && candidateRegression !== undefined
+      && requestedRegression === candidateRegression
+    const titleScore = bugTextSimilarity(input.title, ticket.parsed.title)
+    const phenomenonScore = input.phenomenon === undefined
+      ? 0
+      : bugTextSimilarity(
+        input.phenomenon,
+        ticket.parsed.phenomenon ?? ticket.parsed.whatToBuild ?? '',
+      )
+    const score = Math.max(
+      bugTextSimilarity(requestedText, matchText(ticket)),
+      titleScore,
+      phenomenonScore,
+    )
+    if (!sameRegression && score < BUG_MATCH_THRESHOLD) continue
+    const reasons: string[] = []
+    if (sameRegression) reasons.push(`same Regression of ${requestedRegression}`)
+    if (titleScore >= BUG_MATCH_THRESHOLD) reasons.push('similar title')
+    if (phenomenonScore >= BUG_MATCH_THRESHOLD) reasons.push('similar phenomenon')
+    if (reasons.length === 0) reasons.push('similar text')
+    matches.push({
+      id: `${feature}/${ticket.number}`,
+      feature,
+      title: ticket.parsed.title,
+      ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
+      ...(ticket.parsed.regressionOf === undefined ? {} : { regressionOf: ticket.parsed.regressionOf }),
+      execution: ticket.parsed.execution ?? 'pending',
+      score: Number(score.toFixed(3)),
+      sameRegression,
+      reasons,
+    })
+  }
+  return matches
+    .sort((left, right) => {
+      if (left.sameRegression !== right.sameRegression) return left.sameRegression ? -1 : 1
+      if (left.score !== right.score) return right.score - left.score
+      return left.id.localeCompare(right.id, undefined, { numeric: true })
+    })
+    .slice(0, BUG_MATCH_LIMIT)
 }
 
 function resolvedBlocker(raw: string, candidate: BlockerCandidate): TaskBlockerView {
@@ -368,6 +520,34 @@ function buildTaskView(
   if (executionValid && execution !== 'running' && worker !== 'none' && worker !== '') {
     errors.push(`Worker must be none unless execution is running (found ${JSON.stringify(worker)})`)
   }
+  if (isBugKind(ticket.parsed.kind)) {
+    const rawRegression = ticket.parsed.regressionOf?.trim() ?? ''
+    if (rawRegression === '') {
+      errors.push('bug ticket has no Regression of')
+    } else if (isNoRegression(rawRegression)) {
+      if ((ticket.parsed.discoverySource ?? '').trim() === '') {
+        errors.push('bug ticket with Regression of 无 has no recorded discovery source')
+      }
+    } else {
+      const reference = parseRegressionReference(rawRegression, feature)
+      if (reference === undefined) {
+        errors.push(`invalid Regression of ${JSON.stringify(rawRegression)}; expected <feature>/<NN> or 无`)
+      } else if (reference.feature === feature) {
+        const targetMatches = allTickets
+          .filter(candidate => candidate.numberKey === normalizeNumberKey(reference.number))
+        if (targetMatches.length === 0) {
+          errors.push(`Regression of target ${reference.id} was not found in feature ${feature}`)
+        } else if (targetMatches.length > 1) {
+          errors.push(`Regression of target ${reference.id} is ambiguous in feature ${feature}`)
+        } else {
+          const targetExecution = targetMatches[0]!.parsed.execution ?? 'pending'
+          if (targetExecution !== 'done') {
+            errors.push(`Regression of target ${reference.id} is ${targetExecution}, not done`)
+          }
+        }
+      }
+    }
+  }
   const reasons: string[] = []
   let eligibility: TaskEligibility
   let ready = false
@@ -399,6 +579,8 @@ function buildTaskView(
     title: ticket.parsed.title,
     file: `.scratch/${feature}/issues/${ticket.fileName}`,
     ...(ticket.parsed.triageStatus === undefined ? {} : { triageStatus: ticket.parsed.triageStatus }),
+    ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
+    ...(ticket.parsed.regressionOf === undefined ? {} : { regressionOf: ticket.parsed.regressionOf }),
     execution,
     worker,
     reportsSummary,
@@ -741,6 +923,174 @@ export function createTaskOperations(
           task: buildTaskView(updated, refreshed, feature),
           changed: appended.changed,
           execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async findBugMatches(input) {
+      const feature = normalizeFeature(input.feature)
+      const title = requiredBugText(input.title, 'Bug title')
+      const phenomenon = optionalBugText(input.phenomenon)
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        return {
+          workspace: root,
+          feature,
+          matches: rankBugMatches(tickets, feature, {
+            title,
+            ...(phenomenon === '' ? {} : { phenomenon }),
+            ...(input.regressionOf === undefined ? {} : { regressionOf: input.regressionOf }),
+          }),
+        }
+      })
+    },
+
+    async reportBug(input) {
+      const feature = normalizeFeature(input.feature)
+      const title = requiredBugText(input.title, 'Bug title')
+      const phenomenon = requiredBugText(input.phenomenon, 'Phenomenon')
+      const reproduction = requiredBugText(input.reproduction, 'Reproduction steps')
+      const expected = requiredBugText(input.expected, 'Expected behavior')
+      const actual = requiredBugText(input.actual, 'Actual behavior')
+      const discoverySource = optionalBugText(input.discoverySource)
+      const rawRegression = optionalBugText(input.regressionOf)
+      if (rawRegression === '') {
+        throw new TaskOperationError(
+          'invalid-regression-of',
+          'Regression of is required for a bug ticket. Use <feature>/<NN> for a Task whose execution is done, '
+            + 'or 无 together with a recorded discovery source.',
+        )
+      }
+      const noRegression = isNoRegression(rawRegression)
+      const reference = noRegression ? undefined : parseRegressionReference(rawRegression, feature)
+      if (!noRegression && reference === undefined) {
+        throw new TaskOperationError(
+          'invalid-regression-of',
+          `Invalid Regression of ${JSON.stringify(rawRegression)}. Use <feature>/<NN> or 无.`,
+        )
+      }
+      if (noRegression && discoverySource === '') {
+        throw new TaskOperationError(
+          'invalid-regression-of',
+          'Regression of 无 is allowed only when the discovery source is recorded. '
+            + 'Say who found the bug, when, and where (for example a user report or a failed verification).',
+        )
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        let targetId = '无'
+        if (reference !== undefined) {
+          let targetFeature: string
+          try {
+            targetFeature = normalizeFeature(reference.feature)
+          } catch {
+            throw new TaskOperationError(
+              'invalid-regression-of',
+              `Regression of target ${JSON.stringify(reference.id)} does not name a valid feature.`,
+            )
+          }
+          let targetTickets: LoadedTicket[]
+          if (targetFeature === feature) {
+            targetTickets = tickets
+          } else {
+            try {
+              targetTickets = await loadTickets(root, targetFeature)
+            } catch (error) {
+              if (error instanceof TaskOperationError && error.code === 'feature-not-found') {
+                throw new TaskOperationError(
+                  'invalid-regression-of',
+                  `Regression of target ${reference.id} was not found: feature ${JSON.stringify(targetFeature)} `
+                    + 'has no issues directory.',
+                )
+              }
+              throw error
+            }
+          }
+          const targetMatches = targetTickets
+            .filter(ticket => ticket.numberKey === normalizeNumberKey(reference.number))
+          if (targetMatches.length === 0) {
+            throw new TaskOperationError(
+              'invalid-regression-of',
+              `Regression of target ${reference.id} was not found in feature ${JSON.stringify(targetFeature)}.`,
+            )
+          }
+          if (targetMatches.length > 1) {
+            throw new TaskOperationError(
+              'invalid-regression-of',
+              `Regression of target ${reference.id} is ambiguous in feature ${JSON.stringify(targetFeature)}: `
+                + targetMatches.map(ticket => ticket.fileName).join(', '),
+            )
+          }
+          const target = targetMatches[0]!
+          const targetExecution = target.parsed.execution ?? 'pending'
+          if (targetExecution !== 'done') {
+            throw new TaskOperationError(
+              'invalid-regression-of',
+              `Regression of target ${reference.id} is ${targetExecution}, not done. A bug ticket may only reference `
+                + 'a Task whose execution is done; use 无 with a discovery source when the origin cannot be traced.',
+            )
+          }
+          targetId = `${targetFeature}/${target.number}`
+        }
+        const matches = rankBugMatches(tickets, feature, {
+          title,
+          phenomenon,
+          regressionOf: noRegression ? '无' : targetId,
+        })
+        const issuesDirectory = join(root, '.scratch', feature, 'issues')
+        await mkdir(issuesDirectory, { recursive: true })
+        const used = new Set(tickets.map(ticket => ticket.fileName))
+        let number = tickets.reduce(
+          (max, ticket) => Math.max(max, Number(ticket.numberKey) || 0),
+          0,
+        ) + 1
+        let fileName = ''
+        for (;;) {
+          const label = String(number).padStart(2, '0')
+          const candidate = `${label}-${ticketSlug(title)}.md`
+          if (!used.has(candidate)) {
+            try {
+              await writeFile(
+                join(issuesDirectory, candidate),
+                renderBugTicket({
+                  number: label,
+                  title,
+                  phenomenon,
+                  reproduction,
+                  expected,
+                  actual,
+                  regressionOf: noRegression ? '无' : targetId,
+                  originatingTask: noRegression ? '无' : targetId,
+                  ...(discoverySource === '' ? {} : { discoverySource }),
+                }),
+                { encoding: 'utf8', flag: 'wx' },
+              )
+              fileName = candidate
+              break
+            } catch (error) {
+              if (!(error !== null && typeof error === 'object'
+                && 'code' in error && error.code === 'EEXIST')) {
+                throw error
+              }
+            }
+          }
+          number += 1
+        }
+        const refreshed = await loadTickets(root, feature)
+        const created = refreshed.find(ticket => ticket.fileName === fileName)
+        if (created === undefined) {
+          throw new TaskOperationError(
+            'task-not-found',
+            `Bug ticket ${feature}/${fileName} disappeared after writing.`,
+          )
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(created, refreshed, feature),
+          changed: true,
+          file: `.scratch/${feature}/issues/${fileName}`,
+          matches,
         }
       })
     },
