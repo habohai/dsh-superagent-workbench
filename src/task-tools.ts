@@ -12,6 +12,7 @@ import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type {
   TaskBugMatchResult,
   TaskListResult,
+  TaskNeedYouResult,
   TaskOperations,
   TaskReadinessResult,
   TaskView,
@@ -41,6 +42,7 @@ const EXECUTION_ENTRY_SCHEMA = {
     verification: { type: 'array', items: { type: 'string' } },
     unresolved: { type: 'array', items: { type: 'string' } },
     continuation: { type: 'string' },
+    needs: { type: 'array', items: { type: 'string' } },
   },
 } as const
 
@@ -152,6 +154,9 @@ const TASK_SCHEMA = {
     ready: { type: 'boolean', required: true },
     reasons: { type: 'array', required: true, items: { type: 'string' } },
     errors: { type: 'array', required: true, items: { type: 'string' } },
+    stage: { type: 'string', required: true },
+    waitsFor: { type: 'string' },
+    needs: { type: 'array', items: { type: 'string' } },
   },
 } as const
 
@@ -341,6 +346,19 @@ function describeReadiness(result: TaskReadinessResult): string {
   return parts.join('\n')
 }
 
+function describeNeedYou(result: TaskNeedYouResult): string {
+  if (result.tasks.length === 0) {
+    return 'No tickets in this Workspace are waiting for a person.'
+  }
+  const lines = result.tasks.map(task => (
+    `- ${task.id} ${JSON.stringify(task.title)} (feature ${task.feature}): `
+      + `${task.waitsFor ?? 'unknown'}; execution=${task.execution}`
+  ))
+  return `${result.tasks.length} ticket(s) in this Workspace are waiting for a person `
+    + '(answer = a human answer, review = human acceptance, blocked = human handling):'
+    + `\n${lines.join('\n')}`
+}
+
 function describeBugMatches(result: TaskBugMatchResult, title: string): string {
   if (result.matches.length === 0) {
     return `No near-duplicate tickets found in feature ${result.feature} for ${JSON.stringify(title)}.`
@@ -373,18 +391,17 @@ export function registerTaskTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
-    description: 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The main Session must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
+    description: 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The main Session must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'readiness', 'set_execution', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        enum: ['list', 'need_you', 'readiness', 'set_execution', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
-        description: 'Task operation to perform.',
+        description: 'Task operation to perform. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.',
       },
       feature: {
         type: 'string',
-        required: true,
-        description: 'Feature directory name under .scratch/ whose issues/ tickets are read.',
+        description: 'Feature directory name under .scratch/ whose issues/ tickets are read. Required for every action except need_you, which reads every feature in the Workspace.',
       },
       task: {
         type: 'string',
@@ -411,6 +428,11 @@ export function registerTaskTools(
       reference: {
         type: 'string',
         description: 'Report reference (path, commit, or link) for append_report.',
+      },
+      needs: {
+        type: 'array',
+        items: { type: 'string', enum: ['answer', 'review', 'blocked'] },
+        description: 'Optional structured human needs for append_report: answer (a human answer), review (human acceptance), or blocked (human handling). Must agree with reportStatus: done -> review, needs-decision -> answer, blocked/failed -> blocked; a conflicting value is rejected.',
       },
       title: {
         type: 'string',
@@ -489,7 +511,20 @@ export function registerTaskTools(
         throw new Error('superagent_task requires a calling Agent (the Workspace main Session).')
       }
       const agent = exec.agent
-      const { action, feature } = args
+      const { action } = args
+      if (action === 'need_you') {
+        const result = await operations.needYou({ agent, signal: exec.signal })
+        return {
+          action,
+          message: describeNeedYou(result),
+          workspace: result.workspace,
+          tasks: result.tasks,
+        }
+      }
+      const feature = args.feature
+      if (feature === undefined) {
+        throw new Error(`feature is required for ${String(action)}.`)
+      }
       if (action === 'list') {
         const result = await operations.list({ agent, feature, signal: exec.signal })
         return {
@@ -544,6 +579,7 @@ export function registerTaskTools(
           ...(args.worker === undefined ? {} : { worker: args.worker }),
           ...(args.summary === undefined ? {} : { summary: args.summary }),
           ...(args.reference === undefined ? {} : { reference: args.reference }),
+          ...(args.needs === undefined ? {} : { needs: args.needs }),
           signal: exec.signal,
         })
         return {

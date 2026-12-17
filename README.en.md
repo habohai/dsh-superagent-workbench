@@ -97,6 +97,8 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - Task Packet five-block validation: task contract, per-repo resources, human-confirmed facts only, permissions and tools, delivery contract; missing resources cause refusal, and scope is not expanded automatically.
 - Workers are spawned through the official subagent `spawn` as non-inherited, with cwd at the task root; tools/skills are restricted by the Task Packet, plugin orchestration tools are disabled for Workers, and `structured_output` is preserved.
 - Report validation: `done` must have verification evidence, non-`done` must state the reason/completed portion; a write Task's `done` Report must also list at least one commit SHA in the optional `commits` field; `done` is written back as `review`.
+- A Report may carry optional structured `needs`: `answer` (a human answer), `review` (human acceptance), or `blocked` (human handling). The Host validates them against the Report status (`done` → `review`, `needs-decision` → `answer`, `blocked`/`failed` → `blocked`) and the ticket execution state; conflicting combinations are rejected with a reason. Old tickets without needs fall back to execution-state derivation and are not backfilled.
+- `need-you` is a pure derived query (no table): `src/task-stage.ts` derives `person / working / idle / ended` from the execution state, latest Worker Report status, and `needs` in a fixed order. `pending` (waiting on dependencies) and `running` are never `person`; `done` is `ended`. The `superagent_task` action `need_you` read-only returns every `person`-stage ticket in the current Workspace (id, title, feature, what it waits for) without changing state.
 
 ### Integration and cleanup
 

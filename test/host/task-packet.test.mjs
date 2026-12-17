@@ -233,7 +233,7 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   assert.deepEqual(permissions.whenToReportOrAsk, ['Ask the main Session before widening the scope.'])
   assert.deepEqual(permissions.modelRoute, { provider: 'deepseek-official', model: 'deepseek-flash' })
   assert.equal(delivery.report.tool, 'structured_output')
-  assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits'])
+  assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits', 'needs'])
   assert.deepEqual(delivery.report.statuses, ['done', 'blocked', 'needs-decision', 'failed'])
   assert.ok(delivery.report.rules.some(rule => /verification/i.test(rule)))
 
@@ -895,7 +895,7 @@ test('a Kind: bug Task Packet carries the diagnosis protocol and evidence requir
   assert.ok(rules.some(rule => /post-fix:/.test(rule)))
   assert.ok(rules.some(rule => /unresolved/.test(rule)))
   assert.deepEqual(value.packet.delivery.report.fields,
-    ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits'])
+    ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits', 'needs'])
   assert.deepEqual(value.packet.delivery.report.statuses,
     ['done', 'blocked', 'needs-decision', 'failed'])
 

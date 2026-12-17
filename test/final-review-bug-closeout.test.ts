@@ -57,6 +57,7 @@ function task(overrides: Partial<TaskView> = {}): TaskView {
     ready: false,
     reasons: [],
     errors: [],
+    stage: 'idle',
     ...overrides,
   }
 }

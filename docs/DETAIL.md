@@ -122,6 +122,8 @@
 - Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用，`structured_output` 保留；Worker 不能写票或 Context。
 - Report：`done` 必须有非空验证证据；非 `done` 必须说明原因与已完成部分；写 Task 的 `done` Report 还必须在 `commits` 中列出至少一个 commit SHA，供集成校验；无效或缺失 Report 记为 failed，不伪造成功。
 - Worker `done` → 票进入 `review`，其余状态映射为对应执行状态；Report 追加在 `## Executions`，不覆盖票上其他内容。
+- Report 可选的结构化 `needs`（`answer` / `review` / `blocked`）写在对应 `### Execution N` 的 `- **Needs:**` 行（缺省不写）；Host 校验 `needs` 与 `reportStatus` 的映射（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）以及当前执行状态（只能处于 `running` 或映射后的状态；`done` 票不重开），冲突时拒绝写入并说明原因。老票没有 `needs` 时按执行状态推导，不回填。
+- `need-you` 没有第二份存储：`src/task-stage.ts` 的纯函数从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序（`done` → ended；`pending` / `running` 先行排除出 person；再 `answer` → `review` → `blocked`）推导 `person / working / idle / ended`。`superagent_task` 的 `need_you` action 只读遍历当前 Workspace 所有 feature，返回 `stage === 'person'` 的票（`id`、`title`、`feature`、`waitsFor`）且不改变任何状态。
 
 ### 集成与清理
 
@@ -174,7 +176,7 @@
 | `superagent_init` | 初始化状态查询、范围选择后的执行（`execute`）、范围 3 侦察（`recon`） |
 | `superagent_context` | 主会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
 | `superagent_context_brief` | 只读，按需获取同一规则生成的 context brief（Worker 禁用） |
-| `superagent_task` | 读取 Task、就绪 frontier、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report、预览/导入外部 issue（`import_issue_preview` / `import_issue_apply`）、推送 bug 票到外部 issue（`push_issue`）、集成（`integrate`） |
+| `superagent_task` | 读取 Task、就绪 frontier、待你处理（`need_you`，只读返回全部 person 阶段票）、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report（可带结构化 `needs`）、预览/导入外部 issue（`import_issue_preview` / `import_issue_apply`）、推送 bug 票到外部 issue（`push_issue`）、集成（`integrate`） |
 | `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
 | `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
 | `superagent_run` | 启动/查询一次确定性的 `/workspace-run` 循环 |

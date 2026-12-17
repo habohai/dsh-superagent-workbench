@@ -29,6 +29,52 @@ export const REPORT_STATUSES = ['done', 'blocked', 'needs-decision', 'failed'] a
 /** Report status a Worker can submit. */
 export type ReportStatus = (typeof REPORT_STATUSES)[number]
 
+/**
+ * Structured human need a Worker Report can declare. The value says what a
+ * person still has to do: answer a question, review/accept the result, or
+ * handle a blocked/failed ticket. The Host validates the value against the
+ * Report status and ticket execution state; it is never inferred from prose.
+ */
+export const REPORT_NEEDS = ['answer', 'review', 'blocked'] as const
+
+/** One structured human need declared by a Worker Report. */
+export type ReportNeed = (typeof REPORT_NEEDS)[number]
+
+/**
+ * Normalize a structured Report `needs` value.
+ * @param value - candidate array of need kinds.
+ * @returns the deduplicated needs, or a human-readable invalidity reason.
+ */
+export function normalizeReportNeeds(
+  value: unknown,
+): { ok: true; needs: ReportNeed[] } | { ok: false; reason: string } {
+  if (value === undefined) return { ok: true, needs: [] }
+  if (!Array.isArray(value)) {
+    return { ok: false, reason: 'Report needs must be an array of answer, review, or blocked.' }
+  }
+  const needs: ReportNeed[] = []
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== 'string' || !(REPORT_NEEDS as readonly string[]).includes(entry)) {
+      return {
+        ok: false,
+        reason: `Report needs[${index}] must be one of ${REPORT_NEEDS.join(', ')}; received ${JSON.stringify(entry)}.`,
+      }
+    }
+    if (!needs.includes(entry as ReportNeed)) needs.push(entry as ReportNeed)
+  }
+  return { ok: true, needs }
+}
+
+function parseReportNeedsText(value: string): ReportNeed[] {
+  const needs: ReportNeed[] = []
+  for (const raw of value.split(/[\s,，;；]+/u)) {
+    const token = raw.trim().toLowerCase()
+    if (token === '' || !(REPORT_NEEDS as readonly string[]).includes(token)) continue
+    if (!needs.includes(token as ReportNeed)) needs.push(token as ReportNeed)
+  }
+  return needs
+}
+
 export const EXECUTIONS_HEADING = '## Executions'
 export const EXECUTIONS_PLACEHOLDER = '<!-- Execution reports append below this line. -->'
 
@@ -44,6 +90,7 @@ export interface ExecutionEntry {
   verification?: string[]
   unresolved?: string[]
   continuation?: string
+  needs?: ReportNeed[]
 }
 
 /** Parsed fields of one Task ticket. */
@@ -418,7 +465,7 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
       continue
     }
     if (current === undefined) continue
-    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
+    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Needs|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
     if (field !== null) {
       listField = undefined
       const value = field[2] ?? ''
@@ -430,6 +477,11 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
         case 'Time': current.time = value; break
         case 'Summary': current.summary = value; break
         case 'Reference': current.reference = value; break
+        case 'Needs': {
+          const needs = parseReportNeedsText(value)
+          if (needs.length > 0) current.needs = needs
+          break
+        }
         case 'Artifacts':
           current.artifacts = listValue
           if (trimmed === '') listField = 'artifacts'
@@ -705,6 +757,7 @@ function appendExecutionEntryBlock(lines: string[], entry: ExecutionEntry): void
     ...(entry.time === undefined ? [] : [`- **Time:** ${entry.time}`]),
     ...(entry.summary === undefined ? [] : [`- **Summary:** ${entry.summary}`]),
     ...(entry.reference === undefined ? [] : [`- **Reference:** ${entry.reference}`]),
+    ...(entry.needs === undefined ? [] : [`- **Needs:** ${entry.needs.join(', ')}`]),
     ...reportListLines('Artifacts', entry.artifacts),
     ...reportListLines('Verification', entry.verification),
     ...reportListLines('Unresolved', entry.unresolved),
@@ -728,6 +781,7 @@ function reportIdentity(entry: {
   verification?: string[]
   unresolved?: string[]
   continuation?: string
+  needs?: ReportNeed[]
 }): string {
   return [
     entry.status,
@@ -738,6 +792,7 @@ function reportIdentity(entry: {
     JSON.stringify(entry.verification ?? null),
     JSON.stringify(entry.unresolved ?? null),
     entry.continuation ?? '',
+    JSON.stringify(entry.needs ?? null),
   ].join('\u0000')
 }
 
@@ -773,6 +828,7 @@ export function appendExecutionReport(
     verification?: string[]
     unresolved?: string[]
     continuation?: string
+    needs?: ReportNeed[]
     time: string
   },
 ): { content: string; entry: ExecutionEntry; changed: boolean } {
@@ -782,6 +838,8 @@ export function appendExecutionReport(
   const verification = singleLineList(values.verification)
   const unresolved = singleLineList(values.unresolved)
   const continuation = singleLine(values.continuation)
+  const normalizedNeeds = normalizeReportNeeds(values.needs)
+  if (!normalizedNeeds.ok) throw new TypeError(normalizedNeeds.reason)
   const candidate = {
     status: values.status,
     worker: values.worker,
@@ -791,6 +849,7 @@ export function appendExecutionReport(
     ...(verification === undefined ? {} : { verification }),
     ...(unresolved === undefined ? {} : { unresolved }),
     ...(continuation === undefined ? {} : { continuation }),
+    ...(normalizedNeeds.needs.length === 0 ? {} : { needs: normalizedNeeds.needs }),
   }
   let entry = entries.find(existing => reportIdentity(existing) === reportIdentity(candidate))
   let appended = false
@@ -807,6 +866,7 @@ export function appendExecutionReport(
       ...(candidate.verification === undefined ? {} : { verification: candidate.verification }),
       ...(candidate.unresolved === undefined ? {} : { unresolved: candidate.unresolved }),
       ...(candidate.continuation === undefined ? {} : { continuation: candidate.continuation }),
+      ...(candidate.needs === undefined ? {} : { needs: candidate.needs }),
     }
     entries.push(entry)
     appended = true

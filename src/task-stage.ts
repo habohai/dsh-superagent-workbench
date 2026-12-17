@@ -1,0 +1,189 @@
+/**
+ * Pure Task stage derivation for `need-you`.
+ *
+ * `need-you` is a derived query, never a stored table: the inputs are the
+ * ticket's execution state, the latest Worker Report status, and that Report's
+ * structured `needs`. The classification order below is the single
+ * implementation of "现在只能由人做的事" and is shared by every Task view and the
+ * workspace-wide `need_you` query.
+ *
+ * Rule order (fixed):
+ *   ended   -> execution === done (a terminal ticket is never reopened)
+ *   idle    -> execution === pending (waiting for dependencies; never a person)
+ *   working -> execution === running (a live Worker owns it; never a person)
+ *   person / answer  -> needs answer, status needs-decision, or state needs-decision
+ *   person / review  -> needs review, status done, or state review
+ *   person / blocked -> needs blocked, status blocked/failed, or state blocked/failed
+ *   idle    -> any other (invalid or legacy) execution state
+ *
+ * `pending` and `running` are checked before any Report-driven rule so they are
+ * never classified as `person`.
+ */
+
+import { EXECUTION_STATES, REPORT_NEEDS } from './task-tickets.js'
+import type { ExecutionEntry, ExecutionState, ReportNeed, ReportStatus } from './task-tickets.js'
+
+/** The four derived Task stages. */
+export const TASK_STAGES = ['person', 'working', 'idle', 'ended'] as const
+
+/** One derived Task stage. */
+export type TaskStage = (typeof TASK_STAGES)[number]
+
+/** Mapping from a valid Worker Report status to the execution state it moves to. */
+export const REPORT_STATUS_EXECUTION_STATE: Readonly<Record<ReportStatus, ExecutionState>> = {
+  done: 'review',
+  blocked: 'blocked',
+  'needs-decision': 'needs-decision',
+  failed: 'failed',
+}
+
+/**
+ * Which structured `needs` value is consistent with each Report status.
+ * A Report cannot declare an unrelated human need.
+ */
+export const REPORT_STATUS_NEEDS: Readonly<Record<ReportStatus, readonly ReportNeed[]>> = {
+  done: ['review'],
+  blocked: ['blocked'],
+  'needs-decision': ['answer'],
+  failed: ['blocked'],
+}
+
+/**
+ * The Task execution state a valid Worker Report status moves to.
+ * @param status - validated Worker Report status.
+ * @returns the Task execution state for that Report status.
+ */
+export function executionStateForReportStatus(status: ReportStatus): ExecutionState {
+  return REPORT_STATUS_EXECUTION_STATE[status]
+}
+
+/**
+ * Whether one `## Executions` entry is a Worker Report rather than a
+ * main-Session/integration report. Only Worker Reports contribute the Report
+ * status and structured needs used for stage derivation.
+ * @param entry - one execution entry.
+ * @returns true for a Worker Report entry.
+ */
+export function isWorkerReportEntry(entry: Pick<ExecutionEntry, 'reference' | 'worker'>): boolean {
+  if (typeof entry.reference === 'string' && entry.reference.startsWith('worker-session:')) return true
+  const worker = typeof entry.worker === 'string' ? entry.worker.trim() : ''
+  return worker !== '' && worker !== 'none'
+}
+
+/**
+ * The latest Worker Report entry (highest execution number).
+ * @param entries - all execution entries on the ticket.
+ * @returns the latest Worker Report, or undefined when the ticket has none.
+ */
+export function latestWorkerReportEntry(
+  entries: readonly ExecutionEntry[],
+): ExecutionEntry | undefined {
+  let latest: ExecutionEntry | undefined
+  for (const entry of entries) {
+    if (!isWorkerReportEntry(entry)) continue
+    if (latest === undefined || entry.execution >= latest.execution) latest = entry
+  }
+  return latest
+}
+
+/** Inputs to the pure stage derivation. */
+export interface TaskStageInput {
+  /** Ticket `**Execution:**` value; unknown values are treated as idle. */
+  execution: string
+  /** Latest Worker Report status, when the ticket has one. */
+  reportStatus?: string
+  /** Structured needs declared by that Report. */
+  needs?: readonly string[]
+}
+
+/** Result of the pure stage derivation. */
+export interface TaskStageResult {
+  stage: TaskStage
+  /** What a person still has to do; present exactly when stage is `person`. */
+  waitsFor?: ReportNeed
+}
+
+function allowedNeed(value: unknown): value is ReportNeed {
+  return typeof value === 'string' && (REPORT_NEEDS as readonly string[]).includes(value)
+}
+
+function declaredNeeds(needs: readonly string[] | undefined): Set<ReportNeed> {
+  const result = new Set<ReportNeed>()
+  for (const need of needs ?? []) {
+    if (allowedNeed(need)) result.add(need)
+  }
+  return result
+}
+
+/**
+ * Derive one Task stage from its execution state, latest Report status, and
+ * structured needs.
+ *
+ * `pending` (waiting on dependencies) and `running` are never `person`. A
+ * `done` ticket is always `ended`. A Report without structured `needs` falls
+ * back to the execution state / Report status so old tickets need no
+ * backfill.
+ * @param input - the three derivation inputs.
+ * @returns the stage and, for `person`, the human action it waits for.
+ */
+export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
+  const execution = typeof input.execution === 'string' ? input.execution : ''
+  if (execution === 'done') return { stage: 'ended' }
+  if (execution === 'pending') return { stage: 'idle' }
+  if (execution === 'running') return { stage: 'working' }
+  // An invalid/unknown execution state is not a trustworthy person signal.
+  if (!(EXECUTION_STATES as readonly string[]).includes(execution)) return { stage: 'idle' }
+
+  const needs = declaredNeeds(input.needs)
+  const reportStatus = input.reportStatus
+  if (needs.has('answer') || reportStatus === 'needs-decision' || execution === 'needs-decision') {
+    return { stage: 'person', waitsFor: 'answer' }
+  }
+  if (needs.has('review') || reportStatus === 'done' || execution === 'review') {
+    return { stage: 'person', waitsFor: 'review' }
+  }
+  if (needs.has('blocked')
+    || reportStatus === 'blocked' || reportStatus === 'failed'
+    || execution === 'blocked' || execution === 'failed') {
+    return { stage: 'person', waitsFor: 'blocked' }
+  }
+  return { stage: 'idle' }
+}
+
+/** Input for validating a structured `needs` value against the ticket. */
+export interface ReportNeedsConflictInput {
+  needs?: readonly ReportNeed[]
+  reportStatus: ReportStatus
+  /** Current `**Execution:**` value of the ticket being reported on. */
+  execution: string
+}
+
+/**
+ * Reject a structured `needs` value that conflicts with the Report status or
+ * the ticket execution state. An absent/empty `needs` is always consistent.
+ *
+ * A Report with needs may be recorded only while the ticket is `running` (the
+ * Worker is about to submit it) or already in the execution state its Report
+ * status maps to. A `done` ticket is terminal and is never reopened.
+ * @param input - the needs, Report status, and current execution state.
+ * @returns a human-readable conflict reason, or undefined when consistent.
+ */
+export function conflictingReportNeeds(input: ReportNeedsConflictInput): string | undefined {
+  const needs = input.needs ?? []
+  if (needs.length === 0) return undefined
+  const allowed = REPORT_STATUS_NEEDS[input.reportStatus]
+  for (const need of needs) {
+    if (!allowed.includes(need)) {
+      return `Report needs ${JSON.stringify(need)} conflicts with Report status ${JSON.stringify(input.reportStatus)}: `
+        + `a ${input.reportStatus} Report may only declare needs ${allowed.map(value => JSON.stringify(value)).join(', ')}. `
+        + 'Use answer with needs-decision, review with done, and blocked with blocked or failed.'
+    }
+  }
+  const target = REPORT_STATUS_EXECUTION_STATE[input.reportStatus]
+  if (input.execution !== 'running' && input.execution !== target) {
+    return `Report needs ${needs.map(value => JSON.stringify(value)).join(', ')} conflict with ticket execution state `
+      + `${JSON.stringify(input.execution)}: a ${input.reportStatus} Report may only declare needs while the ticket is `
+      + `running or ${target}. A Report cannot reopen or reclassify the ticket.`
+  }
+  return undefined
+}

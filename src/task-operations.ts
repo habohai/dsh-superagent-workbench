@@ -20,6 +20,7 @@ import {
   bugTextSimilarity,
   isBugKind,
   isNoRegression,
+  normalizeReportNeeds,
   normalizeNumberKey,
   normalizeTicketExternalReference,
   upsertExternalReference,
@@ -30,11 +31,19 @@ import {
   ticketSlug,
   writeExecutionState,
 } from './task-tickets.js'
+import {
+  conflictingReportNeeds,
+  deriveTaskStage,
+  isWorkerReportEntry,
+  latestWorkerReportEntry,
+} from './task-stage.js'
+import type { TaskStage } from './task-stage.js'
 import type {
   ExecutionEntry,
   ExecutionState,
   ImportedBugVerdict,
   ParsedTicket,
+  ReportNeed,
   ReportStatus,
   TicketExternalReference,
 } from './task-tickets.js'
@@ -120,6 +129,12 @@ export interface TaskView {
   ready: boolean
   reasons: string[]
   errors: string[]
+  /** Pure `need-you` stage derived from execution, latest Report status, and needs. */
+  stage: TaskStage
+  /** What a person must still do; present only when stage is `person`. */
+  waitsFor?: ReportNeed
+  /** Structured needs declared by the latest Worker Report, when any. */
+  needs?: ReportNeed[]
 }
 
 /** Input common to read operations. */
@@ -140,6 +155,13 @@ export interface TaskListResult {
 export interface TaskReadinessResult extends TaskListResult {
   ready: string[]
   ineligible: string[]
+}
+
+/** Result of the workspace-wide person-stage query. */
+export interface TaskNeedYouResult {
+  workspace: string
+  /** Every ticket whose derived stage is `person`, across all features. */
+  tasks: TaskView[]
 }
 
 /** Input for reading one Task's execution state. */
@@ -172,6 +194,7 @@ export interface TaskAppendReportInput extends TaskQueryInput {
   verification?: string[]
   unresolved?: string[]
   continuation?: string
+  needs?: ReportNeed[]
 }
 
 /** Result of one Task mutation. */
@@ -269,6 +292,7 @@ export interface TaskBugReportResult extends TaskMutationResult {
 /** Operations exposed through the task tool and reusable by later tickets. */
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
+  needYou(input: { agent: Agent; signal?: AbortSignal }): Promise<TaskNeedYouResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
@@ -591,6 +615,12 @@ function buildTaskView(
 ): TaskView {
   const execution = ticket.parsed.execution ?? 'pending'
   const executionValid = validStates.includes(execution)
+  const latestReport = latestWorkerReportEntry(ticket.parsed.executionEntries)
+  const stage = deriveTaskStage({
+    execution,
+    ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
+    ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
+  })
   const worker = ticket.parsed.worker ?? 'none'
   const reportsSummary = ticket.parsed.reports ?? 'none'
   const blockers = resolveBlockedBy(
@@ -689,6 +719,9 @@ function buildTaskView(
     ready,
     reasons,
     errors,
+    stage: stage.stage,
+    ...(stage.waitsFor === undefined ? {} : { waitsFor: stage.waitsFor }),
+    ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
   }
 }
 
@@ -809,12 +842,6 @@ function allowedTargets(from: string): string[] {
   return ['running']
 }
 
-function isWorkerReportEntry(entry: ExecutionEntry): boolean {
-  if (typeof entry.reference === 'string' && entry.reference.startsWith('worker-session:')) return true
-  const worker = typeof entry.worker === 'string' ? entry.worker.trim() : ''
-  return worker !== '' && worker !== 'none'
-}
-
 /**
  * Describe the regression evidence a bug fix Task is missing before it may
  * enter done. A bug fix Task is executed by a Worker, so its latest Worker
@@ -900,6 +927,31 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         return { workspace: root, feature, tasks: await viewsFor(root, feature, tickets) }
+      })
+    },
+
+    async needYou(input) {
+      return await locked(input, async (root) => {
+        const tasks: TaskView[] = []
+        for (const name of await featureDirectories(root)) {
+          let feature: string
+          try {
+            feature = normalizeFeature(name)
+          } catch {
+            continue
+          }
+          let tickets: LoadedTicket[]
+          try {
+            tickets = await loadTickets(root, feature)
+          } catch (error) {
+            if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
+            throw error
+          }
+          for (const task of await viewsFor(root, feature, tickets)) {
+            if (task.stage === 'person') tasks.push(task)
+          }
+        }
+        return { workspace: root, tasks }
       })
     },
 
@@ -1039,11 +1091,36 @@ export function createTaskOperations(
       if (summary === '' && reference === '') {
         throw new TaskOperationError('invalid-report', 'A Report needs a non-empty summary or reference.')
       }
+      let needs: ReportNeed[] = []
+      if (input.needs !== undefined) {
+        const normalized = normalizeReportNeeds(input.needs)
+        if (!normalized.ok) throw new TaskOperationError('invalid-report', normalized.reason)
+        needs = normalized.needs
+      }
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
         const currentExecution = ticket.parsed.execution ?? 'pending'
         const currentWorker = ticket.parsed.worker ?? 'none'
+        if (needs.length > 0) {
+          const conflict = conflictingReportNeeds({
+            needs,
+            reportStatus: input.status,
+            execution: currentExecution,
+          })
+          if (conflict !== undefined) {
+            throw new TaskOperationError(
+              'invalid-report',
+              `${conflict} Task ${feature}/${ticket.number} was not changed.`,
+              {
+                task: `${feature}/${ticket.number}`,
+                needs,
+                reportStatus: input.status,
+                execution: currentExecution,
+              },
+            )
+          }
+        }
         let worker: string
         if (input.worker !== undefined) {
           worker = input.worker.trim()
@@ -1064,6 +1141,7 @@ export function createTaskOperations(
           ...(input.verification === undefined ? {} : { verification: input.verification }),
           ...(input.unresolved === undefined ? {} : { unresolved: input.unresolved }),
           ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
+          ...(needs.length === 0 ? {} : { needs }),
           time: new Date().toISOString(),
         })
         if (appended.changed) await writeAtomic(ticket.filePath, appended.content)
