@@ -8,6 +8,10 @@ bug writes a Workspace ticket and never pushes anywhere. Only a separate,
 explicit human request may push that ticket to one Gitee, GitHub, or GitLab
 issue; ticket creation itself never calls an external tracker.
 
+The same skill also imports one existing external issue when the human asks for
+it: the Host fetches the issue read-only, the main Session judges it, and only
+an explicit human confirmation writes a local bug ticket or a wontfix record.
+
 You are the main Session bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
@@ -52,7 +56,51 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    `**Blocked by:**`, and returns the ticket plus the near matches. Do not write
    the ticket by hand and do not write `docs/bugs/`: the Task ticket is the
    single source of truth for this bug.
-7. Push to an external issue only when the human explicitly asks for it in this
+7. Import an external issue only when the human explicitly asks to pull one in.
+   Accept a Gitee (first), GitHub, or GitLab issue URL, or
+   `<owner>/<repo>#<number>` for the repository worktree named with `repo`.
+   a. Call `superagent_task` with `{"action": "import_issue_preview",
+      "feature": "<feature>", "issue": "<url or owner/repo#number>", "repo":
+      "<worktree slot when the reference is short>"}`. The Host resolves the
+      platform, owner/repo, and number, reads the issue title, body, and author
+      metadata through the same credential resolver and HTTP transport as
+      `push_issue`, and returns a content-bound `approvalToken`. Only the first
+      post is fetched; set `includeComments: true` only when the human asks for
+      comments. Preview is read-only and reports an issue that is already
+      imported instead of fetching or duplicating it.
+   b. Read the relevant code or documents yourself and judge whether the issue
+      is really a problem. Return a verdict of `yes`, `no`, or
+      `needs-more-info` with reasoning and at least one concrete code or
+      document reference (for example `src/task-tools.ts:517` or
+      `docs/DETAIL.md`). Do not restate the issue; the Host rejects a verdict
+      that only copies the title or body.
+   c. Show the fetched issue, your verdict, the reasoning, and the references to
+      the human. Ask explicitly whether to write. A verdict, a preview, or a
+      tool call is not human confirmation; only an explicit yes from the human
+      counts.
+   d. On `needs-more-info`, ask the human for the missing facts and stop:
+      nothing is written. After the answer, preview again before judging.
+   e. Only after that explicit confirmation call `superagent_task` with
+      `{"action": "import_issue_apply", "feature": "<feature>", "issue": "<same
+      reference>", "verdict": "yes|no", "reasoning": "<why>", "references":
+      ["<code or document path>"], "approvalToken": "<token from preview>",
+      "confirmed": true}`. Use `regressionOf` only when a done Task is known;
+      otherwise the ticket records `Regression of: 无` with the external issue as
+      the discovery source. A `yes` writes one local bug ticket with
+      `**Kind:** bug` and `**External:** <platform>:<owner>/<repo>#<number>
+      <url>` in the head, plus the verdict and references. A `no` writes one
+      local `.scratch/<feature>/wontfix/` decision record with the reasoning and
+      references and creates no ticket. If the issue content changed since the
+      preview, the Host refuses the stale token; preview and ask again.
+   f. Idempotency: the same `platform + owner/repo + number` never produces a
+      second ticket or a second wontfix record. The Host reports the existing
+      record instead. A `yes` import is refused while a wontfix record exists;
+      the human must decide to remove or supersede that record first.
+   g. Never mutate the external issue. Import only reads it: no label, comment,
+      assignment, close, reopen, or state change, and no work item API. The
+      external issue remains a collaboration source; the local ticket or
+      wontfix record is the local record.
+8. Push to an external issue only when the human explicitly asks for it in this
    Session. Name the target repository worktree when the Workspace has several
    (`WORKSPACE.md` slot). Call `superagent_task` with
    `{"action": "push_issue", "feature": "<feature>", "task": "<feature>/<NN>",
@@ -72,7 +120,8 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    repository, or a message. If the credential or its issue-write permission is
    missing, report exactly which credential and permission are missing and do
    not claim success.
-8. Report the written ticket path, any external issue link, and the next step:
+9. Report the written ticket path, any external issue link or wontfix record,
+   and the next step:
    `/workspace-run` (or
    `/workspace-implement-spec`) dispatches the fix Task through the existing
    loop. The original done Task stays done. The human confirms the fix and
@@ -116,6 +165,14 @@ verification, and it does not block creating the ticket when a step is unknown.
 - Never push automatically: creating the ticket, listing matches, and diagnosis
   are local-only. Only the human-triggered `push_issue` action may create or
   update an external issue, and only for the ticket the human named.
+- Never import automatically: `import_issue_preview` is the only read and
+  `import_issue_apply` must not be called without the human's explicit
+  confirmation, `confirmed: true`, and the preview `approvalToken`. A
+  `needs-more-info` verdict writes nothing.
+- Import never mutates the external issue: do not add labels or comments,
+  assign, close, reopen, or change its state, and do not call work item APIs.
+  The import only reads the first post unless the human explicitly asks for
+  comments.
 - Do not close, reopen, label, assign, or otherwise change the state of an
   external issue, and do not call Gitee/GitHub/GitLab work item APIs. An
   update refreshes the title/body of the already recorded issue only.

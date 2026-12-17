@@ -75,6 +75,8 @@
 - 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
 - 单一事实源仍是这张本地 Task 票：不额外写 `docs/bugs/`。建票绝不自动推送；人显式触发 `superagent_task` 的 `push_issue` 时，Host 才从目标仓库 git remote 识别 Gitee（优先）/GitHub/GitLab 与 `owner/repo`（SSH 与 HTTPS 形态），创建或更新 issue，并把 `**External:** <platform>:<owner>/<repo>#<number> <url>` 回写票头。同一 `platform + owner/repo + number` 重复推送只更新已记录的 issue，不产生重复；不同仓库可有多条 `External`。
 - 推送凭据按 DSH 凭据存储/环境层（如 `GITEE_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`GITLAB_TOKEN`、`GLAB_TOKEN`）解析，最后回退到本机已登录的 `gitee` / `gh` / `glab` CLI；token 不写入仓库、票或日志。缺少凭据或 issue 写权限时明确报出缺哪一项，不报假成功。推送只写票头 `External` 字段与 issue 标题/正文，不关闭或改外部 issue 状态，也不调用 Gitee/GitHub/GitLab 工作项。
+- 导入（外部 → 本地）：人给出 Gitee（优先）/GitHub/GitLab 的 issue URL 或 `<owner>/<repo>#<number>`，先调用 `superagent_task` 的 `import_issue_preview` 只读拉取标题、正文与作者（默认只取首帖，显式 `includeComments: true` 才取评论），复用与推送相同的凭据解析与 HTTP 传输，并返回内容绑定的 `approvalToken`；已导入的 issue 只报告、不重复拉取或建票，且不写任何文件。主控读相关代码后必须给出 `yes` / `no` / `needs-more-info` 预判、理由和具体代码/文档位置，不能只复述 issue。
+- 导入写入门槛：只有人显式确认后，才用 `import_issue_apply` 的 `confirmed: true` 与 preview 的 `approvalToken` 写入：`yes` 建带 `**Kind:** bug` 与 `**External:**` 的本地票；`no` 在 `.scratch/<feature>/wontfix/` 记录带理由与代码位置的 wontfix 决定；`needs-more-info` 不写。同一 `platform + owner/repo + number` 不重复建票或记录；导入只读外部 issue，不改标签、评论、指派或状态，也不调用工作项。
 - 原 `done` Task 状态不变，最终由人确认修好并关闭 bug。
 
 ### 上下文
@@ -86,7 +88,7 @@
 
 ### Task 与 Worker
 
-- 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区，以及人显式推送时回写的 `External`。
+- 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区，以及人显式推送或导入时写入的 `External`。
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 分开。
 - 按 `Blocked by` 与执行状态计算就绪 frontier；未解析的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立，不 fetch/rebase/push。

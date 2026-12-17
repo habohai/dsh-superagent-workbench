@@ -93,6 +93,11 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 - The issue title comes from the ticket title, and the body maps only the phenomenon, reproduction steps, expected vs actual behavior, and originating Task. It reads no other Workspace file, Worker Report, or Context record, and redacts the active token once during rendering, so unrelated Workspace content cannot leak.
 - Credentials resolve through DSH `ctx.credentials` first (managed file, then launch environment / project `.env` / harness-home `.env`), then the process environment (`GITEE_TOKEN`, `GITEE_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GLAB_TOKEN`, and so on), then an existing `gitee auth token` / `gh auth token` / `glab auth status --show-token` login. The token travels only in a request header and is never written to the repository, ticket, Report, or log. HTTP 401/403/404/422/429 report a rejected credential, missing issue-write permission, invisible repository, invalid payload, or rate limit respectively; no failure reports success.
 - A push never closes or reopens an issue, adds labels/assignees, or changes external issue state, and it never calls Gitee/GitHub/GitLab work item APIs; it only creates or updates the recorded issue title/body. The `done` Task keeps its state, and the human confirms the fix and closes the bug.
+- Import (external → local): `superagent_task` action `import_issue_preview` accepts a Gitee (first)/GitHub/GitLab issue URL or `<owner>/<repo>#<number>`. A short reference uses the `repo` worktree slot, from whose Git remote the Host resolves the platform and host. The reference must yield a platform, `owner/repo`, and a positive number; malformed URLs, pull/merge requests, missing numbers, unknown hosts, and short references without a repository are rejected with the reason before any request is sent.
+- Reads are GET only: Gitee/GitHub use `/repos/<owner>/<repo>/issues/<n>` and GitLab uses `/projects/<url-encoded owner/repo>/issues/<iid>`; comments use `/comments` or `/notes`. Credentials reuse the `push_issue` resolver (DSH credential store/environment layers, then a local `gitee`/`gh`/`glab` CLI login) and the token stays in the request header. The first post is fetched by default; `includeComments: true` adds comments. Title, body, author, and comment text are redacted against the active token, and an oversized body is truncated. The preview returns a content-bound `approvalToken`, writes nothing, and reports an already imported issue instead of fetching it again.
+- Main-Session verdict: the model must return `yes` / `no` / `needs-more-info`, non-empty reasoning, and at least one concrete code or document reference (for example `src/task-tools.ts:517` or `docs/DETAIL.md`). A verdict that only restates the issue title/body is rejected. The Host does not judge for the model; the verdict is recorded as part of the write.
+- Write gate: `import_issue_apply` writes only with `confirmed: true` and the preview `approvalToken`. It re-reads the issue and verifies the token; changed content is refused and must be previewed again. `yes` uses `report_bug` to atomically write one local ticket carrying `**Kind:** bug`, `**External:** <platform>:<owner>/<repo>#<number> <url>`, and an `## Import verdict` section; an unknown originating Task records `Regression of: 无` with the external issue as the discovery source, while a known `done` Task may be named. `no` writes `.scratch/<feature>/wontfix/<platform>-<owner-repo>-<number>.md` with the reasoning, references, external identity, and body, and creates no ticket; `needs-more-info` writes nothing.
+- Idempotency and read-only: the Host scans every `.scratch/*/issues` `External` entry and every `.scratch/*/wontfix` record across the Workspace, so the same `platform + owner/repo + number` only reports the existing ticket or record. A `yes` import is refused while a wontfix record exists, and the human must resolve that record first. Import never adds labels/comments/assignees, closes or reopens, or changes external state, and never calls a work item API.
 
 ### Context
 
@@ -105,7 +110,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 
 ### Task and Worker
 
-- Tasks reuse the tickets in `.scratch/<feature>/issues`; the triage `Status` is never changed; the plugin only adds `Execution` / `Worker` / `Reports`, an `## Executions` section, and the `External` links written back by an explicit human push.
+- Tasks reuse the tickets in `.scratch/<feature>/issues`; the triage `Status` is never changed; the plugin only adds `Execution` / `Worker` / `Reports`, an `## Executions` section, and the `External` links written by an explicit human push or import.
 - Execution states: `pending / running / review / done / blocked / needs-decision / failed`; `review` and `done` are explicitly distinct; the `Worker` field points to the active Worker while running and is `none` when idle.
 - Older tickets lacking execution fields are treated as `pending`; `Blocked by` accepts ticket numbers, feature-qualified ids, or unique titles; unresolved/ambiguous blockers make a Task ineligible and are reported.
 - Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, one per repository, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD at creation time; no fetch/rebase/push.
@@ -161,7 +166,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 | `superagent_init` | Query initialization state, execute after range selection (`execute`), range 3 reconnaissance (`recon`) |
 | `superagent_context` | Main Session appends records to `docs/notes/context.md` and marks supersession (disabled for Workers) |
 | `superagent_context_brief` | Read-only; retrieve on demand the context brief generated by the same rules (disabled for Workers) |
-| `superagent_task` | Read Tasks, ready frontier, list near-duplicate bugs and create a local bug ticket, change execution state, append Reports, integrate (`integrate`) |
+| `superagent_task` | Read Tasks, ready frontier, list near-duplicate bugs and create a local bug ticket, change execution state, append Reports, preview/import an external issue (`import_issue_preview` / `import_issue_apply`), push a bug ticket to an external issue (`push_issue`), integrate (`integrate`) |
 | `superagent_task_packet` | Validate and generate the five-block Task Packet (does not start a Worker) |
 | `superagent_worker` | Start a temporary Worker per the Task Packet, receive and write back its Report |
 | `superagent_run` | Start/query one deterministic `/workspace-run` loop |
@@ -173,7 +178,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 | `workspace-implement-spec` skill | Thin alias of `workspace-run`, sharing its `superagent_run` loop and authorization; human-only |
 | `workspace-to-spec` skill | Synthesizes one feature's spec from existing conversation/documents/grill decisions; human-only |
 | `workspace-to-tickets` skill | Shows a proposal, then writes local `.scratch` Task tickets; human-only |
-| `workspace-report-bug` skill | Turns a human-reported bug into a local fix Task ticket carrying `Kind: bug` / `Regression of`; only an explicit human request uses `push_issue` to push it and write `External` back; human-only |
+| `workspace-report-bug` skill | Turns a human-reported bug into a local fix Task ticket carrying `Kind: bug` / `Regression of`; on an explicit human request it previews and, after human confirmation, imports an external issue or records wontfix via `import_issue_preview` / `import_issue_apply`, or pushes with `push_issue` and writes `External` back; human-only |
 
 All tools carry the `superagent_` prefix and are available only to the main Session; Workers are explicitly denied, or the tools are removed from the Worker's tool list.
 
@@ -189,7 +194,7 @@ All tools carry the `superagent_` prefix and are available only to the main Sess
 - Workers inherit the main Session's DSH permission/approval policy and cannot elevate privileges; the plugin does not claim OS-level isolation under `danger-full-access`.
 - Worker tools/skills are restricted by the Task Packet; `structured_output` must be preserved; Workers cannot write tickets or Context.
 - Before integration, validate the actual changed paths against the Task Packet's allocated scope; out-of-scope commits must not be integrated.
-- All code external actions (PR, git push, trunk merge, release) are not performed by the plugin; the only external issue write is the human-triggered bug-ticket push described above.
+- All code external actions (PR, git push, trunk merge, release) are not performed by the plugin; the only external issue write is the human-triggered bug-ticket push described above, while import only GETs the external issue and never changes labels, comments, assignees, or state.
 
 ## Host configuration requirements
 

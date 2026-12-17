@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   apiFailureMessage,
+  apiReadFailureMessage,
+  issueReadRequest,
   issueRequest,
   parseIssueResponse,
   parseTrackerRemote,
   sanitizeRemoteUrl,
+  trackerIssueLocation,
   trackerCliHint,
   trackerCredentialRefs,
 } from '../src/issue-tracker.js'
@@ -158,4 +161,51 @@ test('credential references and CLI hints cover all three platforms', () => {
   assert.match(trackerCliHint('gitee'), /gitee auth login/)
   assert.match(trackerCliHint('github'), /gh auth login/)
   assert.match(trackerCliHint('gitlab'), /glab auth login/)
+})
+
+test('builds read-only issue and comment requests for all three platforms', () => {
+  const gitee = trackerIssueLocation('gitee', 'gitee.com', 'acme/widgets')
+  const giteeRead = issueReadRequest(gitee, 'gitee-secret', '42')
+  assert.equal(giteeRead.method, 'GET')
+  assert.equal(giteeRead.url, 'https://gitee.com/api/v5/repos/acme/widgets/issues/42')
+  assert.equal(giteeRead.headers.Authorization, 'token gitee-secret')
+  assert.equal(giteeRead.body, undefined, 'a read request never carries a write body')
+  assert.equal(
+    issueReadRequest(gitee, 'gitee-secret', '42', { comments: true }).url,
+    'https://gitee.com/api/v5/repos/acme/widgets/issues/42/comments?per_page=100',
+  )
+
+  const github = trackerIssueLocation('github', 'github.com', 'acme/widgets')
+  const githubRead = issueReadRequest(github, 'gh-secret', '9')
+  assert.equal(githubRead.url, 'https://api.github.com/repos/acme/widgets/issues/9')
+  assert.equal(githubRead.headers.Authorization, 'Bearer gh-secret')
+  assert.equal(githubRead.headers['X-GitHub-Api-Version'], '2022-11-28')
+
+  const gitlab = trackerIssueLocation('gitlab', 'gitlab.com', 'group/sub/repo')
+  const gitlabRead = issueReadRequest(gitlab, 'gl-secret', '7', { comments: true })
+  assert.equal(
+    gitlabRead.url,
+    'https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/issues/7/notes?per_page=100',
+  )
+  assert.equal(gitlabRead.headers['PRIVATE-TOKEN'], 'gl-secret')
+})
+
+test('read failures name the permission and redact the credential', () => {
+  const location = trackerIssueLocation('gitee', 'gitee.com', 'acme/widgets')
+  const forbidden = apiReadFailureMessage(
+    'gitee',
+    403,
+    location,
+    '42',
+    '{"message":"forbidden gitee-secret"}',
+    'gitee-secret',
+  )
+  assert.match(forbidden, /issue-read permission/i)
+  assert.match(forbidden, /GITEE_TOKEN/)
+  assert.match(forbidden, /Nothing was fetched and nothing was written locally/)
+  assert.equal(forbidden.includes('gitee-secret'), false)
+
+  const missing = apiReadFailureMessage('gitee', 404, location, '42', '')
+  assert.match(missing, /not found/i)
+  assert.match(missing, /acme\/widgets#42/)
 })

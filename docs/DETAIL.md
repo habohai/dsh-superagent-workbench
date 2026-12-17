@@ -93,6 +93,11 @@
 - issue 标题取票标题，正文只映射现象、复现步骤、期望与实际、原 Task（`Originating Task`），不读 Workspace 其他文件、Worker Report 或 Context，避免泄漏无关内容；渲染时对当前 token 做一次替换脱敏。
 - 凭据先走 DSH `ctx.credentials`（托管文件优先，随后启动环境 / 项目 `.env` / harness-home `.env`），再读进程环境（`GITEE_TOKEN`、`GITEE_ACCESS_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`GITLAB_TOKEN`、`GLAB_TOKEN` 等），最后回退到本机已登录的 `gitee auth token` / `gh auth token` / `glab auth status --show-token`。token 只放请求头，不写入仓库、票、Report 或日志；401/403/404/422/429 分别说明凭据被拒、缺 issue 写权限、仓库不可见、payload 无效或限流，任何失败都不报成功。
 - 推送不关闭、不重开、不添加标签/指派或修改外部 issue 状态，也不调用 Gitee/GitHub/GitLab 工作项 API；只创建或更新已记录的 issue 标题/正文。`done` Task 状态不变，最终由人确认修好并关闭 bug。
+- 导入（外部 → 本地）：`superagent_task` 的 `import_issue_preview` 接受 Gitee（优先）/GitHub/GitLab issue URL 或 `<owner>/<repo>#<number>`；短引用用 `repo` 指定仓库 worktree，Host 从该 worktree 的 Git remote 识别平台与 host。解析结果包含 `platform`、`owner/repo`、正数编号，非法 URL、pull/merge request、缺编号、未知 host、缺省 short 引用都在发请求前拒绝并说明原因。
+- 读取只走 GET：Gitee/GitHub 为 `/repos/<owner>/<repo>/issues/<n>`，GitLab 为 `/projects/<url-encoded owner/repo>/issues/<iid>`，评论分别为 `/comments`、`/notes`。凭据复用 `push_issue` 的 resolver（DSH 凭据存储/环境层，再回退 `gitee`/`gh`/`glab` CLI），token 只进请求头；默认只取首帖，`includeComments: true` 才追加评论，标题/正文/作者和评论都会对当前 token 脱敏，正文超长会截断。预览返回内容绑定的 `approvalToken`，不写任何文件；已导入的 issue 只报告已有票，不重复拉取。
+- 主控预判：必须返回 `yes` / `no` / `needs-more-info`、非空 reasoning、至少一个具体代码/文档引用（如 `src/task-tools.ts:517`、`docs/DETAIL.md`）；只复述 issue 标题/正文的 verdict 会被拒绝。Host 不替人判断，verdict 只作为写入内容的一部分。
+- 写入闸门：`import_issue_apply` 只有 `confirmed: true` 且带 preview 的 `approvalToken` 才写；写前重新 GET 并校验 token，外部 issue 内容变化即拒绝（要求重新预览）。`yes` 用 `report_bug` 一次写入带 `**Kind:** bug`、`**External:** <platform>:<owner>/<repo>#<number> <url>` 和 `## Import verdict` 的本地票；未知原 Task 时 `Regression of: 无`，发现来源写外部 issue，已知 done Task 时可指定。`no` 写 `.scratch/<feature>/wontfix/<platform>-<owner-repo>-<number>.md`，记录理由、引用、外部 issue 身份与正文，不建票；`needs-more-info` 不写。
+- 幂等与只读：workspace 级扫描所有 `.scratch/*/issues` 的 `External` 与 `.scratch/*/wontfix` 记录，同一 `platform + owner/repo + number` 只报告已有票/记录，不重复建票或记录；已有 wontfix 记录时 `yes` 被拒绝并要求人先处理该记录。导入绝不添加标签/评论/指派、不关闭/重开或改状态，也不调用工作项 API。
 
 ### 上下文
 
@@ -105,7 +110,7 @@
 
 ### Task 与 Worker
 
-- Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports`、`## Executions` 区，以及人显式推送时回写的 `External`。
+- Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports`、`## Executions` 区，以及人显式推送或导入时写入的 `External`。
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 明确区分，`Worker` 字段在运行时指向活动 Worker、空闲时为 `none`。
 - 旧票缺少执行字段时按 `pending` 处理；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立，不 fetch/rebase/push。
@@ -161,7 +166,7 @@
 | `superagent_init` | 初始化状态查询、范围选择后的执行（`execute`）、范围 3 侦察（`recon`） |
 | `superagent_context` | 主会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
 | `superagent_context_brief` | 只读，按需获取同一规则生成的 context brief（Worker 禁用） |
-| `superagent_task` | 读取 Task、就绪 frontier、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report、集成（`integrate`） |
+| `superagent_task` | 读取 Task、就绪 frontier、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report、预览/导入外部 issue（`import_issue_preview` / `import_issue_apply`）、推送 bug 票到外部 issue（`push_issue`）、集成（`integrate`） |
 | `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
 | `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
 | `superagent_run` | 启动/查询一次确定性的 `/workspace-run` 循环 |
@@ -173,7 +178,7 @@
 | `workspace-implement-spec` skill | `workspace-run` 的薄别名，共用同一 `superagent_run` 循环与授权；仅人可调用 |
 | `workspace-to-spec` skill | 从现有对话/文档/grill 结论整理一个 feature 的 spec；仅人可调用 |
 | `workspace-to-tickets` skill | 先给方案再写本地 `.scratch` Task 票；仅人可调用 |
-| `workspace-report-bug` skill | 把人类报告的 bug 写成带 `Kind: bug` / `Regression of` 的本地 fix Task 票；仅在人类显式要求时用 `push_issue` 推送并回写 `External`；仅人可调用 |
+| `workspace-report-bug` skill | 把人类报告的 bug 写成带 `Kind: bug` / `Regression of` 的本地 fix Task 票；人显式要求时用 `import_issue_preview` / `import_issue_apply` 只读预览并在人确认后导入外部 issue 或记录 wontfix，或用 `push_issue` 推送并回写 `External`；仅人可调用 |
 
 所有工具带 `superagent_` 前缀，仅主会话可用；Worker 被显式拒绝或从工具列表中移除。
 
@@ -189,7 +194,7 @@
 - Worker 继承主控的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
 - Worker 工具/skill 由 Task Packet 限制；`structured_output` 必须保留；Worker 不能写票或 Context。
 - 集成前按实际变更路径校验 Task Packet 分配范围；范围外提交不得集成。
-- 所有代码外部动作（PR、git push、主干合并、发布）都不由插件执行；唯一的外部 issue 写入是上文人显式触发的 bug 票推送。
+- 所有代码外部动作（PR、git push、主干合并、发布）都不由插件执行；唯一的外部 issue 写入是上文人显式触发的 bug 票推送；导入只 GET 读取外部 issue，绝不改标签/评论/指派/状态。
 
 ## Host 配置要求
 

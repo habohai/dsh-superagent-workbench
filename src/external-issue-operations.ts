@@ -68,10 +68,10 @@ export class ExternalIssueError extends Error {
 
 /** One request the default HTTP transport performs. */
 export interface IssueTrackerTransportRequest {
-  method: 'POST' | 'PATCH' | 'PUT'
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT'
   url: string
   headers: Record<string, string>
-  body: string
+  body?: string
   signal?: AbortSignal
 }
 
@@ -192,7 +192,13 @@ export function createFetchTransport(timeoutMs: number = DEFAULT_TIMEOUT_MS): Is
   }
 }
 
-async function loadRepositories(root: string): Promise<PushRepository[]> {
+/**
+ * Load the repository worktrees declared by the Workspace layout.
+ * Shared with the issue import, which needs the same remote detection.
+ * @param root - Workspace root.
+ * @returns the repository worktree slots.
+ */
+export async function loadRepositories(root: string): Promise<PushRepository[]> {
   const layout = await inspectWorkspaceLayout(root)
   return layout.repos.map(repo => ({
     slot: repo.slot,
@@ -201,7 +207,14 @@ async function loadRepositories(root: string): Promise<PushRepository[]> {
   }))
 }
 
-async function chooseRepository(
+/**
+ * Choose the repository worktree whose remote names the tracker.
+ * @param root - Workspace root.
+ * @param requested - optional repository slot.
+ * @param repositories - repository lookup.
+ * @returns the chosen repository worktree.
+ */
+export async function chooseRepository(
   root: string,
   requested: string | undefined,
   repositories: (root: string) => Promise<PushRepository[]>,
@@ -234,7 +247,18 @@ async function chooseRepository(
   )
 }
 
-async function resolveRemoteUrl(git: GitRunner, path: string, signal?: AbortSignal): Promise<string> {
+/**
+ * Read the origin remote URL, falling back to the first configured remote.
+ * @param git - Git runner.
+ * @param path - repository worktree.
+ * @param signal - optional cancellation signal.
+ * @returns the remote URL.
+ */
+export async function resolveRemoteUrl(
+  git: GitRunner,
+  path: string,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
     const origin = await git.run(['remote', 'get-url', 'origin'], {
       cwd: path,

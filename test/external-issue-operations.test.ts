@@ -187,7 +187,7 @@ test('creates one external issue and writes External back into the ticket', asyn
   assert.equal(h.requests[0].method, 'POST')
   assert.equal(h.requests[0].url, 'https://gitee.com/api/v5/repos/acme/widgets/issues')
   assert.equal(h.requests[0].headers.Authorization, 'token secret-token')
-  const body = JSON.parse(h.requests[0].body)
+  const body = JSON.parse(h.requests[0].body ?? '')
   assert.equal(body.title, 'Save button loses input')
   assert.match(body.body, /\*\*Phenomenon:\*\* The save button clears the form\./)
   assert.match(body.body, /\*\*Reproduction:\*\* 1\) open the form/)
@@ -205,7 +205,7 @@ test('redacts the active token from the issue title and body', async () => {
     }),
   })
   await h.operations.push({ agent: agent(), feature: 'demo', task: 'demo/02' })
-  const payload = JSON.parse(h.requests[0].body)
+  const payload = JSON.parse(h.requests[0].body ?? '')
   assert.equal(payload.title.includes('secret-token'), false)
   assert.equal(payload.body.includes('secret-token'), false)
   assert.match(payload.body, /\[redacted\]/)
