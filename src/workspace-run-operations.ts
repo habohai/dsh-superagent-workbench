@@ -15,8 +15,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-query'
-import type {} from '@deepseek-ai/dsh-subagent'
+import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -46,6 +48,16 @@ import {
 import type { RunGrantRecord, RunGrantStatus } from './run-grant.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunTaskState } from './workspace-run.js'
+import {
+  ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  clearOrchestratorFailures,
+  orchestratorPrompt,
+  orchestratorScopes,
+  orchestratorSessionName,
+  recordOrchestratorFailure,
+  sameTaskPlan,
+} from './orchestrator.js'
+import type { OrchestratorScope } from './orchestrator.js'
 
 /** Pre-authorized bounded repair applied only to the one automatic retry. */
 export interface WorkspaceRunTaskRepair {
@@ -101,6 +113,31 @@ export interface WorkspaceRunGrantIssueResult {
   message: string
 }
 
+/** Input for delegating one authorized run to a fresh orchestrator child Session. */
+export interface WorkspaceRunDelegateInput {
+  agent: Agent
+  feature?: string
+  /** The Task Packet plan chosen by the main Session; the Host fixes it for the run. */
+  plan: WorkspaceRunTaskPlan[]
+  signal?: AbortSignal
+}
+
+/** Result of delegating a run: the main Session gets the orchestrator and grant identity immediately. */
+export interface WorkspaceRunDelegateResult {
+  workspace: string
+  feature: string
+  grantId: string
+  authorizedBy: string
+  /** Orchestrator Session id the grant is bound to. */
+  orchestrator: string
+  /** Deterministic orchestrator Session name. */
+  orchestratorName: string
+  issuedAt: string
+  expiresAt: string
+  status: 'delegated'
+  message: string
+}
+
 /** Input for reading the current run/task state. */
 export interface WorkspaceRunStatusInput {
   agent: Agent
@@ -125,6 +162,8 @@ export type WorkspaceRunErrorCode =
   | 'workspace-busy'
   | 'plan-required'
   | 'invalid-plan'
+  | 'subagent-depth-insufficient'
+  | 'orchestrator-launch-failed'
 
 /** Typed run failure for request, authorization, or plan problems. */
 export class WorkspaceRunError extends HarnessError {
@@ -215,6 +254,7 @@ export interface WorkspaceRunOperations {
   start(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult>
   status(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult>
   issueGrant(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult>
+  delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult>
 }
 
 interface StopState {
@@ -557,6 +597,107 @@ export function createWorkspaceRunOperations(
     return bound.workspace.root
   }
 
+  /**
+   * Resolve the Workspace root of one orchestrator start THROUGH the grant it
+   * presents: the grant's `workspace` must still be a Superagent Workspace
+   * bound to the authorizing main Session, and its layout must still be valid.
+   * The orchestrator is a subagent-origin Session and is never itself bound as
+   * a main Session. A failed check throws before the lease or any write, so it
+   * can never start a run.
+   */
+  async function orchestratorGrantRoot(
+    agent: Agent,
+    grantId: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<string> {
+    const sessionId = String(agent.id)
+    const requested = typeof grantId === 'string' ? grantId.trim() : ''
+    if (requested === '') {
+      throw new WorkspaceRunError(
+        'grant-missing',
+        'An orchestrator Session starts only with the run grant id the main Session issued and bound to it. '
+          + 'The run was not started.',
+      )
+    }
+    const state = await grants.read()
+    const grant = state.grants[requested]
+    if (grant === undefined) {
+      throw new WorkspaceRunError(
+        'grant-missing',
+        `Run grant ${JSON.stringify(requested)} does not exist. The run was not started.`,
+        { grantId: requested },
+      )
+    }
+    if (grant.orchestrator !== sessionId) {
+      throw new WorkspaceRunError(
+        'grant-mismatch',
+        `Run grant ${grant.id} is bound to orchestrator Session ${grant.orchestrator ?? '(none)'}, `
+          + `not the calling orchestrator Session ${sessionId}. The run was not started.`,
+        { grantId: grant.id, expectedOrchestrator: grant.orchestrator, orchestrator: sessionId },
+      )
+    }
+    const listed = await workspace.list()
+    const record = listed.workspaces.find(candidate => candidate.root === grant.workspace)
+    if (record === undefined) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} carries Workspace root ${grant.workspace}, which is not a Superagent Workspace. `
+          + 'The orchestrator Workspace check failed and the run was not started.',
+        { grantId: grant.id, workspace: grant.workspace },
+      )
+    }
+    if (record.mainSessionId !== grant.authorizedBy) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} was authorized by Session ${grant.authorizedBy}, but Workspace ${grant.workspace} `
+          + `is now bound to main Session ${record.mainSessionId ?? 'none'}. The orchestrator Workspace check failed `
+          + 'and the run was not started; re-authorize from the bound main Session.',
+        { grantId: grant.id, authorizedBy: grant.authorizedBy, mainSessionId: record.mainSessionId },
+      )
+    }
+    let inspected
+    try {
+      inspected = await workspace.inspect({ agent, path: grant.workspace, ...signalOption(signal) })
+    } catch (error) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} Workspace root ${grant.workspace} failed the Workspace check: ${errorText(error)}. `
+          + 'The run was not started.',
+        { grantId: grant.id, workspace: grant.workspace },
+      )
+    }
+    if (!inspected.layout.valid) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} Workspace root ${grant.workspace} failed the Workspace layout check `
+          + `(missing: ${inspected.layout.missing.join(', ')}). The run was not started.`,
+        { grantId: grant.id, workspace: grant.workspace, missing: inspected.layout.missing },
+      )
+    }
+    return grant.workspace
+  }
+
+  /**
+   * The plan an orchestrator may run: exactly the plan its main Session
+   * delegated. Omitting the plan uses the delegated plan; presenting a
+   * changed plan is refused (an orchestrator cannot change acceptance
+   * criteria, goals, non-goals, permissions or write boundaries).
+   */
+  function delegatedPlanFor(
+    scope: OrchestratorScope,
+    provided: WorkspaceRunTaskPlan[] | undefined,
+  ): WorkspaceRunTaskPlan[] {
+    if (provided !== undefined && provided.length > 0 && !sameTaskPlan(scope.plan, provided)) {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        'An orchestrator cannot change the Task Packet plan the main Session delegated '
+          + '(goal, acceptance criteria, non-goals, permissions, repositories, facts, read-only mode, or write boundaries). '
+          + 'Call superagent_run action start without a plan, or with the exact delegated plan.',
+      )
+    }
+    return scope.plan
+  }
+
   async function recordContext(
     agent: Agent,
     feature: string,
@@ -598,12 +739,20 @@ export function createWorkspaceRunOperations(
     }
   }
 
-  return {
-    async start(input) {
+  async function runStart(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult> {
       input.signal?.throwIfAborted()
       const agent = input.agent
-      const root = await boundRoot(agent, input.signal)
       const sessionId = String(agent.id)
+      const orchestratorScope = orchestratorScopes.get(sessionId)
+      const root = orchestratorScope === undefined
+        ? await boundRoot(agent, input.signal)
+        : await orchestratorGrantRoot(agent, input.grantId, input.signal)
+      const requestedFeature = orchestratorScope === undefined
+        ? input.feature
+        : (input.feature ?? orchestratorScope.feature)
+      const requestedPlan = orchestratorScope === undefined
+        ? (input.plan ?? [])
+        : delegatedPlanFor(orchestratorScope, input.plan)
 
       // Validate the grant before touching the lease or the feature plan. The
       // feature comparison is repeated against the resolved feature below.
@@ -623,6 +772,23 @@ export function createWorkspaceRunOperations(
         throw new WorkspaceRunError(preview.code, preview.message, preview.details)
       }
 
+      if (orchestratorScope !== undefined) {
+        // The orchestrator sits at delegation depth 1 and must be able to
+        // dispatch a Worker at depth 2. Refuse loudly when the Host budget is
+        // too small instead of letting every dispatch fail silently.
+        const maxDepth = ctx.subagents.resolveMaxDepth()
+        const depth = delegationDepthOf(agent)
+        if (typeof maxDepth === 'number' && depth + 1 > maxDepth) {
+          throw new WorkspaceRunError(
+            'subagent-depth-insufficient',
+            `The run orchestrator at delegation depth ${depth} must dispatch Workers at depth ${depth + 1}, `
+              + `but Host setting subagent.maxDepth is ${maxDepth}. Raise subagent.maxDepth to at least `
+              + `${ORCHESTRATOR_MIN_SUBAGENT_DEPTH} (for example in the profile cordis.patch.yml) and retry. The run was not started.`,
+            { depth, maxDepth, required: depth + 1 },
+          )
+        }
+      }
+
       const lease: WorkspaceRunActivityLease | undefined = activity.tryAcquire(root, 'run')
       if (lease === undefined) {
         const active = activity.activeKind(root)
@@ -637,11 +803,11 @@ export function createWorkspaceRunOperations(
       let startedGrantId: string | undefined
       let grantRevoked = false
       try {
-        const feature = await resolveFeature(root, input.feature)
+        const feature = await resolveFeature(root, requestedFeature)
         const key = workspaceRunStateKey(root, feature)
         const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
         const runningTasks = listed.tasks.filter(task => task.execution === 'running')
-        const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
+        const planEntries = resolvePlanEntries(requestedPlan, feature, listed.tasks)
 
         if (runningTasks.length === 0) {
           const missing = listed.tasks
@@ -683,10 +849,11 @@ export function createWorkspaceRunOperations(
           if (!validation.ok) return validation
           const grant = grantState.grants[validation.grant.id]!
           await store.run(async (state) => {
-            const record: WorkspaceRunRecord = {
+            const record: WorkspaceRunRecord & { owner?: string } = {
               workspace: root,
               feature,
-              mainSessionId: sessionId,
+              mainSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
+              ...(orchestratorScope === undefined ? {} : { owner: sessionId }),
               grantId: grant.id,
               status: 'running',
               startedAt,
@@ -707,6 +874,10 @@ export function createWorkspaceRunOperations(
         const runGrantId = grantOutcome.grant.id
         startedGrantId = runGrantId
         const invocationSeq = grantOutcome.grant.invocationSeq ?? 0
+        if (orchestratorScope !== undefined) {
+          orchestratorScopes.markStarted(sessionId)
+          await clearOrchestratorFailures(root, feature)
+        }
 
         const warnings: string[] = []
         const taskResults = new Map<string, WorkspaceRunTaskResult>()
@@ -1220,9 +1391,9 @@ export function createWorkspaceRunOperations(
       } finally {
         lease.release()
       }
-    },
+  }
 
-    async issueGrant(input) {
+  async function issueGrantInternal(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult> {
       input.signal?.throwIfAborted()
       const agent = input.agent
       const root = await boundRoot(agent, input.signal)
@@ -1293,9 +1464,9 @@ export function createWorkspaceRunOperations(
           + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state. `
           + 'Pass this grantId to a start action for this Workspace feature.',
       }
-    },
+  }
 
-    async status(input) {
+  async function statusInternal(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult> {
       const root = await boundRoot(input.agent, input.signal)
       const feature = await resolveFeature(root, input.feature)
       const listed = await tasks.list({ agent: input.agent, feature, ...signalOption(input.signal) })
@@ -1348,7 +1519,254 @@ export function createWorkspaceRunOperations(
         unfinished,
         message: lines.join('\n'),
       }
-    },
+  }
+
+  async function startWithFailureRecord(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult> {
+    const scope = orchestratorScopes.get(String(input.agent.id))
+    try {
+      return await runStart(input)
+    } catch (error) {
+      if (scope !== undefined) {
+        try {
+          await recordOrchestratorFailure({
+            workspace: scope.workspace,
+            feature: scope.feature,
+            kind: 'run-start-failed',
+            message: errorText(error),
+            grantId: scope.grantId,
+            orchestrator: scope.sessionId,
+            at: new Date().toISOString(),
+          })
+        } catch (recordError) {
+          ctx.logger.warn('superagent: recording orchestrator start failure failed: %o', recordError)
+        }
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Revoke a grant whose orchestrator ended without ever starting the run.
+   * Without this, an unstarted failed grant would keep the feature's single
+   * active grant slot for 24 hours and the human could not re-authorize.
+   */
+  async function revokeUnstartedGrant(grantId: string, reason: string): Promise<void> {
+    try {
+      await grants.run(async (grantState) => {
+        const grant = grantState.grants[grantId]
+        if (grant !== undefined && grant.status === 'issued') {
+          revokeRunGrant(grantState, grantId, { at: new Date().toISOString(), reason })
+        }
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: revoking unused orchestrator grant failed: %o', error)
+    }
+  }
+
+  async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
+    input.signal?.throwIfAborted()
+    const agent = input.agent
+    const sessionId = String(agent.id)
+    if (orchestratorScopes.has(sessionId)) {
+      throw new WorkspaceRunError(
+        'invalid-request',
+        'An orchestrator Session cannot delegate another orchestrator. Call superagent_run action start with its grantId instead.',
+      )
+    }
+    const root = await boundRoot(agent, input.signal)
+    const invocationSeq = await latestInvocationSeq(ctx, agent)
+    if (invocationSeq === undefined) {
+      throw new WorkspaceRunError(
+        'explicit-invocation-required',
+        'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
+          + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
+      )
+    }
+    const feature = await resolveFeature(root, input.feature)
+    const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+    const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
+
+    // Depth budget: main Session (0) -> orchestrator (1) -> Worker (2).
+    // Refuse loudly when the Host budget is too small instead of spawning an
+    // orchestrator whose every dispatch would fail later.
+    const maxDepth = ctx.subagents.resolveMaxDepth()
+    if (typeof maxDepth === 'number' && maxDepth < ORCHESTRATOR_MIN_SUBAGENT_DEPTH) {
+      const message = `Cannot delegate the run to an orchestrator: the orchestrator sits at subagent delegation depth 1 `
+        + `and must dispatch Workers at depth 2, but Host setting subagent.maxDepth is ${maxDepth}. `
+        + `Raise subagent.maxDepth to at least ${ORCHESTRATOR_MIN_SUBAGENT_DEPTH} `
+        + '(for example in the profile cordis.patch.yml) and retry.'
+      try {
+        await recordOrchestratorFailure({
+          workspace: root,
+          feature,
+          kind: 'launch-failed',
+          message,
+          at: new Date().toISOString(),
+        })
+      } catch (recordError) {
+        ctx.logger.warn('superagent: recording orchestrator launch failure failed: %o', recordError)
+      }
+      throw new WorkspaceRunError('subagent-depth-insufficient', message, {
+        maxDepth,
+        required: ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+      })
+    }
+
+    const orchestratorId = String(SessionId(randomUUID()))
+    const issued = await issueGrantInternal({
+      agent,
+      ...(input.feature === undefined ? {} : { feature: input.feature }),
+      orchestrator: orchestratorId,
+      ...signalOption(input.signal),
+    })
+    const name = orchestratorSessionName(feature, issued.grantId)
+    const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
+    orchestratorScopes.register({
+      sessionId: orchestratorId,
+      workspace: root,
+      feature,
+      grantId: issued.grantId,
+      authorizedBy: sessionId,
+      name,
+      plan: delegatedPlan,
+      startedAt: new Date().toISOString(),
+      started: false,
+    })
+
+    let activation
+    try {
+      activation = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        label: `superagent orchestrator ${feature}`,
+        name,
+        childId: SessionId(orchestratorId),
+        parent: agent,
+        signal: new AbortController().signal,
+        cwd: root,
+        prompt: [{
+          type: 'text',
+          text: orchestratorPrompt({
+            feature,
+            grantId: issued.grantId,
+            workspace: root,
+            taskCount: planEntries.size,
+          }),
+        }] as ContentBlock[],
+        delivery: 'caller',
+        ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
+      })
+    } catch (error) {
+      orchestratorScopes.release(orchestratorId)
+      try {
+        await grants.run(async (grantState) => {
+          revokeRunGrant(grantState, issued.grantId, {
+            at: new Date().toISOString(),
+            reason: 'orchestrator-launch-failed',
+          })
+        })
+      } catch (revokeError) {
+        ctx.logger.warn('superagent: revoking grant after orchestrator launch failure failed: %o', revokeError)
+      }
+      const message = `The run orchestrator could not be launched: ${errorText(error)}. `
+        + `Run grant ${issued.grantId} was revoked; re-authorize the run with a new /workspace-run invocation.`
+      try {
+        await recordOrchestratorFailure({
+          workspace: root,
+          feature,
+          kind: 'launch-failed',
+          message,
+          grantId: issued.grantId,
+          orchestrator: orchestratorId,
+          at: new Date().toISOString(),
+        })
+      } catch (recordError) {
+        ctx.logger.warn('superagent: recording orchestrator launch failure failed: %o', recordError)
+      }
+      throw new WorkspaceRunError('orchestrator-launch-failed', message, {
+        grantId: issued.grantId,
+        orchestrator: orchestratorId,
+      })
+    }
+
+    // Observe the orchestrator's terminal outcome without making the main
+    // Session wait for it. A model error, or an orchestrator that finishes
+    // without starting its granted run, becomes a derived need-you row.
+    void activation.result.then(async (result) => {
+      try {
+        if (result.stopReason !== 'completed') {
+          const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
+            ? ''
+            : `: ${result.diagnostic}`
+          await recordOrchestratorFailure({
+            workspace: root,
+            feature,
+            kind: 'model-error',
+            message: `Run orchestrator ${orchestratorId} stopped with reason ${result.stopReason}${diagnostic}.`,
+            grantId: issued.grantId,
+            orchestrator: orchestratorId,
+            at: new Date().toISOString(),
+          })
+        } else if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+          await recordOrchestratorFailure({
+            workspace: root,
+            feature,
+            kind: 'run-start-failed',
+            message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
+            grantId: issued.grantId,
+            orchestrator: orchestratorId,
+            at: new Date().toISOString(),
+          })
+        }
+      } catch (error) {
+        ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)
+      } finally {
+        if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+          await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
+        }
+        orchestratorScopes.release(orchestratorId)
+      }
+    }, async (error) => {
+      try {
+        await recordOrchestratorFailure({
+          workspace: root,
+          feature,
+          kind: 'model-error',
+          message: `Run orchestrator ${orchestratorId} failed: ${errorText(error)}.`,
+          grantId: issued.grantId,
+          orchestrator: orchestratorId,
+          at: new Date().toISOString(),
+        })
+      } catch (recordError) {
+        ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', recordError)
+      } finally {
+        if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+          await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
+        }
+        orchestratorScopes.release(orchestratorId)
+      }
+    })
+
+    return {
+      workspace: root,
+      feature,
+      grantId: issued.grantId,
+      authorizedBy: issued.authorizedBy,
+      orchestrator: orchestratorId,
+      orchestratorName: name,
+      issuedAt: issued.issuedAt,
+      expiresAt: issued.expiresAt,
+      status: 'delegated',
+      message: `Delegated the run for feature ${feature} to orchestrator Session ${orchestratorId} (${name}) `
+        + `under run grant ${issued.grantId}. The main Session is free immediately; the orchestrator runs the same `
+        + 'superagent_run Host loop in its own Session and the grant is revoked when that run reaches a terminal state.',
+    }
+  }
+
+  return {
+    start: startWithFailureRecord,
+    status: statusInternal,
+    issueGrant: issueGrantInternal,
+    delegate,
   }
 }
 

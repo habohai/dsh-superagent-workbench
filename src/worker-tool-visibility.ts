@@ -6,6 +6,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { orchestratorScopes } from './orchestrator.js'
 
 /** Per-tool facts used for the Worker mask and denial. */
 export interface WorkerToolVisibility {
@@ -24,6 +25,10 @@ export function guardToolFromWorkers(ctx: Context, options: WorkerToolVisibility
   const workerMasks = new Map<string, () => void>()
   const hideFromWorker = (agent: Agent): void => {
     if (agent.session.header.origin !== 'subagent') return
+    // A live run orchestrator is a subagent-origin Session by construction,
+    // but it is not a Worker: its own role-aware whitelist (worker-policy)
+    // decides which plugin tools it may see and call.
+    if (orchestratorScopes.has(String(agent.id))) return
     if (workerMasks.has(agent.id)) return
     workerMasks.set(agent.id, agent.ctx.tools.restrict({ deny: [options.toolName] }))
   }
@@ -53,6 +58,7 @@ export function guardToolFromWorkers(ctx: Context, options: WorkerToolVisibility
     if (exec.name !== options.toolName) return undefined
     const agent = exec.agent
     if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
+    if (orchestratorScopes.has(String(agent.id))) return undefined
     return {
       reason: options.denialReason,
       info: options.denialInfo,

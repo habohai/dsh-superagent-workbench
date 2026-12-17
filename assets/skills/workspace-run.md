@@ -46,31 +46,49 @@ same one-shot human authorization.
    permissions, tools, repositories, read-only mode, or write boundaries; do
    not try to widen them through a repair. If the needed repair would require
    new authorization, leave `repair` out rather than inventing authority.
-4. Start the loop once. Call `superagent_run` with
-   `{"action": "start", "feature": "<feature>", "plan": [...]}` (omit `feature`
-   only when there is a single feature). Do not call `superagent_worker`
-   directly and do not schedule or confirm each Worker yourself. The Host
-   creates task worktrees, validates Task Packets, dispatches Workers up to the
-   configured concurrency and DSH capacity, collects Reports, integrates done
-   Tasks, updates tickets and Context records, and after a non-done Report
-   applies at most one pre-authorized bounded repair (the plan's `repair`) and
-   one automatic re-dispatch with the repaired, re-validated Task Packet. The
-   old Report, worktrees, branches, and scene are preserved. Without an
-   applicable repair, or if the repair needs new authorization, the Host stops
-   and preserves the scene. A live run holds a per-Workspace activity lease,
-   so a recovery or overlapping start during the run is refused.
+4. Delegate the loop once. Call `superagent_run` with
+   `{"action": "delegate", "feature": "<feature>", "plan": [...]}` (omit
+   `feature` only when there is a single feature). The Host issues a durable run
+   grant, spawns one Run Orchestrator child Session bound to it, and returns
+   immediately with the orchestrator Session id, its name and the grant id. Do
+   not call action `start` for the orchestrator's grant yourself and do not call
+   `superagent_worker` directly, schedule, or confirm each Worker yourself. The
+   orchestrator runs the same `superagent_run` loop under the grant with the
+   Task Packet plan you delegated unchanged: the Host creates task worktrees,
+   validates Task Packets, dispatches Workers up to the configured concurrency
+   and DSH capacity, collects Reports, integrates done Tasks, updates tickets
+   and Context records, and after a non-done Report applies at most one
+   pre-authorized bounded repair (the plan's `repair`) and one automatic
+   re-dispatch with the repaired, re-validated Task Packet. The old Report,
+   worktrees, branches, and scene are preserved. Without an applicable repair,
+   or if the repair needs new authorization, the Host stops and preserves the
+   scene. A live run holds a per-Workspace activity lease, so a recovery or
+   overlapping start during the run is refused.
+   You have definition authority; the orchestrator has scheduling authority only
+   and cannot create tickets, change acceptance criteria or permissions, or
+   write Context authority. Do not ask it to widen the plan; a changed scope,
+   acceptance criterion, or permission boundary needs a new explicit
+   `/workspace-run` from the human.
 
-   Worker auxiliary subagents are a Host policy decision: a Worker is at
-   delegation depth 1, so helper subagents require the Host profile's
-   `subagent.maxDepth` to be at least 2 (DSH defaults to 1). The plugin respects
-   the Host limit and does not raise it; without that profile setting Workers
-   still run, but cannot delegate helpers.
-5. Report the returned result to the human. When the run stops, name the stop
-   reason, the Task, and the preserved scene (worktrees/branches/reports), then
-   wait for the human. Do not start another run without a new explicit
-   `/workspace-run` or `/workspace-implement-spec` invocation. Never claim a
-   Task is done unless the Host integrated and recorded it as done.
-6. Close out the run. Call `superagent_review` with
+   The run needs two subagent levels: the orchestrator is a child Session at
+   delegation depth 1 and it dispatches Workers at depth 2. The Host profile's
+   `subagent.maxDepth` must therefore be at least 2 (DSH defaults to 1). The
+   plugin respects the Host limit and does not raise it; with insufficient
+   depth, `delegate` returns the readable error `subagent-depth-insufficient`
+   instead of failing silently.
+5. Stay free and report the handoff. After `delegate` returns, tell the human
+   the orchestrator Session (its name or id) and the grant id, and that the run
+   continues in that Session while this conversation stays free. The run result
+   is not returned to your turn. When you need the current state, call
+   `superagent_task` action `need_you` (each person-stage item is there,
+   including an `orchestrator-failure:<feature>` row that says to re-authorize
+   or retry) or `superagent_run` action `status`. When the run has stopped,
+   name the stop reason, the Task, and the preserved scene
+   (worktrees/branches/reports), then wait for the human. Do not start another
+   run without a new explicit `/workspace-run` or
+   `/workspace-implement-spec` invocation. Never claim a Task is done unless
+   the Host integrated and recorded it as done.
+6. Close out the run once the delegated run has finished. Call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
    closeout to the human: completed Tasks, unresolved items, unrepaired bug
    tickets (ticket id, title, and `Regression of` target), external issues

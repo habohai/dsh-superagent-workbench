@@ -149,6 +149,17 @@
 - 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 git push、不合并主干。
 - run 与 recovery 共享 per-Workspace 活动租约：live run 期间 recovery 与重叠 start 被拒绝。
 
+### 编排者会话与 run grant
+
+- 主控的 `superagent_run` action `delegate`（`feature` + `plan`）签发一张持久 run grant 并派生一个编排者子 Agent 会话后立即返回（`orchestrator` Session id、`orchestratorName`、`grantId`、`authorizedBy`）；主控的 turn 随即空闲，可继续与人对话。`issue` + 主控自己 `start` 的同步路径仍保留；`start` + 绑定编排者的 grantId 是编排者路径。
+- grant 记录 `{ id, workspace, feature, authorizedBy, orchestrator, issuedAt, expiresAt, status, invocationSeq?, startedAt?, startedBy?, revokedAt? }`，保存在 `$DSH_HOME/data/dsh-superagent-workbench/run-grants.json`（串行读改写 + 临时文件 rename）。同一 feature 同时只允许一张有效 grant；未启动 24 小时过期只阻挡尚未启动的 run；run 进终态在 finalize 时作废；`issue`/`delegate` 消费主会话日志里最近一条显式 `/workspace-run` / `/workspace-implement-spec` 调用。
+- 编排者由官方 `spawn` subagent 创建（`name`、`childId` = grant.orchestrator、`parent` = 主控、`cwd` = grant 根路径、`delivery: caller`），`origin: subagent`、delegation depth 1；一次 run 一个、与 grant 一一对应，run 结束（激活结果落定）后释放编排者角色。命名 `orchestrator-<feature-slug>-<grantId 前 8 位>`；preset 继承主控当前 preset（不传 `agentPreset`）；模型路由继承主控当前模型（不传 `agentOptions`）；初始 prompt 声明 `Superagent Run Orchestrator` 并给出 grantId 与唯一动作 `superagent_run action start`，不把 plan 交给模型改写。
+- 编排者调用的是同一个 `superagent_run` Host 循环（同一份 `createWorkspaceRunOperations`）。`delegate` 把主控的 Task Packet plan 克隆后存入 `OrchestratorScope`；编排者 `start` 省略 plan 时使用它，传入不同 plan 抛出 `invalid-plan`（不能改 goal / acceptance / nonGoals / permissions / repos / facts / readOnly / 写边界）。run state 的 `mainSessionId` 是 `authorizedBy` 的主控会话，并新增 `owner` 记录编排者 Session。
+- 编排者权限是角色白名单（`worker-policy` 按正式 Session id 判定，Worker 的策略不变）：`superagent_run`（`start`/`status`）、`superagent_task`（`list`/`need_you`/`readiness`/`set_execution`/`append_report`/`create_worktree`/`cleanup_worktree`/`integrate`）、`superagent_task_packet`、`superagent_worker` 与只读 `read`/`glob`/`grep`。`superagent_worker`/`superagent_task_packet` 的参数必须与主控委派的 plan 完全一致，否则被 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝；`issue` 被 `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` 拒绝；白名单之外的 `superagent_context`、`superagent_review`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief` 与非白名单工具被 `ORCHESTRATOR_TOOL_NOT_ALLOWED` 拒绝（均有可读 reason）。Worker 与辅助审阅者仍拒绝全部 `superagent_*` 插件工具。
+- 编排者不是主控绑定：`withOrchestratorWorkspaceBinding` 让 Workspace 操作在 `requireBoundMain` 时用 `OrchestratorScope.workspace`（即 grant 的 `workspace` 根路径）返回绑定结果。`start` 的编排者路径还需通过 grant 根校验：grant 存在且 `orchestrator` 等于调用 Session、`workspace` 仍是已注册的 Superagent Workspace 且 `mainSessionId === authorizedBy`、布局检查 `valid`；失败抛 `workspace-changed`/grant 错误，且在租约、run state、任何派发之前，绝不启动 run。
+- 编排者深度：主控（depth 0）→ 编排者（depth 1）→ Worker（depth 2），因此 `subagent.maxDepth` 必须 ≥ 2。`delegate` 在签发 grant 前检查 `ctx.subagents.resolveMaxDepth()`，不足时落 `launch-failed` need-you 行并抛 `subagent-depth-insufficient`（带当前值与至少 2 的可读提示）；`start` 前再以实际 `delegationDepthOf(agent)` 校验一次。不静默失败，也不擅自提高 Host 设置。
+- need-you 追加派生「编排者失败」行：`orchestrator-failures.json` 保存每 Workspace feature 最近一条 `{ workspace, feature, kind: launch-failed | run-start-failed | model-error, message, grantId?, orchestrator?, at }`。`task-operations.needYou` 把每条失败经 `orchestratorFailureNeedYouRow` 变成 `id = orchestrator-failure:<feature>` 的合成 `TaskView`（`stage: person`、`waitsFor: blocked`、`execution: failed`、标题含原因与 “Re-authorize or retry”），随现有 `need-you` 工具输出返回，不写票文件。派发失败（含 depth 不足）、`start` 抛错（先于 run 启动）与模型报错（`stopReason` 非 `completed`，含诊断）都会写行；编排者 `completed` 却没有启动 run 也记 `run-start-failed`；编排者未启动 run 就终止时，其 `issued` grant 会被撤销（reason `orchestrator-failed`），以便人类新的显式 `/workspace-run` 能重新授权；成功的 `delegate` 或成功的 `start` 清除旧行。
+
 ### 恢复
 
 `superagent_recover` 处理 Host 重启或插件重载：
@@ -179,7 +190,7 @@
 | `superagent_task` | 读取 Task、就绪 frontier、待你处理（`need_you`，只读返回全部 person 阶段票）、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report（可带结构化 `needs`）、预览/导入外部 issue（`import_issue_preview` / `import_issue_apply`）、推送 bug 票到外部 issue（`push_issue`）、集成（`integrate`） |
 | `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
 | `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
-| `superagent_run` | 启动/查询一次确定性的 `/workspace-run` 循环 |
+| `superagent_run` | 启动、委派（`delegate`）、签发 grant（`issue`）或查询一次确定性的 `/workspace-run` 循环 |
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
 | `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
@@ -190,11 +201,11 @@
 | `workspace-to-tickets` skill | 先给方案再写本地 `.scratch` Task 票；仅人可调用 |
 | `workspace-report-bug` skill | 把人类报告的 bug 写成带 `Kind: bug` / `Regression of` 的本地 fix Task 票；人显式要求时用 `import_issue_preview` / `import_issue_apply` 只读预览并在人确认后导入外部 issue 或记录 wontfix，或用 `push_issue` 推送并回写 `External`；仅人可调用 |
 
-所有工具带 `superagent_` 前缀，仅主会话可用；Worker 被显式拒绝或从工具列表中移除。
+所有工具带 `superagent_` 前缀，仅主会话可用；Worker 被显式拒绝或从工具列表中移除。绑定 grant 的编排者子 Agent 会话只拿到白名单工具（`superagent_run`/`superagent_task`/`superagent_task_packet`/`superagent_worker` 与只读）且只能做调度动作，定义权动作被显式拒绝。
 
 ## 数据与状态
 
-- 插件自有状态在 `$DSH_HOME/data/dsh-superagent-workbench/`（Workspace 绑定与初始化状态、run 状态、review 状态），用串行化 + 临时文件 rename 原子写入。
+- 插件自有状态在 `$DSH_HOME/data/dsh-superagent-workbench/`（Workspace 绑定与初始化状态、run 状态 `runs.json`、run grant `run-grants.json`、编排者失败行 `orchestrator-failures.json`、review 状态），用串行化 + 临时文件 rename 原子写入。
 - Workspace 内的文档、票、`docs/notes/context.md` 是共同事实；插件状态与文件冲突时报告，以文件为准。
 - 不读取、不迁移旧插件状态；两个插件可以同时安装，互不协调所有权。
 
@@ -203,12 +214,13 @@
 - 主会话绑定是所有权变更：进入已绑定 Workspace 需要人类在面板显式接管，Agent 工具只能返回 `user-action-required`。
 - Worker 继承主控的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
 - Worker 工具/skill 由 Task Packet 限制；`structured_output` 必须保留；Worker 不能写票或 Context。
+- 编排者权限是角色白名单（run/task/task_packet/worker + 只读）：不能建票、改验收、写 Context 权威或改权限边界；越权调用有稳定错误码；编排者的 Workspace 校验走 grant 的根路径而不是它自己的绑定。
 - 集成前按实际变更路径校验 Task Packet 分配范围；范围外提交不得集成。
 - 所有代码外部动作（PR、git push、主干合并、发布）都不由插件执行；唯一的外部 issue 写入是上文人显式触发的 bug 票推送；导入只 GET 读取外部 issue，绝不改标签/评论/指派/状态。
 
 ## Host 配置要求
 
-Worker 本身位于 delegation depth 1；若 Worker 还需要辅助 subagent，Host profile 必须设置 `subagent.maxDepth` 至少为 2（DSH 默认 1）。在 profile 的 `cordis.patch.yml` 中：
+`/workspace-run` 的编排者位于 delegation depth 1 并要派 Worker（depth 2），所以 Host profile 必须设置 `subagent.maxDepth` 至少为 2（DSH 默认 1）。在 profile 的 `cordis.patch.yml` 中：
 
 ```yaml
 - id: subagent
@@ -216,7 +228,7 @@ Worker 本身位于 delegation depth 1；若 Worker 还需要辅助 subagent，H
     maxDepth: 2
 ```
 
-插件遵守 Host 的深度与容量策略，不会自行提高；没有这个设置时 Worker 仍可正常执行，只是不能派生辅助 subagent。
+插件遵守 Host 的深度与容量策略，不会自行提高。深度不足时 `superagent_run action delegate` 返回稳定、可读的 `subagent-depth-insufficient`（含当前 `subagent.maxDepth` 值与至少 2 的要求），并落一条 `launch-failed` 的 need-you 行；不签发 grant、不启动任何子会话。Worker 若还要派生辅助 subagent 同样需要这个 ≥ 2 的设置。
 
 `worker.maxConcurrent`（默认 3，正整数）、`git.timeoutMs`（默认 120000，最低 5000）、`git.concurrency`（默认 4，上限 32）由插件 Config 校验，非法配置在加载时失败。500 token brief、10 分钟提问等待、最多一次自动重规划是固定约束，不暴露为配置。
 

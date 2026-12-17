@@ -105,6 +105,7 @@ const RUN_RESULT_SCHEMA = {
     grantId: { type: 'string' },
     authorizedBy: { type: 'string' },
     orchestrator: { type: 'string' },
+    orchestratorName: { type: 'string' },
     issuedAt: { type: 'string' },
     expiresAt: { type: 'string' },
     invocationSeq: { type: 'integer' },
@@ -132,19 +133,24 @@ const RUN_RESULT_SCHEMA = {
 export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRunOperations): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_RUN_TOOL_NAME,
-    description: 'Start or inspect one deterministic /workspace-run loop for a single Superagent feature. '
-      + 'Starting requires a real human /workspace-run or /workspace-implement-spec invocation in the calling main Session log; the invocation is consumed once. '
+    description: 'Start, delegate, or inspect one deterministic /workspace-run loop for a single Superagent feature. '
+      + 'A run starts only with a durable run grant issued after a real human /workspace-run or /workspace-implement-spec invocation in the invoking main Session log; the invocation is consumed once. '
+      + 'Action "delegate" (the main Session default) issues the grant, spawns a fresh Run Orchestrator child Session bound to it, and returns immediately with the orchestrator Session id and grant id so the main Session can keep talking to the human. '
+      + 'The orchestrator calls this same tool with action "start" and its grantId; the Host runs the loop under the grant, using the Task Packet plan the main Session delegated unchanged. '
+      + 'Action "issue" only issues a grant; action "start" with a grantId bound to the calling main Session runs the loop synchronously for that grant. '
       + 'Pass Task Packet inputs for every pending Task that may become dispatchable. '
       + 'The Host schedules the ready frontier from Task execution/Blocked by, creates task worktrees, validates Task Packets, dispatches Workers up to Config worker.maxConcurrent and DSH subagent capacity, collects Reports, integrates done Tasks, updates Task tickets and pending agent-inferred Context records, and after a non-done Report applies at most one pre-authorized bounded repair before the one automatic re-dispatch: the plan repair may add confirmed Context facts and/or re-ensure the already-assigned Task worktrees, and cannot widen scope, acceptance, permissions, repositories, or write boundaries. Without an applicable repair the run stops and preserves the scene. '
       + 'It stops and preserves the scene on blocked/needs-decision/failed Tasks, missing authorization, no ready Task with unfinished Tasks, or an explicit stop condition. '
       + 'It never writes implementation, requests per-Worker confirmation, creates PRs, pushes, merges a trunk branch, or publishes. A live run holds a per-Workspace activity lease so recovery or an overlapping start is refused rather than duplicating a Worker or Report. '
-      + 'Only the bound main Session may call this tool; Workers cannot. Use action status for a read-only view.',
+      + 'Only the bound main Session may delegate, issue, or start its own grant; a grant-bound orchestrator Session may only start that grant and inspect status. Workers cannot call this tool. '
+      + 'A run orchestrator requires Host setting subagent.maxDepth >= 2 (main Session -> orchestrator -> Worker); with the default depth 1 the delegation fails with a readable error. '
+      + 'Use action status for a read-only view.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['start', 'status', 'issue'],
+        enum: ['start', 'status', 'issue', 'delegate'],
         required: true,
-        description: 'Start a run or read the current run/task status.',
+        description: 'Start a run, delegate it to an orchestrator Session, issue a run grant, or read the current run/task status.',
       },
       feature: {
         type: 'string',
@@ -152,9 +158,11 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
       },
       grantId: {
         type: 'string',
+        description: 'Run grant id presented at start. An orchestrator Session must pass the grantId bound to it; a main Session may start a grant it issued itself.',
       },
       orchestrator: {
         type: 'string',
+        description: 'Orchestrator Session id an issued grant is bound to. The Host sets this itself when the main Session delegates a run; pass it only with action issue.',
       },
       plan: {
         type: 'array',
@@ -163,7 +171,7 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
           additionalProperties: false,
           properties: RUN_PLAN_PARAMETERS,
         },
-        description: 'Task Packet inputs for pending Tasks, each optionally carrying a pre-authorized bounded repair. Required for start when any pending Task may become dispatchable; optional for a status query.',
+        description: 'Task Packet inputs for pending Tasks, each optionally carrying a pre-authorized bounded repair. Required for delegate and for a main-Session start when any pending Task may become dispatchable; a grant-bound orchestrator may omit it (the Host uses the delegated plan) but cannot change it. Optional for a status query.',
       },
     },
     isConcurrencySafe: () => false,
@@ -209,6 +217,27 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
           grantId: result.grantId,
           authorizedBy: result.authorizedBy,
           ...(result.orchestrator === undefined ? {} : { orchestrator: result.orchestrator }),
+          issuedAt: result.issuedAt,
+          expiresAt: result.expiresAt,
+          status: result.status,
+        }
+      }
+      if (args.action === 'delegate') {
+        const result = await operations.delegate({
+          agent: exec.agent,
+          ...(args.feature === undefined ? {} : { feature: args.feature }),
+          plan: args.plan ?? [],
+          signal: exec.signal,
+        })
+        return {
+          action: 'delegate',
+          message: result.message,
+          workspace: result.workspace,
+          feature: result.feature,
+          grantId: result.grantId,
+          authorizedBy: result.authorizedBy,
+          orchestrator: result.orchestrator,
+          orchestratorName: result.orchestratorName,
           issuedAt: result.issuedAt,
           expiresAt: result.expiresAt,
           status: result.status,

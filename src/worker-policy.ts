@@ -23,6 +23,11 @@ import {
   WORKSPACE_TO_TICKETS_SKILL_NAME,
 } from './skills.js'
 import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
+import {
+  ORCHESTRATOR_TOOL_ALLOWLIST,
+  orchestratorScopes,
+  orchestratorToolDenial,
+} from './orchestrator.js'
 
 /** Plugin skill ids that must never be available to Workers. */
 export const PLUGIN_SKILL_IDS = [
@@ -215,9 +220,20 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
   async function handleAgentCreated(agent: Agent): Promise<void> {
     const agentId = String(agent.id)
     const isSubagent = agent.session.header.origin === 'subagent'
+    const orchestrator = isSubagent && orchestratorScopes.has(agentId)
     const reviewer = pendingReviewers.get(agentId)
     let policy = reviewer ?? pendingRoots.get(agentId)
-    if (reviewer !== undefined) {
+    if (orchestrator) {
+      // The run orchestrator is a role, never a Worker: its whitelist is the
+      // scheduling tools plus read-only tools, with no skill and no
+      // definition authority. Membership is by exact Session id, so Workers
+      // and auxiliary reviewers keep their stricter policy.
+      policy = {
+        allowedTools: new Set(ORCHESTRATOR_TOOL_ALLOWLIST),
+        allowedSkills: new Set(),
+      }
+      policies.set(agentId, policy)
+    } else if (reviewer !== undefined) {
       pendingReviewers.delete(agentId)
       policies.set(agentId, reviewer)
       reviewerAgents.add(agentId)
@@ -265,6 +281,13 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     const agent = exec.agent
     if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
     if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
+    if (orchestratorScopes.has(String(agent.id))) {
+      // Role-aware whitelist: the orchestrator may use the scheduling tool
+      // families and read-only tools, but every definition-authority tool or
+      // action is refused with an explicit error. Workers never reach this
+      // branch, so they still cannot call any plugin tool.
+      return orchestratorToolDenial(String(agent.id), exec.name, exec.arguments)
+    }
     const reviewer = reviewerAgents.has(String(agent.id))
     if (exec.name.startsWith('superagent_')) {
       return {
