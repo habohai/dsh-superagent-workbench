@@ -60,8 +60,12 @@ const ORCHESTRATOR_TASK_ACTIONS = new Set([
   'integrate',
 ])
 
-/** `superagent_run` actions an orchestrator may call (never `issue`). */
-const ORCHESTRATOR_RUN_ACTIONS = new Set(['start', 'status'])
+/**
+ * `superagent_run` actions an orchestrator may call (never `issue` or
+ * `delegate`). `stop` is its own run: it owns the loop and is the direct
+ * ancestor of its Workers.
+ */
+const ORCHESTRATOR_RUN_ACTIONS = new Set(['start', 'status', 'stop'])
 
 /** The one line an announced orchestrator uses to name its own role. */
 export const ORCHESTRATOR_PROMPT_MARKER = 'Superagent Run Orchestrator'
@@ -265,7 +269,7 @@ export function orchestratorToolDenial(
     const action = typeof record.action === 'string' ? record.action : ''
     if (!ORCHESTRATOR_RUN_ACTIONS.has(action)) {
       return {
-        reason: `Run orchestrator Sessions may only call superagent_run actions "start" and "status"; action ${JSON.stringify(action)} is not allowed. `
+        reason: `Run orchestrator Sessions may only call superagent_run actions "start", "status" and "stop"; action ${JSON.stringify(action)} is not allowed. `
           + 'Only the main Session issues a run grant after a human /workspace-run invocation. An orchestrator cannot authorize itself.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_RUN_ACTION_FORBIDDEN' },
       }

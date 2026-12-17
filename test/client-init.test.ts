@@ -325,7 +325,7 @@ function radioByLabel(container: HTMLElement, label: string): HTMLInputElement {
 }
 
 function radios(container: HTMLElement): HTMLInputElement[] {
-  return Array.from(container.querySelectorAll('input[type="radio"]'))
+  return Array.from(container.querySelectorAll('form input[type="radio"]'))
 }
 
 function createClientContext(harness: ReturnType<typeof createInitHarness>, options: { mountedSession?: string } = {}) {
@@ -510,7 +510,7 @@ test('the panel shows the fixed init form with no default range, conditional sou
     assert.match(container.textContent ?? '', /Requirement source: https:\/\/example\.invalid\/req/)
     assert.match(container.textContent ?? '', /Selected at: 2026-12-15T12:00:00\.000Z/)
     assert.ok(buttonByLabel(container, 'Reinitialize New Workbench'))
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 0, 'form closed after selection')
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 0, 'form closed after selection')
 
     await click(buttonByLabel(container, 'Reinitialize New Workbench'))
     const reopened = radios(container)

@@ -7,8 +7,8 @@
  */
 
 import type { ReactNode } from 'react'
-import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest } from './api.js'
-import type { WorkspaceRequest } from './api.js'
+import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest, runWorkspaceRunCommand } from './api.js'
+import type { WorkspaceRequest, WorkspaceRunStopRequest } from './api.js'
 import { WorkspaceCommandRow } from './command-view.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
@@ -203,9 +203,11 @@ export function apply(ctx: ClientContext): void {
   const readTransport = createBrowserWorkspaceReadTransport()
   const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
     runWorkspaceRequest(commands, sessionId, request, readTransport)
+  const stopRun = (sessionId: string | undefined, request: WorkspaceRunStopRequest) =>
+    runWorkspaceRunCommand(commands, sessionId, request)
   const overview = createWorkspaceOverviewStore(run)
   const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => (
-    <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} overview={overview} />
+    <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} stopRun={stopRun} overview={overview} />
   )
   const register = (): (() => void) => {
     const disposePanel = registerPanel(ctx, PanelBody, t)
