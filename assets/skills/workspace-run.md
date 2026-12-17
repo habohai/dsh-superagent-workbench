@@ -55,15 +55,19 @@ same one-shot human authorization.
    `superagent_worker` directly, schedule, or confirm each Worker yourself. The
    orchestrator runs the same `superagent_run` loop under the grant with the
    Task Packet plan you delegated unchanged: the Host creates task worktrees,
-   validates Task Packets, dispatches Workers up to the configured concurrency
-   and DSH capacity, collects Reports, integrates done Tasks, updates tickets
+   validates Task Packets, dispatches Workers up to the configured per-run
+   concurrency, the Host-wide `worker.globalMaxConcurrent` cap, and DSH
+   capacity, collects Reports, integrates done Tasks, updates tickets
    and Context records, and after a non-done Report applies at most one
    pre-authorized bounded repair (the plan's `repair`) and one automatic
    re-dispatch with the repaired, re-validated Task Packet. The old Report,
    worktrees, branches, and scene are preserved. Without an applicable repair,
    or if the repair needs new authorization, the Host stops and preserves the
-   scene. A live run holds a per-Workspace activity lease, so a recovery or
-   overlapping start during the run is refused.
+   scene. A live run holds a feature-level activity lease (Workspace root +
+   feature), so a recovery or overlapping start for the same feature during the
+   run is refused; different features of one Workspace can run in parallel.
+   Dispatch over `worker.globalMaxConcurrent` queues with a readable wait reason
+   instead of failing.
    You have definition authority; the orchestrator has scheduling authority and
    performs this feature's overall review, but cannot create tickets, change
    acceptance criteria or permissions, write Context authority, use review

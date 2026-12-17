@@ -306,6 +306,8 @@ export interface WorkspaceRunStatusResult {
     stopMessage?: string
     mainSessionId: string
     maxConcurrent: number
+    /** Readable reason while a dispatch is queued behind the global Worker cap. */
+    waitReason?: string
   }
   taskSummaries: WorkspaceRunTaskSummary[]
   ready: string[]
@@ -337,6 +339,7 @@ interface StopState {
  * checkpoint instead of blocking inside a wait.
  */
 interface ActiveRunControl {
+  workspace: string
   feature: string
   /** Session that called start and is running the loop. */
   ownerSessionId: string
@@ -1075,6 +1078,10 @@ export function createWorkspaceRunOperations(
       const requestedPlan = orchestratorScope === undefined
         ? (input.plan ?? [])
         : delegatedPlanFor(orchestratorScope, input.plan)
+      // Resolve the feature before the lease: the lease is feature-level
+      // (Workspace root + feature), so different features of one Workspace
+      // can run in parallel while the same feature still allows one run.
+      const feature = await resolveFeature(root, requestedFeature)
 
       // A run suspended in `waiting-integration` may resume under its SAME
       // started grant after the Host wake message. Only that exact persisted
@@ -1092,17 +1099,13 @@ export function createWorkspaceRunOperations(
           })()
         : false
 
-      // Validate the grant before touching the lease or the feature plan. The
-      // feature comparison is repeated against the resolved feature below.
+      // Validate the grant before touching the lease or the feature plan.
       const preview = await grants.run(async (grantState) => {
         expireRunGrants(grantState, Date.now())
-        const candidate = typeof input.grantId === 'string'
-          ? grantState.grants[input.grantId.trim()]
-          : undefined
         return validateRunGrantStart(grantState, {
           ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
           workspace: root,
-          feature: candidate?.feature ?? '',
+          feature,
           orchestrator: sessionId,
           allowSuspendedResume: suspendedResume,
         })
@@ -1128,13 +1131,15 @@ export function createWorkspaceRunOperations(
         }
       }
 
-      // Ownership starts with the lease: the orchestrator Session (or, on the
-      // legacy direct path, the main Session) is the holder. A stale lease left
-      // by a dead holder or an expired heartbeat is reclaimed with its reason.
-      const lease: WorkspaceRunActivityLease | undefined = await activity.tryAcquire(root, 'run', sessionId)
+      // Ownership starts with the feature lease: the orchestrator Session (or,
+      // on the legacy direct path, the main Session) is the holder. A stale
+      // lease left by a dead holder or an expired heartbeat is reclaimed with
+      // its reason. A legacy {root} record is still read: a valid one blocks
+      // every feature, a stale one is reclaimed.
+      const lease: WorkspaceRunActivityLease | undefined = await activity.tryAcquire(root, 'run', sessionId, feature)
       if (lease === undefined) {
-        const snapshot = await activity.snapshot(root)
-        const active = snapshot?.kind ?? activity.activeKind(root)
+        const snapshot = await activity.snapshot(root, feature)
+        const active = snapshot?.kind ?? activity.activeKind(root, feature)
         const holder = snapshot === undefined
           ? ''
           : ` It is held by Session ${snapshot.holder} (${snapshot.kind}); `
@@ -1143,8 +1148,8 @@ export function createWorkspaceRunOperations(
         throw new WorkspaceRunError(
           active === 'recovery' ? 'workspace-busy' : 'run-in-progress',
           active === 'recovery'
-            ? `A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.${holder}`
-            : `A /workspace-run loop is already active for this Workspace.${holder}`,
+            ? `A recovery pass is active for feature ${feature} of this Workspace; wait for it to finish before starting /workspace-run.${holder}`
+            : `A /workspace-run loop is already active for feature ${feature} of this Workspace.${holder}`,
           {
             active,
             ...(snapshot === undefined
@@ -1163,7 +1168,6 @@ export function createWorkspaceRunOperations(
       let activeControl: ActiveRunControl | undefined
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined
       try {
-        const feature = await resolveFeature(root, requestedFeature)
         const key = workspaceRunStateKey(root, feature)
         const priorRecord = (await store.read()).runs[key]
         const requestedGrantId = typeof input.grantId === 'string' ? input.grantId.trim() : ''
@@ -1315,18 +1319,37 @@ export function createWorkspaceRunOperations(
         const warnings: string[] = progress.warnings
         const verificationTaskIds = progress.verificationTaskIds
         const closeoutVerifiedRepos = progress.closeoutVerifiedRepos
+        /** Tasks queued behind the Host-wide Worker cap, with the readable reason. */
+        const capacityWaits = new Map<string, string>()
+
+        /** Persist (or clear) the current global-cap wait reason on the run record. */
+        const syncCapacityWaitReason = async (): Promise<void> => {
+          const waitReason = capacityWaits.size === 0
+            ? undefined
+            : [...capacityWaits.entries()]
+                .map(([taskId, reason]) => `Task ${taskId}: ${reason}`)
+                .join(' ')
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined || record.grantId !== runGrantId) return
+            if (waitReason === undefined) delete record.waitReason
+            else record.waitReason = waitReason
+            record.updatedAt = new Date().toISOString()
+          })
+        }
         if (lease.reclaimed !== undefined) {
-          warnings.push(`Reclaimed a stale Workspace run lease before starting: ${lease.reclaimed.reason}.`)
+          warnings.push(`Reclaimed a stale run lease for feature ${feature} before starting: ${lease.reclaimed.reason}.`)
         }
         let stop: StopState | undefined
         const runControl: ActiveRunControl = {
+          workspace: root,
           feature,
           ownerSessionId: sessionId,
           grantId: runGrantId,
           hardStop: new AbortController(),
           runningWorkers: new Set<string>(),
         }
-        activeRuns.set(root, runControl)
+        activeRuns.set(key, runControl)
         activeControl = runControl
 
         /**
@@ -1399,6 +1422,14 @@ export function createWorkspaceRunOperations(
             return await workers.dispatch({
               ...dispatchPacket,
               hardStop: runControl.hardStop.signal,
+              onCapacityWait: (wait) => {
+                const message = `Task ${taskId} is queued behind the global Worker cap: ${wait.reason}`
+                if (!warnings.includes(message)) warnings.push(message)
+                capacityWaits.set(taskId, wait.reason)
+                void syncCapacityWaitReason().catch((error) => {
+                  ctx.logger.warn('superagent: persisting the global Worker wait reason failed: %o', error)
+                })
+              },
               onWorkerReserved: async (workerId) => {
                 reservedWorker = workerId
                 runControl.runningWorkers.add(workerId)
@@ -1407,10 +1438,24 @@ export function createWorkspaceRunOperations(
                   lastWorker: workerId,
                   execution: 'running',
                 })
+                if (capacityWaits.delete(taskId)) {
+                  try {
+                    await syncCapacityWaitReason()
+                  } catch (error) {
+                    ctx.logger.warn('superagent: clearing the global Worker wait reason failed: %o', error)
+                  }
+                }
               },
             })
           } finally {
             if (reservedWorker !== undefined) runControl.runningWorkers.delete(reservedWorker)
+            if (capacityWaits.delete(taskId)) {
+              try {
+                await syncCapacityWaitReason()
+              } catch (error) {
+                ctx.logger.warn('superagent: clearing the global Worker wait reason failed: %o', error)
+              }
+            }
           }
         }
 
@@ -2399,8 +2444,8 @@ export function createWorkspaceRunOperations(
         }
         throw error
       } finally {
-        if (activeControl !== undefined && activeRuns.get(root) === activeControl) {
-          activeRuns.delete(root)
+        if (activeControl !== undefined && activeRuns.get(workspaceRunStateKey(root, feature)) === activeControl) {
+          activeRuns.delete(workspaceRunStateKey(root, feature))
         }
         if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
         try {
@@ -2530,6 +2575,9 @@ export function createWorkspaceRunOperations(
           `Run times: started ${display.format(record.startedAt)}; updated ${display.format(record.updatedAt)}`
             + `${record.stoppedAt === undefined ? '' : `; stopped ${display.format(record.stoppedAt)}`}.`,
         )
+        if (record.waitReason !== undefined) {
+          lines.push(`Waiting for a Worker slot: ${record.waitReason}`)
+        }
       }
       return {
         workspace: root,
@@ -2547,6 +2595,7 @@ export function createWorkspaceRunOperations(
                 ...(record.stopMessage === undefined ? {} : { stopMessage: record.stopMessage }),
                 mainSessionId: record.mainSessionId,
                 maxConcurrent: record.maxConcurrent,
+                ...(record.waitReason === undefined ? {} : { waitReason: record.waitReason }),
               },
             }),
         taskSummaries,
@@ -2605,23 +2654,31 @@ export function createWorkspaceRunOperations(
       ? await boundRoot(agent, input.signal)
       : await orchestratorGrantRoot(agent, scope.grantId, input.signal)
     const requestedFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
-    const control = activeRuns.get(root)
+    let control: ActiveRunControl | undefined
+    if (requestedFeature === '') {
+      const controls = [...activeRuns.values()].filter(candidate => candidate.workspace === root)
+      if (controls.length > 1) {
+        throw new WorkspaceRunError(
+          'feature-required',
+          `Multiple runs are active for this Workspace (${controls.map(candidate => candidate.feature).join(', ')}); `
+            + 'name the feature to stop. Nothing was stopped.',
+          { features: controls.map(candidate => candidate.feature) },
+        )
+      }
+      control = controls[0]
+    } else {
+      control = activeRuns.get(workspaceRunStateKey(root, requestedFeature))
+    }
     if (control === undefined) {
       return {
         workspace: root,
         ...(requestedFeature === '' ? {} : { feature: requestedFeature }),
         mode,
         stopRequested: false,
-        message: 'No run is active for this Workspace; nothing was stopped.',
+        message: requestedFeature === ''
+          ? 'No run is active for this Workspace; nothing was stopped.'
+          : `No run is active for feature ${requestedFeature} of this Workspace; nothing was stopped.`,
       }
-    }
-    if (requestedFeature !== '' && requestedFeature !== control.feature) {
-      throw new WorkspaceRunError(
-        'invalid-request',
-        `The active run for this Workspace belongs to feature ${JSON.stringify(control.feature)}, not `
-          + `${JSON.stringify(requestedFeature)}. Nothing was stopped.`,
-        { requestedFeature, activeFeature: control.feature },
-      )
     }
     if (!isOwnerOrAncestor(control, agent)) {
       throw new WorkspaceRunError(

@@ -1,11 +1,13 @@
 /**
- * Per-Workspace run/recovery activity lease.
+ * Per-feature run/recovery activity lease.
  *
- * A Workspace has one controller-visible orchestration scene: requirement
- * worktrees, Task tickets, run state, and Worker Sessions. A live
- * `/workspace-run` loop and a Host-restart recovery pass must never overlap
- * for the same Workspace, otherwise recovery could reclassify a running Task
- * while its Worker is still active.
+ * One feature of a Workspace has one controller-visible orchestration scene:
+ * requirement worktrees, Task tickets, run state, and Worker Sessions. Two
+ * features of the same Workspace may run side by side, while a live
+ * `/workspace-run` loop and a Host-restart recovery pass for the SAME feature
+ * must never overlap; otherwise recovery could reclassify a running Task
+ * while its Worker is still active. The durable key is the canonical
+ * Workspace root plus the feature directory.
  *
  * The lease is both process-local and durable. The in-process map keeps the
  * synchronous mutual exclusion of one activity instance; the durable record in
@@ -22,7 +24,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { WorkspaceRunStore } from './workspace-run.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunLeaseRecord, WorkspaceRunState } from './workspace-run.js'
 
 /** Kind of exclusive orchestration activity held for a Workspace. */
@@ -33,6 +35,26 @@ export const DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS = 10_000
 
 /** Default age after which a lease heartbeat is stale. */
 export const DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS = 30_000
+
+/**
+ * Stable durable lease key for one Workspace feature: the canonical Workspace
+ * root plus the feature directory.
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory under `.scratch/`.
+ * @returns the feature-level lease key.
+ */
+export function workspaceRunLeaseKey(workspace: string, feature: string): string {
+  return workspaceRunStateKey(workspace, feature)
+}
+
+/**
+ * Durable keys a lease lookup considers, most specific first. A legacy
+ * `{root}` record written before feature-level leasing is still read: it
+ * blocks every feature while valid and is reclaimed when stale.
+ */
+function leaseKeys(root: string, feature: string | undefined): string[] {
+  return feature === undefined ? [root] : [workspaceRunLeaseKey(root, feature), root]
+}
 
 /** Why an existing durable lease was considered stale and reclaimed. */
 export interface WorkspaceRunLeaseReclaim {
@@ -142,12 +164,16 @@ export class WorkspaceRunActivity {
   }
 
   /**
-   * Atomically acquire the Workspace lease when the current holder is not
+   * Atomically acquire the feature lease when the current holder is not
    * active or its heartbeat is stale. An in-process holder whose heartbeat is
    * still fresh refuses the acquisition synchronously from the lease view.
+   * A legacy `{root}` lease record is still honoured: a valid one blocks every
+   * feature, a stale one is reclaimed together with the feature acquisition.
    * @param root - canonical Workspace root.
    * @param kind - kind of activity requesting the lease.
    * @param holder - Session id asking for the lease.
+   * @param feature - feature directory; omitted only for the legacy
+   *   Workspace-level lease path.
    * @returns a lease (with `reclaimed` when it replaced a stale one), or
    *   undefined while a valid lease is held.
    */
@@ -155,33 +181,33 @@ export class WorkspaceRunActivity {
     root: string,
     kind: WorkspaceRunActivityKind,
     holder: string,
+    feature?: string,
   ): Promise<WorkspaceRunActivityLease | undefined> {
     const now = this.now()
-    const local = this.active.get(root)
-    if (local !== undefined && now - local.lastHeartbeat <= this.heartbeatTimeoutMs) {
-      return undefined
+    const keys = leaseKeys(root, feature)
+    const leaseKey = keys[0]!
+    for (const key of keys) {
+      const local = this.active.get(key)
+      if (local !== undefined && now - local.lastHeartbeat <= this.heartbeatTimeoutMs) {
+        return undefined
+      }
     }
     const token = Symbol(kind)
     const id = randomUUID()
     const pending: LocalActivity = { kind, holder, id, token, lastHeartbeat: now }
-    this.active.set(root, pending)
+    this.active.set(leaseKey, pending)
     try {
       const outcome = await this.store.run(async (state) => {
-        const existing = state.leases[root]
-        if (existing !== undefined) {
+        let reclaimed: WorkspaceRunLeaseReclaim | undefined
+        for (const key of keys) {
+          const existing = state.leases[key]
+          if (existing === undefined) continue
           const assessment = this.assess(existing, now)
           if (assessment.valid) return { acquired: false as const }
-          state.leases[root] = {
-            id,
-            kind,
-            holder,
-            acquiredAt: new Date(now).toISOString(),
-            heartbeatAt: new Date(now).toISOString(),
-            heartbeatCount: 0,
-          }
-          return { acquired: true as const, reclaimed: this.reclaimFor(existing, assessment) }
+          reclaimed = reclaimed ?? this.reclaimFor(existing, assessment)
+          delete state.leases[key]
         }
-        state.leases[root] = {
+        state.leases[leaseKey] = {
           id,
           kind,
           holder,
@@ -189,10 +215,10 @@ export class WorkspaceRunActivity {
           heartbeatAt: new Date(now).toISOString(),
           heartbeatCount: 0,
         }
-        return { acquired: true as const }
+        return { acquired: true as const, ...(reclaimed === undefined ? {} : { reclaimed }) }
       })
       if (!outcome.acquired) {
-        if (this.active.get(root)?.token === token) this.active.delete(root)
+        if (this.active.get(leaseKey)?.token === token) this.active.delete(leaseKey)
         return undefined
       }
       let released = false
@@ -205,75 +231,93 @@ export class WorkspaceRunActivity {
           const at = this.now()
           const atIso = new Date(at).toISOString()
           const stillHeld = await this.store.run(async (state) => {
-            const lease = state.leases[root]
+            const lease = state.leases[leaseKey]
             if (lease?.id !== id) return false
             lease.heartbeatAt = atIso
             lease.heartbeatCount += 1
             return true
           })
           if (!stillHeld) return undefined
-          const current = this.active.get(root)
+          const current = this.active.get(leaseKey)
           if (current?.token === token) current.lastHeartbeat = at
           return atIso
         },
         release: async () => {
           if (released) return
           released = true
-          if (this.active.get(root)?.token === token) this.active.delete(root)
+          if (this.active.get(leaseKey)?.token === token) this.active.delete(leaseKey)
           await this.store.run(async (state) => {
-            if (state.leases[root]?.id === id) delete state.leases[root]
+            if (state.leases[leaseKey]?.id === id) delete state.leases[leaseKey]
           })
         },
       }
     } catch (error) {
-      if (this.active.get(root)?.token === token) this.active.delete(root)
+      if (this.active.get(leaseKey)?.token === token) this.active.delete(leaseKey)
       throw error
     }
   }
 
   /**
-   * Observe the activity currently holding a Workspace lease.
+   * Observe the activity currently holding a feature (or legacy Workspace) lease.
    * @param root - canonical Workspace root.
+   * @param feature - feature directory; omitted reads the legacy Workspace key.
    * @returns the active activity kind, when any.
    */
-  activeKind(root: string): WorkspaceRunActivityKind | undefined {
-    return this.active.get(root)?.kind
+  activeKind(root: string, feature?: string): WorkspaceRunActivityKind | undefined {
+    for (const key of leaseKeys(root, feature)) {
+      const local = this.active.get(key)
+      if (local !== undefined) return local.kind
+    }
+    return undefined
   }
 
   /**
    * Observe the Session currently holding an in-process lease.
    * @param root - canonical Workspace root.
+   * @param feature - feature directory; omitted reads the legacy Workspace key.
    * @returns the holder Session id, when any.
    */
-  activeHolder(root: string): string | undefined {
-    return this.active.get(root)?.holder
+  activeHolder(root: string, feature?: string): string | undefined {
+    for (const key of leaseKeys(root, feature)) {
+      const local = this.active.get(key)
+      if (local !== undefined) return local.holder
+    }
+    return undefined
   }
 
   /**
    * Read the durable lease record and assess it with the same rules acquisition
    * uses: holder activity plus heartbeat freshness.
    * @param root - canonical Workspace root.
+   * @param feature - feature directory; omitted reads the legacy Workspace key.
    * @returns the snapshot, when a durable lease exists.
    */
-  async snapshot(root: string): Promise<WorkspaceRunActivitySnapshot | undefined> {
+  async snapshot(root: string, feature?: string): Promise<WorkspaceRunActivitySnapshot | undefined> {
     const state = await this.store.read()
-    const lease = state.leases[root]
-    if (lease === undefined) return undefined
-    return this.assess(lease, this.now()).snapshot
+    let stale: WorkspaceRunActivitySnapshot | undefined
+    for (const key of leaseKeys(root, feature)) {
+      const lease = state.leases[key]
+      if (lease === undefined) continue
+      const snapshot = this.assess(lease, this.now()).snapshot
+      if (snapshot.valid) return snapshot
+      stale = stale ?? snapshot
+    }
+    return stale
   }
 
   /**
    * Serialize one recovery pass behind earlier recovery passes for the same
-   * Workspace. The task still acquires the shared lease itself, so a live run
-   * is refused rather than queued behind.
-   * @param root - canonical Workspace root.
+   * lease key (Workspace root + feature). The task still acquires the shared
+   * feature lease itself, so a live run for the same feature is refused rather
+   * than queued behind.
+   * @param key - feature lease key (or the legacy Workspace root).
    * @param task - recovery work to run.
    * @returns the task's result.
    */
-  serialize<T>(root: string, task: () => Promise<T>): Promise<T> {
-    const previous = this.tails.get(root) ?? Promise.resolve()
+  serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.tails.get(key) ?? Promise.resolve()
     const next = previous.then(task, task)
-    this.tails.set(root, next.then(() => undefined, () => undefined))
+    this.tails.set(key, next.then(() => undefined, () => undefined))
     return next
   }
 

@@ -46,6 +46,7 @@ import { createTaskIntegrationOperations } from './task-integration-operations.j
 import { createExternalIssueOperations } from './external-issue-operations.js'
 import { createExternalIssueImportOperations } from './external-issue-import-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
+import { GlobalWorkerCapacityLimiter } from './worker-capacity.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
 import { createWorkspaceRunOperations } from './workspace-run-operations.js'
@@ -265,6 +266,7 @@ export {
   DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
   defaultWorkspaceRunActivity,
+  workspaceRunLeaseKey,
 } from './workspace-run-activity.js'
 export type {
   WorkspaceRunActivityKind,
@@ -444,6 +446,13 @@ export type {
   WorkerDispatchResult,
   WorkerOperations,
 } from './worker-operations.js'
+export { GlobalWorkerCapacityLimiter } from './worker-capacity.js'
+export type {
+  GlobalWorkerCapacity,
+  WorkerCapacityAcquireOptions,
+  WorkerCapacitySlot,
+  WorkerCapacityWait,
+} from './worker-capacity.js'
 export {
   TASK_PACKET_REPORT_FIELDS,
   TASK_PACKET_REPORT_TOOL,
@@ -573,10 +582,12 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerTaskPacketTools(ctx, taskPacketOperations)
   const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const globalWorkerCapacity = new GlobalWorkerCapacityLimiter(effective.worker.globalMaxConcurrent)
   const workerOperations = createWorkerOperations(ctx, {
     tasks: taskOperations,
     taskPackets: taskPacketOperations,
     policies: workerPolicies,
+    capacity: globalWorkerCapacity,
   })
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
