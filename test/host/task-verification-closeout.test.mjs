@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import {
+  deferred,
+  runPlan,
+  scriptedMain,
+  scriptedWorker,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const RUN_TOOL = 'superagent_run'
+
+let host
+let ctx
+let LlmAdapter
+const handles = []
+const disposers = []
+let adapterCounter = 0
+let verifyCommand
+
+const VERIFY_SCRIPT = `import { appendFileSync, readFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+const cwd = process.cwd()
+const workspace = dirname(cwd)
+let control = {}
+try {
+  control = JSON.parse(readFileSync(join(workspace, '.verify-control.json'), 'utf8'))
+} catch {}
+appendFileSync(join(workspace, '.verify-runs'), basename(cwd) + '\\n')
+if ((control.default ?? 'pass') === 'fail') {
+  process.stderr.write('closeout verification failed intentionally\\n')
+  process.exit(1)
+}
+process.exit(0)
+`
+
+function shellQuote(text) {
+  return `'${text.replaceAll("'", "'\\''")}'`
+}
+
+before(async () => {
+  host = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  ctx = host.ctx
+  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  ;({ LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  ))
+  const scriptDir = await mkdtemp(join(host.home, 'verify-closeout-script-'))
+  const scriptPath = join(scriptDir, 'verify.mjs')
+  await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
+  verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  await ctx.plugin(pluginModule, pluginModule.Config({
+    worker: { maxConcurrent: 1 },
+    verify: {
+      timing: 'closeout',
+      repos: { 'repo-a': { command: verifyCommand, timeoutMs: 10_000 } },
+    },
+  }))
+})
+
+after(async () => {
+  for (const dispose of disposers.reverse()) {
+    try {
+      dispose()
+    } catch {
+      // The Host may already have disposed the registration.
+    }
+  }
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function createBoundWorkspaceWithRepos(label, provider) {
+  const base = await mkdtemp(join(host.home, `${label}-`))
+  const workspace = join(base, 'workspace')
+  await createWorkbenchWorkspace(workspace, {
+    title: `${label} workbench`,
+    repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: `feature/${label}` }],
+  })
+  const handle = await ctx.agents.create({
+    sessionId: `${label}-main`,
+    meta: { cwd: base },
+    agentOptions: { provider, model: 'fake-model' },
+  })
+  handles.push(handle)
+  const agent = handle.agent
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { workspace: await realpath(workspace), agent }
+}
+
+async function writeTicket(workspace, fileName, content) {
+  const directory = join(workspace, '.scratch', 'demo', 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, fileName), content, 'utf8')
+}
+
+function nextProvider(label) {
+  adapterCounter += 1
+  return `verification-closeout-${label}-${adapterCounter}`
+}
+
+function registerAdapter(provider, handler) {
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream(options) {
+      yield* handler(options)
+    }
+  }
+  const dispose = ctx.llm.registerAdapter([provider], new ScriptedAdapter())
+  disposers.push(dispose)
+}
+
+async function followupUser(agent, text) {
+  agent.followup({
+    id: `user-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+}
+
+async function issueGrant(agent) {
+  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
+  assert.equal(issued.isError, false, issued.text)
+  return issued.result.value.grantId
+}
+
+async function verificationRuns(workspace) {
+  try {
+    const text = await readFile(join(workspace, '.verify-runs'), 'utf8')
+    return text.split('\n').filter(line => line !== '')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+async function waitForTicketExecution(workspace, fileName, state, timeoutMs = 8000) {
+  const path = join(workspace, '.scratch', 'demo', 'issues', fileName)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const text = await readFile(path, 'utf8')
+      if (new RegExp(`^\\*\\*Execution:\\*\\* ${state}$`, 'm').test(text)) return text
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error(`timed out waiting for ${fileName} execution ${state}`)
+}
+
+test('closeout timing runs the configured verification once after all integrations', async () => {
+  const provider = nextProvider('once')
+  const gate = deferred()
+  const worker = scriptedWorker({
+    'demo/02': { gates: [gate.promise] },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-closeout-once', provider)
+  await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent)
+  const pending = callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [runPlan('demo', '01'), runPlan('demo', '02')],
+  })
+  const firstTicket = await waitForTicketExecution(workspace, '01-build-widget.md', 'done')
+  assert.match(firstTicket, /^\*\*Execution:\*\* done$/m)
+  assert.deepEqual(await verificationRuns(workspace), [],
+    'closeout timing does not run verification after the first integration')
+
+  gate.resolve()
+  const result = await pending
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'the configured verification ran once at closeout, not once per integrated Task')
+
+  const second = await readFile(join(workspace, '.scratch', 'demo', 'issues', '02-second.md'), 'utf8')
+  assert.match(second, /Post-integration verification passed for repository "repo-a"/)
+  assert.match(second, /command "/)
+  assert.match(second, /duration \d+ms/)
+})
+
+test('a closeout verification failure blocks the last integrated ticket and the next authorization re-runs only verification', async () => {
+  const provider = nextProvider('retry')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+    'demo/02': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-closeout-retry', provider)
+  await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
+  await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'fail' }), 'utf8')
+
+  await followupUser(agent, '/workspace-run')
+  const firstGrant = await issueGrant(agent)
+  const first = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: firstGrant,
+    plan: [runPlan('demo', '01'), runPlan('demo', '02')],
+  })
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(first.result.value.stopTaskId, 'demo/02')
+  assert.equal(workerStarts.length, 2)
+
+  const firstTicket = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
+  const secondTicketPath = join(workspace, '.scratch', 'demo', 'issues', '02-second.md')
+  const secondTicket = await readFile(secondTicketPath, 'utf8')
+  assert.match(firstTicket, /^\*\*Execution:\*\* done$/m)
+  assert.match(secondTicket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(secondTicket, /Post-integration verification failed/)
+  assert.equal((await verificationRuns(workspace)).length, 1)
+
+  await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'pass' }), 'utf8')
+  await followupUser(agent, '/workspace-run')
+  const secondGrant = await issueGrant(agent)
+  const second = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: secondGrant,
+    plan: [],
+  })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.equal(workerStarts.length, 2, 'the verification-only re-run dispatched no Worker again')
+  assert.match(await readFile(secondTicketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+  assert.equal((await verificationRuns(workspace)).length, 2,
+    'the only command run by the next authorization was the verification re-run')
+})

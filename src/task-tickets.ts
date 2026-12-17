@@ -93,6 +93,14 @@ export interface ExecutionEntry {
   needs?: ReportNeed[]
 }
 
+/** The ticket's optional explicit post-integration verification directive. */
+export interface TicketVerifyDirective {
+  /** True only for the explicit `**Verify:** skip` marker. */
+  skip: boolean
+  /** Reason written after `skip` on the same line, when given. */
+  reason?: string
+}
+
 /** Parsed fields of one Task ticket. */
 export interface ParsedTicket {
   heading?: string
@@ -111,6 +119,7 @@ export interface ParsedTicket {
   execution?: string
   worker?: string
   reports?: string
+  verify?: TicketVerifyDirective
   executionEntries: ExecutionEntry[]
   externals: TicketExternalReference[]
 }
@@ -512,6 +521,27 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
 }
 
 /**
+ * Parse one `**Verify:** ...` ticket line. Only the explicit `skip` directive
+ * is meaningful: everything after the word `skip` is the reason the ticket
+ * must state. Other values (including `**Verify:** yes`) leave the default
+ * (run) behavior untouched.
+ * @param line - one ticket line.
+ * @returns the directive, or undefined when the line is not a skip marker.
+ */
+export function parseVerifyDirectiveLine(line: string): TicketVerifyDirective | undefined {
+  const field = /^\*\*Verify:\*\*\s*(.*?)\s*$/u.exec(line.trim())
+  if (field === null) return undefined
+  const value = (field[1] ?? '').replace(/^`+|`+$/gu, '').trim()
+  const marker = /^skip\b/iu.exec(value)
+  if (marker === null) return undefined
+  const reason = value
+    .slice(marker[0].length)
+    .replace(/^[\s—–\-:：,，.。]+/u, '')
+    .trim()
+  return { skip: true, ...(reason === '' ? {} : { reason }) }
+}
+
+/**
  * Parse one Task ticket's triage and execution fields.
  * @param content - whole ticket markdown.
  * @param fileName - ticket file name used for the fallback title.
@@ -534,9 +564,31 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
   let execution: string | undefined
   let worker: string | undefined
   let reports: string | undefined
+  let verify: TicketVerifyDirective | undefined
   const externals: TicketExternalReference[] = []
   let inHead = true
-  for (const line of document.lines) {
+  let inExecutions = false
+  for (const [lineIndex, line] of document.lines.entries()) {
+    if (/^## Executions\s*$/u.test(line)) inExecutions = true
+    if (!inExecutions && verify === undefined) {
+      const directive = parseVerifyDirectiveLine(line)
+      if (directive !== undefined) {
+        if (directive.reason === undefined) {
+          for (let look = lineIndex + 1; look < Math.min(document.lines.length, lineIndex + 5); look += 1) {
+            const candidate = document.lines[look] ?? ''
+            if (candidate.trim() === '') continue
+            const reason = /^(?:\*\*(?:Verify\s+)?reason:\*\*|(?:skip\s+)?reason[:：]|(?:跳过)?原因[:：])\s*(.+)$/iu.exec(candidate.trim())
+            if (reason !== null) {
+              const text = (reason[1] ?? '').trim()
+              if (text !== '') verify = { skip: true, reason: text }
+              break
+            }
+            if (/^\*\*[^*\n]+:\*\*/u.test(candidate)) break
+          }
+        }
+        if (verify === undefined) verify = directive
+      }
+    }
     if (/^## /u.test(line)) inHead = false
     if (inHead) {
       const external = parseExternalReferenceLine(line)
@@ -590,6 +642,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
     ...(execution === undefined ? {} : { execution }),
     ...(worker === undefined ? {} : { worker }),
     ...(reports === undefined ? {} : { reports }),
+    ...(verify === undefined ? {} : { verify }),
     executionEntries: parseExecutions(document.lines),
     externals,
   }

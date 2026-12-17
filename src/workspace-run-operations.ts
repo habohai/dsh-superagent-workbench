@@ -25,8 +25,13 @@ import { join } from 'node:path'
 import type { ContextOperations } from './context-operations.js'
 import type { ContextScopeEntry } from './context-record.js'
 import { WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES } from './skills.js'
-import { isWorkerReportEntry } from './task-integration-operations.js'
-import type { TaskIntegrationOperations, TaskIntegrationResult } from './task-integration-operations.js'
+import { isVerificationBlockedTask, isWorkerReportEntry } from './task-integration-operations.js'
+import type {
+  TaskIntegrationOperations,
+  TaskIntegrationResult,
+  TaskVerificationResult,
+} from './task-integration-operations.js'
+import type { VerificationTiming } from './config.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskPacketFactInput, TaskPacketInput, TaskPacketOperations } from './task-packet-operations.js'
 import { normalizeNumberKey } from './task-tickets.js'
@@ -636,9 +641,12 @@ export function createWorkspaceRunOperations(
     heartbeatIntervalMs?: number
     /** Age after which a lease heartbeat is stale; falls back to the Config default. */
     heartbeatTimeoutMs?: number
+    /** Configured post-integration verification timing; omitted means `each`. */
+    verifyTiming?: VerificationTiming
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
+  const verifyTiming: VerificationTiming = deps.verifyTiming ?? 'each'
   const store = deps.store ?? new WorkspaceRunStore()
   const grants = deps.grants ?? new RunGrantStore()
   const activity = deps.activity ?? new WorkspaceRunActivity({
@@ -1055,6 +1063,8 @@ export function createWorkspaceRunOperations(
         const inFlight = new Map<string, Promise<void>>()
         const settled: SettledDispatch[] = []
         const plans = planEntries
+        /** Last Task that integrated each repository in this run (closeout timing). */
+        const closeoutRepos = new Map<string, { repo: string; requirementPath: string; taskId: string }>()
         let stop: StopState | undefined
         const runControl: ActiveRunControl = {
           feature,
@@ -1169,6 +1179,16 @@ export function createWorkspaceRunOperations(
           }
           const execution = integrated.execution
           if (integrated.outcome === 'integrated') {
+            if (verifyTiming === 'closeout' && integrated.verification?.outcome !== 'skipped') {
+              for (const repo of integrated.repos) {
+                if (repo.status !== 'integrated') continue
+                closeoutRepos.set(repo.repo, {
+                  repo: repo.repo,
+                  requirementPath: repo.requirementPath,
+                  taskId: taskId,
+                })
+              }
+            }
             const contextRecordId = await recordContext(
               agent,
               feature,
@@ -1194,8 +1214,13 @@ export function createWorkspaceRunOperations(
             await updateRunTask(taskId, { execution, lastOutcome: 'integrated' })
             return
           }
+          const verificationFailure = integrated.verification?.outcome === 'failed'
           const message = `Task ${taskId} integration stopped and the Task is blocked: ${integrated.message}`
-          stop = stop ?? { reason: 'integration-blocked', taskId, message }
+          stop = stop ?? {
+            reason: verificationFailure ? 'verification-failed' : 'integration-blocked',
+            taskId,
+            message,
+          }
           const contextRecordId = await recordContext(
             agent,
             feature,
@@ -1210,13 +1235,16 @@ export function createWorkspaceRunOperations(
           recordTaskResult({
             taskId,
             execution,
-            outcome: 'integration-blocked',
+            outcome: verificationFailure ? 'verification-blocked' : 'integration-blocked',
             attempts: attempts.get(taskId) ?? 0,
             retried: (attempts.get(taskId) ?? 0) > 1,
             ...(contextRecordId === undefined ? {} : { contextRecordId }),
             message,
           })
-          await updateRunTask(taskId, { execution, lastOutcome: 'integration-blocked' })
+          await updateRunTask(taskId, {
+            execution,
+            lastOutcome: verificationFailure ? 'verification-blocked' : 'integration-blocked',
+          })
         }
 
         const handleDispatchResult = async (
@@ -1510,6 +1538,66 @@ export function createWorkspaceRunOperations(
           return await finalize(stop)
         }
 
+        // A new explicit authorization (a new grant) may re-run the
+        // post-integration verification for Tasks an earlier verification
+        // blocked. This retry only runs the configured verification command;
+        // it never dispatches a Worker again.
+        if (stop === undefined) {
+          const verificationBlocked = listed.tasks.filter(task => isVerificationBlockedTask(task))
+          for (const blocked of verificationBlocked) {
+            let verified: TaskVerificationResult
+            try {
+              verified = await integration.verify({
+                agent,
+                feature,
+                task: blocked.id,
+                ...signalOption(input.signal),
+              })
+            } catch (error) {
+              const message = `Post-integration verification for Task ${blocked.id} could not be re-run: ${errorText(error)}`
+              stop = stop ?? { reason: 'verification-failed', taskId: blocked.id, message }
+              recordTaskResult({
+                taskId: blocked.id,
+                execution: blocked.execution,
+                outcome: 'verification-error',
+                attempts: attempts.get(blocked.id) ?? 0,
+                retried: false,
+                message,
+              })
+              break
+            }
+            if (verified.outcome === 'failed') {
+              const message = `Post-integration verification failed again for Task ${blocked.id}: ${verified.message}`
+              stop = stop ?? { reason: 'verification-failed', taskId: blocked.id, message }
+              recordTaskResult({
+                taskId: blocked.id,
+                execution: verified.task.execution,
+                outcome: 'verification-blocked',
+                attempts: attempts.get(blocked.id) ?? 0,
+                retried: false,
+                message,
+              })
+              await updateRunTask(blocked.id, {
+                execution: verified.task.execution,
+                lastOutcome: 'verification-blocked',
+              })
+              break
+            }
+            recordTaskResult({
+              taskId: blocked.id,
+              execution: verified.task.execution,
+              outcome: 'integrated',
+              attempts: attempts.get(blocked.id) ?? 0,
+              retried: false,
+              message: verified.message,
+            })
+            await updateRunTask(blocked.id, {
+              execution: verified.task.execution,
+              lastOutcome: 'verification-passed',
+            })
+          }
+        }
+
         try {
           while (true) {
             observeStop()
@@ -1571,6 +1659,56 @@ export function createWorkspaceRunOperations(
             message: `The run loop stopped on an error: ${errorText(error)}`,
           }
           await Promise.allSettled([...inFlight.values()])
+        }
+
+        // Closeout timing: after every Task integrated (and the rest of the run
+        // is complete), run the configured verification once per requirement
+        // worktree, before the overall review can start.
+        if (stop === undefined && verifyTiming === 'closeout' && closeoutRepos.size > 0) {
+          for (const target of closeoutRepos.values()) {
+            let verified: TaskVerificationResult
+            try {
+              verified = await integration.verify({
+                agent,
+                feature,
+                task: target.taskId,
+                repos: [target.repo],
+                closeout: true,
+                ...signalOption(input.signal),
+              })
+            } catch (error) {
+              const message = `Closeout verification for repository ${JSON.stringify(target.repo)} could not run: ${errorText(error)}`
+              stop = stop ?? { reason: 'verification-failed', taskId: target.taskId, message }
+              recordTaskResult({
+                taskId: target.taskId,
+                execution: 'blocked',
+                outcome: 'verification-error',
+                attempts: attempts.get(target.taskId) ?? 0,
+                retried: (attempts.get(target.taskId) ?? 0) > 1,
+                message,
+              })
+              break
+            }
+            if (verified.outcome === 'failed') {
+              const message = `Closeout verification failed for repository ${JSON.stringify(target.repo)}: ${verified.message}`
+              stop = stop ?? { reason: 'verification-failed', taskId: target.taskId, message }
+              const completedIndex = completedTaskIds.indexOf(target.taskId)
+              if (completedIndex !== -1) completedTaskIds.splice(completedIndex, 1)
+              recordTaskResult({
+                taskId: target.taskId,
+                execution: verified.task.execution,
+                outcome: 'verification-blocked',
+                attempts: attempts.get(target.taskId) ?? 0,
+                retried: (attempts.get(target.taskId) ?? 0) > 1,
+                message,
+              })
+              await updateRunTask(target.taskId, {
+                execution: verified.task.execution,
+                lastOutcome: 'verification-blocked',
+              })
+              break
+            }
+          }
         }
 
         return await finalize(stop)

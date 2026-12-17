@@ -49,6 +49,7 @@ import type {
   ReportNeed,
   ReportStatus,
   TicketExternalReference,
+  TicketVerifyDirective,
 } from './task-tickets.js'
 import { missingRegressionEvidence } from './task-packet-operations.js'
 
@@ -126,6 +127,8 @@ export interface TaskView {
   blockedBy: string
   blockers: TaskBlockerView[]
   unresolvedBlockers: TaskUnresolvedBlocker[]
+  /** Explicit `**Verify:** skip` directive from the ticket body, when present. */
+  verify?: TicketVerifyDirective
   executionEntries: ExecutionEntry[]
   externals: TicketExternalReference[]
   eligibility: TaskEligibility
@@ -184,6 +187,17 @@ export interface TaskSetExecutionInput extends TaskQueryInput {
   task: string
   state: ExecutionState
   worker?: string
+}
+
+/**
+ * Input for applying the post-integration verification gate's verdict. This is
+ * plugin-internal: it is the only path that may move a `blocked` Task back to
+ * `done` after a passing verification re-run, or move a `done` Task to
+ * `blocked` when the closeout verification fails. It never dispatches a Worker.
+ */
+export interface TaskVerificationStateInput extends TaskQueryInput {
+  task: string
+  state: 'done' | 'blocked'
 }
 
 /** Input for appending a report summary/reference entry. */
@@ -299,6 +313,8 @@ export interface TaskOperations {
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
+  /** Apply the verification gate's verdict without a Worker transition. */
+  setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
   appendExternal(input: TaskExternalInput): Promise<TaskExternalResult>
   findExternal(input: TaskFindExternalInput): Promise<TaskFindExternalResult>
@@ -716,6 +732,7 @@ function buildTaskView(
     blockedBy: ticket.parsed.blockedBy,
     blockers,
     unresolvedBlockers,
+    ...(ticket.parsed.verify === undefined ? {} : { verify: ticket.parsed.verify }),
     executionEntries: ticket.parsed.executionEntries,
     externals: ticket.parsed.externals,
     eligibility,
@@ -1104,6 +1121,72 @@ export function createTaskOperations(
         const content = writeExecutionState(ticket.content, {
           execution: state,
           worker: targetWorker,
+          reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+        }
+      })
+    },
+
+    async setVerificationState(input) {
+      const feature = normalizeFeature(input.feature)
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for verification state update.')
+      }
+      const state = input.state
+      if (state !== 'done' && state !== 'blocked') {
+        throw new TaskOperationError(
+          'invalid-execution-state',
+          `The verification gate can only set done or blocked; received ${JSON.stringify(state)}.`,
+        )
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? 'pending'
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before applying the verification result.`,
+          )
+        }
+        const allowed = current === state
+          || (current === 'blocked' && state === 'done')
+          || (current === 'done' && state === 'blocked')
+        if (!allowed) {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Illegal verification state transition for ${feature}/${ticket.number}: ${current} -> ${state}. `
+              + 'The verification gate only moves blocked -> done after a passing re-run and done -> blocked after a closeout failure.',
+            { from: current, to: state },
+          )
+        }
+        if (state === 'done' && current !== 'done' && isBugKind(ticket.parsed.kind)) {
+          const missing = regressionEvidenceGap(ticket.parsed)
+          if (missing.length > 0) {
+            throw new TaskOperationError(
+              'invalid-report',
+              `Bug fix Task ${feature}/${ticket.number} cannot reach done without regression evidence in its Report. `
+                + `Missing: ${missing.join('; ')}. The ticket is unchanged.`,
+              { task: `${feature}/${ticket.number}`, missing },
+            )
+          }
+        }
+        const reports = ticket.parsed.reports ?? 'none'
+        const content = writeExecutionState(ticket.content, {
+          execution: state,
+          worker: 'none',
           reports,
         })
         const changed = content !== ticket.content

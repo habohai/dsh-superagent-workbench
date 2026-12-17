@@ -362,6 +362,9 @@ export interface ParsedTaskPacket {
 const REPORT_RULES = [
   'Submit exactly one Report through structured_output before finishing.',
   'status must be one of done, blocked, needs-decision, failed.',
+  'Run the tests relevant to this change plus build/typecheck, not the full suite unless it is relevant; '
+    + 'write the actual commands you ran and their results under Report Verification. '
+    + 'The Host does not parse or re-run your commands; after integration it runs the configured full verification itself.',
   'A done Report must include non-empty verification evidence.',
   'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
