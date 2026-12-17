@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { readSkillBody } from './skill-asset.js'
 
 const root = new URL('../../', import.meta.url)
 
@@ -8,10 +9,10 @@ function read(path: string): string {
   return readFileSync(new URL(path, root), 'utf8')
 }
 
-const toSpec = read('assets/skills/workspace-to-spec.md')
-const toTickets = read('assets/skills/workspace-to-tickets.md')
-const implementSpec = read('assets/skills/workspace-implement-spec.md')
-const reportBug = read('assets/skills/workspace-report-bug.md')
+const toSpec = readSkillBody('assets/skills/workspace-to-spec.md')
+const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
+const implementSpec = readSkillBody('assets/skills/workspace-implement-spec.md')
+const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -131,7 +132,7 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
       assert.ok(text.includes(name), `${path} names ${name}`)
     }
   }
-  const runSkill = read('assets/skills/workspace-run.md')
+  const runSkill = readSkillBody('assets/skills/workspace-run.md')
   assert.ok(runSkill.includes('workspace-implement-spec'), 'the run skill names its thin alias')
   for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
     assert.equal(runSkill.includes(`/${bare}`), false, `assets/skills/workspace-run.md does not send users to the external short command ${bare}`)

@@ -1,3 +1,9 @@
+---
+name: workspace-run
+description: Run one feature's Superagent Task graph after the human explicitly invokes /workspace-run or /workspace-implement-spec; the Host schedules and integrates Workers.
+disable-model-invocation: true
+user-invocable: true
+---
 # Workspace run
 
 This is the `workspace-run` skill. It runs one feature's Task graph in the

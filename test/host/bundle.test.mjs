@@ -34,6 +34,22 @@ test('the official profile bundle patch loads the plugin and its validated confi
 
   const skills = await host.ctx.skills.list()
   assert.equal(skills.some(skill => skill.name === 'superagent-probe'), false)
+  const packagedSkillNames = [
+    'workspace-init',
+    'workspace-run',
+    'workspace-grill-with-docs',
+    'workspace-to-spec',
+    'workspace-to-tickets',
+    'workspace-implement-spec',
+    'workspace-report-bug',
+  ]
+  for (const name of packagedSkillNames) {
+    const detail = await host.ctx.skills.get(name)
+    assert.ok(detail, `the plugin registers the ${name} skill`)
+    assert.equal(detail.content.startsWith('---'), false, `${name} registered content strips the frontmatter delimiter`)
+    assert.equal(detail.content.includes('\n---\n'), false, `${name} registered content carries no frontmatter block`)
+    assert.ok(detail.content.startsWith('# '), `${name} registered content keeps its asset heading`)
+  }
   const runSkill = skills.find(skill => skill.name === 'workspace-run')
   assert.ok(runSkill, 'the plugin registers the workspace-run skill')
   assert.equal(runSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-run')

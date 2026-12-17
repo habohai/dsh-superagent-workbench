@@ -1,3 +1,9 @@
+---
+name: workspace-to-tickets
+description: Split one feature's local spec into vertically sliced local Task tickets after explicit human confirmation; never call Gitee APIs or an external issue tracker.
+disable-model-invocation: true
+user-invocable: true
+---
 # Workspace to tickets
 
 This is the `workspace-to-tickets` skill. It turns one feature's local spec

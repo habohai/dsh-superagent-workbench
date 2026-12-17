@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { readSkillBody } from './skill-asset.js'
 
 const root = new URL('../../', import.meta.url)
 
@@ -8,7 +9,7 @@ function read(path: string): string {
   return readFileSync(new URL(path, root), 'utf8')
 }
 
-const skill = read('assets/skills/workspace-grill-with-docs.md')
+const skill = readSkillBody('assets/skills/workspace-grill-with-docs.md')
 
 test('a skip or pending never confirms and is recorded at once without an immediate retry', () => {
   assert.match(skill, /A skipped item — empty `selected` and no `custom` — is not confirmation and\n  not permission/)
