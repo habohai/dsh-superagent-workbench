@@ -51,7 +51,7 @@ export async function openPluginHost(options = {}) {
     extraPatch: MAX_DEPTH_PATCH,
   })
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
-  const fiber = await host.ctx.plugin(pluginModule, pluginModule.Config({}))
+  const fiber = await host.ctx.plugin(pluginModule, pluginModule.Config(options.config ?? {}))
   return { ...host, pluginModule, fiber }
 }
 
@@ -356,4 +356,3 @@ export async function resumeMain(host, mainSessionId, provider) {
   })
   return resumed
 }
-

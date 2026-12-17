@@ -34,7 +34,8 @@ import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import type { WorkerDispatchResult, WorkerOperations } from './worker-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import {
-  defaultWorkspaceRunActivity,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
 } from './workspace-run-activity.js'
 import type { WorkspaceRunActivityLease } from './workspace-run-activity.js'
@@ -578,12 +579,21 @@ export function createWorkspaceRunOperations(
     store?: WorkspaceRunStore
     grants?: RunGrantStore
     activity?: WorkspaceRunActivity
+    /** Heartbeat cadence while a run is live; falls back to the Config default. */
+    heartbeatIntervalMs?: number
+    /** Age after which a lease heartbeat is stale; falls back to the Config default. */
+    heartbeatTimeoutMs?: number
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
   const store = deps.store ?? new WorkspaceRunStore()
   const grants = deps.grants ?? new RunGrantStore()
-  const activity = deps.activity ?? defaultWorkspaceRunActivity
+  const activity = deps.activity ?? new WorkspaceRunActivity({
+    heartbeatTimeoutMs: deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
+    isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
+  })
+  const heartbeatIntervalMs = deps.heartbeatIntervalMs
+    ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
 
   const signalOption = (signal: AbortSignal | undefined) => (
     signal === undefined ? {} : { signal }
@@ -789,19 +799,39 @@ export function createWorkspaceRunOperations(
         }
       }
 
-      const lease: WorkspaceRunActivityLease | undefined = activity.tryAcquire(root, 'run')
+      // Ownership starts with the lease: the orchestrator Session (or, on the
+      // legacy direct path, the main Session) is the holder. A stale lease left
+      // by a dead holder or an expired heartbeat is reclaimed with its reason.
+      const lease: WorkspaceRunActivityLease | undefined = await activity.tryAcquire(root, 'run', sessionId)
       if (lease === undefined) {
-        const active = activity.activeKind(root)
+        const snapshot = await activity.snapshot(root)
+        const active = snapshot?.kind ?? activity.activeKind(root)
+        const holder = snapshot === undefined
+          ? ''
+          : ` It is held by Session ${snapshot.holder} (${snapshot.kind}); `
+            + `heartbeat ${snapshot.heartbeatAt} is ${Number.isFinite(snapshot.heartbeatAgeMs) ? `${snapshot.heartbeatAgeMs}ms` : 'an unreadable age'} old `
+            + `and the holder is ${snapshot.holderActive ? 'live' : 'not live'}.`
         throw new WorkspaceRunError(
           active === 'recovery' ? 'workspace-busy' : 'run-in-progress',
           active === 'recovery'
-            ? 'A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.'
-            : 'A /workspace-run loop is already active for this Workspace.',
-          { active },
+            ? `A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.${holder}`
+            : `A /workspace-run loop is already active for this Workspace.${holder}`,
+          {
+            active,
+            ...(snapshot === undefined
+              ? {}
+              : {
+                  holder: snapshot.holder,
+                  heartbeatAt: snapshot.heartbeatAt,
+                  heartbeatAgeMs: snapshot.heartbeatAgeMs,
+                  holderActive: snapshot.holderActive,
+                }),
+          },
         )
       }
       let startedGrantId: string | undefined
       let grantRevoked = false
+      let heartbeatTimer: ReturnType<typeof setInterval> | undefined
       try {
         const feature = await resolveFeature(root, requestedFeature)
         const key = workspaceRunStateKey(root, feature)
@@ -849,15 +879,17 @@ export function createWorkspaceRunOperations(
           if (!validation.ok) return validation
           const grant = grantState.grants[validation.grant.id]!
           await store.run(async (state) => {
-            const record: WorkspaceRunRecord & { owner?: string } = {
+            const record: WorkspaceRunRecord = {
               workspace: root,
               feature,
               mainSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
-              ...(orchestratorScope === undefined ? {} : { owner: sessionId }),
+              owner: sessionId,
               grantId: grant.id,
               status: 'running',
               startedAt,
               updatedAt: startedAt,
+              heartbeatAt: startedAt,
+              heartbeatCount: 0,
               maxConcurrent,
               tasks: {},
             }
@@ -880,6 +912,29 @@ export function createWorkspaceRunOperations(
         }
 
         const warnings: string[] = []
+        if (lease.reclaimed !== undefined) {
+          warnings.push(`Reclaimed a stale Workspace run lease before starting: ${lease.reclaimed.reason}.`)
+        }
+        // The live run loop refreshes both the run record heartbeat and the
+        // durable lease heartbeat. The timer is independent of loop progress so
+        // a long Worker wait does not let the lease go stale, and it is cleared
+        // in the finally block on every exit path.
+        const heartbeat = async (): Promise<void> => {
+          const at = await lease.heartbeat()
+          if (at === undefined) return
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined || record.grantId !== runGrantId || record.status !== 'running') return
+            record.heartbeatAt = at
+            record.heartbeatCount = (record.heartbeatCount ?? 0) + 1
+          })
+        }
+        heartbeatTimer = setInterval(() => {
+          void heartbeat().catch((error) => {
+            ctx.logger.warn('superagent: writing the run heartbeat failed: %o', error)
+          })
+        }, heartbeatIntervalMs)
+        heartbeatTimer.unref?.()
         const taskResults = new Map<string, WorkspaceRunTaskResult>()
         const dispatchedTaskIds: string[] = []
         const completedTaskIds: string[] = []
@@ -1389,7 +1444,14 @@ export function createWorkspaceRunOperations(
         }
         throw error
       } finally {
-        lease.release()
+        if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
+        try {
+          await lease.release()
+        } catch (error) {
+          // The in-process entry is already gone; the durable heartbeat will
+          // go stale and become reclaimable. Preserve the run outcome.
+          ctx.logger.warn('superagent: releasing the Workspace run lease failed: %o', error)
+        }
       }
   }
 
@@ -1493,6 +1555,12 @@ export function createWorkspaceRunOperations(
           `Last run ${record.status}${record.stopReason === undefined ? '' : ` (${record.stopReason})`}`
             + `${record.stopMessage === undefined ? '' : `: ${record.stopMessage}`}`,
         )
+        if (record.owner !== undefined || record.heartbeatAt !== undefined) {
+          lines.push(
+            `Run owner: ${record.owner ?? '(not recorded)'}; last heartbeat: ${record.heartbeatAt ?? '(none)'}`
+              + `${record.heartbeatCount === undefined ? '' : ` (${record.heartbeatCount} total)`}.`,
+          )
+        }
       }
       return {
         workspace: root,

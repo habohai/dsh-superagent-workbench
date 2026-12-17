@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-session-query'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -249,12 +250,16 @@ export type {
   WorkspaceRunTaskSummary,
 } from './workspace-run-operations.js'
 export {
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
   defaultWorkspaceRunActivity,
 } from './workspace-run-activity.js'
 export type {
   WorkspaceRunActivityKind,
   WorkspaceRunActivityLease,
+  WorkspaceRunActivitySnapshot,
+  WorkspaceRunLeaseReclaim,
 } from './workspace-run-activity.js'
 export {
   WorkspaceRunStore,
@@ -262,6 +267,7 @@ export {
   workspaceRunStatePath,
 } from './workspace-run.js'
 export type {
+  WorkspaceRunLeaseRecord,
   WorkspaceRunRecord,
   WorkspaceRunSessionState,
   WorkspaceRunState,
@@ -437,6 +443,12 @@ export function apply(ctx: Context, config: Config): void {
   // The loader validates Config, but direct mounting must not silently accept a
   // hand-built invalid object and fall back to defaults.
   const effective = ConfigSchema(config)
+  if (effective.run.heartbeatIntervalMs >= effective.run.heartbeatTimeoutMs) {
+    throw new Error(
+      'superagent-workbench: Config run.heartbeatIntervalMs must be less than run.heartbeatTimeoutMs; '
+        + `got ${effective.run.heartbeatIntervalMs}ms and ${effective.run.heartbeatTimeoutMs}ms.`,
+    )
+  }
 
   const store = new WorkspaceStore()
   const baseOperations = createWorkspaceOperations(ctx, store)
@@ -510,7 +522,10 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
   const runGrantStore = new RunGrantStore()
-  const runActivity = new WorkspaceRunActivity()
+  const runActivity = new WorkspaceRunActivity({
+    isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
+  })
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
@@ -531,6 +546,8 @@ export function apply(ctx: Context, config: Config): void {
     store: runStore,
     grants: runGrantStore,
     activity: runActivity,
+    heartbeatIntervalMs: effective.run.heartbeatIntervalMs,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
@@ -540,6 +557,7 @@ export function apply(ctx: Context, config: Config): void {
     git,
     store: runStore,
     activity: runActivity,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
   registerRunRecoveryTools(ctx, runRecoveryOperations)
 
