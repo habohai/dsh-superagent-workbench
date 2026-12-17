@@ -2,8 +2,9 @@
  * Deterministic `/workspace-run` orchestration for one Workspace feature.
  *
  * The loop is Host logic, not a model-authored schedule. A human explicitly
- * invokes the `workspace-run` skill; the main Session then calls this operation
- * once with Task Packet inputs. The Host picks the ready frontier from T09,
+ * invokes the `workspace-run` skill; the main Session then issues a durable
+ * run grant and the run presents that grant to this operation with Task Packet
+ * inputs. The Host picks the ready frontier from T09,
  * creates task worktrees through T10, validates/builds Task Packets through
  * T11, dispatches real Workers through T12, integrates done Reports through
  * T13, and records the Task outcome through the shared Task/Context
@@ -13,6 +14,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { randomUUID } from 'node:crypto'
@@ -34,6 +36,14 @@ import {
   WorkspaceRunActivity,
 } from './workspace-run-activity.js'
 import type { WorkspaceRunActivityLease } from './workspace-run-activity.js'
+import {
+  expireRunGrants,
+  issueRunGrant,
+  revokeRunGrant,
+  RunGrantStore,
+  validateRunGrantStart,
+} from './run-grant.js'
+import type { RunGrantRecord, RunGrantStatus } from './run-grant.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunTaskState } from './workspace-run.js'
 
@@ -62,9 +72,33 @@ export interface WorkspaceRunStartInput {
   agent: Agent
   /** Feature directory; omittable only when the Workspace has exactly one feature. */
   feature?: string
+  /** Run grant id issued by the main Session after the human invocation. */
+  grantId?: string
   /** Task Packet input for every pending Task that may become dispatchable. */
   plan: WorkspaceRunTaskPlan[]
   signal?: AbortSignal
+}
+
+/** Input for issuing one run grant after a real human invocation. */
+export interface WorkspaceRunGrantIssueInput {
+  agent: Agent
+  feature?: string
+  /** Optional orchestrator Session the grant is bound to. */
+  orchestrator?: string
+  signal?: AbortSignal
+}
+
+/** Result of issuing one run grant. */
+export interface WorkspaceRunGrantIssueResult {
+  workspace: string
+  feature: string
+  grantId: string
+  authorizedBy: string
+  orchestrator?: string
+  issuedAt: string
+  expiresAt: string
+  status: RunGrantStatus
+  message: string
 }
 
 /** Input for reading the current run/task state. */
@@ -81,24 +115,30 @@ export type WorkspaceRunErrorCode =
   | 'feature-required'
   | 'feature-not-found'
   | 'explicit-invocation-required'
+  | 'grant-missing'
+  | 'grant-expired'
+  | 'grant-mismatch'
+  | 'grant-revoked'
+  | 'grant-already-started'
+  | 'grant-duplicate'
   | 'run-in-progress'
   | 'workspace-busy'
   | 'plan-required'
   | 'invalid-plan'
 
 /** Typed run failure for request, authorization, or plan problems. */
-export class WorkspaceRunError extends Error {
+export class WorkspaceRunError extends HarnessError {
   /**
    * @param code - stable machine code.
    * @param message - human-readable reason.
    * @param details - optional structured facts.
    */
   constructor(
-    readonly code: WorkspaceRunErrorCode,
+    override readonly code: WorkspaceRunErrorCode,
     message: string,
     readonly details: Record<string, unknown> = {},
   ) {
-    super(message)
+    super(`${message} [${code}]`, code)
     this.name = 'WorkspaceRunError'
   }
 }
@@ -135,6 +175,7 @@ export interface WorkspaceRunResult {
   stopReason?: string
   stopTaskId?: string
   stopMessage?: string
+  grantId: string
   invocationSeq: number
   maxConcurrent: number
   tasks: WorkspaceRunTaskResult[]
@@ -173,6 +214,7 @@ export interface WorkspaceRunStatusResult {
 export interface WorkspaceRunOperations {
   start(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult>
   status(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult>
+  issueGrant(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult>
 }
 
 interface StopState {
@@ -494,11 +536,13 @@ export function createWorkspaceRunOperations(
     context: ContextOperations
     maxConcurrent: number
     store?: WorkspaceRunStore
+    grants?: RunGrantStore
     activity?: WorkspaceRunActivity
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
   const store = deps.store ?? new WorkspaceRunStore()
+  const grants = deps.grants ?? new RunGrantStore()
   const activity = deps.activity ?? defaultWorkspaceRunActivity
 
   const signalOption = (signal: AbortSignal | undefined) => (
@@ -561,23 +605,22 @@ export function createWorkspaceRunOperations(
       const root = await boundRoot(agent, input.signal)
       const sessionId = String(agent.id)
 
-      const invocationSeq = await latestInvocationSeq(ctx, agent)
-      if (invocationSeq === undefined) {
-        throw new WorkspaceRunError(
-          'explicit-invocation-required',
-          'A run starts only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
-            + 'The model cannot start the loop on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
-        )
-      }
-      const before = await store.read()
-      const consumed = before.sessions[sessionId]?.consumedInvocationSeq ?? 0
-      if (invocationSeq <= consumed) {
-        throw new WorkspaceRunError(
-          'explicit-invocation-required',
-          'This run invocation has already been consumed by a started run. '
-            + 'A new run requires a new explicit human invocation of /workspace-run or /workspace-implement-spec.',
-          { invocationSeq, consumedInvocationSeq: consumed },
-        )
+      // Validate the grant before touching the lease or the feature plan. The
+      // feature comparison is repeated against the resolved feature below.
+      const preview = await grants.run(async (grantState) => {
+        expireRunGrants(grantState, Date.now())
+        const candidate = typeof input.grantId === 'string'
+          ? grantState.grants[input.grantId.trim()]
+          : undefined
+        return validateRunGrantStart(grantState, {
+          ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+          workspace: root,
+          feature: candidate?.feature ?? '',
+          orchestrator: sessionId,
+        })
+      })
+      if (!preview.ok) {
+        throw new WorkspaceRunError(preview.code, preview.message, preview.details)
       }
 
       const lease: WorkspaceRunActivityLease | undefined = activity.tryAcquire(root, 'run')
@@ -591,6 +634,8 @@ export function createWorkspaceRunOperations(
           { active },
         )
       }
+      let startedGrantId: string | undefined
+      let grantRevoked = false
       try {
         const feature = await resolveFeature(root, input.feature)
         const key = workspaceRunStateKey(root, feature)
@@ -626,29 +671,42 @@ export function createWorkspaceRunOperations(
           Math.max(0, capacityLimit - capacityRunning),
         ))
 
-        await store.run(async (state) => {
-          const currentConsumed = state.sessions[sessionId]?.consumedInvocationSeq ?? 0
-          if (invocationSeq <= currentConsumed) {
-            throw new WorkspaceRunError(
-              'explicit-invocation-required',
-              'This run invocation was consumed by another start. A new explicit human invocation of /workspace-run or /workspace-implement-spec is required.',
-              { invocationSeq, consumedInvocationSeq: currentConsumed },
-            )
-          }
-          state.sessions[sessionId] = { consumedInvocationSeq: invocationSeq }
-          const now = new Date().toISOString()
-          const record: WorkspaceRunRecord = {
+        const startedAt = new Date().toISOString()
+        const grantOutcome = await grants.run(async (grantState) => {
+          expireRunGrants(grantState, Date.now())
+          const validation = validateRunGrantStart(grantState, {
+            ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
             workspace: root,
             feature,
-            mainSessionId: sessionId,
-            status: 'running',
-            startedAt: now,
-            updatedAt: now,
-            maxConcurrent,
-            tasks: {},
-          }
-          state.runs[key] = record
+            orchestrator: sessionId,
+          })
+          if (!validation.ok) return validation
+          const grant = grantState.grants[validation.grant.id]!
+          await store.run(async (state) => {
+            const record: WorkspaceRunRecord = {
+              workspace: root,
+              feature,
+              mainSessionId: sessionId,
+              grantId: grant.id,
+              status: 'running',
+              startedAt,
+              updatedAt: startedAt,
+              maxConcurrent,
+              tasks: {},
+            }
+            state.runs[key] = record
+          })
+          grant.status = 'started'
+          grant.startedAt = startedAt
+          grant.startedBy = sessionId
+          return { ok: true as const, grant: { ...grant } }
         })
+        if (!grantOutcome.ok) {
+          throw new WorkspaceRunError(grantOutcome.code, grantOutcome.message, grantOutcome.details)
+        }
+        const runGrantId = grantOutcome.grant.id
+        startedGrantId = runGrantId
+        const invocationSeq = grantOutcome.grant.invocationSeq ?? 0
 
         const warnings: string[] = []
         const taskResults = new Map<string, WorkspaceRunTaskResult>()
@@ -1020,6 +1078,13 @@ export function createWorkspaceRunOperations(
               delete record.stopMessage
             }
           })
+          await grants.run(async (grantState) => {
+            revokeRunGrant(grantState, runGrantId, {
+              at: now,
+              reason: finalStop === undefined ? 'completed' : finalStop.reason,
+            })
+          })
+          grantRevoked = true
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
             `Workspace run for feature ${feature} finished: ${status}${finalStop === undefined ? '' : ` (${finalStop.reason})`}.`,
@@ -1040,6 +1105,7 @@ export function createWorkspaceRunOperations(
             ...(finalStop === undefined ? {} : { stopReason: finalStop.reason }),
             ...(finalStop?.taskId === undefined ? {} : { stopTaskId: finalStop.taskId }),
             ...(finalStop === undefined ? {} : { stopMessage: finalStop.message }),
+            grantId: runGrantId,
             invocationSeq,
             maxConcurrent,
             tasks: taskSummary,
@@ -1136,8 +1202,96 @@ export function createWorkspaceRunOperations(
         }
 
         return await finalize(stop)
+      } catch (error) {
+        if (startedGrantId !== undefined && !grantRevoked) {
+          try {
+            await grants.run(async (grantState) => {
+              revokeRunGrant(grantState, startedGrantId!, {
+                at: new Date().toISOString(),
+                reason: 'run-start-failed',
+              })
+            })
+          } catch {
+            // Preserve the original start failure; the grant still cannot be reused
+            // because its run record exists beside it.
+          }
+        }
+        throw error
       } finally {
         lease.release()
+      }
+    },
+
+    async issueGrant(input) {
+      input.signal?.throwIfAborted()
+      const agent = input.agent
+      const root = await boundRoot(agent, input.signal)
+      const sessionId = String(agent.id)
+      const invocationSeq = await latestInvocationSeq(ctx, agent)
+      if (invocationSeq === undefined) {
+        throw new WorkspaceRunError(
+          'explicit-invocation-required',
+          'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
+            + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
+        )
+      }
+      const feature = await resolveFeature(root, input.feature)
+      const orchestrator = typeof input.orchestrator === 'string' && input.orchestrator.trim() !== ''
+        ? input.orchestrator.trim()
+        : undefined
+      const now = Date.now()
+      const outcome = await grants.run(async (grantState) => {
+        const runState = await store.read()
+        const consumed = runState.sessions[sessionId]?.consumedInvocationSeq ?? 0
+        if (invocationSeq <= consumed) {
+          return {
+            ok: false as const,
+            code: 'explicit-invocation-required' as const,
+            message: 'This explicit run invocation was already consumed by an issued grant. '
+              + 'A new run grant requires a new explicit human invocation of /workspace-run or /workspace-implement-spec.',
+            details: { invocationSeq, consumedInvocationSeq: consumed },
+          }
+        }
+        const issued = issueRunGrant(grantState, {
+          workspace: root,
+          feature,
+          authorizedBy: sessionId,
+          ...(orchestrator === undefined ? {} : { orchestrator }),
+          invocationSeq,
+          now,
+        })
+        if (!issued.ok) return issued
+        await store.run(async (runStateToUpdate) => {
+          const current = runStateToUpdate.sessions[sessionId]?.consumedInvocationSeq ?? 0
+          if (invocationSeq <= current) {
+            throw new WorkspaceRunError(
+              'explicit-invocation-required',
+              'This explicit run invocation was consumed by another grant issuance. '
+                + 'A new run grant requires a new explicit human invocation of /workspace-run or /workspace-implement-spec.',
+              { invocationSeq, consumedInvocationSeq: current },
+            )
+          }
+          runStateToUpdate.sessions[sessionId] = { consumedInvocationSeq: invocationSeq }
+        })
+        return issued
+      })
+      if (!outcome.ok) {
+        throw new WorkspaceRunError(outcome.code, outcome.message, outcome.details)
+      }
+      const grant: RunGrantRecord = outcome.grant
+      return {
+        workspace: root,
+        feature,
+        grantId: grant.id,
+        authorizedBy: grant.authorizedBy,
+        ...(grant.orchestrator === undefined ? {} : { orchestrator: grant.orchestrator }),
+        issuedAt: grant.issuedAt,
+        expiresAt: grant.expiresAt,
+        status: grant.status,
+        message: `Issued run grant ${grant.id} for feature ${feature}, authorized by main Session ${sessionId}`
+          + `${grant.orchestrator === undefined ? '' : ` for orchestrator Session ${grant.orchestrator}`}. `
+          + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state. `
+          + 'Pass this grantId to a start action for this Workspace feature.',
       }
     },
 

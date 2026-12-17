@@ -28,6 +28,8 @@ export interface WorkspaceRunRecord {
   workspace: string
   feature: string
   mainSessionId: string
+  /** Run grant that authorized this run; absent only in legacy records. */
+  grantId?: string
   status: 'running' | 'stopped' | 'completed'
   startedAt: string
   updatedAt: string
@@ -39,7 +41,11 @@ export interface WorkspaceRunRecord {
   tasks: Record<string, WorkspaceRunTaskState>
 }
 
-/** Consumed explicit-invocation event sequence for one main Session. */
+/**
+ * Consumed explicit-invocation event sequence for one main Session. Grant
+ * issuance (never run start) advances this counter; a new grant therefore
+ * always needs a new human invocation.
+ */
 export interface WorkspaceRunSessionState {
   consumedInvocationSeq: number
 }

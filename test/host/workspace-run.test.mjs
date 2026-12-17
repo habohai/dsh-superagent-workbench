@@ -302,7 +302,21 @@ function scriptedWorker(behaviors = {}) {
   }
 }
 
+function grantIdFromMessages(messages) {
+  const text = (messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+  const matches = [...text.matchAll(/Issued run grant ([A-Za-z0-9-]+)/gu)]
+  return matches.at(-1)?.[1]
+}
+
 function scriptedMain({ mainRunArgs, worker }) {
+  let issued = false
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
@@ -310,9 +324,19 @@ function scriptedMain({ mainRunArgs, worker }) {
       yield* worker(options)
       return
     }
+    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !issued) {
+      issued = true
+      yield* emitToolCall(RUN_TOOL, {
+        action: 'issue',
+        ...(mainRunArgs.feature === undefined ? {} : { feature: mainRunArgs.feature }),
+      })
+      return
+    }
     if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
+      const grantId = grantIdFromMessages(options.messages)
+      assert.ok(grantId, 'the issue tool result carried a grantId back to the main Session')
       emitted = true
-      yield* emitToolCall(RUN_TOOL, mainRunArgs)
+      yield* emitToolCall(RUN_TOOL, { ...mainRunArgs, action: 'start', grantId })
       return
     }
     yield* emitText('acknowledged')
@@ -337,6 +361,15 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
       && event.data.source?.name === skillName),
     `the real Host injected the ${skillName} skill instructions for the user message`,
   )
+}
+
+async function issueGrant(agent, feature) {
+  const issued = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'issue',
+    ...(feature === undefined ? {} : { feature }),
+  })
+  assert.equal(issued.isError, false, issued.text)
+  return issued.result.value.grantId
 }
 
 test('workspace-run is a human-only skill and a run cannot start without an explicit invocation', async () => {
@@ -375,6 +408,9 @@ test('workspace-run is a human-only skill and a run cannot start without an expl
     })
     assert.equal(rejected.isError, true)
     assert.match(rejected.text, /explicit|workspace-run|invoke/i)
+    const rejectedIssue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
+    assert.equal(rejectedIssue.isError, true, 'a grant is not issued without a real human invocation')
+    assert.match(rejectedIssue.text, /explicit|workspace-run|invoke/i)
     assert.equal(started.length, 0, 'no Worker starts without the human invocation')
     assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'the ticket is untouched')
     assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
@@ -407,24 +443,49 @@ test('workspace-implement-spec is a human-only alias with the same one-shot run 
   assert.match(modelCall.text, /not available for model invocation/i)
 
   await followupUser(agent, '/workspace-implement-spec', 'workspace-implement-spec')
-  const first = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  const firstGrantId = await issueGrant(agent)
+  const first = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    grantId: firstGrantId,
+    plan: [],
+  })
   assert.equal(first.isError, false, first.text)
   assert.equal(first.result.value.status, 'completed')
   assert.equal(first.result.value.feature, 'demo')
+  assert.equal(first.result.value.grantId, firstGrantId)
 
-  const consumed = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
-  assert.equal(consumed.isError, true, 'the alias invocation is consumed once')
-  assert.match(consumed.text, /already been consumed|explicit/i)
+  const consumed = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    grantId: firstGrantId,
+    plan: [],
+  })
+  assert.equal(consumed.isError, true, 'the terminal run revokes its grant')
+  assert.match(consumed.text, /grant-revoked|revoked|terminal/i)
+  const reissue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
+  assert.equal(reissue.isError, true, 'the alias invocation is consumed once')
+  assert.match(reissue.text, /already consumed|explicit|invocation/i)
 
   await followupUser(agent, '/workspace-run')
-  const second = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  const secondGrantId = await issueGrant(agent)
+  const second = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    grantId: secondGrantId,
+    plan: [],
+  })
   assert.equal(second.isError, false, second.text)
   assert.equal(second.result.value.status, 'completed')
 
   await followupUser(agent, '/workspace-grill-with-docs', 'workspace-grill-with-docs')
-  const denied = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  const denied = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
   assert.equal(denied.isError, true, 'another command does not grant run authorization')
-  assert.match(denied.text, /explicit|invocation|consumed/i)
+  assert.match(denied.text, /explicit|invocation/i)
+  const reused = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    grantId: secondGrantId,
+    plan: [],
+  })
+  assert.equal(reused.isError, true, 'a revoked grant cannot authorize another run')
+  assert.match(reused.text, /revoked|terminal|grant/i)
 
   const { WorkspaceRunStore, workspaceRunStateKey } = await import(
     pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href
@@ -459,7 +520,12 @@ test('a workspace-implement-spec skill-invocation event authorizes the run witho
     'no user text message supplies a command first line',
   )
 
-  const started = await callTool(ctx, agent, RUN_TOOL, { action: 'start', plan: [] })
+  const grantId = await issueGrant(agent)
+  const started = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    grantId,
+    plan: [],
+  })
   assert.equal(started.isError, false, started.text)
   assert.equal(started.result.value.status, 'completed')
   assert.equal(calls.length, 0, 'starting from the recorded invocation needs no model turn')
@@ -499,7 +565,8 @@ test('an explicitly invoked run dispatches a Worker, integrates the Task, and re
   const mainToolCalls = agent.session.snapshotEvents()
     .filter(event => event.type === 'tool/call')
     .map(event => event.data.name)
-  assert.deepEqual(mainToolCalls, [RUN_TOOL], 'the main Session only starts the Host loop; it writes no implementation')
+  assert.deepEqual(mainToolCalls, [RUN_TOOL, RUN_TOOL],
+    'the main Session issues one grant then starts the Host loop; it writes no implementation')
   const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
   assert.equal(workerCalls.length, 1, 'the Worker receives exactly one Task Packet turn')
   assert.ok(workerCalls[0].tools.some(tool => tool.name === 'structured_output'))
@@ -699,10 +766,7 @@ test('re-dispatches a non-done Task once with a pre-authorized bounded repair, t
   assert.match(ledger, /- \*\*Status\*\*: pending/)
   assert.match(ledger, /Task demo\/01: stopped at execution failed/)
 
-  const rejectedAgain = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'start',
-    plan: [runPlan('demo', '01')],
-  })
+  const rejectedAgain = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(rejectedAgain.isError, true, 'a new run requires a new explicit human invocation')
   assert.match(rejectedAgain.text, /explicit|invocation/i)
 })
@@ -754,9 +818,11 @@ test('requires one selected feature when several exist and never crosses feature
   const betaBefore = await readFile(betaTicketPath, 'utf8')
 
   await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'alpha')
 
   const missing = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
+    grantId,
     plan: [runPlan('alpha', '01')],
   })
   assert.equal(missing.isError, true)
@@ -766,6 +832,7 @@ test('requires one selected feature when several exist and never crosses feature
   const crossed = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'alpha',
+    grantId,
     plan: [runPlan('beta', '01')],
   })
   assert.equal(crossed.isError, true)
@@ -774,6 +841,7 @@ test('requires one selected feature when several exist and never crosses feature
   const started = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'alpha',
+    grantId,
     plan: [runPlan('alpha', '01')],
   })
   assert.equal(started.isError, false, started.text)
@@ -809,7 +877,13 @@ test('resumes safely by integrating a reviewed Task once and never launching a d
   assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* review$/m)
 
   await followupUser(agent, '/workspace-run')
-  const first = await callTool(ctx, agent, RUN_TOOL, { action: 'start', feature: 'demo', plan: [] })
+  const firstGrantId = await issueGrant(agent, 'demo')
+  const first = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: firstGrantId,
+    plan: [],
+  })
   assert.equal(first.isError, false, first.text)
   assert.equal(first.result.value.status, 'completed')
   assert.equal(first.result.value.completedTaskIds.includes('demo/01'), true)
@@ -819,7 +893,13 @@ test('resumes safely by integrating a reviewed Task once and never launching a d
   assert.match(ticketAfterFirst, /^\*\*Execution:\*\* done$/m)
 
   await followupUser(agent, '/workspace-run')
-  const second = await callTool(ctx, agent, RUN_TOOL, { action: 'start', feature: 'demo', plan: [] })
+  const secondGrantId = await issueGrant(agent, 'demo')
+  const second = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: secondGrantId,
+    plan: [],
+  })
   assert.equal(second.isError, false, second.text)
   assert.equal(second.result.value.status, 'completed')
   assert.deepEqual(second.result.value.dispatchedTaskIds, [])
@@ -848,7 +928,13 @@ test('stops without launching a duplicate when a Task already references a runni
   const before = await readFile(ticketPath, 'utf8')
 
   await followupUser(agent, '/workspace-run')
-  const result = await callTool(ctx, agent, RUN_TOOL, { action: 'start', feature: 'demo', plan: [] })
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [],
+  })
   assert.equal(result.isError, false, result.text)
   assert.equal(result.result.value.status, 'stopped')
   assert.equal(result.result.value.stopReason, 'running-task')
@@ -915,9 +1001,11 @@ test('stops when no ready Task remains although unfinished Tasks exist', async (
   assert.equal(setBlocked.isError, false, setBlocked.text)
 
   await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
   const result = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId,
     plan: [runPlan('demo', '01')],
   })
   assert.equal(result.isError, false, result.text)
@@ -971,9 +1059,11 @@ test('a bounded repair adds the missing confirmed fact to the retried Task Packe
     repair: { facts: [{ id: factId }], reEnsureWorktrees: true },
   })
   await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
   const result = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId,
     plan: [plan],
   })
   assert.equal(result.isError, false, result.text)
@@ -1030,9 +1120,11 @@ test('stops without an automatic retry when no bounded repair is pre-authorized'
   const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
 
   await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
   const result = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId,
     plan: [runPlan('demo', '01')],
   })
   assert.equal(result.isError, false, result.text)
@@ -1065,6 +1157,7 @@ test('rejects repair inputs that would widen scope, acceptance, permissions, or 
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
   const base = runPlan('demo', '01')
   const forbidden = {
     acceptance: ['WIDENED ACCEPTANCE'],
@@ -1078,6 +1171,7 @@ test('rejects repair inputs that would widen scope, acceptance, permissions, or 
     const rejected = await callTool(ctx, agent, RUN_TOOL, {
       action: 'start',
       feature: 'demo',
+      grantId,
       plan: [{ ...base, repair: { [key]: value } }],
     })
     assert.equal(rejected.isError, true, `repair.${key} must be rejected`)
@@ -1090,6 +1184,7 @@ test('rejects repair inputs that would widen scope, acceptance, permissions, or 
   const valid = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId,
     plan: [base],
   })
   assert.equal(valid.isError, false, valid.text)
@@ -1129,9 +1224,11 @@ test('stops and preserves the scene when a repair references an unconfirmed Cont
   assert.equal(pending.isError, false, pending.text)
 
   await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
   const result = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId,
     plan: [runPlan('demo', '01', ['repo-a'], {
       repair: { facts: [{ id: pendingId }] },
     })],
@@ -1172,9 +1269,11 @@ test('refuses recovery and overlapping starts while a live run is active, withou
   const plan = runPlan('demo', '01')
 
   await followupUser(agent, '/workspace-run')
+  const firstGrantId = await issueGrant(agent, 'demo')
   const first = callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId: firstGrantId,
     plan: [plan],
   })
   await waitFor(() => starts.length === 1, 'the live Worker')
@@ -1189,9 +1288,13 @@ test('refuses recovery and overlapping starts while a live run is active, withou
     'recovery cannot reclassify the running Task while its Worker is live')
 
   await followupUser(agent, '/workspace-run')
+  const duplicate = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
+  assert.equal(duplicate.isError, true, 'only one valid grant per feature may exist')
+  assert.match(duplicate.text, /grant-duplicate|already has an active run grant|one valid grant/i)
   const overlapping = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
+    grantId: firstGrantId,
     plan: [plan],
   })
   assert.equal(overlapping.isError, true, 'an overlapping start is refused for the same Workspace')
