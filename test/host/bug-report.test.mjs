@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -181,6 +182,8 @@ test('reports a bug into a dispatchable local ticket and lists near matches with
   assert.match(ticket, /^\*\*Actual:\*\* The form clears\.$/m)
   assert.match(ticket, /^\*\*Originating Task:\*\* demo\/01$/m)
   assert.equal(ticket.includes('docs/bugs'), false)
+  assert.equal(ticket.includes('**External:**'), false,
+    'creating a bug ticket never pushes to an external tracker')
 
   assert.equal(await readFile(originalPath, 'utf8'), originalBefore,
     'the original done Task is never rewritten')
@@ -203,6 +206,153 @@ test('reports a bug into a dispatchable local ticket and lists near matches with
   assert.match(untraceableTicket, /^\*\*Discovery source:\*\* User report on 2026-12-17 after the latest deploy\.$/m)
   assert.match(untraceableTicket, /^\*\*Originating Task:\*\* 无$/m)
   assert.equal(untraceable.result.value.task.ready, true)
+})
+
+test('push_issue names a missing credential and leaves the local ticket unchanged', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-push')
+  await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
+  const bugTicket = `# 02: Save button loses input
+
+**What to build:** Fix the reported bug: Save button loses input
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** demo/01
+
+## Bug report
+
+**Phenomenon:** The save button clears the form.
+**Reproduction:** 1) open the form 2) type a value 3) press Save
+**Expected:** The value is saved.
+**Actual:** The form clears.
+**Originating Task:** demo/01
+`
+  const ticketPath = await writeTicket(workspace, 'demo', '02-save-button.md', bugTicket)
+  const before = await readFile(ticketPath, 'utf8')
+
+  const repo = join(workspace, 'repo')
+  await mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', 'git@gitee.com:acme/widgets.git'], {
+    cwd: repo,
+    stdio: 'ignore',
+  })
+
+  // Hide every real credential source: the process environment, the temp
+  // DSH credential store (empty for this host), and the gitee/gh/glab CLIs.
+  const bin = await mkdtemp(join(host.home, 'push-bin-'))
+  const gitPath = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  await symlink(gitPath, join(bin, 'git'))
+  const credentialEnv = ['GITEE_TOKEN', 'GITEE_ACCESS_TOKEN', 'GITEE_API_TOKEN']
+  const savedEnv = new Map([['PATH', process.env.PATH], ...credentialEnv.map(key => [key, process.env[key]])])
+  process.env.PATH = bin
+  for (const key of credentialEnv) delete process.env[key]
+  let pushed
+  try {
+    pushed = await callTask(agent, { action: 'push_issue', feature: 'demo', task: 'demo/02' })
+  } finally {
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+  assert.equal(pushed.isError, true, pushed.text)
+  assert.match(pushed.text, /No Gitee credential/i)
+  assert.match(pushed.text, /GITEE_TOKEN/)
+  assert.match(pushed.text, /gitee auth login/)
+  assert.match(pushed.text, /No external issue was created/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), before,
+    'a failed push must not add an External entry or change the ticket')
+})
+
+test('a human-triggered push writes External through the real Task operations and is idempotent', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-push-ok')
+  await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
+  const ticketPath = await writeTicket(workspace, 'demo', '02-save-button.md', `# 02: Save button loses input
+
+**What to build:** Fix the reported bug: Save button loses input
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** demo/01
+
+## Bug report
+
+**Phenomenon:** The save button clears the form.
+**Reproduction:** 1) open the form 2) type a value 3) press Save
+**Expected:** The value is saved.
+**Actual:** The form clears.
+**Originating Task:** demo/01
+`)
+  const repo = join(workspace, 'repo')
+  await mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', 'git@gitee.com:acme/widgets.git'], {
+    cwd: repo,
+    stdio: 'ignore',
+  })
+
+  const load = async (name) => await import(
+    pathToFileURL(join(host.workspace, 'lib', name)).href
+  )
+  const { WorkspaceStore } = await load('workspace-store.js')
+  const { createWorkspaceOperations } = await load('workspace-operations.js')
+  const { createTaskOperations } = await load('task-operations.js')
+  const { createExternalIssueOperations } = await load('external-issue-operations.js')
+  const { createGitRunner } = await load('git-runner.js')
+
+  const store = new WorkspaceStore()
+  const workspaceOperations = createWorkspaceOperations(ctx, store)
+  const taskOperations = createTaskOperations(ctx, workspaceOperations)
+  const requests = []
+  const externalOperations = createExternalIssueOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git: createGitRunner({ timeoutMs: 10_000, concurrency: 1 }),
+    resolveToken: async () => ({ value: 'secret-token', source: 'test' }),
+    transport: async (request) => {
+      requests.push(request)
+      return {
+        status: 201,
+        body: JSON.stringify({
+          number: 7,
+          html_url: 'https://gitee.com/acme/widgets/issues/7',
+        }),
+      }
+    },
+  })
+
+  const first = await externalOperations.push({ agent, feature: 'demo', task: 'demo/02' })
+  assert.equal(first.created, true)
+  assert.equal(first.updated, false)
+  assert.deepEqual(first.external, {
+    platform: 'gitee',
+    ownerRepo: 'acme/widgets',
+    number: '7',
+    url: 'https://gitee.com/acme/widgets/issues/7',
+  })
+  assert.equal(requests[0].method, 'POST')
+  assert.equal(requests[0].headers.Authorization, 'token secret-token')
+  assert.equal(requests[0].url.includes('secret-token'), false)
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*External:\*\* gitee:acme\/widgets#7 https:\/\/gitee\.com\/acme\/widgets\/issues\/7$/m)
+  assert.match(ticket, /^\*\*Kind:\*\* bug$/m)
+
+  const second = await externalOperations.push({ agent, feature: 'demo', task: 'demo/02' })
+  assert.equal(second.created, false)
+  assert.equal(second.updated, true)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].method, 'PATCH')
+  assert.equal(requests[1].url, 'https://gitee.com/api/v5/repos/acme/widgets/issues/7')
+  const afterSecond = await readFile(ticketPath, 'utf8')
+  assert.equal((afterSecond.match(/^\*\*External:\*\*/gm) ?? []).length, 1,
+    'pushing again updates the recorded issue instead of adding a second External entry')
 })
 
 test('flags malformed bug tickets on read without breaking old tickets', async () => {

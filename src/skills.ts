@@ -56,19 +56,20 @@ const GRILL_DESCRIPTION = 'Optional requirement grill before a spec, run only af
 
 const TO_SPEC_DESCRIPTION = 'Plugin-local spec workflow: after the human explicitly invokes /workspace-to-spec, synthesize one feature\'s .scratch/<feature>/spec.md from the current conversation, Workspace documents, and existing grill decisions. '
   + 'Do not interview again; preserve confirmed Decisions / Non-goals, Impact on existing docs, and Open questions, fill missing spec sections, and mark unknown content 待补. '
-  + 'Uses only local Workspace files, never an external issue tracker or Gitee work items.'
+  + 'This workflow uses only local Workspace files, never an external issue tracker or Gitee work items.'
 
 const TO_TICKETS_DESCRIPTION = 'Plugin-local ticket workflow: after the human explicitly invokes /workspace-to-tickets, read one feature\'s spec and existing tickets, show a proposed vertical-slice breakdown with Blocked by, delivery scope, and granularity, wait for explicit human confirmation, then write one local .scratch/<feature>/issues/NN-*.md Task ticket per ticket. '
-  + 'Never call Gitee APIs, create Gitee work items or PRs, or use an external issue tracker.'
+  + 'This ticket workflow never calls Gitee APIs, creates Gitee work items or PRs, or uses an external issue tracker.'
 
 const IMPLEMENT_SPEC_DESCRIPTION = 'Plugin-local implement workflow: after the human explicitly invokes /workspace-implement-spec, follow the same Superagent Task graph loop through superagent_run as /workspace-run. '
   + 'It is a thin alias sharing the same run state, lease, integration, and review, not a second orchestrator. '
-  + 'Uses only the local .scratch workflow, never an external issue tracker or Gitee work items.'
+  + 'This workflow uses only the local .scratch loop, never an external issue tracker or Gitee work items.'
 
 const REPORT_BUG_DESCRIPTION = 'Plugin-local bug feedback intake: after the human explicitly invokes /workspace-report-bug, turn one reported bug into a local Task ticket in .scratch/<feature>/issues/ carrying Kind: bug and Regression of: <feature>/<NN>. '
   + 'Validate that the originating Task exists and its execution is done, or accept an explicit 无 only together with a recorded discovery source; show near-duplicate tickets without blocking creation. '
   + 'The ticket body records the phenomenon, reproduction steps, expected vs actual behavior, and the originating Task, and embeds the plugin\'s compact diagnosis protocol (reproduce -> locate layer -> root-cause hypothesis -> minimal verification -> fix scope). '
-  + 'A new ticket is written with Status: ready-for-agent and an empty Blocked by so it enters the dispatchable frontier; nothing is written to docs/bugs and it never calls Gitee or another external issue tracker.'
+  + 'A new ticket is written with Status: ready-for-agent and an empty Blocked by so it enters the dispatchable frontier; nothing is written to docs/bugs. '
+  + 'Creating a ticket never pushes anywhere; only when the human explicitly asks does push_issue create or update one Gitee/GitHub/GitLab issue from the local ticket and write External back into its head.'
 
 interface WorkspaceSkillRegistration {
   readonly name: string

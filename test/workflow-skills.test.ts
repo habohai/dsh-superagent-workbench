@@ -93,6 +93,9 @@ test('workspace-report-bug writes a local bug Task ticket with the embedded diag
   assert.match(reportBug, /ready-for-agent/)
   assert.match(reportBug, /docs\/bugs/)
   assert.match(reportBug, /single source of truth/)
+  assert.match(reportBug, /push_issue/)
+  assert.match(reportBug, /\*\*External:\*\*/)
+  assert.match(reportBug, /ticket creation itself never calls an external tracker/)
   assert.match(reportBug, /Embedded diagnosis protocol/)
   assert.match(reportBug, /\*\*Reproduce\*\*/)
   assert.match(reportBug, /\*\*Locate layer\*\*/)
@@ -101,7 +104,8 @@ test('workspace-report-bug writes a local bug Task ticket with the embedded diag
   assert.match(reportBug, /\*\*Fix scope\*\*/)
   assert.equal(reportBug.includes('diagnosing-bugs'), false,
     'the skill does not reference or depend on the external diagnosis skill')
-  assert.equal(reportBug.includes('external issue tracker'), true)
+  assert.match(reportBug, /gitee.*gh.*glab/is,
+    'the skill documents the CLI credential fallbacks')
   assert.equal(reportBug.includes('Gitee'), true)
 })
 

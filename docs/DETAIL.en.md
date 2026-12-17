@@ -88,7 +88,11 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 - The body records the phenomenon, reproduction steps, expected vs actual behavior, and the originating Task; the new ticket is always `Status: ready-for-agent` with an empty `Blocked by`, entering the `/workspace-run` dispatchable frontier directly. The original `done` Task keeps its state and is never reopened or rewritten.
 - Before writing, `superagent_task` action `bug_matches` lists near-duplicate tickets: same feature with the same `Regression of` first, then title/phenomenon text similarity. This only informs the human's choice between a new ticket and appending, and never blocks creation.
 - The skill asset embeds the plugin's own compact diagnosis protocol: reproduce (minimal steps) → locate layer (configuration/contract/implementation/environment) → root-cause hypothesis → minimal verification → fix scope. Diagnosis is not a hard gate, does not depend on or reference an external diagnosis skill, and its conclusions are recorded in the ticket for the fix Task.
-- The local Task ticket is the single source of truth: nothing is written to `docs/bugs/`, and no Gitee/GitHub/GitLab or other external issue tracker is called; the human confirms the fix and closes the bug.
+- Local by default: nothing is written to `docs/bugs/`, and ticket creation calls no external tracker. When the human explicitly asks for a push, the main Session calls `superagent_task` action `push_issue` (`feature`, `task`, plus `repo` when the Workspace has several repositories). The Host detects Gitee (first)/GitHub/GitLab and `owner/repo` from that repository worktree's Git remote, covering `git@host:owner/repo.git`, `ssh://git@host[:port]/owner/repo.git`, and `https://host[/group/subgroup]/repo.git` SSH/HTTPS forms.
+- The push is idempotent on `platform + owner/repo + number`: an existing `External` entry for the same repository updates that issue's title/body (PATCH/PUT), and only a missing entry creates one (`POST`). On success the Host writes `**External:** <platform>:<owner>/<repo>#<number> <url>` into the ticket head; entries for different repositories coexist. Pushing again never creates a duplicate. The external issue is a collaboration outlet; the local ticket remains the single source of truth.
+- The issue title comes from the ticket title, and the body maps only the phenomenon, reproduction steps, expected vs actual behavior, and originating Task. It reads no other Workspace file, Worker Report, or Context record, and redacts the active token once during rendering, so unrelated Workspace content cannot leak.
+- Credentials resolve through DSH `ctx.credentials` first (managed file, then launch environment / project `.env` / harness-home `.env`), then the process environment (`GITEE_TOKEN`, `GITEE_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GLAB_TOKEN`, and so on), then an existing `gitee auth token` / `gh auth token` / `glab auth status --show-token` login. The token travels only in a request header and is never written to the repository, ticket, Report, or log. HTTP 401/403/404/422/429 report a rejected credential, missing issue-write permission, invisible repository, invalid payload, or rate limit respectively; no failure reports success.
+- A push never closes or reopens an issue, adds labels/assignees, or changes external issue state, and it never calls Gitee/GitHub/GitLab work item APIs; it only creates or updates the recorded issue title/body. The `done` Task keeps its state, and the human confirms the fix and closes the bug.
 
 ### Context
 
@@ -101,7 +105,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 
 ### Task and Worker
 
-- Tasks reuse the tickets in `.scratch/<feature>/issues`; the triage `Status` is never changed; the plugin only adds `Execution` / `Worker` / `Reports` and an `## Executions` section.
+- Tasks reuse the tickets in `.scratch/<feature>/issues`; the triage `Status` is never changed; the plugin only adds `Execution` / `Worker` / `Reports`, an `## Executions` section, and the `External` links written back by an explicit human push.
 - Execution states: `pending / running / review / done / blocked / needs-decision / failed`; `review` and `done` are explicitly distinct; the `Worker` field points to the active Worker while running and is `none` when idle.
 - Older tickets lacking execution fields are treated as `pending`; `Blocked by` accepts ticket numbers, feature-qualified ids, or unique titles; unresolved/ambiguous blockers make a Task ineligible and are reported.
 - Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, one per repository, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD at creation time; no fetch/rebase/push.
@@ -147,7 +151,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 - The main Session performs the review itself, or calls `auxiliary` to dispatch a read-only auxiliary reviewer through the official subagent runtime (no Task ticket, not a Worker, only read-only tools and `structured_output` allowed).
 - Reviews are written to disk according to workspace conventions: before a PR, `.scratch/<feature>/reviews/<agent>.md`; when a PR exists, `docs/pr/<n>/review-<agent>.md`; and a `review:` reference is appended to the `## Executions` of the last completed Task.
 - Findings must become new Tasks (using `findingTasks` if available) or be left for humans; never report pass while findings remain.
-- The wrap-up summary includes completed Tasks, open issues, preserved worktrees/branches, and human next steps; it does not automatically change implementation, create a PR, push, or merge to trunk.
+- The wrap-up summary includes completed Tasks, open issues, preserved worktrees/branches, and human next steps; it does not automatically change implementation, create a PR, git push, or merge to trunk.
 
 ## Tools and skills
 
@@ -169,7 +173,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 | `workspace-implement-spec` skill | Thin alias of `workspace-run`, sharing its `superagent_run` loop and authorization; human-only |
 | `workspace-to-spec` skill | Synthesizes one feature's spec from existing conversation/documents/grill decisions; human-only |
 | `workspace-to-tickets` skill | Shows a proposal, then writes local `.scratch` Task tickets; human-only |
-| `workspace-report-bug` skill | Turns a human-reported bug into a local fix Task ticket carrying `Kind: bug` / `Regression of`; human-only |
+| `workspace-report-bug` skill | Turns a human-reported bug into a local fix Task ticket carrying `Kind: bug` / `Regression of`; only an explicit human request uses `push_issue` to push it and write `External` back; human-only |
 
 All tools carry the `superagent_` prefix and are available only to the main Session; Workers are explicitly denied, or the tools are removed from the Worker's tool list.
 
@@ -185,7 +189,7 @@ All tools carry the `superagent_` prefix and are available only to the main Sess
 - Workers inherit the main Session's DSH permission/approval policy and cannot elevate privileges; the plugin does not claim OS-level isolation under `danger-full-access`.
 - Worker tools/skills are restricted by the Task Packet; `structured_output` must be preserved; Workers cannot write tickets or Context.
 - Before integration, validate the actual changed paths against the Task Packet's allocated scope; out-of-scope commits must not be integrated.
-- All external actions (PR, push, trunk merge, release) are not performed by the plugin.
+- All code external actions (PR, git push, trunk merge, release) are not performed by the plugin; the only external issue write is the human-triggered bug-ticket push described above.
 
 ## Host configuration requirements
 

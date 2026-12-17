@@ -21,13 +21,21 @@ import {
   isBugKind,
   isNoRegression,
   normalizeNumberKey,
+  normalizeTicketExternalReference,
+  upsertExternalReference,
   parseRegressionReference,
   parseTicketContent,
   renderBugTicket,
   ticketSlug,
   writeExecutionState,
 } from './task-tickets.js'
-import type { ExecutionEntry, ExecutionState, ParsedTicket, ReportStatus } from './task-tickets.js'
+import type {
+  ExecutionEntry,
+  ExecutionState,
+  ParsedTicket,
+  ReportStatus,
+  TicketExternalReference,
+} from './task-tickets.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -43,6 +51,7 @@ export type TaskOperationErrorCode =
   | 'invalid-report'
   | 'invalid-bug-report'
   | 'invalid-regression-of'
+  | 'invalid-external'
   | 'workspace-changed'
 
 /** Typed Task operation failure. */
@@ -91,6 +100,11 @@ export interface TaskView {
   triageStatus?: string
   kind?: string
   regressionOf?: string
+  phenomenon?: string
+  reproduction?: string
+  expected?: string
+  actual?: string
+  originatingTask?: string
   execution: string
   worker: string
   reportsSummary: string
@@ -98,6 +112,7 @@ export interface TaskView {
   blockers: TaskBlockerView[]
   unresolvedBlockers: TaskUnresolvedBlocker[]
   executionEntries: ExecutionEntry[]
+  externals: TicketExternalReference[]
   eligibility: TaskEligibility
   ready: boolean
   reasons: string[]
@@ -165,6 +180,19 @@ export interface TaskMutationResult {
   execution?: number
 }
 
+/** Input for recording one external issue link in a ticket head. */
+export interface TaskExternalInput extends TaskQueryInput {
+  task: string
+  external: TicketExternalReference
+  /** Root observed before the network call; refuse a changed binding. */
+  workspaceRoot?: string
+}
+
+/** Result of recording one external issue link. */
+export interface TaskExternalResult extends TaskMutationResult {
+  external: TicketExternalReference
+}
+
 /** One near-duplicate ticket shown before creating a bug ticket. */
 export interface TaskBugMatch {
   id: string
@@ -213,6 +241,7 @@ export interface TaskOperations {
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
+  appendExternal(input: TaskExternalInput): Promise<TaskExternalResult>
   findBugMatches(input: TaskBugMatchInput): Promise<TaskBugMatchResult>
   reportBug(input: TaskBugReportInput): Promise<TaskBugReportResult>
 }
@@ -581,6 +610,11 @@ function buildTaskView(
     ...(ticket.parsed.triageStatus === undefined ? {} : { triageStatus: ticket.parsed.triageStatus }),
     ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
     ...(ticket.parsed.regressionOf === undefined ? {} : { regressionOf: ticket.parsed.regressionOf }),
+    ...(ticket.parsed.phenomenon === undefined ? {} : { phenomenon: ticket.parsed.phenomenon }),
+    ...(ticket.parsed.reproduction === undefined ? {} : { reproduction: ticket.parsed.reproduction }),
+    ...(ticket.parsed.expected === undefined ? {} : { expected: ticket.parsed.expected }),
+    ...(ticket.parsed.actual === undefined ? {} : { actual: ticket.parsed.actual }),
+    ...(ticket.parsed.originatingTask === undefined ? {} : { originatingTask: ticket.parsed.originatingTask }),
     execution,
     worker,
     reportsSummary,
@@ -588,6 +622,7 @@ function buildTaskView(
     blockers,
     unresolvedBlockers,
     executionEntries: ticket.parsed.executionEntries,
+    externals: ticket.parsed.externals,
     eligibility,
     ready,
     reasons,
@@ -923,6 +958,44 @@ export function createTaskOperations(
           task: buildTaskView(updated, refreshed, feature),
           changed: appended.changed,
           execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async appendExternal(input) {
+      const feature = normalizeFeature(input.feature)
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for appendExternal.')
+      }
+      const external = normalizeTicketExternalReference(input.external)
+      if (external === undefined) {
+        throw new TaskOperationError(
+          'invalid-external',
+          'External must name a supported platform (gitee, github, gitlab), owner/repo, issue number, and http(s) URL.',
+        )
+      }
+      return await locked(input, async (root) => {
+        if (input.workspaceRoot !== undefined && input.workspaceRoot !== root) {
+          throw new TaskOperationError(
+            'workspace-changed',
+            `The Session's bound Workspace changed from ${input.workspaceRoot} to ${root} before the External link could be written.`,
+          )
+        }
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const updated = upsertExternalReference(ticket.content, external)
+        if (updated.changed) await writeAtomic(ticket.filePath, updated.content)
+        const refreshed = await loadTickets(root, feature)
+        const current = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (current === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(current, refreshed, feature),
+          changed: updated.changed,
+          external,
         }
       })
     },

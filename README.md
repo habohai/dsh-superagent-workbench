@@ -61,19 +61,21 @@
 三个命令由插件自带、仅人类可调用（`modelInvocable: false`），覆盖 spec → tickets → 派活的完整闭环；不需要安装外部 Matt Pocock skills，也不注册它的短名。全局 `grilling` / `domain-modeling` 仍可选复用。
 
 - `workspace-to-spec`：读取当前对话、工作区文档、已有 grill 结论和既有 spec/tickets，把缺失的 spec 章节补齐（Problem Statement / Solution / User Stories / Implementation Decisions / Testing Decisions / Out of Scope / Further Notes）；不重新访谈、不追加需求问题。保留已有「决策 / 非目标」「对既有文档的影响」「未决问题」，不覆盖已确认决定；无法从现有材料得出的写 `待补`/未决，不编造，不自动修改 PRD/design，不写问答过程或 `grill.md`；结束时给出 spec 路径和下一步 `workspace-to-tickets`。
-- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）。只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
+- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）。该命令本身只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
 - `workspace-implement-spec`：现有 `workspace-run` 的薄别名，不是第二套编排/状态。Host 把人类显式调用 `workspace-implement-spec`（skill invocation 或用户消息首行命令）和 `/workspace-run` 都认作同一套一次消费的 run 授权；两者共享 `superagent_run`、状态、租约、集成与 review，`/workspace-run` 仍然可用。
 - 未决问题：spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 和 `workspace-implement-spec` 先列出未决项及其影响范围，由人明确确认后才继续（可拒绝或先回去 `workspace-grill-with-docs`），不是硬闸门，也不宣称达成共识。
 
 ### Bug 反馈（`workspace-report-bug` skill）
 
-已完成 Task 之后发现 bug 时，由人显式输入 `/workspace-report-bug` 建一张本地 fix Task 票；模型和 Worker 都不能自建。新票进入 `.scratch/<feature>/issues/`，并让该 feature 的整体 review 按现有机制重新打开。
+已完成 Task 之后发现 bug 时，由人显式输入 `/workspace-report-bug` 建一张本地 fix Task 票；模型和 Worker 都不能自建。新票进入 `.scratch/<feature>/issues/`，并让该 feature 的整体 review 按现有机制重新打开。默认只建本地票；只有人再明确要求推送时，才会把一个 bug 票推到外部 issue。
 
 - 票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。原 Task 必须存在且 `execution` 为 `done`，否则拒绝并说明原因；追溯不到时可显式写「无」，但必须同时记录发现来源（谁、何时、何处）。
 - 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。
 - 建票前先列相近票：同 feature 且 `Regression of` 指向同一原 Task 的票优先，其次按标题与现象文本相似度；只提示由人决定新建或追加，不阻断建票。
 - 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
-- 单一事实源是这张本地 Task 票：不额外写 `docs/bugs/`，不调用 Gitee/GitHub/GitLab 等外部 issue tracker。原 `done` Task 状态不变，最终由人确认修好并关闭 bug。
+- 单一事实源仍是这张本地 Task 票：不额外写 `docs/bugs/`。建票绝不自动推送；人显式触发 `superagent_task` 的 `push_issue` 时，Host 才从目标仓库 git remote 识别 Gitee（优先）/GitHub/GitLab 与 `owner/repo`（SSH 与 HTTPS 形态），创建或更新 issue，并把 `**External:** <platform>:<owner>/<repo>#<number> <url>` 回写票头。同一 `platform + owner/repo + number` 重复推送只更新已记录的 issue，不产生重复；不同仓库可有多条 `External`。
+- 推送凭据按 DSH 凭据存储/环境层（如 `GITEE_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`GITLAB_TOKEN`、`GLAB_TOKEN`）解析，最后回退到本机已登录的 `gitee` / `gh` / `glab` CLI；token 不写入仓库、票或日志。缺少凭据或 issue 写权限时明确报出缺哪一项，不报假成功。推送只写票头 `External` 字段与 issue 标题/正文，不关闭或改外部 issue 状态，也不调用 Gitee/GitHub/GitLab 工作项。
+- 原 `done` Task 状态不变，最终由人确认修好并关闭 bug。
 
 ### 上下文
 
@@ -84,7 +86,7 @@
 
 ### Task 与 Worker
 
-- 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区。
+- 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区，以及人显式推送时回写的 `External`。
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 分开。
 - 按 `Blocked by` 与执行状态计算就绪 frontier；未解析的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立，不 fetch/rebase/push。
