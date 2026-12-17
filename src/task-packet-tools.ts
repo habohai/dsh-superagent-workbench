@@ -180,6 +180,28 @@ const PERMISSIONS_OUTPUT_SCHEMA = {
   },
 } as const
 
+const REGRESSION_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    protocolReference: { type: 'string', required: true },
+    protocolSteps: { type: 'array', required: true, items: { type: 'string' } },
+    phenomenon: { type: 'string' },
+    reproduction: { type: 'string' },
+    expected: { type: 'string' },
+    actual: { type: 'string' },
+    requirements: {
+      type: 'object',
+      required: true,
+      additionalProperties: false,
+      properties: {
+        reproductionEvidence: { type: 'string', required: true },
+        postFixResult: { type: 'string', required: true },
+      },
+    },
+  },
+} as const
+
 const DELIVERY_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -206,6 +228,7 @@ const PACKET_OUTPUT_SCHEMA = {
     resources: { ...RESOURCES_OUTPUT_SCHEMA, required: true },
     facts: { type: 'array', required: true, items: FACT_OUTPUT_SCHEMA },
     permissions: { ...PERMISSIONS_OUTPUT_SCHEMA, required: true },
+    regression: REGRESSION_OUTPUT_SCHEMA,
     delivery: { ...DELIVERY_OUTPUT_SCHEMA, required: true },
   },
 } as const

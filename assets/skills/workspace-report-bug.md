@@ -152,6 +152,10 @@ version.
 
 Diagnosis informs the fix Task; it never replaces the fix Task's own
 verification, and it does not block creating the ticket when a step is unknown.
+The fix Task's Task Packet carries this same protocol and requires its done
+Report to contain a `reproduction:` verification entry (the observed pre-fix
+result) and a `post-fix:` entry (the result of the same reproduction steps after
+the fix). The fix cannot reach `done` without both.
 
 ## Boundaries
 
