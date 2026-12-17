@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  ORCHESTRATOR_TOOL_ALLOWLIST,
+  orchestratorPrompt,
+  orchestratorScopes,
+  orchestratorSessionName,
+  orchestratorToolDenial,
+  sameTaskPlan,
+} from '../src/orchestrator.js'
+import { orchestratorFailureNeedYouRow } from '../src/task-stage.js'
+import type { WorkspaceRunTaskPlan } from '../src/workspace-run-operations.js'
+
+const plan = [{
+  task: 'demo/01',
+  goal: 'Build the header widget.',
+  acceptance: ['The header renders the blue widget.', 'The test command passes.'],
+  nonGoals: ['Do not change unrelated components.'],
+  readOnly: false,
+  repos: [{
+    repo: 'repo-a',
+    writablePaths: ['src/task-01.ts'],
+    writableModules: ['widget'],
+    testEnvironment: 'pnpm test',
+    testEvidence: 'pnpm test passes',
+  }],
+  facts: [],
+  permissions: {
+    tools: ['read', 'write', 'bash'],
+    skills: [],
+    readBoundary: ['Read the assigned task worktree and Workspace docs.'],
+    writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
+    whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+  },
+}] as unknown as WorkspaceRunTaskPlan[]
+
+function registerScope(sessionId: string): void {
+  orchestratorScopes.register({
+    sessionId,
+    workspace: '/workspace',
+    feature: 'demo',
+    grantId: 'grant-1',
+    authorizedBy: 'main-1',
+    name: 'orchestrator-demo-grant-1',
+    plan,
+    startedAt: new Date().toISOString(),
+    started: false,
+  })
+}
+
+test('orchestrator Session names follow the subagent name contract and bind one grant', () => {
+  const name = orchestratorSessionName('Demo Feature', 'a1b2c3d4-e5f6')
+  assert.match(name, /^[a-z][a-z0-9-]{0,31}$/u)
+  assert.ok(name.length <= 32)
+  assert.equal(name, 'orchestrator-demo-featu-a1b2c3d4')
+  assert.notEqual(name, 'lead')
+  assert.notEqual(
+    orchestratorSessionName('demo', '11111111-aaaa'),
+    orchestratorSessionName('demo', '22222222-bbbb'),
+    'different grants get different orchestrator names',
+  )
+  // A non-latin feature still has a valid, deterministic name.
+  assert.match(orchestratorSessionName('中文 feature', 'ffffffff-0000'), /^orchestrator-feature-ffffffff$/u)
+})
+
+test('the orchestrator prompt names the grant, the loop action, and the boundary', () => {
+  const prompt = orchestratorPrompt({
+    feature: 'demo',
+    grantId: 'grant-1',
+    workspace: '/workspace',
+    taskCount: 2,
+  })
+  assert.match(prompt, /Superagent Run Orchestrator/u)
+  assert.match(prompt, /grant-1/u)
+  assert.match(prompt, /"action": "start"/u)
+  assert.match(prompt, /Do not call action "issue"/u)
+  assert.match(prompt, /scheduling authority only/u)
+  assert.match(prompt, /cannot create tickets, change acceptance criteria/u)
+})
+
+test('the orchestrator tool whitelist is read-only tools plus the four scheduling families', () => {
+  assert.deepEqual(
+    [...ORCHESTRATOR_TOOL_ALLOWLIST].sort(),
+    ['glob', 'grep', 'read', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
+  )
+  assert.equal(ORCHESTRATOR_MIN_SUBAGENT_DEPTH, 2)
+})
+
+test('a registered orchestrator may use scheduling authority but no definition authority', () => {
+  const sessionId = 'orchestrator-unit'
+  registerScope(sessionId)
+  try {
+    assert.equal(orchestratorToolDenial(sessionId, 'read', { path: 'x' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_run', { action: 'start', grantId: 'grant-1' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_run', { action: 'status' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_task', { action: 'list', feature: 'demo' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_task_packet', { ...plan[0], feature: 'demo' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_worker', { ...plan[0], feature: 'demo' }), undefined)
+
+    assert.equal(orchestratorToolDenial(sessionId, 'write', {} )?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    assert.equal(orchestratorToolDenial(sessionId, 'run_code', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_context', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_review', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+    assert.equal(orchestratorToolDenial(sessionId, 'superagent_workspace', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_run', { action: 'issue' })?.info?.code,
+      'ORCHESTRATOR_RUN_ACTION_FORBIDDEN',
+    )
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_task', { action: 'report_bug' })?.info?.code,
+      'ORCHESTRATOR_DEFINITION_FORBIDDEN',
+    )
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_task', { action: 'import_issue_apply' })?.info?.code,
+      'ORCHESTRATOR_DEFINITION_FORBIDDEN',
+    )
+    assert.match(
+      orchestratorToolDenial(sessionId, 'superagent_task', { action: 'report_bug' })?.reason ?? '',
+      /definition authority/u,
+    )
+  } finally {
+    orchestratorScopes.release(sessionId)
+  }
+})
+
+test('the orchestrator cannot change acceptance, permissions or scope of the delegated plan', () => {
+  const sessionId = 'orchestrator-plan-unit'
+  registerScope(sessionId)
+  try {
+    const changedAcceptance = {
+      ...plan[0],
+      feature: 'demo',
+      acceptance: ['A changed acceptance'],
+    }
+    const denied = orchestratorToolDenial(sessionId, 'superagent_worker', changedAcceptance)
+    assert.equal(denied?.info?.code, 'ORCHESTRATOR_DEFINITION_FORBIDDEN')
+    assert.match(denied?.reason ?? '', /acceptance criteria/u)
+
+    const widenedPermissions = {
+      ...plan[0],
+      feature: 'demo',
+      permissions: { ...plan[0].permissions, tools: ['read', 'write', 'bash', 'subagent'] },
+    }
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_worker', widenedPermissions)?.info?.code,
+      'ORCHESTRATOR_DEFINITION_FORBIDDEN',
+    )
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'superagent_task_packet', { ...plan[0], task: 'demo/99', feature: 'demo' })?.info?.code,
+      'ORCHESTRATOR_DEFINITION_FORBIDDEN',
+    )
+
+    assert.equal(sameTaskPlan(plan, JSON.parse(JSON.stringify(plan)) as WorkspaceRunTaskPlan[]), true)
+    assert.equal(
+      sameTaskPlan(plan, [{ ...plan[0], acceptance: ['changed'] }] as WorkspaceRunTaskPlan[]),
+      false,
+    )
+  } finally {
+    orchestratorScopes.release(sessionId)
+  }
+})
+
+test('an unregistered Session never gets the orchestrator whitelist', () => {
+  assert.equal(orchestratorToolDenial('not-an-orchestrator', 'superagent_run', { action: 'start' }), undefined)
+  assert.equal(orchestratorScopes.has('not-an-orchestrator'), false)
+})
+
+test('the derived orchestrator-failure need-you row asks a person to re-authorize or retry', () => {
+  const row = orchestratorFailureNeedYouRow({
+    feature: 'demo',
+    kind: 'model-error',
+    message: 'the model stopped with reason error.',
+  })
+  assert.equal(row.id, 'orchestrator-failure:demo')
+  assert.equal(row.feature, 'demo')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.match(row.title, /Orchestrator failed for feature demo/u)
+  assert.match(row.title, /Re-authorize or retry/u)
+  assert.match(row.title, /model-error/u)
+  assert.match(row.message, /the model stopped with reason error/u)
+})

@@ -123,6 +123,15 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - Each Task result appends an agent-inferred, pending Context record.
 - run and recovery share a per-Workspace active lease: recovery and overlapping starts are rejected while a run is live.
 
+### Orchestrator Session and run grant
+
+- The main Session does not run the loop itself. After `/workspace-run` it calls `superagent_run` action `delegate`: the Host issues a durable run grant (`workspace / feature / authorizedBy / orchestrator / issuedAt / expiresAt / status`; unstarted grants expire after 24 hours and the grant is revoked when its run reaches a terminal state), spawns an orchestrator child Agent Session bound to that grant, and returns immediately with the orchestrator Session id, its name and the grant id; the main Session can keep talking to the human.
+- The orchestrator is an official `spawn` subagent child Agent Session (`origin: subagent`, delegation depth 1), one per run and one-to-one with its grant. Its name is `orchestrator-<feature-slug>-<first 8 grantId chars>` (lower-case letters/digits/hyphens, at most 32 characters, never `lead`). It joins the main Session's current preset (no separate `agentPreset`) and inherits the main Session's model route (no `agentOptions` override). The orchestrator calls the SAME `superagent_run` with action `start` and its bound grantId; the main Session's `delegate` call has already returned and does not wait for the run.
+- The main Session fixes the Task Packet plan at `delegate` time: the orchestrator may omit `plan` (the Host uses the delegated plan), but a different goal/acceptance/nonGoals/permissions/repos/facts/readOnly is refused with `invalid-plan` or `ORCHESTRATOR_DEFINITION_FORBIDDEN`. The run state records the orchestrator Session as `owner`; `mainSessionId` remains the authorizing main Session.
+- The orchestrator permission set is a whitelist: `superagent_run` (only `start` / `status`), `superagent_task` (only `list` / `need_you` / `readiness` / `set_execution` / `append_report` / `create_worktree` / `cleanup_worktree` / `integrate`), `superagent_task_packet`, `superagent_worker`, plus the read-only tools `read` / `glob` / `grep`. It cannot call `issue`, create tickets, import or push issues, or call `superagent_context`, `superagent_review`, `superagent_workspace`, `superagent_init`, `superagent_recover` or `superagent_context_brief`; over-privileged calls fail with the stable errors `ORCHESTRATOR_TOOL_NOT_ALLOWED` / `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` / `ORCHESTRATOR_DEFINITION_FORBIDDEN` and a clear reason. Worker denial is unchanged: a Worker still cannot call any plugin tool.
+- The orchestrator is not bound as a main Session: its Workspace check uses the grant's `workspace` root (still a registered Superagent Workspace whose binding still belongs to `authorizedBy`) instead of requiring the orchestrator itself to be bound. A failed check throws `workspace-changed` (or a grant error) before the lease, the run state write, or any Worker launch, and never starts the run.
+- An orchestrator failure enters `need-you`: a launch failure (including insufficient depth), a run-start failure, or a model error (a stopReason other than `completed`) writes a derived `orchestrator-failure:<feature>` row (`stage=person`, `waitsFor=blocked`) whose title carries the reason and "Re-authorize or retry". If the orchestrator ends without starting its run, its unstarted grant is revoked (reason `orchestrator-failed`) so that a fresh explicit `/workspace-run` can re-authorize without being blocked by the one-active-grant-per-feature rule. A successful delegate or start clears the row; an orchestrator failure never changes ticket execution state.
+
 ### Recovery and wrap-up
 
 - `superagent_recover`: after a Host restart/plugin reload, scan running Tasks and read the Worker Session's final Report; if valid, record it and map the state, and if invalid/missing, mark it failed. Idempotent; does not start Workers, merge, roll back, or clean up.
@@ -131,7 +140,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 
 ## Host configuration requirements
 
-A Worker itself sits at DSH subagent delegation depth 1; if a Worker also needs auxiliary subagents, the Host profile must raise `subagent.maxDepth` to at least 2 (DSH default is 1). For example, write in the profile's `cordis.patch.yml`:
+The `/workspace-run` orchestrator is a child Agent Session spawned by the main Session (depth 1) and dispatches Workers itself (depth 2), so the Host profile must raise `subagent.maxDepth` to at least 2 (DSH default is 1). For example, write in the profile's `cordis.patch.yml`:
 
 ```yaml
 - id: subagent
@@ -139,7 +148,7 @@ A Worker itself sits at DSH subagent delegation depth 1; if a Worker also needs 
     maxDepth: 2
 ```
 
-The plugin obeys the Host's depth and capacity policy and never raises it on its own; without this setting a Worker can still execute normally, it just cannot spawn auxiliary subagents.
+The plugin obeys the Host's depth and capacity policy and never raises it on its own. With insufficient depth, `superagent_run` action `delegate` returns the readable error `subagent-depth-insufficient` (naming the current `subagent.maxDepth` and the required minimum of 2) instead of failing silently; it issues no grant and starts no child Session. A Worker that needs auxiliary subagents relies on the same ≥ 2 setting.
 
 ## Development
 

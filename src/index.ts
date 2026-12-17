@@ -57,6 +57,10 @@ import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
+import {
+  orchestratorScopes,
+  withOrchestratorWorkspaceBinding,
+} from './orchestrator.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -233,6 +237,8 @@ export type {
   WorkspaceRunOperations,
   WorkspaceRunResult,
   WorkspaceRunStartInput,
+  WorkspaceRunDelegateInput,
+  WorkspaceRunDelegateResult,
   WorkspaceRunGrantIssueInput,
   WorkspaceRunGrantIssueResult,
   WorkspaceRunStatusInput,
@@ -282,6 +288,32 @@ export type {
   RunGrantState,
   RunGrantStatus,
 } from './run-grant.js'
+export {
+  ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  ORCHESTRATOR_PLUGIN_TOOLS,
+  ORCHESTRATOR_PROMPT_MARKER,
+  ORCHESTRATOR_READ_ONLY_TOOLS,
+  ORCHESTRATOR_TOOL_ALLOWLIST,
+  OrchestratorFailureStore,
+  OrchestratorScopes,
+  clearOrchestratorFailures,
+  orchestratorFailureKey,
+  orchestratorFailureStatePath,
+  orchestratorPrompt,
+  orchestratorScopes,
+  orchestratorSessionName,
+  orchestratorToolDenial,
+  readOrchestratorFailures,
+  recordOrchestratorFailure,
+  sameTaskPlan,
+  withOrchestratorWorkspaceBinding,
+} from './orchestrator.js'
+export type {
+  OrchestratorFailureKind,
+  OrchestratorFailureRecord,
+  OrchestratorFailureState,
+  OrchestratorScope,
+} from './orchestrator.js'
 export {
   INIT_AUTHOR,
   REQUIREMENT_SOURCE_PENDING,
@@ -407,7 +439,11 @@ export function apply(ctx: Context, config: Config): void {
   const effective = ConfigSchema(config)
 
   const store = new WorkspaceStore()
-  const operations = createWorkspaceOperations(ctx, store)
+  const baseOperations = createWorkspaceOperations(ctx, store)
+  // A live run orchestrator is a subagent-origin Session, never a bound main
+  // Session; its Workspace check resolves through the grant root registered
+  // at delegation time. Every other Agent keeps the normal main binding.
+  const operations = withOrchestratorWorkspaceBinding(baseOperations)
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
@@ -506,4 +542,12 @@ export function apply(ctx: Context, config: Config): void {
     activity: runActivity,
   })
   registerRunRecoveryTools(ctx, runRecoveryOperations)
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    orchestratorScopes.release(String(agent.id))
+    return undefined
+  }, { global: true })
+  ctx.effect(() => () => {
+    for (const scope of orchestratorScopes.list()) orchestratorScopes.release(scope.sessionId)
+  }, 'superagent: orchestrator scopes')
 }

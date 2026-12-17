@@ -36,8 +36,11 @@ import {
   deriveTaskStage,
   isWorkerReportEntry,
   latestWorkerReportEntry,
+  orchestratorFailureNeedYouRow,
 } from './task-stage.js'
 import type { TaskStage } from './task-stage.js'
+import { readOrchestratorFailures } from './orchestrator.js'
+import type { OrchestratorFailureRecord } from './orchestrator.js'
 import type {
   ExecutionEntry,
   ExecutionState,
@@ -725,6 +728,43 @@ function buildTaskView(
   }
 }
 
+/**
+ * Build the synthetic `need-you` Task view for one open orchestrator failure.
+ * It is derived state, never a ticket: the id comes from the orchestrator
+ * failure prefix and no ticket file is written. The row is `person` with the
+ * `blocked` wait reason so the existing need-you query and tool output show
+ * "re-authorize or retry" without adding a parallel table.
+ */
+function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
+  const row = orchestratorFailureNeedYouRow({
+    feature: record.feature,
+    kind: record.kind,
+    message: record.message,
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'orchestrator',
+    title: row.title,
+    file: '',
+    execution: 'failed',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['blocked'],
+  }
+}
+
 async function loadTickets(root: string, feature: string): Promise<LoadedTicket[]> {
   const issuesDirectory = join(root, '.scratch', feature, 'issues')
   let entries
@@ -950,6 +990,13 @@ export function createTaskOperations(
           for (const task of await viewsFor(root, feature, tickets)) {
             if (task.stage === 'person') tasks.push(task)
           }
+        }
+        try {
+          for (const failure of await readOrchestratorFailures(root)) {
+            tasks.push(orchestratorFailureView(failure))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: reading orchestrator failure state failed: %o', error)
         }
         return { workspace: root, tasks }
       })

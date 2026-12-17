@@ -1,0 +1,588 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import {
+  callTool,
+  createWorkbenchWorkspace,
+  runGit,
+} from './helpers/workspace-fixture.mjs'
+import {
+  deferred,
+  emitText,
+  emitToolCall,
+  runPlan,
+  scriptedWorker,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const TASK_TOOL = 'superagent_task'
+const WORKER_TOOL = 'superagent_worker'
+const RUN_TOOL = 'superagent_run'
+const CONTEXT_TOOL = 'superagent_context'
+const PACKET_TOOL = 'superagent_task_packet'
+const REVIEW_TOOL = 'superagent_review'
+const RECOVER_TOOL = 'superagent_recover'
+const INIT_TOOL = 'superagent_init'
+const BRIEF_TOOL = 'superagent_context_brief'
+
+let host
+let ctx
+let LlmAdapter
+let orchestratorModule
+let grantModule
+let runModule
+const handles = []
+const disposers = []
+let adapterCounter = 0
+
+before(async () => {
+  host = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  ctx = host.ctx
+  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  ;({ LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  ))
+  orchestratorModule = await import(pathToFileURL(join(host.workspace, 'lib', 'orchestrator.js')).href)
+  grantModule = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
+  runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
+})
+
+after(async () => {
+  for (const dispose of disposers.reverse()) {
+    try {
+      dispose()
+    } catch {
+      // The Host may already have disposed the registration.
+    }
+  }
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd, provider, model = 'fake-model') {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider, model },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function pathExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+async function createBoundWorkspaceWithRepos(label, slots = ['repo-a'], provider = 'harness-fake') {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  const repos = slots.map((slot, index) => ({
+    slot,
+    main: join(base, `${slot}-main`),
+    branch: `feature/${label}-${index}`,
+  }))
+  await createWorkbenchWorkspace(workspace, {
+    title: `${label} workbench`,
+    repos,
+  })
+  const agent = await newAgent(`${label}-main`, base, provider)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { base, workspace: await realpath(workspace), repos, agent }
+}
+
+async function writeTicket(workspace, feature, fileName, content = ticketBody('01', 'Build widget')) {
+  const directory = join(workspace, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  const path = join(directory, fileName)
+  await writeFile(path, content, 'utf8')
+  return path
+}
+
+function nextProvider(label) {
+  adapterCounter += 1
+  return `orchestrator-${label}-${adapterCounter}`
+}
+
+function messageText(options) {
+  return (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+}
+
+function registerAdapter(provider, director) {
+  const mainCalls = []
+  const orchestratorCalls = []
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream(options) {
+      if (options.purpose === 'session-title') {
+        // The Host's auxiliary title call is not a Session task turn.
+        yield* emitText('title')
+        return
+      }
+      const toolNames = (options.tools ?? []).map(tool => tool.name)
+      if (toolNames.includes('structured_output')) {
+        yield* director.worker(options)
+        return
+      }
+      const text = messageText(options)
+      if (text.includes('Superagent Run Orchestrator')) {
+        orchestratorCalls.push(options)
+        yield* director.orchestrator(options)
+        return
+      }
+      mainCalls.push(options)
+      yield* director.main(options)
+    }
+  }
+  const dispose = ctx.llm.registerAdapter([provider], new ScriptedAdapter())
+  disposers.push(dispose)
+  return { mainCalls, orchestratorCalls }
+}
+
+async function followupUser(agent, text, skillName = 'workspace-run') {
+  agent.followup({
+    id: `user-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+  const events = agent.session.snapshotEvents()
+  assert.ok(
+    events.some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'skill-invocation'
+      && event.data.source?.name === skillName),
+    `the real Host injected the ${skillName} skill instructions for the user message`,
+  )
+}
+
+async function chatUser(agent, text) {
+  const before = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').length
+  agent.followup({
+    id: `user-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+  const after = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message')
+  assert.ok(after.length > before, 'the main Session produced another assistant message')
+}
+
+async function waitUntil(predicate, label, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+function errorCode(result) {
+  return result.result.error?.info?.code
+    ?? /\[([a-z-]+)\]\s*$/u.exec(result.text)?.[1]
+}
+
+test('delegate returns immediately with the orchestrator and grant identity; the main Session keeps chatting while the orchestrator runs the same loop and integrates', async () => {
+  const provider = nextProvider('lifecycle')
+  // The Worker's gate keeps the run in flight while the main Session chats.
+  const workerGate = deferred()
+  const gatedWorker = scriptedWorker({ 'demo/01': { gates: [workerGate.promise] } })
+  let orchestratorStep = 0
+  const director = {
+    worker: gatedWorker,
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      if (orchestratorStep === 0) {
+        orchestratorStep = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      yield* emitText('orchestrator finished')
+    },
+  }
+  const { mainCalls, orchestratorCalls } = registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-e2e', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const requirement = join(workspace, 'repo-a')
+
+  await followupUser(agent, '/workspace-run')
+  assert.equal(mainCalls.length, 1)
+
+  const plan = [runPlan('demo', '01')]
+  const delegateStarted = Date.now()
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan,
+  })
+  const delegateElapsed = Date.now() - delegateStarted
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  assert.equal(value.action, 'delegate')
+  assert.equal(value.status, 'delegated')
+  assert.equal(value.workspace, workspace)
+  assert.equal(value.feature, 'demo')
+  assert.equal(value.authorizedBy, String(agent.id))
+  assert.ok(value.orchestrator, 'the delegate result names the orchestrator Session')
+  assert.notEqual(value.orchestrator, String(agent.id), 'the orchestrator is a separate Session')
+  assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.grantId))
+  assert.ok(value.grantId, 'the delegate result names the grant')
+  assert.ok(delegateElapsed < 3000, `delegate returns before the run finishes (${delegateElapsed}ms)`)
+
+  const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
+  assert.equal(grant?.orchestrator, value.orchestrator, 'the grant is bound to the orchestrator Session')
+  assert.equal(grant?.authorizedBy, String(agent.id))
+
+  // Every plugin tool plus the read-only tools is reachable through the same
+  // Host adapter except that the worker is gated: the run cannot be finished.
+  await waitUntil(() => orchestratorStep === 1, 'the orchestrator to call superagent_run')
+  const ticketDuringRun = await readFile(ticketPath, 'utf8')
+  assert.equal(ticketDuringRun.includes('**Execution:** done'), false)
+
+  // The main Session is free: it can hold another human conversation while the
+  // orchestrator's run is still waiting on its gated Worker.
+  await chatUser(agent, 'what is the orchestrator doing?')
+  assert.ok(mainCalls.length >= 2, 'the main Session answered while the run was still in flight')
+  assert.equal(
+    agent.session.snapshotEvents()
+      .some(event => event.type === 'assistant/message'
+        && JSON.stringify(event.data).includes('main acknowledged')),
+    true,
+    'the main Session kept chatting with the human',
+  )
+
+  workerGate.resolve()
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the orchestrator run to complete')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:done; 2:done$/m)
+  assert.equal(
+    await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'),
+    'task demo/01 repo-a\n',
+    'the orchestrator run integrated the Worker branch through the same loop',
+  )
+
+  const record = (await new runModule.WorkspaceRunStore().read())
+    .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(record?.grantId, value.grantId)
+  assert.equal(record?.mainSessionId, String(agent.id), 'the run still belongs to the authorizing main Session')
+  assert.equal(record?.owner, value.orchestrator, 'the run state records the orchestrator as owner')
+  assert.equal(record?.status, 'completed')
+  const revoked = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
+  assert.equal(revoked?.status, 'revoked', 'the terminal run revokes the orchestrator grant')
+
+  const orchestratorAgent = ctx.agents.get(value.orchestrator)
+  assert.ok(orchestratorAgent, 'the orchestrator Session exists')
+  assert.equal(orchestratorAgent.session.header.origin, 'subagent')
+  assert.equal(orchestratorAgent.session.header.parentSession, agent.id)
+  assert.equal(orchestratorAgent.session.header.delegationDepth, 1)
+  assert.equal(
+    orchestratorAgent.session.header.agentPreset,
+    agent.session.header.agentPreset,
+    'the orchestrator joins the main Session preset generation',
+  )
+  assert.equal(ctx.subagents.namesOf(orchestratorAgent).self, value.orchestratorName)
+  assert.equal(orchestratorCalls.length >= 1, true)
+  assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the main Session model route')
+  assert.equal(orchestratorCalls[0].model, 'fake-model')
+
+  // The orchestrator surfaced only scheduling authority: no definition or
+  // Context authority tools are visible to it.
+  const visible = ctx.tools.getAll(orchestratorAgent).map(tool => tool.name)
+  for (const allowed of ['read', 'glob', 'grep', RUN_TOOL, TASK_TOOL, PACKET_TOOL, WORKER_TOOL]) {
+    assert.ok(visible.includes(allowed), `orchestrator sees ${allowed}: ${visible.join(', ')}`)
+  }
+  for (const denied of [
+    'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill',
+    CONTEXT_TOOL, BRIEF_TOOL, REVIEW_TOOL, RECOVER_TOOL, INIT_TOOL, WORKSPACE_TOOL,
+  ]) {
+    assert.equal(visible.includes(denied), false, `orchestrator does not see ${denied}`)
+  }
+
+  // A successful run clears any orchestrator failure row for the feature.
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(
+    needYou.result.value.tasks.some(task => String(task.id).startsWith('orchestrator-failure:')),
+    false,
+    'a healthy completed run leaves no orchestrator-failure row',
+  )
+})
+
+test('a grant-bound orchestrator cannot create tickets, change acceptance or permissions, or claim Context authority', async () => {
+  const provider = nextProvider('whitelist')
+  const grants = []
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield* emitText('orchestrator waiting')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-whitelist', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await followupUser(agent, '/workspace-run')
+
+  const plan = [runPlan('demo', '01')]
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan,
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+  grants.push(value.grantId)
+  const orchestratorAgent = ctx.agents.get(value.orchestrator)
+  assert.ok(orchestratorAgent)
+
+  // Ticket creation is definition authority: refused with a stable error.
+  const ticketBefore = (await import('node:fs/promises')).readdir(join(workspace, '.scratch', 'demo', 'issues'))
+  const created = await callTool(ctx, orchestratorAgent, TASK_TOOL, {
+    action: 'report_bug',
+    feature: 'demo',
+    title: 'Orchestrator cannot create a ticket',
+    phenomenon: 'p',
+    reproduction: 'r',
+    expected: 'e',
+    actual: 'a',
+    regressionOf: 'none',
+  })
+  assert.equal(created.isError, true)
+  assert.equal(errorCode(created), 'ORCHESTRATOR_DEFINITION_FORBIDDEN')
+  assert.match(created.text, /definition authority|main Session/i)
+  assert.equal((await ticketBefore).length, 1, 'no ticket file was created')
+
+  // Confirmed Context authority is never available to the orchestrator.
+  const context = await callTool(ctx, orchestratorAgent, CONTEXT_TOOL, {
+    id: 'ctx-orch-escape',
+    date: '2026-12-17',
+    author: 'orchestrator',
+    origin: 'human-confirmed',
+    status: 'confirmed',
+    scope: [{ kind: 'repo', value: 'repo-a' }],
+    statement: 'An orchestrator cannot write Context authority.',
+  })
+  assert.equal(context.isError, true)
+  assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+  assert.match(context.text, /orchestrator whitelist|Context authority|main Session/i)
+
+  // Final review and the initialization/Workspace authority tools stay denied.
+  const review = await callTool(ctx, orchestratorAgent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(review.isError, true)
+  assert.equal(errorCode(review), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+  for (const [name, args] of [
+    [WORKSPACE_TOOL, { action: 'list' }],
+    [INIT_TOOL, { action: 'status' }],
+    [RECOVER_TOOL, { feature: 'demo' }],
+    [BRIEF_TOOL, {}],
+  ]) {
+    const denied = await callTool(ctx, orchestratorAgent, name, args)
+    assert.equal(denied.isError, true, `${name} is not in the orchestrator whitelist`)
+    assert.equal(errorCode(denied), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+  }
+
+  // The orchestrator cannot issue itself another grant.
+  const issue = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'issue', feature: 'demo' })
+  assert.equal(issue.isError, true)
+  assert.equal(errorCode(issue), 'ORCHESTRATOR_RUN_ACTION_FORBIDDEN')
+  assert.match(issue.text, /issue|authorize itself|main Session/i)
+
+  // A changed acceptance criterion in a delegated packet is refused.
+  const changed = await callTool(ctx, orchestratorAgent, WORKER_TOOL, {
+    ...plan[0],
+    feature: 'demo',
+    acceptance: ['The header renders the blue widget.', 'The test command passes.', 'A changed acceptance'],
+  })
+  assert.equal(changed.isError, true)
+  assert.equal(errorCode(changed), 'ORCHESTRATOR_DEFINITION_FORBIDDEN')
+  assert.match(changed.text, /acceptance|delegated plan|definition/i)
+
+  // Changing acceptance through a start plan is refused too.
+  const changedStart = await callTool(ctx, orchestratorAgent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: value.grantId,
+    plan: [{ ...plan[0], acceptance: ['A changed acceptance'] }],
+  })
+  assert.equal(changedStart.isError, true)
+  assert.equal(errorCode(changedStart), 'invalid-plan')
+  assert.match(changedStart.text, /cannot change|delegated|acceptance/i)
+
+  // The orchestrator still has read-only + scheduling authority.
+  const status = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  const listed = await callTool(ctx, orchestratorAgent, TASK_TOOL, { action: 'list', feature: 'demo' })
+  assert.equal(listed.isError, false, listed.text)
+  assert.equal(listed.result.value.tasks[0].id, 'demo/01')
+})
+
+test('an orchestrator model error becomes a need-you row asking to re-authorize or retry', async () => {
+  const provider = nextProvider('model-error')
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield {
+        type: 'finish',
+        reason: { kind: 'error', failure: { message: 'scripted model failure', code: 'SCRIPTED_FAILURE' } },
+      }
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-model-error', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await followupUser(agent, '/workspace-run')
+
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+
+  await waitUntil(async () => {
+    const rows = await orchestratorModule.readOrchestratorFailures(workspace)
+    return rows.some(row => row.feature === 'demo' && row.kind === 'model-error')
+  }, 'the orchestrator model-error failure record')
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const row = needYou.result.value.tasks.find(task => task.id === 'orchestrator-failure:demo')
+  assert.ok(row, 'need-you carries the derived orchestrator-failure row')
+  assert.equal(row.stage, 'person')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.match(row.title, /Orchestrator failed/i)
+  assert.match(row.title, /Re-authorize or retry/i)
+  assert.match(needYou.text, /orchestrator-failure:demo/)
+  assert.match(needYou.text, /Re-authorize or retry/i)
+
+  // No run started, so no ticket was moved and no Worker was dispatched.
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.equal(ticket, ticketBefore)
+  const record = (await new runModule.WorkspaceRunStore().read())
+    .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(record, undefined, 'a failed orchestrator never starts a run')
+  await waitUntil(async () => {
+    const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
+    return grant?.status === 'revoked'
+  }, 'the unused orchestrator grant to be revoked after the model error')
+  const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
+  assert.equal(grant?.revokedReason, 'orchestrator-failed')
+
+  // Because the unused grant was revoked, the human can re-authorize with a
+  // fresh explicit invocation and the main Session can delegate again.
+  await followupUser(agent, '/workspace-run')
+  const again = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(again.isError, false, again.text)
+  assert.ok(again.result.value.grantId)
+  assert.notEqual(again.result.value.grantId, value.grantId, 're-authorization issues a fresh grant')
+})
+
+test('a failed orchestrator Workspace check refuses the start and never begins the run', async () => {
+  const provider = nextProvider('workspace-check')
+  let orchestratorStep = 0
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      if (orchestratorStep === 0) {
+        orchestratorStep = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      yield* emitText('orchestrator saw the refusal')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-workspace-check', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await followupUser(agent, '/workspace-run')
+
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+
+  // Corrupt the grant's Workspace root after delegation: the orchestrator's
+  // check must fail and must not fall back to any other binding.
+  const grantStore = new grantModule.RunGrantStore()
+  await grantStore.run(async (state) => {
+    state.grants[value.grantId].workspace = join(workspace, 'not-a-workspace')
+  })
+
+  await waitUntil(async () => {
+    const rows = await orchestratorModule.readOrchestratorFailures(workspace)
+    return rows.some(row => row.feature === 'demo' && row.kind === 'run-start-failed')
+  }, 'the orchestrator Workspace-check failure row')
+  const rows = await orchestratorModule.readOrchestratorFailures(workspace)
+  const failure = rows.find(row => row.feature === 'demo')
+  assert.match(failure?.message ?? '', /Workspace/i)
+  assert.match(failure?.message ?? '', /not started/i)
+
+  const record = (await new runModule.WorkspaceRunStore().read())
+    .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(record, undefined, 'a failed Workspace check never starts the run')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.equal(ticket, ticketBefore)
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.ok(
+    needYou.result.value.tasks.some(task => task.id === 'orchestrator-failure:demo'),
+    'the failed Workspace check surfaces as the orchestrator-failure need-you row',
+  )
+})
