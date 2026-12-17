@@ -147,14 +147,14 @@
 - 非 `done` Report 后最多自动重派一次，且只在主控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
 - 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复。
 - 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 git push、不合并主干。
-- run 与 recovery 共享 per-Workspace 活动租约：live run 期间 recovery 与重叠 start 被拒绝。
+- run 与 recovery 共享 per-Workspace 活动租约，持久记录在 run state 的 `leases[<workspace root>]`（`{ id, kind: run | recovery, holder, acquiredAt, heartbeatAt, heartbeatCount }`，沿用同一串行读改写 + 临时文件 rename）：租约有效 = 持有者 Session 在 `ctx.agents` 中仍活跃 **且** `heartbeatAt` 未超过 `run.heartbeatTimeoutMs`。live run 期间 recovery 与重叠 start 被拒绝；持有者已不在（重启/会话释放）或心跳超时的旧租约可被回收，`warnings` 写明原因（旧 holder / 旧心跳时间 / 超时值 / holder 是否 live）。进程内 Map 仍做同实例互斥，但不再单独决定租约有效性。
 
 ### 编排者会话与 run grant
 
 - 主控的 `superagent_run` action `delegate`（`feature` + `plan`）签发一张持久 run grant 并派生一个编排者子 Agent 会话后立即返回（`orchestrator` Session id、`orchestratorName`、`grantId`、`authorizedBy`）；主控的 turn 随即空闲，可继续与人对话。`issue` + 主控自己 `start` 的同步路径仍保留；`start` + 绑定编排者的 grantId 是编排者路径。
 - grant 记录 `{ id, workspace, feature, authorizedBy, orchestrator, issuedAt, expiresAt, status, invocationSeq?, startedAt?, startedBy?, revokedAt? }`，保存在 `$DSH_HOME/data/dsh-superagent-workbench/run-grants.json`（串行读改写 + 临时文件 rename）。同一 feature 同时只允许一张有效 grant；未启动 24 小时过期只阻挡尚未启动的 run；run 进终态在 finalize 时作废；`issue`/`delegate` 消费主会话日志里最近一条显式 `/workspace-run` / `/workspace-implement-spec` 调用。
 - 编排者由官方 `spawn` subagent 创建（`name`、`childId` = grant.orchestrator、`parent` = 主控、`cwd` = grant 根路径、`delivery: caller`），`origin: subagent`、delegation depth 1；一次 run 一个、与 grant 一一对应，run 结束（激活结果落定）后释放编排者角色。命名 `orchestrator-<feature-slug>-<grantId 前 8 位>`；preset 继承主控当前 preset（不传 `agentPreset`）；模型路由继承主控当前模型（不传 `agentOptions`）；初始 prompt 声明 `Superagent Run Orchestrator` 并给出 grantId 与唯一动作 `superagent_run action start`，不把 plan 交给模型改写。
-- 编排者调用的是同一个 `superagent_run` Host 循环（同一份 `createWorkspaceRunOperations`）。`delegate` 把主控的 Task Packet plan 克隆后存入 `OrchestratorScope`；编排者 `start` 省略 plan 时使用它，传入不同 plan 抛出 `invalid-plan`（不能改 goal / acceptance / nonGoals / permissions / repos / facts / readOnly / 写边界）。run state 的 `mainSessionId` 是 `authorizedBy` 的主控会话，并新增 `owner` 记录编排者 Session。
+- 编排者调用的是同一个 `superagent_run` Host 循环（同一份 `createWorkspaceRunOperations`）。`delegate` 把主控的 Task Packet plan 克隆后存入 `OrchestratorScope`；编排者 `start` 省略 plan 时使用它，传入不同 plan 抛出 `invalid-plan`（不能改 goal / acceptance / nonGoals / permissions / repos / facts / readOnly / 写边界）。run state 的 `mainSessionId` 是 `authorizedBy` 的主控会话，`owner` 记录编排者 Session（主控自己 `start` 的 run 记为发起主控会话）。run 记录还带 `heartbeatAt` / `heartbeatCount`：run 循环按 `run.heartbeatIntervalMs` 用 `store.run` 串行写 run state，并同时刷新 Workspace 租约心跳；run 进入终态后停止心跳并释放租约。
 - 编排者权限是角色白名单（`worker-policy` 按正式 Session id 判定，Worker 的策略不变）：`superagent_run`（`start`/`status`）、`superagent_task`（`list`/`need_you`/`readiness`/`set_execution`/`append_report`/`create_worktree`/`cleanup_worktree`/`integrate`）、`superagent_task_packet`、`superagent_worker` 与只读 `read`/`glob`/`grep`。`superagent_worker`/`superagent_task_packet` 的参数必须与主控委派的 plan 完全一致，否则被 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝；`issue` 被 `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` 拒绝；白名单之外的 `superagent_context`、`superagent_review`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief` 与非白名单工具被 `ORCHESTRATOR_TOOL_NOT_ALLOWED` 拒绝（均有可读 reason）。Worker 与辅助审阅者仍拒绝全部 `superagent_*` 插件工具。
 - 编排者不是主控绑定：`withOrchestratorWorkspaceBinding` 让 Workspace 操作在 `requireBoundMain` 时用 `OrchestratorScope.workspace`（即 grant 的 `workspace` 根路径）返回绑定结果。`start` 的编排者路径还需通过 grant 根校验：grant 存在且 `orchestrator` 等于调用 Session、`workspace` 仍是已注册的 Superagent Workspace 且 `mainSessionId === authorizedBy`、布局检查 `valid`；失败抛 `workspace-changed`/grant 错误，且在租约、run state、任何派发之前，绝不启动 run。
 - 编排者深度：主控（depth 0）→ 编排者（depth 1）→ Worker（depth 2），因此 `subagent.maxDepth` 必须 ≥ 2。`delegate` 在签发 grant 前检查 `ctx.subagents.resolveMaxDepth()`，不足时落 `launch-failed` need-you 行并抛 `subagent-depth-insufficient`（带当前值与至少 2 的可读提示）；`start` 前再以实际 `delegationDepthOf(agent)` 校验一次。不静默失败，也不擅自提高 Host 设置。
@@ -165,8 +165,10 @@
 `superagent_recover` 处理 Host 重启或插件重载：
 
 - 扫描本 Workspace/feature 的 `running` 任务及其 Worker Session 引用；缺失的进程状态绝不当作成功。
+- 先取得（或回收）Workspace recovery 租约；`leases` 中 holder 已不活跃（例如重启后的编排者会话）或心跳超时的陈旧租约被回收，原因进入 `warnings`；租约仍有效时以 `workspace-busy` 拒绝。
 - 读取 Worker Session 的最终结构化 Report：有效则按 Report 规则追加并映射执行状态（`done` → `review`）；无效或缺失则记为 `failed`。
 - 幂等：重复进入不会重复追加 Report、清理、合并或启动 Worker；已 `done` 的任务跳过。
+- 只结算：不重建编排者会话（不调用 `subagents.startActivation`）、不重新派工、不签发新 grant；run record 的 `owner` 保留原值，状态置为 `stopped`（`stopReason: host-restart-recovery`），并释放回收到的租约。
 - 不改变 triage `Status`、不回滚已集成的 merge、不删除未提交内容；保留工作树/分支，并把需要人跟进的条件写进结果与 Context record。
 
 ### 整体 review 与收尾
@@ -230,7 +232,7 @@
 
 插件遵守 Host 的深度与容量策略，不会自行提高。深度不足时 `superagent_run action delegate` 返回稳定、可读的 `subagent-depth-insufficient`（含当前 `subagent.maxDepth` 值与至少 2 的要求），并落一条 `launch-failed` 的 need-you 行；不签发 grant、不启动任何子会话。Worker 若还要派生辅助 subagent 同样需要这个 ≥ 2 的设置。
 
-`worker.maxConcurrent`（默认 3，正整数）、`git.timeoutMs`（默认 120000，最低 5000）、`git.concurrency`（默认 4，上限 32）由插件 Config 校验，非法配置在加载时失败。500 token brief、10 分钟提问等待、最多一次自动重规划是固定约束，不暴露为配置。
+`worker.maxConcurrent`（默认 3，正整数）、`git.timeoutMs`（默认 120000，最低 5000）、`git.concurrency`（默认 4，上限 32）、`run.heartbeatIntervalMs`（默认 10000，最低 100）、`run.heartbeatTimeoutMs`（默认 30000，最低 200，必须大于心跳间隔）由插件 Config 校验，非法配置在加载时失败。500 token brief、10 分钟提问等待、最多一次自动重规划是固定约束，不暴露为配置。
 
 ## 已知限制
 
@@ -239,7 +241,7 @@
 - Task Packet 在 run 与 Worker 派发两处各校验一次。
 - 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由主控自己 review。
 - 预 PR 的 review 文件不自动迁移到 PR 目录，由人在建 PR 后迁移。
-- run/recovery 的活动租约是进程内状态，不跨多个 Host 进程；单机单进程使用是安全的。
+- 活动租约的持有者活跃判定用本 Host 的 `ctx.agents` 注册表；跨进程同时运行两个 Host 不在本插件的并发模型内（持久租约与心跳会记录 stale 原因，但不提供跨进程的分布式锁）。
 - 集成只做本地 merge；PR、git 推送与主干合并始终由人决定。
 - 需求 Grill 在全局 `grilling` / `domain-modeling` 任一不可用时，缺失部分使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
 - 需求 Grill 的提问卡片依赖当前 Session 中可用的 DSH `ask_user_question` 工具；不可用时会回退到原有文字提问协议，不另建问题 UI。
