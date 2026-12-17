@@ -355,6 +355,26 @@ export type {
   TaskIntegrationResult,
 } from './task-integration-operations.js'
 export {
+  INTEGRATION_QUEUE_TERMINAL_STATUSES,
+  IntegrationQueue,
+  IntegrationQueueStore,
+  integrationQueueStatePath,
+  isIntegrationQueueTerminal,
+} from './integration-queue.js'
+export type {
+  IntegrationQueueFailure,
+  IntegrationQueueRequest,
+  IntegrationQueueRequestKind,
+  IntegrationQueueResult,
+  IntegrationQueueRunner,
+  IntegrationQueueRunnerOutcome,
+  IntegrationQueueState,
+  IntegrationQueueStatus,
+  IntegrationQueueSubmitInput,
+  IntegrationQueueSubmitResult,
+  IntegrationQueueWorkspace,
+} from './integration-queue.js'
+export {
   checkTaskRepoGates,
   isPathInScope,
   mergeTaskBranch,
