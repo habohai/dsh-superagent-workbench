@@ -13,6 +13,7 @@ const toSpec = readSkillBody('assets/skills/workspace-to-spec.md')
 const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
 const implementSpec = readSkillBody('assets/skills/workspace-implement-spec.md')
 const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
+const workspaceBatch = readSkillBody('assets/skills/workspace-batch.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -146,4 +147,22 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
     assert.match(text, /Blocked by/, `${path} names the ticket dependency field`)
     assert.match(text, /vertical|垂直/, `${path} requires vertical slicing`)
   }
+})
+
+test('workspace-batch authorizes one batch and opens only its pending items', () => {
+  assert.match(workspaceBatch, /Portfolio Controller Session/)
+  assert.match(workspaceBatch, /batch_authorize/)
+  assert.match(workspaceBatch, /allReady/)
+  assert.match(workspaceBatch, /"all ready"/)
+  assert.match(workspaceBatch, /batch_open/)
+  assert.match(workspaceBatch, /batch_status/)
+  assert.match(workspaceBatch, /batch_revoke/)
+  assert.match(workspaceBatch, /batches\.json/)
+  assert.match(workspaceBatch, /24 hour/)
+  assert.match(workspaceBatch, /revoked/)
+  assert.match(workspaceBatch, /expired/)
+  assert.match(workspaceBatch, /never cross/)
+  assert.match(workspaceBatch, /authorizedBy/)
+  assert.match(workspaceBatch, /Host restart/i)
+  assert.match(workspaceBatch, /never creates or edits tickets/)
 })

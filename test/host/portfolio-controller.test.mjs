@@ -113,6 +113,23 @@ async function writeSpec(workspace, feature) {
   await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
 }
 
+async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
+  agent.followup({
+    id: `workspace-batch-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+  const events = agent.session.snapshotEvents()
+  assert.ok(
+    events.some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'skill-invocation'
+      && event.data.source?.name === 'workspace-batch'),
+    'the real Host injected the workspace-batch skill instructions for the user message',
+  )
+}
+
 async function ensureController() {
   if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
   const anchorBase = await freshDir('controller-anchor')
@@ -287,10 +304,19 @@ test('the controller reads across Workspaces without a cwd binding and delegates
   assert.equal(noRoot.isError, false, 'status without a workspace aggregates every Workspace')
   assert.ok(noRoot.result.value.runs.some(row => row.workspace === second.workspace))
 
-  // The controller delegates one ticket in the other Workspace.
+  // A human /workspace-batch command authorizes the item; the controller then
+  // delegates that one authorized item in the other Workspace.
+  await invokeWorkspaceBatch(controller)
+  const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace: second.workspace, feature: 'demo' }],
+  })
+  assert.equal(authorized.isError, false, authorized.text)
+  const batchId = authorized.result.value.batch.id
   orchestratorStep = 0
   const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
     action: 'delegate',
+    batchId,
     workspace: second.workspace,
     feature: 'demo',
     plan: [runPlan('demo', '01')],

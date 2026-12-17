@@ -313,7 +313,13 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(record?.mainSessionId, String(agent.id), 'the run still belongs to the authorizing main Session')
   assert.equal(record?.owner, value.orchestrator, 'the run state records the orchestrator as owner')
   assert.equal(record?.status, 'completed')
-  const revoked = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
+  // The run record is written just before finalize revokes the grant; wait
+  // for that second write instead of racing it.
+  let revoked
+  await waitUntil(async () => {
+    revoked = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
+    return revoked?.status === 'revoked'
+  }, 'the terminal run to revoke the orchestrator grant')
   assert.equal(revoked?.status, 'revoked', 'the terminal run revokes the orchestrator grant')
 
   assert.equal(orchestratorAgent.session.header.origin, 'subagent')
