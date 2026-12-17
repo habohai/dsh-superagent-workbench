@@ -73,6 +73,7 @@ const PORTFOLIO_BATCH_ITEM_SCHEMA = {
     orchestratorName: { type: 'string' },
     startedAt: { type: 'string' },
     finishedAt: { type: 'string' },
+    reviewPassedAt: { type: 'string' },
     result: { type: 'string' },
     stopReason: { type: 'string' },
     reason: { type: 'string' },
@@ -92,7 +93,30 @@ const PORTFOLIO_BATCH_SCHEMA = {
     invocationSeq: { type: 'number', required: true },
     allReady: { type: 'boolean', required: true },
     revokedAt: { type: 'string' },
+    endedAt: { type: 'string' },
     items: { type: 'array', required: true, items: PORTFOLIO_BATCH_ITEM_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_PASSED_ROW_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    itemId: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    reviewer: { type: 'string', required: true },
+    recordedAt: { type: 'string', required: true },
+  },
+} as const
+
+const PORTFOLIO_NEXT_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    itemId: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
   },
 } as const
 
@@ -107,6 +131,10 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     runs: { type: 'array', items: PORTFOLIO_RUN_ROW_SCHEMA },
     batches: { type: 'array', items: PORTFOLIO_BATCH_SCHEMA },
     batch: PORTFOLIO_BATCH_SCHEMA,
+    newlyPassed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
+    passed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
+    next: PORTFOLIO_NEXT_ITEM_SCHEMA,
+    ended: { type: 'boolean' },
     warnings: { type: 'array', items: { type: 'string' } },
     workspace: { type: 'string' },
     feature: { type: 'string' },
@@ -140,6 +168,7 @@ export function registerPortfolioControllerTools(
       + 'Action "batch_status" reads all batches (or one by batchId), sweeps unstarted items past their deadline to expired, and folds terminal run results. '
       + 'Action "batch_open" opens pending items of one authorized batch by batchId with their Task Packet plans: each item gets its own run grant (authorizedBy = this Session) and Run Orchestrator, and an item outside the batch is refused. '
       + 'Action "batch_revoke" is called after a human /workspace-batch revoke and revokes only still-pending items; started runs continue. '
+      + 'Action "batch_advance" is called after an orchestration report says a feature passed its overall review: it records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Open the next item with batch_open and its Task Packet plan; a repeated advance never opens an item twice. '
       + 'Action "delegate" schedules one (workspace, feature): the Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
       + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace main Session and over-privileged calls are refused. '
       + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
@@ -156,9 +185,10 @@ export function registerPortfolioControllerTools(
           'batch_status',
           'batch_open',
           'batch_revoke',
+          'batch_advance',
         ],
         required: true,
-        description: 'Read Workspaces, aggregate need_you, read run status, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect and revoke a batch of (workspace, feature) items.',
+        description: 'Read Workspaces, aggregate need_you, read run status, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.',
       },
       workspace: {
         type: 'string',
@@ -309,6 +339,21 @@ export function registerPortfolioControllerTools(
           action: 'batch_revoke',
           message: result.message,
           batch: result.batch,
+        }
+      }
+      if (args.action === 'batch_advance') {
+        const batchId = typeof args.batchId === 'string' ? args.batchId.trim() : ''
+        if (batchId === '') throw new Error('batchId is required for batch_advance.')
+        const result = await operations.advanceBatch({ agent, batchId, signal: exec.signal })
+        return {
+          action: 'batch_advance',
+          message: result.message,
+          batch: result.batch,
+          newlyPassed: result.newlyPassed,
+          passed: result.passed,
+          ...(result.next === undefined ? {} : { next: result.next }),
+          ended: result.ended,
+          warnings: result.warnings,
         }
       }
       if (args.action === 'delegate') {

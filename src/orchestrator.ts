@@ -50,7 +50,30 @@ export const ORCHESTRATOR_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
 export const ORCHESTRATOR_TOOL_ALLOWLIST = [
   ...ORCHESTRATOR_READ_ONLY_TOOLS,
   ...ORCHESTRATOR_PLUGIN_TOOLS,
+  'send_message',
 ] as const
+
+/**
+ * The three states a run orchestrator reports to the Session that authorized
+ * it. The report is a state notification, not a new authorization.
+ */
+export const ORCHESTRATOR_REPORT_STATES = ['completed', 'need-human', 'failed'] as const
+
+/** One of the three states a run orchestrator reports. */
+export type OrchestratorReportState = (typeof ORCHESTRATOR_REPORT_STATES)[number]
+
+/** The marker and state that open an orchestrator report message. */
+export const ORCHESTRATOR_REPORT_PREFIX = 'SUPERAGENT_REPORT'
+
+/**
+ * Render the first line of one orchestrator report. The controller reads the
+ * state from this line; the rest is free-form detail.
+ * @param state - completed, need-human or failed.
+ * @returns the `SUPERAGENT_REPORT <state>` line.
+ */
+export function orchestratorReportLine(state: OrchestratorReportState): string {
+  return `${ORCHESTRATOR_REPORT_PREFIX} ${state}`
+}
 
 /** `superagent_task` actions that keep scheduling authority but not definition authority. */
 const ORCHESTRATOR_TASK_ACTIONS = new Set([
@@ -173,7 +196,10 @@ export function orchestratorPrompt(input: {
   grantId: string
   workspace: string
   taskCount: number
+  /** Address of the authorizing Session in the subagent tree; `lead` by default. */
+  reportTo?: string
 }): string {
+  const reportTo = input.reportTo ?? 'lead'
   return [
     `# ${ORCHESTRATOR_PROMPT_MARKER}`,
     '',
@@ -187,7 +213,7 @@ export function orchestratorPrompt(input: {
     'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
     '',
     'You have scheduling authority plus this feature\'s overall review. You may call superagent_run, superagent_task,',
-    'superagent_task_packet, superagent_worker, superagent_review and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
+    'superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
     'those belong to the main Session.',
     '',
     'When the start call returns and every Task is done and integrated, perform the single overall review: call',
@@ -195,7 +221,18 @@ export function orchestratorPrompt(input: {
     '"auxiliary" for the official read-only auxiliary reviewer. You cannot pass findingTasks to record and cannot',
     'call close_issues; report findings and closeable external issues to the main Session or the human instead.',
     '',
-    'After the review is recorded, report the result and stop. Do not start another run without the main Session.',
+    '',
+    `Report to the Session that authorized you — the root of your subagent tree, address ${JSON.stringify(reportTo)} —`,
+    `with the same-tree send_message tool: {"agent": ${JSON.stringify(reportTo)}, "message": "..."}.`,
+    'Send the report yourself as soon as one of these three states is reached; do not wait to be asked:',
+    `- "${orchestratorReportLine('completed')}" — every Task is done and integrated and the overall review verdict is pass. Name the review file and say the feature passed review.`,
+    `- "${orchestratorReportLine('need-human')}" — a Task or a decision now waits for a person (a person-stage ticket, a blocked or needs-decision Report, or an unanswered question). Name the ticket and what it waits for. Other features keep running: do not stop or wait for them.`,
+    `- "${orchestratorReportLine('failed')}" — the run stopped or failed and a person must re-authorize or retry. Name the stop reason and Task when there is one.`,
+    'Put that state line first, followed by the workspace, feature, grant id and a one-line detail.',
+    'A report is a state notification only: never ask for wider acceptance criteria, permissions or Context authority.',
+    'A duplicate report is harmless: the controller treats the same state for the same feature as a no-op.',
+    '',
+    'After the report is sent, stop and wait. Do not start another run and do not call superagent_portfolio.',
   ].join('\n')
 }
 
@@ -273,7 +310,7 @@ export function orchestratorToolDenial(
   if (!(ORCHESTRATOR_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
-        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and read-only tools). '
+        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools). '
         + 'A run orchestrator has scheduling and review authority only; defining tickets, acceptance, Context '
         + 'authority and permission boundaries belongs to the main Session.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },

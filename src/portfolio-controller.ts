@@ -32,12 +32,15 @@ import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
 import { WORKSPACE_BATCH_SKILL_NAME } from './skills.js'
 import { readOrchestratorFailures } from './orchestrator.js'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
+import type { FinalReviewRecord } from './final-review.js'
 import { workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunStore } from './workspace-run.js'
 import {
   BatchAuthorizationError,
   BatchStore,
   createBatchRecord,
+  endFinishedBatches,
   findBatchItem,
   revokeUnstartedBatchItems,
   sweepExpiredBatchItems,
@@ -82,6 +85,7 @@ export const PORTFOLIO_CONTROLLER_ACTIONS = [
   'batch_status',
   'batch_open',
   'batch_revoke',
+  'batch_advance',
 ] as const
 
 /**
@@ -102,6 +106,7 @@ export function portfolioControllerPrompt(): string {
     '- action "batch_authorize": after the human explicitly invokes /workspace-batch in this Session, authorize the (workspace, feature) pairs they listed (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
+    '- action "batch_advance": call after an orchestration report says a feature passed its overall review. It records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Then open the next item with batch_open and its Task Packet plan so the batch continues; if none remains, tell the human the batch ended.',
     '- action "batch_revoke": after the human explicitly invokes /workspace-batch revoke in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
     '- action "delegate": schedule one pending item of an authorized batch by naming the explicit Workspace root, the feature, the batch id (batchId) and its Task Packet plan. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it; a feature that no authorized batch names is refused.',
     '',
@@ -111,6 +116,13 @@ export function portfolioControllerPrompt(): string {
     '',
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
+    '',
+    'Run Orchestrators report to you with the same-tree send_message tool, which wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
+    '- "completed": the feature finished and its overall review verdict is pass. Confirm with batch_status / batch_advance, report the pass to the human, then continue the batch with the next pending ready item (batch_open with its Task Packet plan). If no next item remains, report that the batch ended and stop.',
+    '- "need-human": a feature waits for a person. Keep every other item running — do not stop, revoke or wait for them. Read the ticket with need_you (aggregated across Workspaces; pass workspace to narrow) and surface that need_you item to the human, naming the Workspace, feature, ticket and what it waits for.',
+    '- "failed": a run stopped or failed. Report the failure and its stop reason to the human; the other items keep running.',
+    '',
+    'Repeated reports and repeated advances are idempotent: call batch_status (or batch_advance) before acting, never report the same pass twice, and never open an item that is not pending. batch_open skips non-pending items and the Host refuses an item outside the batch.',
   ].join('\n')
 }
 
@@ -153,7 +165,7 @@ export function portfolioControllerToolDenial(
     return {
       reason: `Portfolio Controller Sessions may only call superagent_portfolio actions `
         + '"workspaces", "need_you", "status", "delegate", "batch_authorize", "batch_status", '
-        + '"batch_open" and "batch_revoke"; action '
+        + '"batch_open", "batch_revoke" and "batch_advance"; action '
         + `${JSON.stringify(action)} is not allowed. The controller schedules only and never defines tickets, `
         + 'acceptance criteria, Context authority or permission boundaries.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN' },
@@ -447,6 +459,37 @@ export interface PortfolioControllerBatchesResult {
   message: string
 }
 
+/** One batch item whose feature passed its overall review. */
+export interface PortfolioControllerReviewPassedRow {
+  itemId: string
+  workspace: string
+  feature: string
+  reviewer: string
+  recordedAt: string
+}
+
+/** The next pending item of a batch that the controller can open. */
+export interface PortfolioControllerNextItem {
+  itemId: string
+  workspace: string
+  feature: string
+}
+
+/** Result of recording review passes and reading the next item of a batch. */
+export interface PortfolioControllerAdvanceResult {
+  batch: BatchRecord
+  /** Passes newly recorded by this call; empty for a duplicate report. */
+  newlyPassed: PortfolioControllerReviewPassedRow[]
+  /** Every item of this batch whose overall review pass is recorded. */
+  passed: PortfolioControllerReviewPassedRow[]
+  /** Next pending item to open, when one remains. */
+  next?: PortfolioControllerNextItem
+  /** True once the batch has no pending or started item left. */
+  ended: boolean
+  warnings: string[]
+  message: string
+}
+
 /** Operations the controller Session and the panel entry share. */
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
@@ -482,6 +525,16 @@ export interface PortfolioControllerOperations {
     batchId?: string
     signal?: AbortSignal
   }): Promise<PortfolioControllerBatchesResult>
+  /**
+   * Record the overall-review pass of a completed batch item once (a repeated
+   * report is a no-op) and read the next pending item — or the ended batch.
+   * It never opens an item itself: the controller opens it with batch_open.
+   */
+  advanceBatch(input: {
+    agent: Agent
+    batchId: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerAdvanceResult>
   /** Open the pending items of one authorized batch with their Task Packet plans. */
   openBatch(input: {
     agent: Agent
@@ -603,10 +656,12 @@ function batchStatusCounts(batch: BatchRecord): string {
 }
 
 function batchSummary(batch: BatchRecord): string {
-  return `Batch ${batch.id}: ${batch.items.length} item(s) (${batchStatusCounts(batch)}).`
+  return `Batch ${batch.id}${batch.endedAt === undefined ? '' : ` (ended ${batch.endedAt})`}: `
+    + `${batch.items.length} item(s) (${batchStatusCounts(batch)}).`
     + batch.items.map(item => `\n- ${item.workspace} ${item.feature}: ${item.status}`
       + `${item.grantId === undefined ? '' : ` grant ${item.grantId}`}`
-      + `${item.result === undefined ? '' : ` (${item.result})`}`).join('')
+      + `${item.result === undefined ? '' : ` (${item.result})`}`
+      + `${item.reviewPassedAt === undefined ? '' : ` review pass ${item.reviewPassedAt}`}`).join('')
 }
 
 function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspaceRow {
@@ -633,6 +688,8 @@ export function createPortfolioControllerOperations(
     store?: PortfolioControllerStore
     batches?: BatchStore
     runStore?: WorkspaceRunStore
+    /** Plugin-owned overall review state read to confirm a review pass. */
+    reviews?: FinalReviewStore
   },
 ): PortfolioControllerOperations {
   const { workspace, tasks, runs } = deps
@@ -771,6 +828,7 @@ export function createPortfolioControllerOperations(
     await batches.run(async (state) => {
       sweepExpiredBatchItems(state, now)
       await reconcileBatchState(state)
+      endFinishedBatches(state, now)
     })
   }
 
@@ -909,6 +967,80 @@ export function createPortfolioControllerOperations(
     } catch (recordError) {
       ctx.logger.warn('superagent: recording a failed batch item failed: %o', recordError)
     }
+  }
+
+  /**
+   * Mark completed batch items whose latest overall review is a fresh pass.
+   * A pass is fresh only when the review covers exactly the feature's current
+   * Tasks (no Task was added after the review). The marker is written once: a
+   * duplicate report or advance never reports the same pass again.
+   */
+  async function markReviewPasses(
+    batch: BatchRecord,
+    agent: Agent,
+    now: string,
+    signal: AbortSignal | undefined,
+  ): Promise<{
+    newlyPassed: PortfolioControllerReviewPassedRow[]
+    passed: PortfolioControllerReviewPassedRow[]
+  }> {
+    if (deps.reviews === undefined) return { newlyPassed: [], passed: [] }
+    let reviews: Awaited<ReturnType<FinalReviewStore['read']>>
+    try {
+      reviews = await deps.reviews.read()
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the overall review state for batch advance failed: %o', error)
+      return { newlyPassed: [], passed: [] }
+    }
+    const newlyPassed: PortfolioControllerReviewPassedRow[] = []
+    const passed: PortfolioControllerReviewPassedRow[] = []
+    for (const item of batch.items) {
+      const review: FinalReviewRecord | undefined = reviews.reviews[finalReviewStateKey(item.workspace, item.feature)]
+      if (item.reviewPassedAt !== undefined) {
+        if (review !== undefined) {
+          passed.push({
+            itemId: item.id,
+            workspace: item.workspace,
+            feature: item.feature,
+            reviewer: review.reviewer,
+            recordedAt: review.recordedAt,
+          })
+        }
+        continue
+      }
+      if (item.status !== 'completed') continue
+      if (review === undefined || review.verdict !== 'pass') continue
+      let taskIds: string[]
+      try {
+        const listed = await tasks.list({
+          agent,
+          feature: item.feature,
+          workspace: item.workspace,
+          ...signalOption(signal),
+        })
+        taskIds = listed.tasks.map(task => task.id).sort()
+      } catch (error) {
+        ctx.logger.warn(
+          `superagent: reading Tasks of ${item.workspace} ${item.feature} for batch advance failed: %o`,
+          error,
+        )
+        continue
+      }
+      const reviewed = [...review.reviewedTaskIds].sort()
+      if (reviewed.length !== taskIds.length || reviewed.some((id, index) => id !== taskIds[index])) continue
+      item.reviewPassedAt = now
+      batch.updatedAt = now
+      const row: PortfolioControllerReviewPassedRow = {
+        itemId: item.id,
+        workspace: item.workspace,
+        feature: item.feature,
+        reviewer: review.reviewer,
+        recordedAt: review.recordedAt,
+      }
+      newlyPassed.push(row)
+      passed.push(row)
+    }
+    return { newlyPassed, passed }
   }
 
   return {
@@ -1214,6 +1346,67 @@ export function createPortfolioControllerOperations(
         message: list.length === 0
           ? 'No batch is recorded.'
           : list.map(batch => batchSummary(batch)).join('\n'),
+      }
+    },
+
+    async advanceBatch(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const batchId = typeof input.batchId === 'string' ? input.batchId.trim() : ''
+      if (batchId === '') {
+        throw new BatchAuthorizationError('invalid-request', 'batchId is required for batch_advance.')
+      }
+      await settleBatchState()
+      const warnings: string[] = []
+      if (deps.reviews === undefined) {
+        warnings.push('The overall review state is unavailable: no review pass can be recorded.')
+      }
+      const now = new Date().toISOString()
+      const outcome = await batches.run(async (state) => {
+        const batch = state.batches[batchId]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(batchId)} does not exist.`,
+            { batchId },
+          )
+        }
+        const { newlyPassed, passed } = await markReviewPasses(batch, input.agent, now, input.signal)
+        endFinishedBatches(state)
+        const nextItem = batch.items.find(item => item.status === 'pending')
+        return { batch, newlyPassed, passed, nextItem }
+      })
+      const next: PortfolioControllerNextItem | undefined = outcome.nextItem === undefined
+        ? undefined
+        : {
+          itemId: outcome.nextItem.id,
+          workspace: outcome.nextItem.workspace,
+          feature: outcome.nextItem.feature,
+        }
+      const ended = outcome.batch.endedAt !== undefined
+      const lines: string[] = []
+      if (outcome.newlyPassed.length > 0) {
+        lines.push(`Overall review passed for ${outcome.newlyPassed
+          .map(row => `${row.workspace} ${row.feature}`).join(', ')}. Report this pass to the human.`)
+      } else {
+        lines.push('No newly passed overall review to report (a repeated report or advance changes nothing).')
+      }
+      if (next !== undefined) {
+        lines.push(`Next pending ready item of batch ${batchId}: ${next.workspace} ${next.feature} (item ${next.itemId}). `
+          + 'Open it with batch_open and its Task Packet plan to continue the batch.')
+      } else if (ended) {
+        lines.push(`Batch ${batchId} ended: no pending item remains.`)
+      } else {
+        lines.push(`Batch ${batchId} has no pending item to advance to.`)
+      }
+      return {
+        batch: outcome.batch,
+        newlyPassed: outcome.newlyPassed,
+        passed: outcome.passed,
+        ...(next === undefined ? {} : { next }),
+        ended,
+        warnings,
+        message: lines.join(' '),
       }
     },
 
