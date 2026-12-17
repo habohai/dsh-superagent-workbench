@@ -27,7 +27,18 @@ import type {
   FinalReviewVerdict,
   FinalReviewerKind,
 } from './final-review.js'
+import {
+  createExternalIssueCloseOperations,
+  listCloseableExternalIssues,
+} from './external-issue-operations.js'
+import type {
+  ExternalIssueCloseOperations,
+  ExternalIssueCloseOutcome,
+  ExternalIssueCloseSelection,
+} from './external-issue-operations.js'
 import type { GitRunner } from './git-runner.js'
+import type { TrackerPlatform } from './issue-tracker.js'
+import { isBugKind } from './task-tickets.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -131,6 +142,24 @@ export interface FinalReviewTaskSummary {
   integrated: boolean
 }
 
+/** One still-unrepaired bug ticket listed in the closeout. */
+export interface FinalReviewUnrepairedBug {
+  id: string
+  title: string
+  /** Original Task the regression points at, when the ticket records one. */
+  regressionOf?: string
+}
+
+/** One external issue attached to a locally fixed bug ticket. */
+export interface FinalReviewCloseableIssue {
+  /** Feature-qualified local ticket id the issue is attached to. */
+  task: string
+  platform: TrackerPlatform
+  ownerRepo: string
+  number: string
+  url: string
+}
+
 /** Human-readable closeout at run end. */
 export interface FinalReviewCloseout {
   message: string
@@ -139,6 +168,10 @@ export interface FinalReviewCloseout {
   preservedWorktrees: string[]
   preservedBranches: string[]
   nextActions: string[]
+  /** Bug tickets of this feature that are not fixed yet; listed once, not nagged per ticket. */
+  unrepairedBugs: FinalReviewUnrepairedBug[]
+  /** External issues whose local bug ticket is done; closing needs explicit human authorization. */
+  closeableExternalIssues: FinalReviewCloseableIssue[]
 }
 
 /** Read-only status/closeout result. */
@@ -174,11 +207,33 @@ export interface FinalReviewAuxiliaryResult extends FinalReviewRecordResult {
   reviewerSessionId?: string
 }
 
+/** Input for the explicitly authorized external issue close. */
+export interface FinalReviewCloseIssuesInput {
+  agent: Agent
+  feature: string
+  /** Only these issues, selected by the human from the closeout, are closed. */
+  issues?: readonly ExternalIssueCloseSelection[]
+  /** True only when the human explicitly approved the whole closeable batch. */
+  closeAllCloseable?: boolean
+  signal?: AbortSignal
+}
+
+/** Result of the explicitly authorized external issue close plus the refreshed closeout. */
+export interface FinalReviewCloseIssuesResult extends FinalReviewStatusResult {
+  authorized: boolean
+  changed: boolean
+  externalClose: {
+    outcomes: ExternalIssueCloseOutcome[]
+    message: string
+  }
+}
+
 /** Operations exposed through the review tool and reusable by the run loop. */
 export interface FinalReviewOperations {
   status(input: FinalReviewStatusInput): Promise<FinalReviewStatusResult>
   record(input: FinalReviewRecordInput): Promise<FinalReviewRecordResult>
   auxiliary(input: FinalReviewAuxiliaryInput): Promise<FinalReviewAuxiliaryResult>
+  closeIssues(input: FinalReviewCloseIssuesInput): Promise<FinalReviewCloseIssuesResult>
 }
 
 /** Structured result the read-only auxiliary reviewer returns. */
@@ -706,6 +761,21 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   const readiness = taskReadiness(tasks)
   const completed = tasks.filter(task => task.execution === 'done')
     .map(task => ({ id: task.id, title: task.title, file: task.file }))
+  const unrepairedBugs: FinalReviewUnrepairedBug[] = tasks
+    .filter(task => isBugKind(task.kind) && task.execution !== 'done')
+    .map(task => ({
+      id: task.id,
+      title: task.title,
+      ...(task.regressionOf === undefined ? {} : { regressionOf: task.regressionOf }),
+    }))
+  const closeableExternalIssues: FinalReviewCloseableIssue[] = listCloseableExternalIssues(tasks)
+    .map(issue => ({
+      task: issue.task,
+      platform: issue.platform,
+      ownerRepo: issue.ownerRepo,
+      number: issue.number,
+      url: issue.url,
+    }))
   const taskIds = tasks.map(task => task.id).sort()
   const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, taskIds)
   const preservedWorktrees = await listPreservedWorktrees(root, feature)
@@ -762,6 +832,15 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   if (preservedWorktrees.length > 0 || preservedBranches.length > 0) {
     nextActions.push('Decide whether to keep or manually clean the preserved worktrees and task branches.')
   }
+  if (unrepairedBugs.length > 0) {
+    nextActions.push('Decide whether to fix the unrepaired bug tickets listed above.')
+  }
+  if (closeableExternalIssues.length > 0) {
+    nextActions.push(
+      'The closeable external issues stay open until you explicitly authorize closing them with superagent_review close_issues '
+        + '(selected issues, or the whole closeable batch).',
+    )
+  }
   nextActions.push('Final PR/merge remains the human\'s decision; the plugin did not open a PR, push, or merge a trunk branch.')
 
   const lines = [
@@ -772,6 +851,18 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
       : `Unresolved (${unresolved.length}):\n${unresolved.map(item => `- ${item}`).join('\n')}`,
     `Preserved worktrees: ${preservedWorktrees.length === 0 ? 'none' : preservedWorktrees.join(', ')}.`,
     `Preserved branches: ${preservedBranches.length === 0 ? 'none' : preservedBranches.join(', ')}.`,
+    ...(unrepairedBugs.length === 0 ? [] : [
+      'Unrepaired bug tickets:',
+      ...unrepairedBugs.map(bug => (
+        `- ${bug.id} — ${bug.title} (Regression of ${bug.regressionOf ?? 'not recorded'})`
+      )),
+    ]),
+    ...(closeableExternalIssues.length === 0 ? [] : [
+      'Closeable external issues (closing requires explicit human authorization; nothing was closed):',
+      ...closeableExternalIssues.map(issue => (
+        `- ${issue.task} — ${issue.platform}:${issue.ownerRepo}#${issue.number} ${issue.url}`
+      )),
+    ]),
     `Next actions:\n${nextActions.map(action => `- ${action}`).join('\n')}`,
     'Final PR/merge remains the human\'s decision; no PR was created, nothing was pushed, and no trunk branch was merged.',
   ]
@@ -782,6 +873,8 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
     preservedWorktrees,
     preservedBranches,
     nextActions,
+    unrepairedBugs,
+    closeableExternalIssues,
   }
 }
 
@@ -826,11 +919,15 @@ export function createFinalReviewOperations(
     policies: WorkerPolicyRegistry
     store?: FinalReviewStore
     runStore?: WorkspaceRunStore
+    /** Explicitly authorized external issue close; defaults to the shared close client. */
+    externalIssues?: Pick<ExternalIssueCloseOperations, 'close'>
   },
 ): FinalReviewOperations {
   const { workspace, tasks, git, policies } = deps
   const store = deps.store ?? new FinalReviewStore()
   const runStore = deps.runStore ?? new WorkspaceRunStore()
+  const externalIssues = deps.externalIssues
+    ?? createExternalIssueCloseOperations(ctx, { workspace, tasks })
   const queues = new Map<string, Promise<void>>()
 
   function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
@@ -1239,6 +1336,37 @@ export function createFinalReviewOperations(
           outcome: recorded.alreadyRecorded ? 'already-recorded' as const : 'recorded' as const,
           reviewerSessionId,
           message: `Auxiliary reviewer ${reviewer} completed the overall review.\n\n${recorded.message}`,
+        }
+      })
+    },
+
+    async closeIssues(input) {
+      const feature = normalizeFeature(input.feature)
+      return await locked(input, async (root) => {
+        const closed = await externalIssues.close({
+          agent: input.agent,
+          feature,
+          ...(input.issues === undefined ? {} : { issues: input.issues }),
+          ...(input.closeAllCloseable === undefined ? {} : { closeAllCloseable: input.closeAllCloseable }),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const listed = await tasks.list({
+          agent: input.agent,
+          feature,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const state = await store.read()
+        const review = state.reviews[finalReviewStateKey(root, feature)]
+        const status = await statusFor(root, feature, listed.tasks, review, input.signal)
+        return {
+          ...status,
+          authorized: closed.authorized,
+          changed: closed.changed,
+          externalClose: {
+            outcomes: closed.outcomes,
+            message: closed.message,
+          },
+          message: `${closed.message}\n\n${status.closeout.message}`,
         }
       })
     },

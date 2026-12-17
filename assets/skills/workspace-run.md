@@ -66,8 +66,18 @@ same one-shot human authorization.
    Task is done unless the Host integrated and recorded it as done.
 6. Close out the run. Call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
-   closeout to the human: completed Tasks, unresolved items, preserved
-   worktrees/branches, and the next actions that need a human. If every Task is
+   closeout to the human: completed Tasks, unresolved items, unrepaired bug
+   tickets (ticket id, title, and `Regression of` target), external issues
+   attached to locally fixed bug tickets that are closeable, preserved
+   worktrees/branches, and the next actions that need a human. Do not repeat the
+   bug list ticket by ticket. Closing an external issue always needs explicit
+   human authorization: call `superagent_review` with
+   `{"action": "close_issues", "feature": "<feature>",
+   "closeIssues": [{"task": "<feature>/<NN>", "platform": "...",
+   "ownerRepo": "...", "number": "..."}]}` for the issues the human selected, or
+   with `"closeAllCloseable": true` only after the human explicitly approves the
+   whole closeable batch. Without that authorization nothing external changes,
+   and never close an issue attached to an unfinished bug ticket. If every Task is
    done and integrated, perform the single overall code review exactly once:
    either review the Task set yourself and call `superagent_review` with
    `{"action": "record", "feature": "<feature>", "verdict": "pass" | "findings",

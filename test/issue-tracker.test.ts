@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  apiCloseFailureMessage,
   apiFailureMessage,
   apiReadFailureMessage,
+  issueCloseRequest,
   issueReadRequest,
   issueRequest,
   parseIssueResponse,
@@ -206,6 +208,53 @@ test('read failures name the permission and redact the credential', () => {
   assert.equal(forbidden.includes('gitee-secret'), false)
 
   const missing = apiReadFailureMessage('gitee', 404, location, '42', '')
+  assert.match(missing, /not found/i)
+  assert.match(missing, /acme\/widgets#42/)
+})
+
+test('builds close requests for all three platforms with the token only in the header', () => {
+  const gitee = trackerIssueLocation('gitee', 'gitee.com', 'acme/widgets')
+  const giteeClose = issueCloseRequest(gitee, 'gitee-secret', '42')
+  assert.equal(giteeClose.method, 'PATCH')
+  assert.equal(giteeClose.url, 'https://gitee.com/api/v5/repos/acme/widgets/issues/42')
+  assert.equal(giteeClose.headers.Authorization, 'token gitee-secret')
+  assert.equal(giteeClose.url.includes('gitee-secret'), false)
+  assert.deepEqual(JSON.parse(giteeClose.body), { state: 'closed' })
+
+  const github = trackerIssueLocation('github', 'github.com', 'acme/widgets')
+  const githubClose = issueCloseRequest(github, 'gh-secret', '9')
+  assert.equal(githubClose.method, 'PATCH')
+  assert.equal(githubClose.url, 'https://api.github.com/repos/acme/widgets/issues/9')
+  assert.equal(githubClose.headers.Authorization, 'Bearer gh-secret')
+  assert.deepEqual(JSON.parse(githubClose.body), { state: 'closed' })
+
+  const gitlab = trackerIssueLocation('gitlab', 'gitlab.com', 'group/sub/repo')
+  const gitlabClose = issueCloseRequest(gitlab, 'gl-secret', '7')
+  assert.equal(gitlabClose.method, 'PUT')
+  assert.equal(
+    gitlabClose.url,
+    'https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/issues/7',
+  )
+  assert.equal(gitlabClose.headers['PRIVATE-TOKEN'], 'gl-secret')
+  assert.deepEqual(JSON.parse(gitlabClose.body), { state_event: 'close' })
+})
+
+test('close failures name the permission and state that nothing was closed', () => {
+  const location = trackerIssueLocation('gitee', 'gitee.com', 'acme/widgets')
+  const forbidden = apiCloseFailureMessage(
+    'gitee',
+    403,
+    location,
+    '42',
+    '{"message":"forbidden gitee-secret"}',
+    'gitee-secret',
+  )
+  assert.match(forbidden, /issue-write permission/i)
+  assert.match(forbidden, /GITEE_TOKEN/)
+  assert.match(forbidden, /The external issue was not closed/)
+  assert.equal(forbidden.includes('gitee-secret'), false)
+
+  const missing = apiCloseFailureMessage('gitee', 404, location, '42', '')
   assert.match(missing, /not found/i)
   assert.match(missing, /acme\/widgets#42/)
 })

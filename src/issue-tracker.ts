@@ -365,6 +365,39 @@ export function issueReadRequest(
   }
 }
 
+/**
+ * Build the close request for one issue.
+ *
+ * This is the only state-changing request the plugin builds for an existing
+ * external issue, and it is sent only after explicit human authorization.
+ * The token is placed only in the request header.
+ * @param location - issue endpoint.
+ * @param token - platform token, placed only in the request header.
+ * @param number - issue number (`iid` for GitLab).
+ * @returns the transport request that closes the issue.
+ */
+export function issueCloseRequest(
+  location: TrackerIssueLocation,
+  token: string,
+  number: string,
+): IssueTrackerWriteRequest {
+  const collection = location.platform === 'gitlab' ? 'projects' : 'repos'
+  const project = location.platform === 'gitlab'
+    ? encodeURIComponent(location.ownerRepo)
+    : encodeOwnerRepoPath(location.ownerRepo)
+  const headers = trackerAuthHeaders(location.platform, token)
+  headers['Content-Type'] = 'application/json'
+  const payload = location.platform === 'gitlab'
+    ? { state_event: 'close' }
+    : { state: 'closed' }
+  return {
+    method: location.platform === 'gitlab' ? 'PUT' : 'PATCH',
+    url: `${location.apiBase}/${collection}/${project}/issues/${encodeURIComponent(number)}`,
+    headers,
+    body: JSON.stringify(payload),
+  }
+}
+
 function positiveInteger(value: unknown): string | undefined {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
   if (typeof value === 'string' && /^\d+$/u.test(value) && Number(value) > 0) return String(Number(value))
@@ -528,6 +561,59 @@ export function apiReadFailureMessage(
       break
     default:
       reason = `${label} returned HTTP ${status} while reading ${target}. ${nothingWritten}`
+  }
+  const detail = truncate(redact(responseDetail(bodyText), token), 240)
+  return detail === '' ? reason : `${reason} ${label} said: ${detail}`
+}
+
+/**
+ * Turn a failed issue close into a message that names the missing credential or
+ * permission and states that the external issue was not closed. The token and
+ * any response echo of it are redacted.
+ * @param platform - tracker that answered.
+ * @param status - HTTP status.
+ * @param location - issue endpoint.
+ * @param number - issue number that was to be closed.
+ * @param bodyText - raw response body.
+ * @param token - credential used for the request, redacted from the message.
+ * @returns a single-line, human-readable failure reason.
+ */
+export function apiCloseFailureMessage(
+  platform: TrackerPlatform,
+  status: number,
+  location: TrackerIssueLocation,
+  number: string,
+  bodyText: string,
+  token?: string,
+): string {
+  const label = TRACKER_LABELS[platform]
+  const refs = trackerCredentialRefs(platform).join(', ')
+  const target = `${location.ownerRepo}#${number}`
+  const nothingChanged = 'The external issue was not closed.'
+  let reason: string
+  switch (status) {
+    case 401:
+      reason = `${label} rejected the credential while closing ${target} (HTTP 401). `
+        + `Set ${refs} in the DSH credentials store or environment, or sign in again with `
+        + `${trackerCliHint(platform)}. ${nothingChanged}`
+      break
+    case 403:
+      reason = `${label} refused to close issue ${target} (HTTP 403). `
+        + `The credential lacks issue-write permission for ${location.ownerRepo}; grant write access to `
+        + `${refs} or the ${trackerCliHint(platform)} login. ${nothingChanged}`
+      break
+    case 404:
+      reason = `${label} reported issue ${target} as not found (HTTP 404). `
+        + `Check the issue URL/number and that the credential can read ${location.ownerRepo}. ${nothingChanged}`
+      break
+    case 410:
+      reason = `${label} reports issue ${target} as deleted (HTTP 410). ${nothingChanged}`
+      break
+    case 429:
+      reason = `${label} rate-limited the close of ${target} (HTTP 429). Retry later. ${nothingChanged}`
+      break
+    default:
+      reason = `${label} returned HTTP ${status} while closing ${target}. ${nothingChanged}`
   }
   const detail = truncate(redact(responseDetail(bodyText), token), 240)
   return detail === '' ? reason : `${reason} ${label} said: ${detail}`
