@@ -99,6 +99,41 @@ export class TaskIntegrationError extends Error {
   }
 }
 
+/**
+ * Turn a `failed` integration queue request back into the error the caller
+ * would have seen before the request was queued.
+ */
+export function integrationQueueFailure(request: IntegrationQueueRequest): Error {
+  const failure = request.result?.failure
+  const message = failure?.message ?? request.result?.message
+    ?? `The integration queue request ${request.id} failed without a readable reason.`
+  if (failure?.name === 'TaskIntegrationError') {
+    return new TaskIntegrationError(
+      (failure.code ?? 'invalid-request') as TaskIntegrationErrorCode,
+      message,
+      failure.details ?? {},
+    )
+  }
+  const error = new Error(message) as Error & { code?: string }
+  if (failure?.name !== undefined && failure.name !== '') error.name = failure.name
+  if (failure?.code !== undefined) error.code = failure.code
+  return error
+}
+
+/**
+ * Read the operation payload of a terminal integration queue request.
+ * A `failed` request throws the recorded error; a blocked request returns its
+ * payload unchanged so the caller can inspect the operation outcome.
+ */
+export function integrationQueuePayload<T>(request: IntegrationQueueRequest): T {
+  if (request.status === 'failed') throw integrationQueueFailure(request)
+  const payload = request.result?.payload as T | undefined
+  if (payload === undefined) {
+    throw new Error(`The integration queue request ${request.id} finished without a result payload.`)
+  }
+  return payload
+}
+
 /** Input for integrating one reviewed Task. */
 export interface TaskIntegrationInput {
   agent: Agent
@@ -196,6 +231,26 @@ export interface TaskIntegrationOperations {
    * (create task worktree -> integration merge -> post-integration verification).
    */
   createWorktree(input: TaskWorktreeCreateInput): Promise<TaskWorktreeResult>
+  /**
+   * Submit one integration request without waiting for the Host consumer.
+   * The returned request may already be terminal (a duplicate submission can
+   * join an existing completed integration). The run loop persists its id and
+   * resumes when the terminal request is observed.
+   */
+  enqueueIntegrate(input: TaskIntegrationInput): Promise<IntegrationQueueRequest>
+  /** Submit one verification request without waiting for the Host consumer. */
+  enqueueVerify(input: TaskVerificationInput): Promise<IntegrationQueueRequest>
+  /** Submit one task-worktree request without waiting for the Host consumer. */
+  enqueueCreateWorktree(input: TaskWorktreeCreateInput): Promise<IntegrationQueueRequest>
+  /** Read the current state of one integration queue request by id. */
+  queueRequest(id: string): Promise<IntegrationQueueRequest | undefined>
+  /** Wait until one queue request reaches a terminal status (the Host consumer keeps draining). */
+  waitQueueRequest(id: string, signal?: AbortSignal): Promise<IntegrationQueueRequest>
+  /**
+   * Observe requests reaching a terminal status. The run Host wake-up uses
+   * this to send a message to the Session that submitted the request.
+   */
+  onQueueTerminal(listener: (request: IntegrationQueueRequest) => void): () => void
 }
 
 /** Whether the latest execution entry is a post-integration verification failure. */
@@ -1292,34 +1347,7 @@ export function createTaskIntegrationOperations(
     queuePrincipals.clear()
   }, 'superagent: integration queue')
 
-  /** Turn a `failed` queue request back into the error the caller would have seen. */
-  function queueFailure(request: IntegrationQueueRequest): Error {
-    const failure = request.result?.failure
-    const message = failure?.message ?? request.result?.message
-      ?? `The integration queue request ${request.id} failed without a readable reason.`
-    if (failure?.name === 'TaskIntegrationError') {
-      return new TaskIntegrationError(
-        (failure.code ?? 'invalid-request') as TaskIntegrationErrorCode,
-        message,
-        failure.details ?? {},
-      )
-    }
-    const error = new Error(message) as Error & { code?: string }
-    if (failure?.name !== undefined && failure.name !== '') error.name = failure.name
-    if (failure?.code !== undefined) error.code = failure.code
-    return error
-  }
-
-  function finishedPayload<T>(request: IntegrationQueueRequest): T {
-    if (request.status === 'failed') throw queueFailure(request)
-    const payload = request.result?.payload as T | undefined
-    if (payload === undefined) {
-      throw new Error(`The integration queue request ${request.id} finished without a result payload.`)
-    }
-    return payload
-  }
-
-  async function submitAndWait(input: {
+  async function submitIntegration(input: {
     kind: IntegrationQueueRequestKind
     workspace: string
     feature: string
@@ -1327,7 +1355,6 @@ export function createTaskIntegrationOperations(
     submitter: string
     repos?: string[]
     closeout?: boolean
-    signal?: AbortSignal
   }): Promise<IntegrationQueueRequest> {
     const { request } = await queue.submit({
       kind: input.kind,
@@ -1338,69 +1365,100 @@ export function createTaskIntegrationOperations(
       ...(input.repos === undefined ? {} : { repos: input.repos }),
       ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
     })
-    return await queue.wait(request.id, input.signal === undefined ? {} : { signal: input.signal })
+    return request
   }
 
   function submitterOf(agent: Agent): string {
     return String(agent.session?.header?.id ?? agent.id)
   }
 
+  async function enqueueIntegrate(input: TaskIntegrationInput): Promise<IntegrationQueueRequest> {
+    const read = await tasks.read({
+      agent: input.agent,
+      feature: input.feature,
+      task: input.task,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    return await submitIntegration({
+      kind: 'integrate',
+      workspace: read.workspace,
+      feature: read.feature,
+      task: read.task.id,
+      submitter: submitterOf(input.agent),
+    })
+  }
+
+  async function enqueueVerify(input: TaskVerificationInput): Promise<IntegrationQueueRequest> {
+    const read = await tasks.read({
+      agent: input.agent,
+      feature: input.feature,
+      task: input.task,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    return await submitIntegration({
+      kind: 'verify',
+      workspace: read.workspace,
+      feature: read.feature,
+      task: read.task.id,
+      submitter: submitterOf(input.agent),
+      ...(input.repos === undefined ? {} : { repos: input.repos }),
+      ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
+    })
+  }
+
+  async function enqueueCreateWorktree(input: TaskWorktreeCreateInput): Promise<IntegrationQueueRequest> {
+    const read = await tasks.read({
+      agent: input.agent,
+      feature: input.feature,
+      task: input.task,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    return await submitIntegration({
+      kind: 'worktree',
+      workspace: read.workspace,
+      feature: read.feature,
+      task: read.task.id,
+      submitter: submitterOf(input.agent),
+      repos: input.repos,
+    })
+  }
+
+  async function waitRequest(
+    request: IntegrationQueueRequest,
+    signal: AbortSignal | undefined,
+  ): Promise<IntegrationQueueRequest> {
+    return await queue.wait(request.id, signal === undefined ? {} : { signal })
+  }
+
   return {
     async integrate(input) {
-      const read = await tasks.read({
-        agent: input.agent,
-        feature: input.feature,
-        task: input.task,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-      const finished = await submitAndWait({
-        kind: 'integrate',
-        workspace: read.workspace,
-        feature: read.feature,
-        task: read.task.id,
-        submitter: submitterOf(input.agent),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-      return finishedPayload<TaskIntegrationResult>(finished)
+      const request = await enqueueIntegrate(input)
+      const finished = await waitRequest(request, input.signal)
+      return integrationQueuePayload<TaskIntegrationResult>(finished)
     },
 
     async verify(input) {
-      const read = await tasks.read({
-        agent: input.agent,
-        feature: input.feature,
-        task: input.task,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-      const finished = await submitAndWait({
-        kind: 'verify',
-        workspace: read.workspace,
-        feature: read.feature,
-        task: read.task.id,
-        submitter: submitterOf(input.agent),
-        ...(input.repos === undefined ? {} : { repos: input.repos }),
-        ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-      return finishedPayload<TaskVerificationResult>(finished)
+      const request = await enqueueVerify(input)
+      const finished = await waitRequest(request, input.signal)
+      return integrationQueuePayload<TaskVerificationResult>(finished)
     },
 
     async createWorktree(input) {
-      const read = await tasks.read({
-        agent: input.agent,
-        feature: input.feature,
-        task: input.task,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-      const finished = await submitAndWait({
-        kind: 'worktree',
-        workspace: read.workspace,
-        feature: read.feature,
-        task: read.task.id,
-        submitter: submitterOf(input.agent),
-        repos: input.repos,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-      return finishedPayload<TaskWorktreeResult>(finished)
+      const request = await enqueueCreateWorktree(input)
+      const finished = await waitRequest(request, input.signal)
+      return integrationQueuePayload<TaskWorktreeResult>(finished)
+    },
+    enqueueIntegrate,
+    enqueueVerify,
+    enqueueCreateWorktree,
+    async queueRequest(id) {
+      return await queue.get(id)
+    },
+    async waitQueueRequest(id, signal) {
+      return await queue.wait(id, signal === undefined ? {} : { signal })
+    },
+    onQueueTerminal(listener) {
+      return queue.onTerminal(listener)
     },
   }
 }

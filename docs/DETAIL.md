@@ -130,7 +130,9 @@
 ### 集成与清理
 
 - **Workspace 串行集成队列**（`src/integration-queue.ts`）：每个 Workspace 根路径一条持久队列，状态在 `$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`（`{ version: 1, workspaces: { <workspace root>: { requests: [...] } } }`，每个 Workspace 的 `requests` 按提交顺序 FIFO）。每个请求记录 `id`、`kind`（`worktree` | `integrate` | `verify`）、`workspace`、`feature`、`task`、`submitter`（提交它的 Session id）、`status`（`queued` | `running` | `done` | `blocked` | `failed`）、`attempts`、`result`、适用时的 `repos` / `closeout`，以及 `createdAt` / `updatedAt` / `startedAt` / `finishedAt`。写入沿用串行读改写 + 临时文件 + rename（与 run/grant store 相同），并发提交不丢更新。
-- 入队范围 = 建 task worktree → 集成 merge → 集成后验证三段：`superagent_task` 的 `create_worktree` / `integrate` 与 run loop 的 worktree 创建、集成（内含集成后验证）、验证重跑与 closeout 都提交队列请求并（本版）等待结果。相同的 `(kind, feature, task, repos, closeout)` 请求在 `queued` / `running` 时再次提交会加入现有请求；已完成的 `integrate` 结果再次提交直接返回同一结果（不会二次 merge）；`blocked` / `failed` 的请求不被复用，重试会新建请求。
+- 入队范围 = 建 task worktree → 集成 merge → 集成后验证三段：`superagent_task` 的 `create_worktree` / `integrate` 与 run loop 的 worktree 创建、集成（内含集成后验证）、验证重跑与 closeout 都提交队列请求。run loop 提交后不等待：它继续调度其它就绪 Task；当没有 in-flight Worker、只剩队列请求时，run 记录 `status: "waiting-integration"`（`runs.json` 持久化，`progress.pending` 记录待处理的 request id），释放 Workspace 活动租约并返回，grant 保持 `started`。相同的 `(kind, feature, task, repos, closeout)` 请求在 `queued` / `running` 时再次提交会加入现有请求；已完成的 `integrate` 结果再次提交直接返回同一结果（不会二次 merge）；`blocked` / `failed` 的请求不被复用，重试会新建请求。
+- 异步唤醒：队列请求进入终态后，Host 按请求的 `submitter` 找到 `waiting-integration` 的 run，给该编排者 Session 发消息（`subagents.sendMessage`，从主控所在的 subagent 树发出，已结束 turn 的编排者会被冷恢复）；消息带上 grantId，编排者据此再调 `superagent_run action start`（同一 grant）继续。`waiting-integration` 期间 grant 不作废，只有 run 到达 `completed` / `stopped` 才在 finalize 时 `revokeRunGrant`。run 记录持久化 `plan` 与 `progress`（累计 summary、attempts、launched、pending 请求、closeout 等），恢复后沿用同一 plan 继续；挂起时 OrchestratorScope 保留，Host 重启后从 run 记录与 grant 重建。
+- 幂等：应用结果前先从 `progress.pending` 移除已终态的 request，再记录票面/Context/结果；同一段挂起只发一次唤醒（`progress.wokenRequestIds`）；重复唤醒或重复 `superagent_run start` 只继续同一状态机，不再次提交同 key 请求、不重复 merge（队列复用已完成的 `integrate` 结果）也不重复派 Worker（`launched` 与票执行状态）。主控自己 `start` 的直连路径不唤醒别的会话：它在挂起处等待队列结果（同样写入 `waiting-integration`），再在当前调用里继续。
 - Host 后台消费者每 Workspace 一个、一次只认领并执行一个请求：`queued -> running` 时 `attempts + 1`，执行完写 `result` 与终态。它不创建也不占用模型 Session：用内部 Workspace 解析 principal（不经主控/编排者绑定）调用同一套 Task / worktree / 集成操作。同一队列内请求严格 FIFO 串行，因此不会并发 merge。
 - 重启可接：插件加载（`queue.start()`）时把上次遗留的 `running` 请求重置为 `queued`（`attempts` 保留，下一次认领再加 1）并继续消化 `queued`；终态请求留在队列文件里。
 - 失败隔离：请求抛出异常记为 `failed`，`result.failure` 写可读的 `name` / `code` / `message` / `details`；`integrate` 返回 `blocked` 的请求记为 `blocked`。消费者写完终态继续下一条请求。`integrate` / `verify` 的 `failed` 请求会还原成原来的错误抛出；`blocked` 的 `TaskIntegrationResult` 原样返回，其票面 `## Executions`（`reference: integration:<task>`）写明可读失败原因并保留现场。`dirty-task-worktree` / `no-new-commits` 等合并前闸门仍按原语义让票停在 `review`。
@@ -156,7 +158,7 @@
 
 - `workspace-run`（以及薄别名 `workspace-implement-spec`）是仅人类可调用的 skill（model-invocable=false）；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature，多 feature 必须先选定。
 - 主会话提交计划后由 Host 确定性调度：按票号顺序找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个活动 Worker。
-- 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树（入 Workspace 串行集成队列并等待）→ 生成并校验 Task Packet → 启动 Worker → 收 Report → 主控验收/集成（入同一队列并等待）→ 更新票和 Context record → 下一个。
+- 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树（入 Workspace 串行集成队列）→ 生成并校验 Task Packet → 启动 Worker → 收 Report → 主控验收/集成（入同一队列；提交后不等，无其它工作时 `waiting-integration` 挂起再由 Host 唤醒）→ 更新票和 Context record → 下一个。
 - 非 `done` Report 后最多自动重派一次，且只在主控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
 - 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复；集成后验证失败也会停止（`stopReason: verification-failed`）。
 - 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 git push、不合并主干。
@@ -272,7 +274,7 @@ verify:
 
 ## 已知限制
 
-- 重派在调度的 `handleSettled` 内 await：重试期间不处理其他已完成 Task 或填充空槽（并发上限、重复与重试次数仍被约束）。
+- 重派与集成都经集成队列异步进行：没有 in-flight Worker 时 run 挂起为 `waiting-integration`，由 Host 唤醒编排者 Session 继续；主控直连 `start` 的路径在挂起处等待结果（不唤醒另一个会话）。并发上限、重复与重试次数仍被约束。
 - DSH subagent 容量在启动时采样一次，之后由 Host 准入控制。
 - Task Packet 在 run 与 Worker 派发两处各校验一次。
 - 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由主控自己 review。

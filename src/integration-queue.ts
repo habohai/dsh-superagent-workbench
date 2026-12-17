@@ -241,6 +241,7 @@ export class IntegrationQueue {
   private readonly pumps = new Map<string, Promise<void>>()
   private readonly wakeAgain = new Set<string>()
   private readonly waiters = new Map<string, Set<() => void>>()
+  private readonly terminalListeners = new Set<(request: IntegrationQueueRequest) => void>()
   private stopped = false
   private started = false
 
@@ -299,6 +300,31 @@ export class IntegrationQueue {
       if (found !== undefined) return found
     }
     return undefined
+  }
+
+  /**
+   * Observe requests as they reach a terminal status. The Host wake-up uses
+   * this to send a message to the Session that submitted the request; the
+   * listener is process-local and never replaces the durable request record.
+   * @param listener - called after the terminal state has been persisted.
+   * @returns a disposer that stops future notifications.
+   */
+  onTerminal(listener: (request: IntegrationQueueRequest) => void): () => void {
+    this.terminalListeners.add(listener)
+    return () => {
+      this.terminalListeners.delete(listener)
+    }
+  }
+
+  /** Tell process-local observers that a request finished and was persisted. */
+  private notifyTerminalListeners(request: IntegrationQueueRequest): void {
+    for (const listener of [...this.terminalListeners]) {
+      try {
+        listener(request)
+      } catch (error) {
+        this.log(`superagent: an integration queue terminal listener failed: ${errorText(error)}`, error)
+      }
+    }
   }
 
   /** List requests; with a Workspace root, only that Workspace's FIFO list. */
@@ -495,6 +521,8 @@ export class IntegrationQueue {
         return { ...next }
       })
       this.notifyTerminal(finished.id)
+      const settled = await this.get(finished.id)
+      if (settled !== undefined) this.notifyTerminalListeners(settled)
     }
   }
 }
