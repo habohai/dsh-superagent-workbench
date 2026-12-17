@@ -42,6 +42,7 @@ import {
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createTaskIntegrationOperations } from './task-integration-operations.js'
 import { createExternalIssueOperations } from './external-issue-operations.js'
+import { createExternalIssueImportOperations } from './external-issue-import-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
@@ -80,21 +81,72 @@ export type {
   PushRepository,
 } from './external-issue-operations.js'
 export {
+  ExternalIssueImportError,
+  createExternalIssueImportOperations,
+} from './external-issue-import-operations.js'
+export type {
+  ExternalIssueImportApplyInput,
+  ExternalIssueImportApplyResult,
+  ExternalIssueImportErrorCode,
+  ExternalIssueImportOperations,
+  ExternalIssueImportOperationsDependencies,
+  ExternalIssueImportOutcome,
+  ExternalIssueImportPreviewInput,
+  ExternalIssueImportPreviewResult,
+  WontfixRecordSummary,
+} from './external-issue-import-operations.js'
+export {
+  IMPORT_VERDICTS,
+  IssueReferenceError,
+  IssueVerdictError,
+  assertVerdictNotRestatement,
+  canonicalIssueUrl,
+  issueApprovalToken,
+  normalizeIssueVerdict,
+  parseIssueComments,
+  parseIssuePayload,
+  parseIssueReference,
+  parseWontfixRecord,
+  renderWontfixRecord,
+  truncateIssueBody,
+  wontfixFileName,
+} from './external-issue-import.js'
+export type {
+  ImportVerdict,
+  ImportedIssue,
+  ImportedIssueAuthor,
+  ImportedIssueComment,
+  IssueReferenceContext,
+  IssueVerdict,
+  ParsedWontfixRecord,
+  RenderedWontfixRecord,
+  ResolvedIssueReference,
+  WontfixRecordInput,
+} from './external-issue-import.js'
+export {
   TRACKER_LABELS,
   TRACKER_PLATFORMS,
   apiFailureMessage,
+  apiReadFailureMessage,
+  issueReadRequest,
   issueRequest,
   parseIssueResponse,
   parseTrackerRemote,
   sanitizeRemoteUrl,
+  trackerApiBase,
+  trackerAuthHeaders,
   trackerCliHint,
   trackerCredentialRefs,
+  trackerIssueLocation,
+  trackerPlatformForHost,
 } from './issue-tracker.js'
 export type {
   IssueDraft,
   IssueTrackerIssue,
   IssueTrackerRequest,
+  IssueTrackerWriteRequest,
   TrackerPlatform,
+  TrackerIssueLocation,
   TrackerRemote,
 } from './issue-tracker.js'
 export {
@@ -360,12 +412,18 @@ export function apply(ctx: Context, config: Config): void {
     tasks: taskOperations,
     git,
   })
+  const externalIssueImportOperations = createExternalIssueImportOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
   registerTaskTools(
     ctx,
     taskOperations,
     worktreeOperations,
     taskIntegrationOperations,
     externalIssueOperations,
+    externalIssueImportOperations,
   )
   const taskPacketOperations = createTaskPacketOperations({
     workspace: operations,

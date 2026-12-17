@@ -46,9 +46,15 @@ export interface IssueDraft {
 
 /** One request the tracker transport must perform. */
 export interface IssueTrackerRequest {
-  method: 'POST' | 'PATCH' | 'PUT'
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT'
   url: string
   headers: Record<string, string>
+  body?: string
+}
+
+/** One create/update request; writes always carry a JSON body. */
+export interface IssueTrackerWriteRequest extends IssueTrackerRequest {
+  method: 'POST' | 'PATCH' | 'PUT'
   body: string
 }
 
@@ -76,7 +82,14 @@ export function trackerCliHint(platform: TrackerPlatform): string {
   }
 }
 
-function platformForHost(hostname: string): TrackerPlatform | undefined {
+/**
+ * Resolve a tracker platform from an issue or Git host.
+ * Public hosts and self-managed hosts whose name contains the platform marker
+ * are recognized, matching the Git-remote detection used by the push.
+ * @param hostname - URL or remote hostname, with or without a port.
+ * @returns the tracker platform, or undefined for an unknown host.
+ */
+export function trackerPlatformForHost(hostname: string): TrackerPlatform | undefined {
   const host = hostname.toLocaleLowerCase()
   if (host === 'gitee.com' || host.endsWith('.gitee.com') || host.includes('gitee')) return 'gitee'
   if (host === 'github.com' || host.endsWith('.github.com') || host.includes('github')) return 'github'
@@ -84,10 +97,17 @@ function platformForHost(hostname: string): TrackerPlatform | undefined {
   return undefined
 }
 
-function apiBaseFor(
+/**
+ * API root for one tracker host.
+ * @param platform - tracker platform.
+ * @param hostname - tracker hostname, optionally with a port.
+ * @param port - port when the hostname does not already carry one.
+ * @returns the API root without a trailing slash.
+ */
+export function trackerApiBase(
   platform: TrackerPlatform,
   hostname: string,
-  port: string,
+  port = '',
 ): string {
   const host = hostname.toLocaleLowerCase()
   const authority = port === '' ? hostname : `${hostname}:${port}`
@@ -105,6 +125,35 @@ function apiBaseFor(
         ? 'https://gitlab.com/api/v4'
         : `https://${authority}/api/v4`
   }
+}
+
+/**
+ * Authorization and content headers for one tracker request.
+ * The token is placed only in the header; it is never part of the URL.
+ * @param platform - tracker platform.
+ * @param token - resolved platform token.
+ * @returns the request headers.
+ */
+export function trackerAuthHeaders(
+  platform: TrackerPlatform,
+  token: string,
+): Record<string, string> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  switch (platform) {
+    case 'gitee':
+      headers.Authorization = `token ${token}`
+      break
+    case 'github':
+      headers.Authorization = `Bearer ${token}`
+      headers.Accept = 'application/vnd.github+json'
+      headers['X-GitHub-Api-Version'] = '2022-11-28'
+      headers['User-Agent'] = 'dsh-superagent-workbench'
+      break
+    case 'gitlab':
+      headers['PRIVATE-TOKEN'] = token
+      break
+  }
+  return headers
 }
 
 /** Remove credentials embedded in an HTTP(S) remote before it is shown. */
@@ -187,7 +236,7 @@ export function parseTrackerRemote(remoteUrl: string): TrackerRemote | undefined
     ? locationFromUrl(text)
     : locationFromScp(text)
   if (location === undefined) return undefined
-  const platform = platformForHost(location.hostname)
+  const platform = trackerPlatformForHost(location.hostname)
   if (platform === undefined) return undefined
   const segments = remotePathSegments(location.path)
   if (segments.length < 2) return undefined
@@ -204,12 +253,16 @@ export function parseTrackerRemote(remoteUrl: string): TrackerRemote | undefined
     repo,
     ownerRepo: `${owner}/${repo}`,
     remoteUrl: sanitizeRemoteUrl(text),
-    apiBase: apiBaseFor(platform, location.hostname, location.port),
+    apiBase: trackerApiBase(platform, location.hostname, location.port),
   }
 }
 
 function encodedOwnerRepo(remote: TrackerRemote): string {
-  return remote.ownerRepo
+  return encodeOwnerRepoPath(remote.ownerRepo)
+}
+
+function encodeOwnerRepoPath(ownerRepo: string): string {
+  return ownerRepo
     .split('/')
     .map(segment => encodeURIComponent(segment))
     .join('/')
@@ -234,27 +287,11 @@ export function issueRequest(
   token: string,
   draft: IssueDraft,
   existingNumber?: string,
-): IssueTrackerRequest {
+): IssueTrackerWriteRequest {
   const base = `${remote.apiBase}/${remote.platform === 'gitlab' ? 'projects' : 'repos'}/${projectSegment(remote)}/issues`
   const url = existingNumber === undefined ? base : `${base}/${encodeURIComponent(existingNumber)}`
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'Content-Type': 'application/json',
-  }
-  switch (remote.platform) {
-    case 'gitee':
-      headers.Authorization = `token ${token}`
-      break
-    case 'github':
-      headers.Authorization = `Bearer ${token}`
-      headers.Accept = 'application/vnd.github+json'
-      headers['X-GitHub-Api-Version'] = '2022-11-28'
-      headers['User-Agent'] = 'dsh-superagent-workbench'
-      break
-    case 'gitlab':
-      headers['PRIVATE-TOKEN'] = token
-      break
-  }
+  const headers = trackerAuthHeaders(remote.platform, token)
+  headers['Content-Type'] = 'application/json'
   const payload = remote.platform === 'gitlab'
     ? { title: draft.title, description: draft.body }
     : { title: draft.title, body: draft.body }
@@ -265,6 +302,66 @@ export function issueRequest(
     url,
     headers,
     body: JSON.stringify(payload),
+  }
+}
+
+/** One issue endpoint resolved without a Git remote, for reading an issue. */
+export interface TrackerIssueLocation {
+  platform: TrackerPlatform
+  host: string
+  ownerRepo: string
+  apiBase: string
+}
+
+/**
+ * Build the read location for one issue.
+ * @param platform - tracker platform.
+ * @param host - tracker hostname, optionally with a port.
+ * @param ownerRepo - issue project, with GitLab nested groups kept as a path.
+ * @returns the location used by the issue read requests.
+ */
+export function trackerIssueLocation(
+  platform: TrackerPlatform,
+  host: string,
+  ownerRepo: string,
+): TrackerIssueLocation {
+  return {
+    platform,
+    host: host.toLocaleLowerCase(),
+    ownerRepo,
+    apiBase: trackerApiBase(platform, host),
+  }
+}
+
+/**
+ * Build the read-only GET request for one issue or its comments.
+ *
+ * The import only ever reads: there is no write request in this module for an
+ * external issue, so no label, comment, assignment, or state can change.
+ * @param location - issue endpoint.
+ * @param token - platform token, placed only in the request header.
+ * @param number - issue number (`iid` for GitLab).
+ * @param options - set `comments` to fetch the comment/note collection.
+ * @returns the transport request.
+ */
+export function issueReadRequest(
+  location: TrackerIssueLocation,
+  token: string,
+  number: string,
+  options: { comments?: boolean } = {},
+): IssueTrackerRequest {
+  const collection = location.platform === 'gitlab' ? 'projects' : 'repos'
+  const project = location.platform === 'gitlab'
+    ? encodeURIComponent(location.ownerRepo)
+    : encodeOwnerRepoPath(location.ownerRepo)
+  const issueUrl = `${location.apiBase}/${collection}/${project}/issues/${encodeURIComponent(number)}`
+  const url = options.comments === true
+    ? `${issueUrl}/${location.platform === 'gitlab' ? 'notes' : 'comments'}?per_page=100`
+    : issueUrl
+  return {
+    method: 'GET',
+    url,
+    headers: trackerAuthHeaders(location.platform, token),
   }
 }
 
@@ -377,6 +474,60 @@ export function apiFailureMessage(
     default:
       reason = `${label} returned HTTP ${status} while writing an issue for ${remote.ownerRepo}. `
         + 'No external issue was created or changed.'
+  }
+  const detail = truncate(redact(responseDetail(bodyText), token), 240)
+  return detail === '' ? reason : `${reason} ${label} said: ${detail}`
+}
+
+/**
+ * Turn a failed issue read into a message that names the missing credential or
+ * permission and states that nothing was written locally. The token and any
+ * response echo of it are redacted.
+ * @param platform - tracker that answered.
+ * @param status - HTTP status.
+ * @param location - issue endpoint.
+ * @param number - requested issue number.
+ * @param bodyText - raw response body.
+ * @param token - credential used for the request, redacted from the message.
+ * @returns a single-line, human-readable failure reason.
+ */
+export function apiReadFailureMessage(
+  platform: TrackerPlatform,
+  status: number,
+  location: TrackerIssueLocation,
+  number: string,
+  bodyText: string,
+  token?: string,
+): string {
+  const label = TRACKER_LABELS[platform]
+  const refs = trackerCredentialRefs(platform).join(', ')
+  const target = `${location.ownerRepo}#${number}`
+  const nothingWritten = 'Nothing was fetched and nothing was written locally.'
+  let reason: string
+  switch (status) {
+    case 401:
+      reason = `${label} rejected the credential while reading ${target} (HTTP 401). `
+        + `Set ${refs} in the DSH credentials store or environment, or sign in again with `
+        + `${trackerCliHint(platform)}. ${nothingWritten}`
+      break
+    case 403:
+      reason = `${label} refused to read issue ${target} (HTTP 403). `
+        + `The credential lacks issue-read permission for ${location.ownerRepo}; grant read access to `
+        + `${refs} or the ${trackerCliHint(platform)} login. ${nothingWritten}`
+      break
+    case 404:
+      reason = `${label} reported issue ${target} as not found (HTTP 404). `
+        + `Check the issue URL/number and that the credential can read ${location.ownerRepo}. ${nothingWritten}`
+      break
+    case 410:
+      reason = `${label} reports issue ${target} as deleted (HTTP 410). `
+        + `Check the issue URL before importing it. ${nothingWritten}`
+      break
+    case 429:
+      reason = `${label} rate-limited the read of ${target} (HTTP 429). Retry later. ${nothingWritten}`
+      break
+    default:
+      reason = `${label} returned HTTP ${status} while reading ${target}. ${nothingWritten}`
   }
   const detail = truncate(redact(responseDetail(bodyText), token), 240)
   return detail === '' ? reason : `${reason} ${label} said: ${detail}`

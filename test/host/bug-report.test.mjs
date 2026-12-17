@@ -417,3 +417,247 @@ test('flags malformed bug tickets on read without breaking old tickets', async (
   assert.match(listed.text, /ticket error on demo\/03/)
   assert.match(listed.text, /ticket error on demo\/05/)
 })
+
+test('import actions reject malformed references and an unconfirmed write', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-import-gate')
+  await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
+
+  const malformed = await callTask(agent, {
+    action: 'import_issue_preview',
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/pulls/1',
+  })
+  assert.equal(malformed.isError, true, malformed.text)
+  assert.match(malformed.text, /pull\/merge request/i)
+
+  const unconfirmed = await callTask(agent, {
+    action: 'import_issue_apply',
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/issues/42',
+    verdict: 'yes',
+    reasoning: 'src/task-tools.ts:517 drops the save value before the persist call.',
+    references: ['src/task-tools.ts:517'],
+  })
+  assert.equal(unconfirmed.isError, true, unconfirmed.text)
+  assert.match(unconfirmed.text, /not confirmed|confirmed: true/i)
+  assert.deepEqual(
+    await readdir(join(workspace, '.scratch', 'demo', 'issues')),
+    ['01-save-button.md'],
+    'nothing is written before confirmation',
+  )
+})
+
+test('a human-confirmed import writes one local bug ticket and is idempotent', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-import')
+  const originPath = await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
+  const originBefore = await readFile(originPath, 'utf8')
+
+  const load = async (name) => await import(pathToFileURL(join(host.workspace, 'lib', name)).href)
+  const { WorkspaceStore } = await load('workspace-store.js')
+  const { createWorkspaceOperations } = await load('workspace-operations.js')
+  const { createTaskOperations } = await load('task-operations.js')
+  const { createExternalIssueImportOperations } = await load('external-issue-import-operations.js')
+  const { createGitRunner } = await load('git-runner.js')
+
+  const store = new WorkspaceStore()
+  const workspaceOperations = createWorkspaceOperations(ctx, store)
+  const taskOperations = createTaskOperations(ctx, workspaceOperations)
+  const requests = []
+  const issuePayload = (overrides = {}) => ({
+    status: 200,
+    body: JSON.stringify({
+      number: 42,
+      title: 'Save button loses input',
+      body: 'The save button clears the form.',
+      state: 'open',
+      user: { login: 'alice', name: 'Alice' },
+      html_url: 'https://gitee.com/acme/widgets/issues/42',
+      ...overrides,
+    }),
+  })
+  const responses = [
+    issuePayload(),
+    issuePayload(),
+    issuePayload({
+      number: 43,
+      title: 'Second imported issue',
+      html_url: 'https://gitee.com/acme/widgets/issues/43',
+    }),
+    issuePayload({
+      number: 43,
+      title: 'Second imported issue',
+      html_url: 'https://gitee.com/acme/widgets/issues/43',
+    }),
+  ]
+  const importOperations = createExternalIssueImportOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git: createGitRunner({ timeoutMs: 10_000, concurrency: 1 }),
+    resolveToken: async () => ({ value: 'secret-token', source: 'test' }),
+    transport: async (request) => {
+      requests.push(request)
+      const next = responses.shift()
+      if (next === undefined) throw new Error(`unexpected request ${request.method} ${request.url}`)
+      return next
+    },
+    now: () => new Date('2026-12-17T08:00:00.000Z'),
+  })
+
+  const issueUrl = 'https://gitee.com/acme/widgets/issues/42'
+  const previewed = await importOperations.preview({ agent, feature: 'demo', issue: issueUrl })
+  assert.equal(previewed.status, 'fetched')
+  assert.equal(previewed.title, 'Save button loses input')
+  assert.equal(previewed.commentsFetched, false)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].method, 'GET')
+  assert.equal(
+    await readFile(originPath, 'utf8'),
+    originBefore,
+    'the preview writes nothing and never rewrites an existing ticket',
+  )
+
+  const applied = await importOperations.apply({
+    agent,
+    feature: 'demo',
+    issue: issueUrl,
+    verdict: 'yes',
+    reasoning: 'src/task-tools.ts:517 drops the save value before the persist call.',
+    references: ['src/task-tools.ts:517'],
+    approvalToken: previewed.approvalToken,
+    confirmed: true,
+  })
+  assert.equal(applied.outcome, 'created')
+  assert.equal(applied.task.kind, 'bug')
+  assert.equal(applied.task.regressionOf, '无')
+  assert.equal(applied.task.ready, true)
+  assert.match(applied.file, /^\.scratch\/demo\/issues\/02-/)
+
+  const ticket = await readFile(join(workspace, applied.file), 'utf8')
+  assert.match(ticket, /^\*\*Kind:\*\* bug$/m)
+  assert.match(ticket, /^\*\*Regression of:\*\* 无$/m)
+  assert.match(ticket, /^\*\*Discovery source:\*\* External Gitee issue gitee:acme\/widgets#42/m)
+  assert.match(ticket, /^\*\*External:\*\* gitee:acme\/widgets#42 https:\/\/gitee\.com\/acme\/widgets\/issues\/42$/m)
+  assert.match(ticket, /^## Import verdict$/m)
+  assert.match(ticket, /^\*\*Verdict:\*\* yes$/m)
+  assert.match(ticket, /^\*\*Reasoning:\*\* src\/task-tools\.ts:517/m)
+  assert.match(ticket, /^- src\/task-tools\.ts:517$/m)
+  assert.equal(ticket.includes('docs/bugs'), false)
+  assert.equal(await readFile(originPath, 'utf8'), originBefore,
+    'the originating done Task is never rewritten')
+
+  const readiness = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readiness.isError, false, readiness.text)
+  assert.ok(readiness.result.value.ready.includes(applied.task.id),
+    'the imported bug ticket enters the dispatchable frontier directly')
+
+  const again = await importOperations.apply({
+    agent,
+    feature: 'demo',
+    issue: issueUrl,
+    verdict: 'yes',
+    reasoning: 'src/task-tools.ts:517 drops the save value before the persist call.',
+    references: ['src/task-tools.ts:517'],
+    approvalToken: previewed.approvalToken,
+    confirmed: true,
+  })
+  assert.equal(again.outcome, 'already-imported')
+  assert.equal(again.existingTicket.id, applied.task.id)
+  assert.equal(requests.length, 2, 'the repeated import does not fetch or write again')
+
+  const previewedNo = await importOperations.preview({
+    agent,
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/issues/43',
+  })
+  const wontfix = await importOperations.apply({
+    agent,
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/issues/43',
+    verdict: 'no',
+    reasoning: 'src/demo.ts:9 shows the reset is intentional for this fixture.',
+    references: ['src/demo.ts:9'],
+    approvalToken: previewedNo.approvalToken,
+    confirmed: true,
+  })
+  assert.equal(wontfix.outcome, 'wontfix')
+  assert.equal(wontfix.file, '.scratch/demo/wontfix/gitee-acme-widgets-43.md')
+  const record = await readFile(join(workspace, wontfix.file), 'utf8')
+  assert.match(record, /^\*\*External:\*\* gitee:acme\/widgets#43/m)
+  assert.match(record, /^\*\*Status:\*\* wontfix$/m)
+  assert.match(record, /^\*\*Reasoning:\*\* src\/demo\.ts:9/m)
+  assert.equal(record.includes('**Kind:** bug'), false)
+  assert.equal(requests.length, 4)
+
+  const againNo = await importOperations.apply({
+    agent,
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/issues/43',
+    verdict: 'no',
+    reasoning: 'src/demo.ts:9 shows the reset is intentional for this fixture.',
+    references: ['src/demo.ts:9'],
+    approvalToken: previewedNo.approvalToken,
+    confirmed: true,
+  })
+  assert.equal(againNo.outcome, 'already-wontfix')
+  assert.equal(requests.length, 4, 'a repeated wontfix is a no-op')
+
+  assert.deepEqual(requests.map(request => request.method), ['GET', 'GET', 'GET', 'GET'],
+    'import only reads the external issue')
+  const tickets = (await readdir(join(workspace, '.scratch', 'demo', 'issues')))
+    .filter(name => name.endsWith('.md'))
+  assert.equal(tickets.length, 2, 'exactly one imported ticket and the original ticket exist')
+  const importedTickets = []
+  for (const name of tickets) {
+    const content = await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
+    if (content.includes('**External:**')) importedTickets.push(name)
+  }
+  assert.deepEqual(importedTickets, [applied.file.split('/').pop()])
+})
+
+test('an issue imported into another feature is reported instead of duplicated', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-import-cross')
+  await writeTicket(workspace, 'other', '01-imported.md', `# 01: Imported elsewhere
+
+**What to build:** Fix the imported issue.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** 无
+**Discovery source:** External Gitee issue gitee:acme/widgets#42.
+**External:** gitee:acme/widgets#42 https://gitee.com/acme/widgets/issues/42
+`)
+
+  const load = async (name) => await import(pathToFileURL(join(host.workspace, 'lib', name)).href)
+  const { WorkspaceStore } = await load('workspace-store.js')
+  const { createWorkspaceOperations } = await load('workspace-operations.js')
+  const { createTaskOperations } = await load('task-operations.js')
+  const { createExternalIssueImportOperations } = await load('external-issue-import-operations.js')
+  const { createGitRunner } = await load('git-runner.js')
+
+  const workspaceOperations = createWorkspaceOperations(ctx, new WorkspaceStore())
+  const taskOperations = createTaskOperations(ctx, workspaceOperations)
+  const importOperations = createExternalIssueImportOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git: createGitRunner({ timeoutMs: 10_000, concurrency: 1 }),
+    resolveToken: async () => {
+      throw new Error('an already imported issue must not resolve a credential')
+    },
+    transport: async () => {
+      throw new Error('an already imported issue must not be fetched')
+    },
+  })
+
+  const result = await importOperations.preview({
+    agent,
+    feature: 'demo',
+    issue: 'https://gitee.com/acme/widgets/issues/42',
+  })
+  assert.equal(result.status, 'already-imported')
+  assert.equal(result.existingTicket.id, 'other/01')
+  assert.equal(result.existingTicket.feature, 'other')
+  assert.equal(result.existingTicket.external.number, '42')
+})

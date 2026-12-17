@@ -26,12 +26,14 @@ import {
   parseRegressionReference,
   parseTicketContent,
   renderBugTicket,
+  ticketExternalKey,
   ticketSlug,
   writeExecutionState,
 } from './task-tickets.js'
 import type {
   ExecutionEntry,
   ExecutionState,
+  ImportedBugVerdict,
   ParsedTicket,
   ReportStatus,
   TicketExternalReference,
@@ -193,6 +195,31 @@ export interface TaskExternalResult extends TaskMutationResult {
   external: TicketExternalReference
 }
 
+/** One local ticket that already records an external issue. */
+export interface TaskExternalMatch {
+  id: string
+  feature: string
+  number: string
+  title: string
+  file: string
+  kind?: string
+  execution: string
+  external: TicketExternalReference
+}
+
+/** Input for finding the ticket that already records one external issue. */
+export interface TaskFindExternalInput {
+  agent: Agent
+  external: Pick<TicketExternalReference, 'platform' | 'ownerRepo' | 'number'>
+  signal?: AbortSignal
+}
+
+/** Result of the workspace-wide external-issue idempotency lookup. */
+export interface TaskFindExternalResult {
+  workspace: string
+  matches: TaskExternalMatch[]
+}
+
 /** One near-duplicate ticket shown before creating a bug ticket. */
 export interface TaskBugMatch {
   id: string
@@ -219,6 +246,10 @@ export interface TaskBugReportInput extends TaskBugMatchInput {
   expected: string
   actual: string
   discoverySource?: string
+  /** External issue the bug ticket was imported from. */
+  external?: TicketExternalReference
+  /** Verdict recorded on an imported bug ticket. */
+  verdict?: ImportedBugVerdict
 }
 
 /** Result of listing near-duplicate tickets. */
@@ -242,6 +273,7 @@ export interface TaskOperations {
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
   appendExternal(input: TaskExternalInput): Promise<TaskExternalResult>
+  findExternal(input: TaskFindExternalInput): Promise<TaskFindExternalResult>
   findBugMatches(input: TaskBugMatchInput): Promise<TaskBugMatchResult>
   reportBug(input: TaskBugReportInput): Promise<TaskBugReportResult>
 }
@@ -258,7 +290,12 @@ interface LoadedTicket {
 const validStates: readonly string[] = EXECUTION_STATES
 const validReportStatuses: readonly string[] = REPORT_STATUSES
 
-function normalizeFeature(input: string): string {
+/**
+ * Validate one feature directory name under `.scratch/`.
+ * @param input - raw feature name.
+ * @returns the trimmed feature name.
+ */
+export function normalizeTaskFeature(input: string): string {
   const feature = typeof input === 'string' ? input.trim() : ''
   if (feature === ''
     || feature === '.'
@@ -274,6 +311,8 @@ function normalizeFeature(input: string): string {
   }
   return feature
 }
+
+const normalizeFeature = normalizeTaskFeature
 
 function isNoneValue(value: string): boolean {
   const text = value.trim()
@@ -323,6 +362,28 @@ function requiredBugText(value: unknown, label: string): string {
 
 function optionalBugText(value: unknown): string {
   return typeof value === 'string' ? value.trim().replace(/\s*\r?\n\s*/gu, ' ') : ''
+}
+
+function normalizeImportedVerdict(
+  value: ImportedBugVerdict | undefined,
+): ImportedBugVerdict | undefined {
+  if (value === undefined) return undefined
+  const verdict = optionalBugText(value.verdict)
+  if (verdict === '') {
+    throw new TaskOperationError(
+      'invalid-bug-report',
+      'An imported bug ticket needs a non-empty verdict.',
+    )
+  }
+  const references = value.references
+    .map(reference => optionalBugText(reference))
+    .filter(reference => reference !== '')
+    .slice(0, 50)
+  return {
+    verdict,
+    reasoning: requiredBugText(value.reasoning, 'Verdict reasoning'),
+    references,
+  }
 }
 
 function regressionKey(value: string, feature: string): string | undefined {
@@ -674,6 +735,20 @@ async function loadTickets(root: string, feature: string): Promise<LoadedTicket[
   return tickets
 }
 
+async function featureDirectories(root: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
+  return entries
+    .filter(entry => entry.isDirectory())
+    .map(entry => entry.name)
+    .sort((left, right) => left.localeCompare(right))
+}
+
 function resolveTicket(tickets: LoadedTicket[], feature: string, taskInput: string): LoadedTicket {
   const raw = typeof taskInput === 'string' ? taskInput.trim() : ''
   if (raw === '') {
@@ -1000,6 +1075,45 @@ export function createTaskOperations(
       })
     },
 
+    async findExternal(input) {
+      const key = ticketExternalKey(input.external)
+      return await locked(input, async (root) => {
+        const matches: TaskExternalMatch[] = []
+        for (const name of await featureDirectories(root)) {
+          let feature: string
+          try {
+            feature = normalizeFeature(name)
+          } catch {
+            continue
+          }
+          let tickets: LoadedTicket[]
+          try {
+            tickets = await loadTickets(root, feature)
+          } catch (error) {
+            if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
+            throw error
+          }
+          for (const ticket of tickets) {
+            const external = ticket.parsed.externals.find(
+              candidate => ticketExternalKey(candidate) === key,
+            )
+            if (external === undefined) continue
+            matches.push({
+              id: `${feature}/${ticket.number}`,
+              feature,
+              number: ticket.number,
+              title: ticket.parsed.title,
+              file: `.scratch/${feature}/issues/${ticket.fileName}`,
+              ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
+              execution: ticket.parsed.execution ?? 'pending',
+              external,
+            })
+          }
+        }
+        return { workspace: root, matches }
+      })
+    },
+
     async findBugMatches(input) {
       const feature = normalizeFeature(input.feature)
       const title = requiredBugText(input.title, 'Bug title')
@@ -1027,6 +1141,17 @@ export function createTaskOperations(
       const actual = requiredBugText(input.actual, 'Actual behavior')
       const discoverySource = optionalBugText(input.discoverySource)
       const rawRegression = optionalBugText(input.regressionOf)
+      const external = input.external === undefined
+        ? undefined
+        : normalizeTicketExternalReference(input.external)
+      if (input.external !== undefined && external === undefined) {
+        throw new TaskOperationError(
+          'invalid-external',
+          'The imported External reference must name a supported platform, owner/repo, '
+            + 'issue number, and http(s) URL.',
+        )
+      }
+      const verdict = normalizeImportedVerdict(input.verdict)
       if (rawRegression === '') {
         throw new TaskOperationError(
           'invalid-regression-of',
@@ -1135,6 +1260,8 @@ export function createTaskOperations(
                   regressionOf: noRegression ? '无' : targetId,
                   originatingTask: noRegression ? '无' : targetId,
                   ...(discoverySource === '' ? {} : { discoverySource }),
+                  ...(external === undefined ? {} : { external }),
+                  ...(verdict === undefined ? {} : { verdict }),
                 }),
                 { encoding: 'utf8', flag: 'wx' },
               )

@@ -107,6 +107,15 @@ test('workspace-report-bug writes a local bug Task ticket with the embedded diag
   assert.match(reportBug, /gitee.*gh.*glab/is,
     'the skill documents the CLI credential fallbacks')
   assert.equal(reportBug.includes('Gitee'), true)
+  assert.match(reportBug, /import_issue_preview/)
+  assert.match(reportBug, /import_issue_apply/)
+  assert.match(reportBug, /approvalToken/)
+  assert.match(reportBug, /confirmed: true/)
+  assert.match(reportBug, /needs-more-info/)
+  assert.match(reportBug, /wontfix/)
+  assert.match(reportBug, /Only the first\s+post/)
+  assert.match(reportBug, /same `platform \+ owner\/repo \+ number`/)
+  assert.match(reportBug, /Never mutate the external issue/i)
 })
 
 test('active plugin docs and the grill handoff use the prefixed workflow commands', () => {

@@ -163,7 +163,14 @@ export function formatExternalReference(reference: TicketExternalReference): str
   return `**External:** ${reference.platform}:${reference.ownerRepo}#${reference.number} ${reference.url}`
 }
 
-function externalReferenceKey(reference: TicketExternalReference): string {
+/**
+ * Idempotency key for one external issue reference.
+ * @param reference - platform, owner/repo, and number of a recorded issue.
+ * @returns a case-insensitive key used to detect duplicates.
+ */
+export function ticketExternalKey(
+  reference: Pick<TicketExternalReference, 'platform' | 'ownerRepo' | 'number'>,
+): string {
   return [
     reference.platform.toLocaleLowerCase(),
     reference.ownerRepo.toLocaleLowerCase(),
@@ -257,6 +264,17 @@ export interface BugTicketDraft {
   regressionOf: string
   originatingTask: string
   discoverySource?: string
+  /** External issue this ticket was imported from, recorded in the head. */
+  external?: TicketExternalReference
+  /** The main Session's verdict recorded for an imported bug issue. */
+  verdict?: ImportedBugVerdict
+}
+
+/** The verdict recorded on an imported bug ticket. */
+export interface ImportedBugVerdict {
+  verdict: string
+  reasoning: string
+  references: string[]
 }
 
 /**
@@ -278,6 +296,7 @@ export function renderBugTicket(draft: BugTicketDraft): string {
     '**Kind:** bug',
     `**Regression of:** ${draft.regressionOf}`,
     ...(draft.discoverySource === undefined ? [] : [`**Discovery source:** ${draft.discoverySource}`]),
+    ...(draft.external === undefined ? [] : [formatExternalReference(draft.external)]),
     '',
     '## Bug report',
     '',
@@ -287,6 +306,15 @@ export function renderBugTicket(draft: BugTicketDraft): string {
     `**Actual:** ${draft.actual}`,
     `**Originating Task:** ${draft.originatingTask}`,
     '',
+    ...(draft.verdict === undefined ? [] : [
+      '## Import verdict',
+      '',
+      `**Verdict:** ${draft.verdict.verdict}`,
+      `**Reasoning:** ${draft.verdict.reasoning}`,
+      '**References:**',
+      ...draft.verdict.references.map(reference => `- ${reference}`),
+      '',
+    ]),
     '- [ ] Reproduce the reported phenomenon.',
     '- [ ] Fix the root cause within the fix Task scope.',
     '- [ ] Verify the fix with the reproduction steps and record the result.',
@@ -533,10 +561,10 @@ export function upsertExternalReference(
   }
   const document = splitDocument(content)
   const formatted = formatExternalReference(normalized)
-  const key = externalReferenceKey(normalized)
+  const key = ticketExternalKey(normalized)
   for (let index = 0; index < document.lines.length; index += 1) {
     const existing = parseExternalReferenceLine(document.lines[index] ?? '')
-    if (existing === undefined || externalReferenceKey(existing) !== key) continue
+    if (existing === undefined || ticketExternalKey(existing) !== key) continue
     if (document.lines[index] === formatted) return { content, changed: false }
     document.lines[index] = formatted
     return { content: joinDocument(document), changed: true }
