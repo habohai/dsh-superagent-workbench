@@ -52,6 +52,7 @@ import { createFinalReviewOperations } from './final-review-operations.js'
 import { registerFinalReviewTools } from './final-review-tools.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
 import { WorkspaceRunStore } from './workspace-run.js'
+import { RunGrantStore } from './run-grant.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
@@ -232,6 +233,8 @@ export type {
   WorkspaceRunOperations,
   WorkspaceRunResult,
   WorkspaceRunStartInput,
+  WorkspaceRunGrantIssueInput,
+  WorkspaceRunGrantIssueResult,
   WorkspaceRunStatusInput,
   WorkspaceRunStatusResult,
   WorkspaceRunTaskPlan,
@@ -258,6 +261,27 @@ export type {
   WorkspaceRunState,
   WorkspaceRunTaskState,
 } from './workspace-run.js'
+export {
+  RUN_GRANT_TTL_MS,
+  RunGrantStore,
+  activeRunGrant,
+  expireRunGrants,
+  issueRunGrant,
+  revokeRunGrant,
+  runGrantStatePath,
+  validateRunGrantStart,
+} from './run-grant.js'
+export type {
+  IssueRunGrantInput,
+  IssueRunGrantOutcome,
+  RunGrantFailure,
+  RunGrantFailureCode,
+  RunGrantRecord,
+  RunGrantStartInput,
+  RunGrantStartValidation,
+  RunGrantState,
+  RunGrantStatus,
+} from './run-grant.js'
 export {
   INIT_AUTHOR,
   REQUIREMENT_SOURCE_PENDING,
@@ -449,6 +473,7 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
+  const runGrantStore = new RunGrantStore()
   const runActivity = new WorkspaceRunActivity()
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
@@ -468,6 +493,7 @@ export function apply(ctx: Context, config: Config): void {
     context: contextOperations,
     maxConcurrent: effective.worker.maxConcurrent,
     store: runStore,
+    grants: runGrantStore,
     activity: runActivity,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)

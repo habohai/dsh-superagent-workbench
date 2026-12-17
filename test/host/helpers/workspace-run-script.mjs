@@ -166,7 +166,21 @@ export function scriptedWorker(behaviors = {}) {
   }
 }
 
+function grantIdFromMessages(messages) {
+  const text = (messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+  const matches = [...text.matchAll(/Issued run grant ([A-Za-z0-9-]+)/gu)]
+  return matches.at(-1)?.[1]
+}
+
 export function scriptedMain({ mainRunArgs, worker }) {
+  let issued = false
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
@@ -174,9 +188,19 @@ export function scriptedMain({ mainRunArgs, worker }) {
       yield* worker(options)
       return
     }
+    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !issued) {
+      issued = true
+      yield* emitToolCall(RUN_TOOL, {
+        action: 'issue',
+        ...(mainRunArgs.feature === undefined ? {} : { feature: mainRunArgs.feature }),
+      })
+      return
+    }
     if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
+      const grantId = grantIdFromMessages(options.messages)
+      if (grantId === undefined) throw new Error('the issue tool result carried no grantId')
       emitted = true
-      yield* emitToolCall(RUN_TOOL, mainRunArgs)
+      yield* emitToolCall(RUN_TOOL, { ...mainRunArgs, action: 'start', grantId })
       return
     }
     yield* emitText('acknowledged')

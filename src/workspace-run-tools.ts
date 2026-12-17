@@ -1,7 +1,8 @@
 /**
  * Model-facing `/workspace-run` Host loop tool. Starting a run is mechanically
- * gated by a real human `/workspace-run` invocation in the main Session log;
- * the tool itself only executes the deterministic Host loop for one feature.
+ * gated by a durable grant issued after a real human `/workspace-run`
+ * invocation; the tool itself only issues/validates that grant and executes
+ * the deterministic Host loop for one feature.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -101,6 +102,11 @@ const RUN_RESULT_SCHEMA = {
     stopReason: { type: 'string' },
     stopTaskId: { type: 'string' },
     stopMessage: { type: 'string' },
+    grantId: { type: 'string' },
+    authorizedBy: { type: 'string' },
+    orchestrator: { type: 'string' },
+    issuedAt: { type: 'string' },
+    expiresAt: { type: 'string' },
     invocationSeq: { type: 'integer' },
     maxConcurrent: { type: 'integer' },
     tasks: { type: 'array', items: RUN_TASK_RESULT_SCHEMA },
@@ -136,13 +142,19 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
     parameters: {
       action: {
         type: 'string',
-        enum: ['start', 'status'],
+        enum: ['start', 'status', 'issue'],
         required: true,
         description: 'Start a run or read the current run/task status.',
       },
       feature: {
         type: 'string',
         description: 'Feature directory name under .scratch/. Omit only when the Workspace has exactly one feature.',
+      },
+      grantId: {
+        type: 'string',
+      },
+      orchestrator: {
+        type: 'string',
       },
       plan: {
         type: 'array',
@@ -182,10 +194,31 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
           unfinished: result.unfinished,
         }
       }
+      if (args.action === 'issue') {
+        const result = await operations.issueGrant({
+          agent: exec.agent,
+          ...(args.feature === undefined ? {} : { feature: args.feature }),
+          ...(args.orchestrator === undefined ? {} : { orchestrator: args.orchestrator }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'issue',
+          message: result.message,
+          workspace: result.workspace,
+          feature: result.feature,
+          grantId: result.grantId,
+          authorizedBy: result.authorizedBy,
+          ...(result.orchestrator === undefined ? {} : { orchestrator: result.orchestrator }),
+          issuedAt: result.issuedAt,
+          expiresAt: result.expiresAt,
+          status: result.status,
+        }
+      }
       if (args.action === 'start') {
         const result = await operations.start({
           agent: exec.agent,
           ...(args.feature === undefined ? {} : { feature: args.feature }),
+          ...(args.grantId === undefined ? {} : { grantId: args.grantId }),
           plan: args.plan ?? [],
           signal: exec.signal,
         })
