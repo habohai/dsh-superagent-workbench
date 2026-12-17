@@ -135,6 +135,15 @@ export const en = {
   'error.host.worker-not-eligible': '{message}',
   'error.host.user-action-required': '{message}',
   'error.host.not-main-session': '{message}',
+  'run.stopTitle': 'Stop the active run',
+  'run.stopHint': 'Stopping never resumes the run. Soft stop is the default.',
+  'run.stopModeLegend': 'Stop mode',
+  'run.stopSoft': 'Soft stop (default) — dispatch no new Tasks; running Workers finish.',
+  'run.stopHard': 'Hard stop — cancel running Workers; their Tasks become blocked with the scene preserved.',
+  'run.stopButton': 'Stop run',
+  'run.stopping': 'Stopping…',
+  'run.stopRequested': 'Stop requested.',
+  'aria.stopRun': 'Stop the active run',
 } as const
 
 export type MessageKey = keyof typeof en
@@ -263,6 +272,15 @@ export const zh: Record<MessageKey, string> = {
   'error.host.worker-not-eligible': '该操作不能由 Worker 执行。',
   'error.host.user-action-required': '该操作需要在面板中由用户确认。',
   'error.host.not-main-session': '只有主会话可以执行该操作。',
+  'run.stopTitle': '停止当前 run',
+  'run.stopHint': '停止不会自动续跑。默认是柔和停。',
+  'run.stopModeLegend': '停止模式',
+  'run.stopSoft': '柔和停（默认）— 不再派发新任务，在跑的 Worker 做完。',
+  'run.stopHard': '硬停 — 取消在跑的 Worker；其任务落 blocked，现场保留。',
+  'run.stopButton': '停止 run',
+  'run.stopping': '停止中…',
+  'run.stopRequested': '已请求停止。',
+  'aria.stopRun': '停止当前 run',
 }
 
 /** Locale bundles handed to the DSH locale runtime. */

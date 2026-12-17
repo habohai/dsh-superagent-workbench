@@ -7,13 +7,17 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { TASK_PACKET_INPUT_PARAMETERS } from './task-packet-tools.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceRunOperations } from './workspace-run-operations.js'
+import type { WorkspaceRunStopMode } from './workspace-run-operations.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_RUN_TOOL_NAME = 'superagent_run'
+
+/** Slash command the panel uses to stop the active run. */
+export const WORKSPACE_RUN_COMMAND_NAME = 'superagent-run'
 
 const RUN_REPAIR_PARAMETERS = {
   facts: {
@@ -102,6 +106,8 @@ const RUN_RESULT_SCHEMA = {
     stopReason: { type: 'string' },
     stopTaskId: { type: 'string' },
     stopMessage: { type: 'string' },
+    stopMode: { type: 'string' },
+    stopRequested: { type: 'boolean' },
     grantId: { type: 'string' },
     authorizedBy: { type: 'string' },
     orchestrator: { type: 'string' },
@@ -125,6 +131,85 @@ const RUN_RESULT_SCHEMA = {
   },
 } as const
 
+/** JSON request accepted by the panel's run-control command. */
+export interface WorkspaceRunCommandRequest {
+  action: 'stop'
+  mode?: WorkspaceRunStopMode
+  feature?: string
+}
+
+/**
+ * Validate the panel's JSON run-control request. The grammar is deliberately
+ * narrow: one stop action with an explicit optional mode and feature.
+ * @param rawInput - text after the command name.
+ * @returns the validated request fields.
+ */
+export function parseWorkspaceRunCommandInput(rawInput: string): WorkspaceRunCommandRequest {
+  const text = rawInput.trim()
+  if (text === '') throw new Error('Expected a JSON run-control request after the command.')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error('Run-control command input must be valid JSON.')
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Run-control command input must be a JSON object.')
+  }
+  const record = parsed as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key !== 'action' && key !== 'mode' && key !== 'feature') {
+      throw new Error(`Unsupported run-control command field ${JSON.stringify(key)}.`)
+    }
+  }
+  if (record.action !== 'stop') {
+    throw new Error('Run-control action must be "stop".')
+  }
+  const mode = record.mode
+  if (mode !== undefined && mode !== 'soft' && mode !== 'hard') {
+    throw new Error('mode must be "soft" (the default) or "hard".')
+  }
+  const feature = record.feature
+  if (feature !== undefined
+    && (typeof feature !== 'string' || feature.trim() === '' || feature.length > 200)) {
+    throw new Error('feature must be a non-empty string of at most 200 characters.')
+  }
+  return {
+    action: 'stop',
+    ...(mode === undefined ? {} : { mode }),
+    ...(feature === undefined ? {} : { feature: (feature as string).trim() }),
+  }
+}
+
+/**
+ * Register the panel's run-control slash command. It is a thin bridge to the
+ * same `operations.stop` the model-facing tool action calls, so the panel and
+ * the tool share one authority check and one stop implementation.
+ * @param ctx - real Host context carrying commands.
+ * @param operations - shared run operations.
+ */
+export function registerWorkspaceRunCommand(ctx: Context, operations: WorkspaceRunOperations): void {
+  ctx.commands.register({
+    name: WORKSPACE_RUN_COMMAND_NAME,
+    description: localizeHostText(ctx, 'Stop the active Superagent run for this Workspace: "soft" (the default) stops dispatching new Tasks and lets running Workers finish; "hard" cancels the running Workers and moves their running Tickets to blocked with the scene preserved.'),
+    input: { hint: '<json>' },
+    handler: async (invocation) => {
+      try {
+        const request = parseWorkspaceRunCommandInput(invocation.rawInput)
+        const result = await operations.stop({
+          agent: invocation.agent,
+          ...(request.feature === undefined ? {} : { feature: request.feature }),
+          ...(request.mode === undefined ? {} : { mode: request.mode }),
+          signal: invocation.signal,
+        })
+        return { kind: 'success', text: JSON.stringify(result) }
+      } catch (error) {
+        return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+      }
+    },
+  })
+}
+
 /**
  * Register the plugin's deterministic run tool.
  * @param ctx - real DSH Host context.
@@ -144,13 +229,20 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
       + 'It never writes implementation, requests per-Worker confirmation, creates PRs, pushes, merges a trunk branch, or publishes. A live run holds a per-Workspace activity lease so recovery or an overlapping start is refused rather than duplicating a Worker or Report. '
       + 'Only the bound main Session may delegate, issue, or start its own grant; a grant-bound orchestrator Session may only start that grant and inspect status. Workers cannot call this tool. '
       + 'A run orchestrator requires Host setting subagent.maxDepth >= 2 (main Session -> orchestrator -> Worker); with the default depth 1 the delegation fails with a readable error. '
+      + 'Action "stop" stops the active run for this Workspace: mode "soft" (the default) stops dispatching new Tasks and lets running Workers finish; mode "hard" also cancels the running Worker activations through ancestor authority and moves their running Tickets to blocked with the worktree and task-branch commits preserved (never failed). '
+      + 'The run owner or an ancestor on its creation chain may stop it; anyone else is refused. '
       + 'Use action status for a read-only view.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['start', 'status', 'issue', 'delegate'],
+        enum: ['start', 'status', 'issue', 'delegate', 'stop'],
         required: true,
-        description: 'Start a run, delegate it to an orchestrator Session, issue a run grant, or read the current run/task status.',
+        description: 'Start a run, delegate it to an orchestrator Session, issue a run grant, read the current run/task status, or stop the active run.',
+      },
+      mode: {
+        type: 'string',
+        enum: ['soft', 'hard'],
+        description: 'Stop mode for action stop: "soft" (the default) stops dispatching new Tasks and lets running Workers finish; "hard" also cancels the running Worker activations and moves their running Tickets to blocked with the scene preserved. Omit to use the default soft stop.',
       },
       feature: {
         type: 'string',
@@ -182,6 +274,23 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
     async execute(args, exec) {
       if (exec.agent === undefined) {
         throw new Error('superagent_run requires a calling Agent (the Workspace main Session).')
+      }
+      if (args.action === 'stop') {
+        const result = await operations.stop({
+          agent: exec.agent,
+          ...(args.feature === undefined ? {} : { feature: args.feature }),
+          ...(args.mode === undefined ? {} : { mode: args.mode as WorkspaceRunStopMode }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'stop',
+          message: result.message,
+          workspace: result.workspace,
+          feature: result.feature ?? args.feature ?? '',
+          stopMode: result.mode,
+          stopRequested: result.stopRequested,
+          status: result.stopRequested ? 'stopping' : 'idle',
+        }
       }
       if (args.action === 'status') {
         const result = await operations.status({
@@ -265,4 +374,6 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
     denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_run; only the bound main Session can start or inspect a run.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_RUN_FORBIDDEN' },
   })
+
+  registerWorkspaceRunCommand(ctx, operations)
 }

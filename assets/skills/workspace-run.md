@@ -88,6 +88,16 @@ same one-shot human authorization.
    run without a new explicit `/workspace-run` or
    `/workspace-implement-spec` invocation. Never claim a Task is done unless
    the Host integrated and recorded it as done.
+
+   If the human asks to stop a live run, call `superagent_run` with
+   `{"action": "stop", "feature": "<feature>"}` (soft is the default when
+   `mode` is omitted: no new Task is dispatched and running Workers finish) or
+   explicitly with `"mode": "hard"` when the human asks to cancel the running
+   Workers. A hard stop cancels their activations through ancestor authority
+   and moves the running Tickets to `blocked` with the task-branch commits and
+   scene preserved; it never records `failed`. Stopping never auto-resumes the
+   run: after it ends, wait for a new explicit invocation. The human can also
+   use the panel's stop block, which offers the same two modes (soft default).
 6. Close out the run once the delegated run has finished. Call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
    closeout to the human: completed Tasks, unresolved items, unrepaired bug

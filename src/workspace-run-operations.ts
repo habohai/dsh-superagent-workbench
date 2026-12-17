@@ -146,6 +146,35 @@ export interface WorkspaceRunStatusInput {
   signal?: AbortSignal
 }
 
+/**
+ * How an explicit stop treats the Workers that are already running.
+ *
+ * `soft` (the default) stops dispatching new Tasks and lets the running
+ * Workers finish; `hard` also cancels the running Worker activations and
+ * moves their running Tickets to `blocked` with the scene preserved.
+ */
+export type WorkspaceRunStopMode = 'soft' | 'hard'
+
+/** Input for stopping the one active run of a Workspace feature. */
+export interface WorkspaceRunStopInput {
+  agent: Agent
+  /** Feature of the run to stop; omittable when the Workspace has one active run. */
+  feature?: string
+  /** Stop mode; omitted means the soft stop (no new dispatch). */
+  mode?: WorkspaceRunStopMode
+  signal?: AbortSignal
+}
+
+/** Result of an explicit stop request. */
+export interface WorkspaceRunStopResult {
+  workspace: string
+  feature?: string
+  mode: WorkspaceRunStopMode
+  /** Whether an active run accepted the request (false when none was active). */
+  stopRequested: boolean
+  message: string
+}
+
 /** Stable run failure codes before the loop starts. */
 export type WorkspaceRunErrorCode =
   | 'invalid-request'
@@ -165,6 +194,8 @@ export type WorkspaceRunErrorCode =
   | 'invalid-plan'
   | 'subagent-depth-insufficient'
   | 'orchestrator-launch-failed'
+  | 'invalid-stop-mode'
+  | 'stop-not-authorized'
 
 /** Typed run failure for request, authorization, or plan problems. */
 export class WorkspaceRunError extends HarnessError {
@@ -256,12 +287,33 @@ export interface WorkspaceRunOperations {
   status(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult>
   issueGrant(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult>
   delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult>
+  stop(input: WorkspaceRunStopInput): Promise<WorkspaceRunStopResult>
 }
 
 interface StopState {
   reason: string
   taskId?: string
   message: string
+}
+
+/**
+ * In-process control block of one active run loop. The run loop and the stop
+ * entry in the same Host share this object: a stop flips `stopMode` (and, for
+ * a hard stop, aborts `hardStop`) so the loop observes it at its next
+ * checkpoint instead of blocking inside a wait.
+ */
+interface ActiveRunControl {
+  feature: string
+  /** Session that called start and is running the loop. */
+  ownerSessionId: string
+  grantId: string
+  stopMode?: WorkspaceRunStopMode
+  stopRequestedAt?: string
+  stopRequestedBy?: string
+  /** Aborted exactly once, when a hard stop is accepted. */
+  readonly hardStop: AbortController
+  /** Worker Session ids whose dispatch has not settled yet. */
+  readonly runningWorkers: Set<string>
 }
 
 interface SettledDispatch {
@@ -594,10 +646,66 @@ export function createWorkspaceRunOperations(
   })
   const heartbeatIntervalMs = deps.heartbeatIntervalMs
     ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
+  /** One control block per Workspace root while its run loop is active. */
+  const activeRuns = new Map<string, ActiveRunControl>()
 
   const signalOption = (signal: AbortSignal | undefined) => (
     signal === undefined ? {} : { signal }
   )
+
+  /**
+   * The StopState the loop should adopt at this checkpoint: an explicit stop
+   * request (hard wins over soft) or a caller abort signal. All three stop
+   * dispatching; a soft stop and a caller abort let the running Workers finish,
+   * while a hard stop has already cancelled their activations.
+   */
+  function stopStateAtCheckpoint(
+    control: ActiveRunControl,
+    signal: AbortSignal | undefined,
+  ): StopState | undefined {
+    if (control.stopMode === 'hard') {
+      return {
+        reason: 'hard-stop',
+        message: 'A human requested a hard stop: running Worker activations were cancelled and their running Tasks '
+          + 'are blocked with the task-branch commits and scene preserved; no new Task will be dispatched. '
+          + 'Start a new run to continue from the preserved scene.',
+      }
+    }
+    if (control.stopMode === 'soft') {
+      return {
+        reason: 'soft-stop',
+        message: 'A human requested a soft stop: no new Task will be dispatched and the running Workers are allowed '
+          + 'to finish before the run ends.',
+      }
+    }
+    if (signal?.aborted === true) {
+      return {
+        reason: 'aborted',
+        message: 'The run was aborted by its caller signal: no new Task will be dispatched and the running Workers '
+          + 'are allowed to finish before the run ends.',
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Whether the caller may control this run: the Session that owns the loop,
+   * or an agent on its creation-ancestor chain. Walking the durable parent
+   * chain is the same authority the Host applies to subagent interruption.
+   */
+  function isOwnerOrAncestor(control: ActiveRunControl, caller: Agent): boolean {
+    const callerId = String(caller.id)
+    const seen = new Set<string>()
+    let cursor: string | undefined = control.ownerSessionId
+    while (cursor !== undefined && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === callerId) return true
+      const current = ctx.agents.get(SessionId(cursor))
+      const parent = current?.session.header.parentSession
+      cursor = parent === undefined ? undefined : String(parent)
+    }
+    return false
+  }
 
   async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
     const bound = await workspace.requireBoundMain({
@@ -831,6 +939,7 @@ export function createWorkspaceRunOperations(
       }
       let startedGrantId: string | undefined
       let grantRevoked = false
+      let activeControl: ActiveRunControl | undefined
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined
       try {
         const feature = await resolveFeature(root, requestedFeature)
@@ -946,6 +1055,28 @@ export function createWorkspaceRunOperations(
         const settled: SettledDispatch[] = []
         const plans = planEntries
         let stop: StopState | undefined
+        const runControl: ActiveRunControl = {
+          feature,
+          ownerSessionId: sessionId,
+          grantId: runGrantId,
+          hardStop: new AbortController(),
+          runningWorkers: new Set<string>(),
+        }
+        activeRuns.set(root, runControl)
+        activeControl = runControl
+
+        /**
+         * Fold any stop signal visible at this checkpoint into the loop's
+         * StopState. A hard stop supersedes an earlier soft stop.
+         */
+        const observeStop = (): void => {
+          const checkpointStop = stopStateAtCheckpoint(runControl, input.signal)
+          if (checkpointStop === undefined) return
+          if (stop === undefined
+            || (checkpointStop.reason === 'hard-stop' && stop.reason !== 'hard-stop')) {
+            stop = checkpointStop
+          }
+        }
 
         const updateRunTask = async (taskId: string, patch: Partial<WorkspaceRunTaskState>): Promise<void> => {
           await store.run(async (state) => {
@@ -964,26 +1095,38 @@ export function createWorkspaceRunOperations(
           signal: AbortSignal | undefined,
         ): Promise<WorkerDispatchResult> => {
           const packet = packetInput(agent, feature, taskId, plan, signal)
-          if (plan.readOnly !== true) {
-            await worktrees.create({
-              agent,
-              feature,
-              task: taskId,
-              repos: plan.repos.map(resource => resource.repo),
-              ...signalOption(signal),
-            })
-          }
-          await taskPackets.validate(packet)
-          return await workers.dispatch({
-            ...packet,
-            onWorkerReserved: async (workerId) => {
-              await updateRunTask(taskId, {
-                attempts: attempts.get(taskId) ?? 1,
-                lastWorker: workerId,
-                execution: 'running',
+          let reservedWorker: string | undefined
+          try {
+            if (plan.readOnly !== true) {
+              await worktrees.create({
+                agent,
+                feature,
+                task: taskId,
+                repos: plan.repos.map(resource => resource.repo),
+                ...signalOption(signal),
               })
-            },
-          })
+            }
+            await taskPackets.validate(packet)
+            // The caller abort signal is a soft stop: the loop above stops
+            // dispatching, but a Worker that is already running is left alone
+            // to finish. Only an explicit hard stop cancels its activation.
+            const { signal: _callerSignal, ...dispatchPacket } = packet
+            return await workers.dispatch({
+              ...dispatchPacket,
+              hardStop: runControl.hardStop.signal,
+              onWorkerReserved: async (workerId) => {
+                reservedWorker = workerId
+                runControl.runningWorkers.add(workerId)
+                await updateRunTask(taskId, {
+                  attempts: attempts.get(taskId) ?? 1,
+                  lastWorker: workerId,
+                  execution: 'running',
+                })
+              },
+            })
+          } finally {
+            if (reservedWorker !== undefined) runControl.runningWorkers.delete(reservedWorker)
+          }
         }
 
         const recordTaskResult = (result: WorkspaceRunTaskResult): void => {
@@ -1368,6 +1511,7 @@ export function createWorkspaceRunOperations(
 
         try {
           while (true) {
+            observeStop()
             if (settled.length > 0) {
               const item = settled.shift()!
               inFlight.delete(item.taskId)
@@ -1417,6 +1561,7 @@ export function createWorkspaceRunOperations(
               break
             }
 
+            observeStop()
             await Promise.race([...inFlight.values()])
           }
         } catch (error) {
@@ -1444,6 +1589,9 @@ export function createWorkspaceRunOperations(
         }
         throw error
       } finally {
+        if (activeControl !== undefined && activeRuns.get(root) === activeControl) {
+          activeRuns.delete(root)
+        }
         if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
         try {
           await lease.release()
@@ -1610,6 +1758,104 @@ export function createWorkspaceRunOperations(
         }
       }
       throw error
+    }
+  }
+
+  /**
+   * Stop the one active run of the caller's Workspace. The default is the
+   * soft stop: no new Task is dispatched, the running Workers finish, and the
+   * loop then ends. An explicit hard stop also cancels the running Worker
+   * activations through the ancestor authority of the calling live Agent.
+   */
+  async function stopInternal(input: WorkspaceRunStopInput): Promise<WorkspaceRunStopResult> {
+    input.signal?.throwIfAborted()
+    const agent = input.agent
+    const sessionId = String(agent.id)
+    const mode: WorkspaceRunStopMode = input.mode ?? 'soft'
+    if (mode !== 'soft' && mode !== 'hard') {
+      throw new WorkspaceRunError(
+        'invalid-stop-mode',
+        `Unknown stop mode ${JSON.stringify(mode)}. Use "soft" (the default) or "hard".`,
+        { mode },
+      )
+    }
+    const scope = orchestratorScopes.get(sessionId)
+    const root = scope === undefined
+      ? await boundRoot(agent, input.signal)
+      : await orchestratorGrantRoot(agent, scope.grantId, input.signal)
+    const requestedFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
+    const control = activeRuns.get(root)
+    if (control === undefined) {
+      return {
+        workspace: root,
+        ...(requestedFeature === '' ? {} : { feature: requestedFeature }),
+        mode,
+        stopRequested: false,
+        message: 'No run is active for this Workspace; nothing was stopped.',
+      }
+    }
+    if (requestedFeature !== '' && requestedFeature !== control.feature) {
+      throw new WorkspaceRunError(
+        'invalid-request',
+        `The active run for this Workspace belongs to feature ${JSON.stringify(control.feature)}, not `
+          + `${JSON.stringify(requestedFeature)}. Nothing was stopped.`,
+        { requestedFeature, activeFeature: control.feature },
+      )
+    }
+    if (!isOwnerOrAncestor(control, agent)) {
+      throw new WorkspaceRunError(
+        'stop-not-authorized',
+        `Only the Session that owns run ${control.grantId} or an ancestor on its creation chain may stop it. `
+          + `Session ${sessionId} is neither. Nothing was stopped.`,
+        { owner: control.ownerSessionId, caller: sessionId, grantId: control.grantId },
+      )
+    }
+
+    if (mode === 'hard' && control.stopMode !== 'hard') {
+      control.stopMode = 'hard'
+      control.stopRequestedAt = new Date().toISOString()
+      control.stopRequestedBy = sessionId
+      // Abort before interrupting so a Worker whose activation is not
+      // published yet observes the hard stop when it checks its start signal.
+      control.hardStop.abort()
+      const failures: string[] = []
+      for (const workerId of [...control.runningWorkers]) {
+        try {
+          // Exact live ancestor authority: the Host refuses a caller that is
+          // not on the Worker's creation chain.
+          ctx.subagents.interrupt(SessionId(workerId), { kind: 'ancestor', agent })
+        } catch (error) {
+          failures.push(`${workerId}: ${errorText(error)}`)
+        }
+      }
+      return {
+        workspace: root,
+        feature: control.feature,
+        mode,
+        stopRequested: true,
+        message: `Hard stop requested by Session ${control.stopRequestedBy ?? sessionId} for feature ${control.feature}: no new Task will be dispatched; `
+          + `${control.runningWorkers.size} running Worker activation(s) will be cancelled and their running Tasks `
+          + 'will become blocked with the worktree, task-branch commits and scene preserved (never failed). '
+          + (failures.length === 0 ? '' : `Some Worker interrupts could not be issued: ${failures.join('; ')}.`),
+      }
+    }
+
+    if (control.stopMode === undefined) {
+      control.stopMode = 'soft'
+      control.stopRequestedAt = new Date().toISOString()
+      control.stopRequestedBy = sessionId
+    }
+    const effective = control.stopMode
+    return {
+      workspace: root,
+      feature: control.feature,
+      mode: effective,
+      stopRequested: true,
+      message: effective === 'hard'
+        ? `A hard stop is already requested for feature ${control.feature}; no new Task will be dispatched and the `
+          + 'running Worker activations are being cancelled.'
+        : `Soft stop requested by Session ${control.stopRequestedBy ?? sessionId} for feature ${control.feature}: no new Task will be dispatched; the `
+          + `${control.runningWorkers.size} running Worker(s) are allowed to finish before the run ends.`,
     }
   }
 
@@ -1835,6 +2081,7 @@ export function createWorkspaceRunOperations(
     status: statusInternal,
     issueGrant: issueGrantInternal,
     delegate,
+    stop: stopInternal,
   }
 }
 

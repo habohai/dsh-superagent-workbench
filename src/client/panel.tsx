@@ -11,7 +11,7 @@ import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
 import { WorkspaceClientError, readInitClaim, readInitSelect, readInitStatus } from './api.js'
-import type { WorkspaceRequest, WorkspaceSummary } from './api.js'
+import type { WorkspaceRequest, WorkspaceRunStopRequest, WorkspaceSummary } from './api.js'
 import { fallbackTranslator } from './messages.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { Translator } from './types.js'
@@ -19,6 +19,7 @@ import type { Translator } from './types.js'
 export interface WorkspacePanelProps {
   sessionId?: string
   run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>
+  stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
   overview: WorkspaceOverviewStore
   t?: Translator
 }
@@ -70,7 +71,7 @@ function errorOf(error: unknown): PanelError {
  * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
  */
-export function WorkspacePanel({ sessionId, run, overview, t: providedT }: WorkspacePanelProps): ReactNode {
+export function WorkspacePanel({ sessionId, run, stopRun, overview, t: providedT }: WorkspacePanelProps): ReactNode {
   const t = providedT ?? fallbackTranslator
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -83,6 +84,9 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
   const [formOpen, setFormOpen] = useState(false)
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
+  const [stopMode, setStopMode] = useState<'soft' | 'hard'>('soft')
+  const [stopBusy, setStopBusy] = useState(false)
+  const [stopNotice, setStopNotice] = useState<string | undefined>()
 
   const resetForm = useCallback(() => {
     setSelectedRange(undefined)
@@ -185,6 +189,25 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
     })
   }
 
+  const stopActiveRun = async (): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || stopRun === undefined) return
+    setStopBusy(true)
+    setStopNotice(undefined)
+    setError(undefined)
+    try {
+      const value = await stopRun(sessionId, { action: 'stop', mode: stopMode })
+      const message = value !== null && typeof value === 'object'
+        && typeof (value as { message?: unknown }).message === 'string'
+        ? (value as { message: string }).message
+        : t('run.stopRequested')
+      setStopNotice(message)
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      setStopBusy(false)
+    }
+  }
+
   const enter = (workspace: WorkspaceSummary, takeover: boolean): void => {
     void perform(`enter:${workspace.root}`, {
       action: 'enter',
@@ -271,6 +294,64 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
       <div style={{ color: labelSecondary, marginBottom: 12 }}>
         {t('panel.subtitle')}
       </div>
+
+      {sessionId === undefined || sessionId === '' || stopRun === undefined
+        ? null
+        : (
+          <div
+            data-run-stop
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('run.stopTitle')}</div>
+            <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('run.stopHint')}</div>
+            <fieldset style={{ border: 'none', padding: 0, margin: '0 0 8px' }}>
+              <legend style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                {t('run.stopModeLegend')}
+              </legend>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start', marginBottom: 4 }}>
+                <input
+                  type="radio"
+                  name="superagent-run-stop-mode"
+                  value="soft"
+                  checked={stopMode === 'soft'}
+                  aria-label={t('run.stopSoft')}
+                  onChange={() => setStopMode('soft')}
+                />
+                <span>{t('run.stopSoft')}</span>
+              </label>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+                <input
+                  type="radio"
+                  name="superagent-run-stop-mode"
+                  value="hard"
+                  checked={stopMode === 'hard'}
+                  aria-label={t('run.stopHard')}
+                  onChange={() => setStopMode('hard')}
+                />
+                <span>{t('run.stopHard')}</span>
+              </label>
+            </fieldset>
+            <button
+              type="button"
+              aria-label={t('aria.stopRun')}
+              disabled={stopBusy}
+              onClick={() => { void stopActiveRun() }}
+              style={{ ...secondaryButton, color: danger }}
+            >
+              {stopBusy ? t('run.stopping') : t('run.stopButton')}
+            </button>
+            {stopNotice === undefined
+              ? null
+              : (
+                <div
+                  data-run-stop-notice
+                  style={{ color: labelSecondary, fontSize: 12, marginTop: 6, overflowWrap: 'anywhere' }}
+                >
+                  {stopNotice}
+                </div>
+              )}
+          </div>
+        )}
 
       {sessionId === undefined || sessionId === ''
         ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
