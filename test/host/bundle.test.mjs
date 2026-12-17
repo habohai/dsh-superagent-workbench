@@ -42,6 +42,7 @@ test('the official profile bundle patch loads the plugin and its validated confi
     'workspace-to-tickets',
     'workspace-implement-spec',
     'workspace-report-bug',
+    'workspace-batch',
   ]
   for (const name of packagedSkillNames) {
     const detail = await host.ctx.skills.get(name)
@@ -56,6 +57,15 @@ test('the official profile bundle patch loads the plugin and its validated confi
   assert.equal(runSkill.invocation.userInvocable, true, 'the human can invoke /workspace-run')
   const runSkillDetail = await host.ctx.skills.get('workspace-run')
   assert.match(runSkillDetail.content, /superagent_review/, 'the run skill tells the main Session to close out with the overall review')
+
+  const batchSkill = skills.find(skill => skill.name === 'workspace-batch')
+  assert.ok(batchSkill, 'the plugin registers the workspace-batch skill')
+  assert.equal(batchSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-batch')
+  assert.equal(batchSkill.invocation.userInvocable, true, 'the human can invoke /workspace-batch')
+  const batchSkillDetail = await host.ctx.skills.get('workspace-batch')
+  assert.match(batchSkillDetail.content, /batch_authorize/, 'the batch skill tells the controller to authorize a batch')
+  assert.match(batchSkillDetail.content, /batch_open/, 'the batch skill tells the controller to open the batch items')
+  assert.match(batchSkillDetail.content, /batches\.json/, 'the batch skill names the Host-owned batch record')
 
   const grillSkill = skills.find(skill => skill.name === 'workspace-grill-with-docs')
   assert.ok(grillSkill, 'the plugin registers the workspace-grill-with-docs skill')

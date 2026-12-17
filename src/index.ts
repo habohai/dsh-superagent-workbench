@@ -33,6 +33,7 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import {
   registerWorkspaceGrillWithDocsSkill,
+  registerWorkspaceBatchSkill,
   registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
   registerWorkspaceReportBugSkill,
@@ -54,6 +55,7 @@ import { registerFinalReviewTools } from './final-review-tools.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
+import { BatchStore } from './batch-authorization.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
@@ -183,6 +185,7 @@ export type { TicketExternalReference } from './task-tickets.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+  WORKSPACE_BATCH_SKILL_NAME,
   WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
@@ -302,6 +305,26 @@ export type {
   RunGrantState,
   RunGrantStatus,
 } from './run-grant.js'
+export {
+  BATCH_ITEM_TTL_MS,
+  BATCH_ITEM_STATUSES,
+  BatchAuthorizationError,
+  BatchStore,
+  batchAuthorizationStatePath,
+  createBatchRecord,
+  findBatchItem,
+  revokeUnstartedBatchItems,
+  sweepExpiredBatchItems,
+} from './batch-authorization.js'
+export type {
+  BatchAuthorizationErrorCode,
+  BatchAuthorizationState,
+  BatchItemRecord,
+  BatchItemStatus,
+  BatchRecord,
+  BatchSessionState,
+  CreateBatchInput,
+} from './batch-authorization.js'
 export {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_PLUGIN_TOOLS,
@@ -504,6 +527,7 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceToTicketsSkill(ctx)
   registerWorkspaceImplementSpecSkill(ctx)
   registerWorkspaceReportBugSkill(ctx)
+  registerWorkspaceBatchSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
@@ -557,7 +581,12 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
   const runGrantStore = new RunGrantStore()
+  const batchStore = new BatchStore()
   const runActivity = new WorkspaceRunActivity({
+    // Share the one run store instance so lease writes (acquire / heartbeat /
+    // release) and run loop writes are serialized instead of racing two
+    // read-modify-write tails over the same runs.json.
+    store: runStore,
     isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
@@ -591,6 +620,8 @@ export function apply(ctx: Context, config: Config): void {
     tasks: taskOperations,
     runs: workspaceRunOperations,
     store: new PortfolioControllerStore(),
+    batches: batchStore,
+    runStore,
   })
   registerPortfolioControllerTools(ctx, portfolioControllerOperations)
   registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)

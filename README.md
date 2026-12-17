@@ -10,7 +10,7 @@
 
 - **Workspace**：需求目录，保存仓库 Worktree、文档、票和上下文记录。
 - **主控**：绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
-- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态、为 `(workspace, feature)` 派编排者）；不建票、不改验收、不写 Context 权威。
+- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态、按人授权的批次为 `(workspace, feature)` 派编排者）；不建票、不改验收、不写 Context 权威。
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
 - **收尾**：所有 Task 完成后只做一次整体 code review（由该 feature 的编排者或主控做），最终 PR 和合并由人决定。
 
@@ -147,10 +147,21 @@
 ### 总控会话与跨 Workspace 调度
 
 - 插件数据 `portfolio-controller.json` 里固定**唯一一个**总控会话（一个安装/profile 一个）：`{ sessionId, name: "portfolio-controller", createdAt, updatedAt, promptedAt? }`。它不是任何 Workspace 的 main Session，`workspaces.json` 的 `mainSessionId` 从不指向它；它不按 cwd 解析 Workspace。面板的「总控会话」入口（`superagent-workspace` action `controller-session`）确保该会话存在并返回其 id 供面板打开，首次创建时注入一次总控简报。
-- 总控是普通（非 subagent）会话，只拿白名单 `read` / `glob` / `grep` 与 `superagent_portfolio`。其它工具（`superagent_task`、`superagent_context`、`superagent_run`、`superagent_workspace` 等）被拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`；`superagent_portfolio` 只允许 `workspaces` / `need_you` / `status` / `delegate`，其它 action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。Worker、编排者和普通主控不能调用 `superagent_portfolio`；Worker 策略不变。
-- `superagent_portfolio`：`workspaces` 列出 Workspace；`need_you` 跨 Workspace 聚合 person 阶段票（只读派生，可带 `workspace` 过滤）；`status` 跨 Workspace 读 run 状态（可带 `workspace` / `feature` 过滤）；`delegate` 为 `(workspace, feature)` 派编排者。每个跨 Workspace 调用都显式带 `workspace` root，**不带 cwd 绑定**；`withPortfolioControllerWorkspaceBinding` 只在总控的精确 Session id 上用显式 root 查插件自己的 Workspace 记录。
+- 总控是普通（非 subagent）会话，只拿白名单 `read` / `glob` / `grep` 与 `superagent_portfolio`。其它工具（`superagent_task`、`superagent_context`、`superagent_run`、`superagent_workspace` 等）被拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`；`superagent_portfolio` 只允许 `workspaces` / `need_you` / `status` / `delegate` 与批次 action `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke`，其它 action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。Worker、编排者和普通主控不能调用 `superagent_portfolio`；Worker 策略不变。
+- `superagent_portfolio`：`workspaces` 列出 Workspace；`need_you` 跨 Workspace 聚合 person 阶段票（只读派生，可带 `workspace` 过滤）；`status` 跨 Workspace 读 run 状态（可带 `workspace` / `feature` 过滤）；`delegate` 为已授权批次中的一个 pending `(workspace, feature)` 派编排者；`batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` 管批次（见下）。每个跨 Workspace 调用都显式带 `workspace` root，**不带 cwd 绑定**；`withPortfolioControllerWorkspaceBinding` 只在总控的精确 Session id 上用显式 root 查插件自己的 Workspace 记录。
 - 总控 delegate 先只读校验该 feature 有 `.scratch/<feature>/spec.md` 且有 ready 票；随后 Host 签发总控自己的 run grant（`authorizedBy` = 总控，`workspace` = 该 root，`feature` = 该 feature），不消耗 `/workspace-run` invocation、不依赖调用方 cwd，再派生绑定该 grant 的编排者。编排者启动时 `orchestratorGrantRoot` 用 grant 的 `workspace` 根，且接受 `authorizedBy` 为该 Workspace 主控 **或** 已记录的总控；校验失败仍然拒绝，绝不启动 run。
 - 总控只调度不定义：建票、改验收/权限边界、写 Context 权威等定义权动作都被白名单拒绝；定义权仍在每个 Workspace 的主控。
+
+### 批次授权与批次记录
+
+- 人在总控会话里用一条 `/workspace-batch` 命令授权一批 `(workspace, feature)`：可以列多个 `<workspace root>:<feature>`，也可以写 `all ready`（`/workspace-batch all ready`）。该 skill 仅人可调用（`modelInvocable: false`）；Host 从该总控会话的日志认出这次显式调用并消费它的 invocation seq（`sessions[<controller>].consumedInvocationSeq`），模型凭空发起的授权或重放同一次调用被拒为 `human-invocation-required` / `human-invocation-consumed`。
+- 授权前 Host 只读校验每一项：Workspace 是插件已知 root、feature 有 `.scratch/<feature>/spec.md` 且有至少一张 ready 票；`all ready` 枚举所有已知 Workspace 中满足这一条的 feature，并跳过已在 pending / started 批次项里的 feature。同一命令里的重复 pair、仍被 pending / started 批次项占用的 pair 会被拒（`invalid-request`）。
+- Host 把批次写进插件数据 `batches.json`（`version: 1`）：`batches[<id>] = { id, createdAt, updatedAt, authorizedBy, invocationSeq, allReady, revokedAt?, items }`，`items[]` 每项记录 `id / workspace / feature / status / submittedAt / expiresAt`，以及开工或终态时的 `grantId? / orchestrator? / orchestratorName? / startedAt? / finishedAt? / result? / stopReason? / reason? / revokedAt? / expiredAt?`。`submittedAt` 到 `expiresAt` 恰好 24 小时；`authorizedBy` 是总控 Session。
+- item 状态：`pending`（已授权未开工）→ `started`（已签发该条 grant 并派生编排者）→ `completed` / `stopped` / `failed`；未开工的 `pending` 只能变 `expired`（超过 24h，任一批次读取 / 写入时扫出）或 `revoked`（人撤销）。过期 / 撤销只动 `pending`，`started` 与终态条目不受影响，已在跑的 run 照常跑完。
+- `superagent_portfolio` 的批次 action：`batch_authorize`（人 `/workspace-batch` 后传 `items` 或 `allReady: true`）、`batch_status`（全部批次或按 `batchId` 一个；扫过期并折入 run 结果）、`batch_open`（按 `batchId` 与每条 `{ workspace, feature, plan }` 开工 pending 项）、`batch_revoke`（人 `/workspace-batch revoke` 后把该批仍 pending 的项变 `revoked`）。`delegate` 只能打开已授权批次中的 pending item（可带 `batchId`；只有一个匹配时可省略）；不属于任何授权批次的 `(workspace, feature)` 被拒为 `batch-item-not-authorized`。
+- `batch_open` 只接受 `batchId` 那批里列出的 item：对批次外的 pair（或未知 `batchId`）直接拒绝，绝不越界。逐项只读复查 spec / ready 票后，Host 为每项单独签发 run grant（`authorizedBy` = 总控 Session、`workspace` = 该项 root、`feature` = 该项 feature）并派生绑定该 grant 的编排者，把 `grantId` / `orchestrator` / `startedAt` 记在该 item 上。某条开工失败会把该条记 `failed` 并写 `reason` / `result`（`result` 以 `failed:` 开头），不影响其它条。省略 `items` 用空 plan 开全部 pending 项；对已 started / expired / revoked 的项是跳过，不会重复开工。
+- `batch_status` 把 `started` 项的终态 run 结果折入：run record 的 `grantId` 与 item 的 grant 相同时，`completed` → `completed`，`stopped` → `stopped`（带 `stopReason`）；`running` 保持 `started`；编排者未能启动 run 的 Host failure（`orchestrator-failures.json` 中同 grantId）→ `failed`。`result` 是简短结果行（`completed` / `stopped: <reason>` / `failed: ...` / `expired` / `revoked`）。
+- 重启可接：`batches.json` 与唯一的 `portfolio-controller.json` 都在插件数据里；Host 重启后总控 Session 身份不变，`batch_status` 读回同一批次（状态、提交时间、结果都在），`batch_open` 继续开工同一批中仍 `pending` 的项，不需要也不接受重复授权。批次只是授权来源，不是新的定义权：总控仍不能建票、改验收 / 权限边界、写 Context 权威。
 
 ### 恢复与收尾
 

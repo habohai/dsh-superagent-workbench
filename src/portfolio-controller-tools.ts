@@ -58,6 +58,44 @@ const PORTFOLIO_RUN_ROW_SCHEMA = {
   },
 } as const
 
+const PORTFOLIO_BATCH_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    submittedAt: { type: 'string', required: true },
+    expiresAt: { type: 'string', required: true },
+    grantId: { type: 'string' },
+    orchestrator: { type: 'string' },
+    orchestratorName: { type: 'string' },
+    startedAt: { type: 'string' },
+    finishedAt: { type: 'string' },
+    result: { type: 'string' },
+    stopReason: { type: 'string' },
+    reason: { type: 'string' },
+    revokedAt: { type: 'string' },
+    expiredAt: { type: 'string' },
+  },
+} as const
+
+const PORTFOLIO_BATCH_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    createdAt: { type: 'string', required: true },
+    updatedAt: { type: 'string', required: true },
+    authorizedBy: { type: 'string', required: true },
+    invocationSeq: { type: 'number', required: true },
+    allReady: { type: 'boolean', required: true },
+    revokedAt: { type: 'string' },
+    items: { type: 'array', required: true, items: PORTFOLIO_BATCH_ITEM_SCHEMA },
+  },
+} as const
+
 const PORTFOLIO_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -67,6 +105,8 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     workspaces: { type: 'array', items: PORTFOLIO_WORKSPACE_SCHEMA },
     tasks: { type: 'array', items: PORTFOLIO_NEED_YOU_ROW_SCHEMA },
     runs: { type: 'array', items: PORTFOLIO_RUN_ROW_SCHEMA },
+    batches: { type: 'array', items: PORTFOLIO_BATCH_SCHEMA },
+    batch: PORTFOLIO_BATCH_SCHEMA,
     warnings: { type: 'array', items: { type: 'string' } },
     workspace: { type: 'string' },
     feature: { type: 'string' },
@@ -96,6 +136,10 @@ export function registerPortfolioControllerTools(
       + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
       + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
       + 'Action "status" reads run status across Workspaces, optionally filtered by workspace root and feature (read-only). '
+      + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-batch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
+      + 'Action "batch_status" reads all batches (or one by batchId), sweeps unstarted items past their deadline to expired, and folds terminal run results. '
+      + 'Action "batch_open" opens pending items of one authorized batch by batchId with their Task Packet plans: each item gets its own run grant (authorizedBy = this Session) and Run Orchestrator, and an item outside the batch is refused. '
+      + 'Action "batch_revoke" is called after a human /workspace-batch revoke and revokes only still-pending items; started runs continue. '
       + 'Action "delegate" schedules one (workspace, feature): the Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
       + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace main Session and over-privileged calls are refused. '
       + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
@@ -103,9 +147,18 @@ export function registerPortfolioControllerTools(
     parameters: {
       action: {
         type: 'string',
-        enum: ['workspaces', 'need_you', 'status', 'delegate'],
+        enum: [
+          'workspaces',
+          'need_you',
+          'status',
+          'delegate',
+          'batch_authorize',
+          'batch_status',
+          'batch_open',
+          'batch_revoke',
+        ],
         required: true,
-        description: 'Read Workspaces, aggregate need_you, read run status, or delegate one (workspace, feature) to a Run Orchestrator.',
+        description: 'Read Workspaces, aggregate need_you, read run status, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect and revoke a batch of (workspace, feature) items.',
       },
       workspace: {
         type: 'string',
@@ -123,6 +176,38 @@ export function registerPortfolioControllerTools(
           properties: RUN_PLAN_PARAMETERS,
         },
         description: 'Task Packet inputs for pending Tasks, for delegate. The Host fixes this plan for the run; the controller cannot widen acceptance, permissions, repositories, or write boundaries.',
+      },
+      batchId: {
+        type: 'string',
+        description: 'Batch id returned by batch_authorize. Required for delegate, batch_open and batch_revoke; optional filter for batch_status.',
+      },
+      allReady: {
+        type: 'boolean',
+        description: 'Use true with batch_authorize to authorize every feature that has a spec and at least one ready ticket across the known Workspaces (the human\'s "all ready" command). Do not combine with items.',
+      },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            workspace: { type: 'string', required: true },
+            feature: { type: 'string', required: true },
+            plan: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: RUN_PLAN_PARAMETERS,
+              },
+            },
+          },
+        },
+        description: 'Batch items. For batch_authorize: the exact (workspace, feature) pairs the human listed. For batch_open: the pending items to open, each with its Task Packet plan. Never name an item outside the authorized batch.',
+      },
+      reason: {
+        type: 'string',
+        description: 'Optional human reason recorded on the revoked items of batch_revoke.',
       },
     },
     isConcurrencySafe: () => false,
@@ -170,6 +255,62 @@ export function registerPortfolioControllerTools(
           warnings: result.warnings,
         }
       }
+      if (args.action === 'batch_authorize') {
+        const items = args.items?.map(item => ({ workspace: item.workspace, feature: item.feature }))
+        const result = await operations.authorizeBatch({
+          agent,
+          ...(items === undefined ? {} : { items }),
+          ...(args.allReady === undefined ? {} : { allReady: args.allReady }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'batch_authorize',
+          message: result.message,
+          batch: result.batch,
+        }
+      }
+      if (args.action === 'batch_status') {
+        const result = await operations.batchStatus({
+          agent,
+          ...(args.batchId === undefined ? {} : { batchId: args.batchId }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'batch_status',
+          message: result.message,
+          batches: result.batches,
+        }
+      }
+      if (args.action === 'batch_open') {
+        const batchId = typeof args.batchId === 'string' ? args.batchId.trim() : ''
+        if (batchId === '') throw new Error('batchId is required for batch_open.')
+        const result = await operations.openBatch({
+          agent,
+          batchId,
+          ...(args.items === undefined ? {} : { items: args.items }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'batch_open',
+          message: result.message,
+          batch: result.batch,
+        }
+      }
+      if (args.action === 'batch_revoke') {
+        const batchId = typeof args.batchId === 'string' ? args.batchId.trim() : ''
+        if (batchId === '') throw new Error('batchId is required for batch_revoke.')
+        const result = await operations.revokeBatch({
+          agent,
+          batchId,
+          ...(args.reason === undefined ? {} : { reason: args.reason }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'batch_revoke',
+          message: result.message,
+          batch: result.batch,
+        }
+      }
       if (args.action === 'delegate') {
         const workspace = typeof args.workspace === 'string' ? args.workspace.trim() : ''
         if (workspace === '') {
@@ -184,6 +325,7 @@ export function registerPortfolioControllerTools(
           workspace,
           feature,
           plan: args.plan ?? [],
+          ...(args.batchId === undefined ? {} : { batchId: args.batchId }),
           signal: exec.signal,
         })
         return {
