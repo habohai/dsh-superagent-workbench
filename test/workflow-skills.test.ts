@@ -11,6 +11,7 @@ function read(path: string): string {
 const toSpec = read('assets/skills/workspace-to-spec.md')
 const toTickets = read('assets/skills/workspace-to-tickets.md')
 const implementSpec = read('assets/skills/workspace-implement-spec.md')
+const reportBug = read('assets/skills/workspace-report-bug.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -76,6 +77,32 @@ test('workspace-implement-spec is a thin alias of the shared workspace-run loop 
   assert.match(implementSpec, /`\/workspace-run` remains\s+available/)
   assert.match(implementSpec, /does not create a second run state/)
   assert.match(implementSpec, /never uses an external issue tracker or Gitee/)
+})
+
+test('workspace-report-bug writes a local bug Task ticket with the embedded diagnosis protocol', () => {
+  assert.match(reportBug, /explicitly invoking `\/workspace-report-bug`/)
+  assert.match(reportBug, /Regression of/)
+  assert.match(reportBug, /\*\*Kind:\*\* bug/)
+  assert.match(reportBug, /execution must\s+be `done`/)
+  assert.match(reportBug, /recorded discovery source/)
+  assert.match(reportBug, /reopen or change the original done Task/)
+  assert.match(reportBug, /bug_matches/)
+  assert.match(reportBug, /report_bug/)
+  assert.match(reportBug, /same `Regression of` first/)
+  assert.match(reportBug, /creation is never blocked/)
+  assert.match(reportBug, /ready-for-agent/)
+  assert.match(reportBug, /docs\/bugs/)
+  assert.match(reportBug, /single source of truth/)
+  assert.match(reportBug, /Embedded diagnosis protocol/)
+  assert.match(reportBug, /\*\*Reproduce\*\*/)
+  assert.match(reportBug, /\*\*Locate layer\*\*/)
+  assert.match(reportBug, /\*\*Root-cause hypothesis\*\*/)
+  assert.match(reportBug, /\*\*Minimal verification\*\*/)
+  assert.match(reportBug, /\*\*Fix scope\*\*/)
+  assert.equal(reportBug.includes('diagnosing-bugs'), false,
+    'the skill does not reference or depend on the external diagnosis skill')
+  assert.equal(reportBug.includes('external issue tracker'), true)
+  assert.equal(reportBug.includes('Gitee'), true)
 })
 
 test('active plugin docs and the grill handoff use the prefixed workflow commands', () => {

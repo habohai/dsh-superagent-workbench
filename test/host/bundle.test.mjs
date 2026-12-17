@@ -63,6 +63,7 @@ test('the official profile bundle patch loads the plugin and its validated confi
     'workspace-to-spec': /Do not ask additional requirement questions/,
     'workspace-to-tickets': /Do not write anything until the human explicitly confirms/,
     'workspace-implement-spec': /thin alias of `workspace-run`/,
+    'workspace-report-bug': /Regression of/,
   }
   for (const [name, semantics] of Object.entries(prefixedWorkflowSkills)) {
     const skill = skills.find(candidate => candidate.name === name)

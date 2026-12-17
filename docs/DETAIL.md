@@ -81,6 +81,15 @@
 - `workspace-implement-spec` 是 `workspace-run` 的薄别名：不是第二套 orchestrator、run store、Worker 调度或 review 路径，而是读取同目录的 `workspace-run.md` 并走同一套 `superagent_run` 循环、状态、租约、集成与 review。Host 在 `workspace-run-operations` 的显式调用判断里同时接受 `workspace-run` 与 `workspace-implement-spec`（skill-invocation 事件，或用户消息首行 `/workspace-implement-spec` 命令形式），仍是一次消费一次；`/workspace-run` 保持可用。
 - spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 与 `workspace-implement-spec` 先列出每条未决项及其影响范围，由人明确确认后才继续（也可拒绝或先回 `workspace-grill-with-docs`）；这不是硬闸门，不宣称达成共识，也不在本 feature 里结算或移除未决项。
 
+### Bug 反馈（`workspace-report-bug`）
+
+- 仅人类可调用（`userInvocable: true`、`modelInvocable: false`），并加入 Worker 的插件 skill 禁用列表；provider 保持 `dsh-superagent-workbench`，描述随 `localizeHostText` 走中英文。模型和 Worker 都不能自建 bug 票。
+- 一次只处理一个 feature，票写入 `.scratch/<feature>/issues/NN-*.md`；票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。`Regression of` 指向的 Task 必须存在且 `execution` 为 `done`，否则 Host 拒绝并说明原因；追溯不到时允许显式「无」，但必须同时记录发现来源（谁、何时、何处）。
+- 票内记录现象、复现步骤、期望与实际、原 Task；新票固定 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。原 `done` Task 状态不变，不重开、不改写。
+- 建票前用 `superagent_task` 的 `bug_matches` 列相近票：同 feature 且 `Regression of` 相同的票优先，其次按标题/现象文本相似度；只提示，由人决定新建还是追加，不阻断建票。
+- skill 资产内置插件自己的精简诊断协议：复现（最小化步骤）→ 定位层级（配置/契约/实现/环境）→ 根因假设 → 最小验证 → 定修复范围。诊断不是硬闸门，不依赖也不引用外部诊断 skill；结论写进票，供后续 fix Task 共用。
+- 单一事实源就是这张本地 Task 票：不写 `docs/bugs/`，不调用 Gitee/GitHub/GitLab 等外部 issue tracker；最终由人确认修好并关闭 bug。
+
 ### 上下文
 
 - `docs/notes/context.md` 使用人类可读、机器可解析的稳定记录格式：稳定 id、日期、来源/作者、来源性质、状态、影响范围、决定/问题、未决问题、取代关系、链接。
@@ -148,7 +157,7 @@
 | `superagent_init` | 初始化状态查询、范围选择后的执行（`execute`）、范围 3 侦察（`recon`） |
 | `superagent_context` | 主会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
 | `superagent_context_brief` | 只读，按需获取同一规则生成的 context brief（Worker 禁用） |
-| `superagent_task` | 读取 Task、就绪 frontier、改执行状态、追加 Report、集成（`integrate`） |
+| `superagent_task` | 读取 Task、就绪 frontier、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report、集成（`integrate`） |
 | `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
 | `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
 | `superagent_run` | 启动/查询一次确定性的 `/workspace-run` 循环 |
@@ -160,6 +169,7 @@
 | `workspace-implement-spec` skill | `workspace-run` 的薄别名，共用同一 `superagent_run` 循环与授权；仅人可调用 |
 | `workspace-to-spec` skill | 从现有对话/文档/grill 结论整理一个 feature 的 spec；仅人可调用 |
 | `workspace-to-tickets` skill | 先给方案再写本地 `.scratch` Task 票；仅人可调用 |
+| `workspace-report-bug` skill | 把人类报告的 bug 写成带 `Kind: bug` / `Regression of` 的本地 fix Task 票；仅人可调用 |
 
 所有工具带 `superagent_` 前缀，仅主会话可用；Worker 被显式拒绝或从工具列表中移除。
 

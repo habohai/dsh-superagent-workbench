@@ -34,6 +34,7 @@ import {
   registerWorkspaceGrillWithDocsSkill,
   registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
+  registerWorkspaceReportBugSkill,
   registerWorkspaceRunSkill,
   registerWorkspaceToSpecSkill,
   registerWorkspaceToTicketsSkill,
@@ -66,6 +67,7 @@ export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
   WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
+  WORKSPACE_REPORT_BUG_SKILL_NAME,
   WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES,
   WORKSPACE_RUN_SKILL_NAME,
   WORKSPACE_TO_SPEC_SKILL_NAME,
@@ -280,6 +282,7 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceToSpecSkill(ctx)
   registerWorkspaceToTicketsSkill(ctx)
   registerWorkspaceImplementSpecSkill(ctx)
+  registerWorkspaceReportBugSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)

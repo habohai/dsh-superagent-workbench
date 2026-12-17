@@ -31,6 +31,9 @@ export const WORKSPACE_TO_TICKETS_SKILL_NAME = 'workspace-to-tickets'
 /** Human-only thin alias of `workspace-run`. */
 export const WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME = 'workspace-implement-spec'
 
+/** Human-only bug feedback intake that writes a local bug Task ticket. */
+export const WORKSPACE_REPORT_BUG_SKILL_NAME = 'workspace-report-bug'
+
 /**
  * Skill ids whose explicit human invocation authorizes the same one-shot
  * `superagent_run` loop. They share one authorization and consumption record.
@@ -61,6 +64,11 @@ const TO_TICKETS_DESCRIPTION = 'Plugin-local ticket workflow: after the human ex
 const IMPLEMENT_SPEC_DESCRIPTION = 'Plugin-local implement workflow: after the human explicitly invokes /workspace-implement-spec, follow the same Superagent Task graph loop through superagent_run as /workspace-run. '
   + 'It is a thin alias sharing the same run state, lease, integration, and review, not a second orchestrator. '
   + 'Uses only the local .scratch workflow, never an external issue tracker or Gitee work items.'
+
+const REPORT_BUG_DESCRIPTION = 'Plugin-local bug feedback intake: after the human explicitly invokes /workspace-report-bug, turn one reported bug into a local Task ticket in .scratch/<feature>/issues/ carrying Kind: bug and Regression of: <feature>/<NN>. '
+  + 'Validate that the originating Task exists and its execution is done, or accept an explicit 无 only together with a recorded discovery source; show near-duplicate tickets without blocking creation. '
+  + 'The ticket body records the phenomenon, reproduction steps, expected vs actual behavior, and the originating Task, and embeds the plugin\'s compact diagnosis protocol (reproduce -> locate layer -> root-cause hypothesis -> minimal verification -> fix scope). '
+  + 'A new ticket is written with Status: ready-for-agent and an empty Blocked by so it enters the dispatchable frontier; nothing is written to docs/bugs and it never calls Gitee or another external issue tracker.'
 
 interface WorkspaceSkillRegistration {
   readonly name: string
@@ -168,6 +176,20 @@ export function registerWorkspaceImplementSpecSkill(ctx: Context): void {
     name: WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
     description: IMPLEMENT_SPEC_DESCRIPTION,
     assetFile: 'workspace-implement-spec.md',
+    modelInvocable: false,
+  })
+}
+
+/**
+ * Register the packaged `workspace-report-bug` skill. It is human-invocable
+ * only: the model and Workers must never create bug tickets on their own.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceReportBugSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_REPORT_BUG_SKILL_NAME,
+    description: REPORT_BUG_DESCRIPTION,
+    assetFile: 'workspace-report-bug.md',
     modelInvocable: false,
   })
 }

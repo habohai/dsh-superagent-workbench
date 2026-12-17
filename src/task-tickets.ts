@@ -49,10 +49,183 @@ export interface ParsedTicket {
   whatToBuild?: string
   blockedBy: string
   triageStatus?: string
+  kind?: string
+  regressionOf?: string
+  phenomenon?: string
+  discoverySource?: string
   execution?: string
   worker?: string
   reports?: string
   executionEntries: ExecutionEntry[]
+}
+
+/** Ticket kinds the plugin understands; an absent Kind is a normal Task. */
+export const TICKET_KINDS = ['bug'] as const
+
+/** Recognized ticket kind value. */
+export type TicketKind = (typeof TICKET_KINDS)[number]
+
+/** One resolved feature-qualified regression reference. */
+export interface RegressionReference {
+  feature: string
+  number: string
+  id: string
+}
+
+/**
+ * Normalize a `**Kind:**` value. An absent or blank Kind stays undefined so
+ * every pre-existing ticket keeps parsing as a normal Task.
+ * @param value - raw Kind field value.
+ * @returns the lowercase kind, or undefined.
+ */
+export function normalizeTicketKind(value: string | undefined): string | undefined {
+  const text = value?.trim().toLowerCase()
+  return text === undefined || text === '' ? undefined : text
+}
+
+/**
+ * Whether a ticket is explicitly marked as a bug.
+ * @param value - parsed Kind field value.
+ * @returns true only for `Kind: bug`.
+ */
+export function isBugKind(value: string | undefined): boolean {
+  return normalizeTicketKind(value) === 'bug'
+}
+
+/**
+ * Whether a `**Regression of:**` value explicitly opts out of a target.
+ * @param value - raw Regression of field value.
+ * @returns true for the explicit "无"/none forms.
+ */
+export function isNoRegression(value: string | undefined): boolean {
+  const text = value?.trim() ?? ''
+  if (text === '') return false
+  return /^(?:无|none|n\/a|—|–|-+)[.。]?$/iu.test(text)
+    || /^无\s*(?:[（(][^）)]*[）)])?[.。]?$/u.test(text)
+}
+
+/**
+ * Parse a `<feature>/<NN>` regression reference. A bare `<NN>` resolves
+ * against the ticket's own feature.
+ * @param value - raw Regression of field value.
+ * @param feature - feature owning the ticket.
+ * @returns the normalized reference, or undefined when the value is not a
+ *   ticket id.
+ */
+export function parseRegressionReference(
+  value: string,
+  feature: string,
+): RegressionReference | undefined {
+  const raw = value.trim()
+  const qualified = /^([^/\s]+)\/(\d+)$/u.exec(raw)
+  if (qualified !== null) {
+    const referencedFeature = qualified[1] ?? ''
+    const number = qualified[2] ?? ''
+    return { feature: referencedFeature, number, id: `${referencedFeature}/${number}` }
+  }
+  const numeric = /^#?(\d+)$/u.exec(raw)
+  if (numeric !== null) {
+    const number = numeric[1] ?? ''
+    return { feature, number, id: `${feature}/${number}` }
+  }
+  return undefined
+}
+
+/**
+ * Build the file-name slug for a new ticket title. Unicode letters and digits
+ * are kept so a Chinese bug title still yields a stable file name.
+ * @param title - ticket title.
+ * @returns a non-empty lowercase slug.
+ */
+export function ticketSlug(title: string): string {
+  const slug = title
+    .toLocaleLowerCase()
+    .replace(/[^\p{Letter}\p{Number}]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 60)
+    .replace(/-+$/u, '')
+  return slug === '' ? 'bug' : slug
+}
+
+/** Input for rendering one new bug ticket. */
+export interface BugTicketDraft {
+  number: string
+  title: string
+  phenomenon: string
+  reproduction: string
+  expected: string
+  actual: string
+  regressionOf: string
+  originatingTask: string
+  discoverySource?: string
+}
+
+/**
+ * Render a new local bug Task ticket. The ticket is immediately dispatchable:
+ * `Status: ready-for-agent` and an empty `Blocked by`.
+ * @param draft - normalized bug report fields.
+ * @returns the whole ticket markdown.
+ */
+export function renderBugTicket(draft: BugTicketDraft): string {
+  return [
+    `# ${draft.number}: ${draft.title}`,
+    '',
+    `**What to build:** Fix the reported bug: ${draft.title}`,
+    '',
+    '**Blocked by:** None (can start immediately)',
+    '',
+    '**Status:** ready-for-agent',
+    '',
+    '**Kind:** bug',
+    `**Regression of:** ${draft.regressionOf}`,
+    ...(draft.discoverySource === undefined ? [] : [`**Discovery source:** ${draft.discoverySource}`]),
+    '',
+    '## Bug report',
+    '',
+    `**Phenomenon:** ${draft.phenomenon}`,
+    `**Reproduction:** ${draft.reproduction}`,
+    `**Expected:** ${draft.expected}`,
+    `**Actual:** ${draft.actual}`,
+    `**Originating Task:** ${draft.originatingTask}`,
+    '',
+    '- [ ] Reproduce the reported phenomenon.',
+    '- [ ] Fix the root cause within the fix Task scope.',
+    '- [ ] Verify the fix with the reproduction steps and record the result.',
+    '',
+  ].join('\n')
+}
+
+function similarityTokens(text: string): Set<string> {
+  const normalized = text.toLocaleLowerCase()
+  const tokens = new Set<string>()
+  for (const word of normalized.match(/[a-z0-9]+/gu) ?? []) {
+    if (word.length > 1) tokens.add(word)
+  }
+  const han = normalized.replace(/[^\p{Script=Han}]/gu, '')
+  for (let index = 0; index < han.length - 1; index += 1) {
+    tokens.add(han.slice(index, index + 2))
+  }
+  if (han.length === 1) tokens.add(han)
+  return tokens
+}
+
+/**
+ * Token Jaccard similarity used for near-duplicate bug hints. ASCII words and
+ * Chinese character bigrams are compared so both languages work without an
+ * external search dependency.
+ * @param left - one text block.
+ * @param right - the other text block.
+ * @returns 0..1 similarity.
+ */
+export function bugTextSimilarity(left: string, right: string): number {
+  const first = similarityTokens(left)
+  const second = similarityTokens(right)
+  if (first.size === 0 || second.size === 0) return 0
+  let intersection = 0
+  for (const token of first) {
+    if (second.has(token)) intersection += 1
+  }
+  return intersection / (first.size + second.size - intersection)
 }
 
 interface DocumentLines {
@@ -171,6 +344,10 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
   let whatToBuild: string | undefined
   let blockedBy = ''
   let triageStatus: string | undefined
+  let kind: string | undefined
+  let regressionOf: string | undefined
+  let phenomenon: string | undefined
+  let discoverySource: string | undefined
   let execution: string | undefined
   let worker: string | undefined
   let reports: string | undefined
@@ -182,7 +359,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
         continue
       }
     }
-    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
+    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Kind|Regression of|Phenomenon|Discovery source|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
     if (fieldMatch === null) continue
     const key = fieldMatch[1]
     const value = (fieldMatch[2] ?? '').trim()
@@ -190,6 +367,10 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
       case 'What to build': if (whatToBuild === undefined) whatToBuild = value; break
       case 'Blocked by': if (blockedBy === '') blockedBy = value; break
       case 'Status': if (triageStatus === undefined && value !== '') triageStatus = value; break
+      case 'Kind': if (kind === undefined && value !== '') kind = value; break
+      case 'Regression of': if (regressionOf === undefined && value !== '') regressionOf = value; break
+      case 'Phenomenon': if (phenomenon === undefined && value !== '') phenomenon = value; break
+      case 'Discovery source': if (discoverySource === undefined && value !== '') discoverySource = value; break
       case 'Execution': if (execution === undefined && value !== '') execution = value; break
       case 'Worker': if (worker === undefined && value !== '') worker = value; break
       case 'Reports': if (reports === undefined && value !== '') reports = value; break
@@ -201,6 +382,10 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
     ...(whatToBuild === undefined ? {} : { whatToBuild }),
     blockedBy,
     ...(triageStatus === undefined ? {} : { triageStatus }),
+    ...(kind === undefined ? {} : { kind }),
+    ...(regressionOf === undefined ? {} : { regressionOf }),
+    ...(phenomenon === undefined ? {} : { phenomenon }),
+    ...(discoverySource === undefined ? {} : { discoverySource }),
     ...(execution === undefined ? {} : { execution }),
     ...(worker === undefined ? {} : { worker }),
     ...(reports === undefined ? {} : { reports }),

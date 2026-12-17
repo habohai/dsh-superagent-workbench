@@ -9,7 +9,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { registerHostTool } from './host-i18n.js'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
-import type { TaskListResult, TaskOperations, TaskReadinessResult, TaskView } from './task-operations.js'
+import type {
+  TaskBugMatchResult,
+  TaskListResult,
+  TaskOperations,
+  TaskReadinessResult,
+  TaskView,
+} from './task-operations.js'
 import type { TaskIntegrationOperations } from './task-integration-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -66,6 +72,8 @@ const TASK_SCHEMA = {
     title: { type: 'string', required: true },
     file: { type: 'string', required: true },
     triageStatus: { type: 'string' },
+    kind: { type: 'string' },
+    regressionOf: { type: 'string' },
     execution: { type: 'string', required: true },
     worker: { type: 'string', required: true },
     reportsSummary: { type: 'string', required: true },
@@ -77,6 +85,22 @@ const TASK_SCHEMA = {
     ready: { type: 'boolean', required: true },
     reasons: { type: 'array', required: true, items: { type: 'string' } },
     errors: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+const BUG_MATCH_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    kind: { type: 'string' },
+    regressionOf: { type: 'string' },
+    execution: { type: 'string', required: true },
+    score: { type: 'number', required: true },
+    sameRegression: { type: 'boolean', required: true },
+    reasons: { type: 'array', required: true, items: { type: 'string' } },
   },
 } as const
 
@@ -153,6 +177,8 @@ const TASK_RESULT_SCHEMA = {
     task: TASK_SCHEMA,
     changed: { type: 'boolean' },
     execution: { type: 'integer' },
+    file: { type: 'string' },
+    matches: { type: 'array', items: BUG_MATCH_SCHEMA },
     worktree: {
       type: 'object',
       additionalProperties: false,
@@ -226,6 +252,19 @@ function describeReadiness(result: TaskReadinessResult): string {
   return parts.join('\n')
 }
 
+function describeBugMatches(result: TaskBugMatchResult, title: string): string {
+  if (result.matches.length === 0) {
+    return `No near-duplicate tickets found in feature ${result.feature} for ${JSON.stringify(title)}.`
+  }
+  const lines = result.matches.map(match => (
+    `- ${match.id} ${JSON.stringify(match.title)} (execution=${match.execution}, `
+      + `score=${match.score}, ${match.reasons.join('; ')})`
+  ))
+  return `Near-duplicate tickets in feature ${result.feature} for ${JSON.stringify(title)} `
+    + '(same Regression of first, then title/phenomenon similarity; informational only, creation is not blocked):'
+    + `\n${lines.join('\n')}`
+}
+
 /**
  * Register the plugin's Task tool.
  * @param ctx - real DSH Host context.
@@ -240,11 +279,11 @@ export function registerTaskTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
-    description: 'Read Superagent Task tickets and their ready frontier, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
+    description: 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'readiness', 'set_execution', 'append_report', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        enum: ['list', 'readiness', 'set_execution', 'append_report', 'bug_matches', 'report_bug', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
         description: 'Task operation to perform.',
       },
@@ -278,6 +317,34 @@ export function registerTaskTools(
       reference: {
         type: 'string',
         description: 'Report reference (path, commit, or link) for append_report.',
+      },
+      title: {
+        type: 'string',
+        description: 'Concise bug title for bug_matches and report_bug.',
+      },
+      phenomenon: {
+        type: 'string',
+        description: 'What the human observed, for bug_matches and report_bug.',
+      },
+      reproduction: {
+        type: 'string',
+        description: 'Reproduction steps for report_bug; summarize numbered steps on one line.',
+      },
+      expected: {
+        type: 'string',
+        description: 'Expected behavior for report_bug.',
+      },
+      actual: {
+        type: 'string',
+        description: 'Actual behavior for report_bug.',
+      },
+      regressionOf: {
+        type: 'string',
+        description: 'Regression of target <feature>/<NN> whose Task execution is done, or 无 with discoverySource for report_bug/bug_matches.',
+      },
+      discoverySource: {
+        type: 'string',
+        description: 'Who/when/where the bug was discovered; required when Regression of is 无.',
       },
       repos: {
         type: 'array',
@@ -361,6 +428,59 @@ export function registerTaskTools(
           task: result.task,
           changed: result.changed,
           ...(result.execution === undefined ? {} : { execution: result.execution }),
+        }
+      }
+      if (action === 'bug_matches') {
+        if (args.title === undefined) throw new Error('title is required for bug_matches.')
+        const result = await operations.findBugMatches({
+          agent,
+          feature,
+          title: args.title,
+          ...(args.phenomenon === undefined ? {} : { phenomenon: args.phenomenon }),
+          ...(args.regressionOf === undefined ? {} : { regressionOf: args.regressionOf }),
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: describeBugMatches(result, args.title),
+          workspace: result.workspace,
+          feature: result.feature,
+          matches: result.matches,
+        }
+      }
+      if (action === 'report_bug') {
+        if (args.title === undefined) throw new Error('title is required for report_bug.')
+        if (args.phenomenon === undefined) throw new Error('phenomenon is required for report_bug.')
+        if (args.reproduction === undefined) throw new Error('reproduction is required for report_bug.')
+        if (args.expected === undefined) throw new Error('expected is required for report_bug.')
+        if (args.actual === undefined) throw new Error('actual is required for report_bug.')
+        if (args.regressionOf === undefined) throw new Error('regressionOf is required for report_bug.')
+        const result = await operations.reportBug({
+          agent,
+          feature,
+          title: args.title,
+          phenomenon: args.phenomenon,
+          reproduction: args.reproduction,
+          expected: args.expected,
+          actual: args.actual,
+          regressionOf: args.regressionOf,
+          ...(args.discoverySource === undefined ? {} : { discoverySource: args.discoverySource }),
+          signal: exec.signal,
+        })
+        const matchNote = result.matches.length === 0
+          ? 'No near-duplicate tickets were found.'
+          : `Near-duplicate tickets were listed for the human: ${result.matches.map(match => match.id).join(', ')}.`
+        return {
+          action,
+          message: `Created bug ticket ${result.task.id} (${result.file}) with Kind: bug and `
+            + `Regression of: ${result.task.regressionOf ?? '无'}; Status: ready-for-agent and an empty Blocked by. `
+            + matchNote,
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+          file: result.file,
+          matches: result.matches,
         }
       }
       if (action === 'create_worktree') {
