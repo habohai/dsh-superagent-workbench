@@ -3,7 +3,7 @@
  *
  * Keep this module free of Node-only imports and DSH runtime packages so the
  * browser bundle can build the same route request the Host validates. The
- * channel only carries the two reads the panel needs; write actions and
+ * channel only carries the reads the panel needs; write actions and
  * `init-claim` stay on the existing session command. The Client reaches it
  * same-origin over HTTP(S) in Web or through the DSH Desktop `dsh-app`
  * protocol bridge for the `dsh-app://app` application origin.
@@ -13,7 +13,7 @@
 export const WORKSPACE_PANEL_READ_PATH = '/superagent-workbench/api/read'
 
 /** Read actions the route accepts. */
-export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status'] as const
+export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you'] as const
 
 /** One read the panel may make through the remote route. */
 export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[number]

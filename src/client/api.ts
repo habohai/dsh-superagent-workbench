@@ -46,6 +46,68 @@ export interface WorkspaceResult {
   workspace: WorkspaceSummary
 }
 
+/** What one person-stage ticket still waits for. */
+export type NeedYouWaitingFor = 'answer' | 'review' | 'blocked'
+
+/** One person-stage ticket row returned by the need-you read. */
+export interface NeedYouTaskRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: NeedYouWaitingFor
+  execution: string
+}
+
+/** Result of the read-only need-you action. */
+export interface NeedYouResult {
+  workspace: string
+  tasks: NeedYouTaskRow[]
+}
+
+/** The four person-stage row kinds the panel distinguishes. */
+export type NeedYouKind = 'review' | 'blocked' | 'failed' | 'needs-decision'
+
+/**
+ * Classify one person-stage row. `waitsFor` alone merges blocked and failed;
+ * the ticket execution state tells them apart.
+ * @param task - person-stage row fields.
+ * @returns the panel kind for that row.
+ */
+export function needYouKind(task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution'>): NeedYouKind {
+  if (task.waitsFor === 'answer') return 'needs-decision'
+  if (task.waitsFor === 'review') return 'review'
+  return task.execution === 'failed' ? 'failed' : 'blocked'
+}
+
+function isNeedYouTaskRow(value: unknown): value is NeedYouTaskRow {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const row = value as Record<string, unknown>
+  return typeof row.id === 'string'
+    && typeof row.feature === 'string'
+    && typeof row.title === 'string'
+    && (row.waitsFor === 'answer' || row.waitsFor === 'review' || row.waitsFor === 'blocked')
+    && typeof row.execution === 'string'
+}
+
+/**
+ * Read the need-you result shape from one command result.
+ * @param value - parsed command result.
+ * @returns the current Workspace root and its person-stage rows.
+ */
+export function readNeedYou(value: unknown): NeedYouResult {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as { workspace?: unknown; tasks?: unknown }
+    if (typeof record.workspace === 'string' && Array.isArray(record.tasks)
+      && record.tasks.every(isNeedYouTaskRow)) {
+      return { workspace: record.workspace, tasks: record.tasks }
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the need-you operation.',
+    'unexpectedNeedYou',
+  )
+}
+
 export interface WorkspaceRequest {
   action:
     | 'list'
@@ -58,6 +120,7 @@ export interface WorkspaceRequest {
     | 'init-status'
     | 'init-claim'
     | 'init-select'
+    | 'need-you'
   path?: string
   title?: string
   takeover?: boolean
@@ -73,6 +136,7 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedList'
   | 'unexpectedOverview'
   | 'unexpectedStatus'
+  | 'unexpectedNeedYou'
   | 'unexpectedClaim'
   | 'unexpectedSelect'
 
@@ -151,7 +215,8 @@ export async function runWorkspaceRequest(
   if (sessionId === undefined || sessionId === '') {
     throw new WorkspaceClientError('Open a Session to use Superagent Workbench.', 'noSession')
   }
-  if (readTransport !== undefined && (request.action === 'overview' || request.action === 'init-status')) {
+  if (readTransport !== undefined
+    && (request.action === 'overview' || request.action === 'init-status' || request.action === 'need-you')) {
     const outcome = await readWorkspacePanel(readTransport, sessionId, {
       action: request.action,
       ...(request.path === undefined ? {} : { path: request.path }),

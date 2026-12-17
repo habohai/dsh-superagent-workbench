@@ -24,9 +24,10 @@
 - 识别并校验现有 Workbench 布局，只读导入，或创建最小布局并注册为 DSH 项目。
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
+- 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
-- 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
-- 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。其他命令继续使用 DSH 通用命令卡片；命令协议、记录内容和只读路由均未改变。
+- 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
+- 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/待你处理/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。其他命令继续使用 DSH 通用命令卡片；命令协议、记录内容和只读路由均未改变。
 - 工具/参数 description、skill description 和命令 description 在插件加载时按 DSH 已保存的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 
 ### 初始化（`workspace-init` skill）
