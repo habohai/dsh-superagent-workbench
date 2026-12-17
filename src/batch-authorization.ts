@@ -64,6 +64,8 @@ export interface BatchItemRecord {
   orchestratorName?: string
   startedAt?: string
   finishedAt?: string
+  /** When the controller observed this item's overall review verdict pass. */
+  reviewPassedAt?: string
   /** Short outcome line once the item is terminal. */
   result?: string
   /** Run stop reason when the run ended `stopped`. */
@@ -87,6 +89,8 @@ export interface BatchRecord {
   allReady: boolean
   /** Set when a human revoked the batch; only pending items are affected. */
   revokedAt?: string
+  /** Set once no pending or started item remains; the batch is over. */
+  endedAt?: string
   items: BatchItemRecord[]
 }
 
@@ -235,6 +239,30 @@ export function revokeUnstartedBatchItems(
   batch.revokedAt = at
   batch.updatedAt = at
   return revoked
+}
+
+/**
+ * Mark every batch that has no pending or started item as ended. The marker
+ * is derived from the item states and written once; a repeated call is a
+ * no-op, so duplicate settle / advance calls never move `endedAt`.
+ * @param state - batch authorization state to update in place.
+ * @param now - clock used for the new marker.
+ * @returns the batches that became ended in this call.
+ */
+export function endFinishedBatches(
+  state: BatchAuthorizationState,
+  now: number = Date.now(),
+): BatchRecord[] {
+  const at = new Date(now).toISOString()
+  const ended: BatchRecord[] = []
+  for (const batch of Object.values(state.batches)) {
+    if (batch.endedAt !== undefined) continue
+    if (batch.items.some(item => item.status === 'pending' || item.status === 'started')) continue
+    batch.endedAt = at
+    batch.updatedAt = at
+    ended.push(batch)
+  }
+  return ended
 }
 
 function emptyState(): BatchAuthorizationState {

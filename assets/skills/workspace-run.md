@@ -166,7 +166,14 @@ same one-shot human authorization.
    `auxiliary`. Never claim a pass while findings exist, never create a Review
    Task, and do not record the review before every Task is done and integrated.
    New Tasks reopen the review; report them instead of claiming the feature is
-   all done. Preserve review history in the Workspace review file and do not
+   all done.
+   The orchestrator reports its state to the Session that authorized it with
+   the same-tree `send_message` tool: `SUPERAGENT_REPORT completed` after a
+   recorded review pass, `SUPERAGENT_REPORT need-human` when a ticket waits
+   for a person (other features keep running), and `SUPERAGENT_REPORT failed`
+   when the run stopped or failed. Those reports wake that Session; they are
+   notifications, not a new authorization. A duplicate report is harmless.
+ Preserve review history in the Workspace review file and do not
    duplicate a recorded cycle. Final PR/merge remains with the human; do not
    open a PR, push, or merge a trunk branch.
 7. Keep the authorization boundary. The run does not change scope, acceptance

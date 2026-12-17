@@ -93,6 +93,41 @@ records the grant id and orchestrator on the item as `started`.
   Workspace document. Report states and results from the tool rather than
   writing or editing that file.
 
+## Orchestrator reports and advancing the batch
+
+Run Orchestrators report to this controller with the same-tree `send_message`
+tool, which wakes this Session. The report's first line is one of
+`SUPERAGENT_REPORT completed`, `SUPERAGENT_REPORT need-human` or
+`SUPERAGENT_REPORT failed`, followed by the workspace, feature, grant and a
+one-line reason.
+
+- `completed`: the feature finished and its overall review verdict is pass.
+  Read `batch_status` (or call `batch_advance`) before acting so a duplicate
+  report is a no-op. Call `superagent_portfolio`
+  `{"action": "batch_advance", "batchId": "<id>"}`. It records the pass once
+  and returns `newlyPassed`, `passed` and `next` — the first still-pending
+  item of the batch — or `ended: true`. Report the pass to the human, then
+  open `next` with `batch_open` and its Task Packet plan. If `ended` is true,
+  tell the human the batch ended and open nothing.
+- `need-human`: a feature waits for a person (a person-stage ticket, a blocked
+  or needs-decision Report, or an unanswered question). Do not stop, revoke or
+  wait for the other items — they keep running. Read the ticket with
+  `{"action": "need_you"}` (aggregated across Workspaces; pass `workspace` to
+  narrow) and surface it to the human: Workspace, feature, ticket id, and what
+  it waits for.
+- `failed`: the run stopped or failed. Tell the human the stop reason and the
+  feature; the other items keep running.
+
+Repeated reports and repeated advances are idempotent: `batch_advance` reports
+a pass only the first time, `batch_open` skips every non-pending item, and a
+batch whose `endedAt` is set has nothing left to open. Never reopen an item or
+report the same pass twice to "retry" a report.
+
+`batch_advance` only records the review pass and names the next item; it never
+dispatches. It returns `next` without a plan, so prepare that item's Task
+Packet plan from its own tickets (never invent acceptance or widen
+permissions) and call `batch_open` yourself.
+
 The controller still only schedules. It never creates or edits tickets,
 acceptance criteria, goals, non-goals, Context authority or permission
 boundaries; those stay with each Workspace main Session and over-privileged

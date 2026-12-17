@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   BATCH_ITEM_TTL_MS,
   createBatchRecord,
+  endFinishedBatches,
   findBatchItem,
   revokeUnstartedBatchItems,
   sweepExpiredBatchItems,
@@ -119,4 +120,20 @@ test('allReady records whether the items were resolved from the human all-ready 
   })
   assert.equal(batch.allReady, true)
   assert.equal(batch.items[0]!.status, 'pending')
+})
+
+
+test('a batch ends once no pending or started item remains and the end marker is idempotent', () => {
+  const batch = newBatch()
+  const state = stateOf(batch)
+  assert.deepEqual(endFinishedBatches(state, NOW), [], 'a batch with pending items has not ended')
+  batch.items[0]!.status = 'started'
+  batch.items[1]!.status = 'completed'
+  assert.deepEqual(endFinishedBatches(state, NOW + 1000), [], 'a started item keeps the batch open')
+  batch.items[0]!.status = 'completed'
+  const ended = endFinishedBatches(state, NOW + 2000)
+  assert.equal(ended.length, 1)
+  assert.equal(batch.endedAt, new Date(NOW + 2000).toISOString())
+  assert.deepEqual(endFinishedBatches(state, NOW + 3000), [], 'a repeated call is a no-op')
+  assert.equal(batch.endedAt, new Date(NOW + 2000).toISOString())
 })

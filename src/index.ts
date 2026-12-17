@@ -53,6 +53,7 @@ import { createWorkspaceRunOperations } from './workspace-run-operations.js'
 import { registerWorkspaceRunTools } from './workspace-run-tools.js'
 import { createFinalReviewOperations } from './final-review-operations.js'
 import { registerFinalReviewTools } from './final-review-tools.js'
+import { FinalReviewStore } from './final-review.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
@@ -601,11 +602,13 @@ export function apply(ctx: Context, config: Config): void {
     isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
+  const finalReviewStore = new FinalReviewStore()
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
     git,
     policies: workerPolicies,
+    store: finalReviewStore,
     runStore,
   })
   registerFinalReviewTools(ctx, finalReviewOperations)
@@ -633,6 +636,7 @@ export function apply(ctx: Context, config: Config): void {
     store: new PortfolioControllerStore(),
     batches: batchStore,
     runStore,
+    reviews: finalReviewStore,
   })
   registerPortfolioControllerTools(ctx, portfolioControllerOperations)
   registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)

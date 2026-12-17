@@ -2898,6 +2898,15 @@ export function createWorkspaceRunOperations(
       })
     const name = orchestratorSessionName(feature, issued.grantId)
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
+    // The orchestrator reports to the Session that authorized it: the root of
+    // its own subagent tree (address `lead`; a nested authorizer keeps its
+    // full tree path). It never resolves a recipient by working directory.
+    let reportTo = 'lead'
+    try {
+      reportTo = ctx.subagents.namesOf(agent).self
+    } catch {
+      // Fall back to the tree root's fixed model-facing name.
+    }
     orchestratorScopes.register({
       sessionId: orchestratorId,
       workspace: root,
@@ -2927,6 +2936,7 @@ export function createWorkspaceRunOperations(
             grantId: issued.grantId,
             workspace: root,
             taskCount: planEntries.size,
+            reportTo,
           }),
         }] as ContentBlock[],
         delivery: 'caller',

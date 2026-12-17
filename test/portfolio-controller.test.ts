@@ -29,8 +29,14 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_status'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_open'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_revoke'))
+  assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_advance'))
   assert.match(prompt, /workspace-batch/)
   assert.match(prompt, /batch_authorize/)
+  assert.match(prompt, /SUPERAGENT_REPORT <state>/u)
+  assert.match(prompt, /- "completed":/u)
+  assert.match(prompt, /- "need-human":/u)
+  assert.match(prompt, /- "failed":/u)
+  assert.match(prompt, /batch_advance/u)
 })
 
 test('the Portfolio Controller whitelist allows only its own tool and read-only tools', () => {
@@ -64,6 +70,7 @@ test('only the exact controller Session is subject to the controller role guard'
       'batch_status',
       'batch_open',
       'batch_revoke',
+      'batch_advance',
     ]) {
       assert.equal(
         portfolioControllerToolDenial('controller-session', 'superagent_portfolio', { action }),

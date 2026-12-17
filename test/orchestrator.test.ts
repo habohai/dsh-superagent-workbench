@@ -80,12 +80,17 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
   assert.match(prompt, /superagent_review/u)
   assert.match(prompt, /findingTasks/u)
   assert.match(prompt, /close_issues/u)
+  assert.match(prompt, /send_message/u)
+  assert.match(prompt, /SUPERAGENT_REPORT completed/u)
+  assert.match(prompt, /SUPERAGENT_REPORT need-human/u)
+  assert.match(prompt, /SUPERAGENT_REPORT failed/u)
+  assert.match(prompt, /"lead"/u)
 })
 
 test('the orchestrator tool whitelist is read-only tools plus the scheduling and review families', () => {
   assert.deepEqual(
     [...ORCHESTRATOR_TOOL_ALLOWLIST].sort(),
-    ['glob', 'grep', 'read', 'superagent_review', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
+    ['glob', 'grep', 'read', 'send_message', 'superagent_review', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
   )
   assert.equal(ORCHESTRATOR_MIN_SUBAGENT_DEPTH, 2)
 })
@@ -112,6 +117,7 @@ test('a registered orchestrator may use scheduling authority but no definition a
       undefined,
     )
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_review', { action: 'auxiliary', feature: 'demo' }), undefined)
+    assert.equal(orchestratorToolDenial(sessionId, 'send_message', { agent: 'lead', message: 'SUPERAGENT_REPORT completed' }), undefined)
 
     assert.equal(orchestratorToolDenial(sessionId, 'write', {} )?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'run_code', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
