@@ -3,7 +3,7 @@ import { describe, test } from 'node:test'
 import { Config } from '../src/config.js'
 
 const validate = Config as unknown as (value: unknown) => {
-  worker: { maxConcurrent: number }
+  worker: { maxConcurrent: number; globalMaxConcurrent: number }
   git: { timeoutMs: number; concurrency: number }
   run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number }
   verify: { timing: string; repos: Record<string, { command: string; timeoutMs: number }> }
@@ -12,7 +12,7 @@ const validate = Config as unknown as (value: unknown) => {
 describe('Config', () => {
   test('fills the official defaults', () => {
     assert.deepEqual(validate({}), {
-      worker: { maxConcurrent: 3 },
+      worker: { maxConcurrent: 3, globalMaxConcurrent: 6 },
       git: { timeoutMs: 120_000, concurrency: 4 },
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 },
       verify: { timing: 'each', repos: {} },
@@ -21,11 +21,11 @@ describe('Config', () => {
 
   test('accepts explicit valid values', () => {
     assert.deepEqual(validate({
-      worker: { maxConcurrent: 64 },
+      worker: { maxConcurrent: 64, globalMaxConcurrent: 12 },
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000 },
     }), {
-      worker: { maxConcurrent: 64 },
+      worker: { maxConcurrent: 64, globalMaxConcurrent: 12 },
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000 },
       verify: { timing: 'each', repos: {} },
@@ -41,6 +41,23 @@ describe('Config', () => {
     assert.throws(
       () => validate({ worker: { maxConcurrent: 0 } }),
       /worker\.maxConcurrent/,
+    )
+  })
+
+  test('defaults the global Worker cap to 6 and accepts an explicit cap', () => {
+    assert.equal(validate({}).worker.globalMaxConcurrent, 6)
+    assert.equal(validate({ worker: { maxConcurrent: 2 } }).worker.globalMaxConcurrent, 6)
+    assert.equal(validate({ worker: { maxConcurrent: 2, globalMaxConcurrent: 10 } }).worker.globalMaxConcurrent, 10)
+  })
+
+  test('rejects an invalid global Worker cap', () => {
+    assert.throws(
+      () => validate({ worker: { globalMaxConcurrent: 0 } }),
+      /worker\.globalMaxConcurrent/,
+    )
+    assert.throws(
+      () => validate({ worker: { globalMaxConcurrent: 1.5 } }),
+      /worker\.globalMaxConcurrent/,
     )
   })
 

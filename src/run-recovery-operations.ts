@@ -34,6 +34,7 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import {
   DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
+  workspaceRunLeaseKey,
 } from './workspace-run-activity.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { resolveWorkspaceFeature } from './workspace-run-operations.js'
@@ -456,7 +457,10 @@ export function createRunRecoveryOperations(
       const agent = input.agent
       const signal = input.signal
       const root = await boundRoot(agent, signal)
-      return await activity.serialize(root, async () => {
+      // The recovery lease is feature-level too: recovering one feature must
+      // not block a run of a different feature in the same Workspace.
+      const feature = await resolveWorkspaceFeature(root, input.feature)
+      return await activity.serialize(workspaceRunLeaseKey(root, feature), async () => {
         const current = await boundRoot(agent, signal)
         if (current !== root) {
           throw new RunRecoveryError(
@@ -464,10 +468,10 @@ export function createRunRecoveryOperations(
             `The Session's bound Workspace changed from ${root} to ${current} while recovery was waiting.`,
           )
         }
-        const lease = await activity.tryAcquire(root, 'recovery', String(agent.id))
+        const lease = await activity.tryAcquire(root, 'recovery', String(agent.id), feature)
         if (lease === undefined) {
-          const snapshot = await activity.snapshot(root)
-          const active = snapshot?.kind ?? activity.activeKind(root)
+          const snapshot = await activity.snapshot(root, feature)
+          const active = snapshot?.kind ?? activity.activeKind(root, feature)
           const holder = snapshot === undefined
             ? ''
             : ` It is held by Session ${snapshot.holder} (${snapshot.kind}); `
@@ -475,13 +479,12 @@ export function createRunRecoveryOperations(
               + `and the holder is ${snapshot.holderActive ? 'live' : 'not live'}.`
           throw new RunRecoveryError(
             'workspace-busy',
-            `Cannot recover while a live ${active === 'run' ? '/workspace-run loop' : 'Workspace activity'} is active for this Workspace. `
+            `Cannot recover feature ${feature} while a live ${active === 'run' ? '/workspace-run loop' : 'Workspace activity'} is active for this feature. `
               + 'Wait for it to finish; recovery will not reclassify a running Task with a live Worker or duplicate its Report.'
               + holder,
           )
         }
         try {
-          const feature = await resolveWorkspaceFeature(root, input.feature)
           const listed = await tasks.list({
             agent,
             feature,

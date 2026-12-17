@@ -31,6 +31,12 @@ export interface Config {
   worker: {
     /** Maximum formal Workers active in one Workspace run. */
     maxConcurrent: number
+    /**
+     * Maximum formal Workers active across all runs in this Host (and a
+     * direct Worker dispatch). Over the cap a dispatch queues with a readable
+     * wait reason instead of failing.
+     */
+    globalMaxConcurrent: number
   }
   /** Git process limits shared by the plugin's local Git operations. */
   git: {
@@ -59,7 +65,8 @@ export interface Config {
 export const Config: z<Config> = z.object({
   worker: z.object({
     maxConcurrent: z.natural().min(1).default(3),
-  }).default({ maxConcurrent: 3 }),
+    globalMaxConcurrent: z.natural().min(1).default(6),
+  }).default({ maxConcurrent: 3, globalMaxConcurrent: 6 }),
   git: z.object({
     timeoutMs: z.natural().min(5_000).default(120_000),
     concurrency: z.natural().min(1).max(32).default(4),

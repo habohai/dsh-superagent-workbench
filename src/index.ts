@@ -33,6 +33,7 @@ import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
 import {
   registerWorkspaceGrillWithDocsSkill,
+  registerWorkspaceBatchSkill,
   registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
   registerWorkspaceReportBugSkill,
@@ -45,15 +46,18 @@ import { createTaskIntegrationOperations } from './task-integration-operations.j
 import { createExternalIssueOperations } from './external-issue-operations.js'
 import { createExternalIssueImportOperations } from './external-issue-import-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
+import { GlobalWorkerCapacityLimiter } from './worker-capacity.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
 import { createWorkspaceRunOperations } from './workspace-run-operations.js'
 import { registerWorkspaceRunTools } from './workspace-run-tools.js'
 import { createFinalReviewOperations } from './final-review-operations.js'
 import { registerFinalReviewTools } from './final-review-tools.js'
+import { FinalReviewStore } from './final-review.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
-import { WorkspaceRunStore } from './workspace-run.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
+import { BatchStore } from './batch-authorization.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
@@ -62,6 +66,14 @@ import {
   orchestratorScopes,
   withOrchestratorWorkspaceBinding,
 } from './orchestrator.js'
+import {
+  PortfolioControllerStore,
+  createPortfolioControllerOperations,
+  portfolioControllerScopes,
+  refreshPortfolioControllerScopes,
+  withPortfolioControllerWorkspaceBinding,
+} from './portfolio-controller.js'
+import { registerPortfolioControllerTools } from './portfolio-controller-tools.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -175,6 +187,7 @@ export type { TicketExternalReference } from './task-tickets.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
+  WORKSPACE_BATCH_SKILL_NAME,
   WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
@@ -254,6 +267,7 @@ export {
   DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
   defaultWorkspaceRunActivity,
+  workspaceRunLeaseKey,
 } from './workspace-run-activity.js'
 export type {
   WorkspaceRunActivityKind,
@@ -294,6 +308,26 @@ export type {
   RunGrantState,
   RunGrantStatus,
 } from './run-grant.js'
+export {
+  BATCH_ITEM_TTL_MS,
+  BATCH_ITEM_STATUSES,
+  BatchAuthorizationError,
+  BatchStore,
+  batchAuthorizationStatePath,
+  createBatchRecord,
+  findBatchItem,
+  revokeUnstartedBatchItems,
+  sweepExpiredBatchItems,
+} from './batch-authorization.js'
+export type {
+  BatchAuthorizationErrorCode,
+  BatchAuthorizationState,
+  BatchItemRecord,
+  BatchItemStatus,
+  BatchRecord,
+  BatchSessionState,
+  CreateBatchInput,
+} from './batch-authorization.js'
 export {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_PLUGIN_TOOLS,
@@ -355,6 +389,26 @@ export type {
   TaskIntegrationResult,
 } from './task-integration-operations.js'
 export {
+  INTEGRATION_QUEUE_TERMINAL_STATUSES,
+  IntegrationQueue,
+  IntegrationQueueStore,
+  integrationQueueStatePath,
+  isIntegrationQueueTerminal,
+} from './integration-queue.js'
+export type {
+  IntegrationQueueFailure,
+  IntegrationQueueRequest,
+  IntegrationQueueRequestKind,
+  IntegrationQueueResult,
+  IntegrationQueueRunner,
+  IntegrationQueueRunnerOutcome,
+  IntegrationQueueState,
+  IntegrationQueueStatus,
+  IntegrationQueueSubmitInput,
+  IntegrationQueueSubmitResult,
+  IntegrationQueueWorkspace,
+} from './integration-queue.js'
+export {
   checkTaskRepoGates,
   isPathInScope,
   mergeTaskBranch,
@@ -393,6 +447,13 @@ export type {
   WorkerDispatchResult,
   WorkerOperations,
 } from './worker-operations.js'
+export { GlobalWorkerCapacityLimiter } from './worker-capacity.js'
+export type {
+  GlobalWorkerCapacity,
+  WorkerCapacityAcquireOptions,
+  WorkerCapacitySlot,
+  WorkerCapacityWait,
+} from './worker-capacity.js'
 export {
   TASK_PACKET_REPORT_FIELDS,
   TASK_PACKET_REPORT_TOOL,
@@ -452,15 +513,21 @@ export function apply(ctx: Context, config: Config): void {
 
   const store = new WorkspaceStore()
   const baseOperations = createWorkspaceOperations(ctx, store)
+  // The Portfolio Controller is a normal Session that is never bound to a
+  // Workspace: its reads and delegation name the explicit Workspace root.
+  const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(baseOperations)
   // A live run orchestrator is a subagent-origin Session, never a bound main
   // Session; its Workspace check resolves through the grant root registered
   // at delegation time. Every other Agent keeps the normal main binding.
-  const operations = withOrchestratorWorkspaceBinding(baseOperations)
+  const operations = withOrchestratorWorkspaceBinding(controllerAwareOperations)
+  portfolioControllerScopes.clear()
+  void refreshPortfolioControllerScopes().catch((error: unknown) => {
+    ctx.logger.warn('superagent: reading the Portfolio Controller identity failed: %o', error)
+  })
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
   const taskOperations = createTaskOperations(ctx, operations)
-  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations)
   registerWorkspaceReadRoute(ctx, operations, initOperations, taskOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
@@ -470,6 +537,7 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceToTicketsSkill(ctx)
   registerWorkspaceImplementSpecSkill(ctx)
   registerWorkspaceReportBugSkill(ctx)
+  registerWorkspaceBatchSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
@@ -515,23 +583,32 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerTaskPacketTools(ctx, taskPacketOperations)
   const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const globalWorkerCapacity = new GlobalWorkerCapacityLimiter(effective.worker.globalMaxConcurrent)
   const workerOperations = createWorkerOperations(ctx, {
     tasks: taskOperations,
     taskPackets: taskPacketOperations,
     policies: workerPolicies,
+    capacity: globalWorkerCapacity,
   })
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
   const runGrantStore = new RunGrantStore()
+  const batchStore = new BatchStore()
   const runActivity = new WorkspaceRunActivity({
+    // Share the one run store instance so lease writes (acquire / heartbeat /
+    // release) and run loop writes are serialized instead of racing two
+    // read-modify-write tails over the same runs.json.
+    store: runStore,
     isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
+  const finalReviewStore = new FinalReviewStore()
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
     git,
     policies: workerPolicies,
+    store: finalReviewStore,
     runStore,
   })
   registerFinalReviewTools(ctx, finalReviewOperations)
@@ -552,6 +629,17 @@ export function apply(ctx: Context, config: Config): void {
     verifyTiming: effective.verify.timing,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
+  const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    runs: workspaceRunOperations,
+    store: new PortfolioControllerStore(),
+    batches: batchStore,
+    runStore,
+    reviews: finalReviewStore,
+  })
+  registerPortfolioControllerTools(ctx, portfolioControllerOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
@@ -564,7 +652,22 @@ export function apply(ctx: Context, config: Config): void {
   registerRunRecoveryTools(ctx, runRecoveryOperations)
 
   ctx.on('agent/disposed', ({ agent }) => {
-    orchestratorScopes.release(String(agent.id))
+    const sessionId = String(agent.id)
+    const scope = orchestratorScopes.get(sessionId)
+    if (scope === undefined) return undefined
+    // A suspended orchestrator run keeps its scope: the Host will wake this
+    // Session with a message and it must still resolve its grant/plan and keep
+    // its scheduling-only tool policy. Release once the run is terminal.
+    void runStore.read().then((state) => {
+      const record = state.runs[workspaceRunStateKey(scope.workspace, scope.feature)]
+      const keep = record !== undefined
+        && record.grantId === scope.grantId
+        && record.owner === sessionId
+        && (record.status === 'waiting-integration' || record.status === 'running')
+      if (!keep) orchestratorScopes.release(sessionId)
+    }).catch(() => {
+      orchestratorScopes.release(sessionId)
+    })
     return undefined
   }, { global: true })
   ctx.effect(() => () => {

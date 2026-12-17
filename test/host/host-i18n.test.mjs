@@ -32,7 +32,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
   const host = await openRealHost({ bundle: true, extraPatch: ZH_LOCALE_PATCH })
   try {
     const tools = superagentTools(host.ctx)
-    assert.equal(tools.length, 10)
+    assert.equal(tools.length, 11)
     for (const tool of tools) {
       assert.match(tool.description, CJK, `${tool.name} description is Chinese`)
       const parameters = descriptions(tool.parameters)
@@ -47,7 +47,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     ], 'identifiers and enum values stay unchanged')
 
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
-    assert.equal(skills.length, 7)
+    assert.equal(skills.length, 8)
     for (const skill of skills) {
       assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
     }

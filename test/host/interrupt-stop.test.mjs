@@ -482,6 +482,7 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   const starts = []
   const aborts = []
   let orchestratorStep = 0
+  let handledWakes = 0
   const worker = stopScriptedWorker({
     'demo/01': {
       gate,
@@ -496,6 +497,15 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
+      const wakeMessages = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (wakeMessages.length > handledWakes) {
+        handledWakes = wakeMessages.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakeMessages.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
       if (orchestratorStep === 0) {
         orchestratorStep = 1
         const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]

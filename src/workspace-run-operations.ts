@@ -22,10 +22,16 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isIntegrationQueueTerminal } from './integration-queue.js'
+import type { IntegrationQueueRequest } from './integration-queue.js'
 import type { ContextOperations } from './context-operations.js'
 import type { ContextScopeEntry } from './context-record.js'
 import { WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES } from './skills.js'
-import { isVerificationBlockedTask, isWorkerReportEntry } from './task-integration-operations.js'
+import {
+  integrationQueueFailure,
+  isVerificationBlockedTask,
+  isWorkerReportEntry,
+} from './task-integration-operations.js'
 import type {
   TaskIntegrationOperations,
   TaskIntegrationResult,
@@ -54,17 +60,28 @@ import {
 } from './run-grant.js'
 import type { RunGrantRecord, RunGrantStatus } from './run-grant.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
-import type { WorkspaceRunRecord, WorkspaceRunTaskState } from './workspace-run.js'
+import type {
+  WorkspaceRunPendingRequest,
+  WorkspaceRunProgress,
+  WorkspaceRunProgressTaskResult,
+  WorkspaceRunRecord,
+  WorkspaceRunTaskState,
+} from './workspace-run.js'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   clearOrchestratorFailures,
   orchestratorPrompt,
   orchestratorScopes,
   orchestratorSessionName,
+  readOrchestratorFailures,
   recordOrchestratorFailure,
   sameTaskPlan,
 } from './orchestrator.js'
 import type { OrchestratorScope } from './orchestrator.js'
+import {
+  isPortfolioControllerSession,
+  portfolioControllerScopes,
+} from './portfolio-controller.js'
 
 /** Pre-authorized bounded repair applied only to the one automatic retry. */
 export interface WorkspaceRunTaskRepair {
@@ -126,6 +143,12 @@ export interface WorkspaceRunDelegateInput {
   feature?: string
   /** The Task Packet plan chosen by the main Session; the Host fixes it for the run. */
   plan: WorkspaceRunTaskPlan[]
+  /**
+   * Explicit Workspace root for the Portfolio Controller's delegate. The
+   * controller is never bound to a Workspace, so it always names the root;
+   * a bound main Session omits it.
+   */
+  workspace?: string
   signal?: AbortSignal
 }
 
@@ -149,6 +172,8 @@ export interface WorkspaceRunDelegateResult {
 export interface WorkspaceRunStatusInput {
   agent: Agent
   feature?: string
+  /** Explicit Workspace root for a Portfolio Controller read (no cwd binding). */
+  workspace?: string
   signal?: AbortSignal
 }
 
@@ -248,7 +273,8 @@ export interface WorkspaceRunTaskSummary {
 export interface WorkspaceRunResult {
   workspace: string
   feature: string
-  status: 'completed' | 'stopped'
+  /** `waiting-integration` means the run is suspended and the same grant stays valid. */
+  status: 'completed' | 'stopped' | 'waiting-integration'
   stopReason?: string
   stopTaskId?: string
   stopMessage?: string
@@ -261,6 +287,8 @@ export interface WorkspaceRunResult {
   stoppedTaskIds: string[]
   contextRecordIds: string[]
   warnings: string[]
+  /** Queue requests a suspended run is still waiting for. */
+  pendingIntegrationIds?: string[]
   message: string
 }
 
@@ -278,6 +306,8 @@ export interface WorkspaceRunStatusResult {
     stopMessage?: string
     mainSessionId: string
     maxConcurrent: number
+    /** Readable reason while a dispatch is queued behind the global Worker cap. */
+    waitReason?: string
   }
   taskSummaries: WorkspaceRunTaskSummary[]
   ready: string[]
@@ -309,6 +339,7 @@ interface StopState {
  * checkpoint instead of blocking inside a wait.
  */
 interface ActiveRunControl {
+  workspace: string
   feature: string
   /** Session that called start and is running the loop. */
   ownerSessionId: string
@@ -326,6 +357,50 @@ interface SettledDispatch {
   taskId: string
   result?: WorkerDispatchResult
   error?: unknown
+  /** Plan used for this dispatch (the repaired plan for the one bounded retry). */
+  plan?: WorkspaceRunTaskPlan
+  /** Whether this settled dispatch is the single pre-authorized repair retry. */
+  retry?: boolean
+  /** The previous Worker outcome a repair retry follows. */
+  retryResult?: WorkspaceRunPendingRequest['retryResult']
+}
+
+/** Fresh accumulated progress for a new run. */
+function emptyRunProgress(): WorkspaceRunProgress {
+  return {
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    warnings: [],
+    tasks: {},
+    attempts: {},
+    launched: [],
+    closeoutRepos: [],
+    pending: [],
+    verificationTaskIds: [],
+    closeoutVerifiedRepos: [],
+    wokenRequestIds: [],
+  }
+}
+
+/** Copy a persisted progress object into a complete shape (tolerant of older records). */
+function normalizeRunProgress(raw: Partial<WorkspaceRunProgress> | undefined): WorkspaceRunProgress {
+  return {
+    dispatchedTaskIds: [...(raw?.dispatchedTaskIds ?? [])],
+    completedTaskIds: [...(raw?.completedTaskIds ?? [])],
+    stoppedTaskIds: [...(raw?.stoppedTaskIds ?? [])],
+    contextRecordIds: [...(raw?.contextRecordIds ?? [])],
+    warnings: [...(raw?.warnings ?? [])],
+    tasks: { ...(raw?.tasks ?? {}) },
+    attempts: { ...(raw?.attempts ?? {}) },
+    launched: [...(raw?.launched ?? [])],
+    closeoutRepos: [...(raw?.closeoutRepos ?? [])],
+    pending: [...(raw?.pending ?? [])],
+    verificationTaskIds: [...(raw?.verificationTaskIds ?? [])],
+    closeoutVerifiedRepos: [...(raw?.closeoutVerifiedRepos ?? [])],
+    wokenRequestIds: [...(raw?.wokenRequestIds ?? [])],
+  }
 }
 
 function errorText(error: unknown): string {
@@ -645,7 +720,7 @@ export function createWorkspaceRunOperations(
     verifyTiming?: VerificationTiming
   },
 ): WorkspaceRunOperations {
-  const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
+  const { workspace, tasks, taskPackets, workers, integration, context } = deps
   const verifyTiming: VerificationTiming = deps.verifyTiming ?? 'each'
   const store = deps.store ?? new WorkspaceRunStore()
   const grants = deps.grants ?? new RunGrantStore()
@@ -657,6 +732,123 @@ export function createWorkspaceRunOperations(
     ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
   /** One control block per Workspace root while its run loop is active. */
   const activeRuns = new Map<string, ActiveRunControl>()
+
+  /**
+   * Re-register the durable orchestrator scope of a suspended run. The scope
+   * is in memory only and is legitimately dropped when the orchestrator's
+   * turn ended; a Host restart or a cold resume needs it rebuilt from the
+   * persisted run record before the orchestrator Session calls any tool again.
+   */
+  function ensureSuspendedOrchestratorScope(record: WorkspaceRunRecord, grant: RunGrantRecord): void {
+    if (record.owner === undefined || record.grantId === undefined) return
+    if (grant.orchestrator !== record.owner) return
+    if (orchestratorScopes.has(record.owner)) return
+    orchestratorScopes.register({
+      sessionId: record.owner,
+      workspace: record.workspace,
+      feature: record.feature,
+      grantId: record.grantId,
+      authorizedBy: record.mainSessionId,
+      name: orchestratorSessionName(record.feature, record.grantId),
+      plan: record.plan ?? [],
+      startedAt: record.startedAt,
+      started: true,
+    })
+  }
+
+  /**
+   * The Host wake-up for a suspended orchestrator run.
+   *
+   * The submission of the integration queue request recorded the orchestrator
+   * Session as its `submitter`. When that request reaches a terminal status
+   * and the run is persisted as `waiting-integration`, the Host sends that
+   * Session a message telling it to call `superagent_run` start again under
+   * the SAME grant. The message is sent through the subagent tree (from the
+   * live main Session, the tree root) so a settled, cold orchestrator Session
+   * is resumed as well.
+   */
+  async function wakeSuspendedRun(request: IntegrationQueueRequest): Promise<void> {
+    try {
+      const state = await store.read()
+      const record = state.runs[workspaceRunStateKey(request.workspace, request.feature)]
+      if (record === undefined || record.status !== 'waiting-integration') return
+      if (record.owner !== request.submitter) return
+      const progress = record.progress
+      if (progress === undefined || !progress.pending.some(op => op.requestId === request.id)) return
+      if (record.grantId === undefined) return
+      const grant = (await grants.read()).grants[record.grantId]
+      if (grant === undefined || grant.orchestrator === undefined || grant.orchestrator !== record.owner) return
+      // A wake is already on its way for this suspension; a second terminal
+      // request must not send a second message.
+      if ((progress.wokenRequestIds ?? []).length > 0) return
+      const outcome = request.result?.message ?? request.result?.outcome ?? request.status
+      const text = [
+        `The integration queue request ${request.id} for Task ${request.task} (${request.kind}) finished with status ${request.status}.`,
+        `Result: ${outcome}`,
+        `The Superagent run for feature ${record.feature} is still suspended in waiting-integration under the same run grant ${record.grantId}.`,
+        `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(record.grantId)}} to continue under that same grant. Do not issue a new grant.`,
+        'The queue result has already been applied to the Ticket; do not repeat the integration or dispatch a Worker again.',
+      ].join('\n')
+      // Record the wake before sending, so concurrent terminal notifications
+      // cannot both deliver one. Clear it again if delivery itself failed.
+      await store.run(async (runState) => {
+        const current = runState.runs[workspaceRunStateKey(request.workspace, request.feature)]
+        if (current === undefined || current.status !== 'waiting-integration') return
+        if (current.owner !== request.submitter || current.grantId !== record.grantId) return
+        if (current.progress === undefined) return
+        current.progress.wokenRequestIds = [...new Set([...(current.progress.wokenRequestIds ?? []), request.id])]
+        current.updatedAt = new Date().toISOString()
+      })
+      ensureSuspendedOrchestratorScope(record, grant)
+      const mainAgent = ctx.agents.get(SessionId(record.mainSessionId))
+      if (mainAgent === undefined) {
+        ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing main Session is not live', record.owner)
+        return
+      }
+      await ctx.subagents.sendMessage(
+        mainAgent,
+        SessionId(record.owner),
+        [{ type: 'text', text }],
+        { signal: new AbortController().signal },
+      )
+    } catch (error) {
+      ctx.logger.warn('superagent: waking the suspended run orchestrator failed: %o', error)
+      try {
+        await store.run(async (runState) => {
+          const current = runState.runs[workspaceRunStateKey(request.workspace, request.feature)]
+          if (current?.progress === undefined) return
+          current.progress.wokenRequestIds = (current.progress.wokenRequestIds ?? []).filter(id => id !== request.id)
+        })
+      } catch {
+        // The original error is already reported; a later terminal result may wake.
+      }
+    }
+  }
+
+  // Serialize wake handling so two terminal notifications cannot both pass the
+  // `wokenRequestIds` check and send two messages for one suspension.
+  let wakeTail: Promise<void> = Promise.resolve()
+  const queueWake = (request: IntegrationQueueRequest): void => {
+    wakeTail = wakeTail.then(() => wakeSuspendedRun(request), () => wakeSuspendedRun(request))
+  }
+  const stopQueueWake = integration.onQueueTerminal(queueWake)
+  ctx.effect(() => () => stopQueueWake(), 'superagent: integration queue wake')
+
+  // A Host restart dropped the in-memory orchestrator scopes. Rebuild them from
+  // the persisted suspended run records so a resumed Session keeps its policy.
+  void (async () => {
+    try {
+      const state = await store.read()
+      const grantState = await grants.read()
+      for (const record of Object.values(state.runs)) {
+        if (record.status !== 'waiting-integration' || record.grantId === undefined) continue
+        const grant = grantState.grants[record.grantId]
+        if (grant !== undefined) ensureSuspendedOrchestratorScope(record, grant)
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: restoring suspended orchestrator scopes failed: %o', error)
+    }
+  })()
 
   const signalOption = (signal: AbortSignal | undefined) => (
     signal === undefined ? {} : { signal }
@@ -716,9 +908,14 @@ export function createWorkspaceRunOperations(
     return false
   }
 
-  async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
+  async function boundRoot(
+    agent: Agent,
+    signal: AbortSignal | undefined,
+    workspaceRoot?: string,
+  ): Promise<string> {
     const bound = await workspace.requireBoundMain({
       agent,
+      ...(workspaceRoot === undefined ? {} : { workspace: workspaceRoot }),
       ...signalOption(signal),
     })
     return bound.workspace.root
@@ -773,7 +970,8 @@ export function createWorkspaceRunOperations(
         { grantId: grant.id, workspace: grant.workspace },
       )
     }
-    if (record.mainSessionId !== grant.authorizedBy) {
+    if (record.mainSessionId !== grant.authorizedBy
+      && !(await isPortfolioControllerSession(grant.authorizedBy))) {
       throw new WorkspaceRunError(
         'workspace-changed',
         `Run grant ${grant.id} was authorized by Session ${grant.authorizedBy}, but Workspace ${grant.workspace} `
@@ -880,19 +1078,36 @@ export function createWorkspaceRunOperations(
       const requestedPlan = orchestratorScope === undefined
         ? (input.plan ?? [])
         : delegatedPlanFor(orchestratorScope, input.plan)
+      // Resolve the feature before the lease: the lease is feature-level
+      // (Workspace root + feature), so different features of one Workspace
+      // can run in parallel while the same feature still allows one run.
+      const feature = await resolveFeature(root, requestedFeature)
 
-      // Validate the grant before touching the lease or the feature plan. The
-      // feature comparison is repeated against the resolved feature below.
+      // A run suspended in `waiting-integration` may resume under its SAME
+      // started grant after the Host wake message. Only that exact persisted
+      // state (same grant, same owner) re-opens start validation; any other
+      // second start of a started grant stays `grant-already-started`.
+      const suspendedResume = typeof input.grantId === 'string'
+        ? await (async () => {
+            const candidate = (await grants.read()).grants[input.grantId!.trim()]
+            if (candidate === undefined || candidate.status !== 'started') return false
+            const record = (await store.read()).runs[workspaceRunStateKey(candidate.workspace, candidate.feature)]
+            return record !== undefined
+              && record.status === 'waiting-integration'
+              && record.grantId === candidate.id
+              && record.owner === sessionId
+          })()
+        : false
+
+      // Validate the grant before touching the lease or the feature plan.
       const preview = await grants.run(async (grantState) => {
         expireRunGrants(grantState, Date.now())
-        const candidate = typeof input.grantId === 'string'
-          ? grantState.grants[input.grantId.trim()]
-          : undefined
         return validateRunGrantStart(grantState, {
           ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
           workspace: root,
-          feature: candidate?.feature ?? '',
+          feature,
           orchestrator: sessionId,
+          allowSuspendedResume: suspendedResume,
         })
       })
       if (!preview.ok) {
@@ -916,13 +1131,15 @@ export function createWorkspaceRunOperations(
         }
       }
 
-      // Ownership starts with the lease: the orchestrator Session (or, on the
-      // legacy direct path, the main Session) is the holder. A stale lease left
-      // by a dead holder or an expired heartbeat is reclaimed with its reason.
-      const lease: WorkspaceRunActivityLease | undefined = await activity.tryAcquire(root, 'run', sessionId)
+      // Ownership starts with the feature lease: the orchestrator Session (or,
+      // on the legacy direct path, the main Session) is the holder. A stale
+      // lease left by a dead holder or an expired heartbeat is reclaimed with
+      // its reason. A legacy {root} record is still read: a valid one blocks
+      // every feature, a stale one is reclaimed.
+      const lease: WorkspaceRunActivityLease | undefined = await activity.tryAcquire(root, 'run', sessionId, feature)
       if (lease === undefined) {
-        const snapshot = await activity.snapshot(root)
-        const active = snapshot?.kind ?? activity.activeKind(root)
+        const snapshot = await activity.snapshot(root, feature)
+        const active = snapshot?.kind ?? activity.activeKind(root, feature)
         const holder = snapshot === undefined
           ? ''
           : ` It is held by Session ${snapshot.holder} (${snapshot.kind}); `
@@ -931,8 +1148,8 @@ export function createWorkspaceRunOperations(
         throw new WorkspaceRunError(
           active === 'recovery' ? 'workspace-busy' : 'run-in-progress',
           active === 'recovery'
-            ? `A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.${holder}`
-            : `A /workspace-run loop is already active for this Workspace.${holder}`,
+            ? `A recovery pass is active for feature ${feature} of this Workspace; wait for it to finish before starting /workspace-run.${holder}`
+            : `A /workspace-run loop is already active for feature ${feature} of this Workspace.${holder}`,
           {
             active,
             ...(snapshot === undefined
@@ -951,11 +1168,21 @@ export function createWorkspaceRunOperations(
       let activeControl: ActiveRunControl | undefined
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined
       try {
-        const feature = await resolveFeature(root, requestedFeature)
         const key = workspaceRunStateKey(root, feature)
+        const priorRecord = (await store.read()).runs[key]
+        const requestedGrantId = typeof input.grantId === 'string' ? input.grantId.trim() : ''
+        const resuming = priorRecord !== undefined
+          && priorRecord.grantId === requestedGrantId
+          && priorRecord.owner === sessionId
+          && priorRecord.status === 'waiting-integration'
+        // A resumed run uses the plan it was started with when the caller does
+        // not repeat it (the Orchestrator omits the plan by contract).
+        const effectivePlan = resuming && requestedPlan.length === 0
+          ? (priorRecord.plan ?? [])
+          : requestedPlan
         const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
         const runningTasks = listed.tasks.filter(task => task.execution === 'running')
-        const planEntries = resolvePlanEntries(requestedPlan, feature, listed.tasks)
+        const planEntries = resolvePlanEntries(effectivePlan, feature, listed.tasks)
 
         if (runningTasks.length === 0) {
           const missing = listed.tasks
@@ -993,29 +1220,42 @@ export function createWorkspaceRunOperations(
             workspace: root,
             feature,
             orchestrator: sessionId,
+            allowSuspendedResume: resuming,
           })
           if (!validation.ok) return validation
           const grant = grantState.grants[validation.grant.id]!
-          await store.run(async (state) => {
-            const record: WorkspaceRunRecord = {
-              workspace: root,
-              feature,
-              mainSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
-              owner: sessionId,
-              grantId: grant.id,
-              status: 'running',
-              startedAt,
-              updatedAt: startedAt,
-              heartbeatAt: startedAt,
-              heartbeatCount: 0,
-              maxConcurrent,
-              tasks: {},
-            }
-            state.runs[key] = record
-          })
-          grant.status = 'started'
-          grant.startedAt = startedAt
-          grant.startedBy = sessionId
+          if (resuming) {
+            await store.run(async (state) => {
+              const record = state.runs[key]
+              if (record === undefined) return
+              record.status = 'running'
+              record.updatedAt = startedAt
+              record.heartbeatAt = startedAt
+            })
+          } else {
+            await store.run(async (state) => {
+              const record: WorkspaceRunRecord = {
+                workspace: root,
+                feature,
+                mainSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
+                owner: sessionId,
+                grantId: grant.id,
+                status: 'running',
+                startedAt,
+                updatedAt: startedAt,
+                heartbeatAt: startedAt,
+                heartbeatCount: 0,
+                maxConcurrent,
+                tasks: {},
+                plan: effectivePlan,
+                progress: emptyRunProgress(),
+              }
+              state.runs[key] = record
+            })
+            grant.status = 'started'
+            grant.startedAt = startedAt
+            grant.startedBy = sessionId
+          }
           return { ok: true as const, grant: { ...grant } }
         })
         if (!grantOutcome.ok) {
@@ -1029,10 +1269,6 @@ export function createWorkspaceRunOperations(
           await clearOrchestratorFailures(root, feature)
         }
 
-        const warnings: string[] = []
-        if (lease.reclaimed !== undefined) {
-          warnings.push(`Reclaimed a stale Workspace run lease before starting: ${lease.reclaimed.reason}.`)
-        }
         // The live run loop refreshes both the run record heartbeat and the
         // durable lease heartbeat. The timer is independent of loop progress so
         // a long Worker wait does not let the lease go stale, and it is cleared
@@ -1053,27 +1289,67 @@ export function createWorkspaceRunOperations(
           })
         }, heartbeatIntervalMs)
         heartbeatTimer.unref?.()
+        // Resume from the persisted progress of a suspended run; a fresh run
+        // starts from an empty accumulator.
+        const progress: WorkspaceRunProgress = resuming && priorRecord?.progress !== undefined
+          ? normalizeRunProgress(priorRecord.progress)
+          : emptyRunProgress()
+        // A new suspension cycle may send a fresh Host wake message.
+        progress.wokenRequestIds = []
         const taskResults = new Map<string, WorkspaceRunTaskResult>()
-        const dispatchedTaskIds: string[] = []
-        const completedTaskIds: string[] = []
-        const stoppedTaskIds: string[] = []
-        const contextRecordIds: string[] = []
-        const attempts = new Map<string, number>()
-        const launched = new Set<string>()
+        for (const [taskId, result] of Object.entries(progress.tasks)) {
+          taskResults.set(taskId, { ...result })
+        }
+        const dispatchedTaskIds = progress.dispatchedTaskIds
+        const completedTaskIds = progress.completedTaskIds
+        const stoppedTaskIds = progress.stoppedTaskIds
+        const contextRecordIds = progress.contextRecordIds
+        const attempts = new Map<string, number>(Object.entries(progress.attempts))
+        const launched = new Set<string>(progress.launched)
         const inFlight = new Map<string, Promise<void>>()
         const settled: SettledDispatch[] = []
         const plans = planEntries
         /** Last Task that integrated each repository in this run (closeout timing). */
-        const closeoutRepos = new Map<string, { repo: string; requirementPath: string; taskId: string }>()
+        const closeoutRepos = new Map<string, { repo: string; requirementPath: string; taskId: string }>(
+          progress.closeoutRepos.map(item => [item.repo, { ...item }]),
+        )
+        const pendingOps: WorkspaceRunPendingRequest[] = progress.pending
+        /** Tasks whose Worker just finished in `review`; integrated even after a soft stop. */
+        const integrationDue = new Set<string>()
+        const warnings: string[] = progress.warnings
+        const verificationTaskIds = progress.verificationTaskIds
+        const closeoutVerifiedRepos = progress.closeoutVerifiedRepos
+        /** Tasks queued behind the Host-wide Worker cap, with the readable reason. */
+        const capacityWaits = new Map<string, string>()
+
+        /** Persist (or clear) the current global-cap wait reason on the run record. */
+        const syncCapacityWaitReason = async (): Promise<void> => {
+          const waitReason = capacityWaits.size === 0
+            ? undefined
+            : [...capacityWaits.entries()]
+                .map(([taskId, reason]) => `Task ${taskId}: ${reason}`)
+                .join(' ')
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined || record.grantId !== runGrantId) return
+            if (waitReason === undefined) delete record.waitReason
+            else record.waitReason = waitReason
+            record.updatedAt = new Date().toISOString()
+          })
+        }
+        if (lease.reclaimed !== undefined) {
+          warnings.push(`Reclaimed a stale run lease for feature ${feature} before starting: ${lease.reclaimed.reason}.`)
+        }
         let stop: StopState | undefined
         const runControl: ActiveRunControl = {
+          workspace: root,
           feature,
           ownerSessionId: sessionId,
           grantId: runGrantId,
           hardStop: new AbortController(),
           runningWorkers: new Set<string>(),
         }
-        activeRuns.set(root, runControl)
+        activeRuns.set(key, runControl)
         activeControl = runControl
 
         /**
@@ -1100,7 +1376,37 @@ export function createWorkspaceRunOperations(
           })
         }
 
-        const dispatchTask = async (
+        /**
+         * Persist the accumulated loop progress (summary, attempts, launched
+         * set and pending queue requests) with the run record. Called before a
+         * suspension and at the terminal state so a wake can resume exactly
+         * where this invocation stopped.
+         */
+        const persistProgress = async (): Promise<void> => {
+          progress.dispatchedTaskIds = dispatchedTaskIds
+          progress.completedTaskIds = completedTaskIds
+          progress.stoppedTaskIds = stoppedTaskIds
+          progress.contextRecordIds = contextRecordIds
+          progress.warnings = warnings
+          const tasks: Record<string, WorkspaceRunProgressTaskResult> = {}
+          for (const [taskId, result] of taskResults) tasks[taskId] = { ...result }
+          progress.tasks = tasks
+          progress.attempts = Object.fromEntries(attempts)
+          progress.launched = [...launched]
+          progress.closeoutRepos = [...closeoutRepos.values()].map(item => ({ ...item }))
+          progress.pending = pendingOps
+          progress.verificationTaskIds = verificationTaskIds
+          progress.closeoutVerifiedRepos = closeoutVerifiedRepos
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined || record.grantId !== runGrantId) return
+            record.progress = progress
+            record.updatedAt = new Date().toISOString()
+          })
+        }
+
+        /** The single Worker dispatch after its worktree exists and the packet validates. */
+        const dispatchWorker = async (
           taskId: string,
           plan: WorkspaceRunTaskPlan,
           signal: AbortSignal | undefined,
@@ -1108,15 +1414,6 @@ export function createWorkspaceRunOperations(
           const packet = packetInput(agent, feature, taskId, plan, signal)
           let reservedWorker: string | undefined
           try {
-            if (plan.readOnly !== true) {
-              await worktrees.create({
-                agent,
-                feature,
-                task: taskId,
-                repos: plan.repos.map(resource => resource.repo),
-                ...signalOption(signal),
-              })
-            }
             await taskPackets.validate(packet)
             // The caller abort signal is a soft stop: the loop above stops
             // dispatching, but a Worker that is already running is left alone
@@ -1125,6 +1422,14 @@ export function createWorkspaceRunOperations(
             return await workers.dispatch({
               ...dispatchPacket,
               hardStop: runControl.hardStop.signal,
+              onCapacityWait: (wait) => {
+                const message = `Task ${taskId} is queued behind the global Worker cap: ${wait.reason}`
+                if (!warnings.includes(message)) warnings.push(message)
+                capacityWaits.set(taskId, wait.reason)
+                void syncCapacityWaitReason().catch((error) => {
+                  ctx.logger.warn('superagent: persisting the global Worker wait reason failed: %o', error)
+                })
+              },
               onWorkerReserved: async (workerId) => {
                 reservedWorker = workerId
                 runControl.runningWorkers.add(workerId)
@@ -1133,10 +1438,24 @@ export function createWorkspaceRunOperations(
                   lastWorker: workerId,
                   execution: 'running',
                 })
+                if (capacityWaits.delete(taskId)) {
+                  try {
+                    await syncCapacityWaitReason()
+                  } catch (error) {
+                    ctx.logger.warn('superagent: clearing the global Worker wait reason failed: %o', error)
+                  }
+                }
               },
             })
           } finally {
             if (reservedWorker !== undefined) runControl.runningWorkers.delete(reservedWorker)
+            if (capacityWaits.delete(taskId)) {
+              try {
+                await syncCapacityWaitReason()
+              } catch (error) {
+                ctx.logger.warn('superagent: clearing the global Worker wait reason failed: %o', error)
+              }
+            }
           }
         }
 
@@ -1152,20 +1471,25 @@ export function createWorkspaceRunOperations(
           }
         }
 
-        const integrateTask = async (
-          taskId: string,
+        /**
+         * Apply the terminal result of one integration queue request to the run
+         * summary. Called exactly once per request: the pending request is
+         * removed before this runs, so a repeated wake or start cannot apply it
+         * (and therefore cannot record/merge) a second time.
+         */
+        const applyIntegrationResult = async (
+          request: IntegrationQueueRequest,
           task: TaskView,
         ): Promise<void> => {
-          let integrated: TaskIntegrationResult
-          try {
-            integrated = await integration.integrate({
-              agent,
-              feature,
-              task: taskId,
-              ...signalOption(input.signal),
-            })
-          } catch (error) {
-            const message = `Task ${taskId} integration could not run: ${errorText(error)}`
+          const taskId = task.id
+          const integrated = request.status === 'failed'
+            ? undefined
+            : request.result?.payload as TaskIntegrationResult | undefined
+          if (integrated === undefined) {
+            const detail = request.status === 'failed'
+              ? integrationQueueFailure(request).message
+              : `the integration queue request ${request.id} finished without a result payload`
+            const message = `Task ${taskId} integration could not run: ${detail}`
             stop = stop ?? { reason: 'integration-failed', taskId, message }
             recordTaskResult({
               taskId,
@@ -1267,7 +1591,10 @@ export function createWorkspaceRunOperations(
             ...signalOption(input.signal),
           })
           if (result.outcome === 'done' || result.execution === 'review') {
-            await integrateTask(taskId, read.task)
+            // The Ticket is in `review` now. The loop's integration scheduler
+            // enqueues the request on the Workspace serial queue without
+            // blocking this loop, and may keep dispatching other ready work.
+            integrationDue.add(taskId)
             return
           }
 
@@ -1275,45 +1602,14 @@ export function createWorkspaceRunOperations(
           const canRepair = repairHasEffect(plan)
           if (allowRetry && stop === undefined && reports <= 1 && canRepair) {
             const retryPlan = applyRepair(plan)
-            attempts.set(taskId, attempt + 1)
-            try {
-              const retry = await dispatchTask(taskId, retryPlan, input.signal)
-              await handleDispatchResult(taskId, retry, false, retryPlan)
-            } catch (error) {
-              const message = `Bounded repair retry for Task ${taskId} could not be dispatched without new authorization: ${errorText(error)}`
-              stop = stop ?? {
-                reason: 'repair-failed',
-                taskId,
-                message,
-              }
-              const contextRecordId = await recordContext(
-                agent,
-                feature,
-                taskId,
-                read.task.file,
-                plan.repos.map(resource => resource.repo),
-                `Automatic run record for Task ${taskId}: the pre-authorized bounded repair could not be applied. ${message}`,
-                [message],
-                [read.task.file, `worker-session:${result.worker}`],
-                warnings,
-              )
-              recordTaskResult({
-                taskId,
-                execution: result.execution,
-                outcome: result.outcome,
-                attempts: attempt + 1,
-                retried: true,
-                worker: result.worker,
-                workerReportStatus: result.reportStatus,
-                ...(contextRecordId === undefined ? {} : { contextRecordId }),
-                message,
-              })
-              await updateRunTask(taskId, {
-                attempts: attempt + 1,
-                lastOutcome: 'repair-failed',
-                execution: result.execution,
-              })
-            }
+            // Enqueue the retry's worktree instead of awaiting the queue: the
+            // retry continues through the same suspend/resume path.
+            await beginDispatch(taskId, retryPlan, true, {
+              execution: result.execution,
+              outcome: result.outcome,
+              worker: result.worker,
+              reportStatus: result.reportStatus,
+            })
             return
           }
 
@@ -1354,47 +1650,240 @@ export function createWorkspaceRunOperations(
           await updateRunTask(taskId, { execution: result.execution, lastOutcome: result.outcome })
         }
 
-        const launchWorker = (
+        /** Record the failure of the one pre-authorized bounded repair retry. */
+        const recordRepairDispatchFailure = async (
+          taskId: string,
+          error: unknown,
+          retryResult: NonNullable<WorkspaceRunPendingRequest['retryResult']>,
+          plan: WorkspaceRunTaskPlan | undefined,
+        ): Promise<void> => {
+          const message = `Bounded repair retry for Task ${taskId} could not be dispatched without new authorization: ${errorText(error)}`
+          stop = stop ?? { reason: 'repair-failed', taskId, message }
+          let file: string | undefined
+          try {
+            file = (await tasks.read({
+              agent,
+              feature,
+              task: taskId,
+              ...signalOption(input.signal),
+            })).task.file
+          } catch {
+            file = undefined
+          }
+          const contextRecordId = await recordContext(
+            agent,
+            feature,
+            taskId,
+            file,
+            (plan?.repos ?? []).map(resource => resource.repo),
+            `Automatic run record for Task ${taskId}: the pre-authorized bounded repair could not be applied. ${message}`,
+            [message],
+            file === undefined
+              ? []
+              : [file, ...(retryResult.worker === undefined ? [] : [`worker-session:${retryResult.worker}`])],
+            warnings,
+          )
+          recordTaskResult({
+            taskId,
+            execution: retryResult.execution,
+            outcome: retryResult.outcome,
+            attempts: attempts.get(taskId) ?? 1,
+            retried: true,
+            ...(retryResult.worker === undefined ? {} : { worker: retryResult.worker }),
+            ...(retryResult.reportStatus === undefined ? {} : { workerReportStatus: retryResult.reportStatus }),
+            ...(contextRecordId === undefined ? {} : { contextRecordId }),
+            message,
+          })
+          await updateRunTask(taskId, {
+            attempts: attempts.get(taskId) ?? 1,
+            lastOutcome: 'repair-failed',
+            execution: retryResult.execution,
+          })
+        }
+
+        /** Dispatch one Worker (packet validation + Host dispatch) in flight. */
+        const runWorker = (
           taskId: string,
           plan: WorkspaceRunTaskPlan,
+          retry: boolean,
+          retryResult?: WorkspaceRunPendingRequest['retryResult'],
         ): void => {
-          attempts.set(taskId, (attempts.get(taskId) ?? 0) + 1)
-          dispatchedTaskIds.push(taskId)
           const promise = (async () => {
             try {
-              const result = await dispatchTask(taskId, plan, input.signal)
-              settled.push({ taskId, result })
+              const result = await dispatchWorker(taskId, plan, input.signal)
+              settled.push({ taskId, result, plan, retry, ...(retryResult === undefined ? {} : { retryResult }) })
             } catch (error) {
-              settled.push({ taskId, error })
+              settled.push({ taskId, error, plan, retry, ...(retryResult === undefined ? {} : { retryResult }) })
             }
           })()
           inFlight.set(taskId, promise)
         }
 
-        const integrateReviewed = async (): Promise<boolean> => {
-          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
-          const reviewed = readiness.tasks.find(task => task.execution === 'review' && !inFlight.has(task.id))
-          if (reviewed === undefined) return false
-          try {
-            await integrateTask(reviewed.id, reviewed)
-          } catch (error) {
-            const message = `Task ${reviewed.id} integration failed: ${errorText(error)}`
-            stop = stop ?? { reason: 'integration-failed', taskId: reviewed.id, message }
+        /**
+         * Apply the terminal result of one worktree queue request. A success
+         * continues the dispatch (packet validation then Worker dispatch); a
+         * failure becomes a dispatch error or the bounded-repair failure.
+         */
+        const applyWorktreeRequest = async (
+          request: IntegrationQueueRequest,
+          op: WorkspaceRunPendingRequest,
+        ): Promise<void> => {
+          const taskId = op.taskId
+          const basePlan = plans.get(taskId)
+          if (request.status !== 'done') {
+            const detail = request.status === 'failed'
+              ? integrationQueueFailure(request).message
+              : (request.result?.message ?? `the worktree request ${request.id} ended ${request.status}`)
+            const error = new Error(detail)
+            if (op.retry === true) {
+              await recordRepairDispatchFailure(
+                taskId,
+                error,
+                op.retryResult ?? { execution: 'pending', outcome: 'failed' },
+                basePlan,
+              )
+            } else {
+              settled.push({ taskId, error, ...(basePlan === undefined ? {} : { plan: basePlan }) })
+            }
+            return
+          }
+          if (basePlan === undefined) {
+            const message = `Task ${taskId} became ready without a Task Packet input; describe its plan and start a new explicit run.`
+            stop = stop ?? { reason: 'plan-required', taskId, message }
             recordTaskResult({
-              taskId: reviewed.id,
-              execution: reviewed.execution,
-              outcome: 'integration-error',
-              attempts: attempts.get(reviewed.id) ?? 0,
-              retried: false,
+              taskId,
+              execution: 'pending',
+              outcome: 'plan-required',
+              attempts: attempts.get(taskId) ?? 1,
+              retried: true,
               message,
             })
+            return
           }
+          runWorker(
+            taskId,
+            op.retry === true ? applyRepair(basePlan) : basePlan,
+            op.retry === true,
+            op.retryResult,
+          )
+        }
+
+        /**
+         * Begin one dispatch: bump the attempt, submit the worktree request to
+         * the serial integration queue and return immediately. When the
+         * worktree exists (maybe after a suspend/wake) the Worker dispatch
+         * continues. Read-only Tasks have no worktree stage.
+         */
+        const beginDispatch = async (
+          taskId: string,
+          plan: WorkspaceRunTaskPlan,
+          retry: boolean,
+          retryResult?: NonNullable<WorkspaceRunPendingRequest['retryResult']>,
+        ): Promise<void> => {
+          attempts.set(taskId, (attempts.get(taskId) ?? 0) + 1)
+          if (!retry) dispatchedTaskIds.push(taskId)
+          if (plan.readOnly === true) {
+            runWorker(taskId, plan, retry, retryResult)
+            return
+          }
+          let request: IntegrationQueueRequest
+          try {
+            request = await integration.enqueueCreateWorktree({
+              agent,
+              feature,
+              task: taskId,
+              repos: plan.repos.map(resource => resource.repo),
+              ...signalOption(input.signal),
+            })
+          } catch (error) {
+            if (retry) {
+              await recordRepairDispatchFailure(
+                taskId,
+                error,
+                retryResult ?? { execution: 'pending', outcome: 'failed' },
+                plan,
+              )
+            } else {
+              settled.push({ taskId, error, plan })
+            }
+            return
+          }
+          const op: WorkspaceRunPendingRequest = {
+            requestId: request.id,
+            purpose: 'worktree',
+            taskId,
+            ...(retry
+              ? { retry: true, ...(retryResult === undefined ? {} : { retryResult }) }
+              : {}),
+          }
+          if (isIntegrationQueueTerminal(request.status)) {
+            await applyWorktreeRequest(request, op)
+            return
+          }
+          pendingOps.push(op)
+        }
+
+        /**
+         * Submit one reviewed Task's integration request without waiting for
+         * the Host queue consumer. A request that is already terminal (a
+         * duplicate submission joined a completed integration) is applied at
+         * once; a queued/running request is recorded and the loop keeps going.
+         */
+        const enqueueIntegration = async (task: TaskView): Promise<void> => {
+          let request: IntegrationQueueRequest
+          try {
+            request = await integration.enqueueIntegrate({
+              agent,
+              feature,
+              task: task.id,
+              ...signalOption(input.signal),
+            })
+          } catch (error) {
+            const message = `Task ${task.id} integration could not run: ${errorText(error)}`
+            stop = stop ?? { reason: 'integration-failed', taskId: task.id, message }
+            recordTaskResult({
+              taskId: task.id,
+              execution: task.execution,
+              outcome: 'integration-error',
+              attempts: attempts.get(task.id) ?? 0,
+              retried: (attempts.get(task.id) ?? 0) > 1,
+              message,
+            })
+            return
+          }
+          if (isIntegrationQueueTerminal(request.status)) {
+            await applyIntegrationResult(request, task)
+            return
+          }
+          pendingOps.push({ requestId: request.id, purpose: 'integrate', taskId: task.id })
+        }
+
+        const integrateReviewed = async (): Promise<boolean> => {
+          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          const reviewed = readiness.tasks.find(task => task.execution === 'review'
+            && !inFlight.has(task.id)
+            && !pendingOps.some(op => op.purpose === 'integrate' && op.taskId === task.id)
+            // After a stop no NEW integration starts, but the reviewed result
+            // of a Worker that was allowed to finish is still integrated, as
+            // the synchronous loop did before a soft stop.
+            && (stop === undefined || integrationDue.has(task.id)))
+          if (reviewed === undefined) return false
+          await enqueueIntegration(reviewed)
           return true
         }
 
         const handleSettled = async (item: SettledDispatch): Promise<void> => {
-          const plan = plans.get(item.taskId)
+          const plan = item.plan ?? plans.get(item.taskId)
           if (item.error !== undefined || item.result === undefined) {
+            if (item.retry === true) {
+              await recordRepairDispatchFailure(
+                item.taskId,
+                item.error,
+                item.retryResult ?? { execution: 'pending', outcome: 'failed' },
+                plan,
+              )
+              return
+            }
             const message = `Task ${item.taskId} could not be prepared or dispatched: ${errorText(item.error)}`
             stop = stop ?? { reason: 'dispatch-failed', taskId: item.taskId, message }
             let task: TaskView | undefined
@@ -1439,7 +1928,12 @@ export function createWorkspaceRunOperations(
             return
           }
           try {
-            await handleDispatchResult(item.taskId, item.result, stop === undefined, plan)
+            await handleDispatchResult(
+              item.taskId,
+              item.result,
+              item.retry === true ? false : stop === undefined,
+              plan,
+            )
           } catch (error) {
             const message = `Task ${item.taskId} outcome handling failed: ${errorText(error)}`
             stop = stop ?? { reason: 'run-failed', taskId: item.taskId, message }
@@ -1459,6 +1953,7 @@ export function createWorkspaceRunOperations(
         const finalize = async (finalStop: StopState | undefined): Promise<WorkspaceRunResult> => {
           const status: 'completed' | 'stopped' = finalStop === undefined ? 'completed' : 'stopped'
           const now = new Date().toISOString()
+          await persistProgress()
           await store.run(async (state) => {
             const record = state.runs[key]
             if (record === undefined) return
@@ -1512,6 +2007,7 @@ export function createWorkspaceRunOperations(
             stoppedTaskIds: [...stoppedTaskIds],
             contextRecordIds: [...contextRecordIds],
             warnings: [...warnings],
+            ...(pendingOps.length === 0 ? {} : { pendingIntegrationIds: pendingOps.map(op => op.requestId) }),
             message: lines.join('\n'),
           }
         }
@@ -1538,137 +2034,199 @@ export function createWorkspaceRunOperations(
           return await finalize(stop)
         }
 
-        // A new explicit authorization (a new grant) may re-run the
-        // post-integration verification for Tasks an earlier verification
-        // blocked. This retry only runs the configured verification command;
-        // it never dispatches a Worker again.
-        if (stop === undefined) {
-          const verificationBlocked = listed.tasks.filter(task => isVerificationBlockedTask(task))
-          for (const blocked of verificationBlocked) {
-            let verified: TaskVerificationResult
+        /**
+         * Apply one terminal verification queue request: the verification
+         * re-run of a verification-blocked Task, or one repository's closeout
+         * pass. It records the same outcome the old synchronous loop did.
+         */
+        const applyVerificationResult = async (
+          request: IntegrationQueueRequest,
+          op: WorkspaceRunPendingRequest,
+        ): Promise<void> => {
+          const taskId = op.taskId
+          const closeout = op.purpose === 'closeout'
+          const repo = op.repos?.[0]
+          const readTask = async (): Promise<TaskView | undefined> => {
             try {
-              verified = await integration.verify({
+              return (await tasks.read({
                 agent,
                 feature,
-                task: blocked.id,
+                task: taskId,
                 ...signalOption(input.signal),
-              })
-            } catch (error) {
-              const message = `Post-integration verification for Task ${blocked.id} could not be re-run: ${errorText(error)}`
-              stop = stop ?? { reason: 'verification-failed', taskId: blocked.id, message }
-              recordTaskResult({
-                taskId: blocked.id,
-                execution: blocked.execution,
-                outcome: 'verification-error',
-                attempts: attempts.get(blocked.id) ?? 0,
-                retried: false,
-                message,
-              })
-              break
+              })).task
+            } catch {
+              return undefined
             }
-            if (verified.outcome === 'failed') {
-              const message = `Post-integration verification failed again for Task ${blocked.id}: ${verified.message}`
-              stop = stop ?? { reason: 'verification-failed', taskId: blocked.id, message }
-              recordTaskResult({
-                taskId: blocked.id,
-                execution: verified.task.execution,
-                outcome: 'verification-blocked',
-                attempts: attempts.get(blocked.id) ?? 0,
-                retried: false,
-                message,
-              })
-              await updateRunTask(blocked.id, {
-                execution: verified.task.execution,
-                lastOutcome: 'verification-blocked',
-              })
-              break
+          }
+          let verified: TaskVerificationResult | undefined
+          if (request.status !== 'failed') {
+            verified = request.result?.payload as TaskVerificationResult | undefined
+          }
+          if (verified === undefined) {
+            const detail = request.status === 'failed'
+              ? integrationQueueFailure(request).message
+              : `the verification queue request ${request.id} finished without a result payload`
+            const message = closeout
+              ? `Closeout verification for repository ${JSON.stringify(repo ?? '')} could not run: ${detail}`
+              : `Post-integration verification for Task ${taskId} could not be re-run: ${detail}`
+            stop = stop ?? { reason: 'verification-failed', taskId, message }
+            const task = await readTask()
+            recordTaskResult({
+              taskId,
+              execution: closeout ? 'blocked' : (task?.execution ?? 'blocked'),
+              outcome: 'verification-error',
+              attempts: attempts.get(taskId) ?? 0,
+              retried: (attempts.get(taskId) ?? 0) > 1,
+              message,
+            })
+            if (closeout && repo !== undefined && !closeoutVerifiedRepos.includes(repo)) {
+              closeoutVerifiedRepos.push(repo)
+            }
+            return
+          }
+          if (verified.outcome === 'failed') {
+            const message = closeout
+              ? `Closeout verification failed for repository ${JSON.stringify(repo ?? '')}: ${verified.message}`
+              : `Post-integration verification failed again for Task ${taskId}: ${verified.message}`
+            stop = stop ?? { reason: 'verification-failed', taskId, message }
+            if (closeout) {
+              const completedIndex = completedTaskIds.indexOf(taskId)
+              if (completedIndex !== -1) completedTaskIds.splice(completedIndex, 1)
             }
             recordTaskResult({
-              taskId: blocked.id,
+              taskId,
               execution: verified.task.execution,
-              outcome: 'integrated',
-              attempts: attempts.get(blocked.id) ?? 0,
-              retried: false,
-              message: verified.message,
+              outcome: 'verification-blocked',
+              attempts: attempts.get(taskId) ?? 0,
+              retried: closeout ? (attempts.get(taskId) ?? 0) > 1 : false,
+              message,
             })
-            await updateRunTask(blocked.id, {
+            await updateRunTask(taskId, {
               execution: verified.task.execution,
-              lastOutcome: 'verification-passed',
+              lastOutcome: 'verification-blocked',
             })
+            if (closeout && repo !== undefined && !closeoutVerifiedRepos.includes(repo)) {
+              closeoutVerifiedRepos.push(repo)
+            }
+            return
+          }
+          recordTaskResult({
+            taskId,
+            execution: verified.task.execution,
+            outcome: 'integrated',
+            attempts: attempts.get(taskId) ?? 0,
+            retried: closeout ? (attempts.get(taskId) ?? 0) > 1 : false,
+            message: verified.message,
+          })
+          await updateRunTask(taskId, {
+            execution: verified.task.execution,
+            lastOutcome: 'verification-passed',
+          })
+          if (closeout && repo !== undefined && !closeoutVerifiedRepos.includes(repo)) {
+            closeoutVerifiedRepos.push(repo)
           }
         }
 
-        try {
-          while (true) {
-            observeStop()
-            if (settled.length > 0) {
-              const item = settled.shift()!
-              inFlight.delete(item.taskId)
-              await handleSettled(item)
+        /**
+         * Reap terminal integration queue requests for the pending ops this
+         * run persisted. The op is removed BEFORE its result is applied, so a
+         * repeated wake/start can never apply (or merge/dispatch) twice.
+         */
+        const applyPendingResults = async (): Promise<boolean> => {
+          let applied = false
+          for (const op of [...pendingOps]) {
+            const request = await integration.queueRequest(op.requestId)
+            const index = pendingOps.indexOf(op)
+            if (request === undefined) {
+              if (index !== -1) pendingOps.splice(index, 1)
+              applied = true
+              stop = stop ?? {
+                reason: 'integration-failed',
+                taskId: op.taskId,
+                message: `The integration queue request ${op.requestId} for Task ${op.taskId} was not found; the scene is preserved.`,
+              }
               continue
             }
-
-            if (stop === undefined) {
-              if (await integrateReviewed()) continue
-
-              const slots = maxConcurrent - inFlight.size
-              if (slots > 0) {
-                const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
-                const ready = readiness.tasks
-                  .filter(task => task.ready && task.execution === 'pending'
-                    && !inFlight.has(task.id) && !launched.has(task.id))
-                  .slice(0, slots)
-                for (const task of ready) {
-                  const plan = plans.get(task.id)
-                  if (plan === undefined) {
-                    stop = {
-                      reason: 'plan-required',
-                      taskId: task.id,
-                      message: `Task ${task.id} is ready without a Task Packet input; the run stopped before dispatch.`,
-                    }
-                    break
-                  }
-                  launched.add(task.id)
-                  launchWorker(task.id, plan)
-                }
-              }
+            if (!isIntegrationQueueTerminal(request.status)) continue
+            if (index !== -1) pendingOps.splice(index, 1)
+            applied = true
+            if (op.purpose === 'integrate') {
+              const task = (await tasks.read({
+                agent,
+                feature,
+                task: op.taskId,
+                ...signalOption(input.signal),
+              })).task
+              await applyIntegrationResult(request, task)
+            } else if (op.purpose === 'worktree') {
+              await applyWorktreeRequest(request, op)
+            } else {
+              await applyVerificationResult(request, op)
             }
-
-            if (inFlight.size === 0) {
-              if (stop !== undefined) break
-              const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
-              const stillReady = readiness.tasks.some(task => task.ready && task.execution === 'pending'
-                && !inFlight.has(task.id) && !launched.has(task.id))
-              if (stillReady) continue
-              const unfinished = readiness.tasks.filter(task => task.execution !== 'done')
-              if (unfinished.length > 0) {
-                stop = {
-                  reason: 'no-ready-tasks',
-                  message: `No ready Task remains, but unfinished Tasks exist: ${unfinished.map(task => `${task.id} (${task.execution})`).join(', ')}. The scene is preserved.`,
-                }
-              }
-              break
-            }
-
-            observeStop()
-            await Promise.race([...inFlight.values()])
           }
-        } catch (error) {
-          stop = stop ?? {
-            reason: 'run-failed',
-            message: `The run loop stopped on an error: ${errorText(error)}`,
-          }
-          await Promise.allSettled([...inFlight.values()])
+          if (applied) await persistProgress()
+          return applied
         }
 
-        // Closeout timing: after every Task integrated (and the rest of the run
-        // is complete), run the configured verification once per requirement
-        // worktree, before the overall review can start.
-        if (stop === undefined && verifyTiming === 'closeout' && closeoutRepos.size > 0) {
+        /**
+         * A new explicit authorization (a new grant) may re-run the
+         * post-integration verification for Tasks an earlier verification
+         * blocked. This retry only runs the configured verification command;
+         * it never dispatches a Worker again.
+         */
+        const scheduleVerificationRetry = async (): Promise<boolean> => {
+          if (stop !== undefined) return false
+          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          const blocked = readiness.tasks.find(task => isVerificationBlockedTask(task)
+            && !verificationTaskIds.includes(task.id)
+            && !pendingOps.some(op => op.purpose === 'verify' && op.taskId === task.id))
+          if (blocked === undefined) return false
+          verificationTaskIds.push(blocked.id)
+          let request: IntegrationQueueRequest
+          try {
+            request = await integration.enqueueVerify({
+              agent,
+              feature,
+              task: blocked.id,
+              ...signalOption(input.signal),
+            })
+          } catch (error) {
+            const message = `Post-integration verification for Task ${blocked.id} could not be re-run: ${errorText(error)}`
+            stop = stop ?? { reason: 'verification-failed', taskId: blocked.id, message }
+            recordTaskResult({
+              taskId: blocked.id,
+              execution: blocked.execution,
+              outcome: 'verification-error',
+              attempts: attempts.get(blocked.id) ?? 0,
+              retried: false,
+              message,
+            })
+            return true
+          }
+          const op = { requestId: request.id, purpose: 'verify' as const, taskId: blocked.id }
+          if (isIntegrationQueueTerminal(request.status)) {
+            await applyVerificationResult(request, op)
+            return true
+          }
+          pendingOps.push(op)
+          return true
+        }
+
+        /**
+         * Closeout timing: after every Task integrated and the rest of the run
+         * is complete, run the configured verification once per requirement
+         * worktree. The request goes through the same queue and suspend/wake
+         * path as every other integration stage.
+         */
+        const scheduleCloseout = async (): Promise<boolean> => {
+          if (stop !== undefined || verifyTiming !== 'closeout' || closeoutRepos.size === 0) return false
           for (const target of closeoutRepos.values()) {
-            let verified: TaskVerificationResult
+            if (closeoutVerifiedRepos.includes(target.repo)) continue
+            if (pendingOps.some(op => op.purpose === 'closeout'
+              && op.taskId === target.taskId && op.repos?.[0] === target.repo)) continue
+            let request: IntegrationQueueRequest
             try {
-              verified = await integration.verify({
+              request = await integration.enqueueVerify({
                 agent,
                 feature,
                 task: target.taskId,
@@ -1687,28 +2245,186 @@ export function createWorkspaceRunOperations(
                 retried: (attempts.get(target.taskId) ?? 0) > 1,
                 message,
               })
-              break
+              return true
             }
-            if (verified.outcome === 'failed') {
-              const message = `Closeout verification failed for repository ${JSON.stringify(target.repo)}: ${verified.message}`
-              stop = stop ?? { reason: 'verification-failed', taskId: target.taskId, message }
-              const completedIndex = completedTaskIds.indexOf(target.taskId)
-              if (completedIndex !== -1) completedTaskIds.splice(completedIndex, 1)
-              recordTaskResult({
-                taskId: target.taskId,
-                execution: verified.task.execution,
-                outcome: 'verification-blocked',
-                attempts: attempts.get(target.taskId) ?? 0,
-                retried: (attempts.get(target.taskId) ?? 0) > 1,
-                message,
-              })
-              await updateRunTask(target.taskId, {
-                execution: verified.task.execution,
-                lastOutcome: 'verification-blocked',
-              })
-              break
+            const op: WorkspaceRunPendingRequest = {
+              requestId: request.id,
+              purpose: 'closeout',
+              taskId: target.taskId,
+              repos: [target.repo],
+              closeout: true,
             }
+            if (isIntegrationQueueTerminal(request.status)) {
+              await applyVerificationResult(request, op)
+              return true
+            }
+            pendingOps.push(op)
+            return true
           }
+          return false
+        }
+
+        /**
+         * Enter the persisted `waiting-integration` state.
+         *
+         * A delegated-orchestrator run returns to its Session: the Host sends
+         * that Session a wake message when a request finishes, and it calls
+         * `superagent_run` start again under the same grant. A run owned by
+         * the main Session (the legacy direct path) waits here for the queue
+         * result inside the same call so no other Session has to be woken; the
+         * persisted suspended state is the same.
+         */
+        const suspendOrWait = async (): Promise<'suspended' | 'continue'> => {
+          await persistProgress()
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined || record.grantId !== runGrantId) return
+            record.status = 'waiting-integration'
+            record.updatedAt = new Date().toISOString()
+          })
+          // Close the race with a request that terminated between the previous
+          // poll and the persisted suspended state: observe it without waiting.
+          const settledNow = await Promise.all(
+            pendingOps.map(op => integration.queueRequest(op.requestId)),
+          )
+          if (settledNow.some(request => request !== undefined && isIntegrationQueueTerminal(request.status))) {
+            await store.run(async (state) => {
+              const record = state.runs[key]
+              if (record !== undefined && record.grantId === runGrantId) {
+                record.status = 'running'
+                record.updatedAt = new Date().toISOString()
+              }
+            })
+            return 'continue'
+          }
+          const orchestratorOwned = orchestratorScope !== undefined
+            || grantOutcome.grant.orchestrator === sessionId
+          // A stopping run does not return to its Session: it waits for the
+          // integration it already started, then finalizes as stopped.
+          if (stop === undefined && orchestratorOwned) return 'suspended'
+          // Legacy direct main-Session start: wait for one in-process terminal
+          // notification, then resume the same loop with the same grant.
+          await Promise.race(pendingOps.map(op => integration.waitQueueRequest(
+            op.requestId,
+            input.signal,
+          )))
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record !== undefined && record.grantId === runGrantId) {
+              record.status = 'running'
+              record.updatedAt = new Date().toISOString()
+            }
+          })
+          return 'continue'
+        }
+
+        /** The result returned to the orchestrator when the run suspends. */
+        const suspendedResult = async (): Promise<WorkspaceRunResult> => {
+          await persistProgress()
+          const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
+          const pendingIds = pendingOps.map(op => op.requestId)
+          const lines: string[] = [
+            `Workspace run for feature ${feature} is suspended in waiting-integration; the grant ${runGrantId} is still valid.`,
+            `Pending integration queue requests: ${pendingIds.length === 0 ? 'none' : pendingIds.join(', ')}.`,
+            'The Host will send this Session a wake message when a request finishes. Call superagent_run with '
+              + `{"action": "start", "grantId": ${JSON.stringify(runGrantId)}} to continue under the same grant; do not issue a new grant.`,
+          ]
+          if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
+          return {
+            workspace: root,
+            feature,
+            status: 'waiting-integration',
+            grantId: runGrantId,
+            invocationSeq,
+            maxConcurrent,
+            tasks: taskSummary,
+            dispatchedTaskIds: [...dispatchedTaskIds],
+            completedTaskIds: [...completedTaskIds],
+            stoppedTaskIds: [...stoppedTaskIds],
+            contextRecordIds: [...contextRecordIds],
+            warnings: [...warnings],
+            pendingIntegrationIds: pendingIds,
+            message: lines.join('\n'),
+          }
+        }
+
+        try {
+          while (true) {
+            observeStop()
+            if (settled.length > 0) {
+              const item = settled.shift()!
+              inFlight.delete(item.taskId)
+              await handleSettled(item)
+              continue
+            }
+
+            if (await applyPendingResults()) continue
+
+            if (await integrateReviewed()) continue
+
+            if (stop === undefined) {
+              if (await scheduleVerificationRetry()) continue
+
+              // A Task whose worktree request is still pending already holds
+              // its concurrency slot, even before the Worker dispatch begins.
+              const pendingWorktreeCount = pendingOps.filter(op => op.purpose === 'worktree').length
+              const slots = maxConcurrent - inFlight.size - pendingWorktreeCount
+              if (slots > 0) {
+                const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+                const ready = readiness.tasks
+                  .filter(task => task.ready && task.execution === 'pending'
+                    && !inFlight.has(task.id) && !launched.has(task.id))
+                  .slice(0, slots)
+                for (const task of ready) {
+                  const plan = plans.get(task.id)
+                  if (plan === undefined) {
+                    stop = {
+                      reason: 'plan-required',
+                      taskId: task.id,
+                      message: `Task ${task.id} is ready without a Task Packet input; the run stopped before dispatch.`,
+                    }
+                    break
+                  }
+                  launched.add(task.id)
+                  await beginDispatch(task.id, plan, false)
+                }
+              }
+            }
+
+            if (inFlight.size === 0) {
+              if (pendingOps.length > 0) {
+                if (await suspendOrWait() === 'suspended') return await suspendedResult()
+                continue
+              }
+              if (stop !== undefined) break
+              const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+              const stillReady = readiness.tasks.some(task => task.ready && task.execution === 'pending'
+                && !inFlight.has(task.id) && !launched.has(task.id))
+              if (stillReady) continue
+              const unfinished = readiness.tasks.filter(task => task.execution !== 'done')
+              if (unfinished.length > 0) {
+                stop = {
+                  reason: 'no-ready-tasks',
+                  message: `No ready Task remains, but unfinished Tasks exist: ${unfinished.map(task => `${task.id} (${task.execution})`).join(', ')}. The scene is preserved.`,
+                }
+                break
+              }
+              if (await scheduleCloseout()) continue
+              break
+            }
+
+            observeStop()
+            await Promise.race([
+              ...inFlight.values(),
+              ...pendingOps.map(op => integration.waitQueueRequest(op.requestId, input.signal)),
+            ])
+          }
+        } catch (error) {
+          stop = stop ?? {
+            reason: 'run-failed',
+            message: `The run loop stopped on an error: ${errorText(error)}`,
+          }
+          await Promise.allSettled([...inFlight.values()])
         }
 
         return await finalize(stop)
@@ -1728,8 +2444,8 @@ export function createWorkspaceRunOperations(
         }
         throw error
       } finally {
-        if (activeControl !== undefined && activeRuns.get(root) === activeControl) {
-          activeRuns.delete(root)
+        if (activeControl !== undefined && activeRuns.get(workspaceRunStateKey(root, feature)) === activeControl) {
+          activeRuns.delete(workspaceRunStateKey(root, feature))
         }
         if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
         try {
@@ -1816,9 +2532,14 @@ export function createWorkspaceRunOperations(
   }
 
   async function statusInternal(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult> {
-      const root = await boundRoot(input.agent, input.signal)
+      const root = await boundRoot(input.agent, input.signal, input.workspace)
       const feature = await resolveFeature(root, input.feature)
-      const listed = await tasks.list({ agent: input.agent, feature, ...signalOption(input.signal) })
+      const listed = await tasks.list({
+        agent: input.agent,
+        feature,
+        workspace: root,
+        ...signalOption(input.signal),
+      })
       const state = await store.read()
       const record = state.runs[workspaceRunStateKey(root, feature)]
       const taskSummaries: WorkspaceRunTaskSummary[] = listed.tasks.map(task => ({
@@ -1854,6 +2575,9 @@ export function createWorkspaceRunOperations(
           `Run times: started ${display.format(record.startedAt)}; updated ${display.format(record.updatedAt)}`
             + `${record.stoppedAt === undefined ? '' : `; stopped ${display.format(record.stoppedAt)}`}.`,
         )
+        if (record.waitReason !== undefined) {
+          lines.push(`Waiting for a Worker slot: ${record.waitReason}`)
+        }
       }
       return {
         workspace: root,
@@ -1871,6 +2595,7 @@ export function createWorkspaceRunOperations(
                 ...(record.stopMessage === undefined ? {} : { stopMessage: record.stopMessage }),
                 mainSessionId: record.mainSessionId,
                 maxConcurrent: record.maxConcurrent,
+                ...(record.waitReason === undefined ? {} : { waitReason: record.waitReason }),
               },
             }),
         taskSummaries,
@@ -1929,23 +2654,31 @@ export function createWorkspaceRunOperations(
       ? await boundRoot(agent, input.signal)
       : await orchestratorGrantRoot(agent, scope.grantId, input.signal)
     const requestedFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
-    const control = activeRuns.get(root)
+    let control: ActiveRunControl | undefined
+    if (requestedFeature === '') {
+      const controls = [...activeRuns.values()].filter(candidate => candidate.workspace === root)
+      if (controls.length > 1) {
+        throw new WorkspaceRunError(
+          'feature-required',
+          `Multiple runs are active for this Workspace (${controls.map(candidate => candidate.feature).join(', ')}); `
+            + 'name the feature to stop. Nothing was stopped.',
+          { features: controls.map(candidate => candidate.feature) },
+        )
+      }
+      control = controls[0]
+    } else {
+      control = activeRuns.get(workspaceRunStateKey(root, requestedFeature))
+    }
     if (control === undefined) {
       return {
         workspace: root,
         ...(requestedFeature === '' ? {} : { feature: requestedFeature }),
         mode,
         stopRequested: false,
-        message: 'No run is active for this Workspace; nothing was stopped.',
+        message: requestedFeature === ''
+          ? 'No run is active for this Workspace; nothing was stopped.'
+          : `No run is active for feature ${requestedFeature} of this Workspace; nothing was stopped.`,
       }
-    }
-    if (requestedFeature !== '' && requestedFeature !== control.feature) {
-      throw new WorkspaceRunError(
-        'invalid-request',
-        `The active run for this Workspace belongs to feature ${JSON.stringify(control.feature)}, not `
-          + `${JSON.stringify(requestedFeature)}. Nothing was stopped.`,
-        { requestedFeature, activeFeature: control.feature },
-      )
     }
     if (!isOwnerOrAncestor(control, agent)) {
       throw new WorkspaceRunError(
@@ -2022,6 +2755,71 @@ export function createWorkspaceRunOperations(
     }
   }
 
+  /**
+   * Release an orchestrator scope only when its run no longer needs a wake.
+   * A run suspended in `waiting-integration` (or still active) keeps its scope
+   * so the Host wake message can resume the same Session under the same grant.
+   */
+  async function releaseOrchestratorScopeIfSettled(
+    sessionId: string,
+    workspace: string,
+    feature: string,
+    grantId: string,
+  ): Promise<void> {
+    try {
+      const record = (await store.read()).runs[workspaceRunStateKey(workspace, feature)]
+      if (record !== undefined && record.grantId === grantId && record.owner === sessionId
+        && (record.status === 'waiting-integration' || record.status === 'running')) {
+        return
+      }
+    } catch {
+      // Release when the state cannot be read; the next start/wake re-registers.
+    }
+    orchestratorScopes.release(sessionId)
+  }
+
+  /**
+   * Issue the Portfolio Controller's own grant for one (workspace, feature).
+   * The controller's authority is the durable controller identity, not a
+   * /workspace-run invocation in its Session log: the Host still records the
+   * exact Workspace root on the grant, and the orchestrator validates it
+   * through that root. There is no cwd resolution and no consumed invocation.
+   */
+  async function issueControllerGrant(
+    agent: Agent,
+    root: string,
+    feature: string,
+    orchestrator: string,
+  ): Promise<WorkspaceRunGrantIssueResult> {
+    const sessionId = String(agent.id)
+    const outcome = await grants.run(async (grantState) => (
+      issueRunGrant(grantState, {
+        workspace: root,
+        feature,
+        authorizedBy: sessionId,
+        orchestrator,
+        now: Date.now(),
+      })
+    ))
+    if (!outcome.ok) {
+      throw new WorkspaceRunError(outcome.code, outcome.message, outcome.details)
+    }
+    const grant: RunGrantRecord = outcome.grant
+    return {
+      workspace: root,
+      feature,
+      grantId: grant.id,
+      authorizedBy: grant.authorizedBy,
+      ...(grant.orchestrator === undefined ? {} : { orchestrator: grant.orchestrator }),
+      issuedAt: grant.issuedAt,
+      expiresAt: grant.expiresAt,
+      status: grant.status,
+      message: `Portfolio Controller Session ${sessionId} issued run grant ${grant.id} for Workspace ${root} `
+        + `feature ${feature}${grant.orchestrator === undefined ? '' : ` for orchestrator Session ${grant.orchestrator}`}. `
+        + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state.`,
+    }
+  }
+
   async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
     input.signal?.throwIfAborted()
     const agent = input.agent
@@ -2032,17 +2830,35 @@ export function createWorkspaceRunOperations(
         'An orchestrator Session cannot delegate another orchestrator. Call superagent_run action start with its grantId instead.',
       )
     }
-    const root = await boundRoot(agent, input.signal)
-    const invocationSeq = await latestInvocationSeq(ctx, agent)
-    if (invocationSeq === undefined) {
-      throw new WorkspaceRunError(
-        'explicit-invocation-required',
-        'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
-          + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
-      )
+    const controller = portfolioControllerScopes.has(sessionId)
+    let root: string
+    if (controller) {
+      const requested = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (requested === '') {
+        throw new WorkspaceRunError(
+          'invalid-request',
+          'The Portfolio Controller must name an explicit Workspace root for delegate; it is not bound to a Workspace and has no cwd to resolve from.',
+        )
+      }
+      root = await boundRoot(agent, input.signal, requested)
+    } else {
+      root = await boundRoot(agent, input.signal)
+      const invocationSeq = await latestInvocationSeq(ctx, agent)
+      if (invocationSeq === undefined) {
+        throw new WorkspaceRunError(
+          'explicit-invocation-required',
+          'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
+            + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
+        )
+      }
     }
     const feature = await resolveFeature(root, input.feature)
-    const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+    const listed = await tasks.list({
+      agent,
+      feature,
+      ...(controller ? { workspace: root } : {}),
+      ...signalOption(input.signal),
+    })
     const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
 
     // Depth budget: main Session (0) -> orchestrator (1) -> Worker (2).
@@ -2072,20 +2888,31 @@ export function createWorkspaceRunOperations(
     }
 
     const orchestratorId = String(SessionId(randomUUID()))
-    const issued = await issueGrantInternal({
-      agent,
-      ...(input.feature === undefined ? {} : { feature: input.feature }),
-      orchestrator: orchestratorId,
-      ...signalOption(input.signal),
-    })
+    const issued = controller
+      ? await issueControllerGrant(agent, root, feature, orchestratorId)
+      : await issueGrantInternal({
+        agent,
+        ...(input.feature === undefined ? {} : { feature: input.feature }),
+        orchestrator: orchestratorId,
+        ...signalOption(input.signal),
+      })
     const name = orchestratorSessionName(feature, issued.grantId)
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
+    // The orchestrator reports to the Session that authorized it: the root of
+    // its own subagent tree (address `lead`; a nested authorizer keeps its
+    // full tree path). It never resolves a recipient by working directory.
+    let reportTo = 'lead'
+    try {
+      reportTo = ctx.subagents.namesOf(agent).self
+    } catch {
+      // Fall back to the tree root's fixed model-facing name.
+    }
     orchestratorScopes.register({
       sessionId: orchestratorId,
       workspace: root,
       feature,
       grantId: issued.grantId,
-      authorizedBy: sessionId,
+      authorizedBy: issued.authorizedBy,
       name,
       plan: delegatedPlan,
       startedAt: new Date().toISOString(),
@@ -2109,6 +2936,7 @@ export function createWorkspaceRunOperations(
             grantId: issued.grantId,
             workspace: root,
             taskCount: planEntries.size,
+            reportTo,
           }),
         }] as ContentBlock[],
         delivery: 'caller',
@@ -2166,15 +2994,23 @@ export function createWorkspaceRunOperations(
             at: new Date().toISOString(),
           })
         } else if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
-          await recordOrchestratorFailure({
-            workspace: root,
-            feature,
-            kind: 'run-start-failed',
-            message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
-            grantId: issued.grantId,
-            orchestrator: orchestratorId,
-            at: new Date().toISOString(),
-          })
+          // A failed `start` may already have recorded the specific reason (for
+          // example the Workspace check refusal) for this same orchestrator.
+          // Never replace that actionable message with this generic one.
+          const existing = (await readOrchestratorFailures(root)).find(row => (
+            row.feature === feature && row.orchestrator === orchestratorId && row.kind === 'run-start-failed'
+          ))
+          if (existing === undefined) {
+            await recordOrchestratorFailure({
+              workspace: root,
+              feature,
+              kind: 'run-start-failed',
+              message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
+              grantId: issued.grantId,
+              orchestrator: orchestratorId,
+              at: new Date().toISOString(),
+            })
+          }
         }
       } catch (error) {
         ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)
@@ -2182,7 +3018,7 @@ export function createWorkspaceRunOperations(
         if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
           await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
         }
-        orchestratorScopes.release(orchestratorId)
+        await releaseOrchestratorScopeIfSettled(orchestratorId, root, feature, issued.grantId)
       }
     }, async (error) => {
       try {
@@ -2201,7 +3037,7 @@ export function createWorkspaceRunOperations(
         if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
           await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
         }
-        orchestratorScopes.release(orchestratorId)
+        await releaseOrchestratorScopeIfSettled(orchestratorId, root, feature, issued.grantId)
       }
     })
 
@@ -2216,7 +3052,7 @@ export function createWorkspaceRunOperations(
       expiresAt: issued.expiresAt,
       status: 'delegated',
       message: `Delegated the run for feature ${feature} to orchestrator Session ${orchestratorId} (${name}) `
-        + `under run grant ${issued.grantId}. The main Session is free immediately; the orchestrator runs the same `
+        + `under run grant ${issued.grantId}. The authorizing Session is free immediately; the orchestrator runs the same `
         + 'superagent_run Host loop in its own Session and the grant is revoked when that run reaches a terminal state.',
     }
   }

@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
+  workspaceRunLeaseKey,
 } from '../src/workspace-run-activity.js'
 import type { WorkspaceRunActivityStore } from '../src/workspace-run-activity.js'
 import type { WorkspaceRunState } from '../src/workspace-run.js'
@@ -198,4 +199,82 @@ test('releasing a lease is idempotent and clears the durable record', async () =
   assert.equal(activity.activeKind(ROOT), undefined)
   assert.ok(await activity.tryAcquire(ROOT, 'run', 'orchestrator-2'),
     'the released Workspace can be acquired again immediately')
+})
+
+test('the lease is feature-level: two features of one Workspace run in parallel and the same feature only once', async () => {
+  const store = new MemoryRunStateStore()
+  const time = clock()
+  const activity = new WorkspaceRunActivity({
+    store,
+    heartbeatTimeoutMs: 1_000,
+    now: time.now,
+    isHolderActive: () => true,
+  })
+  const alpha = await activity.tryAcquire(ROOT, 'run', 'orchestrator-alpha', 'alpha')
+  const beta = await activity.tryAcquire(ROOT, 'run', 'orchestrator-beta', 'beta')
+  assert.ok(alpha, 'feature alpha acquires its lease')
+  assert.ok(beta, 'feature beta acquires its lease in the same Workspace')
+
+  const state = await store.read()
+  assert.equal(state.leases[workspaceRunLeaseKey(ROOT, 'alpha')]?.holder, 'orchestrator-alpha')
+  assert.equal(state.leases[workspaceRunLeaseKey(ROOT, 'beta')]?.holder, 'orchestrator-beta')
+  assert.equal(state.leases[ROOT], undefined, 'no legacy Workspace-level record is written')
+  assert.equal(await activity.tryAcquire(ROOT, 'run', 'another-alpha', 'alpha'), undefined,
+    'the same feature still allows only one run')
+  assert.equal(await activity.activeHolder(ROOT, 'alpha'), 'orchestrator-alpha')
+  assert.equal((await activity.snapshot(ROOT, 'beta'))?.holder, 'orchestrator-beta')
+
+  // A second activity instance sees the same durable feature leases.
+  const other = new WorkspaceRunActivity({
+    store,
+    heartbeatTimeoutMs: 1_000,
+    now: time.now,
+    isHolderActive: () => true,
+  })
+  assert.equal(await other.tryAcquire(ROOT, 'run', 'other-alpha', 'alpha'), undefined,
+    'a fresh durable alpha lease refuses an overlapping started run')
+  const gamma = await other.tryAcquire(ROOT, 'run', 'orchestrator-gamma', 'gamma')
+  assert.ok(gamma, 'a third feature still runs in parallel')
+
+  await alpha.release()
+  assert.ok(await activity.tryAcquire(ROOT, 'run', 'another-alpha', 'alpha'),
+    'releasing alpha allows the next alpha run while beta keeps its lease')
+  assert.equal((await store.read()).leases[workspaceRunLeaseKey(ROOT, 'beta')]?.holder, 'orchestrator-beta')
+})
+
+test('a legacy {root} lease record is still read: a valid record blocks every feature and a stale one is reclaimed', async () => {
+  const store = new MemoryRunStateStore()
+  const time = clock()
+  await store.run(async (state) => {
+    state.leases[ROOT] = {
+      id: 'legacy-lease',
+      kind: 'run',
+      holder: 'legacy-holder',
+      acquiredAt: new Date(NOW - 500).toISOString(),
+      heartbeatAt: new Date(NOW).toISOString(),
+      heartbeatCount: 1,
+    }
+  })
+  const activity = new WorkspaceRunActivity({
+    store,
+    heartbeatTimeoutMs: 1_000,
+    now: time.now,
+    isHolderActive: () => true,
+  })
+  assert.equal(await activity.tryAcquire(ROOT, 'run', 'new-holder', 'alpha'), undefined,
+    'a valid legacy Workspace lease blocks any feature')
+  const legacySnapshot = await activity.snapshot(ROOT, 'alpha')
+  assert.equal(legacySnapshot?.holder, 'legacy-holder', 'a feature snapshot reads the legacy record')
+  assert.equal(legacySnapshot?.valid, true)
+
+  time.advance(1_001)
+  const reclaimed = await activity.tryAcquire(ROOT, 'run', 'new-holder', 'alpha')
+  assert.ok(reclaimed, 'an expired legacy Workspace lease is reclaimable')
+  assert.equal(reclaimed.reclaimed?.leaseId, 'legacy-lease')
+  assert.match(reclaimed.reclaimed?.reason ?? '', /heartbeat/iu)
+  const state = await store.read()
+  assert.equal(state.leases[ROOT], undefined, 'the stale legacy Workspace lease was removed')
+  assert.equal(state.leases[workspaceRunLeaseKey(ROOT, 'alpha')]?.holder, 'new-holder')
+  assert.ok(await activity.tryAcquire(ROOT, 'run', 'beta-holder', 'beta'),
+    'another feature still runs after the legacy record was reclaimed')
 })

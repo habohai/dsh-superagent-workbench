@@ -9,9 +9,10 @@
 ## 核心概念
 
 - **Workspace**：需求目录，保存仓库 Worktree、文档、票和上下文记录。
-- **主控**：绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、验收和集成，不直接写实现。
+- **主控**：绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
+- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态、按人授权的批次为 `(workspace, feature)` 派编排者）；不建票、不改验收、不写 Context 权威。
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
-- **收尾**：所有 Task 完成后只做一次整体 code review，最终 PR 和合并由人决定。
+- **收尾**：所有 Task 完成后只做一次整体 code review（由该 feature 的编排者或主控做），最终 PR 和合并由人决定。
 
 ## 设计原则
 
@@ -24,6 +25,7 @@
 - 识别并校验现有 Workbench 布局，只读导入，或创建最小布局并注册为 DSH 项目。
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
+- 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action，确保并打开插件数据里固定的唯一总控会话（不用人新建）。
 - 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
 - 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
@@ -104,6 +106,8 @@
 
 ### 集成与清理
 
+- **Workspace 串行集成队列**：建 task worktree、集成 merge、集成后验证（含验证重跑与 closeout）都先提交到每 Workspace 一条的持久队列（`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`）；Host 后台消费者每 Workspace 一个、一次只消化一个请求，不创建也不占用模型 Session。请求记录 `id`、`workspace`、`feature`、`task`、`submitter`、`status`（`queued` / `running` / `done` / `blocked` / `failed`）、`attempts`、`result`，写入沿用串行读改写 + 临时文件 + rename。它是队列而不是锁：同一 `(kind, feature, task, repos, closeout)` 的重复提交加入现有请求（已完成的 `integrate` 结果直接复用，不会二次 merge）；一个请求失败/冲突记录可读原因并继续处理后面的请求；重启时把上次遗留的 `running` 请求重新排队。
+- **提交后不等、挂起与唤醒**：run loop 把 worktree / merge / verify 请求入队后立即继续调度其它就绪 Task；没有 in-flight Worker 且只剩队列请求时，run 记录 `status: waiting-integration`（持久化在 `runs.json`）并返回，grant 仍为 `started`、不当作终态。队列请求到达终态后 Host 给提交它的编排者 Session 发消息，编排者再调 `superagent_run action start`（**同一 grant**）继续；重复唤醒 / 重复 start 幂等，不重复 merge 也不重复派 Worker，grant 只在 run 真正 `completed` / `stopped` 时作废。主控自己 `start` 的直连路径在挂起处等待队列结果后继续（不另行唤醒会话）。
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
 - 合并前硬闸门（只读 Task 全部跳过）：
@@ -124,12 +128,12 @@
 ### `/workspace-run` 编排
 
 - `workspace-run`（及其薄别名 `workspace-implement-spec`）仅人类可调用；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature。
-- Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个 Worker。
+- Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发排队（不报错），run 记录 `waitReason` 并在结果 `warnings` 给出可读等待原因；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权；集成后验证失败以 `stopReason: verification-failed` 停止（票 blocked，合并结果保留）。
 - 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
-- run 与 recovery 共享 per-Workspace 活动租约，租约持久记录在 run state 的 `leases`（按 Workspace 根路径）里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；live run 期间拒绝恢复和重叠 start。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
+- run 与 recovery 共享 feature 级活动租约（key = Workspace 根路径 + feature），租约持久记录在 run state 的 `leases` 里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；同一 Workspace 的不同 feature 可并行，同一 feature 的 live run 期间拒绝恢复和重叠 start。旧版本写入的 `{root}` Workspace 级租约记录仍兼容读取：有效时阻挡该 Workspace 的每个 feature，陈旧时被回收并写明原因。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
 - 给人看的时间按 DSH 显示时区格式化：`superagent_run` 状态消息里的 `heartbeatAt`、`startedAt`、`updatedAt`、`stoppedAt` 走同一个格式化器，输出带数值偏移与 IANA 时区名的 `2026-12-17 20:40:38 +08:00 (Asia/Shanghai)`。显示时区优先本轮用户消息上的 `source.clientTimeZone`（唯一且有效时），缺失、多个或无效时用 `@deepseek-ai/dsh-time-context` 配置的 `timeZone`，再缺失用进程时区，不写死偏移。`runs.json` 与工具结果里的原始时间字段仍是 ISO UTC。
 
 ### 编排者会话与 run grant
@@ -137,14 +141,42 @@
 - 主控不执行 run 循环。`/workspace-run` 后主控调用 `superagent_run` 的 `delegate`：Host 签发一张持久 run grant（`workspace / feature / authorizedBy / orchestrator / issuedAt / expiresAt / status`；未启动 24 小时过期，run 进终态即作废），派生一个绑定该 grant 的编排者子 Agent 会话，并立即返回编排者会话 id、名称与 grant id，之后主控继续与人对话不受阻塞。
 - 编排者是官方 `spawn` subagent 的子 Agent 会话（`origin: subagent`，delegation depth 1），一次 run 一个、与 grant 一一对应。命名规则 `orchestrator-<feature-slug>-<grantId 前 8 位>`（小写字母/数字/连字符、≤32 字符、不以 `lead` 命名）。preset 继承主控当前 preset（不另传 `agentPreset`），模型路由继承主控当前模型（不传 `agentOptions`）。`superagent_run action start` 由编排者出示绑定它的 grantId 运行同一个 Host 循环；主控的 `delegate` 调用已经返回，不需要等 run 结束。
 - 主控在 `delegate` 时把 Task Packet 计划交给 Host 并固定：编排者可省略 `plan`（Host 使用委派计划），但传入不同的 goal/acceptance/nonGoals/permissions/repos/facts/readOnly 会被 `invalid-plan` 或 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝。run state 的 `owner` 记录编排者会话（主控自己 `start` 的 run 记为发起会话），`mainSessionId` 仍是签发 grant 的主控会话。run 循环另写 `heartbeatAt` / `heartbeatCount`，并在每次心跳时一并刷新 Workspace 租约的 holder / kind / 心跳。
-- 编排者权限取白名单：`superagent_run`（只允许 `start` / `status` / `stop`）、`superagent_task`（只允许 `list` / `need_you` / `readiness` / `set_execution` / `append_report` / `create_worktree` / `cleanup_worktree` / `integrate`）、`superagent_task_packet`、`superagent_worker`，以及只读工具 `read` / `glob` / `grep`。它不能 `issue` grant，不能建票 / 导入 / 推送，不能调用 `superagent_context`、`superagent_review`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief`；越权调用返回稳定错误 `ORCHESTRATOR_TOOL_NOT_ALLOWED` / `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` / `ORCHESTRATOR_DEFINITION_FORBIDDEN` 和清晰原因。Worker 的拒绝策略不变：Worker 仍不能调用任何插件工具。
+- 编排者权限取白名单：`superagent_run`（只允许 `start` / `status` / `stop`）、`superagent_task`（只允许 `list` / `need_you` / `readiness` / `set_execution` / `append_report` / `create_worktree` / `cleanup_worktree` / `integrate`）、`superagent_task_packet`、`superagent_worker`、`superagent_review`（只允许 `status` / `record` / `auxiliary`；`record` 可写 findings 文本但不能带 `findingTasks`），以及同一棵树内的 `send_message` 与只读工具 `read` / `glob` / `grep`。它不能 `issue` grant，不能建票 / 导入 / 推送，不能调用 `superagent_context`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief`；`superagent_review` 的 `findingTasks` 被 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝，`close_issues` 被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝。其余越权调用返回稳定错误 `ORCHESTRATOR_TOOL_NOT_ALLOWED` / `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` / `ORCHESTRATOR_DEFINITION_FORBIDDEN` 和清晰原因。Worker 的拒绝策略不变：Worker 仍不能调用任何插件工具。
 - 编排者不被当作主控绑定：它的 Workspace 校验使用 grant 携带的 `workspace` 根路径（确认仍是已注册的 Superagent Workspace、且绑定仍属于 `authorizedBy`），而不是要求编排者自己被绑定。校验失败抛出 `workspace-changed`（或 grant 类错误），并且发生在获取租约、写 run state、启动 Worker 之前，绝不启动 run。
 - 编排者自身失败进入 `need_you`：无法派发（含 depth 不足、启动失败）、run 启动失败或模型报错（stopReason 非 `completed`）都会落一条派生的 `orchestrator-failure:<feature>` 行（`stage=person`、`waitsFor=blocked`，标题带原因与 “Re-authorize or retry”）。编排者没有启动 run 就终止时，它那张未启动的 grant 会被撤销（reason `orchestrator-failed`），人类重新显式 `/workspace-run` 后主控可以重新授权，不会被“同 feature 仅一张有效 grant”卡住。成功的 delegate 或成功的 start 会清除该行；编排者失败不改票的执行状态。
+
+### 总控会话与跨 Workspace 调度
+
+- 插件数据 `portfolio-controller.json` 里固定**唯一一个**总控会话（一个安装/profile 一个）：`{ sessionId, name: "portfolio-controller", createdAt, updatedAt, promptedAt? }`。它不是任何 Workspace 的 main Session，`workspaces.json` 的 `mainSessionId` 从不指向它；它不按 cwd 解析 Workspace。面板的「总控会话」入口（`superagent-workspace` action `controller-session`）确保该会话存在并返回其 id 供面板打开，首次创建时注入一次总控简报。
+- 总控是普通（非 subagent）会话，只拿白名单 `read` / `glob` / `grep` 与 `superagent_portfolio`。其它工具（`superagent_task`、`superagent_context`、`superagent_run`、`superagent_workspace` 等）被拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`；`superagent_portfolio` 只允许 `workspaces` / `need_you` / `status` / `delegate` 与批次 action `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance`，其它 action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。Worker、编排者和普通主控不能调用 `superagent_portfolio`；Worker 策略不变。
+- `superagent_portfolio`：`workspaces` 列出 Workspace；`need_you` 跨 Workspace 聚合 person 阶段票（只读派生，可带 `workspace` 过滤）；`status` 跨 Workspace 读 run 状态（可带 `workspace` / `feature` 过滤）；`delegate` 为已授权批次中的一个 pending `(workspace, feature)` 派编排者；`batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance` 管批次（见下）。每个跨 Workspace 调用都显式带 `workspace` root，**不带 cwd 绑定**；`withPortfolioControllerWorkspaceBinding` 只在总控的精确 Session id 上用显式 root 查插件自己的 Workspace 记录。
+- 总控 delegate 先只读校验该 feature 有 `.scratch/<feature>/spec.md` 且有 ready 票；随后 Host 签发总控自己的 run grant（`authorizedBy` = 总控，`workspace` = 该 root，`feature` = 该 feature），不消耗 `/workspace-run` invocation、不依赖调用方 cwd，再派生绑定该 grant 的编排者。编排者启动时 `orchestratorGrantRoot` 用 grant 的 `workspace` 根，且接受 `authorizedBy` 为该 Workspace 主控 **或** 已记录的总控；校验失败仍然拒绝，绝不启动 run。
+- 总控只调度不定义：建票、改验收/权限边界、写 Context 权威等定义权动作都被白名单拒绝；定义权仍在每个 Workspace 的主控。
+
+### 批次授权与批次记录
+
+- 人在总控会话里用一条 `/workspace-batch` 命令授权一批 `(workspace, feature)`：可以列多个 `<workspace root>:<feature>`，也可以写 `all ready`（`/workspace-batch all ready`）。该 skill 仅人可调用（`modelInvocable: false`）；Host 从该总控会话的日志认出这次显式调用并消费它的 invocation seq（`sessions[<controller>].consumedInvocationSeq`），模型凭空发起的授权或重放同一次调用被拒为 `human-invocation-required` / `human-invocation-consumed`。
+- 授权前 Host 只读校验每一项：Workspace 是插件已知 root、feature 有 `.scratch/<feature>/spec.md` 且有至少一张 ready 票；`all ready` 枚举所有已知 Workspace 中满足这一条的 feature，并跳过已在 pending / started 批次项里的 feature。同一命令里的重复 pair、仍被 pending / started 批次项占用的 pair 会被拒（`invalid-request`）。
+- Host 把批次写进插件数据 `batches.json`（`version: 1`）：`batches[<id>] = { id, createdAt, updatedAt, authorizedBy, invocationSeq, allReady, revokedAt?, endedAt?, items }`，`items[]` 每项记录 `id / workspace / feature / status / submittedAt / expiresAt`，以及开工或终态时的 `grantId? / orchestrator? / orchestratorName? / startedAt? / finishedAt? / reviewPassedAt? / result? / stopReason? / reason? / revokedAt? / expiredAt?`。`submittedAt` 到 `expiresAt` 恰好 24 小时；`authorizedBy` 是总控 Session。
+- item 状态：`pending`（已授权未开工）→ `started`（已签发该条 grant 并派生编排者）→ `completed` / `stopped` / `failed`；未开工的 `pending` 只能变 `expired`（超过 24h，任一批次读取 / 写入时扫出）或 `revoked`（人撤销）。过期 / 撤销只动 `pending`，`started` 与终态条目不受影响，已在跑的 run 照常跑完。
+- `superagent_portfolio` 的批次 action：`batch_authorize`（人 `/workspace-batch` 后传 `items` 或 `allReady: true`）、`batch_status`（全部批次或按 `batchId` 一个；扫过期并折入 run 结果）、`batch_open`（按 `batchId` 与每条 `{ workspace, feature, plan }` 开工 pending 项）、`batch_revoke`（人 `/workspace-batch revoke` 后把该批仍 pending 的项变 `revoked`）、`batch_advance`（验收通过后登记通过并给出下一个 pending 项 / 批次结束，见下）。`delegate` 只能打开已授权批次中的 pending item（可带 `batchId`；只有一个匹配时可省略）；不属于任何授权批次的 `(workspace, feature)` 被拒为 `batch-item-not-authorized`。
+- `batch_open` 只接受 `batchId` 那批里列出的 item：对批次外的 pair（或未知 `batchId`）直接拒绝，绝不越界。逐项只读复查 spec / ready 票后，Host 为每项单独签发 run grant（`authorizedBy` = 总控 Session、`workspace` = 该项 root、`feature` = 该项 feature）并派生绑定该 grant 的编排者，把 `grantId` / `orchestrator` / `startedAt` 记在该 item 上。某条开工失败会把该条记 `failed` 并写 `reason` / `result`（`result` 以 `failed:` 开头），不影响其它条。省略 `items` 用空 plan 开全部 pending 项；对已 started / expired / revoked 的项是跳过，不会重复开工。
+- `batch_status` 把 `started` 项的终态 run 结果折入：run record 的 `grantId` 与 item 的 grant 相同时，`completed` → `completed`，`stopped` → `stopped`（带 `stopReason`）；`running` 保持 `started`；编排者未能启动 run 的 Host failure（`orchestrator-failures.json` 中同 grantId）→ `failed`。`result` 是简短结果行（`completed` / `stopped: <reason>` / `failed: ...` / `expired` / `revoked`）。没有 pending / started 项时 `endFinishedBatches` 写一次 `endedAt`；`reviewPassedAt` 由 `batch_advance` 写一次（见下）。
+- 重启可接：`batches.json` 与唯一的 `portfolio-controller.json` 都在插件数据里；Host 重启后总控 Session 身份不变，`batch_status` 读回同一批次（状态、提交时间、结果都在），`batch_open` 继续开工同一批中仍 `pending` 的项，不需要也不接受重复授权。批次只是授权来源，不是新的定义权：总控仍不能建票、改验收 / 权限边界、写 Context 权威。
+
+### 编排者上报与自动推进
+
+- 编排者在三种状态主动给总控发消息：**完成**（全部 Task done 且集成、整体 review verdict 为 `pass`）、**需要人**（person 阶段票 / blocked / needs-decision / 待回答的问题）、**失败**（run stopped 或失败，需要人重新授权或 retry）。它用同一棵 subagent 树内的 `send_message`（`agent: "lead"`，也就是授权它的那个 Session / 树根；由 delegate 时的 `ctx.subagents.namesOf(agent).self` 传入 prompt）直接发给总控，唤醒总控的下一个 turn。编排者白名单因此加入 `send_message`。
+- 消息首行是 `SUPERAGENT_REPORT completed` / `SUPERAGENT_REPORT need-human` / `SUPERAGENT_REPORT failed`，随后写 workspace、feature、grant 与一行原因。上报只是状态通知，不是新授权：编排者仍不能改验收、权限或 Context 权威。重复上报无害。
+- 总控收到 `completed` 后调用 `superagent_portfolio` 的 `batch_advance`（`batchId` 必填）。Host 读插件自己的 review 状态：只有该项 run 已 `completed`、最新整体 review 的 verdict 为 `pass`、且 `reviewedTaskIds` 与当前 Task 集合完全一致（review 不 stale）时，才把 `reviewPassedAt` 写到该项（只写一次），并返回这次 `newlyPassed` 与 `passed`。它同时给出 `next`（该批次里第一个仍 `pending` 的 item：`{ itemId, workspace, feature }`）；批次没有 pending / started 项时写 `endedAt` 并返回 `ended: true`。
+- 通过验收 → 总控在答复里向人报告通过，再用 `batch_open` 带上下一项的 Task Packet 计划开工 `next`，批次因此继续往下跑；没有 `next` 时报告批次结束，不再开项。`batch_advance` 自己不派发：plan 由总控按该 feature 的 Task 票只读准备，Host 不新增定义权。
+- 一个 feature 需要人时，其它 feature 照常跑：`need-human` 上报只让总控用跨 Workspace 的 `need_you` 读出该票（只读、派生）并把它转述给人（Workspace、feature、票号、在等什么），不 revoke / stop / 等待别的 item；每个 feature 有自己的编排者和 feature 级租约。
+- 幂等：`reviewPassedAt` / `endedAt` 都只写一次；重复 report 后再 `batch_advance` 的 `newlyPassed` 为空、`next` / `ended` 不变。重复推进只会走 `batch_open` 的既有 pending 检查：已 started / terminal 的项被跳过，批次结束后 `batch_open` 返回没有 pending 项可开，绝不重复 delegate 或签发新 grant。
 
 ### 恢复与收尾
 
 - `superagent_recover`：Host 重启/插件重载后扫描 running Task，回收持有者已不在或心跳超时的陈旧租约（原因写进 warnings），读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，只按已有 Worker Session 日志结算：不重建编排者会话、不重新派工、不合并、不回滚、不清理。
-- `superagent_review`：仅当 feature 所有 Task `done` 且已集成时，做且只做一次整体 code review（主控自己做或派只读辅助 subagent），按工作区约定落盘并在最后完成的 Task 中引用；findings 转新 Task 或报告给人，绝不伪装 pass。`close_issues` 只在人显式授权后关闭外部 issue（见「Bug 反馈」）。
+- `superagent_review`：仅当 feature 所有 Task `done` 且已集成时，做且只做一次整体 code review（该 feature 的编排者或主控自己做，或派只读辅助 subagent），按工作区约定落盘并在最后完成的 Task 中引用；findings 转新 Task 或报告给人，绝不伪装 pass。编排者可调用 `status` / `record`（findings 文本）/ `auxiliary`，但 `findingTasks` 与 `close_issues` 被拒；主控不再被要求做这个 feature 的整体 review，仍保留定义与 Context 权威，并可用 `findingTasks` 建票、在人显式授权后 `close_issues`（见「Bug 反馈」）。
 - 收尾摘要：已完成 Task、未决问题、未修复 bug 票、可关闭外部 issue、保留的工作树/分支、人工下一步；不做 bug 数量统计，不加阻塞发布标记；最终 PR/合并与外部关单均由人决定。
 
 ## Host 配置要求
@@ -160,6 +192,8 @@
 插件遵守 Host 的深度与容量策略，不会自行提高。不足时 `superagent_run action delegate` 会返回可读错误 `subagent-depth-insufficient`（说明当前 `subagent.maxDepth` 值并提示至少 2），不会静默失败，也不会签发 grant 或启动任何子会话。Worker 自己还需要辅助 subagent 时同样依赖这个 ≥ 2 的设置。
 
 插件 Config 还提供运行租约心跳参数：`run.heartbeatIntervalMs`（默认 10000，最小 100）和 `run.heartbeatTimeoutMs`（默认 30000，最小 200，必须大于间隔）。live run 按间隔写入 run state 与租约心跳；超过超时即视为陈旧租约，可被回收并报告原因。
+
+Worker 并发由 `worker.maxConcurrent`（默认 3，正整数）与 `worker.globalMaxConcurrent`（默认 6，正整数）共同约束：前者限制单个 run 的在飞 Worker 数，后者限制本 Host 内跨所有 run 的 Worker 总数（含直接 `superagent_worker` 派发）；DSH subagent 容量限制照旧独立生效。超过全局上限的派发进入 FIFO 队列而不是报错，run 记录的 `waitReason` 与结果 `warnings` 写明等待原因。
 
 插件 Config 的 `verify` 按仓库槽位配置集成后的全量验证：
 

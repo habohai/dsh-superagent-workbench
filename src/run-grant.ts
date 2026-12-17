@@ -179,6 +179,13 @@ export interface RunGrantStartInput {
   feature: string
   /** Calling Session; checked when the grant names an orchestrator. */
   orchestrator?: string
+  /**
+   * Allow a `started` grant to start again because its run is suspended in
+   * `waiting-integration` and the same grant resumes the same run. Callers
+   * must verify that suspended run record before setting this flag; an
+   * ordinary second start (the run is terminal or still active) stays refused.
+   */
+  allowSuspendedResume?: boolean
   now?: number
 }
 
@@ -256,9 +263,12 @@ export function validateRunGrantStart(
     )
   }
   if (grant.status === 'started') {
+    if (input.allowSuspendedResume === true) return { ok: true, grant }
     return failure(
       'grant-already-started',
-      `Run grant ${grant.id} was already consumed by a started run; one grant authorizes exactly one run.`,
+      `Run grant ${grant.id} was already consumed by a started run; one grant authorizes exactly one run. `
+        + 'A run suspended in waiting-integration resumes through a Host wake message and another start with this same grant; '
+        + 'otherwise a new explicit /workspace-run invocation and a new grant are required.',
       { grantId: grant.id, workspace: input.workspace, feature: input.feature, startedAt: grant.startedAt },
     )
   }

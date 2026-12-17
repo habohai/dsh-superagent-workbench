@@ -55,20 +55,25 @@ same one-shot human authorization.
    `superagent_worker` directly, schedule, or confirm each Worker yourself. The
    orchestrator runs the same `superagent_run` loop under the grant with the
    Task Packet plan you delegated unchanged: the Host creates task worktrees,
-   validates Task Packets, dispatches Workers up to the configured concurrency
-   and DSH capacity, collects Reports, integrates done Tasks, updates tickets
+   validates Task Packets, dispatches Workers up to the configured per-run
+   concurrency, the Host-wide `worker.globalMaxConcurrent` cap, and DSH
+   capacity, collects Reports, integrates done Tasks, updates tickets
    and Context records, and after a non-done Report applies at most one
    pre-authorized bounded repair (the plan's `repair`) and one automatic
    re-dispatch with the repaired, re-validated Task Packet. The old Report,
    worktrees, branches, and scene are preserved. Without an applicable repair,
    or if the repair needs new authorization, the Host stops and preserves the
-   scene. A live run holds a per-Workspace activity lease, so a recovery or
-   overlapping start during the run is refused.
-   You have definition authority; the orchestrator has scheduling authority only
-   and cannot create tickets, change acceptance criteria or permissions, or
-   write Context authority. Do not ask it to widen the plan; a changed scope,
-   acceptance criterion, or permission boundary needs a new explicit
-   `/workspace-run` from the human.
+   scene. A live run holds a feature-level activity lease (Workspace root +
+   feature), so a recovery or overlapping start for the same feature during the
+   run is refused; different features of one Workspace can run in parallel.
+   Dispatch over `worker.globalMaxConcurrent` queues with a readable wait reason
+   instead of failing.
+   You have definition authority; the orchestrator has scheduling authority and
+   performs this feature's overall review, but cannot create tickets, change
+   acceptance criteria or permissions, write Context authority, use review
+   `findingTasks` to create tickets, or close external issues. Do not ask it to
+   widen the plan; a changed scope, acceptance criterion, or permission boundary
+   needs a new explicit `/workspace-run` from the human.
 
    Verification has two layers. A Worker runs only the tests relevant to its
    change plus build/typecheck and writes the actual commands and results in
@@ -93,6 +98,20 @@ same one-shot human authorization.
    plugin respects the Host limit and does not raise it; with insufficient
    depth, `delegate` returns the readable error `subagent-depth-insufficient`
    instead of failing silently.
+
+   Integration is asynchronous. The delegated run submits task-worktree,
+   merge, and verification requests to the Workspace serial integration queue
+   and keeps scheduling other ready work instead of waiting. When no Worker
+   is in flight and only queue requests remain, its `superagent_run` call
+   returns `status: "waiting-integration"`: the run is suspended and its grant
+   stays valid (never revoked at a suspension). When a queue request finishes,
+   the Host sends the orchestrator Session a wake message naming that grant;
+   the orchestrator then calls `superagent_run` with
+   `{"action": "start", "grantId": "<same grant>"}` to continue. A repeated
+   wake or repeated start is idempotent: do not issue a new grant, do not
+   change the delegated plan, and do not repeat an integration or a Worker
+   dispatch yourself. A `waiting-integration` result is not a terminal run
+   result, so do not close out or record the overall review from it.
 5. Stay free and report the handoff. After `delegate` returns, tell the human
    the orchestrator Session (its name or id) and the grant id, and that the run
    continues in that Session while this conversation stays free. The run result
@@ -115,32 +134,48 @@ same one-shot human authorization.
    scene preserved; it never records `failed`. Stopping never auto-resumes the
    run: after it ends, wait for a new explicit invocation. The human can also
    use the panel's stop block, which offers the same two modes (soft default).
-6. Close out the run once the delegated run has finished. Call `superagent_review` with
+6. Close out the run once the delegated run has finished. The orchestrator owns
+   this feature's overall review: after every Task is done and integrated it
+   calls `superagent_review` `status`, then `record` (verdict pass, or findings
+   with findings text) or `auxiliary` for the official read-only auxiliary
+   reviewer. The main Session is no longer required to perform or record that
+   review. When you need the closeout, call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
    closeout to the human: completed Tasks, unresolved items, unrepaired bug
    tickets (ticket id, title, and `Regression of` target), external issues
    attached to locally fixed bug tickets that are closeable, preserved
    worktrees/branches, and the next actions that need a human. Do not repeat the
    bug list ticket by ticket. Closing an external issue always needs explicit
-   human authorization: call `superagent_review` with
+   human authorization and only the main Session may call `close_issues` (an
+   orchestrator call is refused with `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN`):
+   call `superagent_review` with
    `{"action": "close_issues", "feature": "<feature>",
    "closeIssues": [{"task": "<feature>/<NN>", "platform": "...",
    "ownerRepo": "...", "number": "..."}]}` for the issues the human selected, or
    with `"closeAllCloseable": true` only after the human explicitly approves the
    whole closeable batch. Without that authorization nothing external changes,
-   and never close an issue attached to an unfinished bug ticket. If every Task is
-   done and integrated, perform the single overall code review exactly once:
-   either review the Task set yourself and call `superagent_review` with
+   and never close an issue attached to an unfinished bug ticket. If every Task
+   is done and integrated, the single overall code review is performed exactly
+   once: the orchestrator may call `superagent_review` with
    `{"action": "record", "feature": "<feature>", "verdict": "pass" | "findings",
-   "summary": "...", "findings": [...]}` (optionally with `findingTasks` to
-   create new Task tickets for findings), or call `superagent_review` with
-   `{"action": "auxiliary", "feature": "<feature>"}` to dispatch the official
-   read-only auxiliary reviewer. Never claim a pass while findings exist, never
-   create a Review Task, and do not record the review before every Task is done
-   and integrated. New Tasks reopen the review; report them instead of claiming
-   the feature is all done. Preserve review history in the Workspace review
-   file and do not duplicate a recorded cycle. Final PR/merge remains with the
-   human; do not open a PR, push, or merge a trunk branch.
+   "summary": "...", "findings": [...]}` (findings text only; the orchestrator
+   cannot pass `findingTasks`) or with
+   `{"action": "auxiliary", "feature": "<feature>"}`. The main Session may still
+   perform the review itself and then use `record` (with `findingTasks` to
+   create new Task tickets for findings, which only the main Session may do) or
+   `auxiliary`. Never claim a pass while findings exist, never create a Review
+   Task, and do not record the review before every Task is done and integrated.
+   New Tasks reopen the review; report them instead of claiming the feature is
+   all done.
+   The orchestrator reports its state to the Session that authorized it with
+   the same-tree `send_message` tool: `SUPERAGENT_REPORT completed` after a
+   recorded review pass, `SUPERAGENT_REPORT need-human` when a ticket waits
+   for a person (other features keep running), and `SUPERAGENT_REPORT failed`
+   when the run stopped or failed. Those reports wake that Session; they are
+   notifications, not a new authorization. A duplicate report is harmless.
+ Preserve review history in the Workspace review file and do not
+   duplicate a recorded cycle. Final PR/merge remains with the human; do not
+   open a PR, push, or merge a trunk branch.
 7. Keep the authorization boundary. The run does not change scope, acceptance
    criteria, or permissions to get past a stop, and it does not mark Context
    records as human-confirmed. It does not open a PR, push, merge a trunk

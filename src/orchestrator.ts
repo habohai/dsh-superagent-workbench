@@ -6,12 +6,15 @@
  * orchestrator calls the SAME `superagent_run` Host loop under the grant; the
  * main Session returns immediately and can keep talking to the human.
  *
- * A run orchestrator holds scheduling authority only: run / task packet /
- * Worker tools and read-only tools. It never creates tickets, changes
- * acceptance criteria, writes confirmed Context authority, or changes a
- * permission boundary. This module owns the durable identity of that role:
- * its naming rule, its prompt, its tool whitelist, the grant-root Workspace
- * binding it is allowed to use, and the derived `need-you` failure rows.
+ * A run orchestrator holds scheduling authority and this feature's overall
+ * review: run / task packet / Worker / review tools and read-only tools. It
+ * may use `superagent_review` only for status, record (findings text, never
+ * findingTasks) and auxiliary; it never creates tickets, changes acceptance
+ * criteria, writes confirmed Context authority, closes external issues, or
+ * changes a permission boundary. This module owns the durable identity of
+ * that role: its naming rule, its prompt, its tool whitelist, the grant-root
+ * Workspace binding it is allowed to use, and the derived `need-you` failure
+ * rows.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -37,6 +40,7 @@ export const ORCHESTRATOR_PLUGIN_TOOLS = [
   'superagent_task',
   'superagent_task_packet',
   'superagent_worker',
+  'superagent_review',
 ] as const
 
 /** The complete model-facing tool whitelist of a run orchestrator. */
@@ -46,7 +50,30 @@ export const ORCHESTRATOR_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
 export const ORCHESTRATOR_TOOL_ALLOWLIST = [
   ...ORCHESTRATOR_READ_ONLY_TOOLS,
   ...ORCHESTRATOR_PLUGIN_TOOLS,
+  'send_message',
 ] as const
+
+/**
+ * The three states a run orchestrator reports to the Session that authorized
+ * it. The report is a state notification, not a new authorization.
+ */
+export const ORCHESTRATOR_REPORT_STATES = ['completed', 'need-human', 'failed'] as const
+
+/** One of the three states a run orchestrator reports. */
+export type OrchestratorReportState = (typeof ORCHESTRATOR_REPORT_STATES)[number]
+
+/** The marker and state that open an orchestrator report message. */
+export const ORCHESTRATOR_REPORT_PREFIX = 'SUPERAGENT_REPORT'
+
+/**
+ * Render the first line of one orchestrator report. The controller reads the
+ * state from this line; the rest is free-form detail.
+ * @param state - completed, need-human or failed.
+ * @returns the `SUPERAGENT_REPORT <state>` line.
+ */
+export function orchestratorReportLine(state: OrchestratorReportState): string {
+  return `${ORCHESTRATOR_REPORT_PREFIX} ${state}`
+}
 
 /** `superagent_task` actions that keep scheduling authority but not definition authority. */
 const ORCHESTRATOR_TASK_ACTIONS = new Set([
@@ -66,6 +93,15 @@ const ORCHESTRATOR_TASK_ACTIONS = new Set([
  * ancestor of its Workers.
  */
 const ORCHESTRATOR_RUN_ACTIONS = new Set(['start', 'status', 'stop'])
+
+/**
+ * `superagent_review` actions an orchestrator may call for the feature's
+ * overall review. `close_issues` changes external issue state and stays with
+ * the main Session after explicit human authorization; a `record` call that
+ * carries `findingTasks` creates tickets and keeps the main Session's
+ * definition authority.
+ */
+const ORCHESTRATOR_REVIEW_ACTIONS = new Set(['status', 'record', 'auxiliary'])
 
 /** The one line an announced orchestrator uses to name its own role. */
 export const ORCHESTRATOR_PROMPT_MARKER = 'Superagent Run Orchestrator'
@@ -160,7 +196,10 @@ export function orchestratorPrompt(input: {
   grantId: string
   workspace: string
   taskCount: number
+  /** Address of the authorizing Session in the subagent tree; `lead` by default. */
+  reportTo?: string
 }): string {
+  const reportTo = input.reportTo ?? 'lead'
   return [
     `# ${ORCHESTRATOR_PROMPT_MARKER}`,
     '',
@@ -173,11 +212,27 @@ export function orchestratorPrompt(input: {
     'The call runs the same deterministic Host loop the main Session used to run: it schedules the ready frontier,',
     'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
     '',
-    'You have scheduling authority only. You may call superagent_run, superagent_task, superagent_task_packet,',
-    'superagent_worker and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals,',
-    'permissions or write boundaries, write Context authority, or record the final review — those belong to the main Session.',
+    'You have scheduling authority plus this feature\'s overall review. You may call superagent_run, superagent_task,',
+    'superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
+    'those belong to the main Session.',
     '',
-    'After the start call returns, report its message and stop. Do not start another run without the main Session.',
+    'When the start call returns and every Task is done and integrated, perform the single overall review: call',
+    'superagent_review action "status", then action "record" (verdict pass or findings with findings text) or action',
+    '"auxiliary" for the official read-only auxiliary reviewer. You cannot pass findingTasks to record and cannot',
+    'call close_issues; report findings and closeable external issues to the main Session or the human instead.',
+    '',
+    '',
+    `Report to the Session that authorized you — the root of your subagent tree, address ${JSON.stringify(reportTo)} —`,
+    `with the same-tree send_message tool: {"agent": ${JSON.stringify(reportTo)}, "message": "..."}.`,
+    'Send the report yourself as soon as one of these three states is reached; do not wait to be asked:',
+    `- "${orchestratorReportLine('completed')}" — every Task is done and integrated and the overall review verdict is pass. Name the review file and say the feature passed review.`,
+    `- "${orchestratorReportLine('need-human')}" — a Task or a decision now waits for a person (a person-stage ticket, a blocked or needs-decision Report, or an unanswered question). Name the ticket and what it waits for. Other features keep running: do not stop or wait for them.`,
+    `- "${orchestratorReportLine('failed')}" — the run stopped or failed and a person must re-authorize or retry. Name the stop reason and Task when there is one.`,
+    'Put that state line first, followed by the workspace, feature, grant id and a one-line detail.',
+    'A report is a state notification only: never ask for wider acceptance criteria, permissions or Context authority.',
+    'A duplicate report is harmless: the controller treats the same state for the same feature as a no-op.',
+    '',
+    'After the report is sent, stop and wait. Do not start another run and do not call superagent_portfolio.',
   ].join('\n')
 }
 
@@ -255,9 +310,9 @@ export function orchestratorToolDenial(
   if (!(ORCHESTRATOR_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
-        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker and read-only tools). '
-        + 'A run orchestrator has scheduling authority only; defining tickets, acceptance, Context authority and '
-        + 'permission boundaries belongs to the main Session.',
+        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools). '
+        + 'A run orchestrator has scheduling and review authority only; defining tickets, acceptance, Context '
+        + 'authority and permission boundaries belongs to the main Session.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },
     }
   }
@@ -281,7 +336,28 @@ export function orchestratorToolDenial(
     if (!ORCHESTRATOR_TASK_ACTIONS.has(action)) {
       return {
         reason: `Run orchestrator Sessions cannot call superagent_task action ${JSON.stringify(action)}: creating tickets, `
-          + 'importing issues, pushing issues, and recording the final review are definition authority and belong to the main Session.',
+          + 'importing issues, and pushing issues are definition authority and belong to the main Session.',
+        info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
+      }
+    }
+    return undefined
+  }
+  if (toolName === 'superagent_review') {
+    const action = typeof record.action === 'string' ? record.action : ''
+    if (!ORCHESTRATOR_REVIEW_ACTIONS.has(action)) {
+      return {
+        reason: `Run orchestrator Sessions cannot call superagent_review action ${JSON.stringify(action)}. `
+          + 'An orchestrator may use only "status", "record" (findings text, without findingTasks) and "auxiliary" '
+          + 'for this feature\'s overall review. close_issues changes external issue state and stays with the main '
+          + 'Session after explicit human authorization.',
+        info: { name: 'SuperagentError', code: 'ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN' },
+      }
+    }
+    if (action === 'record' && record.findingTasks !== undefined) {
+      return {
+        reason: 'Run orchestrator Sessions cannot call superagent_review record with findingTasks: creating Task '
+          + 'tickets is definition authority and belongs to the main Session. Record the findings text and report '
+          + 'it to the main Session or the human instead.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }

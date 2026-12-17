@@ -15,6 +15,7 @@ import {
   needYouKind,
   readInitClaim,
   readInitSelect,
+  readControllerSession,
   readInitStatus,
   readNeedYou,
 } from './api.js'
@@ -105,6 +106,7 @@ export function WorkspacePanel({
   const [stopMode, setStopMode] = useState<'soft' | 'hard'>('soft')
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState<string | undefined>()
+  const [controllerBusy, setControllerBusy] = useState(false)
 
   const resetForm = useCallback(() => {
     setSelectedRange(undefined)
@@ -238,6 +240,21 @@ export function WorkspacePanel({
     }
   }
 
+  const openController = async (): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || openSession === undefined) return
+    setControllerBusy(true)
+    setError(undefined)
+    try {
+      const value = await run(sessionId, { action: 'controller-session' })
+      const controller = readControllerSession(value)
+      openSession(controller.sessionId)
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      setControllerBusy(false)
+    }
+  }
+
   const enter = (workspace: WorkspaceSummary, takeover: boolean): void => {
     void perform(`enter:${workspace.root}`, {
       action: 'enter',
@@ -324,6 +341,27 @@ export function WorkspacePanel({
       <div style={{ color: labelSecondary, marginBottom: 12 }}>
         {t('panel.subtitle')}
       </div>
+
+      <section
+        data-controller-entry
+        style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+      >
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('controller.title')}</div>
+        <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('controller.hint')}</div>
+        {openSession === undefined
+          ? <span data-controller-navigation-unavailable>{t('controller.navigationUnavailable')}</span>
+          : (
+            <button
+              type="button"
+              aria-label={t('controller.aria.open')}
+              disabled={controllerBusy || sessionId === undefined || sessionId === ''}
+              onClick={() => { void openController() }}
+              style={secondaryButton}
+            >
+              {controllerBusy ? t('controller.opening') : t('controller.open')}
+            </button>
+          )}
+      </section>
 
       {needYouError !== undefined
         ? (

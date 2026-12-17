@@ -34,6 +34,9 @@ export const WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME = 'workspace-implement-spec'
 /** Human-only bug feedback intake that writes a local bug Task ticket. */
 export const WORKSPACE_REPORT_BUG_SKILL_NAME = 'workspace-report-bug'
 
+/** Human-only batch authorization command for the Portfolio Controller. */
+export const WORKSPACE_BATCH_SKILL_NAME = 'workspace-batch'
+
 /**
  * Skill ids whose explicit human invocation authorizes the same one-shot
  * `superagent_run` loop. They share one authorization and consumption record.
@@ -71,6 +74,11 @@ const REPORT_BUG_DESCRIPTION = 'Plugin-local bug feedback intake: after the huma
   + 'A new ticket is written with Status: ready-for-agent and an empty Blocked by so it enters the dispatchable frontier; nothing is written to docs/bugs. '
   + 'Creating a ticket never pushes anywhere; only when the human explicitly asks does push_issue create or update one Gitee/GitHub/GitLab issue from the local ticket and write External back into its head. '
   + 'It also imports one existing Gitee/GitHub/GitLab issue when the human asks: import_issue_preview reads only the first post by default and returns a content-bound approval token without writing, the main Session judges yes/no/needs-more-info with reasoning and concrete code or document references, and only an explicitly confirmed import_issue_apply creates a local Kind: bug ticket with External or records a wontfix decision; the same platform + owner/repo + number is never imported twice and the external issue is never modified.'
+
+const BATCH_DESCRIPTION = 'Human command that authorizes, opens, inspects or revokes one batch of (workspace, feature) pairs for the one persistent Portfolio Controller Session. '
+  + 'After the human explicitly invokes /workspace-batch in the controller Session, call superagent_portfolio batch_authorize with the listed pairs (or allReady: true for "all ready"); the Host writes the batch record and each item\'s state and 24 hour deadline. '
+  + 'Then call batch_open with each pending item\'s Task Packet plan: the Host issues that item\'s own run grant (authorizedBy = the controller) and spawns its Run Orchestrator, refusing anything outside the batch. '
+  + 'batch_status reads progress and folds terminal run results; a human /workspace-batch revoke moves only unstarted items to revoked, and expiry never affects a started run.'
 
 interface WorkspaceSkillRegistration {
   readonly name: string
@@ -222,6 +230,20 @@ export function registerWorkspaceReportBugSkill(ctx: Context): void {
     name: WORKSPACE_REPORT_BUG_SKILL_NAME,
     description: REPORT_BUG_DESCRIPTION,
     assetFile: 'workspace-report-bug.md',
+    modelInvocable: false,
+  })
+}
+
+/**
+ * Register the packaged `workspace-batch` skill. It is human-invocable only:
+ * the model and Workers must never authorize or revoke a batch on their own.
+ * @param ctx - real DSH Host context carrying the skill registry.
+ */
+export function registerWorkspaceBatchSkill(ctx: Context): void {
+  registerWorkspaceSkill(ctx, {
+    name: WORKSPACE_BATCH_SKILL_NAME,
+    description: BATCH_DESCRIPTION,
+    assetFile: 'workspace-batch.md',
     modelInvocable: false,
   })
 }

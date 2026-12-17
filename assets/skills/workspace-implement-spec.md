@@ -40,7 +40,12 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    skill's base directory and follow it exactly as if the human had invoked
    `/workspace-run`, starting with recovering interrupted work and preparing
    Task Packet inputs and calling `superagent_run`. All `workspace-run`
-   boundaries apply unchanged: the Host schedules and integrates Workers, the
+   boundaries apply unchanged: the Host schedules and integrates Workers
+   asynchronously through the Workspace serial integration queue — a run with
+   no Worker in flight and only queued integration requests left suspends as
+   `waiting-integration` and continues only after the Host wakes its
+   orchestrator Session to call `superagent_run` again under the same valid
+   grant — the
    plan must cover every dispatchable pending Task, and you never write
    implementation or call `superagent_worker` directly. The same two-layer
    verification gate applies: Workers run only change-relevant tests plus
@@ -59,7 +64,8 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    lease, integration, or review path, and does not authorize the model or a
    Worker to start a run.
 6. Report the returned result to the human and close out exactly as
-   `workspace-run` describes, including `superagent_review` after every Task
-   is done and integrated. The final PR/merge remains with the human; no
-   external issue tracker, Gitee API, Gitee work item, or PR is created by this
-   skill.
+   `workspace-run` describes, including the `superagent_review` closeout after
+   every Task is done and integrated: the orchestrator performs the feature's
+   overall review, and the main Session is no longer required to. The final
+   PR/merge remains with the human; no external issue tracker, Gitee API, Gitee
+   work item, or PR is created by this skill.

@@ -26,6 +26,7 @@ import type {
   TaskPacketResult,
 } from './task-packet-operations.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
+import type { GlobalWorkerCapacity, WorkerCapacityWait } from './worker-capacity.js'
 import {
   WORKER_REPORT_JSON_SCHEMA,
   validateWorkerReport,
@@ -80,6 +81,12 @@ export interface WorkerDispatchInput extends TaskPacketInput {
    * this signal lets a dispatch that has not published yet observe the stop.
    */
   hardStop?: AbortSignal
+  /**
+   * Called when this dispatch has to queue because the Host-wide
+   * `worker.globalMaxConcurrent` cap is reached. The wait is a queue, not an
+   * error: the dispatch proceeds as soon as a slot frees.
+   */
+  onCapacityWait?: (wait: WorkerCapacityWait) => void | Promise<void>
 }
 
 /** Operations exposed through the Worker tool and reusable by later tickets. */
@@ -134,6 +141,11 @@ export function createWorkerOperations(
     tasks: TaskOperations
     taskPackets: TaskPacketOperations
     policies: WorkerPolicyRegistry
+    /**
+     * Host-wide cap shared by every Worker dispatch. Omitted means no global
+     * cap (tests that construct WorkerOperations directly).
+     */
+    capacity?: GlobalWorkerCapacity
   },
 ): WorkerOperations {
   const { tasks, taskPackets, policies } = deps
@@ -226,97 +238,187 @@ export function createWorkerOperations(
         }
       }
 
-      // Reserve the active Worker before launch so a second dispatch for the
-      // same Task is rejected by T09's transition rules.
-      await tasks.setExecution({
-        agent,
-        feature: packet.feature,
-        task: packet.taskId,
-        state: 'running',
-        worker: workerId,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      })
-
-      policies.registerRootWorker(workerId, {
-        allowedTools: new Set(packet.packet.permissions.tools),
-        allowedSkills: new Set(packet.packet.permissions.skills),
-      })
-
-      if (input.onWorkerReserved !== undefined) {
-        try {
-          await input.onWorkerReserved(workerId)
-        } catch (error) {
-          ctx.logger.warn('superagent: Worker reservation observer failed: %o', error)
-        }
-      }
-
-      if (hardStopped()) return await recordHardStop()
-
-      const baseSignal = input.signal ?? new AbortController().signal
-      // A hard stop also cancels an activation that is still being published.
-      const signal = hardStop === undefined ? baseSignal : AbortSignal.any([baseSignal, hardStop])
-      let activation
+      // Wait for a Host-wide Worker slot first: over worker.globalMaxConcurrent
+      // the dispatch queues (never fails) and reports a readable wait reason.
+      const capacity = deps.capacity
+      const slot = capacity === undefined
+        ? undefined
+        : await capacity.acquire({
+            ...(input.onCapacityWait === undefined
+              ? {}
+              : {
+                  onQueued: (wait: WorkerCapacityWait) => {
+                    try {
+                      const observed = input.onCapacityWait?.(wait)
+                      void Promise.resolve(observed).catch((error: unknown) => {
+                        ctx.logger.warn('superagent: recording a global Worker wait reason failed: %o', error)
+                      })
+                    } catch (error) {
+                      ctx.logger.warn('superagent: recording a global Worker wait reason failed: %o', error)
+                    }
+                  },
+                }),
+          })
       try {
-        activation = await ctx.subagents.startActivation({
-          provider: 'spawn',
-          label: `superagent task ${packet.taskId}`,
-          childId: SessionId(workerId),
-          parent: agent,
-          signal,
-          cwd: packet.cwd,
-          prompt: [{ type: 'text', text: packet.markdown }] as ContentBlock[],
-          outputSchema: WORKER_REPORT_JSON_SCHEMA,
-          delivery: 'caller',
-          ...(packet.packet.permissions.modelRoute === undefined
-            ? {}
-            : { agentOptions: modelOptions(packet.packet.permissions.modelRoute) }),
-        })
-      } catch (error) {
-        policies.discardWorker(workerId)
-        if (hardStopped()) return await recordHardStop()
-        const reason = errorText(error)
-        const recorded = await recordReport(
+        // Reserve the active Worker before launch so a second dispatch for the
+        // same Task is rejected by T09's transition rules.
+        await tasks.setExecution({
           agent,
-          packet,
-          workerId,
-          {
-            status: 'failed',
-            summary: `Worker launch failed: ${reason}`,
-            artifacts: [],
-            verification: [],
-            unresolved: [],
-            continuation: `Worker ${workerId} was not started: ${reason}`,
-          },
-          'failed',
-        )
-        return {
-          workspace: packet.workspace,
           feature: packet.feature,
-          taskId: packet.taskId,
-          readOnly: packet.readOnly,
-          cwd: packet.cwd,
+          task: packet.taskId,
+          state: 'running',
           worker: workerId,
-          outcome: 'launch-failed',
-          reportStatus: 'failed',
-          execution: recorded.execution,
-          executionNumber: recorded.executionNumber,
-          message: `Worker ${workerId} could not be launched: ${reason}. Task ${packet.taskId} execution is failed and the worktrees/branch are preserved.`,
-        }
-      }
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
 
-      let result
-      try {
-        result = await activation.result
-      } catch (error) {
+        policies.registerRootWorker(workerId, {
+          allowedTools: new Set(packet.packet.permissions.tools),
+          allowedSkills: new Set(packet.packet.permissions.skills),
+        })
+
+        if (input.onWorkerReserved !== undefined) {
+          try {
+            await input.onWorkerReserved(workerId)
+          } catch (error) {
+            ctx.logger.warn('superagent: Worker reservation observer failed: %o', error)
+          }
+        }
+
         if (hardStopped()) return await recordHardStop()
-        const reason = errorText(error)
+
+        const baseSignal = input.signal ?? new AbortController().signal
+        // A hard stop also cancels an activation that is still being published.
+        const signal = hardStop === undefined ? baseSignal : AbortSignal.any([baseSignal, hardStop])
+        let activation
+        try {
+          activation = await ctx.subagents.startActivation({
+            provider: 'spawn',
+            label: `superagent task ${packet.taskId}`,
+            childId: SessionId(workerId),
+            parent: agent,
+            signal,
+            cwd: packet.cwd,
+            prompt: [{ type: 'text', text: packet.markdown }] as ContentBlock[],
+            outputSchema: WORKER_REPORT_JSON_SCHEMA,
+            delivery: 'caller',
+            ...(packet.packet.permissions.modelRoute === undefined
+              ? {}
+              : { agentOptions: modelOptions(packet.packet.permissions.modelRoute) }),
+          })
+        } catch (error) {
+          policies.discardWorker(workerId)
+          if (hardStopped()) return await recordHardStop()
+          const reason = errorText(error)
+          const recorded = await recordReport(
+            agent,
+            packet,
+            workerId,
+            {
+              status: 'failed',
+              summary: `Worker launch failed: ${reason}`,
+              artifacts: [],
+              verification: [],
+              unresolved: [],
+              continuation: `Worker ${workerId} was not started: ${reason}`,
+            },
+            'failed',
+          )
+          return {
+            workspace: packet.workspace,
+            feature: packet.feature,
+            taskId: packet.taskId,
+            readOnly: packet.readOnly,
+            cwd: packet.cwd,
+            worker: workerId,
+            outcome: 'launch-failed',
+            reportStatus: 'failed',
+            execution: recorded.execution,
+            executionNumber: recorded.executionNumber,
+            message: `Worker ${workerId} could not be launched: ${reason}. Task ${packet.taskId} execution is failed and the worktrees/branch are preserved.`,
+          }
+        }
+
+        let result
+        try {
+          result = await activation.result
+        } catch (error) {
+          if (hardStopped()) return await recordHardStop()
+          const reason = errorText(error)
+          const recorded = await recordReport(
+            agent,
+            packet,
+            workerId,
+            {
+              status: 'failed',
+              summary: `Worker result failed: ${reason}`,
+              reference: `worker-session:${workerId}`,
+              artifacts: [],
+              verification: [],
+              unresolved: [],
+              continuation: `Worker ${workerId} ended without a valid Report: ${reason}`,
+            },
+            'failed',
+          )
+          return {
+            workspace: packet.workspace,
+            feature: packet.feature,
+            taskId: packet.taskId,
+            readOnly: packet.readOnly,
+            cwd: packet.cwd,
+            worker: workerId,
+            outcome: 'invalid-report',
+            reportStatus: 'failed',
+            execution: recorded.execution,
+            executionNumber: recorded.executionNumber,
+            message: `Worker ${workerId} ended without a valid Report (${reason}). Task ${packet.taskId} execution is failed and the worktrees/branch are preserved.`,
+          }
+        }
+
+        if (hardStopped() && result.stopReason !== 'completed') return await recordHardStop()
+
+        const outcome = failureReason(result)
+        if (outcome.report !== undefined) {
+          const validated = outcome.report
+          const nextState = executionStateForReportStatus(validated.status)
+          const recorded = await recordReport(
+            agent,
+            packet,
+            workerId,
+            {
+              status: validated.status,
+              reference: `worker-session:${workerId}`,
+              artifacts: validated.artifacts,
+              verification: validated.verification,
+              unresolved: validated.unresolved,
+              continuation: validated.continuation,
+              ...(validated.needs === undefined ? {} : { needs: validated.needs }),
+            },
+            nextState,
+          )
+          return {
+            workspace: packet.workspace,
+            feature: packet.feature,
+            taskId: packet.taskId,
+            readOnly: packet.readOnly,
+            cwd: packet.cwd,
+            worker: workerId,
+            outcome: validated.status,
+            reportStatus: validated.status,
+            report: validated,
+            execution: recorded.execution,
+            executionNumber: recorded.executionNumber,
+            message: `Worker ${workerId} returned a valid ${validated.status} Report; Task ${packet.taskId} execution is ${recorded.execution} (Report execution ${recorded.executionNumber} recorded).`,
+          }
+        }
+
+        const reason = outcome.reason ?? 'the structured Report is invalid'
         const recorded = await recordReport(
           agent,
           packet,
           workerId,
           {
             status: 'failed',
-            summary: `Worker result failed: ${reason}`,
+            summary: `Invalid structured Report: ${reason}`,
             reference: `worker-session:${workerId}`,
             artifacts: [],
             verification: [],
@@ -336,75 +438,10 @@ export function createWorkerOperations(
           reportStatus: 'failed',
           execution: recorded.execution,
           executionNumber: recorded.executionNumber,
-          message: `Worker ${workerId} ended without a valid Report (${reason}). Task ${packet.taskId} execution is failed and the worktrees/branch are preserved.`,
+          message: `Worker ${workerId} did not return a valid Report (${reason}). Task ${packet.taskId} execution is failed and the worktrees/branch are preserved; no success was recorded.`,
         }
-      }
-
-      if (hardStopped() && result.stopReason !== 'completed') return await recordHardStop()
-
-      const outcome = failureReason(result)
-      if (outcome.report !== undefined) {
-        const validated = outcome.report
-        const nextState = executionStateForReportStatus(validated.status)
-        const recorded = await recordReport(
-          agent,
-          packet,
-          workerId,
-          {
-            status: validated.status,
-            reference: `worker-session:${workerId}`,
-            artifacts: validated.artifacts,
-            verification: validated.verification,
-            unresolved: validated.unresolved,
-            continuation: validated.continuation,
-            ...(validated.needs === undefined ? {} : { needs: validated.needs }),
-          },
-          nextState,
-        )
-        return {
-          workspace: packet.workspace,
-          feature: packet.feature,
-          taskId: packet.taskId,
-          readOnly: packet.readOnly,
-          cwd: packet.cwd,
-          worker: workerId,
-          outcome: validated.status,
-          reportStatus: validated.status,
-          report: validated,
-          execution: recorded.execution,
-          executionNumber: recorded.executionNumber,
-          message: `Worker ${workerId} returned a valid ${validated.status} Report; Task ${packet.taskId} execution is ${recorded.execution} (Report execution ${recorded.executionNumber} recorded).`,
-        }
-      }
-
-      const reason = outcome.reason ?? 'the structured Report is invalid'
-      const recorded = await recordReport(
-        agent,
-        packet,
-        workerId,
-        {
-          status: 'failed',
-          summary: `Invalid structured Report: ${reason}`,
-          reference: `worker-session:${workerId}`,
-          artifacts: [],
-          verification: [],
-          unresolved: [],
-          continuation: `Worker ${workerId} ended without a valid Report: ${reason}`,
-        },
-        'failed',
-      )
-      return {
-        workspace: packet.workspace,
-        feature: packet.feature,
-        taskId: packet.taskId,
-        readOnly: packet.readOnly,
-        cwd: packet.cwd,
-        worker: workerId,
-        outcome: 'invalid-report',
-        reportStatus: 'failed',
-        execution: recorded.execution,
-        executionNumber: recorded.executionNumber,
-        message: `Worker ${workerId} did not return a valid Report (${reason}). Task ${packet.taskId} execution is failed and the worktrees/branch are preserved; no success was recorded.`,
+      } finally {
+        slot?.release()
       }
     },
   }
