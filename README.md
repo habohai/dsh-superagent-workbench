@@ -10,6 +10,7 @@
 
 - **Workspace**：需求目录，保存仓库 Worktree、文档、票和上下文记录。
 - **主控**：绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
+- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态、为 `(workspace, feature)` 派编排者）；不建票、不改验收、不写 Context 权威。
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
 - **收尾**：所有 Task 完成后只做一次整体 code review（由该 feature 的编排者或主控做），最终 PR 和合并由人决定。
 
@@ -24,6 +25,7 @@
 - 识别并校验现有 Workbench 布局，只读导入，或创建最小布局并注册为 DSH 项目。
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
+- 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action，确保并打开插件数据里固定的唯一总控会话（不用人新建）。
 - 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
 - 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
@@ -141,6 +143,14 @@
 - 编排者权限取白名单：`superagent_run`（只允许 `start` / `status` / `stop`）、`superagent_task`（只允许 `list` / `need_you` / `readiness` / `set_execution` / `append_report` / `create_worktree` / `cleanup_worktree` / `integrate`）、`superagent_task_packet`、`superagent_worker`、`superagent_review`（只允许 `status` / `record` / `auxiliary`；`record` 可写 findings 文本但不能带 `findingTasks`），以及只读工具 `read` / `glob` / `grep`。它不能 `issue` grant，不能建票 / 导入 / 推送，不能调用 `superagent_context`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief`；`superagent_review` 的 `findingTasks` 被 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝，`close_issues` 被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝。其余越权调用返回稳定错误 `ORCHESTRATOR_TOOL_NOT_ALLOWED` / `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` / `ORCHESTRATOR_DEFINITION_FORBIDDEN` 和清晰原因。Worker 的拒绝策略不变：Worker 仍不能调用任何插件工具。
 - 编排者不被当作主控绑定：它的 Workspace 校验使用 grant 携带的 `workspace` 根路径（确认仍是已注册的 Superagent Workspace、且绑定仍属于 `authorizedBy`），而不是要求编排者自己被绑定。校验失败抛出 `workspace-changed`（或 grant 类错误），并且发生在获取租约、写 run state、启动 Worker 之前，绝不启动 run。
 - 编排者自身失败进入 `need_you`：无法派发（含 depth 不足、启动失败）、run 启动失败或模型报错（stopReason 非 `completed`）都会落一条派生的 `orchestrator-failure:<feature>` 行（`stage=person`、`waitsFor=blocked`，标题带原因与 “Re-authorize or retry”）。编排者没有启动 run 就终止时，它那张未启动的 grant 会被撤销（reason `orchestrator-failed`），人类重新显式 `/workspace-run` 后主控可以重新授权，不会被“同 feature 仅一张有效 grant”卡住。成功的 delegate 或成功的 start 会清除该行；编排者失败不改票的执行状态。
+
+### 总控会话与跨 Workspace 调度
+
+- 插件数据 `portfolio-controller.json` 里固定**唯一一个**总控会话（一个安装/profile 一个）：`{ sessionId, name: "portfolio-controller", createdAt, updatedAt, promptedAt? }`。它不是任何 Workspace 的 main Session，`workspaces.json` 的 `mainSessionId` 从不指向它；它不按 cwd 解析 Workspace。面板的「总控会话」入口（`superagent-workspace` action `controller-session`）确保该会话存在并返回其 id 供面板打开，首次创建时注入一次总控简报。
+- 总控是普通（非 subagent）会话，只拿白名单 `read` / `glob` / `grep` 与 `superagent_portfolio`。其它工具（`superagent_task`、`superagent_context`、`superagent_run`、`superagent_workspace` 等）被拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`；`superagent_portfolio` 只允许 `workspaces` / `need_you` / `status` / `delegate`，其它 action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。Worker、编排者和普通主控不能调用 `superagent_portfolio`；Worker 策略不变。
+- `superagent_portfolio`：`workspaces` 列出 Workspace；`need_you` 跨 Workspace 聚合 person 阶段票（只读派生，可带 `workspace` 过滤）；`status` 跨 Workspace 读 run 状态（可带 `workspace` / `feature` 过滤）；`delegate` 为 `(workspace, feature)` 派编排者。每个跨 Workspace 调用都显式带 `workspace` root，**不带 cwd 绑定**；`withPortfolioControllerWorkspaceBinding` 只在总控的精确 Session id 上用显式 root 查插件自己的 Workspace 记录。
+- 总控 delegate 先只读校验该 feature 有 `.scratch/<feature>/spec.md` 且有 ready 票；随后 Host 签发总控自己的 run grant（`authorizedBy` = 总控，`workspace` = 该 root，`feature` = 该 feature），不消耗 `/workspace-run` invocation、不依赖调用方 cwd，再派生绑定该 grant 的编排者。编排者启动时 `orchestratorGrantRoot` 用 grant 的 `workspace` 根，且接受 `authorizedBy` 为该 Workspace 主控 **或** 已记录的总控；校验失败仍然拒绝，绝不启动 run。
+- 总控只调度不定义：建票、改验收/权限边界、写 Context 权威等定义权动作都被白名单拒绝；定义权仍在每个 Workspace 的主控。
 
 ### 恢复与收尾
 
