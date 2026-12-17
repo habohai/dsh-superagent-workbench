@@ -8,6 +8,7 @@ import { JSDOM } from 'jsdom'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
+const RUN_COMMAND_PREFIX = '/superagent-run '
 
 interface Registration {
   spec: { name: string; key?: string; id?: string; order?: number; label?: () => string }
@@ -91,6 +92,20 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
     requests.push({ agentId, line, attachments: [...attachments] })
+    if (line.startsWith(RUN_COMMAND_PREFIX)) {
+      const runRequest = JSON.parse(line.slice(RUN_COMMAND_PREFIX.length))
+      if (runRequest.action === 'stop') {
+        const mode = runRequest.mode ?? 'soft'
+        return commandSuccess({
+          workspace: '/w/existing',
+          feature: 'demo',
+          mode,
+          stopRequested: true,
+          message: `${mode === 'hard' ? 'Hard' : 'Soft'} stop requested for test.`,
+        })
+      }
+      return commandFailure(`Unsupported run action ${runRequest.action}`)
+    }
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
     if (request.action === 'list') return commandSuccess({ workspaces })
@@ -326,6 +341,88 @@ test('the panel Client calls the Host session command for create, import, enter,
     for (const request of harness.requests) {
       assert.equal(request.agentId, 'session-1')
       assert.deepEqual([...request.attachments], [])
+    }
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})
+
+test('the panel stop entry offers soft and hard explicitly and defaults to soft', async () => {
+  const mod = loadClient()
+  const harness = createPanelHarness([{
+    root: '/w/existing',
+    title: 'Existing',
+    initEligible: false,
+    origin: 'imported',
+    mainSessionId: 'session-1',
+    registered: true,
+  }])
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    const radios = () => Array.from(
+      container.querySelectorAll<HTMLInputElement>('input[type="radio"][name="superagent-run-stop-mode"]'),
+    )
+    const soft = radios().find(radio => radio.value === 'soft')
+    const hard = radios().find(radio => radio.value === 'hard')
+    assert.ok(soft && hard, 'both stop modes are offered explicitly')
+    assert.equal(soft.checked, true, 'soft is the default mode')
+    assert.equal(hard.checked, false)
+    assert.match(container.textContent ?? '', /Soft stop \(default\)/)
+    assert.match(container.textContent ?? '', /Hard stop/)
+
+    const runRequests = () => harness.requests
+      .filter(request => request.line.startsWith(RUN_COMMAND_PREFIX))
+      .map(request => JSON.parse(request.line.slice(RUN_COMMAND_PREFIX.length)))
+
+    await click(buttonByLabel(container, 'Stop the active run'))
+    assert.deepEqual(runRequests().at(-1), { action: 'stop', mode: 'soft' })
+    assert.match(container.querySelector('[data-run-stop-notice]')?.textContent ?? '', /Soft stop requested/)
+
+    await act(async () => {
+      hard.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+    })
+    await settle()
+    assert.equal(radios().find(radio => radio.value === 'hard')?.checked, true)
+    await click(buttonByLabel(container, 'Stop the active run'))
+    assert.deepEqual(runRequests().at(-1), { action: 'stop', mode: 'hard' })
+    assert.match(container.querySelector('[data-run-stop-notice]')?.textContent ?? '', /Hard stop requested/)
+
+    for (const request of harness.requests) {
+      assert.equal(request.agentId, 'session-1')
     }
   } finally {
     await act(async () => {

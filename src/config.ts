@@ -14,6 +14,13 @@ export interface Config {
     /** Maximum concurrent Git processes. */
     concurrency: number
   }
+  /** Ownership heartbeat for a live `/workspace-run` activity lease. */
+  run: {
+    /** Milliseconds between run-state heartbeats written by the live run loop. */
+    heartbeatIntervalMs: number
+    /** Milliseconds without a heartbeat after which a lease is stale and reclaimable. */
+    heartbeatTimeoutMs: number
+  }
 }
 
 /**
@@ -30,4 +37,8 @@ export const Config: z<Config> = z.object({
     timeoutMs: z.natural().min(5_000).default(120_000),
     concurrency: z.natural().min(1).max(32).default(4),
   }).default({ timeoutMs: 120_000, concurrency: 4 }),
+  run: z.object({
+    heartbeatIntervalMs: z.natural().min(100).default(10_000),
+    heartbeatTimeoutMs: z.natural().min(200).default(30_000),
+  }).default({ heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 }),
 })

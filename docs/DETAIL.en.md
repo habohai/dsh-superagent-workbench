@@ -148,15 +148,37 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 - After a non-`done` Report, automatically redispatch at most once, and only when the main Session performs a **pre-authorized bounded repair**: only adding confirmed Context fact references and/or re-ensuring the existing Task worktree is allowed; it cannot change scope/acceptance/permissions/repositories/read-only flag/write boundaries; stop when no repair is available or new authorization is needed.
 - Stop conditions preserve the scene: a Task ultimately `blocked`/`needs-decision`/`failed`, a need to change scope/acceptance/permissions, no ready Tasks but unfinished work remaining, or inability to repair within existing authorization.
 - Each Task result appends one agent-inferred, pending Context record; no implementation is written, no PR is raised, no push, no merge to trunk.
-- run and recovery share a per-Workspace active lease: recovery and overlapping starts are rejected while a run is live.
+- Run and recovery share a per-Workspace active lease persisted in the run state's `leases[<workspace root>]` (`{ id, kind: run | recovery, holder, acquiredAt, heartbeatAt, heartbeatCount }`, using the same serialized read-modify-write + temp-file rename): a lease is valid when its holder Session is still active in `ctx.agents` **and** its `heartbeatAt` is within `run.heartbeatTimeoutMs`. Recovery and overlapping starts are rejected while a run is live; a stale lease whose holder is gone (restart/session disposal) or whose heartbeat timed out can be reclaimed, and `warnings` state the reason (old holder / old heartbeat time / timeout value / whether the holder was live). The in-process Map still provides same-instance mutual exclusion but no longer decides lease validity alone.
+
+### Stopping: soft stop and hard stop
+
+- A human can stop at any time: `superagent_run` action `stop` (parameter `mode: "soft" | "hard"`, omitted means the default `soft`), or the stop block in the panel (both modes are explicitly selectable, soft by default). The panel Session command `superagent-run` (`{ action: "stop", mode?, feature? }`) and the tool action call the same `operations.stop` and the same owner/ancestor authority check.
+- The loop checks its stop signal **before every round and before every wait** (an explicit stop request or the caller abort signal). On abort it stops dispatching new Tasks, ends the loop, finalizes, and releases the per-Workspace lease in `finally`.
+- Soft stop (default): no new Task is dispatched; running Workers are not interrupted, they finish normally and their Report/integration is handled, then the run ends with `stopReason: "soft-stop"`.
+- Hard stop (explicit): every running Worker activation is cancelled through `ctx.subagents.interrupt` with the calling live Agent's `{ kind: "ancestor" }` authority; each running Ticket moves `running -> blocked` and records a blocked execution entry, with the worktree, task-branch commits and scene preserved and **no `failed` write**. The run ends with `stopReason: "hard-stop"`. A dispatch that has not published yet observes the hardStop signal and also records `blocked`.
+- Authority: only the owner of the run (the Session that called `start`, or the orchestrator) or a live Agent on its creation-ancestor chain may stop it (the main Session is the orchestrator's parent and authorizes through the ancestor chain; the panel uses the receiving Session as actor). An out-of-chain call throws `stop-not-authorized` and cancels no Worker; a Worker still cannot call `superagent_run`.
+- A stop never auto-resumes the run: its grant is still revoked at the terminal state and a later run needs a new explicit `/workspace-run` authorization. The `blocked` Ticket and the preserved task-branch commits remain available for a later run to continue.
+
+### Orchestrator Session and run grant
+
+- The main Session's `superagent_run` action `delegate` (`feature` + `plan`) issues a durable run grant, spawns an orchestrator child Agent Session bound to it, and returns immediately (`orchestrator` Session id, `orchestratorName`, `grantId`, `authorizedBy`); the main Session turn is free again and can keep talking to the human. The `issue` + main-Session `start` synchronous path remains; `start` with a grantId bound to an orchestrator is the orchestrator path.
+- A grant is `{ id, workspace, feature, authorizedBy, orchestrator, issuedAt, expiresAt, status, invocationSeq?, startedAt?, startedBy?, revokedAt? }`, stored in `$DSH_HOME/data/dsh-superagent-workbench/run-grants.json` (serialized read-modify-write + temp-file rename). One feature has at most one active grant at a time; the 24-hour unstarted expiry only blocks a run that has not started; finalize revokes the grant when its run reaches a terminal state; `issue`/`delegate` consume the latest explicit `/workspace-run` / `/workspace-implement-spec` invocation in the calling main Session log.
+- The orchestrator is created by the official `spawn` subagent (`name`, `childId` = grant.orchestrator, `parent` = the main Session, `cwd` = the grant root, `delivery: caller`), `origin: subagent`, delegation depth 1; one per run and one-to-one with its grant; the orchestrator role is released when the activation result settles. The name is `orchestrator-<feature-slug>-<first 8 grantId chars>`; the preset is the main Session's current preset (no `agentPreset`); the model route is the main Session's current model (no `agentOptions`); the initial prompt carries the `Superagent Run Orchestrator` marker, the grantId and the single action `superagent_run action start`; the plan is not left to the model to rewrite.
+- The orchestrator calls the SAME `superagent_run` Host loop (the same `createWorkspaceRunOperations`). `delegate` clones the main Session's Task Packet plan into an `OrchestratorScope`; when the orchestrator `start` omits `plan` the Host uses it, and a different plan throws `invalid-plan` (it cannot change goal / acceptance / nonGoals / permissions / repos / facts / readOnly / write boundaries). The run state keeps `mainSessionId` as the authorizing main Session and records `owner`: the orchestrator Session, or the starting main Session for a main-started run. The run record also carries `heartbeatAt` / `heartbeatCount`: the run loop serializes run-state writes through `store.run` every `run.heartbeatIntervalMs` and refreshes the Workspace lease heartbeat; a terminal run stops its heartbeat and releases the lease.
+- The orchestrator permission set is a role whitelist (decided by `worker-policy` on the exact Session id; Worker policy is unchanged): `superagent_run` (`start`/`status`/`stop`), `superagent_task` (`list`/`need_you`/`readiness`/`set_execution`/`append_report`/`create_worktree`/`cleanup_worktree`/`integrate`), `superagent_task_packet`, `superagent_worker` and the read-only `read`/`glob`/`grep`. Arguments of `superagent_worker`/`superagent_task_packet` must equal the delegated plan exactly or the call is refused with `ORCHESTRATOR_DEFINITION_FORBIDDEN`; `issue` is refused with `ORCHESTRATOR_RUN_ACTION_FORBIDDEN`; `superagent_context`, `superagent_review`, `superagent_workspace`, `superagent_init`, `superagent_recover`, `superagent_context_brief` and any non-whitelisted tool are refused with `ORCHESTRATOR_TOOL_NOT_ALLOWED` (all with a readable reason). Workers and auxiliary reviewers still cannot call any `superagent_*` plugin tool.
+- The orchestrator is not a main-Session binding: `withOrchestratorWorkspaceBinding` makes `requireBoundMain` return `OrchestratorScope.workspace` (the grant's `workspace` root) for a live orchestrator. The orchestrator `start` path also validates the grant root: the grant exists and `orchestrator` equals the calling Session, `workspace` is still a registered Superagent Workspace whose `mainSessionId === authorizedBy`, and the layout check is `valid`; a failure throws `workspace-changed`/a grant error before the lease, the run state write, or any dispatch — it never starts the run.
+- Orchestrator depth: main Session (depth 0) -> orchestrator (depth 1) -> Worker (depth 2), so `subagent.maxDepth` must be >= 2. `delegate` checks `ctx.subagents.resolveMaxDepth()` before issuing a grant; insufficient depth records a `launch-failed` need-you row and throws the readable `subagent-depth-insufficient` (current value and the minimum 2); `start` re-checks against the actual `delegationDepthOf(agent)`. It never silently fails and never raises the Host setting itself.
+- `need-you` gains a derived orchestrator-failure row: `orchestrator-failures.json` keeps the latest `{ workspace, feature, kind: launch-failed | run-start-failed | model-error, message, grantId?, orchestrator?, at }` per Workspace feature. `task-operations.needYou` turns each failure into a synthetic `TaskView` via `orchestratorFailureNeedYouRow` (`id = orchestrator-failure:<feature>`, `stage: person`, `waitsFor: blocked`, `execution: failed`, title carrying the reason and "Re-authorize or retry") and returns it in the existing `need-you` tool output without writing a ticket file. Launch failures (including insufficient depth), a `start` error before the run starts, and model errors (`stopReason` other than `completed`, with diagnostic) all write a row; an orchestrator that `completed` without starting its run is also recorded as `run-start-failed`; when the orchestrator ends without starting its run, its `issued` grant is revoked (reason `orchestrator-failed`) so a fresh explicit `/workspace-run` can re-authorize; a successful `delegate` or successful `start` clears the old row.
 
 ### Recovery
 
 `superagent_recover` handles Host restart or plugin reload:
 
 - Scans `running` tasks of this Workspace/feature and their Worker Session references; missing process state is never treated as success.
+- First acquires (or reclaims) the Workspace recovery lease; a stale `leases` record whose holder is inactive (for example an orchestrator Session after a restart) or whose heartbeat timed out is reclaimed with its reason in `warnings`, while a still-valid lease refuses recovery with `workspace-busy`.
 - Reads the final structured Report of the Worker Session: if valid, append per Report rules and map the execution state (`done` → `review`); if invalid or missing, mark `failed`.
 - Idempotent: repeated entry does not append duplicate Reports, clean up, merge, or start Workers; already `done` Tasks are skipped.
+- Settles only: never rebuilds the orchestrator Session (no `subagents.startActivation`), never re-dispatches work and issues no new grant; the run record keeps its `owner`, is set to `stopped` (`stopReason: host-restart-recovery`), and the reclaimed lease is released.
 - Does not change triage `Status`, does not roll back already integrated merges, does not delete uncommitted content; preserves worktrees/branches, and writes conditions requiring human follow-up into the result and Context record.
 
 ### Overall review and wrap-up
@@ -180,7 +202,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 | `superagent_task` | Read Tasks, ready frontier, need-you (`need_you`, read-only all person-stage tickets), list near-duplicate bugs and create a local bug ticket, change execution state, append Reports (optionally with structured `needs`), preview/import an external issue (`import_issue_preview` / `import_issue_apply`), push a bug ticket to an external issue (`push_issue`), integrate (`integrate`) |
 | `superagent_task_packet` | Validate and generate the five-block Task Packet (does not start a Worker) |
 | `superagent_worker` | Start a temporary Worker per the Task Packet, receive and write back its Report |
-| `superagent_run` | Start/query one deterministic `/workspace-run` loop |
+| `superagent_run` | Start, delegate (`delegate`), issue a grant (`issue`), stop (`stop`, soft/hard), or query one deterministic `/workspace-run` loop |
 | `superagent_recover` | Recover interrupted tasks after Host restart/plugin reload |
 | `superagent_review` | Overall review state query, record, read-only auxiliary review, and close external issues after explicit human authorization (`close_issues`) |
 | `workspace-init` skill | Initialization flow; callable by both humans and the model |
@@ -191,7 +213,7 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 | `workspace-to-tickets` skill | Shows a proposal, then writes local `.scratch` Task tickets; human-only |
 | `workspace-report-bug` skill | Turns a human-reported bug into a local fix Task ticket carrying `Kind: bug` / `Regression of`; on an explicit human request it previews and, after human confirmation, imports an external issue or records wontfix via `import_issue_preview` / `import_issue_apply`, or pushes with `push_issue` and writes `External` back; human-only |
 
-All tools carry the `superagent_` prefix and are available only to the main Session; Workers are explicitly denied, or the tools are removed from the Worker's tool list.
+All tools carry the `superagent_` prefix and are available only to the main Session; Workers are explicitly denied, or the tools are removed from the Worker's tool list. A grant-bound orchestrator child Agent Session gets only the whitelist tools (`superagent_run`/`superagent_task`/`superagent_task_packet`/`superagent_worker` and read-only) and only scheduling actions; definition-authority actions are explicitly refused.
 
 ## Data and state
 
@@ -204,12 +226,13 @@ All tools carry the `superagent_` prefix and are available only to the main Sess
 - Main Session binding is an ownership change: entering an already bound Workspace requires the human to explicitly take over in the panel; Agent tools can only return `user-action-required`.
 - Workers inherit the main Session's DSH permission/approval policy and cannot elevate privileges; the plugin does not claim OS-level isolation under `danger-full-access`.
 - Worker tools/skills are restricted by the Task Packet; `structured_output` must be preserved; Workers cannot write tickets or Context.
+- Orchestrator permissions are a role whitelist (run/task/task_packet/worker + read-only): it cannot create tickets, change acceptance, write Context authority, or change permission boundaries; over-privileged calls have stable error codes; the orchestrator Workspace check uses the grant root rather than its own binding.
 - Before integration, validate the actual changed paths against the Task Packet's allocated scope; out-of-scope commits must not be integrated.
 - All code external actions (PR, git push, trunk merge, release) are not performed by the plugin; the only external issue write is the human-triggered bug-ticket push described above, while import only GETs the external issue and never changes labels, comments, assignees, or state.
 
 ## Host configuration requirements
 
-A Worker itself sits at subagent delegation depth 1; if a Worker also needs auxiliary subagents, the Host profile must set `subagent.maxDepth` to at least 2 (DSH default is 1). In the profile's `cordis.patch.yml`:
+The `/workspace-run` orchestrator sits at delegation depth 1 and must dispatch Workers at depth 2, so the Host profile must set `subagent.maxDepth` to at least 2 (DSH default is 1). In the profile's `cordis.patch.yml`:
 
 ```yaml
 - id: subagent
@@ -217,9 +240,9 @@ A Worker itself sits at subagent delegation depth 1; if a Worker also needs auxi
     maxDepth: 2
 ```
 
-The plugin obeys the Host's depth and capacity policy and never raises it on its own; without this setting a Worker can still execute normally, it just cannot spawn auxiliary subagents.
+The plugin obeys the Host's depth and capacity policy and never raises it on its own. With insufficient depth, `superagent_run` action `delegate` returns the stable, readable `subagent-depth-insufficient` (with the current `subagent.maxDepth` value and the minimum of 2) and records a `launch-failed` need-you row; it issues no grant and starts no child Session. A Worker that also needs auxiliary subagents relies on the same >= 2 setting.
 
-`worker.maxConcurrent` (default 3, positive integer), `git.timeoutMs` (default 120000, minimum 5000), and `git.concurrency` (default 4, maximum 32) are validated by the plugin Config; invalid configuration fails at load time. The 500-token brief, 10-minute question wait, and at most one automatic replanning are fixed constraints and are not exposed as configuration.
+`worker.maxConcurrent` (default 3, positive integer), `git.timeoutMs` (default 120000, minimum 5000), `git.concurrency` (default 4, maximum 32), `run.heartbeatIntervalMs` (default 10000, minimum 100), and `run.heartbeatTimeoutMs` (default 30000, minimum 200, and strictly greater than the interval) are validated by the plugin Config; invalid configuration fails at load time. The 500-token brief, 10-minute question wait, and at most one automatic replanning are fixed constraints and are not exposed as configuration.
 
 ## Known limitations
 
@@ -228,7 +251,7 @@ The plugin obeys the Host's depth and capacity policy and never raises it on its
 - The Task Packet is validated twice: once in run and once at Worker dispatch.
 - The read-only auxiliary review reviewer has no shell/git and cannot run `git diff`; when a diff must be inspected, the main Session does the review itself.
 - Pre-PR review files are not automatically migrated to the PR directory; the human migrates them after creating the PR.
-- The run/recovery active lease is in-process state and does not span multiple Host processes; single-machine, single-process use is safe.
+- Holder activity is judged from this Host's `ctx.agents` registry; two Host processes running concurrently are outside this plugin's concurrency model (the durable lease and heartbeat record a stale reason, but this is not a cross-process distributed lock).
 - Integration only performs a local merge; PRs, pushes, and trunk merges are always decided by humans.
 - In Requirement Grill, when either the global `grilling` or `domain-modeling` is unavailable, the missing part uses the plugin's embedded compact fallback; keeping the fallback in sync with the global skills is left for later.
 - Requirement Grill question cards depend on the DSH `ask_user_question` tool being available in the Session; when it is unavailable the skill falls back to its original prose-question protocol, with no separate question UI.

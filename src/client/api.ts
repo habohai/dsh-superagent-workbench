@@ -23,6 +23,16 @@ import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
+/** Slash command the panel uses to stop the active run. */
+export const WORKSPACE_RUN_COMMAND_NAME = 'superagent-run'
+
+/** Panel request to stop the active run; the mode defaults to soft on the Host. */
+export interface WorkspaceRunStopRequest {
+  action: 'stop'
+  mode?: 'soft' | 'hard'
+  feature?: string
+}
+
 export interface WorkspaceSummary {
   root: string
   title: string
@@ -158,10 +168,11 @@ export class WorkspaceClientError extends Error {
  * @param request - explicit operation and its user-provided fields.
  * @returns the command's parsed JSON success value.
  */
-export async function runWorkspaceCommand(
+async function runHostCommand(
   commands: ClientCommandsRemote | undefined,
   sessionId: string | undefined,
-  request: WorkspaceRequest,
+  commandName: string,
+  request: unknown,
 ): Promise<unknown> {
   if (sessionId === undefined || sessionId === '') {
     throw new WorkspaceClientError('Open a Session to use Superagent Workbench.', 'noSession')
@@ -171,7 +182,7 @@ export async function runWorkspaceCommand(
   }
   const result = await commands.execute(
     sessionId,
-    `/${WORKSPACE_COMMAND_NAME} ${JSON.stringify(request)}`,
+    `/${commandName} ${JSON.stringify(request)}`,
     [],
   )
   if (!result.ok) {
@@ -194,6 +205,36 @@ export async function runWorkspaceCommand(
   } catch {
     throw new WorkspaceClientError(text)
   }
+}
+
+/**
+ * Call the plugin's Host session command for the receiving Session.
+ * @param commands - Client `remote.commands` face.
+ * @param sessionId - Session the panel belongs to; the Host resolves the actor.
+ * @param request - explicit operation and its user-provided fields.
+ * @returns the command's parsed JSON success value.
+ */
+export async function runWorkspaceCommand(
+  commands: ClientCommandsRemote | undefined,
+  sessionId: string | undefined,
+  request: WorkspaceRequest,
+): Promise<unknown> {
+  return await runHostCommand(commands, sessionId, WORKSPACE_COMMAND_NAME, request)
+}
+
+/**
+ * Call the Host run-control command used by the panel's stop entry.
+ * @param commands - Client `remote.commands` face.
+ * @param sessionId - Session the panel belongs to; the Host resolves the actor.
+ * @param request - stop request with an explicit optional mode.
+ * @returns the command's parsed JSON success value.
+ */
+export async function runWorkspaceRunCommand(
+  commands: ClientCommandsRemote | undefined,
+  sessionId: string | undefined,
+  request: WorkspaceRunStopRequest,
+): Promise<unknown> {
+  return await runHostCommand(commands, sessionId, WORKSPACE_RUN_COMMAND_NAME, request)
 }
 
 /**

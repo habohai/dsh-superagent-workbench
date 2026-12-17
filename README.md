@@ -121,18 +121,28 @@
 - Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权。
+- 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
-- run 与 recovery 共享 per-Workspace 活动租约：live run 期间拒绝恢复和重叠 start。
+- run 与 recovery 共享 per-Workspace 活动租约，租约持久记录在 run state 的 `leases`（按 Workspace 根路径）里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；live run 期间拒绝恢复和重叠 start。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
+
+### 编排者会话与 run grant
+
+- 主控不执行 run 循环。`/workspace-run` 后主控调用 `superagent_run` 的 `delegate`：Host 签发一张持久 run grant（`workspace / feature / authorizedBy / orchestrator / issuedAt / expiresAt / status`；未启动 24 小时过期，run 进终态即作废），派生一个绑定该 grant 的编排者子 Agent 会话，并立即返回编排者会话 id、名称与 grant id，之后主控继续与人对话不受阻塞。
+- 编排者是官方 `spawn` subagent 的子 Agent 会话（`origin: subagent`，delegation depth 1），一次 run 一个、与 grant 一一对应。命名规则 `orchestrator-<feature-slug>-<grantId 前 8 位>`（小写字母/数字/连字符、≤32 字符、不以 `lead` 命名）。preset 继承主控当前 preset（不另传 `agentPreset`），模型路由继承主控当前模型（不传 `agentOptions`）。`superagent_run action start` 由编排者出示绑定它的 grantId 运行同一个 Host 循环；主控的 `delegate` 调用已经返回，不需要等 run 结束。
+- 主控在 `delegate` 时把 Task Packet 计划交给 Host 并固定：编排者可省略 `plan`（Host 使用委派计划），但传入不同的 goal/acceptance/nonGoals/permissions/repos/facts/readOnly 会被 `invalid-plan` 或 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝。run state 的 `owner` 记录编排者会话（主控自己 `start` 的 run 记为发起会话），`mainSessionId` 仍是签发 grant 的主控会话。run 循环另写 `heartbeatAt` / `heartbeatCount`，并在每次心跳时一并刷新 Workspace 租约的 holder / kind / 心跳。
+- 编排者权限取白名单：`superagent_run`（只允许 `start` / `status` / `stop`）、`superagent_task`（只允许 `list` / `need_you` / `readiness` / `set_execution` / `append_report` / `create_worktree` / `cleanup_worktree` / `integrate`）、`superagent_task_packet`、`superagent_worker`，以及只读工具 `read` / `glob` / `grep`。它不能 `issue` grant，不能建票 / 导入 / 推送，不能调用 `superagent_context`、`superagent_review`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief`；越权调用返回稳定错误 `ORCHESTRATOR_TOOL_NOT_ALLOWED` / `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` / `ORCHESTRATOR_DEFINITION_FORBIDDEN` 和清晰原因。Worker 的拒绝策略不变：Worker 仍不能调用任何插件工具。
+- 编排者不被当作主控绑定：它的 Workspace 校验使用 grant 携带的 `workspace` 根路径（确认仍是已注册的 Superagent Workspace、且绑定仍属于 `authorizedBy`），而不是要求编排者自己被绑定。校验失败抛出 `workspace-changed`（或 grant 类错误），并且发生在获取租约、写 run state、启动 Worker 之前，绝不启动 run。
+- 编排者自身失败进入 `need_you`：无法派发（含 depth 不足、启动失败）、run 启动失败或模型报错（stopReason 非 `completed`）都会落一条派生的 `orchestrator-failure:<feature>` 行（`stage=person`、`waitsFor=blocked`，标题带原因与 “Re-authorize or retry”）。编排者没有启动 run 就终止时，它那张未启动的 grant 会被撤销（reason `orchestrator-failed`），人类重新显式 `/workspace-run` 后主控可以重新授权，不会被“同 feature 仅一张有效 grant”卡住。成功的 delegate 或成功的 start 会清除该行；编排者失败不改票的执行状态。
 
 ### 恢复与收尾
 
-- `superagent_recover`：Host 重启/插件重载后扫描 running Task，读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，不启动 Worker、不合并、不回滚、不清理。
+- `superagent_recover`：Host 重启/插件重载后扫描 running Task，回收持有者已不在或心跳超时的陈旧租约（原因写进 warnings），读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，只按已有 Worker Session 日志结算：不重建编排者会话、不重新派工、不合并、不回滚、不清理。
 - `superagent_review`：仅当 feature 所有 Task `done` 且已集成时，做且只做一次整体 code review（主控自己做或派只读辅助 subagent），按工作区约定落盘并在最后完成的 Task 中引用；findings 转新 Task 或报告给人，绝不伪装 pass。`close_issues` 只在人显式授权后关闭外部 issue（见「Bug 反馈」）。
 - 收尾摘要：已完成 Task、未决问题、未修复 bug 票、可关闭外部 issue、保留的工作树/分支、人工下一步；不做 bug 数量统计，不加阻塞发布标记；最终 PR/合并与外部关单均由人决定。
 
 ## Host 配置要求
 
-Worker 本身位于 DSH 的 subagent delegation depth 1；若 Worker 还需要辅助 subagent，Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
+`/workspace-run` 的编排者是主控派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
 
 ```yaml
 - id: subagent
@@ -140,7 +150,9 @@ Worker 本身位于 DSH 的 subagent delegation depth 1；若 Worker 还需要�
     maxDepth: 2
 ```
 
-插件遵守 Host 的深度与容量策略，不会自行提高；没有这个设置时 Worker 仍可正常执行，只是不能派生辅助 subagent。
+插件遵守 Host 的深度与容量策略，不会自行提高。不足时 `superagent_run action delegate` 会返回可读错误 `subagent-depth-insufficient`（说明当前 `subagent.maxDepth` 值并提示至少 2），不会静默失败，也不会签发 grant 或启动任何子会话。Worker 自己还需要辅助 subagent 时同样依赖这个 ≥ 2 的设置。
+
+插件 Config 还提供运行租约心跳参数：`run.heartbeatIntervalMs`（默认 10000，最小 100）和 `run.heartbeatTimeoutMs`（默认 30000，最小 200，必须大于间隔）。live run 按间隔写入 run state 与租约心跳；超过超时即视为陈旧租约，可被回收并报告原因。
 
 ## 开发
 

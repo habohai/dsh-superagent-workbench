@@ -473,7 +473,7 @@ test('auto-open and panel reads use the read route and keep init-claim/init-sele
   }, calls)
   const mod = loadClient({ fetch })
   const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4, 'the prompt form opens')
     assert.equal(calls.length, 2, 'auto-open and panel share one overview read plus one need-you read')
     const url = new URL(calls[0]!.url)
     assert.equal(url.pathname, READ_PATH)
@@ -609,7 +609,7 @@ test('Desktop dsh-app auto-open and panel reads use the protocol bridge and keep
   }, calls)
   const mod = loadClient({ origin: 'dsh-app://app', fetch })
   const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4, 'the prompt form opens')
     assert.equal(calls.length, 2, 'auto-open and panel share one overview read plus one need-you read')
     const url = new URL(calls[0]!.url)
     assert.equal(url.pathname, READ_PATH)
@@ -678,7 +678,7 @@ test('Desktop dsh-app panel init-status reads use the protocol bridge without a 
     assert.equal(statusUrl.searchParams.get('action'), 'init-status')
     assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
     assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4)
   })
 })
 
@@ -713,7 +713,7 @@ test('panel init-status reads use the read route when only that status is refres
     assert.equal(statusUrl.searchParams.get('action'), 'init-status')
     assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
     assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4)
   })
 })
 

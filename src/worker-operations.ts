@@ -72,6 +72,14 @@ export interface WorkerDispatchInput extends TaskPacketInput {
    * Session id from here so a Host restart can recover without a duplicate.
    */
   onWorkerReserved?: (workerId: string) => void | Promise<void>
+  /**
+   * Set when the owning run requests a hard stop. Its abort is the deliberate
+   * cancellation cause: an aborted Worker records its Task `blocked` (never
+   * `failed`) and preserves the worktree, task-branch commits and scene. The
+   * run reaches the Worker through the owning Session's ancestor authority;
+   * this signal lets a dispatch that has not published yet observe the stop.
+   */
+  hardStop?: AbortSignal
 }
 
 /** Operations exposed through the Worker tool and reusable by later tickets. */
@@ -177,6 +185,46 @@ export function createWorkerOperations(
       const agent = input.agent
       const packet = await taskPackets.validate(input)
       const workerId = String(SessionId(randomUUID()))
+      const hardStop = input.hardStop
+      const hardStopped = (): boolean => hardStop?.aborted === true
+
+      /**
+       * Record a Worker cancelled by a hard stop. The Task moves
+       * running -> blocked with the existing scene preserved; it never
+       * records `failed`.
+       */
+      const recordHardStop = async (): Promise<WorkerDispatchResult> => {
+        policies.discardWorker(workerId)
+        const recorded = await recordReport(
+          agent,
+          packet,
+          workerId,
+          {
+            status: 'blocked',
+            summary: `Hard stop cancelled Worker ${workerId}; Task ${packet.taskId} is blocked with its worktree, task-branch commits and scene preserved.`,
+            reference: `worker-session:${workerId}`,
+            artifacts: [],
+            verification: [],
+            unresolved: ['The Worker was cancelled by a hard stop before it could report; continue from the preserved scene in a later run.'],
+            continuation: `Scene preserved by the hard stop at ${new Date().toISOString()}; the Task is blocked and can continue on a later run.`,
+            needs: ['blocked'],
+          },
+          'blocked',
+        )
+        return {
+          workspace: packet.workspace,
+          feature: packet.feature,
+          taskId: packet.taskId,
+          readOnly: packet.readOnly,
+          cwd: packet.cwd,
+          worker: workerId,
+          outcome: 'blocked',
+          reportStatus: 'blocked',
+          execution: recorded.execution,
+          executionNumber: recorded.executionNumber,
+          message: `Worker ${workerId} was cancelled by a hard stop; Task ${packet.taskId} execution is blocked and the worktree, task-branch commits and scene are preserved (no failed state was recorded).`,
+        }
+      }
 
       // Reserve the active Worker before launch so a second dispatch for the
       // same Task is rejected by T09's transition rules.
@@ -202,7 +250,11 @@ export function createWorkerOperations(
         }
       }
 
-      const signal = input.signal ?? new AbortController().signal
+      if (hardStopped()) return await recordHardStop()
+
+      const baseSignal = input.signal ?? new AbortController().signal
+      // A hard stop also cancels an activation that is still being published.
+      const signal = hardStop === undefined ? baseSignal : AbortSignal.any([baseSignal, hardStop])
       let activation
       try {
         activation = await ctx.subagents.startActivation({
@@ -221,6 +273,7 @@ export function createWorkerOperations(
         })
       } catch (error) {
         policies.discardWorker(workerId)
+        if (hardStopped()) return await recordHardStop()
         const reason = errorText(error)
         const recorded = await recordReport(
           agent,
@@ -255,6 +308,7 @@ export function createWorkerOperations(
       try {
         result = await activation.result
       } catch (error) {
+        if (hardStopped()) return await recordHardStop()
         const reason = errorText(error)
         const recorded = await recordReport(
           agent,
@@ -285,6 +339,8 @@ export function createWorkerOperations(
           message: `Worker ${workerId} ended without a valid Report (${reason}). Task ${packet.taskId} execution is failed and the worktrees/branch are preserved.`,
         }
       }
+
+      if (hardStopped() && result.stopReason !== 'completed') return await recordHardStop()
 
       const outcome = failureReason(result)
       if (outcome.report !== undefined) {

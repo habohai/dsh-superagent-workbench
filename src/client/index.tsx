@@ -7,8 +7,8 @@
  */
 
 import type { ReactNode } from 'react'
-import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest } from './api.js'
-import type { WorkspaceRequest } from './api.js'
+import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest, runWorkspaceRunCommand } from './api.js'
+import type { WorkspaceRequest, WorkspaceRunStopRequest } from './api.js'
 import { WorkspaceCommandRow } from './command-view.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
@@ -203,6 +203,8 @@ export function apply(ctx: ClientContext): void {
   const readTransport = createBrowserWorkspaceReadTransport()
   const run = (sessionId: string | undefined, request: WorkspaceRequest) =>
     runWorkspaceRequest(commands, sessionId, request, readTransport)
+  const stopRun = (sessionId: string | undefined, request: WorkspaceRunStopRequest) =>
+    runWorkspaceRunCommand(commands, sessionId, request)
   const overview = createWorkspaceOverviewStore(run)
   // Workspace navigation is an optional Client capability: resolve it without
   // an inject requirement (ctx.get) and re-check per render, so the need-you
@@ -222,6 +224,7 @@ export function apply(ctx: ClientContext): void {
         sessionId={props.sessionId}
         t={props.t}
         run={run}
+        stopRun={stopRun}
         overview={overview}
         openSession={openSession}
       />

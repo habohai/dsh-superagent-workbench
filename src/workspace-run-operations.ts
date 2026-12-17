@@ -15,8 +15,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-query'
-import type {} from '@deepseek-ai/dsh-subagent'
+import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -32,7 +34,8 @@ import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import type { WorkerDispatchResult, WorkerOperations } from './worker-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import {
-  defaultWorkspaceRunActivity,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
 } from './workspace-run-activity.js'
 import type { WorkspaceRunActivityLease } from './workspace-run-activity.js'
@@ -46,6 +49,16 @@ import {
 import type { RunGrantRecord, RunGrantStatus } from './run-grant.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunTaskState } from './workspace-run.js'
+import {
+  ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  clearOrchestratorFailures,
+  orchestratorPrompt,
+  orchestratorScopes,
+  orchestratorSessionName,
+  recordOrchestratorFailure,
+  sameTaskPlan,
+} from './orchestrator.js'
+import type { OrchestratorScope } from './orchestrator.js'
 
 /** Pre-authorized bounded repair applied only to the one automatic retry. */
 export interface WorkspaceRunTaskRepair {
@@ -101,11 +114,65 @@ export interface WorkspaceRunGrantIssueResult {
   message: string
 }
 
+/** Input for delegating one authorized run to a fresh orchestrator child Session. */
+export interface WorkspaceRunDelegateInput {
+  agent: Agent
+  feature?: string
+  /** The Task Packet plan chosen by the main Session; the Host fixes it for the run. */
+  plan: WorkspaceRunTaskPlan[]
+  signal?: AbortSignal
+}
+
+/** Result of delegating a run: the main Session gets the orchestrator and grant identity immediately. */
+export interface WorkspaceRunDelegateResult {
+  workspace: string
+  feature: string
+  grantId: string
+  authorizedBy: string
+  /** Orchestrator Session id the grant is bound to. */
+  orchestrator: string
+  /** Deterministic orchestrator Session name. */
+  orchestratorName: string
+  issuedAt: string
+  expiresAt: string
+  status: 'delegated'
+  message: string
+}
+
 /** Input for reading the current run/task state. */
 export interface WorkspaceRunStatusInput {
   agent: Agent
   feature?: string
   signal?: AbortSignal
+}
+
+/**
+ * How an explicit stop treats the Workers that are already running.
+ *
+ * `soft` (the default) stops dispatching new Tasks and lets the running
+ * Workers finish; `hard` also cancels the running Worker activations and
+ * moves their running Tickets to `blocked` with the scene preserved.
+ */
+export type WorkspaceRunStopMode = 'soft' | 'hard'
+
+/** Input for stopping the one active run of a Workspace feature. */
+export interface WorkspaceRunStopInput {
+  agent: Agent
+  /** Feature of the run to stop; omittable when the Workspace has one active run. */
+  feature?: string
+  /** Stop mode; omitted means the soft stop (no new dispatch). */
+  mode?: WorkspaceRunStopMode
+  signal?: AbortSignal
+}
+
+/** Result of an explicit stop request. */
+export interface WorkspaceRunStopResult {
+  workspace: string
+  feature?: string
+  mode: WorkspaceRunStopMode
+  /** Whether an active run accepted the request (false when none was active). */
+  stopRequested: boolean
+  message: string
 }
 
 /** Stable run failure codes before the loop starts. */
@@ -125,6 +192,10 @@ export type WorkspaceRunErrorCode =
   | 'workspace-busy'
   | 'plan-required'
   | 'invalid-plan'
+  | 'subagent-depth-insufficient'
+  | 'orchestrator-launch-failed'
+  | 'invalid-stop-mode'
+  | 'stop-not-authorized'
 
 /** Typed run failure for request, authorization, or plan problems. */
 export class WorkspaceRunError extends HarnessError {
@@ -215,12 +286,34 @@ export interface WorkspaceRunOperations {
   start(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult>
   status(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult>
   issueGrant(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult>
+  delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult>
+  stop(input: WorkspaceRunStopInput): Promise<WorkspaceRunStopResult>
 }
 
 interface StopState {
   reason: string
   taskId?: string
   message: string
+}
+
+/**
+ * In-process control block of one active run loop. The run loop and the stop
+ * entry in the same Host share this object: a stop flips `stopMode` (and, for
+ * a hard stop, aborts `hardStop`) so the loop observes it at its next
+ * checkpoint instead of blocking inside a wait.
+ */
+interface ActiveRunControl {
+  feature: string
+  /** Session that called start and is running the loop. */
+  ownerSessionId: string
+  grantId: string
+  stopMode?: WorkspaceRunStopMode
+  stopRequestedAt?: string
+  stopRequestedBy?: string
+  /** Aborted exactly once, when a hard stop is accepted. */
+  readonly hardStop: AbortController
+  /** Worker Session ids whose dispatch has not settled yet. */
+  readonly runningWorkers: Set<string>
 }
 
 interface SettledDispatch {
@@ -538,16 +631,81 @@ export function createWorkspaceRunOperations(
     store?: WorkspaceRunStore
     grants?: RunGrantStore
     activity?: WorkspaceRunActivity
+    /** Heartbeat cadence while a run is live; falls back to the Config default. */
+    heartbeatIntervalMs?: number
+    /** Age after which a lease heartbeat is stale; falls back to the Config default. */
+    heartbeatTimeoutMs?: number
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, worktrees, taskPackets, workers, integration, context } = deps
   const store = deps.store ?? new WorkspaceRunStore()
   const grants = deps.grants ?? new RunGrantStore()
-  const activity = deps.activity ?? defaultWorkspaceRunActivity
+  const activity = deps.activity ?? new WorkspaceRunActivity({
+    heartbeatTimeoutMs: deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
+    isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
+  })
+  const heartbeatIntervalMs = deps.heartbeatIntervalMs
+    ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
+  /** One control block per Workspace root while its run loop is active. */
+  const activeRuns = new Map<string, ActiveRunControl>()
 
   const signalOption = (signal: AbortSignal | undefined) => (
     signal === undefined ? {} : { signal }
   )
+
+  /**
+   * The StopState the loop should adopt at this checkpoint: an explicit stop
+   * request (hard wins over soft) or a caller abort signal. All three stop
+   * dispatching; a soft stop and a caller abort let the running Workers finish,
+   * while a hard stop has already cancelled their activations.
+   */
+  function stopStateAtCheckpoint(
+    control: ActiveRunControl,
+    signal: AbortSignal | undefined,
+  ): StopState | undefined {
+    if (control.stopMode === 'hard') {
+      return {
+        reason: 'hard-stop',
+        message: 'A human requested a hard stop: running Worker activations were cancelled and their running Tasks '
+          + 'are blocked with the task-branch commits and scene preserved; no new Task will be dispatched. '
+          + 'Start a new run to continue from the preserved scene.',
+      }
+    }
+    if (control.stopMode === 'soft') {
+      return {
+        reason: 'soft-stop',
+        message: 'A human requested a soft stop: no new Task will be dispatched and the running Workers are allowed '
+          + 'to finish before the run ends.',
+      }
+    }
+    if (signal?.aborted === true) {
+      return {
+        reason: 'aborted',
+        message: 'The run was aborted by its caller signal: no new Task will be dispatched and the running Workers '
+          + 'are allowed to finish before the run ends.',
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Whether the caller may control this run: the Session that owns the loop,
+   * or an agent on its creation-ancestor chain. Walking the durable parent
+   * chain is the same authority the Host applies to subagent interruption.
+   */
+  function isOwnerOrAncestor(control: ActiveRunControl, caller: Agent): boolean {
+    const callerId = String(caller.id)
+    const seen = new Set<string>()
+    let cursor: string | undefined = control.ownerSessionId
+    while (cursor !== undefined && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === callerId) return true
+      const current = ctx.agents.get(SessionId(cursor))
+      const parent = current?.session.header.parentSession
+      cursor = parent === undefined ? undefined : String(parent)
+    }
+    return false
+  }
 
   async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
     const bound = await workspace.requireBoundMain({
@@ -555,6 +713,107 @@ export function createWorkspaceRunOperations(
       ...signalOption(signal),
     })
     return bound.workspace.root
+  }
+
+  /**
+   * Resolve the Workspace root of one orchestrator start THROUGH the grant it
+   * presents: the grant's `workspace` must still be a Superagent Workspace
+   * bound to the authorizing main Session, and its layout must still be valid.
+   * The orchestrator is a subagent-origin Session and is never itself bound as
+   * a main Session. A failed check throws before the lease or any write, so it
+   * can never start a run.
+   */
+  async function orchestratorGrantRoot(
+    agent: Agent,
+    grantId: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<string> {
+    const sessionId = String(agent.id)
+    const requested = typeof grantId === 'string' ? grantId.trim() : ''
+    if (requested === '') {
+      throw new WorkspaceRunError(
+        'grant-missing',
+        'An orchestrator Session starts only with the run grant id the main Session issued and bound to it. '
+          + 'The run was not started.',
+      )
+    }
+    const state = await grants.read()
+    const grant = state.grants[requested]
+    if (grant === undefined) {
+      throw new WorkspaceRunError(
+        'grant-missing',
+        `Run grant ${JSON.stringify(requested)} does not exist. The run was not started.`,
+        { grantId: requested },
+      )
+    }
+    if (grant.orchestrator !== sessionId) {
+      throw new WorkspaceRunError(
+        'grant-mismatch',
+        `Run grant ${grant.id} is bound to orchestrator Session ${grant.orchestrator ?? '(none)'}, `
+          + `not the calling orchestrator Session ${sessionId}. The run was not started.`,
+        { grantId: grant.id, expectedOrchestrator: grant.orchestrator, orchestrator: sessionId },
+      )
+    }
+    const listed = await workspace.list()
+    const record = listed.workspaces.find(candidate => candidate.root === grant.workspace)
+    if (record === undefined) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} carries Workspace root ${grant.workspace}, which is not a Superagent Workspace. `
+          + 'The orchestrator Workspace check failed and the run was not started.',
+        { grantId: grant.id, workspace: grant.workspace },
+      )
+    }
+    if (record.mainSessionId !== grant.authorizedBy) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} was authorized by Session ${grant.authorizedBy}, but Workspace ${grant.workspace} `
+          + `is now bound to main Session ${record.mainSessionId ?? 'none'}. The orchestrator Workspace check failed `
+          + 'and the run was not started; re-authorize from the bound main Session.',
+        { grantId: grant.id, authorizedBy: grant.authorizedBy, mainSessionId: record.mainSessionId },
+      )
+    }
+    let inspected
+    try {
+      inspected = await workspace.inspect({ agent, path: grant.workspace, ...signalOption(signal) })
+    } catch (error) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} Workspace root ${grant.workspace} failed the Workspace check: ${errorText(error)}. `
+          + 'The run was not started.',
+        { grantId: grant.id, workspace: grant.workspace },
+      )
+    }
+    if (!inspected.layout.valid) {
+      throw new WorkspaceRunError(
+        'workspace-changed',
+        `Run grant ${grant.id} Workspace root ${grant.workspace} failed the Workspace layout check `
+          + `(missing: ${inspected.layout.missing.join(', ')}). The run was not started.`,
+        { grantId: grant.id, workspace: grant.workspace, missing: inspected.layout.missing },
+      )
+    }
+    return grant.workspace
+  }
+
+  /**
+   * The plan an orchestrator may run: exactly the plan its main Session
+   * delegated. Omitting the plan uses the delegated plan; presenting a
+   * changed plan is refused (an orchestrator cannot change acceptance
+   * criteria, goals, non-goals, permissions or write boundaries).
+   */
+  function delegatedPlanFor(
+    scope: OrchestratorScope,
+    provided: WorkspaceRunTaskPlan[] | undefined,
+  ): WorkspaceRunTaskPlan[] {
+    if (provided !== undefined && provided.length > 0 && !sameTaskPlan(scope.plan, provided)) {
+      throw new WorkspaceRunError(
+        'invalid-plan',
+        'An orchestrator cannot change the Task Packet plan the main Session delegated '
+          + '(goal, acceptance criteria, non-goals, permissions, repositories, facts, read-only mode, or write boundaries). '
+          + 'Call superagent_run action start without a plan, or with the exact delegated plan.',
+      )
+    }
+    return scope.plan
   }
 
   async function recordContext(
@@ -598,12 +857,20 @@ export function createWorkspaceRunOperations(
     }
   }
 
-  return {
-    async start(input) {
+  async function runStart(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult> {
       input.signal?.throwIfAborted()
       const agent = input.agent
-      const root = await boundRoot(agent, input.signal)
       const sessionId = String(agent.id)
+      const orchestratorScope = orchestratorScopes.get(sessionId)
+      const root = orchestratorScope === undefined
+        ? await boundRoot(agent, input.signal)
+        : await orchestratorGrantRoot(agent, input.grantId, input.signal)
+      const requestedFeature = orchestratorScope === undefined
+        ? input.feature
+        : (input.feature ?? orchestratorScope.feature)
+      const requestedPlan = orchestratorScope === undefined
+        ? (input.plan ?? [])
+        : delegatedPlanFor(orchestratorScope, input.plan)
 
       // Validate the grant before touching the lease or the feature plan. The
       // feature comparison is repeated against the resolved feature below.
@@ -623,25 +890,63 @@ export function createWorkspaceRunOperations(
         throw new WorkspaceRunError(preview.code, preview.message, preview.details)
       }
 
-      const lease: WorkspaceRunActivityLease | undefined = activity.tryAcquire(root, 'run')
+      if (orchestratorScope !== undefined) {
+        // The orchestrator sits at delegation depth 1 and must be able to
+        // dispatch a Worker at depth 2. Refuse loudly when the Host budget is
+        // too small instead of letting every dispatch fail silently.
+        const maxDepth = ctx.subagents.resolveMaxDepth()
+        const depth = delegationDepthOf(agent)
+        if (typeof maxDepth === 'number' && depth + 1 > maxDepth) {
+          throw new WorkspaceRunError(
+            'subagent-depth-insufficient',
+            `The run orchestrator at delegation depth ${depth} must dispatch Workers at depth ${depth + 1}, `
+              + `but Host setting subagent.maxDepth is ${maxDepth}. Raise subagent.maxDepth to at least `
+              + `${ORCHESTRATOR_MIN_SUBAGENT_DEPTH} (for example in the profile cordis.patch.yml) and retry. The run was not started.`,
+            { depth, maxDepth, required: depth + 1 },
+          )
+        }
+      }
+
+      // Ownership starts with the lease: the orchestrator Session (or, on the
+      // legacy direct path, the main Session) is the holder. A stale lease left
+      // by a dead holder or an expired heartbeat is reclaimed with its reason.
+      const lease: WorkspaceRunActivityLease | undefined = await activity.tryAcquire(root, 'run', sessionId)
       if (lease === undefined) {
-        const active = activity.activeKind(root)
+        const snapshot = await activity.snapshot(root)
+        const active = snapshot?.kind ?? activity.activeKind(root)
+        const holder = snapshot === undefined
+          ? ''
+          : ` It is held by Session ${snapshot.holder} (${snapshot.kind}); `
+            + `heartbeat ${snapshot.heartbeatAt} is ${Number.isFinite(snapshot.heartbeatAgeMs) ? `${snapshot.heartbeatAgeMs}ms` : 'an unreadable age'} old `
+            + `and the holder is ${snapshot.holderActive ? 'live' : 'not live'}.`
         throw new WorkspaceRunError(
           active === 'recovery' ? 'workspace-busy' : 'run-in-progress',
           active === 'recovery'
-            ? 'A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.'
-            : 'A /workspace-run loop is already active for this Workspace.',
-          { active },
+            ? `A recovery pass is active for this Workspace; wait for it to finish before starting /workspace-run.${holder}`
+            : `A /workspace-run loop is already active for this Workspace.${holder}`,
+          {
+            active,
+            ...(snapshot === undefined
+              ? {}
+              : {
+                  holder: snapshot.holder,
+                  heartbeatAt: snapshot.heartbeatAt,
+                  heartbeatAgeMs: snapshot.heartbeatAgeMs,
+                  holderActive: snapshot.holderActive,
+                }),
+          },
         )
       }
       let startedGrantId: string | undefined
       let grantRevoked = false
+      let activeControl: ActiveRunControl | undefined
+      let heartbeatTimer: ReturnType<typeof setInterval> | undefined
       try {
-        const feature = await resolveFeature(root, input.feature)
+        const feature = await resolveFeature(root, requestedFeature)
         const key = workspaceRunStateKey(root, feature)
         const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
         const runningTasks = listed.tasks.filter(task => task.execution === 'running')
-        const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
+        const planEntries = resolvePlanEntries(requestedPlan, feature, listed.tasks)
 
         if (runningTasks.length === 0) {
           const missing = listed.tasks
@@ -686,11 +991,14 @@ export function createWorkspaceRunOperations(
             const record: WorkspaceRunRecord = {
               workspace: root,
               feature,
-              mainSessionId: sessionId,
+              mainSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
+              owner: sessionId,
               grantId: grant.id,
               status: 'running',
               startedAt,
               updatedAt: startedAt,
+              heartbeatAt: startedAt,
+              heartbeatCount: 0,
               maxConcurrent,
               tasks: {},
             }
@@ -707,8 +1015,35 @@ export function createWorkspaceRunOperations(
         const runGrantId = grantOutcome.grant.id
         startedGrantId = runGrantId
         const invocationSeq = grantOutcome.grant.invocationSeq ?? 0
+        if (orchestratorScope !== undefined) {
+          orchestratorScopes.markStarted(sessionId)
+          await clearOrchestratorFailures(root, feature)
+        }
 
         const warnings: string[] = []
+        if (lease.reclaimed !== undefined) {
+          warnings.push(`Reclaimed a stale Workspace run lease before starting: ${lease.reclaimed.reason}.`)
+        }
+        // The live run loop refreshes both the run record heartbeat and the
+        // durable lease heartbeat. The timer is independent of loop progress so
+        // a long Worker wait does not let the lease go stale, and it is cleared
+        // in the finally block on every exit path.
+        const heartbeat = async (): Promise<void> => {
+          const at = await lease.heartbeat()
+          if (at === undefined) return
+          await store.run(async (state) => {
+            const record = state.runs[key]
+            if (record === undefined || record.grantId !== runGrantId || record.status !== 'running') return
+            record.heartbeatAt = at
+            record.heartbeatCount = (record.heartbeatCount ?? 0) + 1
+          })
+        }
+        heartbeatTimer = setInterval(() => {
+          void heartbeat().catch((error) => {
+            ctx.logger.warn('superagent: writing the run heartbeat failed: %o', error)
+          })
+        }, heartbeatIntervalMs)
+        heartbeatTimer.unref?.()
         const taskResults = new Map<string, WorkspaceRunTaskResult>()
         const dispatchedTaskIds: string[] = []
         const completedTaskIds: string[] = []
@@ -720,6 +1055,28 @@ export function createWorkspaceRunOperations(
         const settled: SettledDispatch[] = []
         const plans = planEntries
         let stop: StopState | undefined
+        const runControl: ActiveRunControl = {
+          feature,
+          ownerSessionId: sessionId,
+          grantId: runGrantId,
+          hardStop: new AbortController(),
+          runningWorkers: new Set<string>(),
+        }
+        activeRuns.set(root, runControl)
+        activeControl = runControl
+
+        /**
+         * Fold any stop signal visible at this checkpoint into the loop's
+         * StopState. A hard stop supersedes an earlier soft stop.
+         */
+        const observeStop = (): void => {
+          const checkpointStop = stopStateAtCheckpoint(runControl, input.signal)
+          if (checkpointStop === undefined) return
+          if (stop === undefined
+            || (checkpointStop.reason === 'hard-stop' && stop.reason !== 'hard-stop')) {
+            stop = checkpointStop
+          }
+        }
 
         const updateRunTask = async (taskId: string, patch: Partial<WorkspaceRunTaskState>): Promise<void> => {
           await store.run(async (state) => {
@@ -738,26 +1095,38 @@ export function createWorkspaceRunOperations(
           signal: AbortSignal | undefined,
         ): Promise<WorkerDispatchResult> => {
           const packet = packetInput(agent, feature, taskId, plan, signal)
-          if (plan.readOnly !== true) {
-            await worktrees.create({
-              agent,
-              feature,
-              task: taskId,
-              repos: plan.repos.map(resource => resource.repo),
-              ...signalOption(signal),
-            })
-          }
-          await taskPackets.validate(packet)
-          return await workers.dispatch({
-            ...packet,
-            onWorkerReserved: async (workerId) => {
-              await updateRunTask(taskId, {
-                attempts: attempts.get(taskId) ?? 1,
-                lastWorker: workerId,
-                execution: 'running',
+          let reservedWorker: string | undefined
+          try {
+            if (plan.readOnly !== true) {
+              await worktrees.create({
+                agent,
+                feature,
+                task: taskId,
+                repos: plan.repos.map(resource => resource.repo),
+                ...signalOption(signal),
               })
-            },
-          })
+            }
+            await taskPackets.validate(packet)
+            // The caller abort signal is a soft stop: the loop above stops
+            // dispatching, but a Worker that is already running is left alone
+            // to finish. Only an explicit hard stop cancels its activation.
+            const { signal: _callerSignal, ...dispatchPacket } = packet
+            return await workers.dispatch({
+              ...dispatchPacket,
+              hardStop: runControl.hardStop.signal,
+              onWorkerReserved: async (workerId) => {
+                reservedWorker = workerId
+                runControl.runningWorkers.add(workerId)
+                await updateRunTask(taskId, {
+                  attempts: attempts.get(taskId) ?? 1,
+                  lastWorker: workerId,
+                  execution: 'running',
+                })
+              },
+            })
+          } finally {
+            if (reservedWorker !== undefined) runControl.runningWorkers.delete(reservedWorker)
+          }
         }
 
         const recordTaskResult = (result: WorkspaceRunTaskResult): void => {
@@ -1142,6 +1511,7 @@ export function createWorkspaceRunOperations(
 
         try {
           while (true) {
+            observeStop()
             if (settled.length > 0) {
               const item = settled.shift()!
               inFlight.delete(item.taskId)
@@ -1191,6 +1561,7 @@ export function createWorkspaceRunOperations(
               break
             }
 
+            observeStop()
             await Promise.race([...inFlight.values()])
           }
         } catch (error) {
@@ -1218,11 +1589,21 @@ export function createWorkspaceRunOperations(
         }
         throw error
       } finally {
-        lease.release()
+        if (activeControl !== undefined && activeRuns.get(root) === activeControl) {
+          activeRuns.delete(root)
+        }
+        if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
+        try {
+          await lease.release()
+        } catch (error) {
+          // The in-process entry is already gone; the durable heartbeat will
+          // go stale and become reclaimable. Preserve the run outcome.
+          ctx.logger.warn('superagent: releasing the Workspace run lease failed: %o', error)
+        }
       }
-    },
+  }
 
-    async issueGrant(input) {
+  async function issueGrantInternal(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult> {
       input.signal?.throwIfAborted()
       const agent = input.agent
       const root = await boundRoot(agent, input.signal)
@@ -1293,9 +1674,9 @@ export function createWorkspaceRunOperations(
           + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state. `
           + 'Pass this grantId to a start action for this Workspace feature.',
       }
-    },
+  }
 
-    async status(input) {
+  async function statusInternal(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult> {
       const root = await boundRoot(input.agent, input.signal)
       const feature = await resolveFeature(root, input.feature)
       const listed = await tasks.list({ agent: input.agent, feature, ...signalOption(input.signal) })
@@ -1322,6 +1703,12 @@ export function createWorkspaceRunOperations(
           `Last run ${record.status}${record.stopReason === undefined ? '' : ` (${record.stopReason})`}`
             + `${record.stopMessage === undefined ? '' : `: ${record.stopMessage}`}`,
         )
+        if (record.owner !== undefined || record.heartbeatAt !== undefined) {
+          lines.push(
+            `Run owner: ${record.owner ?? '(not recorded)'}; last heartbeat: ${record.heartbeatAt ?? '(none)'}`
+              + `${record.heartbeatCount === undefined ? '' : ` (${record.heartbeatCount} total)`}.`,
+          )
+        }
       }
       return {
         workspace: root,
@@ -1348,7 +1735,353 @@ export function createWorkspaceRunOperations(
         unfinished,
         message: lines.join('\n'),
       }
-    },
+  }
+
+  async function startWithFailureRecord(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult> {
+    const scope = orchestratorScopes.get(String(input.agent.id))
+    try {
+      return await runStart(input)
+    } catch (error) {
+      if (scope !== undefined) {
+        try {
+          await recordOrchestratorFailure({
+            workspace: scope.workspace,
+            feature: scope.feature,
+            kind: 'run-start-failed',
+            message: errorText(error),
+            grantId: scope.grantId,
+            orchestrator: scope.sessionId,
+            at: new Date().toISOString(),
+          })
+        } catch (recordError) {
+          ctx.logger.warn('superagent: recording orchestrator start failure failed: %o', recordError)
+        }
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Stop the one active run of the caller's Workspace. The default is the
+   * soft stop: no new Task is dispatched, the running Workers finish, and the
+   * loop then ends. An explicit hard stop also cancels the running Worker
+   * activations through the ancestor authority of the calling live Agent.
+   */
+  async function stopInternal(input: WorkspaceRunStopInput): Promise<WorkspaceRunStopResult> {
+    input.signal?.throwIfAborted()
+    const agent = input.agent
+    const sessionId = String(agent.id)
+    const mode: WorkspaceRunStopMode = input.mode ?? 'soft'
+    if (mode !== 'soft' && mode !== 'hard') {
+      throw new WorkspaceRunError(
+        'invalid-stop-mode',
+        `Unknown stop mode ${JSON.stringify(mode)}. Use "soft" (the default) or "hard".`,
+        { mode },
+      )
+    }
+    const scope = orchestratorScopes.get(sessionId)
+    const root = scope === undefined
+      ? await boundRoot(agent, input.signal)
+      : await orchestratorGrantRoot(agent, scope.grantId, input.signal)
+    const requestedFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
+    const control = activeRuns.get(root)
+    if (control === undefined) {
+      return {
+        workspace: root,
+        ...(requestedFeature === '' ? {} : { feature: requestedFeature }),
+        mode,
+        stopRequested: false,
+        message: 'No run is active for this Workspace; nothing was stopped.',
+      }
+    }
+    if (requestedFeature !== '' && requestedFeature !== control.feature) {
+      throw new WorkspaceRunError(
+        'invalid-request',
+        `The active run for this Workspace belongs to feature ${JSON.stringify(control.feature)}, not `
+          + `${JSON.stringify(requestedFeature)}. Nothing was stopped.`,
+        { requestedFeature, activeFeature: control.feature },
+      )
+    }
+    if (!isOwnerOrAncestor(control, agent)) {
+      throw new WorkspaceRunError(
+        'stop-not-authorized',
+        `Only the Session that owns run ${control.grantId} or an ancestor on its creation chain may stop it. `
+          + `Session ${sessionId} is neither. Nothing was stopped.`,
+        { owner: control.ownerSessionId, caller: sessionId, grantId: control.grantId },
+      )
+    }
+
+    if (mode === 'hard' && control.stopMode !== 'hard') {
+      control.stopMode = 'hard'
+      control.stopRequestedAt = new Date().toISOString()
+      control.stopRequestedBy = sessionId
+      // Abort before interrupting so a Worker whose activation is not
+      // published yet observes the hard stop when it checks its start signal.
+      control.hardStop.abort()
+      const failures: string[] = []
+      for (const workerId of [...control.runningWorkers]) {
+        try {
+          // Exact live ancestor authority: the Host refuses a caller that is
+          // not on the Worker's creation chain.
+          ctx.subagents.interrupt(SessionId(workerId), { kind: 'ancestor', agent })
+        } catch (error) {
+          failures.push(`${workerId}: ${errorText(error)}`)
+        }
+      }
+      return {
+        workspace: root,
+        feature: control.feature,
+        mode,
+        stopRequested: true,
+        message: `Hard stop requested by Session ${control.stopRequestedBy ?? sessionId} for feature ${control.feature}: no new Task will be dispatched; `
+          + `${control.runningWorkers.size} running Worker activation(s) will be cancelled and their running Tasks `
+          + 'will become blocked with the worktree, task-branch commits and scene preserved (never failed). '
+          + (failures.length === 0 ? '' : `Some Worker interrupts could not be issued: ${failures.join('; ')}.`),
+      }
+    }
+
+    if (control.stopMode === undefined) {
+      control.stopMode = 'soft'
+      control.stopRequestedAt = new Date().toISOString()
+      control.stopRequestedBy = sessionId
+    }
+    const effective = control.stopMode
+    return {
+      workspace: root,
+      feature: control.feature,
+      mode: effective,
+      stopRequested: true,
+      message: effective === 'hard'
+        ? `A hard stop is already requested for feature ${control.feature}; no new Task will be dispatched and the `
+          + 'running Worker activations are being cancelled.'
+        : `Soft stop requested by Session ${control.stopRequestedBy ?? sessionId} for feature ${control.feature}: no new Task will be dispatched; the `
+          + `${control.runningWorkers.size} running Worker(s) are allowed to finish before the run ends.`,
+    }
+  }
+
+  /**
+   * Revoke a grant whose orchestrator ended without ever starting the run.
+   * Without this, an unstarted failed grant would keep the feature's single
+   * active grant slot for 24 hours and the human could not re-authorize.
+   */
+  async function revokeUnstartedGrant(grantId: string, reason: string): Promise<void> {
+    try {
+      await grants.run(async (grantState) => {
+        const grant = grantState.grants[grantId]
+        if (grant !== undefined && grant.status === 'issued') {
+          revokeRunGrant(grantState, grantId, { at: new Date().toISOString(), reason })
+        }
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: revoking unused orchestrator grant failed: %o', error)
+    }
+  }
+
+  async function delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult> {
+    input.signal?.throwIfAborted()
+    const agent = input.agent
+    const sessionId = String(agent.id)
+    if (orchestratorScopes.has(sessionId)) {
+      throw new WorkspaceRunError(
+        'invalid-request',
+        'An orchestrator Session cannot delegate another orchestrator. Call superagent_run action start with its grantId instead.',
+      )
+    }
+    const root = await boundRoot(agent, input.signal)
+    const invocationSeq = await latestInvocationSeq(ctx, agent)
+    if (invocationSeq === undefined) {
+      throw new WorkspaceRunError(
+        'explicit-invocation-required',
+        'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
+          + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
+      )
+    }
+    const feature = await resolveFeature(root, input.feature)
+    const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+    const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
+
+    // Depth budget: main Session (0) -> orchestrator (1) -> Worker (2).
+    // Refuse loudly when the Host budget is too small instead of spawning an
+    // orchestrator whose every dispatch would fail later.
+    const maxDepth = ctx.subagents.resolveMaxDepth()
+    if (typeof maxDepth === 'number' && maxDepth < ORCHESTRATOR_MIN_SUBAGENT_DEPTH) {
+      const message = `Cannot delegate the run to an orchestrator: the orchestrator sits at subagent delegation depth 1 `
+        + `and must dispatch Workers at depth 2, but Host setting subagent.maxDepth is ${maxDepth}. `
+        + `Raise subagent.maxDepth to at least ${ORCHESTRATOR_MIN_SUBAGENT_DEPTH} `
+        + '(for example in the profile cordis.patch.yml) and retry.'
+      try {
+        await recordOrchestratorFailure({
+          workspace: root,
+          feature,
+          kind: 'launch-failed',
+          message,
+          at: new Date().toISOString(),
+        })
+      } catch (recordError) {
+        ctx.logger.warn('superagent: recording orchestrator launch failure failed: %o', recordError)
+      }
+      throw new WorkspaceRunError('subagent-depth-insufficient', message, {
+        maxDepth,
+        required: ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+      })
+    }
+
+    const orchestratorId = String(SessionId(randomUUID()))
+    const issued = await issueGrantInternal({
+      agent,
+      ...(input.feature === undefined ? {} : { feature: input.feature }),
+      orchestrator: orchestratorId,
+      ...signalOption(input.signal),
+    })
+    const name = orchestratorSessionName(feature, issued.grantId)
+    const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
+    orchestratorScopes.register({
+      sessionId: orchestratorId,
+      workspace: root,
+      feature,
+      grantId: issued.grantId,
+      authorizedBy: sessionId,
+      name,
+      plan: delegatedPlan,
+      startedAt: new Date().toISOString(),
+      started: false,
+    })
+
+    let activation
+    try {
+      activation = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        label: `superagent orchestrator ${feature}`,
+        name,
+        childId: SessionId(orchestratorId),
+        parent: agent,
+        signal: new AbortController().signal,
+        cwd: root,
+        prompt: [{
+          type: 'text',
+          text: orchestratorPrompt({
+            feature,
+            grantId: issued.grantId,
+            workspace: root,
+            taskCount: planEntries.size,
+          }),
+        }] as ContentBlock[],
+        delivery: 'caller',
+        ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
+      })
+    } catch (error) {
+      orchestratorScopes.release(orchestratorId)
+      try {
+        await grants.run(async (grantState) => {
+          revokeRunGrant(grantState, issued.grantId, {
+            at: new Date().toISOString(),
+            reason: 'orchestrator-launch-failed',
+          })
+        })
+      } catch (revokeError) {
+        ctx.logger.warn('superagent: revoking grant after orchestrator launch failure failed: %o', revokeError)
+      }
+      const message = `The run orchestrator could not be launched: ${errorText(error)}. `
+        + `Run grant ${issued.grantId} was revoked; re-authorize the run with a new /workspace-run invocation.`
+      try {
+        await recordOrchestratorFailure({
+          workspace: root,
+          feature,
+          kind: 'launch-failed',
+          message,
+          grantId: issued.grantId,
+          orchestrator: orchestratorId,
+          at: new Date().toISOString(),
+        })
+      } catch (recordError) {
+        ctx.logger.warn('superagent: recording orchestrator launch failure failed: %o', recordError)
+      }
+      throw new WorkspaceRunError('orchestrator-launch-failed', message, {
+        grantId: issued.grantId,
+        orchestrator: orchestratorId,
+      })
+    }
+
+    // Observe the orchestrator's terminal outcome without making the main
+    // Session wait for it. A model error, or an orchestrator that finishes
+    // without starting its granted run, becomes a derived need-you row.
+    void activation.result.then(async (result) => {
+      try {
+        if (result.stopReason !== 'completed') {
+          const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
+            ? ''
+            : `: ${result.diagnostic}`
+          await recordOrchestratorFailure({
+            workspace: root,
+            feature,
+            kind: 'model-error',
+            message: `Run orchestrator ${orchestratorId} stopped with reason ${result.stopReason}${diagnostic}.`,
+            grantId: issued.grantId,
+            orchestrator: orchestratorId,
+            at: new Date().toISOString(),
+          })
+        } else if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+          await recordOrchestratorFailure({
+            workspace: root,
+            feature,
+            kind: 'run-start-failed',
+            message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
+            grantId: issued.grantId,
+            orchestrator: orchestratorId,
+            at: new Date().toISOString(),
+          })
+        }
+      } catch (error) {
+        ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)
+      } finally {
+        if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+          await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
+        }
+        orchestratorScopes.release(orchestratorId)
+      }
+    }, async (error) => {
+      try {
+        await recordOrchestratorFailure({
+          workspace: root,
+          feature,
+          kind: 'model-error',
+          message: `Run orchestrator ${orchestratorId} failed: ${errorText(error)}.`,
+          grantId: issued.grantId,
+          orchestrator: orchestratorId,
+          at: new Date().toISOString(),
+        })
+      } catch (recordError) {
+        ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', recordError)
+      } finally {
+        if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+          await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
+        }
+        orchestratorScopes.release(orchestratorId)
+      }
+    })
+
+    return {
+      workspace: root,
+      feature,
+      grantId: issued.grantId,
+      authorizedBy: issued.authorizedBy,
+      orchestrator: orchestratorId,
+      orchestratorName: name,
+      issuedAt: issued.issuedAt,
+      expiresAt: issued.expiresAt,
+      status: 'delegated',
+      message: `Delegated the run for feature ${feature} to orchestrator Session ${orchestratorId} (${name}) `
+        + `under run grant ${issued.grantId}. The main Session is free immediately; the orchestrator runs the same `
+        + 'superagent_run Host loop in its own Session and the grant is revoked when that run reaches a terminal state.',
+    }
+  }
+
+  return {
+    start: startWithFailureRecord,
+    status: statusInternal,
+    issueGrant: issueGrantInternal,
+    delegate,
+    stop: stopInternal,
   }
 }
 

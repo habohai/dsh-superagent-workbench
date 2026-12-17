@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-session-query'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -57,6 +58,10 @@ import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
+import {
+  orchestratorScopes,
+  withOrchestratorWorkspaceBinding,
+} from './orchestrator.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -233,6 +238,8 @@ export type {
   WorkspaceRunOperations,
   WorkspaceRunResult,
   WorkspaceRunStartInput,
+  WorkspaceRunDelegateInput,
+  WorkspaceRunDelegateResult,
   WorkspaceRunGrantIssueInput,
   WorkspaceRunGrantIssueResult,
   WorkspaceRunStatusInput,
@@ -243,12 +250,16 @@ export type {
   WorkspaceRunTaskSummary,
 } from './workspace-run-operations.js'
 export {
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
   defaultWorkspaceRunActivity,
 } from './workspace-run-activity.js'
 export type {
   WorkspaceRunActivityKind,
   WorkspaceRunActivityLease,
+  WorkspaceRunActivitySnapshot,
+  WorkspaceRunLeaseReclaim,
 } from './workspace-run-activity.js'
 export {
   WorkspaceRunStore,
@@ -256,6 +267,7 @@ export {
   workspaceRunStatePath,
 } from './workspace-run.js'
 export type {
+  WorkspaceRunLeaseRecord,
   WorkspaceRunRecord,
   WorkspaceRunSessionState,
   WorkspaceRunState,
@@ -282,6 +294,32 @@ export type {
   RunGrantState,
   RunGrantStatus,
 } from './run-grant.js'
+export {
+  ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  ORCHESTRATOR_PLUGIN_TOOLS,
+  ORCHESTRATOR_PROMPT_MARKER,
+  ORCHESTRATOR_READ_ONLY_TOOLS,
+  ORCHESTRATOR_TOOL_ALLOWLIST,
+  OrchestratorFailureStore,
+  OrchestratorScopes,
+  clearOrchestratorFailures,
+  orchestratorFailureKey,
+  orchestratorFailureStatePath,
+  orchestratorPrompt,
+  orchestratorScopes,
+  orchestratorSessionName,
+  orchestratorToolDenial,
+  readOrchestratorFailures,
+  recordOrchestratorFailure,
+  sameTaskPlan,
+  withOrchestratorWorkspaceBinding,
+} from './orchestrator.js'
+export type {
+  OrchestratorFailureKind,
+  OrchestratorFailureRecord,
+  OrchestratorFailureState,
+  OrchestratorScope,
+} from './orchestrator.js'
 export {
   INIT_AUTHOR,
   REQUIREMENT_SOURCE_PENDING,
@@ -405,9 +443,19 @@ export function apply(ctx: Context, config: Config): void {
   // The loader validates Config, but direct mounting must not silently accept a
   // hand-built invalid object and fall back to defaults.
   const effective = ConfigSchema(config)
+  if (effective.run.heartbeatIntervalMs >= effective.run.heartbeatTimeoutMs) {
+    throw new Error(
+      'superagent-workbench: Config run.heartbeatIntervalMs must be less than run.heartbeatTimeoutMs; '
+        + `got ${effective.run.heartbeatIntervalMs}ms and ${effective.run.heartbeatTimeoutMs}ms.`,
+    )
+  }
 
   const store = new WorkspaceStore()
-  const operations = createWorkspaceOperations(ctx, store)
+  const baseOperations = createWorkspaceOperations(ctx, store)
+  // A live run orchestrator is a subagent-origin Session, never a bound main
+  // Session; its Workspace check resolves through the grant root registered
+  // at delegation time. Every other Agent keeps the normal main binding.
+  const operations = withOrchestratorWorkspaceBinding(baseOperations)
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
@@ -474,7 +522,10 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
   const runGrantStore = new RunGrantStore()
-  const runActivity = new WorkspaceRunActivity()
+  const runActivity = new WorkspaceRunActivity({
+    isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
+  })
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
@@ -495,6 +546,8 @@ export function apply(ctx: Context, config: Config): void {
     store: runStore,
     grants: runGrantStore,
     activity: runActivity,
+    heartbeatIntervalMs: effective.run.heartbeatIntervalMs,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
@@ -504,6 +557,15 @@ export function apply(ctx: Context, config: Config): void {
     git,
     store: runStore,
     activity: runActivity,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
   registerRunRecoveryTools(ctx, runRecoveryOperations)
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    orchestratorScopes.release(String(agent.id))
+    return undefined
+  }, { global: true })
+  ctx.effect(() => () => {
+    for (const scope of orchestratorScopes.list()) orchestratorScopes.release(scope.sessionId)
+  }, 'superagent: orchestrator scopes')
 }

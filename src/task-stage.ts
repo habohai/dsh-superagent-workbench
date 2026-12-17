@@ -159,6 +159,55 @@ export interface ReportNeedsConflictInput {
 }
 
 /**
+ * Id prefix of the derived orchestrator-failure row in `need-you`. The row is
+ * not a ticket: it is derived from the plugin-owned orchestrator failure state
+ * and only exists while that failure is open.
+ */
+export const ORCHESTRATOR_FAILURE_ROW_PREFIX = 'orchestrator-failure:'
+
+/** Input for the pure orchestrator-failure need-you row derivation. */
+export interface OrchestratorFailureNeedYouInput {
+  /** Feature the orchestrator was trying to run. */
+  feature: string
+  /** How the orchestrator failed: launch, run start, or model error. */
+  kind: string
+  /** Human-readable reason reported by the orchestrator failure record. */
+  message: string
+}
+
+/** One derived `need-you` row for an orchestrator that could not run. */
+export interface OrchestratorFailureNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+}
+
+/**
+ * Derive the orchestrator-failure row of `need-you`: an orchestrator that
+ * could not start or hit a model error is a person's problem (re-authorize or
+ * retry), never an `idle` or `ended` ticket. The row is synthetic — it uses
+ * the derived id prefix instead of a ticket number and never touches the
+ * ticket files.
+ * @param input - feature, failure kind, and message.
+ * @returns the row text and the `blocked` wait reason.
+ */
+export function orchestratorFailureNeedYouRow(
+  input: OrchestratorFailureNeedYouInput,
+): OrchestratorFailureNeedYouRow {
+  const message = `Orchestrator failed for feature ${input.feature} (${input.kind}): ${input.message} `
+    + 'Re-authorize or retry the run.'
+  return {
+    id: `${ORCHESTRATOR_FAILURE_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+  }
+}
+
+/**
  * Reject a structured `needs` value that conflicts with the Report status or
  * the ticket execution state. An absent/empty `needs` is always consistent.
  *
