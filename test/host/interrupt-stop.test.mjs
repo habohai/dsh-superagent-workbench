@@ -554,6 +554,9 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   assert.equal(record?.owner, orchestratorId)
   await waitUntil(() => aborts.length === 1, 'the delegated Worker to observe its cancellation')
   assert.match(await readFile(ticket01, 'utf8'), /^\*\*Execution:\*\* blocked$/m)
+  await waitUntil(async () => (
+    (await new grantModule.RunGrantStore().read()).grants[delegated.result.value.grantId]?.status === 'revoked'
+  ), 'the terminal stopped run to revoke its orchestrator grant')
   const grant = (await new grantModule.RunGrantStore().read()).grants[delegated.result.value.grantId]
   assert.equal(grant?.status, 'revoked', 'the terminal stopped run revokes its orchestrator grant')
 })
