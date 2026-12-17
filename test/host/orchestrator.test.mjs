@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -11,6 +11,7 @@ import {
 } from './helpers/workspace-fixture.mjs'
 import {
   deferred,
+  emitStructured,
   emitText,
   emitToolCall,
   runPlan,
@@ -147,6 +148,10 @@ function registerAdapter(provider, director) {
       }
       const toolNames = (options.tools ?? []).map(tool => tool.name)
       if (toolNames.includes('structured_output')) {
+        if (messageText(options).includes('# Read-only auxiliary review') && typeof director.reviewer === 'function') {
+          yield* director.reviewer(options)
+          return
+        }
         yield* director.worker(options)
         return
       }
@@ -327,12 +332,12 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   // The orchestrator surfaced only scheduling authority: no definition or
   // Context authority tools are visible to it.
   const visible = ctx.tools.getAll(orchestratorAgent).map(tool => tool.name)
-  for (const allowed of ['read', 'glob', 'grep', RUN_TOOL, TASK_TOOL, PACKET_TOOL, WORKER_TOOL]) {
+  for (const allowed of ['read', 'glob', 'grep', RUN_TOOL, TASK_TOOL, PACKET_TOOL, WORKER_TOOL, REVIEW_TOOL]) {
     assert.ok(visible.includes(allowed), `orchestrator sees ${allowed}: ${visible.join(', ')}`)
   }
   for (const denied of [
     'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill',
-    CONTEXT_TOOL, BRIEF_TOOL, REVIEW_TOOL, RECOVER_TOOL, INIT_TOOL, WORKSPACE_TOOL,
+    CONTEXT_TOOL, BRIEF_TOOL, RECOVER_TOOL, INIT_TOOL, WORKSPACE_TOOL,
   ]) {
     assert.equal(visible.includes(denied), false, `orchestrator does not see ${denied}`)
   }
@@ -347,15 +352,18 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   )
 })
 
-test('a grant-bound orchestrator cannot create tickets, change acceptance or permissions, or claim Context authority', async () => {
+test('a grant-bound orchestrator cannot create tickets, change acceptance or permissions, or claim Context authority', async (t) => {
   const provider = nextProvider('whitelist')
   const grants = []
+  const orchestratorGate = deferred()
+  t.after(() => orchestratorGate.resolve())
   const director = {
     worker: scriptedWorker(),
     main: async function* () {
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* () {
+      await orchestratorGate.promise
       yield* emitText('orchestrator waiting')
     },
   }
@@ -407,10 +415,30 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
   assert.match(context.text, /orchestrator whitelist|Context authority|main Session/i)
 
-  // Final review and the initialization/Workspace authority tools stay denied.
+  // The orchestrator may inspect the overall review state, but it cannot close
+  // external issues or turn findings into tickets through the review.
   const review = await callTool(ctx, orchestratorAgent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
-  assert.equal(review.isError, true)
-  assert.equal(errorCode(review), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+  assert.equal(review.isError, false, review.text)
+  assert.equal(review.result.value.allDone, false)
+
+  const reviewClose = await callTool(ctx, orchestratorAgent, REVIEW_TOOL, { action: 'close_issues', feature: 'demo' })
+  assert.equal(reviewClose.isError, true)
+  assert.equal(errorCode(reviewClose), 'ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN')
+  assert.match(reviewClose.text, /close_issues|external issue/i)
+
+  const reviewFindingTasks = await callTool(ctx, orchestratorAgent, REVIEW_TOOL, {
+    action: 'record',
+    feature: 'demo',
+    verdict: 'findings',
+    summary: 'Follow-up needed.',
+    findings: ['A finding.'],
+    findingTasks: [{ title: 'A follow-up Task' }],
+  })
+  assert.equal(reviewFindingTasks.isError, true)
+  assert.equal(errorCode(reviewFindingTasks), 'ORCHESTRATOR_DEFINITION_FORBIDDEN')
+  assert.match(reviewFindingTasks.text, /findingTasks|definition authority/i)
+
+  // The initialization and Workspace authority tools stay denied.
   for (const [name, args] of [
     [WORKSPACE_TOOL, { action: 'list' }],
     [INIT_TOOL, { action: 'status' }],
@@ -455,6 +483,194 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   const listed = await callTool(ctx, orchestratorAgent, TASK_TOOL, { action: 'list', feature: 'demo' })
   assert.equal(listed.isError, false, listed.text)
   assert.equal(listed.result.value.tasks[0].id, 'demo/01')
+
+  orchestratorGate.resolve()
+  await waitUntil(
+    () => !orchestratorModule.orchestratorScopes.has(value.orchestrator),
+    'the orchestrator to finish and release its role',
+  )
+})
+
+test('the orchestrator performs the overall review after the run, refusing findingTasks and close_issues', async () => {
+  const provider = nextProvider('review')
+  let step = 0
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      if (step === 0) {
+        step = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (step === 1) {
+        step = 2
+        yield* emitToolCall(REVIEW_TOOL, { action: 'status', feature: 'demo' })
+        return
+      }
+      if (step === 2) {
+        step = 3
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'findings',
+          summary: 'The orchestrator reviewed the completed Task set against the spec.',
+          findings: ['The header has no regression test for the widget.'],
+        })
+        return
+      }
+      if (step === 3) {
+        assert.match(
+          messageText(options),
+          /Recorded overall review cycle 1|orchestrator-review/u,
+          'the orchestrator recorded the overall review',
+        )
+        step = 4
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'findings',
+          summary: 'The orchestrator reviewed the completed Task set against the spec.',
+          findings: ['The header has no regression test for the widget.'],
+          findingTasks: [{ title: 'Add the missing regression test' }],
+        })
+        return
+      }
+      if (step === 4) {
+        assert.match(messageText(options), /findingTasks.*definition authority|definition authority.*findingTasks/is,
+          'the orchestrator record with findingTasks is refused')
+        step = 5
+        yield* emitToolCall(REVIEW_TOOL, { action: 'close_issues', feature: 'demo' })
+        return
+      }
+      if (step === 5) {
+        assert.match(messageText(options), /close_issues.*external issue state/is,
+          'the orchestrator close_issues is refused')
+        step = 6
+        yield* emitText('orchestrator recorded the overall review')
+        return
+      }
+      yield* emitText('orchestrator review finished')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await followupUser(agent, '/workspace-run')
+
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const orchestratorId = delegated.result.value.orchestrator
+
+  await waitUntil(() => step >= 6, 'the orchestrator to record its overall review')
+  await waitUntil(
+    () => !orchestratorModule.orchestratorScopes.has(orchestratorId),
+    'the orchestrator to finish and release its role',
+  )
+
+  const reviewFile = join(workspace, '.scratch', 'demo', 'reviews', 'orchestrator-review.md')
+  const recorded = await readFile(reviewFile, 'utf8')
+  assert.match(recorded, /Reviewer:\*\* orchestrator-review/u)
+  assert.match(recorded, /Verdict:\*\* findings/u)
+  assert.ok(recorded.includes('The orchestrator reviewed the completed Task set against the spec.'))
+  assert.ok(recorded.includes('The header has no regression test for the widget.'))
+
+  const ticket = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
+  assert.ok(ticket.includes('review:.scratch/demo/reviews/orchestrator-review.md'),
+    'the orchestrator review is referenced from the completed Task')
+  assert.equal(
+    (await readdir(join(workspace, '.scratch', 'demo', 'issues'))).length,
+    1,
+    'findingTasks and close_issues created or changed nothing',
+  )
+
+  const closeout = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(closeout.isError, false, closeout.text)
+  assert.equal(closeout.result.value.allDone, true)
+  assert.equal(closeout.result.value.review.verdict, 'findings')
+  assert.equal(closeout.result.value.review.reviewer, 'orchestrator-review')
+  assert.deepEqual(closeout.result.value.review.findingTaskIds, [])
+})
+
+test('the orchestrator can dispatch the read-only auxiliary reviewer for the overall review', async () => {
+  const provider = nextProvider('review-aux')
+  let step = 0
+  let reviewerTurns = 0
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    reviewer: async function* () {
+      reviewerTurns += 1
+      yield* emitStructured({
+        verdict: 'pass',
+        summary: 'The read-only auxiliary review found no issues.',
+        findings: [],
+      })
+    },
+    orchestrator: async function* (options) {
+      if (step === 0) {
+        step = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (step === 1) {
+        step = 2
+        yield* emitToolCall(REVIEW_TOOL, { action: 'auxiliary', feature: 'demo', reviewer: 'aux-review' })
+        return
+      }
+      if (step === 2) {
+        assert.match(messageText(options), /auxiliary review|aux-review/u)
+        step = 3
+        yield* emitText('orchestrator finished the auxiliary review')
+        return
+      }
+      yield* emitText('orchestrator review finished')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-aux', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await followupUser(agent, '/workspace-run')
+
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const orchestratorId = delegated.result.value.orchestrator
+
+  await waitUntil(() => step >= 3, 'the orchestrator to dispatch the auxiliary reviewer')
+  await waitUntil(
+    () => !orchestratorModule.orchestratorScopes.has(orchestratorId),
+    'the orchestrator to finish and release its role',
+  )
+  assert.equal(reviewerTurns, 1, 'exactly one read-only auxiliary reviewer ran')
+
+  const reviewFile = join(workspace, '.scratch', 'demo', 'reviews', 'aux-review.md')
+  const recorded = await readFile(reviewFile, 'utf8')
+  assert.match(recorded, /Reviewer Kind:\*\* auxiliary-read-only/u)
+  assert.match(recorded, /Verdict:\*\* pass/u)
+
+  const closeout = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(closeout.isError, false, closeout.text)
+  assert.equal(closeout.result.value.review.reviewer, 'aux-review')
+  assert.equal(closeout.result.value.review.reviewerKind, 'auxiliary-read-only')
+  assert.equal(closeout.result.value.allDone, true)
 })
 
 test('an orchestrator model error becomes a need-you row asking to re-authorize or retry', async () => {

@@ -64,11 +64,12 @@ same one-shot human authorization.
    or if the repair needs new authorization, the Host stops and preserves the
    scene. A live run holds a per-Workspace activity lease, so a recovery or
    overlapping start during the run is refused.
-   You have definition authority; the orchestrator has scheduling authority only
-   and cannot create tickets, change acceptance criteria or permissions, or
-   write Context authority. Do not ask it to widen the plan; a changed scope,
-   acceptance criterion, or permission boundary needs a new explicit
-   `/workspace-run` from the human.
+   You have definition authority; the orchestrator has scheduling authority and
+   performs this feature's overall review, but cannot create tickets, change
+   acceptance criteria or permissions, write Context authority, use review
+   `findingTasks` to create tickets, or close external issues. Do not ask it to
+   widen the plan; a changed scope, acceptance criterion, or permission boundary
+   needs a new explicit `/workspace-run` from the human.
 
    Verification has two layers. A Worker runs only the tests relevant to its
    change plus build/typecheck and writes the actual commands and results in
@@ -115,32 +116,41 @@ same one-shot human authorization.
    scene preserved; it never records `failed`. Stopping never auto-resumes the
    run: after it ends, wait for a new explicit invocation. The human can also
    use the panel's stop block, which offers the same two modes (soft default).
-6. Close out the run once the delegated run has finished. Call `superagent_review` with
+6. Close out the run once the delegated run has finished. The orchestrator owns
+   this feature's overall review: after every Task is done and integrated it
+   calls `superagent_review` `status`, then `record` (verdict pass, or findings
+   with findings text) or `auxiliary` for the official read-only auxiliary
+   reviewer. The main Session is no longer required to perform or record that
+   review. When you need the closeout, call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
    closeout to the human: completed Tasks, unresolved items, unrepaired bug
    tickets (ticket id, title, and `Regression of` target), external issues
    attached to locally fixed bug tickets that are closeable, preserved
    worktrees/branches, and the next actions that need a human. Do not repeat the
    bug list ticket by ticket. Closing an external issue always needs explicit
-   human authorization: call `superagent_review` with
+   human authorization and only the main Session may call `close_issues` (an
+   orchestrator call is refused with `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN`):
+   call `superagent_review` with
    `{"action": "close_issues", "feature": "<feature>",
    "closeIssues": [{"task": "<feature>/<NN>", "platform": "...",
    "ownerRepo": "...", "number": "..."}]}` for the issues the human selected, or
    with `"closeAllCloseable": true` only after the human explicitly approves the
    whole closeable batch. Without that authorization nothing external changes,
-   and never close an issue attached to an unfinished bug ticket. If every Task is
-   done and integrated, perform the single overall code review exactly once:
-   either review the Task set yourself and call `superagent_review` with
+   and never close an issue attached to an unfinished bug ticket. If every Task
+   is done and integrated, the single overall code review is performed exactly
+   once: the orchestrator may call `superagent_review` with
    `{"action": "record", "feature": "<feature>", "verdict": "pass" | "findings",
-   "summary": "...", "findings": [...]}` (optionally with `findingTasks` to
-   create new Task tickets for findings), or call `superagent_review` with
-   `{"action": "auxiliary", "feature": "<feature>"}` to dispatch the official
-   read-only auxiliary reviewer. Never claim a pass while findings exist, never
-   create a Review Task, and do not record the review before every Task is done
-   and integrated. New Tasks reopen the review; report them instead of claiming
-   the feature is all done. Preserve review history in the Workspace review
-   file and do not duplicate a recorded cycle. Final PR/merge remains with the
-   human; do not open a PR, push, or merge a trunk branch.
+   "summary": "...", "findings": [...]}` (findings text only; the orchestrator
+   cannot pass `findingTasks`) or with
+   `{"action": "auxiliary", "feature": "<feature>"}`. The main Session may still
+   perform the review itself and then use `record` (with `findingTasks` to
+   create new Task tickets for findings, which only the main Session may do) or
+   `auxiliary`. Never claim a pass while findings exist, never create a Review
+   Task, and do not record the review before every Task is done and integrated.
+   New Tasks reopen the review; report them instead of claiming the feature is
+   all done. Preserve review history in the Workspace review file and do not
+   duplicate a recorded cycle. Final PR/merge remains with the human; do not
+   open a PR, push, or merge a trunk branch.
 7. Keep the authorization boundary. The run does not change scope, acceptance
    criteria, or permissions to get past a stop, and it does not mark Context
    records as human-confirmed. It does not open a PR, push, merge a trunk

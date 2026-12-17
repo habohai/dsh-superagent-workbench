@@ -1,8 +1,10 @@
 /**
- * Model-facing overall code review and closeout tool. Only the bound main
- * Session may use it; Workers, auxiliary reviewers, and other Sessions are
- * rejected. The review is recorded only after every Task is done and
- * integrated, once per completed Task set. It never edits implementation,
+ * Model-facing overall code review and closeout tool. The bound main Session
+ * and the feature's run orchestrator may use it; Workers, auxiliary reviewers,
+ * and other Sessions are rejected. An orchestrator may only use status,
+ * record (without findingTasks) and auxiliary: findingTasks and close_issues
+ * are refused for it. The review is recorded only after every Task is done
+ * and integrated, once per completed Task set. It never edits implementation,
  * creates a PR, pushes, or merges a trunk branch.
  */
 
@@ -166,17 +168,17 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
     name: FINAL_REVIEW_TOOL_NAME,
     description: 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated, and close external issues only after explicit human authorization. '
       + 'Use action status for the all-done gate, review state, and the human-readable closeout summary (completed Tasks, unresolved items, unrepaired bug tickets with their Regression of target, external issues attached to locally fixed bug tickets that are closeable, preserved worktrees/branches, next actions). '
-      + 'Use action record to record a review the main controller performed itself with verdict pass or findings and findings text; findings can create new Task tickets from findingTasks and never fake a pass. '
+      + 'Use action record to record a review the main Session or the feature\'s run orchestrator performed itself with verdict pass or findings and findings text; findings can create new Task tickets from findingTasks (main Session only) and never fake a pass. '
       + 'Use action auxiliary to dispatch the official read-only auxiliary reviewer: it has no Task ticket, is not a formal Worker, is restricted to read-only tools plus structured_output, and cannot write tickets or Context records. '
-      + 'Use action close_issues only after the human explicitly selects issues or approves the closeable batch: it closes those external Gitee/GitHub/GitLab issues, writes the close result or failure reason back onto the local ticket, and never closes an issue twice. Without that explicit authorization nothing external changes. '
+      + 'Use action close_issues (main Session only) only after the human explicitly selects issues or approves the closeable batch: it closes those external Gitee/GitHub/GitLab issues, writes the close result or failure reason back onto the local ticket, and never closes an issue twice. Without that explicit authorization nothing external changes. '
       + 'The review is recorded at most once per completed Task set; a new Task reopens it and never lets the feature be reported all-done. '
-      + 'Only the bound main Session may call this tool. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.',
+      + 'The bound main Session and the feature\'s run orchestrator may call this tool. An orchestrator may use only action status, record without findingTasks, and auxiliary; findingTasks and close_issues are refused for an orchestrator. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.',
     parameters: {
       action: {
         type: 'string',
         enum: ['status', 'record', 'auxiliary', 'close_issues'],
         required: true,
-        description: 'Read the gate/closeout, record a main-controller review, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.',
+        description: 'Read the gate/closeout, record a review by the main Session or the run orchestrator, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.',
       },
       feature: {
         type: 'string',
@@ -211,7 +213,7 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
             whatToBuild: { type: 'string' },
           },
         },
-        description: 'Record: optional new Task ticket drafts that turn findings into follow-up Tasks.',
+        description: 'Record: optional new Task ticket drafts that turn findings into follow-up Tasks (main Session only; refused for an orchestrator).',
       },
       pr: {
         type: 'string',
@@ -297,7 +299,7 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
 
   guardToolFromWorkers(ctx, {
     toolName: FINAL_REVIEW_TOOL_NAME,
-    denialReason: 'Subagent Sessions cannot use superagent_review; only the bound main Session records the overall code review.',
+    denialReason: 'Worker and auxiliary Sessions cannot use superagent_review; only the bound main Session or the feature\'s run orchestrator records the overall code review.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_REVIEW_FORBIDDEN' },
   })
 }
