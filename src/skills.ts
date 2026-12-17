@@ -79,6 +79,36 @@ interface WorkspaceSkillRegistration {
   readonly modelInvocable: boolean
 }
 
+const FRONTMATTER_DELIMITER = '---'
+
+/**
+ * Remove a leading YAML frontmatter block from one skill asset.
+ *
+ * Runtime registration takes `name` and `description` from this module, so the
+ * frontmatter exists only for standalone skill-file discovery. A file without a
+ * complete leading `---` block is returned unchanged.
+ * @param content - raw skill asset text.
+ * @returns the asset body without a leading frontmatter block.
+ */
+export function stripSkillFrontmatter(content: string): string {
+  const source = content.startsWith('\uFEFF') ? content.slice(1) : content
+  const openingEnd = source.indexOf('\n')
+  if (openingEnd < 0 || source.slice(0, openingEnd).replace(/\r$/, '') !== FRONTMATTER_DELIMITER) {
+    return content
+  }
+  let lineStart = openingEnd + 1
+  while (lineStart <= source.length) {
+    const nextNewline = source.indexOf('\n', lineStart)
+    const lineEnd = nextNewline < 0 ? source.length : nextNewline
+    if (source.slice(lineStart, lineEnd).replace(/\r$/, '') === FRONTMATTER_DELIMITER) {
+      return source.slice(nextNewline < 0 ? source.length : nextNewline + 1)
+    }
+    if (nextNewline < 0) break
+    lineStart = nextNewline + 1
+  }
+  return content
+}
+
 function registerWorkspaceSkill(ctx: Context, registration: WorkspaceSkillRegistration): void {
   const path = fileURLToPath(new URL(`../assets/skills/${registration.assetFile}`, import.meta.url))
   ctx.skills.register({
@@ -88,7 +118,7 @@ function registerWorkspaceSkill(ctx: Context, registration: WorkspaceSkillRegist
     provider: 'dsh-superagent-workbench',
     path,
     resourceBase: { kind: 'directory', path: dirname(path) },
-    content: readFileSync(path, 'utf8').trimEnd(),
+    content: stripSkillFrontmatter(readFileSync(path, 'utf8')).trimEnd(),
     invocation: {
       modelInvocable: registration.modelInvocable,
       userInvocable: true,

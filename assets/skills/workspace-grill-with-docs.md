@@ -1,3 +1,9 @@
+---
+name: workspace-grill-with-docs
+description: Optional requirement grill before a spec, run only after the human explicitly invokes /workspace-grill-with-docs; record confirmed decisions in spec.md.
+disable-model-invocation: true
+user-invocable: true
+---
 # Workspace grill with docs
 
 This is the `workspace-grill-with-docs` skill. It is an optional requirement

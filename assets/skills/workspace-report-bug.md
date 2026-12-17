@@ -1,3 +1,9 @@
+---
+name: workspace-report-bug
+description: Turn one human-reported bug into a local bug Task ticket with the embedded diagnosis protocol and a Regression of link; never push or mutate an external issue unless explicitly asked.
+disable-model-invocation: true
+user-invocable: true
+---
 # Workspace report bug
 
 This is the `workspace-report-bug` skill. It turns one human-reported bug into
