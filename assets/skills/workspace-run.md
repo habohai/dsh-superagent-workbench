@@ -70,6 +70,23 @@ same one-shot human authorization.
    acceptance criterion, or permission boundary needs a new explicit
    `/workspace-run` from the human.
 
+   Verification has two layers. A Worker runs only the tests relevant to its
+   change plus build/typecheck and writes the actual commands and results in
+   its Report's Verification; the Host does not parse those commands. After
+   each successful integration the Host itself runs the plugin Config's
+   `verify.repos[<repo slot>]` command (its own timeout) in that repository's
+   requirement worktree — by default after every ticket, or once at closeout
+   after all integrations and before the overall review when Config sets
+   `verify.timing: closeout`. On failure or timeout the ticket becomes
+   `blocked`, the run stops with reason `verification-failed`, and the merged
+   commits and scene are preserved without automatic rollback; the failure
+   names the repository and command. Only an explicit ticket-body
+   `**Verify:** skip — <reason>` skips that ticket's post-integration
+   verification (an unexplained skip still runs). After the next explicit
+   `/workspace-run`, the Host re-runs only verification for such a blocked
+   ticket: no Worker is dispatched again. Report the failure and preserved
+   scene to the human instead of rolling anything back.
+
    The run needs two subagent levels: the orchestrator is a child Session at
    delegation depth 1 and it dispatches Workers at depth 2. The Host profile's
    `subagent.maxDepth` must therefore be at least 2 (DSH defaults to 1). The

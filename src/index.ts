@@ -488,6 +488,7 @@ export function apply(ctx: Context, config: Config): void {
     tasks: taskOperations,
     worktrees: worktreeOperations,
     git,
+    verify: effective.verify,
   })
   const externalIssueOperations = createExternalIssueOperations(ctx, {
     workspace: operations,
@@ -548,6 +549,7 @@ export function apply(ctx: Context, config: Config): void {
     activity: runActivity,
     heartbeatIntervalMs: effective.run.heartbeatIntervalMs,
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
+    verifyTiming: effective.verify.timing,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {

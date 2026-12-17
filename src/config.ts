@@ -1,5 +1,30 @@
 import z from '@deepseek-ai/schemastery'
 
+/** Allowed post-integration verification timings. */
+export const VERIFY_TIMINGS = ['each', 'closeout'] as const
+
+/** When the Host runs the configured full verification after integration. */
+export type VerificationTiming = (typeof VERIFY_TIMINGS)[number]
+
+/** One repository slot's verification command and timeout. */
+export interface VerificationRepoConfig {
+  /** Shell command run in the repository's requirement worktree. */
+  command: string
+  /** Per-command timeout in milliseconds. */
+  timeoutMs: number
+}
+
+/** Plugin-level post-integration verification settings, keyed by repo slot. */
+export interface VerificationConfig {
+  /** `each` runs after every integration; `closeout` runs once after all integrations. */
+  timing: VerificationTiming
+  /** Repository slot to verification command and timeout. */
+  repos: Record<string, VerificationRepoConfig>
+}
+
+/** Default per-command verification timeout in milliseconds. */
+export const DEFAULT_VERIFY_TIMEOUT_MS = 600_000
+
 /** Deployment-facing settings for the Superagent Workbench plugin. */
 export interface Config {
   /** Formal Worker scheduling. */
@@ -21,6 +46,8 @@ export interface Config {
     /** Milliseconds without a heartbeat after which a lease is stale and reclaimable. */
     heartbeatTimeoutMs: number
   }
+  /** Post-integration full verification from plugin Config, per repository slot. */
+  verify: VerificationConfig
 }
 
 /**
@@ -41,4 +68,11 @@ export const Config: z<Config> = z.object({
     heartbeatIntervalMs: z.natural().min(100).default(10_000),
     heartbeatTimeoutMs: z.natural().min(200).default(30_000),
   }).default({ heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 }),
+  verify: z.object({
+    timing: z.union([...VERIFY_TIMINGS]).default('each'),
+    repos: z.dict(z.object({
+      command: z.string().default(''),
+      timeoutMs: z.natural().min(1).default(DEFAULT_VERIFY_TIMEOUT_MS),
+    })).default({}),
+  }).default({ timing: 'each', repos: {} }),
 })

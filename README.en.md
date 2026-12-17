@@ -98,6 +98,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - Task Packet five-block validation: task contract, per-repo resources, human-confirmed facts only, permissions and tools, delivery contract; missing resources cause refusal, and scope is not expanded automatically.
 - Workers are spawned through the official subagent `spawn` as non-inherited, with cwd at the task root; tools/skills are restricted by the Task Packet, plugin orchestration tools are disabled for Workers, and `structured_output` is preserved.
 - Report validation: `done` must have verification evidence, non-`done` must state the reason/completed portion; a write Task's `done` Report must also list at least one commit SHA in the optional `commits` field; `done` is written back as `review`.
+- Verification has two layers: a Worker runs only the tests relevant to its change plus build/typecheck (not the unrelated full suite) and writes the actual commands and results under Report `verification`; the Host neither parses nor re-runs the Worker's commands. After integration the Host runs the full verification configured in plugin Config on the requirement worktree (see Integration and cleanup).
 - A Report may carry optional structured `needs`: `answer` (a human answer), `review` (human acceptance), or `blocked` (human handling). The Host validates them against the Report status (`done` → `review`, `needs-decision` → `answer`, `blocked`/`failed` → `blocked`) and the ticket execution state; conflicting combinations are rejected with a reason. Old tickets without needs fall back to execution-state derivation and are not backfilled.
 - `need-you` is a pure derived query (no table): `src/task-stage.ts` derives `person / working / idle / ended` from the execution state, latest Worker Report status, and `needs` in a fixed order. `pending` (waiting on dependencies) and `running` are never `person`; `done` is `ended`. The `superagent_task` action `need_you` read-only returns every `person`-stage ticket in the current Workspace (id, title, feature, what it waits for) without changing state.
 
@@ -111,6 +112,11 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
   - A write Task's `done` Report must carry at least one commit SHA in `commits`, and every SHA must exist in a task branch history inside its `baseline..taskBranch` range; a missing or unverifiable commit makes the done Report invalid (treated as failed) and it never enters a merge.
 - Uses a non-fast-forward local merge; on conflict, abort and preserve the scene, and set the Task to `blocked`; partial failure across repositories does not roll back already integrated repositories.
 - Post-merge fallback: the requirement branch must actually differ from the baseline; no change yields `verification-failed` and the Task is not marked done.
+- Post-integration verification gate (`verify` Config): with the default `verify.timing: each`, every successful integration immediately runs that repository's own `verify.repos[slot].command` (with its own `timeoutMs`) in the repository's requirement worktree. Pass → continue; failure / timeout / missing command / invalid config (empty command) / a requirement worktree that is not clean or whose HEAD changed after the run → the failure is attributed to that repository, the Ticket becomes `blocked`, the run stops, and the merged commits and scene are preserved with **no automatic rollback**.
+- The verification result (command, duration, pass/fail, and summary) is appended to the Ticket `## Executions` (`reference: verification:<task>`), naming the repository and the command that failed.
+- With `verify.timing: closeout`, verification does not run per Ticket: it runs once per repository after all integrations and before the overall review; a failure is attributed to the last Ticket integrated in that repository and blocks it.
+- When `verify` has no entry for a repository (or `verify.repos` is empty), verification does not run for it and behavior is unchanged. Only an explicit ticket-body `**Verify:** skip — <reason>` skips that Ticket's post-integration verification; an unexplained skip still runs. Read-only Tasks merge no requirement worktree and do not run post-integration verification.
+- After a verification-blocked Ticket, the next explicit `/workspace-run` (new authorization) re-runs only the verification without re-dispatching the Worker; a pass marks the Ticket `done` and cleans up its clean task worktree/branch. The verification run must leave the git scene unchanged; a dirty worktree is reported as a failure, not a pass.
 - After successful integration, clean up clean task worktrees/branches; dirty worktrees or states `blocked`/`needs-decision`/`failed` are always preserved.
 - A failed pre-merge gate preserves the task worktree, task branch, and scene, and leaves the ticket in `review`.
 - No push, no PR creation, no merge to trunk.
@@ -120,7 +126,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - The `workspace-run` skill (and its thin alias `workspace-implement-spec`) is human-invocable only; it must be started with an explicit `/workspace-run` or `/workspace-implement-spec` and handles one feature at a time.
 - Deterministic Host scheduling: find the ready frontier in ticket-number order, default concurrency 3, constrained by `worker.maxConcurrent` and DSH subagent capacity; at most one Worker per Task at a time.
 - After a non-`done` Report, automatically redispatch at most once, and only for **pre-authorized bounded repair** (adding confirmed Context fact references or re-ensuring the existing Task worktree); it cannot expand scope/acceptance/permissions/repositories/write boundaries; stop when no repair is available.
-- Stop conditions preserve the scene: `blocked`/`needs-decision`/`failed`, no ready frontier but still unfinished work, or new authorization is needed.
+- Stop conditions preserve the scene: `blocked`/`needs-decision`/`failed`, no ready frontier but still unfinished work, or new authorization is needed. A post-integration verification failure stops the run with `stopReason: verification-failed` (the ticket is blocked and merged results are preserved).
 - A human can stop at any time: `superagent_run` action `stop` (`mode: "soft" | "hard"`, omitted means the default soft stop) or the panel's stop block (both modes explicitly selectable, soft by default). The loop checks its stop signal before every round and before every wait, stops dispatching new Tasks, and releases the lease when it ends. Soft stop dispatches no new Task and lets running Workers finish; hard stop cancels running Worker activations through ancestor authority, moves running Tickets to `blocked`, preserves the worktree / task-branch commits / scene, and never records `failed`. Only the run owner or a Session on its creation-ancestor chain may stop it; an out-of-chain call returns `stop-not-authorized`. A stop never auto-resumes the run.
 - Each Task result appends an agent-inferred, pending Context record.
 - Run and recovery share a per-Workspace active lease persisted in the run state's `leases` (keyed by Workspace root): a lease is valid when its holder Session is still active **and** its heartbeat has not timed out. Recovery and overlapping starts are rejected while a run is live. A stale lease whose holder is gone (for example after a restart) or whose heartbeat exceeds `run.heartbeatTimeoutMs` can be reclaimed, and the result `warnings` state the reason (old holder, old heartbeat time, timeout value).
@@ -155,6 +161,19 @@ The plugin obeys the Host's depth and capacity policy and never raises it on its
 
 The plugin Config also exposes the run-lease heartbeat settings: `run.heartbeatIntervalMs` (default 10000, minimum 100) and `run.heartbeatTimeoutMs` (default 30000, minimum 200, and strictly greater than the interval). A live run writes the run-state and lease heartbeat on that interval; once the timeout passes the lease is stale and reclaimable with its stated reason.
 
+The plugin Config `verify` section maps post-integration full verification by repository slot:
+
+```yaml
+verify:
+  timing: each            # each (default, after every Ticket integration) | closeout (after all integrations, before the overall review)
+  repos:
+    repo-a:
+      command: mise exec -- pnpm check
+      timeoutMs: 600000   # default 600000
+```
+
+A slot without a `repos` entry is unconfigured and does not run. An empty `command` or non-positive `timeoutMs` yields a readable failure at verification time instead of a silent skip; `verify.timing` accepts only `each` / `closeout`, and an invalid value fails plugin load. Verification is mapped per repository slot: whichever repository integrated is the requirement worktree where its command runs, and a failure is attributed to that repository.
+
 ## Development
 
 The toolchain is pinned by `.mise.toml` at the repository root (Node 24.22.3, pnpm 12.6.0):
@@ -165,7 +184,7 @@ pnpm install
 pnpm check
 ```
 
-`pnpm check` includes type checking, Client build, unit/Client tests, and Host contract tests running in a real DSH runtime; the latter needs `DSH_NODE_EXECUTABLE` provided by the current DSH environment. This plugin does not need Python or uv.
+`pnpm check` includes type checking, Client build, unit/Client tests, and Host contract tests running in a real DSH runtime; the latter needs `DSH_NODE_EXECUTABLE` provided by the current DSH environment. This plugin does not need Python or uv. Verification has two layers: a Worker runs only tests relevant to its change plus build/typecheck, and after integration the Host runs the full command from `verify` Config (unconfigured means it does not run). `pnpm check` remains the maintainer's complete suite before submitting.
 
 `pnpm test` cleans `.test-build` before compiling tests, so stale compiled JS from deleted tests cannot run.
 

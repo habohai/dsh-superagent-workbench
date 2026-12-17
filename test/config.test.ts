@@ -6,6 +6,7 @@ const validate = Config as unknown as (value: unknown) => {
   worker: { maxConcurrent: number }
   git: { timeoutMs: number; concurrency: number }
   run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number }
+  verify: { timing: string; repos: Record<string, { command: string; timeoutMs: number }> }
 }
 
 describe('Config', () => {
@@ -14,6 +15,7 @@ describe('Config', () => {
       worker: { maxConcurrent: 3 },
       git: { timeoutMs: 120_000, concurrency: 4 },
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 },
+      verify: { timing: 'each', repos: {} },
     })
   })
 
@@ -26,6 +28,7 @@ describe('Config', () => {
       worker: { maxConcurrent: 64 },
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000 },
+      verify: { timing: 'each', repos: {} },
     })
   })
 
@@ -60,6 +63,42 @@ describe('Config', () => {
     assert.throws(
       () => validate({ run: { heartbeatTimeoutMs: 0 } }),
       /run\.heartbeatTimeoutMs/,
+    )
+  })
+
+  test('accepts a per-repository verification mapping and closeout timing', () => {
+    assert.deepEqual(validate({
+      verify: {
+        timing: 'closeout',
+        repos: {
+          'repo-a': { command: 'pnpm check', timeoutMs: 600_000 },
+          'repo-b': { command: 'pnpm test', timeoutMs: 60_000 },
+        },
+      },
+    }).verify, {
+      timing: 'closeout',
+      repos: {
+        'repo-a': { command: 'pnpm check', timeoutMs: 600_000 },
+        'repo-b': { command: 'pnpm test', timeoutMs: 60_000 },
+      },
+    })
+  })
+
+  test('fills the verification timeout and leaves unconfigured repositories absent', () => {
+    assert.deepEqual(validate({ verify: { repos: { 'repo-a': { command: 'pnpm check' } } } }).verify, {
+      timing: 'each',
+      repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 600_000 } },
+    })
+  })
+
+  test('rejects an invalid verification timing or timeout', () => {
+    assert.throws(
+      () => validate({ verify: { timing: 'sometimes' } }),
+      /verify\.timing/,
+    )
+    assert.throws(
+      () => validate({ verify: { repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 0 } } } }),
+      /verify\.repos/,
     )
   })
 })

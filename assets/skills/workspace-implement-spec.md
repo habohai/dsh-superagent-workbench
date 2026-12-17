@@ -42,7 +42,15 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    Task Packet inputs and calling `superagent_run`. All `workspace-run`
    boundaries apply unchanged: the Host schedules and integrates Workers, the
    plan must cover every dispatchable pending Task, and you never write
-   implementation or call `superagent_worker` directly.
+   implementation or call `superagent_worker` directly. The same two-layer
+   verification gate applies: Workers run only change-relevant tests plus
+   build/typecheck and record the actual commands and results; the Host runs
+   the plugin Config's configured full verification after integration by
+   default (or once at closeout when configured), blocks the ticket and stops
+   the run with the scene preserved on failure, and after the next explicit
+   authorization re-runs only verification without dispatching a Worker.
+   Only a ticket body with `**Verify:** skip — <reason>` opts out of that
+   ticket's post-integration verification.
 5. Share the authorization. A human invocation of either
    `/workspace-implement-spec` or `/workspace-run` authorizes the same one-shot
    `superagent_run` loop and is consumed once. Do not start another run without

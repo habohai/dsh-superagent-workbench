@@ -122,6 +122,7 @@
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。
 - Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用，`structured_output` 保留；Worker 不能写票或 Context。
 - Report：`done` 必须有非空验证证据；非 `done` 必须说明原因与已完成部分；写 Task 的 `done` Report 还必须在 `commits` 中列出至少一个 commit SHA，供集成校验；无效或缺失 Report 记为 failed，不伪造成功。
+- Worker 指引写在每个 Task Packet 的 Delivery contract 规则（全局生效）：Worker 只跑与本次改动相关的测试加 build/typecheck，不再要求全量；Report 的 `verification` 必须写实际执行的命令与结果。Host 不解析、也不重跑 Worker 的命令。
 - Worker `done` → 票进入 `review`，其余状态映射为对应执行状态；Report 追加在 `## Executions`，不覆盖票上其他内容。
 - Report 可选的结构化 `needs`（`answer` / `review` / `blocked`）写在对应 `### Execution N` 的 `- **Needs:**` 行（缺省不写）；Host 校验 `needs` 与 `reportStatus` 的映射（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）以及当前执行状态（只能处于 `running` 或映射后的状态；`done` 票不重开），冲突时拒绝写入并说明原因。老票没有 `needs` 时按执行状态推导，不回填。
 - `need-you` 没有第二份存储：`src/task-stage.ts` 的纯函数从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序（`done` → ended；`pending` / `running` 先行排除出 person；再 `answer` → `review` → `blocked`）推导 `person / working / idle / ended`。`superagent_task` 的 `need_you` action 只读遍历当前 Workspace 所有 feature，返回 `stage === 'person'` 的票（`id`、`title`、`feature`、`waitsFor`，以及 `execution`）且不改变任何状态。同一个查询也经只读 HTTP route 的 `need-you` action 和 `superagent-workspace` 会话命令的 `need-you` action 暴露给工作台页签，结果同为 `{ workspace, tasks }`；这些读取入口没有写路径。
@@ -137,6 +138,12 @@
 - 采用非 fast-forward 的 merge 提交合入需求 Worktree 当前分支；不使用 rebase/cherry-pick/强制覆盖/切换分支。
 - 冲突时中止 merge 并保持需求 Worktree clean；多仓库按 repo 集成，任一步失败就停止并报告已集成/未集成仓库，已集成仓库不回滚，任务转 `blocked`。
 - 合并后兜底：比较 `<baseline>..<requirement HEAD>` 的变更；完全无变化时返回稳定状态 `verification-failed`，不写 done，任务不转 `done`。
+- 集成后验证闸门：插件 Config `verify.repos[<slot>] = { command, timeoutMs }` 按仓库槽位映射。默认 `verify.timing: each`，每张票集成成功后立即对每个集成仓库的需求 worktree 运行该槽位的命令；未配置该槽位则不运行（等价旧行为）。空命令/非正 `timeoutMs` 是非法配置，给出可读失败而不是静默跳过。
+- 验证命令以 shell 在需求 worktree 中运行并设硬超时（杀整个进程组）；结束后重新检查 `git status --porcelain --untracked-files=normal` 必须为空、HEAD 不变，否则即使退出码为 0 也算失败（脏路径或 HEAD 变化写进失败摘要）。失败 / 超时 / 命令不存在 / 非法配置：票 `blocked`、run `stopReason: verification-failed`，已合并提交与任务现场保留，**不自动回滚**。
+- 验证结果（command、durationMs、exitCode、通过/失败与摘要）写入票 `## Executions` 的新条目，`reference: verification:<task>`；`integrate` 返回的 `verification.repos[]` 与 run 的 `stopMessage` 可按仓库读取失败原因。
+- `verify.timing: closeout`：逐票集成只做合并与 done，不逐票验证；所有集成完成后、整体 review 前，run 循环按仓库各运行一次配置命令；失败则把该仓库最后集成的票从 `done` 转 `blocked` 并停止。
+- 票面显式 `**Verify:** skip — <理由>` 才跳过该票的集成后验证（理由须写在同一行；缺理由仍照跑），跳过也写入执行记录。只读 Task 不合并需求 worktree，不触发集成后验证。
+- 验证失败 blocked 后，下一次显式 `/workspace-run`（新 grant）先只重跑验证：从 Worker Session log 恢复 Task Packet，不重派 Worker、不再 merge。通过则 `blocked -> done` 并清理任务 worktree/分支；仍失败则继续 blocked 并停止。`TaskOperations.setVerificationState` 是验证闸门专用的 `blocked -> done` / `done -> blocked` 转换，不开放为模型工具动作。
 - 成功集成并验证后任务转 `done`，清理干净的任务工作树/分支；有未提交内容或清理失败则保留现场。
 - `blocked` / `needs-decision` / `failed` 不做自动清理；不做每题独立 code review；不 git push、不创建 PR、不合并主干。
 
@@ -146,7 +153,7 @@
 - 主会话提交计划后由 Host 确定性调度：按票号顺序找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个活动 Worker。
 - 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树 → 生成并校验 Task Packet → 启动 Worker → 收 Report → 主控验收/集成 → 更新票和 Context record → 下一个。
 - 非 `done` Report 后最多自动重派一次，且只在主控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
-- 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复。
+- 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复；集成后验证失败也会停止（`stopReason: verification-failed`）。
 - 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 git push、不合并主干。
 - run 与 recovery 共享 per-Workspace 活动租约，持久记录在 run state 的 `leases[<workspace root>]`（`{ id, kind: run | recovery, holder, acquiredAt, heartbeatAt, heartbeatCount }`，沿用同一串行读改写 + 临时文件 rename）：租约有效 = 持有者 Session 在 `ctx.agents` 中仍活跃 **且** `heartbeatAt` 未超过 `run.heartbeatTimeoutMs`。live run 期间 recovery 与重叠 start 被拒绝；持有者已不在（重启/会话释放）或心跳超时的旧租约可被回收，`warnings` 写明原因（旧 holder / 旧心跳时间 / 超时值 / holder 是否 live）。进程内 Map 仍做同实例互斥，但不再单独决定租约有效性。
 
@@ -244,6 +251,19 @@
 插件遵守 Host 的深度与容量策略，不会自行提高。深度不足时 `superagent_run action delegate` 返回稳定、可读的 `subagent-depth-insufficient`（含当前 `subagent.maxDepth` 值与至少 2 的要求），并落一条 `launch-failed` 的 need-you 行；不签发 grant、不启动任何子会话。Worker 若还要派生辅助 subagent 同样需要这个 ≥ 2 的设置。
 
 `worker.maxConcurrent`（默认 3，正整数）、`git.timeoutMs`（默认 120000，最低 5000）、`git.concurrency`（默认 4，上限 32）、`run.heartbeatIntervalMs`（默认 10000，最低 100）、`run.heartbeatTimeoutMs`（默认 30000，最低 200，必须大于心跳间隔）由插件 Config 校验，非法配置在加载时失败。500 token brief、10 分钟提问等待、最多一次自动重规划是固定约束，不暴露为配置。
+
+集成后验证来自插件 Config 的 `verify`：`timing` 为 `each`（默认）或 `closeout`（非法值在加载时失败），`repos` 按仓库槽位映射 `{ command, timeoutMs }`（`timeoutMs` 默认 600000）。例如：
+
+```yaml
+verify:
+  timing: each
+  repos:
+    repo-a:
+      command: mise exec -- pnpm check
+      timeoutMs: 600000
+```
+
+未配置的槽位不运行；显式配置但 `command` 为空或 `timeoutMs` 非正数会在验证时报可读错误。`verify` 不从 Task Packet 的自由文本 `testEnvironment` 推断。
 
 ## 已知限制
 
