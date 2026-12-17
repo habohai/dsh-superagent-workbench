@@ -284,10 +284,18 @@ function scriptedWorker(behaviors = {}) {
     const gates = behavior.gates ?? []
     if (gates[attempt - 1] !== undefined) await gates[attempt - 1]
     const reports = behavior.reports ?? [report()]
-    const value = reports[Math.min(attempt - 1, reports.length - 1)] ?? report()
+    let value = reports[Math.min(attempt - 1, reports.length - 1)] ?? report()
     if (value.status === 'done' && behavior.commit !== false) {
       if (typeof behavior.commit === 'function') await behavior.commit(info, attempt)
       else await commitWorkerWorktrees(info, info.taskId)
+      if (value.commits === undefined) {
+        value = {
+          ...value,
+          commits: info.worktrees.map(worktree => (
+            runGit(['rev-parse', 'HEAD'], worktree).trim()
+          )),
+        }
+      }
     }
     behavior.onEnd?.({ ...info, attempt })
     yield* emitStructured(value)

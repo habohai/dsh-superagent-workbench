@@ -37,6 +37,7 @@ export const TASK_PACKET_REPORT_FIELDS = [
   'verification',
   'unresolved',
   'continuation',
+  'commits',
 ] as const
 
 /** Reserved model-facing tool through which the Worker submits its Report. */
@@ -326,8 +327,9 @@ const REPORT_RULES = [
   'Submit exactly one Report through structured_output before finishing.',
   'status must be one of done, blocked, needs-decision, failed.',
   'A done Report must include non-empty verification evidence.',
+  'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
-  'List artifacts per repository, verification evidence, unresolved questions or risks, and continuation information.',
+  'List artifacts per repository, commits for write Tasks, verification evidence, unresolved questions or risks, and continuation information.',
   'If a required resource, fact, or instruction is missing, do not expand scope or context; report it as blocked or needs-decision.',
 ] as const
 

@@ -120,15 +120,20 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 - Task Packet five-block validation: task contract, per-repo resources, human-confirmed facts only, permissions and tools, delivery contract; no persistent file is created—the Worker Session log is the actual input record.
 - Workers are spawned through the official subagent `spawn` as non-inherited, with cwd at the task root (Workspace root for read-only Tasks); the initial input contains only the Task Packet.
 - Worker tools/skills are determined by the Task Packet and restricted through the official `tools.restrict`/`guard`; plugin task/context/initialization/orchestration tools are disabled for Workers, `structured_output` is preserved; Workers cannot write tickets or Context.
-- Report: `done` must have non-empty verification evidence; non-`done` must state the reason and completed portion; an invalid or missing Report is marked failed, without faking success.
+- Report: `done` must have non-empty verification evidence; non-`done` must state the reason and completed portion; a write Task's `done` Report must also list at least one commit SHA in `commits` for integration verification; an invalid or missing Report is marked failed, without faking success.
 - Worker `done` → the ticket enters `review`; other states map to the corresponding execution state; the Report is appended under `## Executions` without overwriting other ticket content.
 
 ### Integration and cleanup
 
 - Integrates only Tasks whose execution state is `review`, whose latest Worker Report is `done`, and that have verification evidence.
 - Pre-merge checks: the requirement worktree is clean, the task branch/worktree still exists and belongs to that Task, and all changed paths remain within the scope allocated by the Task Packet; any failed check blocks the merge.
+- Hard pre-merge gates (all skipped for read-only Tasks; a failure preserves the task worktree, task branch, and scene and leaves the ticket in `review`):
+  - Run `git rev-list --count <baseline>..<taskBranch>` per repository; a count of 0 is refused with the stable code `no-new-commits`, naming the repository, branch, and baseline. Commit count is authoritative rather than a non-empty diff.
+  - Check the task worktree's `git status --porcelain --untracked-files=normal`; a non-empty result is refused with the stable code `dirty-task-worktree`, listing the first few dirty paths, before any merge runs so no merge commit is created.
+  - A write Task's `done` Report must carry at least one `commits` SHA; every SHA must exist in a task branch history and fall inside that repository's `baseline..taskBranch` range. A missing or unverifiable commit makes the done Report invalid (treated as failed), names what is missing, and never enters a merge.
 - Uses a non-fast-forward merge commit to merge into the current branch of the requirement worktree; no rebase/cherry-pick/force overwrite/branch switching.
 - On conflict, abort the merge and keep the requirement worktree clean; multiple repositories are integrated per repo; on any failed step, stop and report integrated/unintegrated repositories; already integrated repositories are not rolled back, and the Task becomes `blocked`.
+- Post-merge fallback: compare `<baseline>..<requirement HEAD>`; no change at all yields the stable state `verification-failed`, nothing is marked done, and the Task never becomes `done`.
 - After successful integration and verification, the Task becomes `done` and clean task worktrees/branches are cleaned up; if there are uncommitted changes or cleanup fails, the scene is preserved.
 - `blocked` / `needs-decision` / `failed` are not automatically cleaned up; no per-ticket independent code review; no push, no PR creation, no merge to trunk.
 

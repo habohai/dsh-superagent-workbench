@@ -293,22 +293,32 @@ export type {
   TaskIntegrationResult,
 } from './task-integration-operations.js'
 export {
+  checkTaskRepoGates,
   isPathInScope,
   mergeTaskBranch,
   outOfScopePaths,
   preflightTaskRepoMerge,
+  requirementChangeSinceBaseline,
   taskBranchMergeState,
+  verifyReportCommits,
 } from './task-integration.js'
 export type {
+  RequirementChangeCheck,
   TaskBranchMergeState,
   TaskBranchMergeStateResult,
+  TaskRepoGateCheck,
+  TaskRepoGateInput,
   TaskRepoMergeResult,
   TaskRepoPreflight,
   TaskRepoPreflightInput,
+  TaskReportCommitCheck,
+  TaskReportCommitCheckInput,
+  TaskReportCommitRepo,
 } from './task-integration.js'
 export { WORKER_TOOL_NAME } from './worker-tools.js'
 export {
   WORKER_REPORT_FIELDS,
+  WORKER_REPORT_OPTIONAL_FIELDS,
   validateWorkerReport,
 } from './worker-report.js'
 export type { WorkerReport } from './worker-report.js'

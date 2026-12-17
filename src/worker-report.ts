@@ -21,6 +21,14 @@ export const WORKER_REPORT_FIELDS = [
   'continuation',
 ] as const
 
+/**
+ * Optional Report field carrying the commit SHA(s) a write Task produced.
+ * Integration requires it for a `done` Report and verifies every SHA against
+ * the task branch history; it is optional at the transport level because a
+ * read-only Task has no commit.
+ */
+export const WORKER_REPORT_OPTIONAL_FIELDS = ['commits'] as const
+
 /** Validated structured Report returned by a Worker. */
 export interface WorkerReport {
   status: ReportStatus
@@ -28,6 +36,8 @@ export interface WorkerReport {
   verification: string[]
   unresolved: string[]
   continuation: string
+  /** Commit SHA(s) produced by a write Task; required for integration of a done Report. */
+  commits?: string[]
 }
 
 /** Raw object-rooted JSON Schema requested from the official subagent runtime. */
@@ -57,6 +67,11 @@ export const WORKER_REPORT_JSON_SCHEMA: ObjectJsonSchema = {
     continuation: {
       type: 'string',
       description: 'Continuation information; a non-done Report must state the reason and what was completed.',
+    },
+    commits: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Commit SHA(s) produced by this Task; a done Report for a write Task must list at least one, and every SHA must be on the task branch after the baseline.',
     },
   },
   required: [...WORKER_REPORT_FIELDS],
@@ -99,7 +114,7 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
   if (!isRecord(value)) {
     return { ok: false, reason: 'the structured Report must be an object.' }
   }
-  const allowed = new Set<string>(WORKER_REPORT_FIELDS)
+  const allowed = new Set<string>([...WORKER_REPORT_FIELDS, ...WORKER_REPORT_OPTIONAL_FIELDS])
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       return { ok: false, reason: `Report has unexpected field ${JSON.stringify(key)}.` }
@@ -118,6 +133,12 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
   if (!verification.ok) return verification
   const unresolved = normalizeList('unresolved', value.unresolved)
   if (!unresolved.ok) return unresolved
+  let commits: string[] | undefined
+  if (value.commits !== undefined) {
+    const normalized = normalizeList('commits', value.commits)
+    if (!normalized.ok) return normalized
+    commits = normalized.items
+  }
   if (typeof value.continuation !== 'string') {
     return { ok: false, reason: 'Report continuation must be a string.' }
   }
@@ -142,6 +163,7 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
       verification: verification.items,
       unresolved: unresolved.items,
       continuation,
+      ...(commits === undefined ? {} : { commits }),
     },
   }
 }
