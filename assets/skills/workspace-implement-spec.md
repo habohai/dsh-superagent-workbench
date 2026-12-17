@@ -59,7 +59,8 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    lease, integration, or review path, and does not authorize the model or a
    Worker to start a run.
 6. Report the returned result to the human and close out exactly as
-   `workspace-run` describes, including `superagent_review` after every Task
-   is done and integrated. The final PR/merge remains with the human; no
-   external issue tracker, Gitee API, Gitee work item, or PR is created by this
-   skill.
+   `workspace-run` describes, including the `superagent_review` closeout after
+   every Task is done and integrated: the orchestrator performs the feature's
+   overall review, and the main Session is no longer required to. The final
+   PR/merge remains with the human; no external issue tracker, Gitee API, Gitee
+   work item, or PR is created by this skill.

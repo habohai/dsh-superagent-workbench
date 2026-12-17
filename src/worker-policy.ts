@@ -225,7 +225,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     let policy = reviewer ?? pendingRoots.get(agentId)
     if (orchestrator) {
       // The run orchestrator is a role, never a Worker: its whitelist is the
-      // scheduling tools plus read-only tools, with no skill and no
+      // scheduling/review tools plus read-only tools, with no skill and no
       // definition authority. Membership is by exact Session id, so Workers
       // and auxiliary reviewers keep their stricter policy.
       policy = {
@@ -282,10 +282,10 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     if (agent === undefined || agent.session.header.origin !== 'subagent') return undefined
     if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
     if (orchestratorScopes.has(String(agent.id))) {
-      // Role-aware whitelist: the orchestrator may use the scheduling tool
-      // families and read-only tools, but every definition-authority tool or
-      // action is refused with an explicit error. Workers never reach this
-      // branch, so they still cannot call any plugin tool.
+      // Role-aware whitelist: the orchestrator may use the scheduling and
+      // review tool families and read-only tools, but every definition-
+      // authority tool or action is refused with an explicit error. Workers
+      // never reach this branch, so they still cannot call any plugin tool.
       return orchestratorToolDenial(String(agent.id), exec.name, exec.arguments)
     }
     const reviewer = reviewerAgents.has(String(agent.id))
