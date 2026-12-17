@@ -13,6 +13,7 @@ import type { InitOperations } from './init-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
+import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
 
 /** Slash command name used by the panel's Client module. */
@@ -30,6 +31,7 @@ type WorkspaceAction =
   | 'init-claim'
   | 'init-select'
   | 'need-you'
+  | 'controller-session'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -43,6 +45,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-claim',
   'init-select',
   'need-you',
+  'controller-session',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -109,7 +112,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('requirementSource must be a string of at most 2000 characters.')
     }
   }
-  if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you') {
+  if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
+    || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || takeover !== undefined
       || range !== undefined || requirementSource !== undefined) {
       throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, or requirementSource.`)
@@ -152,6 +156,7 @@ async function executeRequest(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  controller: PortfolioControllerOperations,
   agent: Agent,
   request: WorkspaceCommandRequest,
   signal: AbortSignal,
@@ -213,6 +218,8 @@ async function executeRequest(
       })
     case 'need-you':
       return await taskOperations.needYou({ agent, signal })
+    case 'controller-session':
+      return await controller.ensure({ agent, signal })
   }
 }
 
@@ -222,12 +229,14 @@ async function executeRequest(
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param controller - shared Portfolio Controller operations for the panel entry.
  */
 export function registerWorkspaceCommand(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  controller: PortfolioControllerOperations,
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
@@ -236,7 +245,15 @@ export function registerWorkspaceCommand(
     handler: async (invocation): Promise<CommandResult> => {
       try {
         const request = parseWorkspaceCommandInput(invocation.rawInput)
-        const value = await executeRequest(operations, initOperations, taskOperations, invocation.agent, request, invocation.signal)
+        const value = await executeRequest(
+          operations,
+          initOperations,
+          taskOperations,
+          controller,
+          invocation.agent,
+          request,
+          invocation.signal,
+        )
         return { kind: 'success', text: JSON.stringify(value) }
       } catch (error) {
         return {

@@ -62,6 +62,14 @@ import {
   orchestratorScopes,
   withOrchestratorWorkspaceBinding,
 } from './orchestrator.js'
+import {
+  PortfolioControllerStore,
+  createPortfolioControllerOperations,
+  portfolioControllerScopes,
+  refreshPortfolioControllerScopes,
+  withPortfolioControllerWorkspaceBinding,
+} from './portfolio-controller.js'
+import { registerPortfolioControllerTools } from './portfolio-controller-tools.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -472,15 +480,21 @@ export function apply(ctx: Context, config: Config): void {
 
   const store = new WorkspaceStore()
   const baseOperations = createWorkspaceOperations(ctx, store)
+  // The Portfolio Controller is a normal Session that is never bound to a
+  // Workspace: its reads and delegation name the explicit Workspace root.
+  const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(baseOperations)
   // A live run orchestrator is a subagent-origin Session, never a bound main
   // Session; its Workspace check resolves through the grant root registered
   // at delegation time. Every other Agent keeps the normal main binding.
-  const operations = withOrchestratorWorkspaceBinding(baseOperations)
+  const operations = withOrchestratorWorkspaceBinding(controllerAwareOperations)
+  portfolioControllerScopes.clear()
+  void refreshPortfolioControllerScopes().catch((error: unknown) => {
+    ctx.logger.warn('superagent: reading the Portfolio Controller identity failed: %o', error)
+  })
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
   const taskOperations = createTaskOperations(ctx, operations)
-  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations)
   registerWorkspaceReadRoute(ctx, operations, initOperations, taskOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
@@ -572,6 +586,14 @@ export function apply(ctx: Context, config: Config): void {
     verifyTiming: effective.verify.timing,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
+  const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    runs: workspaceRunOperations,
+    store: new PortfolioControllerStore(),
+  })
+  registerPortfolioControllerTools(ctx, portfolioControllerOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,

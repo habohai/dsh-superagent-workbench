@@ -38,6 +38,7 @@
 - Worker（subagent-origin Session）永远不能成为主会话；Agent 工具不能替人接管，只能提示用户到面板操作。
 - 新插件创建的 Workspace 标记为可自动初始化；导入/发现的既有 Workspace 标记为既有，不自动提示。
 - 独立右侧栏页签：创建、导入、进入、释放 Workspace，展示初始化状态并提供重新初始化入口；面板只调用 Host 操作，不读文件系统。
+- 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action 确保并打开插件数据里唯一的常驻总控会话（不用人新建）；Client 通过 `readControllerSession` 校验返回的 `sessionId` 后用 `uiWorkspace.openSession` 跳转，导航不可用时显示不可点击提示。
 - 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并渲染当前 Workspace 的 person 阶段票；每行有票号、标题、等待类型（`review` / `blocked` / `failed` / `needs-decision`，`blocked` 与 `failed` 共享 `waitsFor: blocked`，由 `execution` 区分）、等待文案和打开绑定主会话的入口（`uiWorkspace.openSession`）。无待办时只渲染一行安静空态、不显示计数徽标；Client 没有导航能力时渲染不可点击提示而非死按钮。区块文案全部来自 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（zh/en；其他语言回退英文）；Host 命令错误保留原始英文 message，en 显示原文、zh 显示中文说明。
 - 工具/参数 description、skill description 和命令 description 在插件加载时读取 DSH settings 的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
@@ -183,6 +184,15 @@
 - 编排者深度：主控（depth 0）→ 编排者（depth 1）→ Worker（depth 2），因此 `subagent.maxDepth` 必须 ≥ 2。`delegate` 在签发 grant 前检查 `ctx.subagents.resolveMaxDepth()`，不足时落 `launch-failed` need-you 行并抛 `subagent-depth-insufficient`（带当前值与至少 2 的可读提示）；`start` 前再以实际 `delegationDepthOf(agent)` 校验一次。不静默失败，也不擅自提高 Host 设置。
 - need-you 追加派生「编排者失败」行：`orchestrator-failures.json` 保存每 Workspace feature 最近一条 `{ workspace, feature, kind: launch-failed | run-start-failed | model-error, message, grantId?, orchestrator?, at }`。`task-operations.needYou` 把每条失败经 `orchestratorFailureNeedYouRow` 变成 `id = orchestrator-failure:<feature>` 的合成 `TaskView`（`stage: person`、`waitsFor: blocked`、`execution: failed`、标题含原因与 “Re-authorize or retry”），随现有 `need-you` 工具输出返回，不写票文件。派发失败（含 depth 不足）、`start` 抛错（先于 run 启动）与模型报错（`stopReason` 非 `completed`，含诊断）都会写行；编排者 `completed` 却没有启动 run 也记 `run-start-failed`；编排者未启动 run 就终止时，其 `issued` grant 会被撤销（reason `orchestrator-failed`），以便人类新的显式 `/workspace-run` 能重新授权；成功的 `delegate` 或成功的 `start` 清除旧行。
 
+### 总控会话与跨 Workspace 调度
+
+- **唯一入口**：`portfolio-controller.json` 固定一个 `{ sessionId, name: "portfolio-controller", createdAt, updatedAt, promptedAt? }`；`PortfolioControllerStore` 串行读改写 + 临时文件 rename。`PortfolioControllerOperations.ensure` 在该文件为空时用 `ctx.sessionController.create({ sessionId, cwd: 插件 data 目录 })` 创建普通（非 subagent）会话并记下；已有记录直接复用。首次创建后通过 `sessionController.prompt` 注入一次 `Superagent Portfolio Controller` 简报（`promptedAt` 落盘，重复 ensure 不会重发）。总控的 cwd 是插件 data 目录，不是任何 Workspace root；`workspaces.json` 的 `mainSessionId` 从不指向它。`portfolioControllerScopes` 记录唯一的精确 Session id（重启后从 `portfolio-controller.json` 恢复）。
+- **面板入口**：`superagent-workspace` 命令新增只接受无额外字段的 `controller-session` action（Client 侧也是 `controller-session` 写命令记录，自定义命令行显示「已打开总控会话」），返回 `{ sessionId, name, created, prompted, workspaceBound: false, message }`；它不是只读路由 action，仍走会话命令。
+- **只读与调度工具**：`superagent_portfolio` 只在总控白名单中，action：`workspaces`（列出 Workspace）、`need_you`（跨 Workspace 聚合 person 阶段票，可带 `workspace` 过滤；按 Workspace 调 `TaskOperations.needYou`，逐 Workspace 失败进入 `warnings`）、`status`（跨 Workspace 读 run 状态，可带 `workspace` / `feature` 过滤；逐 feature 调 `WorkspaceRunOperations.status`）、`delegate`（见下）。每个跨 Workspace 调用都显式带 `workspace` root；总控调用 `requireBoundMain` 时必须提供 `workspace`，否则抛 `not-main-session`，不回落 cwd。`withPortfolioControllerWorkspaceBinding` 仅对总控 Session id 生效，用 `realpath` 规范化后查插件自己的 `workspaces.json` 记录（未知 root 抛 `workspace-not-found`）。`TaskOperations` 的输入新增可选 `workspace`，派发给 `requireBoundMain`；普通主控若带 `workspace` 必须等于它当前绑定的 root。
+- **delegate**：`WorkspaceRunOperations.delegate` 新增可选 `workspace`。总控路径用显式 root（不读 cwd）并跳过 `/workspace-run` invocation 消费；Host 以 `issueRunGrant({ workspace: root, feature, authorizedBy: 总控 Session, orchestrator, now })` 签发 grant（`authorizedBy` = 总控、`workspace` = root、`feature`），再派生绑定它的编排者。`superagent_portfolio delegate` 在调用前只读校验：feature 名合法、`.scratch/<feature>/spec.md` 存在、`readiness.ready` 非空（无 spec 或无 ready 票以 `invalid-request` 拒绝）；缺 `workspace` 或 `feature` 同样拒绝。总控不消耗、也不产生显式的 `/workspace-run` invocation。
+- **编排者启动校验**：`orchestratorGrantRoot` 仍要求 grant 的 `workspace` 是已注册的 Superagent Workspace 且布局 `valid`；`authorizedBy` 除了仍接受该 Workspace 的 `mainSessionId`（原主控路径），也接受 `isPortfolioControllerSession(grant.authorizedBy)`（`portfolio-controller.json` 记录的当前总控；不读 live scope，重启后仍可校验）。其余 grant 类错误（missing/expired/revoked/mismatch）和 `workspace-changed` 路径不变，失败发生在租约/run state/派发之前。
+- **白名单与 Worker 策略**：`worker-policy` 对精确的 `portfolioControllerScopes` Session id 应用角色白名单：只允许 `read` / `glob` / `grep` 与 `superagent_portfolio`；其它任何工具（含 `superagent_task`、`superagent_context`、`superagent_context_brief`、`superagent_task_packet`、`superagent_worker`、`superagent_run`、`superagent_review`、`superagent_recover`、`superagent_init`、`superagent_workspace`、`skill`、`bash` 等）被 `tools.guard` 拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`，`superagent_portfolio` 的非 `workspaces` / `need_you` / `status` / `delegate` action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。总控不是 subagent，Worker / 辅助审阅者对任何 `superagent_*` 的拒绝分支不变；编排者与普通主控不在总控白名单内。`superagent_portfolio` 也通过 `guardToolFromWorkers` 对 Worker 隐藏并拒绝直接调用。
+
 ### 恢复
 
 `superagent_recover` 处理 Host 重启或插件重载：
@@ -216,6 +226,7 @@
 | `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
 | `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
 | `superagent_run` | 启动、委派（`delegate`）、签发 grant（`issue`）、停止（`stop`，柔和/硬）或查询一次确定性的 `/workspace-run` 循环 |
+| `superagent_portfolio` | 仅常驻总控会话可用的跨 Workspace 调度：`workspaces`、`need_you`、`status`、`delegate`（带显式 `workspace` root 与 `(workspace, feature)`） |
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
 | `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
@@ -226,11 +237,11 @@
 | `workspace-to-tickets` skill | 先给方案再写本地 `.scratch` Task 票；仅人可调用 |
 | `workspace-report-bug` skill | 把人类报告的 bug 写成带 `Kind: bug` / `Regression of` 的本地 fix Task 票；人显式要求时用 `import_issue_preview` / `import_issue_apply` 只读预览并在人确认后导入外部 issue 或记录 wontfix，或用 `push_issue` 推送并回写 `External`；仅人可调用 |
 
-所有工具带 `superagent_` 前缀，主会话可用；绑定 grant 的编排者子 Agent 会话只拿到白名单工具（`superagent_run`/`superagent_task`/`superagent_task_packet`/`superagent_worker`/`superagent_review` 与只读），可做调度动作和该 feature 整体 review 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary`，其余定义权动作被显式拒绝。Worker 被显式拒绝或从工具列表中移除。
+所有工具带 `superagent_` 前缀，主会话可用；唯一的总控会话只拿到 `superagent_portfolio` 与只读工具（`read`/`glob`/`grep`），不绑定 Workspace；绑定 grant 的编排者子 Agent 会话只拿到白名单工具（`superagent_run`/`superagent_task`/`superagent_task_packet`/`superagent_worker`/`superagent_review` 与只读），可做调度动作和该 feature 整体 review 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary`，其余定义权动作被显式拒绝。Worker 被显式拒绝或从工具列表中移除。
 
 ## 数据与状态
 
-- 插件自有状态在 `$DSH_HOME/data/dsh-superagent-workbench/`（Workspace 绑定与初始化状态、run 状态 `runs.json`、run grant `run-grants.json`、编排者失败行 `orchestrator-failures.json`、review 状态、串行集成队列 `integration-queue.json`），用串行化 + 临时文件 rename 原子写入。
+- 插件自有状态在 `$DSH_HOME/data/dsh-superagent-workbench/`（Workspace 绑定与初始化状态、run 状态 `runs.json`、run grant `run-grants.json`、编排者失败行 `orchestrator-failures.json`、review 状态、串行集成队列 `integration-queue.json`、总控身份 `portfolio-controller.json`），用串行化 + 临时文件 rename 原子写入。
 - Workspace 内的文档、票、`docs/notes/context.md` 是共同事实；插件状态与文件冲突时报告，以文件为准。
 - 不读取、不迁移旧插件状态；两个插件可以同时安装，互不协调所有权。
 
@@ -240,6 +251,7 @@
 - Worker 继承主控的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
 - Worker 工具/skill 由 Task Packet 限制；`structured_output` 必须保留；Worker 不能写票或 Context。
 - 编排者权限是角色白名单（run/task/task_packet/worker/review + 只读）：可用 `superagent_review` 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary` 做该 feature 的整体 review；不能建票、改验收、写 Context 权威、关闭外部 issue 或改权限边界；越权调用有稳定错误码；编排者的 Workspace 校验走 grant 的根路径而不是它自己的绑定。
+- 总控权限是更窄的角色白名单（`superagent_portfolio` + 只读）：可跨 Workspace 读 `need_you` / run 状态，并以显式 `workspace` root 为 `(workspace, feature)` delegate；不能建票、改验收/权限边界、写 Context 权威，越权调用返回 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED` / `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`；它不绑定任何 Workspace，显式 root 查插件自己的 Workspace 记录，不读 cwd。
 - 集成前按实际变更路径校验 Task Packet 分配范围；范围外提交不得集成。
 - 所有代码外部动作（PR、git push、主干合并、发布）都不由插件执行；唯一的外部 issue 写入是上文人显式触发的 bug 票推送；导入只 GET 读取外部 issue，绝不改标签/评论/指派/状态。
 

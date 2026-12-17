@@ -93,8 +93,10 @@ export interface WorkspaceOperations {
   /**
    * Require the acting Session to be the bound main Session of the Workspace
    * whose root is its current working directory. Workers are always rejected.
+   * A controller-style caller may name the explicit `workspace` root; a normal
+   * main Session may repeat its own bound root but never another Workspace's.
    */
-  requireBoundMain(input: { agent: Agent; signal?: AbortSignal }): Promise<WorkspaceResult>
+  requireBoundMain(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<WorkspaceResult>
   /**
    * Observe successful Workspace binding changes (create and enter) after the
    * binding is durable. The returned function removes the listener.
@@ -383,6 +385,24 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore): 
           `not-main-session: Workspace ${root} is bound to main Session ${record.mainSessionId ?? 'none'}, not ${sessionId}.`,
           { mainSessionId: record.mainSessionId },
         )
+      }
+      if (typeof input.workspace === 'string' && input.workspace.trim() !== '') {
+        let requested
+        try {
+          requested = await realpath(input.workspace.trim())
+        } catch {
+          throw new WorkspaceOperationError(
+            'workspace-not-found',
+            `workspace-not-found: The explicitly named Workspace does not exist: ${input.workspace.trim()}`,
+          )
+        }
+        if (requested !== root) {
+          throw new WorkspaceOperationError(
+            'not-main-session',
+            `not-main-session: The explicitly named Workspace ${requested} is not the bound Workspace of this Session (${root}).`,
+            { workspace: requested, boundWorkspace: root },
+          )
+        }
       }
       return { workspace: summarize(ctx, record) }
     },
