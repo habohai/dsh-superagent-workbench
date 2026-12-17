@@ -1,3 +1,9 @@
+---
+name: workspace-to-spec
+description: Synthesize one feature's .scratch/<feature>/spec.md from the current conversation, Workspace documents, and existing grill decisions without interviewing again.
+disable-model-invocation: true
+user-invocable: true
+---
 # Workspace to spec
 
 This is the `workspace-to-spec` skill. It turns material that already exists

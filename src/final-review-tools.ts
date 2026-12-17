@@ -70,6 +70,58 @@ const CLOSEOUT_SCHEMA = {
     preservedWorktrees: { type: 'array', required: true, items: { type: 'string' } },
     preservedBranches: { type: 'array', required: true, items: { type: 'string' } },
     nextActions: { type: 'array', required: true, items: { type: 'string' } },
+    unrepairedBugs: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          title: { type: 'string', required: true },
+          regressionOf: { type: 'string' },
+        },
+      },
+    },
+    closeableExternalIssues: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          task: { type: 'string', required: true },
+          platform: { type: 'string', required: true },
+          ownerRepo: { type: 'string', required: true },
+          number: { type: 'string', required: true },
+          url: { type: 'string', required: true },
+        },
+      },
+    },
+  },
+} as const
+
+const CLOSE_ISSUE_SELECTION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    task: { type: 'string', required: true },
+    platform: { type: 'string', enum: ['gitee', 'github', 'gitlab'], required: true },
+    ownerRepo: { type: 'string', required: true },
+    number: { type: 'string', required: true },
+  },
+} as const
+
+const CLOSE_OUTCOME_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    task: { type: 'string', required: true },
+    issue: { type: 'string', required: true },
+    url: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    reason: { type: 'string' },
+    writtenBack: { type: 'boolean', required: true },
   },
 } as const
 
@@ -92,6 +144,15 @@ const REVIEW_RESULT_SCHEMA = {
     createdTaskIds: { type: 'array', items: { type: 'string' } },
     outcome: { type: 'string' },
     reviewerSessionId: { type: 'string' },
+    authorized: { type: 'boolean' },
+    externalClose: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        outcomes: { type: 'array', required: true, items: CLOSE_OUTCOME_SCHEMA },
+        message: { type: 'string', required: true },
+      },
+    },
   },
 } as const
 
@@ -103,18 +164,19 @@ const REVIEW_RESULT_SCHEMA = {
 export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOperations): void {
   registerHostTool(ctx, defineTool({
     name: FINAL_REVIEW_TOOL_NAME,
-    description: 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated. '
-      + 'Use action status for the all-done gate, review state, and the human-readable closeout summary (completed Tasks, unresolved items, preserved worktrees/branches, next actions). '
+    description: 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated, and close external issues only after explicit human authorization. '
+      + 'Use action status for the all-done gate, review state, and the human-readable closeout summary (completed Tasks, unresolved items, unrepaired bug tickets with their Regression of target, external issues attached to locally fixed bug tickets that are closeable, preserved worktrees/branches, next actions). '
       + 'Use action record to record a review the main controller performed itself with verdict pass or findings and findings text; findings can create new Task tickets from findingTasks and never fake a pass. '
       + 'Use action auxiliary to dispatch the official read-only auxiliary reviewer: it has no Task ticket, is not a formal Worker, is restricted to read-only tools plus structured_output, and cannot write tickets or Context records. '
+      + 'Use action close_issues only after the human explicitly selects issues or approves the closeable batch: it closes those external Gitee/GitHub/GitLab issues, writes the close result or failure reason back onto the local ticket, and never closes an issue twice. Without that explicit authorization nothing external changes. '
       + 'The review is recorded at most once per completed Task set; a new Task reopens it and never lets the feature be reported all-done. '
       + 'Only the bound main Session may call this tool. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.',
     parameters: {
       action: {
         type: 'string',
-        enum: ['status', 'record', 'auxiliary'],
+        enum: ['status', 'record', 'auxiliary', 'close_issues'],
         required: true,
-        description: 'Read the gate/closeout, record a main-controller review, or dispatch a read-only auxiliary reviewer.',
+        description: 'Read the gate/closeout, record a main-controller review, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.',
       },
       feature: {
         type: 'string',
@@ -158,6 +220,15 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
       focus: {
         type: 'string',
         description: 'Auxiliary: optional review focus passed to the read-only reviewer.',
+      },
+      closeIssues: {
+        type: 'array',
+        items: CLOSE_ISSUE_SELECTION_SCHEMA,
+        description: 'Close_issues: the exact external issues the human selected from the closeout; only these are closed.',
+      },
+      closeAllCloseable: {
+        type: 'boolean',
+        description: 'Close_issues: set true only after the human explicitly approves closing the whole closeable batch listed in the closeout; issues on unfinished bug tickets are still never closed.',
       },
     },
     isConcurrencySafe: () => false,
@@ -206,6 +277,16 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
           ...(args.reviewer === undefined ? {} : { reviewer: args.reviewer }),
           ...(args.pr === undefined ? {} : { pr: args.pr }),
           ...(args.focus === undefined ? {} : { focus: args.focus }),
+          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        })
+        return { action, ...result }
+      }
+      if (action === 'close_issues') {
+        const result = await operations.closeIssues({
+          agent,
+          feature,
+          ...(args.closeIssues === undefined ? {} : { issues: args.closeIssues }),
+          ...(args.closeAllCloseable === undefined ? {} : { closeAllCloseable: args.closeAllCloseable }),
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
         return { action, ...result }

@@ -56,4 +56,5 @@ test('package metadata, locales, icon, detail and skill assets are shippable', (
   assert.ok(existsSync(new URL('assets/skills/workspace-to-spec.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-to-tickets.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-implement-spec.md', root)))
+  assert.ok(existsSync(new URL('assets/skills/workspace-report-bug.md', root)))
 })

@@ -246,6 +246,12 @@ function createHarness(
       }
       return commandSuccess({ workspace })
     }
+    if (request.action === 'need-you') {
+      const workspace = find(undefined, agentId)
+      return commandSuccess(workspace === undefined
+        ? { workspace: '', tasks: [] }
+        : { workspace: workspace.root, tasks: [] })
+    }
     return commandError(`Unsupported Workspace action ${request.action}`)
   }
   const parsedRequests = () => requests.map(
@@ -454,6 +460,10 @@ test('auto-open and panel reads use the read route and keep init-claim/init-sele
   const fetch = createFetch(async (url) => {
     const action = url.searchParams.get('action')
     const sessionId = url.searchParams.get('sessionId')
+    if (action === 'need-you') {
+      assert.equal(sessionId, 'session-1')
+      return jsonResponse({ workspace: workspace.root, tasks: [] })
+    }
     assert.equal(action, 'overview')
     assert.equal(sessionId, 'session-1')
     return jsonResponse({
@@ -463,8 +473,8 @@ test('auto-open and panel reads use the read route and keep init-claim/init-sele
   }, calls)
   const mod = loadClient({ fetch })
   const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
-    assert.equal(calls.length, 1, 'auto-open and panel share one read request')
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(calls.length, 2, 'auto-open and panel share one overview read plus one need-you read')
     const url = new URL(calls[0]!.url)
     assert.equal(url.pathname, READ_PATH)
     assert.equal(url.searchParams.get('action'), 'overview')
@@ -482,8 +492,11 @@ test('auto-open and panel reads use the read route and keep init-claim/init-sele
       ['init-claim', 'init-select'],
       'init-select remains a session command',
     )
-    assert.equal(calls.length, 2, 'the post-write refresh uses the read route, not a command')
-    assert.ok(calls.every(call => new URL(call.url).searchParams.get('action') === 'overview'))
+    assert.equal(calls.length, 4, 'the post-write refresh uses the read route for overview and need-you')
+    assert.deepEqual(
+      calls.map(call => new URL(call.url).searchParams.get('action')),
+      ['overview', 'need-you', 'overview', 'need-you'],
+    )
   })
   assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the automatic-open check found the prompt')
 })
@@ -509,17 +522,25 @@ test('the read transport accepts HTTP(S) and the DSH Desktop origin and keeps ot
     const calls: FetchCall[] = []
     const fetch = createFetch(async (url) => {
       const sessionId = url.searchParams.get('sessionId') ?? ''
+      if (url.searchParams.get('action') === 'need-you') {
+        return jsonResponse({ workspace: workspace.root, tasks: [] })
+      }
       assert.equal(url.searchParams.get('action'), 'overview', origin)
       return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
     }, calls)
     const mod = loadClient({ origin, fetch })
     await renderPanel(mod, harness, {}, async (container) => {
       assert.ok((container.textContent ?? '').includes(`Accepted ${origin}`), `${origin}: panel rendered`)
-      assert.equal(calls.length, 1, `${origin}: overview uses the read route`)
+      assert.equal(calls.length, 2, `${origin}: overview and need-you use the read route`)
       assert.equal(
         calls[0]!.url,
         `${origin}${READ_PATH}?sessionId=session-1&action=overview`,
         `${origin}: same-origin route URL`,
+      )
+      assert.equal(
+        calls[1]!.url,
+        `${origin}${READ_PATH}?sessionId=session-1&action=need-you`,
+        `${origin}: same-origin need-you route URL`,
       )
       assert.equal(harness.parsedRequests().length, 0, `${origin}: no read-only command`)
     })
@@ -546,14 +567,22 @@ test('the read transport accepts HTTP(S) and the DSH Desktop origin and keeps ot
     await renderPanel(mod, harness, {}, async (container) => {
       assert.ok((container.textContent ?? '').includes(`Rejected ${origin}`), `${origin}: panel rendered`)
       assert.equal(calls.length, 0, `${origin}: no read route request`)
+      const commands = () => harness.parsedRequests()
+        .map(request => request.action)
+        .filter(action => action !== 'need-you')
       assert.deepEqual(
-        harness.parsedRequests().map(request => request.action),
+        commands(),
         ['overview'],
         `${origin}: overview falls back to the command`,
       )
+      assert.equal(
+        harness.parsedRequests().filter(request => request.action === 'need-you').length,
+        1,
+        `${origin}: need-you also falls back to the command`,
+      )
       await click(buttonByLabel(container, `Reinitialize Rejected ${origin}`))
       assert.deepEqual(
-        harness.parsedRequests().map(request => request.action),
+        commands(),
         ['overview', 'init-status'],
         `${origin}: init-status falls back to the command`,
       )
@@ -570,14 +599,18 @@ test('Desktop dsh-app auto-open and panel reads use the protocol bridge and keep
     const sessionId = url.searchParams.get('sessionId')
     assert.equal(url.protocol, 'dsh-app:')
     assert.equal(url.hostname, 'app')
+    if (action === 'need-you') {
+      assert.equal(sessionId, 'session-1')
+      return jsonResponse({ workspace: workspace.root, tasks: [] })
+    }
     assert.equal(action, 'overview')
     assert.equal(sessionId, 'session-1')
     return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId ?? '') })
   }, calls)
   const mod = loadClient({ origin: 'dsh-app://app', fetch })
   const client = await renderPanel(mod, harness, { mountedSession: 'session-1' }, async (container) => {
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4, 'the prompt form opens')
-    assert.equal(calls.length, 1, 'auto-open and panel share one protocol bridge read')
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4, 'the prompt form opens')
+    assert.equal(calls.length, 2, 'auto-open and panel share one overview read plus one need-you read')
     const url = new URL(calls[0]!.url)
     assert.equal(url.pathname, READ_PATH)
     assert.equal(url.searchParams.get('action'), 'overview')
@@ -595,7 +628,11 @@ test('Desktop dsh-app auto-open and panel reads use the protocol bridge and keep
       ['init-claim', 'init-select'],
       'init-select remains a session command',
     )
-    assert.equal(calls.length, 2, 'the post-write refresh uses the protocol bridge, not a command')
+    assert.equal(calls.length, 4, 'the post-write refresh uses the protocol bridge for overview and need-you')
+    assert.deepEqual(
+      calls.map(call => new URL(call.url).searchParams.get('action')),
+      ['overview', 'need-you', 'overview', 'need-you'],
+    )
     assert.ok(calls.every(call => call.url.startsWith('dsh-app://app/superagent-workbench/api/read?')))
   })
   assert.deepEqual(client.opened, ['dsh-superagent-workbench'], 'the automatic-open check found the prompt')
@@ -625,20 +662,23 @@ test('Desktop dsh-app panel init-status reads use the protocol bridge without a 
     if (action === 'init-status') {
       return jsonResponse(harness.statusResult(sessionId, url.searchParams.get('path') ?? undefined))
     }
+    if (action === 'need-you') {
+      return jsonResponse({ workspace: workspace.root, tasks: [] })
+    }
     return jsonResponse({ error: { code: 'invalid-request', message: 'unexpected action' } }, 400)
   }, calls)
   const mod = loadClient({ origin: 'dsh-app://app', fetch })
   await renderPanel(mod, harness, {}, async (container) => {
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(new URL(calls[0]!.url).searchParams.get('action'), 'overview')
     await click(buttonByLabel(container, 'Reinitialize Desktop Status'))
-    assert.equal(calls.length, 2, 'manual init opens with one protocol bridge init-status read')
-    const statusUrl = new URL(calls[1]!.url)
+    assert.equal(calls.length, 4, 'manual init adds one protocol bridge init-status read and one need-you refresh')
+    const statusUrl = new URL(calls[2]!.url)
     assert.equal(statusUrl.pathname, READ_PATH)
     assert.equal(statusUrl.searchParams.get('action'), 'init-status')
     assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
     assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4)
   })
 })
 
@@ -657,20 +697,23 @@ test('panel init-status reads use the read route when only that status is refres
     if (action === 'init-status') {
       return jsonResponse(harness.statusResult(sessionId, url.searchParams.get('path') ?? undefined))
     }
+    if (action === 'need-you') {
+      return jsonResponse({ workspace: workspace.root, tasks: [] })
+    }
     return jsonResponse({ error: { code: 'invalid-request', message: 'unexpected action' } }, 400)
   }, calls)
   const mod = loadClient({ fetch })
   await renderPanel(mod, harness, {}, async (container) => {
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(new URL(calls[0]!.url).searchParams.get('action'), 'overview')
     await click(buttonByLabel(container, 'Reinitialize Status Workbench'))
-    assert.equal(calls.length, 2, 'manual init opens with one remote init-status read')
-    const statusUrl = new URL(calls[1]!.url)
+    assert.equal(calls.length, 4, 'manual init adds one remote init-status read and one need-you refresh')
+    const statusUrl = new URL(calls[2]!.url)
     assert.equal(statusUrl.pathname, READ_PATH)
     assert.equal(statusUrl.searchParams.get('action'), 'init-status')
     assert.equal(statusUrl.searchParams.get('path'), '/w/remote')
     assert.equal(harness.parsedRequests().length, 0, 'no read-only command is sent')
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 4)
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 4)
   })
 })
 
@@ -703,14 +746,16 @@ test('a missing or unreachable read route falls back to the existing session com
     const mod = loadClient({ fetch })
     await renderPanel(mod, harness, {}, async (container) => {
       assert.match(container.textContent ?? '', /Fallback Workbench/, scenario.name)
+      const actions = () => harness.parsedRequests().map(request => request.action)
       assert.deepEqual(
-        harness.parsedRequests().map(request => request.action),
+        actions().filter(action => action !== 'need-you'),
         ['overview'],
         `${scenario.name}: overview falls back to the command`,
       )
+      assert.ok(actions().includes('need-you'), `${scenario.name}: need-you falls back to the command`)
       await click(buttonByLabel(container, 'Reinitialize Fallback Workbench'))
       assert.deepEqual(
-        harness.parsedRequests().map(request => request.action),
+        actions().filter(action => action !== 'need-you'),
         ['overview', 'init-status'],
         `${scenario.name}: init-status falls back to the command`,
       )
@@ -755,7 +800,9 @@ test('write actions stay on the session command while the read route is availabl
   const harness = createHarness([], {})
   const calls: FetchCall[] = []
   const fetch = createFetch(async (url) => {
-    assert.equal(url.searchParams.get('action'), 'overview')
+    const action = url.searchParams.get('action')
+    if (action === 'need-you') return jsonResponse({ workspace: '/w/created', tasks: [] })
+    assert.equal(action, 'overview')
     const sessionId = url.searchParams.get('sessionId') ?? ''
     return jsonResponse({ workspaces: harness.list(), init: harness.statusResult(sessionId) })
   }, calls)
@@ -772,8 +819,15 @@ test('write actions stay on the session command while the read route is availabl
     )
     await click(buttonByText(container, 'Create'))
     assert.deepEqual(harness.parsedRequests().map(request => request.action), ['create'])
-    assert.equal(calls.length, 2, 'only the post-write overview refresh uses the read route')
+    assert.equal(calls.length, 3, 'the post-write overview refresh and need-you read use the read route')
     assert.match(container.textContent ?? '', /Created Through Command/)
-    assert.ok(calls.every(call => new URL(call.url).searchParams.get('action') === 'overview'))
+    assert.equal(
+      calls.filter(call => new URL(call.url).searchParams.get('action') === 'overview').length,
+      2,
+    )
+    assert.equal(
+      calls.filter(call => new URL(call.url).searchParams.get('action') === 'need-you').length,
+      1,
+    )
   })
 })

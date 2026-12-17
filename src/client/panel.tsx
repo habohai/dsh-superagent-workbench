@@ -10,8 +10,15 @@ import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
-import { WorkspaceClientError, readInitClaim, readInitSelect, readInitStatus } from './api.js'
-import type { WorkspaceRequest, WorkspaceSummary } from './api.js'
+import {
+  WorkspaceClientError,
+  needYouKind,
+  readInitClaim,
+  readInitSelect,
+  readInitStatus,
+  readNeedYou,
+} from './api.js'
+import type { NeedYouResult, WorkspaceRequest, WorkspaceRunStopRequest, WorkspaceSummary } from './api.js'
 import { fallbackTranslator } from './messages.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { Translator } from './types.js'
@@ -19,8 +26,11 @@ import type { Translator } from './types.js'
 export interface WorkspacePanelProps {
   sessionId?: string
   run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>
+  stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
   overview: WorkspaceOverviewStore
   t?: Translator
+  /** Optional Workspace navigation; when absent the need-you rows show a hint. */
+  openSession?: (sessionId: string) => void
 }
 
 const labelPrimary = 'var(--dsw-alias-label-primary)'
@@ -70,7 +80,14 @@ function errorOf(error: unknown): PanelError {
  * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
  */
-export function WorkspacePanel({ sessionId, run, overview, t: providedT }: WorkspacePanelProps): ReactNode {
+export function WorkspacePanel({
+  sessionId,
+  run,
+  stopRun,
+  overview,
+  t: providedT,
+  openSession,
+}: WorkspacePanelProps): ReactNode {
   const t = providedT ?? fallbackTranslator
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -80,9 +97,14 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
   const [title, setTitle] = useState('')
   const [initTarget, setInitTarget] = useState<string | undefined>()
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
+  const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
+  const [needYouError, setNeedYouError] = useState<PanelError | undefined>()
   const [formOpen, setFormOpen] = useState(false)
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
+  const [stopMode, setStopMode] = useState<'soft' | 'hard'>('soft')
+  const [stopBusy, setStopBusy] = useState(false)
+  const [stopNotice, setStopNotice] = useState<string | undefined>()
 
   const resetForm = useCallback(() => {
     setSelectedRange(undefined)
@@ -109,6 +131,18 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
       setWorkspaces(value.workspaces)
       setError(undefined)
       const active = value.workspaces.find(workspace => workspace.mainSessionId === sessionId)
+      if (active === undefined) {
+        setNeedYou(undefined)
+        setNeedYouError(undefined)
+      } else {
+        try {
+          setNeedYou(readNeedYou(await run(sessionId, { action: 'need-you' })))
+          setNeedYouError(undefined)
+        } catch (caught) {
+          setNeedYou(undefined)
+          setNeedYouError(errorOf(caught))
+        }
+      }
       const target = initTarget !== undefined && value.workspaces.some(workspace => workspace.root === initTarget)
         ? initTarget
         : active?.root
@@ -183,6 +217,25 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
       path: target,
       ...(displayTitle === '' ? {} : { title: displayTitle }),
     })
+  }
+
+  const stopActiveRun = async (): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || stopRun === undefined) return
+    setStopBusy(true)
+    setStopNotice(undefined)
+    setError(undefined)
+    try {
+      const value = await stopRun(sessionId, { action: 'stop', mode: stopMode })
+      const message = value !== null && typeof value === 'object'
+        && typeof (value as { message?: unknown }).message === 'string'
+        ? (value as { message: string }).message
+        : t('run.stopRequested')
+      setStopNotice(message)
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      setStopBusy(false)
+    }
   }
 
   const enter = (workspace: WorkspaceSummary, takeover: boolean): void => {
@@ -271,6 +324,139 @@ export function WorkspacePanel({ sessionId, run, overview, t: providedT }: Works
       <div style={{ color: labelSecondary, marginBottom: 12 }}>
         {t('panel.subtitle')}
       </div>
+
+      {needYouError !== undefined
+        ? (
+          <div role="alert" data-need-you-error style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
+            {'key' in needYouError ? t(needYouError.key, needYouError.params) : needYouError.text}
+          </div>
+        )
+        : needYou === undefined
+          ? null
+          : needYou.tasks.length === 0
+            ? (
+              <div data-need-you data-need-you-empty style={{ color: labelSecondary, marginBottom: 12 }}>
+                {t('needYou.empty')}
+              </div>
+            )
+            : (
+              <section
+                data-need-you
+                style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                  <span style={{ fontWeight: 600 }}>{t('needYou.title')}</span>
+                  <span
+                    data-need-you-count
+                    style={{ minWidth: 18, padding: '0 5px', textAlign: 'center', fontSize: 11, lineHeight: '16px', color: labelSecondary, background: 'var(--dsw-alias-bg-layer-3)', borderRadius: 8 }}
+                  >
+                    {needYou.tasks.length}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {needYou.tasks.map((task) => {
+                    const kind = needYouKind(task)
+                    const mainSessionId = workspaces.find(
+                      workspace => workspace.root === needYou.workspace,
+                    )?.mainSessionId
+                    return (
+                      <div
+                        key={`${task.feature}/${task.id}`}
+                        data-need-you-row
+                        data-need-you-kind={kind}
+                        data-need-you-waits-for={task.waitsFor}
+                        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                      >
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                          <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                            {task.id}
+                          </span>
+                          <span style={{ fontWeight: 500 }}>{task.title}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
+                          <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
+                          <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
+                          {openSession !== undefined && mainSessionId !== undefined
+                            ? (
+                              <button
+                                type="button"
+                                aria-label={t('needYou.aria.open', { title: task.title })}
+                                onClick={() => openSession(mainSessionId)}
+                                style={quietButton}
+                              >
+                                {t('needYou.action.open')}
+                              </button>
+                            )
+                            : (
+                              <span data-need-you-navigation-unavailable>
+                                {t('needYou.navigationUnavailable')}
+                              </span>
+                            )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
+
+      {sessionId === undefined || sessionId === '' || stopRun === undefined
+        ? null
+        : (
+          <div
+            data-run-stop
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('run.stopTitle')}</div>
+            <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('run.stopHint')}</div>
+            <fieldset style={{ border: 'none', padding: 0, margin: '0 0 8px' }}>
+              <legend style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                {t('run.stopModeLegend')}
+              </legend>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start', marginBottom: 4 }}>
+                <input
+                  type="radio"
+                  name="superagent-run-stop-mode"
+                  value="soft"
+                  checked={stopMode === 'soft'}
+                  aria-label={t('run.stopSoft')}
+                  onChange={() => setStopMode('soft')}
+                />
+                <span>{t('run.stopSoft')}</span>
+              </label>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+                <input
+                  type="radio"
+                  name="superagent-run-stop-mode"
+                  value="hard"
+                  checked={stopMode === 'hard'}
+                  aria-label={t('run.stopHard')}
+                  onChange={() => setStopMode('hard')}
+                />
+                <span>{t('run.stopHard')}</span>
+              </label>
+            </fieldset>
+            <button
+              type="button"
+              aria-label={t('aria.stopRun')}
+              disabled={stopBusy}
+              onClick={() => { void stopActiveRun() }}
+              style={{ ...secondaryButton, color: danger }}
+            >
+              {stopBusy ? t('run.stopping') : t('run.stopButton')}
+            </button>
+            {stopNotice === undefined
+              ? null
+              : (
+                <div
+                  data-run-stop-notice
+                  style={{ color: labelSecondary, fontSize: 12, marginTop: 6, overflowWrap: 'anywhere' }}
+                >
+                  {stopNotice}
+                </div>
+              )}
+          </div>
+        )}
 
       {sessionId === undefined || sessionId === ''
         ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>

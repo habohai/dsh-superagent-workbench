@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { readSkillBody } from './skill-asset.js'
 
 const root = new URL('../../', import.meta.url)
 
@@ -8,7 +9,7 @@ function read(path: string): string {
   return readFileSync(new URL(path, root), 'utf8')
 }
 
-const skill = read('assets/skills/workspace-grill-with-docs.md')
+const skill = readSkillBody('assets/skills/workspace-grill-with-docs.md')
 
 test('workspace-grill-with-docs asks every human question through one native DSH card per call', () => {
   assert.match(skill, /Every question to the human in this skill — feature selection, feature naming,\nand each grilling question — goes through the installed DSH native\n`ask_user_question` tool/)

@@ -3,11 +3,12 @@
  *
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
- * `overview` and `init-status`, resolves the live Agent from the request's
- * current Session id, and calls the same Workspace/Init operations the panel
- * session command uses. It never creates an Agent, mutates Workspace state, or
- * exposes a write action. When WebServer is absent the plugin still loads and
- * the Client keeps its session-command fallback.
+ * read-only `overview`, `init-status`, and `need-you` reads, resolves the live
+ * Agent from the request's current Session id, and calls the same
+ * Workspace/Init/Task operations the panel session command uses. It never
+ * creates an Agent, mutates Workspace state, or exposes a write action. When
+ * WebServer is absent the plugin still loads and the Client keeps its
+ * session-command fallback.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -21,6 +22,7 @@ import type { WorkspacePanelReadQuery } from './panel-read-contract.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { TaskOperations } from './task-operations.js'
 
 /** Minimal WebServer face used here; the installed package remains the authority. */
 interface WorkspaceReadWebServer {
@@ -84,6 +86,9 @@ function parseQuery(url: URL): WorkspacePanelReadQuery {
   if (action === 'overview' && path !== null) {
     throw invalidRequest('The overview read accepts no path.')
   }
+  if (action === 'need-you' && path !== null) {
+    throw invalidRequest('The need-you read accepts no path.')
+  }
   return {
     sessionId,
     action,
@@ -95,6 +100,7 @@ async function executeRead(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
+  taskOperations: TaskOperations,
   query: WorkspacePanelReadQuery,
   signal: AbortSignal,
 ): Promise<unknown> {
@@ -111,6 +117,9 @@ async function executeRead(
       initOperations.status({ agent, signal }),
     ])
     return { workspaces: listing.workspaces, init }
+  }
+  if (query.action === 'need-you') {
+    return await taskOperations.needYou({ agent, signal })
   }
   return await initOperations.status({
     agent,
@@ -140,6 +149,7 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
  * @param ctx - Host context carrying the live Agent registry.
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
+ * @param taskOperations - shared Task operations for the read-only need-you query.
  * @param request - admitted Fetch request from WebServer.
  * @returns JSON success or a stable typed error envelope.
  */
@@ -147,11 +157,12 @@ export async function handleWorkspaceReadRequest(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
+  taskOperations: TaskOperations,
   request: Request,
 ): Promise<Response> {
   try {
     const query = parseQuery(new URL(request.url))
-    const value = await executeRead(ctx, operations, initOperations, query, request.signal)
+    const value = await executeRead(ctx, operations, initOperations, taskOperations, query, request.signal)
     return successResponse(value)
   } catch (error) {
     if (error instanceof WorkspaceOperationError) {
@@ -170,11 +181,13 @@ export async function handleWorkspaceReadRequest(
  * @param ctx - Host plugin context.
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
+ * @param taskOperations - shared Task operations for the read-only need-you query.
  */
 export function registerWorkspaceReadRoute(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
+  taskOperations: TaskOperations,
 ): void {
   if (typeof ctx.inject !== 'function') return
   // A child fiber waits for the optional service; a base-only Host leaves it
@@ -185,7 +198,7 @@ export function registerWorkspaceReadRoute(
     const route = {
       kind: 'prefix' as const,
       path: WORKSPACE_PANEL_READ_PATH,
-      resource: (request: Request) => handleWorkspaceReadRequest(ctx, operations, initOperations, request),
+      resource: (request: Request) => handleWorkspaceReadRequest(ctx, operations, initOperations, taskOperations, request),
     }
     if (typeof scope.effect === 'function') {
       scope.effect(() => webServer.register(route), 'superagent-workbench: read-only panel route')

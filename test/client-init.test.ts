@@ -180,6 +180,12 @@ function createInitHarness(
       return commandSuccess({ workspaces, init: statusResult(agentId) })
     }
     if (request.action === 'init-status') return commandSuccess(statusResult(agentId, request.path))
+    if (request.action === 'need-you') {
+      const workspace = find(undefined, agentId)
+      return commandSuccess(workspace === undefined
+        ? { workspace: '', tasks: [] }
+        : { workspace: workspace.root, tasks: [] })
+    }
     if (request.action === 'init-claim') {
       const workspace = find(request.path, agentId)
       if (workspace === undefined) return commandSuccess({ found: false, claimed: false })
@@ -325,7 +331,7 @@ function radioByLabel(container: HTMLElement, label: string): HTMLInputElement {
 }
 
 function radios(container: HTMLElement): HTMLInputElement[] {
-  return Array.from(container.querySelectorAll('input[type="radio"]'))
+  return Array.from(container.querySelectorAll('form input[type="radio"]'))
 }
 
 function createClientContext(harness: ReturnType<typeof createInitHarness>, options: { mountedSession?: string } = {}) {
@@ -438,7 +444,7 @@ async function withPanel(
     }
     for (const action of harness.parsedRequests().map(request => request.action)) {
       assert.ok(
-        ['list', 'overview', 'init-status', 'init-claim', 'init-select'].includes(action),
+        ['list', 'overview', 'init-status', 'init-claim', 'init-select', 'need-you'].includes(action),
         `unexpected Client action ${action}`,
       )
     }
@@ -510,7 +516,7 @@ test('the panel shows the fixed init form with no default range, conditional sou
     assert.match(container.textContent ?? '', /Requirement source: https:\/\/example\.invalid\/req/)
     assert.match(container.textContent ?? '', /Selected at: 2026-12-15T12:00:00\.000Z/)
     assert.ok(buttonByLabel(container, 'Reinitialize New Workbench'))
-    assert.equal(container.querySelectorAll('input[type="radio"]').length, 0, 'form closed after selection')
+    assert.equal(container.querySelectorAll('form input[type="radio"]').length, 0, 'form closed after selection')
 
     await click(buttonByLabel(container, 'Reinitialize New Workbench'))
     const reopened = radios(container)

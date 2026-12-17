@@ -1,3 +1,9 @@
+---
+name: workspace-implement-spec
+description: Thin alias of workspace-run that starts the same Superagent Task graph through superagent_run after the human explicitly invokes /workspace-implement-spec.
+disable-model-invocation: true
+user-invocable: true
+---
 # Workspace implement spec
 
 This is the `workspace-implement-spec` skill, a thin alias of `workspace-run`.

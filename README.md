@@ -24,9 +24,10 @@
 - 识别并校验现有 Workbench 布局，只读导入，或创建最小布局并注册为 DSH 项目。
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
+- 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
-- 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
-- 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。其他命令继续使用 DSH 通用命令卡片；命令协议、记录内容和只读路由均未改变。
+- 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
+- 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/待你处理/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。其他命令继续使用 DSH 通用命令卡片；命令协议、记录内容和只读路由均未改变。
 - 工具/参数 description、skill description 和命令 description 在插件加载时按 DSH 已保存的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 
 ### 初始化（`workspace-init` skill）
@@ -61,9 +62,25 @@
 三个命令由插件自带、仅人类可调用（`modelInvocable: false`），覆盖 spec → tickets → 派活的完整闭环；不需要安装外部 Matt Pocock skills，也不注册它的短名。全局 `grilling` / `domain-modeling` 仍可选复用。
 
 - `workspace-to-spec`：读取当前对话、工作区文档、已有 grill 结论和既有 spec/tickets，把缺失的 spec 章节补齐（Problem Statement / Solution / User Stories / Implementation Decisions / Testing Decisions / Out of Scope / Further Notes）；不重新访谈、不追加需求问题。保留已有「决策 / 非目标」「对既有文档的影响」「未决问题」，不覆盖已确认决定；无法从现有材料得出的写 `待补`/未决，不编造，不自动修改 PRD/design，不写问答过程或 `grill.md`；结束时给出 spec 路径和下一步 `workspace-to-tickets`。
-- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）。只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
+- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）。该命令本身只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
 - `workspace-implement-spec`：现有 `workspace-run` 的薄别名，不是第二套编排/状态。Host 把人类显式调用 `workspace-implement-spec`（skill invocation 或用户消息首行命令）和 `/workspace-run` 都认作同一套一次消费的 run 授权；两者共享 `superagent_run`、状态、租约、集成与 review，`/workspace-run` 仍然可用。
 - 未决问题：spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 和 `workspace-implement-spec` 先列出未决项及其影响范围，由人明确确认后才继续（可拒绝或先回去 `workspace-grill-with-docs`），不是硬闸门，也不宣称达成共识。
+
+### Bug 反馈（`workspace-report-bug` skill）
+
+已完成 Task 之后发现 bug 时，由人显式输入 `/workspace-report-bug` 建一张本地 fix Task 票；模型和 Worker 都不能自建。新票进入 `.scratch/<feature>/issues/`，并让该 feature 的整体 review 按现有机制重新打开。默认只建本地票；只有人再明确要求推送时，才会把一个 bug 票推到外部 issue。
+
+- 票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。原 Task 必须存在且 `execution` 为 `done`，否则拒绝并说明原因；追溯不到时可显式写「无」，但必须同时记录发现来源（谁、何时、何处）。
+- 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。
+- 建票前先列相近票：同 feature 且 `Regression of` 指向同一原 Task 的票优先，其次按标题与现象文本相似度；只提示由人决定新建或追加，不阻断建票。
+- 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
+- fix Task 的 Task Packet 自动带同一份诊断协议与回归验证要求；其 done Report 必须含 `reproduction:`（复现证据）和 `post-fix:`（修复后结果）两条 verification，否则不能进入 `done`：集成会拒绝并说明缺哪一条，同时保留 task worktree、task branch 与票面现场。普通 Task 的 Packet 与完成路径不变。
+- 单一事实源仍是这张本地 Task 票：不额外写 `docs/bugs/`。建票绝不自动推送；人显式触发 `superagent_task` 的 `push_issue` 时，Host 才从目标仓库 git remote 识别 Gitee（优先）/GitHub/GitLab 与 `owner/repo`（SSH 与 HTTPS 形态），创建或更新 issue，并把 `**External:** <platform>:<owner>/<repo>#<number> <url>` 回写票头。同一 `platform + owner/repo + number` 重复推送只更新已记录的 issue，不产生重复；不同仓库可有多条 `External`。
+- 推送凭据按 DSH 凭据存储/环境层（如 `GITEE_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`GITLAB_TOKEN`、`GLAB_TOKEN`）解析，最后回退到本机已登录的 `gitee` / `gh` / `glab` CLI；token 不写入仓库、票或日志。缺少凭据或 issue 写权限时明确报出缺哪一项，不报假成功。推送只写票头 `External` 字段与 issue 标题/正文，不关闭或改外部 issue 状态，也不调用 Gitee/GitHub/GitLab 工作项。
+- 导入（外部 → 本地）：人给出 Gitee（优先）/GitHub/GitLab 的 issue URL 或 `<owner>/<repo>#<number>`，先调用 `superagent_task` 的 `import_issue_preview` 只读拉取标题、正文与作者（默认只取首帖，显式 `includeComments: true` 才取评论），复用与推送相同的凭据解析与 HTTP 传输，并返回内容绑定的 `approvalToken`；已导入的 issue 只报告、不重复拉取或建票，且不写任何文件。主控读相关代码后必须给出 `yes` / `no` / `needs-more-info` 预判、理由和具体代码/文档位置，不能只复述 issue。
+- 导入写入门槛：只有人显式确认后，才用 `import_issue_apply` 的 `confirmed: true` 与 preview 的 `approvalToken` 写入：`yes` 建带 `**Kind:** bug` 与 `**External:**` 的本地票；`no` 在 `.scratch/<feature>/wontfix/` 记录带理由与代码位置的 wontfix 决定；`needs-more-info` 不写。同一 `platform + owner/repo + number` 不重复建票或记录；导入只读外部 issue，不改标签、评论、指派或状态，也不调用工作项。
+- 原 `done` Task 状态不变，最终由人确认修好并关闭 bug。`superagent_review` 的收尾摘要整体列出该 feature 仍未修复的 bug 票（票号 + 标题 + `Regression of` 原 Task，不逐个提醒），并列出挂在本地已修复（`done`）bug 票上、尚未关闭的外部 issue 并标注可关闭；不做 bug 数量统计，也不新增「阻塞发布」标记。
+- 关闭外部 issue 只走 `superagent_review` 的 `close_issues`，且必须由人显式授权：只关闭人勾选的 issue，或人明确同意关闭的整批「可关闭」issue；授权前不改动任何外部状态。`close_issues` 只接受已修复 bug 票上的 issue，关闭成功或失败原因回写到票内 `## Executions`（成功 `external-close:`、失败 `external-close-failed:` 引用），已记录关闭的 issue 不会再次调用；推送与导入仍然从不关闭外部 issue。
 
 ### 上下文
 
@@ -74,20 +91,28 @@
 
 ### Task 与 Worker
 
-- 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区。
+- 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区，以及人显式推送或导入时写入的 `External`。
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 分开。
 - 按 `Blocked by` 与执行状态计算就绪 frontier；未解析的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立，不 fetch/rebase/push。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；缺资源拒绝，不自动扩范围。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用，`structured_output` 保留。
-- Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；`done` 回写为 `review`。
+- Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
+- Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（等人验收）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；老票没有 `needs` 时按执行状态推导，不回填。
+- `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`pending`（等依赖）与 `running` 永远不是 `person`，`done` 是 `ended`。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
 
 ### 集成与清理
 
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
+- 合并前硬闸门（只读 Task 全部跳过）：
+  - 每个仓库执行 `git rev-list --count <baseline>..<taskBranch>`，结果为 0 时拒绝并返回稳定标识 `no-new-commits`，消息写明仓库、分支和 baseline；
+  - 任务 worktree 的 `git status --porcelain --untracked-files=normal` 必须为空，否则拒绝并返回稳定标识 `dirty-task-worktree`，列出前若干个脏路径，且不产生合并提交；
+  - 写 Task 的 `done` Report 必须带至少一个 `commits` SHA，且每个 SHA 都存在于某个任务分支历史并落在其 `baseline..taskBranch` 区间内；缺失或不可验证时该 Report 视为无效 done（按 failed 处理），不进入合并。
 - 采用非 fast-forward 本地 merge；冲突中止并保留现场，任务转 `blocked`；多仓库部分失败不回滚已集成仓库。
+- 合并后兜底：需求分支必须相对 baseline 真的发生变化，完全没有变化时返回 `verification-failed`，不写 done。
 - 集成成功后清理干净的任务工作树/分支；脏现场或 `blocked`/`needs-decision`/`failed` 一律保留。
+- 合并前闸门失败保留任务 worktree、任务分支和现场，票停在 `review`。
 - 不 push、不创建 PR、不合并主干。
 
 ### `/workspace-run` 编排
@@ -96,18 +121,29 @@
 - Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权。
+- 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
-- run 与 recovery 共享 per-Workspace 活动租约：live run 期间拒绝恢复和重叠 start。
+- run 与 recovery 共享 per-Workspace 活动租约，租约持久记录在 run state 的 `leases`（按 Workspace 根路径）里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；live run 期间拒绝恢复和重叠 start。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
+- 给人看的时间按 DSH 显示时区格式化：`superagent_run` 状态消息里的 `heartbeatAt`、`startedAt`、`updatedAt`、`stoppedAt` 走同一个格式化器，输出带数值偏移与 IANA 时区名的 `2026-12-17 20:40:38 +08:00 (Asia/Shanghai)`。显示时区优先本轮用户消息上的 `source.clientTimeZone`（唯一且有效时），缺失、多个或无效时用 `@deepseek-ai/dsh-time-context` 配置的 `timeZone`，再缺失用进程时区，不写死偏移。`runs.json` 与工具结果里的原始时间字段仍是 ISO UTC。
+
+### 编排者会话与 run grant
+
+- 主控不执行 run 循环。`/workspace-run` 后主控调用 `superagent_run` 的 `delegate`：Host 签发一张持久 run grant（`workspace / feature / authorizedBy / orchestrator / issuedAt / expiresAt / status`；未启动 24 小时过期，run 进终态即作废），派生一个绑定该 grant 的编排者子 Agent 会话，并立即返回编排者会话 id、名称与 grant id，之后主控继续与人对话不受阻塞。
+- 编排者是官方 `spawn` subagent 的子 Agent 会话（`origin: subagent`，delegation depth 1），一次 run 一个、与 grant 一一对应。命名规则 `orchestrator-<feature-slug>-<grantId 前 8 位>`（小写字母/数字/连字符、≤32 字符、不以 `lead` 命名）。preset 继承主控当前 preset（不另传 `agentPreset`），模型路由继承主控当前模型（不传 `agentOptions`）。`superagent_run action start` 由编排者出示绑定它的 grantId 运行同一个 Host 循环；主控的 `delegate` 调用已经返回，不需要等 run 结束。
+- 主控在 `delegate` 时把 Task Packet 计划交给 Host 并固定：编排者可省略 `plan`（Host 使用委派计划），但传入不同的 goal/acceptance/nonGoals/permissions/repos/facts/readOnly 会被 `invalid-plan` 或 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝。run state 的 `owner` 记录编排者会话（主控自己 `start` 的 run 记为发起会话），`mainSessionId` 仍是签发 grant 的主控会话。run 循环另写 `heartbeatAt` / `heartbeatCount`，并在每次心跳时一并刷新 Workspace 租约的 holder / kind / 心跳。
+- 编排者权限取白名单：`superagent_run`（只允许 `start` / `status` / `stop`）、`superagent_task`（只允许 `list` / `need_you` / `readiness` / `set_execution` / `append_report` / `create_worktree` / `cleanup_worktree` / `integrate`）、`superagent_task_packet`、`superagent_worker`，以及只读工具 `read` / `glob` / `grep`。它不能 `issue` grant，不能建票 / 导入 / 推送，不能调用 `superagent_context`、`superagent_review`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief`；越权调用返回稳定错误 `ORCHESTRATOR_TOOL_NOT_ALLOWED` / `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` / `ORCHESTRATOR_DEFINITION_FORBIDDEN` 和清晰原因。Worker 的拒绝策略不变：Worker 仍不能调用任何插件工具。
+- 编排者不被当作主控绑定：它的 Workspace 校验使用 grant 携带的 `workspace` 根路径（确认仍是已注册的 Superagent Workspace、且绑定仍属于 `authorizedBy`），而不是要求编排者自己被绑定。校验失败抛出 `workspace-changed`（或 grant 类错误），并且发生在获取租约、写 run state、启动 Worker 之前，绝不启动 run。
+- 编排者自身失败进入 `need_you`：无法派发（含 depth 不足、启动失败）、run 启动失败或模型报错（stopReason 非 `completed`）都会落一条派生的 `orchestrator-failure:<feature>` 行（`stage=person`、`waitsFor=blocked`，标题带原因与 “Re-authorize or retry”）。编排者没有启动 run 就终止时，它那张未启动的 grant 会被撤销（reason `orchestrator-failed`），人类重新显式 `/workspace-run` 后主控可以重新授权，不会被“同 feature 仅一张有效 grant”卡住。成功的 delegate 或成功的 start 会清除该行；编排者失败不改票的执行状态。
 
 ### 恢复与收尾
 
-- `superagent_recover`：Host 重启/插件重载后扫描 running Task，读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，不启动 Worker、不合并、不回滚、不清理。
-- `superagent_review`：仅当 feature 所有 Task `done` 且已集成时，做且只做一次整体 code review（主控自己做或派只读辅助 subagent），按工作区约定落盘并在最后完成的 Task 中引用；findings 转新 Task 或报告给人，绝不伪装 pass。
-- 收尾摘要：已完成 Task、未决问题、保留的工作树/分支、人工下一步；最终 PR/合并由人决定。
+- `superagent_recover`：Host 重启/插件重载后扫描 running Task，回收持有者已不在或心跳超时的陈旧租约（原因写进 warnings），读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，只按已有 Worker Session 日志结算：不重建编排者会话、不重新派工、不合并、不回滚、不清理。
+- `superagent_review`：仅当 feature 所有 Task `done` 且已集成时，做且只做一次整体 code review（主控自己做或派只读辅助 subagent），按工作区约定落盘并在最后完成的 Task 中引用；findings 转新 Task 或报告给人，绝不伪装 pass。`close_issues` 只在人显式授权后关闭外部 issue（见「Bug 反馈」）。
+- 收尾摘要：已完成 Task、未决问题、未修复 bug 票、可关闭外部 issue、保留的工作树/分支、人工下一步；不做 bug 数量统计，不加阻塞发布标记；最终 PR/合并与外部关单均由人决定。
 
 ## Host 配置要求
 
-Worker 本身位于 DSH 的 subagent delegation depth 1；若 Worker 还需要辅助 subagent，Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
+`/workspace-run` 的编排者是主控派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
 
 ```yaml
 - id: subagent
@@ -115,7 +151,9 @@ Worker 本身位于 DSH 的 subagent delegation depth 1；若 Worker 还需要�
     maxDepth: 2
 ```
 
-插件遵守 Host 的深度与容量策略，不会自行提高；没有这个设置时 Worker 仍可正常执行，只是不能派生辅助 subagent。
+插件遵守 Host 的深度与容量策略，不会自行提高。不足时 `superagent_run action delegate` 会返回可读错误 `subagent-depth-insufficient`（说明当前 `subagent.maxDepth` 值并提示至少 2），不会静默失败，也不会签发 grant 或启动任何子会话。Worker 自己还需要辅助 subagent 时同样依赖这个 ≥ 2 的设置。
+
+插件 Config 还提供运行租约心跳参数：`run.heartbeatIntervalMs`（默认 10000，最小 100）和 `run.heartbeatTimeoutMs`（默认 30000，最小 200，必须大于间隔）。live run 按间隔写入 run state 与租约心跳；超过超时即视为陈旧租约，可被回收并报告原因。
 
 ## 开发
 

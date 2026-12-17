@@ -304,6 +304,14 @@ test('the command row summarizes each action and falls back without raw JSON', (
       expected: 'Inspected Workspace: feat-superagent-v2',
     },
     {
+      name: 'need-you',
+      node: {
+        args: json({ action: 'need-you' }),
+        outcome: success({ workspace: '/w/feature', tasks: [] }),
+      },
+      expected: 'Read tickets waiting for a person',
+    },
+    {
       name: 'unknown action fallback',
       node: {
         args: json({ action: 'future-action' }),

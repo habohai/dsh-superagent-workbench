@@ -148,17 +148,39 @@ export function scriptedWorker(behaviors = {}) {
     const gates = behavior.gates ?? []
     if (gates[attempt - 1] !== undefined) await gates[attempt - 1]
     const reports = behavior.reports ?? [report()]
-    const value = reports[Math.min(attempt - 1, reports.length - 1)] ?? report()
+    let value = reports[Math.min(attempt - 1, reports.length - 1)] ?? report()
     if (value.status === 'done' && behavior.commit !== false) {
       if (typeof behavior.commit === 'function') await behavior.commit(info, attempt)
       else await commitWorkerWorktrees(info, info.taskId)
+      if (value.commits === undefined) {
+        value = {
+          ...value,
+          commits: info.worktrees.map(worktree => (
+            runGit(['rev-parse', 'HEAD'], worktree).trim()
+          )),
+        }
+      }
     }
     behavior.onEnd?.({ ...info, attempt })
     yield* emitStructured(value)
   }
 }
 
+function grantIdFromMessages(messages) {
+  const text = (messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+  const matches = [...text.matchAll(/Issued run grant ([A-Za-z0-9-]+)/gu)]
+  return matches.at(-1)?.[1]
+}
+
 export function scriptedMain({ mainRunArgs, worker }) {
+  let issued = false
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
@@ -166,9 +188,19 @@ export function scriptedMain({ mainRunArgs, worker }) {
       yield* worker(options)
       return
     }
+    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !issued) {
+      issued = true
+      yield* emitToolCall(RUN_TOOL, {
+        action: 'issue',
+        ...(mainRunArgs.feature === undefined ? {} : { feature: mainRunArgs.feature }),
+      })
+      return
+    }
     if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
+      const grantId = grantIdFromMessages(options.messages)
+      if (grantId === undefined) throw new Error('the issue tool result carried no grantId')
       emitted = true
-      yield* emitToolCall(RUN_TOOL, mainRunArgs)
+      yield* emitToolCall(RUN_TOOL, { ...mainRunArgs, action: 'start', grantId })
       return
     }
     yield* emitText('acknowledged')

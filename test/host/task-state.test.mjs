@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
-import { callTool } from './helpers/workspace-fixture.mjs'
+import { callTool, snapshotDirectory } from './helpers/workspace-fixture.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
@@ -622,4 +622,271 @@ test('concurrent and repeated Task updates are serialized and idempotent', async
   assert.equal(repeatReport.isError, false, repeatReport.text)
   assert.equal(repeatReport.result.value.changed, false)
   assert.equal(await readFile(ticketPath, 'utf8'), afterConcurrent)
+})
+
+const bugOriginDoneTicket = `# 01: Build save button
+
+**What to build:** Build the save button.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+function reviewedBugTicket(verificationLines) {
+  return `# 02: Save button loses input
+
+**What to build:** Fix the reported bug: Save button loses input
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** demo/01
+
+## Bug report
+
+**Phenomenon:** The save button clears the form.
+**Reproduction:** 1) open the form 2) type a value 3) press Save
+**Expected:** The value is saved.
+**Actual:** The form clears.
+**Originating Task:** demo/01
+
+**Execution:** review
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** worker-1
+- **Verification:**
+${verificationLines.map(line => `  - ${line}`).join('\n')}
+`
+}
+
+function reviewedOrdinaryTicket(verificationLines) {
+  return `# 03: Ordinary verified task
+
+**What to build:** Finish the ordinary change.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** review
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** worker-2
+- **Verification:**
+${verificationLines.map(line => `  - ${line}`).join('\n')}
+`
+}
+
+test('a bug fix Task only reaches done with reproduction evidence and a post-fix result', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-done-gate')
+  const originPath = await writeTicket(workspace, 'demo', '01-save-button.md', bugOriginDoneTicket)
+  const originBefore = await readFile(originPath, 'utf8')
+
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '02-save-button.md',
+    reviewedBugTicket(['pnpm test passes']),
+  )
+  const before = await readFile(ticketPath, 'utf8')
+
+  const refused = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/02', state: 'done',
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /regression evidence/i)
+  assert.match(refused.text, /reproduction evidence/i)
+  assert.match(refused.text, /post-fix result/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'a bug Task without evidence is unchanged')
+
+  await writeTicket(workspace, 'demo', '02-save-button.md', reviewedBugTicket([
+    'reproduction: 1) open the form 2) type a value 3) press Save — the form clears before the fix.',
+    'post-fix: the same steps keep the value and show Saved after the fix.',
+    'pnpm test passes',
+  ]))
+  const accepted = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/02', state: 'done',
+  })
+  assert.equal(accepted.isError, false, accepted.text)
+  assert.equal(accepted.result.value.task.execution, 'done')
+  assert.equal(await readFile(originPath, 'utf8'), originBefore,
+    'the original done Task is never mutated by the fix Task reaching done')
+
+  const ordinaryPath = await writeTicket(
+    workspace,
+    'demo',
+    '03-ordinary.md',
+    reviewedOrdinaryTicket(['pnpm test passes']),
+  )
+  const ordinaryBefore = await readFile(ordinaryPath, 'utf8')
+  const ordinary = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/03', state: 'done',
+  })
+  assert.equal(ordinary.isError, false, ordinary.text)
+  assert.equal(ordinary.result.value.task.execution, 'done',
+    'an ordinary Task reaches done exactly as before without regression evidence')
+  assert.match(await readFile(ordinaryPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+  assert.equal(await readFile(originPath, 'utf8'), originBefore)
+  assert.match(ordinaryBefore, /^\*\*Execution:\*\* review$/m)
+})
+
+function stateTicket(number, title, execution, worker = 'none') {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the need-you derivation.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** ${worker}
+**Reports:** none
+`
+}
+
+test('need_you returns every person-stage ticket across the Workspace and changes nothing', async () => {
+  const { workspace, agent } = await createBoundWorkspace('need-you')
+  await writeTicket(workspace, 'demo', '01-review.md', stateTicket('01', 'Review me', 'review'))
+  await writeTicket(workspace, 'demo', '02-blocked.md', stateTicket('02', 'Blocked on a human', 'blocked'))
+  await writeTicket(workspace, 'demo', '03-answer.md', stateTicket('03', 'Answer me', 'needs-decision'))
+  await writeTicket(workspace, 'demo', '04-failed.md', stateTicket('04', 'Failed, handle me', 'failed'))
+  await writeTicket(workspace, 'demo', '05-pending.md', stateTicket('05', 'Waiting on dependency', 'pending'))
+  await writeTicket(workspace, 'demo', '06-running.md', stateTicket('06', 'Worker is running', 'running', 'worker-1'))
+  await writeTicket(workspace, 'demo', '07-done.md', stateTicket('07', 'Already accepted', 'done'))
+  await writeTicket(workspace, 'other', '01-review.md', stateTicket('01', 'Other feature review', 'review'))
+
+  const before = await snapshotDirectory(workspace)
+  const result = await callTask(agent, { action: 'need_you' })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.action, 'need_you')
+  assert.equal(result.result.value.workspace, workspace)
+  assert.deepEqual(
+    result.result.value.tasks.map(task => task.id),
+    ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'other/01'],
+    'only person-stage tickets are returned; pending, running, and done are excluded',
+  )
+  const byId = new Map(result.result.value.tasks.map(task => [task.id, task]))
+  assert.equal(byId.get('demo/01').title, 'Review me')
+  assert.equal(byId.get('demo/01').feature, 'demo')
+  assert.equal(byId.get('demo/01').stage, 'person')
+  assert.equal(byId.get('demo/01').waitsFor, 'review')
+  assert.equal(byId.get('demo/02').waitsFor, 'blocked')
+  assert.equal(byId.get('demo/03').waitsFor, 'answer')
+  assert.equal(byId.get('demo/04').waitsFor, 'blocked')
+  assert.equal(byId.get('other/01').waitsFor, 'review')
+  assert.match(result.text, /demo\/01/)
+  assert.match(result.text, /other\/01/)
+  assert.match(result.text, /waiting for a person|answer|review/i)
+  assert.deepEqual(await snapshotDirectory(workspace), before, 'need_you is read-only')
+
+  // Old tickets without structured needs fall back to execution-state derivation.
+  for (const task of result.result.value.tasks) {
+    assert.equal(task.needs, undefined)
+  }
+})
+
+test('append_report validates structured needs against the ticket execution state', async () => {
+  const { workspace, agent } = await createBoundWorkspace('report-needs')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-needs.md', stateTicket('01', 'Needs review', 'pending'))
+
+  const pending = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'needs-decision',
+    summary: 'A human must answer a question',
+    needs: ['answer'],
+  })
+  assert.equal(pending.isError, true)
+  assert.match(pending.text, /conflict/i)
+  assert.match(pending.text, /pending/)
+
+  const pendingBefore = await readFile(ticketPath, 'utf8')
+  assert.equal(await readFile(ticketPath, 'utf8'), pendingBefore, 'rejected needs write nothing')
+
+  const running = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-1',
+  })
+  assert.equal(running.isError, false, running.text)
+  const runningBefore = await readFile(ticketPath, 'utf8')
+
+  const conflict = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'done',
+    summary: 'Done but claims to be blocked',
+    needs: ['blocked'],
+  })
+  assert.equal(conflict.isError, true)
+  assert.match(conflict.text, /conflicts with Report status "done"/)
+  assert.match(conflict.text, /review/)
+  assert.equal(await readFile(ticketPath, 'utf8'), runningBefore, 'a conflicting Report writes nothing')
+
+  const accepted = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'done',
+    summary: 'Done and waiting for review',
+    reference: 'commit abc123',
+    needs: ['review'],
+  })
+  assert.equal(accepted.isError, false, accepted.text)
+  assert.equal(accepted.result.value.changed, true)
+  assert.deepEqual(accepted.result.value.task.executionEntries[0].needs, ['review'])
+  assert.equal(accepted.result.value.task.stage, 'working', 'running is never person before set_execution')
+  assert.equal(accepted.result.value.task.waitsFor, undefined)
+  assert.deepEqual(accepted.result.value.task.needs, ['review'])
+
+  const repeated = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'done',
+    summary: 'Done and waiting for review',
+    reference: 'commit abc123',
+    needs: ['review'],
+  })
+  assert.equal(repeated.isError, false, repeated.text)
+  assert.equal(repeated.result.value.changed, false, 'the same Report and needs are idempotent')
+
+  const reviewed = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'review',
+  })
+  assert.equal(reviewed.isError, false, reviewed.text)
+  assert.equal(reviewed.result.value.task.stage, 'person')
+  assert.equal(reviewed.result.value.task.waitsFor, 'review')
+  const listed = await callTask(agent, { action: 'need_you' })
+  assert.equal(listed.isError, false, listed.text)
+  assert.equal(listed.result.value.tasks[0].id, 'demo/01')
+  assert.equal(listed.result.value.tasks[0].waitsFor, 'review')
 })

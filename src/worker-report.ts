@@ -9,8 +9,9 @@
  */
 
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import { REPORT_STATUSES } from './task-tickets.js'
-import type { ReportStatus } from './task-tickets.js'
+import { REPORT_NEEDS, REPORT_STATUSES, normalizeReportNeeds } from './task-tickets.js'
+import type { ReportNeed, ReportStatus } from './task-tickets.js'
+import { conflictingReportNeeds, executionStateForReportStatus } from './task-stage.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const WORKER_REPORT_FIELDS = [
@@ -21,6 +22,14 @@ export const WORKER_REPORT_FIELDS = [
   'continuation',
 ] as const
 
+/**
+ * Optional Report field carrying the commit SHA(s) a write Task produced.
+ * Integration requires it for a `done` Report and verifies every SHA against
+ * the task branch history; it is optional at the transport level because a
+ * read-only Task has no commit.
+ */
+export const WORKER_REPORT_OPTIONAL_FIELDS = ['commits', 'needs'] as const
+
 /** Validated structured Report returned by a Worker. */
 export interface WorkerReport {
   status: ReportStatus
@@ -28,6 +37,14 @@ export interface WorkerReport {
   verification: string[]
   unresolved: string[]
   continuation: string
+  /** Commit SHA(s) produced by a write Task; required for integration of a done Report. */
+  commits?: string[]
+  /**
+   * Structured human needs. answer pairs with a needs-decision Report, review
+   * with a done Report, blocked with a blocked or failed Report; the Host
+   * rejects any other combination.
+   */
+  needs?: ReportNeed[]
 }
 
 /** Raw object-rooted JSON Schema requested from the official subagent runtime. */
@@ -57,6 +74,16 @@ export const WORKER_REPORT_JSON_SCHEMA: ObjectJsonSchema = {
     continuation: {
       type: 'string',
       description: 'Continuation information; a non-done Report must state the reason and what was completed.',
+    },
+    commits: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Commit SHA(s) produced by this Task; a done Report for a write Task must list at least one, and every SHA must be on the task branch after the baseline.',
+    },
+    needs: {
+      type: 'array',
+      items: { type: 'string', enum: [...REPORT_NEEDS] },
+      description: 'Optional structured human needs: answer with a needs-decision Report, review with a done Report, blocked with a blocked or failed Report. The Host rejects conflicting combinations.',
     },
   },
   required: [...WORKER_REPORT_FIELDS],
@@ -99,7 +126,7 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
   if (!isRecord(value)) {
     return { ok: false, reason: 'the structured Report must be an object.' }
   }
-  const allowed = new Set<string>(WORKER_REPORT_FIELDS)
+  const allowed = new Set<string>([...WORKER_REPORT_FIELDS, ...WORKER_REPORT_OPTIONAL_FIELDS])
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       return { ok: false, reason: `Report has unexpected field ${JSON.stringify(key)}.` }
@@ -118,6 +145,24 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
   if (!verification.ok) return verification
   const unresolved = normalizeList('unresolved', value.unresolved)
   if (!unresolved.ok) return unresolved
+  let commits: string[] | undefined
+  if (value.commits !== undefined) {
+    const normalized = normalizeList('commits', value.commits)
+    if (!normalized.ok) return normalized
+    commits = normalized.items
+  }
+  let needs: ReportNeed[] | undefined
+  if (value.needs !== undefined) {
+    const normalized = normalizeReportNeeds(value.needs)
+    if (!normalized.ok) return normalized
+    const conflict = conflictingReportNeeds({
+      needs: normalized.needs,
+      reportStatus: status as ReportStatus,
+      execution: executionStateForReportStatus(status as ReportStatus),
+    })
+    if (conflict !== undefined) return { ok: false, reason: conflict }
+    if (normalized.needs.length > 0) needs = normalized.needs
+  }
   if (typeof value.continuation !== 'string') {
     return { ok: false, reason: 'Report continuation must be a string.' }
   }
@@ -142,6 +187,8 @@ export function validateWorkerReport(value: unknown): WorkerReportValidation {
       verification: verification.items,
       unresolved: unresolved.items,
       continuation,
+      ...(commits === undefined ? {} : { commits }),
+      ...(needs === undefined ? {} : { needs }),
     },
   }
 }

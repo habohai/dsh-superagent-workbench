@@ -224,11 +224,7 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   })
   assert.deepEqual(facts, [{
     id: 'ctx-blue-widget',
-    text: 'Use the blue widget',
-    status: 'confirmed',
-    origin: 'human-confirmed',
-    date: '2026-12-15',
-    author: 'user',
+    path: join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md'),
   }])
   assert.deepEqual(permissions.tools, ['read', 'write', 'bash'])
   assert.deepEqual(permissions.skills, [])
@@ -237,7 +233,7 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   assert.deepEqual(permissions.whenToReportOrAsk, ['Ask the main Session before widening the scope.'])
   assert.deepEqual(permissions.modelRoute, { provider: 'deepseek-official', model: 'deepseek-flash' })
   assert.equal(delivery.report.tool, 'structured_output')
-  assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation'])
+  assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits', 'needs'])
   assert.deepEqual(delivery.report.statuses, ['done', 'blocked', 'needs-decision', 'failed'])
   assert.ok(delivery.report.rules.some(rule => /verification/i.test(rule)))
 
@@ -264,8 +260,31 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'validation leaves the ticket unchanged')
   assert.deepEqual(
     (await readdir(join(workspace, '.scratch', 'demo'))).sort(),
-    beforeEntries,
-    'no Task Packet file is persisted',
+    [...beforeEntries, 'context'].sort(),
+    'validation materializes the per-ticket context directory beside worktrees/',
+  )
+
+  const contextDirectory = join(workspace, '.scratch', 'demo', 'context', '01')
+  assert.deepEqual(
+    (await readdir(contextDirectory)).sort(),
+    ['contracts.md', 'facts.md', 'spec.excerpt.md', 'ticket.md'],
+  )
+  assert.equal(await readFile(join(contextDirectory, 'ticket.md'), 'utf8'), ticketBefore)
+  assert.match(await readFile(join(contextDirectory, 'facts.md'), 'utf8'), /Use the blue widget/)
+  assert.match(await readFile(join(contextDirectory, 'contracts.md'), 'utf8'), /contract/i)
+  assert.match(await readFile(join(contextDirectory, 'spec.excerpt.md'), 'utf8'), /No feature spec/i)
+  for (const field of ['directory', 'ticket', 'specExcerpt', 'facts', 'contracts']) {
+    assert.ok(value.context[field].startsWith(workspace), `context.${field} is absolute`)
+  }
+  assert.deepEqual(value.packet.context, value.context)
+  assert.deepEqual(value.packet.resources.context, value.context)
+  assert.ok(value.markdown.includes(value.context.ticket))
+  assert.ok(value.markdown.includes(value.context.specExcerpt))
+  assert.ok(value.markdown.includes(value.context.contracts))
+  assert.equal(
+    value.markdown.includes('Use the blue widget for the header.'),
+    false,
+    'the Task Packet references facts.md instead of copying fact text',
   )
 })
 
@@ -355,12 +374,12 @@ test('only confirmed human-origin context records can authorize Task Packet fact
   assert.equal(accepted.isError, false, accepted.text)
   assert.deepEqual(accepted.result.value.packet.facts, [{
     id: 'ctx-confirmed',
-    text: 'Use the blue widget.',
-    status: 'confirmed',
-    origin: 'human-confirmed',
-    date: '2026-12-15',
-    author: 'user',
+    path: join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md'),
   }])
+  const acceptedFacts = await readFile(join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md'), 'utf8')
+  assert.match(acceptedFacts, /Use the blue widget\./)
+  assert.equal(acceptedFacts.includes('The widget is red.'), false, 'only cited confirmed facts are materialized')
+  assert.equal(acceptedFacts.includes('The widget is white.'), false, 'uncited confirmed facts stay out')
 
   // A legacy agent-inferred pending supersession is not authoritative: the
   // human-confirmed decision stays active and the agent record stays rejected.
@@ -370,11 +389,7 @@ test('only confirmed human-origin context records can authorize Task Packet fact
   assert.equal(legacyHuman.isError, false, legacyHuman.text)
   assert.deepEqual(legacyHuman.result.value.packet.facts, [{
     id: 'ctx-old',
-    text: 'The widget is red.',
-    status: 'confirmed',
-    origin: 'human-confirmed',
-    date: '2026-12-15',
-    author: 'user',
+    path: join(workspace, '.scratch', 'demo', 'context', '01', 'facts.md'),
   }])
   assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'rejected and accepted validation leave the ticket unchanged')
   assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
@@ -760,4 +775,318 @@ test('the exported Task Packet operation can be reused directly with real Host s
   assert.match(result.markdown, /## Task contract/)
   assert.match(result.markdown, /## Delivery contract/)
   assert.equal((await taskOperations.read({ agent, feature: 'demo', task: 'demo/01' })).task.execution, 'pending')
+})
+
+const regressionDoneTicket = `# 01: Build save button
+
+**What to build:** Build the save button.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+const regressionBugTicket = `# 02: Save button loses input
+
+**What to build:** Fix the reported bug: Save button loses input
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** demo/01
+
+## Bug report
+
+**Phenomenon:** The save button clears the form.
+**Reproduction:** 1) open the form 2) type a value 3) press Save
+**Expected:** The value is saved.
+**Actual:** The form clears.
+**Originating Task:** demo/01
+`
+
+test('a Kind: bug Task Packet carries the diagnosis protocol and evidence requirements while an ordinary packet stays unchanged', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-bug-regression')
+  const donePath = await writeTicket(workspace, 'demo', '01-save-button.md', regressionDoneTicket)
+  const doneBefore = await readFile(donePath, 'utf8')
+  const bugPath = await writeTicket(workspace, 'demo', '02-save-button.md', regressionBugTicket)
+  const bugBefore = await readFile(bugPath, 'utf8')
+  const ordinaryPath = await writeTicket(
+    workspace,
+    'demo',
+    '03-ordinary.md',
+    '# 03: Ordinary task\n\n**What to build:** Keep the normal path unchanged.\n\n'
+      + '**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const ordinaryBefore = await readFile(ordinaryPath, 'utf8')
+  await createTaskWorktree(agent, 'demo', 'demo/02', ['repo-a'])
+  await createTaskWorktree(agent, 'demo', 'demo/03', ['repo-a'])
+
+  const ordinary = await callPacket(agent, packetArgs({
+    task: 'demo/03',
+    goal: 'Keep the ordinary Task behavior unchanged.',
+  }))
+  assert.equal(ordinary.isError, false, ordinary.text)
+  assert.equal(ordinary.result.value.taskId, 'demo/03')
+  assert.equal(ordinary.result.value.packet.regression, undefined,
+    'an ordinary Task Packet carries no bug diagnosis or regression plan')
+  assert.equal(ordinary.result.value.markdown.includes('## Bug diagnosis and regression'), false)
+  assert.equal(
+    ordinary.result.value.packet.delivery.report.rules.some(rule => /reproduction:|post-fix:/.test(rule)),
+    false,
+    'ordinary Task delivery rules are unchanged',
+  )
+
+  const bug = await callPacket(agent, packetArgs({
+    task: 'demo/02',
+    goal: 'Fix the reported save button bug.',
+    acceptance: ['The saved value survives the save.', 'The regression evidence is recorded.'],
+  }))
+  assert.equal(bug.isError, false, bug.text)
+  const value = bug.result.value
+  assert.equal(value.taskId, 'demo/02')
+  const regression = value.packet.regression
+  assert.ok(regression, 'a Kind: bug Task Packet carries the regression plan')
+  assert.match(regression.protocolReference, /workspace-report-bug/)
+  assert.match(regression.protocolReference, /diagnosis/)
+  assert.equal(regression.protocolSteps.length, 5)
+  assert.match(regression.protocolSteps.join('\n'), /Reproduce/)
+  assert.match(regression.protocolSteps.join('\n'), /Locate layer/)
+  assert.match(regression.protocolSteps.join('\n'), /Root-cause hypothesis/)
+  assert.match(regression.protocolSteps.join('\n'), /Minimal verification/)
+  assert.match(regression.protocolSteps.join('\n'), /Fix scope/)
+  assert.equal(regression.phenomenon, 'The save button clears the form.')
+  assert.equal(regression.reproduction, '1) open the form 2) type a value 3) press Save')
+  assert.equal(regression.expected, 'The value is saved.')
+  assert.equal(regression.actual, 'The form clears.')
+  assert.match(regression.requirements.reproductionEvidence, /reproduction:/)
+  assert.match(regression.requirements.postFixResult, /post-fix:/)
+  assert.doesNotMatch(regression.requirements.reproductionEvidence, /post-fix:/)
+  assert.doesNotMatch(regression.requirements.postFixResult, /reproduction:/)
+
+  for (const text of [
+    '## Bug diagnosis and regression',
+    'Diagnosis protocol: assets/skills/workspace-report-bug.md#embedded-diagnosis-protocol',
+    'Protocol steps:',
+    'Reproduce:',
+    'Reported phenomenon: The save button clears the form.',
+    'Reported reproduction: 1) open the form 2) type a value 3) press Save',
+    'Expected: The value is saved.',
+    'Actual: The form clears.',
+    'Required regression evidence in the done Report:',
+    'Reproduction evidence:',
+    'Post-fix result:',
+    'reproduction:',
+    'post-fix:',
+  ]) {
+    assert.ok(value.markdown.includes(text), `bug Task Packet markdown includes ${text}`)
+  }
+  const rules = value.packet.delivery.report.rules
+  assert.ok(rules.some(rule => /reproduction:/.test(rule)))
+  assert.ok(rules.some(rule => /post-fix:/.test(rule)))
+  assert.ok(rules.some(rule => /unresolved/.test(rule)))
+  assert.deepEqual(value.packet.delivery.report.fields,
+    ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits', 'needs'])
+  assert.deepEqual(value.packet.delivery.report.statuses,
+    ['done', 'blocked', 'needs-decision', 'failed'])
+
+  assert.equal(await readFile(bugPath, 'utf8'), bugBefore, 'validating the bug Task Packet leaves the ticket unchanged')
+  assert.equal(await readFile(donePath, 'utf8'), doneBefore, 'the original done Task is untouched')
+  assert.equal(await readFile(ordinaryPath, 'utf8'), ordinaryBefore)
+  assert.equal((await readTask(agent, 'demo', 'demo/02')).execution, 'pending')
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'done')
+})
+
+test('materializes a per-ticket context subset for write and read-only Tasks, refreshes it without duplicates, and cleanup leaves it intact', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-context')
+  const ticketText = [
+    '# 01: Build header widget',
+    '',
+    '**What to build:** Build the header widget with a blue theme.',
+    '',
+    '- [ ] The header renders the widget.',
+    '- [ ] The widget test passes.',
+    '',
+    '**Blocked by:** None',
+    '',
+    '**Status:** ready-for-agent',
+    '',
+  ].join('\n')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', ticketText)
+  await writeFile(join(workspace, '.scratch', 'demo', 'spec.md'), [
+    '# Demo feature spec',
+    '',
+    '## Header widget',
+    '',
+    'The header widget is blue and lives above the page.',
+    '',
+    '## Billing',
+    '',
+    'Billing invoices are emailed monthly and are unrelated to the widget.',
+    '',
+  ].join('\n'), 'utf8')
+  const workspaceIndex = join(workspace, 'WORKSPACE.md')
+  const tableLines = (await readFile(workspaceIndex, 'utf8')).split('\n').map((line) => {
+    if (line.trim() === '| Worktree | 真实仓库 | 分支 | 目录 |') {
+      return line.replace('| 目录 |', '| 目录 | 契约 tag |')
+    }
+    if (line.trim() === '| --- | --- | --- | --- |') {
+      return '| --- | --- | --- | --- | --- |'
+    }
+    if (line.startsWith('| `repo-a` |')) {
+      return `${line.trimEnd().slice(0, -1).trimEnd()} | \`v1.3.0\` |`
+    }
+    return line
+  })
+  await writeFile(workspaceIndex, tableLines.join('\n'), 'utf8')
+
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+  await addContext(agent, { id: 'ctx-header-widget', statement: 'The header widget is blue.' })
+  await addContext(agent, { id: 'ctx-billing-rule', statement: 'Billing invoices are sent monthly.' })
+  await addContext(agent, {
+    id: 'ctx-pending-widget',
+    status: 'pending',
+    statement: 'Maybe the widget should be green.',
+  })
+
+  const args = packetArgs({
+    goal: 'Build the header widget.',
+    acceptance: ['The header renders the widget.', 'The widget test passes.'],
+    facts: [{ id: 'ctx-header-widget' }],
+  })
+  const validated = await callPacket(agent, args)
+  assert.equal(validated.isError, false, validated.text)
+  const value = validated.result.value
+  const contextDirectory = join(workspace, '.scratch', 'demo', 'context', '01')
+  const files = {
+    ticket: join(contextDirectory, 'ticket.md'),
+    specExcerpt: join(contextDirectory, 'spec.excerpt.md'),
+    facts: join(contextDirectory, 'facts.md'),
+    contracts: join(contextDirectory, 'contracts.md'),
+  }
+  assert.equal(value.context.directory, contextDirectory)
+  for (const [key, path] of Object.entries(files)) {
+    assert.equal(value.context[key], path)
+    assert.equal(await pathExists(path), true, `${key} exists`)
+    assert.equal(path.startsWith(workspace), true, `${key} is absolute`)
+  }
+  assert.deepEqual(value.packet.context, value.context)
+  assert.deepEqual(value.packet.resources.context, value.context)
+  assert.deepEqual(value.packet.facts, [{ id: 'ctx-header-widget', path: files.facts }])
+  assert.deepEqual(
+    (await readdir(contextDirectory)).sort(),
+    ['contracts.md', 'facts.md', 'spec.excerpt.md', 'ticket.md'],
+  )
+  assert.equal(await readFile(files.ticket, 'utf8'), ticketText)
+  const excerpt = await readFile(files.specExcerpt, 'utf8')
+  assert.match(excerpt, /The header widget is blue and lives above the page\./)
+  assert.equal(excerpt.includes('Billing invoices are emailed monthly'), false)
+  const factsText = await readFile(files.facts, 'utf8')
+  assert.match(factsText, /ctx-header-widget/)
+  assert.match(factsText, /The header widget is blue\./)
+  assert.equal(factsText.includes('ctx-billing-rule'), false)
+  assert.equal(factsText.includes('Maybe the widget should be green.'), false)
+  const contractsText = await readFile(files.contracts, 'utf8')
+  assert.match(contractsText, /v1\.3\.0/)
+  assert.match(contractsText, /repo-a/)
+  for (const path of Object.values(files)) {
+    assert.ok(value.markdown.includes(path), `Task Packet markdown references ${path}`)
+  }
+  assert.equal(value.markdown.includes('The header widget is blue.'), false,
+    'the Task Packet references facts.md instead of copying fact text')
+  assert.equal(value.markdown.includes('The header widget is blue and lives above the page.'), false,
+    'the Task Packet references spec.excerpt.md instead of copying spec text')
+  assert.equal(
+    (await readdir(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget'))).sort().join(','),
+    'repo-a',
+    'the context directory is a sibling of the task root, never inside it',
+  )
+
+  const beforeRefresh = {}
+  for (const [key, path] of Object.entries(files)) beforeRefresh[key] = await readFile(path, 'utf8')
+  const repeated = await callPacket(agent, args)
+  assert.equal(repeated.isError, false, repeated.text)
+  for (const [key, path] of Object.entries(files)) {
+    assert.equal(await readFile(path, 'utf8'), beforeRefresh[key], `${key} is refreshed identically`)
+  }
+  assert.equal((await readFile(files.facts, 'utf8')).split('ctx-header-widget').length - 1, 1,
+    'a repeated validation does not append duplicate fact content')
+  assert.equal(await readFile(files.ticket, 'utf8'), ticketText)
+
+  await writeTicket(
+    workspace,
+    'demo',
+    '02-audit-widget.md',
+    '# 02: Audit widget\n\n**What to build:** Audit the widget documentation.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  const readOnly = await callPacket(agent, packetArgs({
+    task: 'demo/02',
+    goal: 'Audit the widget documentation.',
+    acceptance: ['The audit is recorded.'],
+    readOnly: true,
+    repos: [],
+    facts: [],
+  }))
+  assert.equal(readOnly.isError, false, readOnly.text)
+  const readOnlyDirectory = join(workspace, '.scratch', 'demo', 'context', '02')
+  assert.deepEqual(
+    (await readdir(readOnlyDirectory)).sort(),
+    ['contracts.md', 'facts.md', 'spec.excerpt.md', 'ticket.md'],
+  )
+  assert.equal(readOnly.result.value.cwd, workspace)
+  assert.equal(readOnly.result.value.readOnly, true)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '02-audit-widget')), false,
+    'a read-only Task gets the context directory but no worktree')
+
+  for (const [state, worker] of [['running', 'worker-context'], ['review', undefined], ['done', undefined]]) {
+    const updated = await callTool(ctx, agent, TASK_TOOL, {
+      action: 'set_execution',
+      feature: 'demo',
+      task: 'demo/01',
+      state,
+      ...(worker === undefined ? {} : { worker }),
+    })
+    assert.equal(updated.isError, false, updated.text)
+  }
+  const cleaned = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'cleanup_worktree',
+    feature: 'demo',
+    task: 'demo/01',
+  })
+  assert.equal(cleaned.isError, false, cleaned.text)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
+  assert.equal(await pathExists(contextDirectory), true, 'cleanup removes only the task worktrees')
+  assert.deepEqual(
+    (await readdir(contextDirectory)).sort(),
+    ['contracts.md', 'facts.md', 'spec.excerpt.md', 'ticket.md'],
+    'the context subset survives integration cleanup',
+  )
+  assert.equal(await readFile(files.facts, 'utf8'), factsText)
+})
+
+test('a context path that cannot be materialized fails validation with a clear reason', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-context-blocked')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+  await mkdir(join(workspace, '.scratch', 'demo', 'context'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'demo', 'context', '01'), 'occupied', 'utf8')
+
+  const result = await callPacket(agent, packetArgs({ readOnly: true, repos: [] }))
+  assert.equal(result.isError, true)
+  assert.match(result.text, /context/i)
+  assert.match(result.text, /could not be (?:created|written)|missing|unavailable/i)
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
 })

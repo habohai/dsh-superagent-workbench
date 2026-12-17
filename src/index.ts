@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-session-query'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -34,12 +35,15 @@ import {
   registerWorkspaceGrillWithDocsSkill,
   registerWorkspaceImplementSpecSkill,
   registerWorkspaceInitSkill,
+  registerWorkspaceReportBugSkill,
   registerWorkspaceRunSkill,
   registerWorkspaceToSpecSkill,
   registerWorkspaceToTicketsSkill,
 } from './skills.js'
 import { createTaskWorktreeOperations } from './task-worktree-operations.js'
 import { createTaskIntegrationOperations } from './task-integration-operations.js'
+import { createExternalIssueOperations } from './external-issue-operations.js'
+import { createExternalIssueImportOperations } from './external-issue-import-operations.js'
 import { createWorkerOperations } from './worker-operations.js'
 import { createWorkerPolicyRegistry } from './worker-policy.js'
 import { registerWorkerTools } from './worker-tools.js'
@@ -49,10 +53,15 @@ import { createFinalReviewOperations } from './final-review-operations.js'
 import { registerFinalReviewTools } from './final-review-tools.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
 import { WorkspaceRunStore } from './workspace-run.js'
+import { RunGrantStore } from './run-grant.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
 import { registerRunRecoveryTools } from './run-recovery-tools.js'
 import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
+import {
+  orchestratorScopes,
+  withOrchestratorWorkspaceBinding,
+} from './orchestrator.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -61,11 +70,114 @@ export { CONTEXT_BRIEF_TOOL_NAME } from './context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from './context-tools.js'
 export { WORKSPACE_TOOL_NAME } from './tools.js'
 export { TASK_TOOL_NAME } from './task-tools.js'
+export {
+  ExternalIssueError,
+  createExternalIssueOperations,
+  createFetchTransport,
+} from './external-issue-operations.js'
+export type {
+  ExternalIssueErrorCode,
+  ExternalIssueOperations,
+  ExternalIssueOperationsDependencies,
+  ExternalIssuePushInput,
+  ExternalIssuePushResult,
+  IssueTrackerTransport,
+  IssueTrackerTransportRequest,
+  IssueTrackerTransportResponse,
+  PushRepository,
+} from './external-issue-operations.js'
+export {
+  ExternalIssueImportError,
+  createExternalIssueImportOperations,
+} from './external-issue-import-operations.js'
+export type {
+  ExternalIssueImportApplyInput,
+  ExternalIssueImportApplyResult,
+  ExternalIssueImportErrorCode,
+  ExternalIssueImportOperations,
+  ExternalIssueImportOperationsDependencies,
+  ExternalIssueImportOutcome,
+  ExternalIssueImportPreviewInput,
+  ExternalIssueImportPreviewResult,
+  WontfixRecordSummary,
+} from './external-issue-import-operations.js'
+export {
+  IMPORT_VERDICTS,
+  IssueReferenceError,
+  IssueVerdictError,
+  assertVerdictNotRestatement,
+  canonicalIssueUrl,
+  issueApprovalToken,
+  normalizeIssueVerdict,
+  parseIssueComments,
+  parseIssuePayload,
+  parseIssueReference,
+  parseWontfixRecord,
+  renderWontfixRecord,
+  truncateIssueBody,
+  wontfixFileName,
+} from './external-issue-import.js'
+export type {
+  ImportVerdict,
+  ImportedIssue,
+  ImportedIssueAuthor,
+  ImportedIssueComment,
+  IssueReferenceContext,
+  IssueVerdict,
+  ParsedWontfixRecord,
+  RenderedWontfixRecord,
+  ResolvedIssueReference,
+  WontfixRecordInput,
+} from './external-issue-import.js'
+export {
+  TRACKER_LABELS,
+  TRACKER_PLATFORMS,
+  apiFailureMessage,
+  apiReadFailureMessage,
+  issueReadRequest,
+  issueRequest,
+  parseIssueResponse,
+  parseTrackerRemote,
+  sanitizeRemoteUrl,
+  trackerApiBase,
+  trackerAuthHeaders,
+  trackerCliHint,
+  trackerCredentialRefs,
+  trackerIssueLocation,
+  trackerPlatformForHost,
+} from './issue-tracker.js'
+export type {
+  IssueDraft,
+  IssueTrackerIssue,
+  IssueTrackerRequest,
+  IssueTrackerWriteRequest,
+  TrackerPlatform,
+  TrackerIssueLocation,
+  TrackerRemote,
+} from './issue-tracker.js'
+export {
+  createTrackerTokenResolver,
+} from './credential-resolver.js'
+export type {
+  CredentialCommandResult,
+  CredentialCommandRunner,
+  TrackerCredential,
+  TrackerTokenResolver,
+  TrackerTokenResolverOptions,
+} from './credential-resolver.js'
+export {
+  formatExternalReference,
+  normalizeTicketExternalReference,
+  parseExternalReferenceLine,
+  upsertExternalReference,
+} from './task-tickets.js'
+export type { TicketExternalReference } from './task-tickets.js'
 export { INIT_TOOL_NAME } from './init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
   WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
+  WORKSPACE_REPORT_BUG_SKILL_NAME,
   WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES,
   WORKSPACE_RUN_SKILL_NAME,
   WORKSPACE_TO_SPEC_SKILL_NAME,
@@ -126,6 +238,10 @@ export type {
   WorkspaceRunOperations,
   WorkspaceRunResult,
   WorkspaceRunStartInput,
+  WorkspaceRunDelegateInput,
+  WorkspaceRunDelegateResult,
+  WorkspaceRunGrantIssueInput,
+  WorkspaceRunGrantIssueResult,
   WorkspaceRunStatusInput,
   WorkspaceRunStatusResult,
   WorkspaceRunTaskPlan,
@@ -134,12 +250,16 @@ export type {
   WorkspaceRunTaskSummary,
 } from './workspace-run-operations.js'
 export {
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
   defaultWorkspaceRunActivity,
 } from './workspace-run-activity.js'
 export type {
   WorkspaceRunActivityKind,
   WorkspaceRunActivityLease,
+  WorkspaceRunActivitySnapshot,
+  WorkspaceRunLeaseReclaim,
 } from './workspace-run-activity.js'
 export {
   WorkspaceRunStore,
@@ -147,11 +267,59 @@ export {
   workspaceRunStatePath,
 } from './workspace-run.js'
 export type {
+  WorkspaceRunLeaseRecord,
   WorkspaceRunRecord,
   WorkspaceRunSessionState,
   WorkspaceRunState,
   WorkspaceRunTaskState,
 } from './workspace-run.js'
+export {
+  RUN_GRANT_TTL_MS,
+  RunGrantStore,
+  activeRunGrant,
+  expireRunGrants,
+  issueRunGrant,
+  revokeRunGrant,
+  runGrantStatePath,
+  validateRunGrantStart,
+} from './run-grant.js'
+export type {
+  IssueRunGrantInput,
+  IssueRunGrantOutcome,
+  RunGrantFailure,
+  RunGrantFailureCode,
+  RunGrantRecord,
+  RunGrantStartInput,
+  RunGrantStartValidation,
+  RunGrantState,
+  RunGrantStatus,
+} from './run-grant.js'
+export {
+  ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  ORCHESTRATOR_PLUGIN_TOOLS,
+  ORCHESTRATOR_PROMPT_MARKER,
+  ORCHESTRATOR_READ_ONLY_TOOLS,
+  ORCHESTRATOR_TOOL_ALLOWLIST,
+  OrchestratorFailureStore,
+  OrchestratorScopes,
+  clearOrchestratorFailures,
+  orchestratorFailureKey,
+  orchestratorFailureStatePath,
+  orchestratorPrompt,
+  orchestratorScopes,
+  orchestratorSessionName,
+  orchestratorToolDenial,
+  readOrchestratorFailures,
+  recordOrchestratorFailure,
+  sameTaskPlan,
+  withOrchestratorWorkspaceBinding,
+} from './orchestrator.js'
+export type {
+  OrchestratorFailureKind,
+  OrchestratorFailureRecord,
+  OrchestratorFailureState,
+  OrchestratorScope,
+} from './orchestrator.js'
 export {
   INIT_AUTHOR,
   REQUIREMENT_SOURCE_PENDING,
@@ -187,22 +355,32 @@ export type {
   TaskIntegrationResult,
 } from './task-integration-operations.js'
 export {
+  checkTaskRepoGates,
   isPathInScope,
   mergeTaskBranch,
   outOfScopePaths,
   preflightTaskRepoMerge,
+  requirementChangeSinceBaseline,
   taskBranchMergeState,
+  verifyReportCommits,
 } from './task-integration.js'
 export type {
+  RequirementChangeCheck,
   TaskBranchMergeState,
   TaskBranchMergeStateResult,
+  TaskRepoGateCheck,
+  TaskRepoGateInput,
   TaskRepoMergeResult,
   TaskRepoPreflight,
   TaskRepoPreflightInput,
+  TaskReportCommitCheck,
+  TaskReportCommitCheckInput,
+  TaskReportCommitRepo,
 } from './task-integration.js'
 export { WORKER_TOOL_NAME } from './worker-tools.js'
 export {
   WORKER_REPORT_FIELDS,
+  WORKER_REPORT_OPTIONAL_FIELDS,
   validateWorkerReport,
 } from './worker-report.js'
 export type { WorkerReport } from './worker-report.js'
@@ -265,14 +443,25 @@ export function apply(ctx: Context, config: Config): void {
   // The loader validates Config, but direct mounting must not silently accept a
   // hand-built invalid object and fall back to defaults.
   const effective = ConfigSchema(config)
+  if (effective.run.heartbeatIntervalMs >= effective.run.heartbeatTimeoutMs) {
+    throw new Error(
+      'superagent-workbench: Config run.heartbeatIntervalMs must be less than run.heartbeatTimeoutMs; '
+        + `got ${effective.run.heartbeatIntervalMs}ms and ${effective.run.heartbeatTimeoutMs}ms.`,
+    )
+  }
 
   const store = new WorkspaceStore()
-  const operations = createWorkspaceOperations(ctx, store)
+  const baseOperations = createWorkspaceOperations(ctx, store)
+  // A live run orchestrator is a subagent-origin Session, never a bound main
+  // Session; its Workspace check resolves through the grant root registered
+  // at delegation time. Every other Agent keeps the normal main binding.
+  const operations = withOrchestratorWorkspaceBinding(baseOperations)
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
-  registerWorkspaceCommand(ctx, operations, initOperations)
-  registerWorkspaceReadRoute(ctx, operations, initOperations)
+  const taskOperations = createTaskOperations(ctx, operations)
+  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations)
+  registerWorkspaceReadRoute(ctx, operations, initOperations, taskOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
   registerWorkspaceRunSkill(ctx)
@@ -280,6 +469,7 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceToSpecSkill(ctx)
   registerWorkspaceToTicketsSkill(ctx)
   registerWorkspaceImplementSpecSkill(ctx)
+  registerWorkspaceReportBugSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
@@ -288,7 +478,6 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerContextBriefTools(ctx, briefOperations)
   registerContextBriefInjection(ctx, briefOperations)
-  const taskOperations = createTaskOperations(ctx, operations)
   const worktreeOperations = createTaskWorktreeOperations({
     workspace: operations,
     tasks: taskOperations,
@@ -300,7 +489,24 @@ export function apply(ctx: Context, config: Config): void {
     worktrees: worktreeOperations,
     git,
   })
-  registerTaskTools(ctx, taskOperations, worktreeOperations, taskIntegrationOperations)
+  const externalIssueOperations = createExternalIssueOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
+  const externalIssueImportOperations = createExternalIssueImportOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    git,
+  })
+  registerTaskTools(
+    ctx,
+    taskOperations,
+    worktreeOperations,
+    taskIntegrationOperations,
+    externalIssueOperations,
+    externalIssueImportOperations,
+  )
   const taskPacketOperations = createTaskPacketOperations({
     workspace: operations,
     tasks: taskOperations,
@@ -315,7 +521,11 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerWorkerTools(ctx, workerOperations)
   const runStore = new WorkspaceRunStore()
-  const runActivity = new WorkspaceRunActivity()
+  const runGrantStore = new RunGrantStore()
+  const runActivity = new WorkspaceRunActivity({
+    isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
+  })
   const finalReviewOperations = createFinalReviewOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
@@ -334,7 +544,10 @@ export function apply(ctx: Context, config: Config): void {
     context: contextOperations,
     maxConcurrent: effective.worker.maxConcurrent,
     store: runStore,
+    grants: runGrantStore,
     activity: runActivity,
+    heartbeatIntervalMs: effective.run.heartbeatIntervalMs,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
@@ -344,6 +557,15 @@ export function apply(ctx: Context, config: Config): void {
     git,
     store: runStore,
     activity: runActivity,
+    heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
   })
   registerRunRecoveryTools(ctx, runRecoveryOperations)
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    orchestratorScopes.release(String(agent.id))
+    return undefined
+  }, { global: true })
+  ctx.effect(() => () => {
+    for (const scope of orchestratorScopes.list()) orchestratorScopes.release(scope.sessionId)
+  }, 'superagent: orchestrator scopes')
 }

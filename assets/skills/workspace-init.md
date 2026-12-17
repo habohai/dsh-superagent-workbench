@@ -1,3 +1,9 @@
+---
+name: workspace-init
+description: Initialize a Superagent Workbench Workspace with its fixed four-range choice, then execute only the selected range.
+disable-model-invocation: false
+user-invocable: true
+---
 # Workspace initialization
 
 This is the `workspace-init` skill. It initializes one Superagent Workbench

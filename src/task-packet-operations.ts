@@ -1,11 +1,16 @@
 /**
  * Task Packet validation and build operations for the bound main Session.
  *
- * A Task Packet is a transient dispatch input, not a persisted file. This
+ * A Task Packet is the validated dispatch input. Validation also materializes
+ * (or refreshes) the ticket's persistent context subset under
+ * `.scratch/<feature>/context/<NN>/`, beside the task worktrees, and points
+ * the Packet at those absolute files instead of copying their text. This
  * module validates the five fixed blocks against real Workspace, Task ticket,
  * Task worktree, and Context ledger state and returns the normalized packet
- * plus its Worker-facing markdown. It never creates resources, changes Task
- * execution state, starts a Worker, or writes a packet file.
+ * plus its Worker-facing markdown. A `Kind: bug` ticket additionally carries
+ * the plugin's diagnosis protocol and the regression evidence its done Report
+ * must contain. It never creates task worktrees, changes Task execution state,
+ * starts a Worker, or writes a packet file.
  *
  * T03 owns the context ledger format and parser, T09 owns Task identity and
  * execution state, T10 owns Task worktree creation/ownership, and T02 owns
@@ -14,7 +19,7 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { readFile } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import {
   CONTEXT_RECORD_ID_PATTERN,
   ContextRecordError,
@@ -22,11 +27,17 @@ import {
 } from './context-record.js'
 import { classifyContextRecords } from './context-brief.js'
 import { parseContextLedger } from './context-ledger-format.js'
-import { REPORT_STATUSES } from './task-tickets.js'
-import type { TaskOperations } from './task-operations.js'
+import { REPORT_STATUSES, isBugKind } from './task-tickets.js'
+import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
+import {
+  TaskContextError,
+  materializeTaskContext,
+  readRepositoryContractTable,
+} from './task-context.js'
+import type { TaskContextFiles } from './task-context.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const TASK_PACKET_REPORT_FIELDS = [
@@ -35,10 +46,97 @@ export const TASK_PACKET_REPORT_FIELDS = [
   'verification',
   'unresolved',
   'continuation',
+  'commits',
+  'needs',
 ] as const
 
 /** Reserved model-facing tool through which the Worker submits its Report. */
 export const TASK_PACKET_REPORT_TOOL = 'structured_output'
+
+/**
+ * Prefixes a bug fix Task must use in its done Report verification so the
+ * regression evidence is machine-checkable. A Worker records the observed
+ * pre-fix failure with the reproduction prefix and the result of the same
+ * reproduction steps after the fix with the post-fix prefix.
+ */
+export const TASK_PACKET_REGRESSION_PREFIXES = {
+  reproduction: 'reproduction:',
+  postFix: 'post-fix:',
+} as const
+
+/**
+ * Stable reference to the plugin-owned diagnosis protocol. The same protocol
+ * text lives in the report-bug skill asset so reporting and fixing share one
+ * definition instead of depending on an external skill.
+ */
+export const TASK_PACKET_DIAGNOSIS_PROTOCOL_REFERENCE =
+  'assets/skills/workspace-report-bug.md#embedded-diagnosis-protocol'
+
+/** Ordered diagnosis protocol steps attached to every Kind: bug Task Packet. */
+export const TASK_PACKET_DIAGNOSIS_STEPS = [
+  'Reproduce: minimize the reproduction steps and record the exact inputs, environment, and the smallest failing sequence.',
+  'Locate layer: classify the likely layer as configuration, contract/spec, implementation, or environment, naming the repository, module, document, or command that points to it.',
+  'Root-cause hypothesis: state one falsifiable hypothesis plus the alternatives already excluded and the evidence for each exclusion.',
+  'Minimal verification: describe the smallest change or probe that confirms or refutes the hypothesis before fixing anything.',
+  'Fix scope: bound the fix to the smallest repository/module/write-path change and name the regression check that proves it.',
+] as const
+
+const REPRODUCTION_EVIDENCE_REQUIREMENT =
+  'Record at least one done Report verification entry beginning with '
+  + `"${TASK_PACKET_REGRESSION_PREFIXES.reproduction}" that shows the reproduction steps `
+  + 'and the observed pre-fix result.'
+
+const POST_FIX_RESULT_REQUIREMENT =
+  'Record at least one done Report verification entry beginning with '
+  + `"${TASK_PACKET_REGRESSION_PREFIXES.postFix}" that shows the result of the same `
+  + 'reproduction steps after the fix.'
+
+const REPRODUCTION_EVIDENCE_PATTERN = new RegExp(
+  '^\\s*(?:reproduction|reproduce|reproduced|repro|before(?:[- ]the)?[- ]fix|复现(?:步骤|结果)?)'
+    // The evidence label may be followed by a short qualifier such as
+    // "evidence", "steps", or "result" before the colon.
+    + '\\s*(?:evidence|steps|result)?\\s*[:：]',
+  'iu',
+)
+
+const POST_FIX_EVIDENCE_PATTERN = new RegExp(
+  '^\\s*(?:post[- ]?fix|after(?:[- ]the)?[- ]fix|fix(?:ed)?\\s+result|fixed|修复后(?:结果)?|修复结果)'
+    + '\\s*(?:result|evidence)?\\s*[:：]',
+  'iu',
+)
+
+/** Bug-only delivery rules added to the Report contract of a Task Packet. */
+const BUG_REPORT_RULES = [
+  'This is a bug fix Task: the done Report must include reproduction evidence '
+    + `(a verification entry beginning with "${TASK_PACKET_REGRESSION_PREFIXES.reproduction}") `
+    + 'and the post-fix result of the same reproduction steps '
+    + `(a verification entry beginning with "${TASK_PACKET_REGRESSION_PREFIXES.postFix}"). `
+    + 'A Report without both cannot complete the Task.',
+  'Bug tickets are created by a human through the plugin only; a Worker that finds another problem '
+    + 'must record it in the Report unresolved field and must not create or mutate a Task ticket.',
+] as const
+
+/**
+ * Return the regression evidence a bug fix Task's done Report is missing.
+ * @param verification - Report verification entries.
+ * @returns one human-readable description per missing piece of evidence; an
+ *   empty array means both reproduction evidence and the post-fix result are
+ *   present.
+ */
+export function missingRegressionEvidence(verification: readonly string[]): string[] {
+  const entries = verification
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(entry => entry.trim())
+    .filter(entry => entry !== '')
+  const missing: string[] = []
+  if (!entries.some(entry => REPRODUCTION_EVIDENCE_PATTERN.test(entry))) {
+    missing.push(`reproduction evidence — ${REPRODUCTION_EVIDENCE_REQUIREMENT}`)
+  }
+  if (!entries.some(entry => POST_FIX_EVIDENCE_PATTERN.test(entry))) {
+    missing.push(`post-fix result — ${POST_FIX_RESULT_REQUIREMENT}`)
+  }
+  return missing
+}
 
 /** Stable failure codes for Task Packet validation. */
 export type TaskPacketErrorCode =
@@ -52,6 +150,8 @@ export type TaskPacketErrorCode =
   | 'invalid-permissions'
   | 'invalid-tools'
   | 'invalid-model-route'
+  | 'context-missing'
+  | 'context-write-failed'
   | 'workspace-changed'
 
 /** Typed Task Packet validation failure. */
@@ -127,6 +227,9 @@ export interface TaskPacketContract {
   nonGoals: string[]
 }
 
+/** Absolute file paths of the ticket context subset a Task Packet references. */
+export type TaskPacketContextFiles = TaskContextFiles
+
 /** One repository resource in a validated Task Packet. */
 export interface TaskPacketRepoResource {
   repo: string
@@ -144,6 +247,8 @@ export interface TaskPacketRepoResource {
 export interface TaskPacketResources {
   readOnly: boolean
   repos: TaskPacketRepoResource[]
+  /** Absolute paths of the persisted per-ticket context subset. */
+  context: TaskPacketContextFiles
 }
 
 /** One confirmed fact resolved from the context ledger. */
@@ -156,6 +261,16 @@ export interface TaskPacketFact {
   author: string
 }
 
+/**
+ * One cited fact as the Task Packet carries it: the record id plus the
+ * absolute path of the materialized facts file. The record text itself is
+ * only in that file.
+ */
+export interface TaskPacketFactReference {
+  id: string
+  path: string
+}
+
 /** Permissions and tools block of a validated Task Packet. */
 export interface TaskPacketPermissions {
   tools: string[]
@@ -164,6 +279,25 @@ export interface TaskPacketPermissions {
   writeBoundary: string[]
   whenToReportOrAsk: string[]
   modelRoute?: TaskPacketModelRoute
+}
+
+/**
+ * Bug-only diagnosis protocol and regression verification plan. It is built
+ * from the ticket's recorded report so a fix Worker receives the same protocol
+ * the human used to file the bug, plus the exact evidence its done Report must
+ * carry.
+ */
+export interface TaskPacketRegressionPlan {
+  protocolReference: string
+  protocolSteps: string[]
+  phenomenon?: string
+  reproduction?: string
+  expected?: string
+  actual?: string
+  requirements: {
+    reproductionEvidence: string
+    postFixResult: string
+  }
 }
 
 /** Delivery contract block of a validated Task Packet. */
@@ -180,8 +314,12 @@ export interface TaskPacketDelivery {
 export interface TaskPacket {
   contract: TaskPacketContract
   resources: TaskPacketResources
-  facts: TaskPacketFact[]
+  /** Absolute context file paths, also reachable through `resources.context`. */
+  context: TaskPacketContextFiles
+  facts: TaskPacketFactReference[]
   permissions: TaskPacketPermissions
+  /** Present only for a Kind: bug ticket; ordinary Tasks carry no plan. */
+  regression?: TaskPacketRegressionPlan
   delivery: TaskPacketDelivery
 }
 
@@ -192,6 +330,8 @@ export interface TaskPacketResult {
   taskId: string
   readOnly: boolean
   cwd: string
+  /** Absolute paths of the persisted per-ticket context subset. */
+  context: TaskPacketContextFiles
   packet: TaskPacket
   markdown: string
 }
@@ -211,15 +351,22 @@ export interface ParsedTaskPacket {
   title: string
   readOnly: boolean
   cwd: string
-  resources: TaskPacketResources
+  resources: {
+    readOnly: boolean
+    repos: TaskPacketRepoResource[]
+    /** Present when the recovered packet was written with context references. */
+    context?: TaskPacketContextFiles
+  }
 }
 
 const REPORT_RULES = [
   'Submit exactly one Report through structured_output before finishing.',
   'status must be one of done, blocked, needs-decision, failed.',
   'A done Report must include non-empty verification evidence.',
+  'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
-  'List artifacts per repository, verification evidence, unresolved questions or risks, and continuation information.',
+  'List artifacts per repository, commits for write Tasks, verification evidence, unresolved questions or risks, and continuation information.',
+  'needs is optional. When a human must still act, set it to an array of answer (a human answer), review (human acceptance), or blocked (human handling); use answer with a needs-decision Report, review with a done Report, and blocked with a blocked or failed Report. A conflicting needs value is rejected by the Host; omit needs when no human action is requested.',
   'If a required resource, fact, or instruction is missing, do not expand scope or context; report it as blocked or needs-decision.',
 ] as const
 
@@ -587,6 +734,11 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
     '## Assigned resources',
     `- Mode: ${packet.resources.readOnly ? 'read-only Task' : 'write Task'}`,
     `- Working directory: ${cwd}`,
+    `- Context directory: ${packet.context.directory}`,
+    `- Ticket file: ${packet.context.ticket}`,
+    `- Spec excerpt file: ${packet.context.specExcerpt}`,
+    `- Facts file: ${packet.context.facts}`,
+    `- Contracts file: ${packet.context.contracts}`,
   ]
   if (packet.resources.repos.length === 0) {
     lines.push('- Repositories: (none assigned)')
@@ -613,13 +765,26 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
     if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
   }
   lines.push('', '## Confirmed facts')
+  lines.push(`- Facts file: ${packet.context.facts}`)
   if (packet.facts.length === 0) {
-    lines.push('- (none cited)')
+    lines.push('- Cited records: (none cited)')
+  } else {
+    lines.push('- Cited records:')
+    for (const fact of packet.facts) lines.push(`  - \`${fact.id}\`: ${fact.path}`)
   }
-  for (const fact of packet.facts) {
-    const text = fact.text.split('\n')
-    lines.push(`- \`${fact.id}\` (${fact.status}, ${fact.origin}, ${fact.date}, ${fact.author}): ${text[0] ?? ''}`)
-    for (const continuation of text.slice(1)) lines.push(`  ${continuation}`)
+  if (packet.regression !== undefined) {
+    const regression = packet.regression
+    lines.push('', '## Bug diagnosis and regression')
+    lines.push(`- Diagnosis protocol: ${regression.protocolReference}`)
+    lines.push('- Protocol steps:')
+    for (const step of regression.protocolSteps) lines.push(`  - ${step}`)
+    if (regression.phenomenon !== undefined) lines.push(`- Reported phenomenon: ${regression.phenomenon}`)
+    if (regression.reproduction !== undefined) lines.push(`- Reported reproduction: ${regression.reproduction}`)
+    if (regression.expected !== undefined) lines.push(`- Expected: ${regression.expected}`)
+    if (regression.actual !== undefined) lines.push(`- Actual: ${regression.actual}`)
+    lines.push('- Required regression evidence in the done Report:')
+    lines.push(`  - Reproduction evidence: ${regression.requirements.reproductionEvidence}`)
+    lines.push(`  - Post-fix result: ${regression.requirements.postFixResult}`)
   }
   lines.push('', '## Permissions and tools')
   lines.push(`- Tools: ${packet.permissions.tools.join(', ')}`)
@@ -684,6 +849,11 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
   const section = lines.slice(headingIndex + 1, end)
   let readOnly: boolean | undefined
   let cwd: string | undefined
+  let contextDirectory: string | undefined
+  let contextTicket: string | undefined
+  let contextSpecExcerpt: string | undefined
+  let contextFacts: string | undefined
+  let contextContracts: string | undefined
   const repos: TaskPacketRepoResource[] = []
   interface DraftRepo extends Partial<TaskPacketRepoResource> {
     repo: string
@@ -732,6 +902,26 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       }
       if (value.startsWith('Working directory:')) {
         cwd = value.slice('Working directory:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Context directory:')) {
+        contextDirectory = value.slice('Context directory:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Ticket file:')) {
+        contextTicket = value.slice('Ticket file:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Spec excerpt file:')) {
+        contextSpecExcerpt = value.slice('Spec excerpt file:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Facts file:')) {
+        contextFacts = value.slice('Facts file:'.length).trim()
+        continue
+      }
+      if (value.startsWith('Contracts file:')) {
+        contextContracts = value.slice('Contracts file:'.length).trim()
         continue
       }
       const repoMatch = /^Repository `([^`]+)`$/u.exec(value)
@@ -797,22 +987,61 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       fail('invalid-resources', `Recovered read-only Task Packet ${taskId} assigns writable paths or modules to ${JSON.stringify(repo.repo)}.`)
     }
   }
+  const context = contextDirectory !== undefined
+    && contextTicket !== undefined
+    && contextSpecExcerpt !== undefined
+    && contextFacts !== undefined
+    && contextContracts !== undefined
+    ? {
+      directory: contextDirectory,
+      ticket: contextTicket,
+      specExcerpt: contextSpecExcerpt,
+      facts: contextFacts,
+      contracts: contextContracts,
+    }
+    : undefined
   return {
     taskId,
     title,
     readOnly,
     cwd,
-    resources: { readOnly, repos },
+    resources: { readOnly, repos, ...(context === undefined ? {} : { context }) },
   }
 }
 
-function deliveryContract(): TaskPacketDelivery {
+/**
+ * Build the bug-only diagnosis and regression plan from the ticket's recorded
+ * bug report. The protocol is attached rather than assumed so the fix Worker
+ * receives the same requirements the reporter saw.
+ * @param task - the bug ticket view being dispatched.
+ * @returns the complete regression plan carried by the Task Packet.
+ */
+function buildRegressionPlan(task: TaskView): TaskPacketRegressionPlan {
+  const phenomenon = task.phenomenon?.trim()
+  const reproduction = task.reproduction?.trim()
+  const expected = task.expected?.trim()
+  const actual = task.actual?.trim()
+  return {
+    protocolReference: TASK_PACKET_DIAGNOSIS_PROTOCOL_REFERENCE,
+    protocolSteps: [...TASK_PACKET_DIAGNOSIS_STEPS],
+    ...(phenomenon === undefined || phenomenon === '' ? {} : { phenomenon }),
+    ...(reproduction === undefined || reproduction === '' ? {} : { reproduction }),
+    ...(expected === undefined || expected === '' ? {} : { expected }),
+    ...(actual === undefined || actual === '' ? {} : { actual }),
+    requirements: {
+      reproductionEvidence: REPRODUCTION_EVIDENCE_REQUIREMENT,
+      postFixResult: POST_FIX_RESULT_REQUIREMENT,
+    },
+  }
+}
+
+function deliveryContract(bug: boolean): TaskPacketDelivery {
   return {
     report: {
       tool: TASK_PACKET_REPORT_TOOL,
       fields: [...TASK_PACKET_REPORT_FIELDS],
       statuses: [...REPORT_STATUSES],
-      rules: [...REPORT_RULES],
+      rules: [...REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],
     },
   }
 }
@@ -919,8 +1148,12 @@ export function createTaskPacketOperations(deps: {
       }
 
       const layout = await inspectWorkspaceLayout(root)
+      const listed = new Set(layout.repos.filter(candidate => candidate.listed).map(candidate => candidate.slot))
+      for (const row of (await readRepositoryContractTable(root)).rows) listed.add(row.repo)
       for (const resource of resources) {
-        const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+        const repo = layout.repos.find(
+          candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
+        )
         if (repo === undefined) {
           fail(
             'resource-missing',
@@ -944,7 +1177,9 @@ export function createTaskPacketOperations(deps: {
       const resolvedRepos: TaskPacketRepoResource[] = []
       if (readOnly) {
         for (const resource of resources) {
-          const repo = layout.repos.find(candidate => candidate.listed && candidate.slot === resource.repo)
+          const repo = layout.repos.find(
+            candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
+          )
           resolvedRepos.push({
             repo: resource.repo,
             requirementWorktree: repo?.path ?? '',
@@ -1006,6 +1241,35 @@ export function createTaskPacketOperations(deps: {
         facts.push(await resolveFact(root, fact))
       }
 
+      // The context subset is a persisted, per-ticket set of files next to the
+      // task worktrees. Refreshing it on every validated packet keeps the
+      // files current without appending duplicates; the Task Packet carries
+      // only absolute references to them.
+      let contextFiles: TaskContextFiles
+      try {
+        const ticketContent = await readFile(join(root, read.task.file), 'utf8')
+        contextFiles = await materializeTaskContext({
+          workspaceRoot: root,
+          feature: read.feature,
+          taskId: read.task.id,
+          ticketNumber: read.task.number,
+          ticketContent,
+          facts,
+          repos: resolvedRepos.map(repo => repo.repo),
+        })
+      } catch (error) {
+        if (error instanceof TaskContextError) fail(error.code, error.message, error.details)
+        throw error
+      }
+      const factReferences: TaskPacketFactReference[] = facts.map(fact => ({
+        id: fact.id,
+        path: contextFiles.facts,
+      }))
+
+      // A Kind: bug ticket carries the plugin's diagnosis protocol and the
+      // explicit regression evidence its done Report must contain. Ordinary
+      // Tasks keep the exact packet shape and delivery rules they had before.
+      const regression = isBugKind(read.task.kind) ? buildRegressionPlan(read.task) : undefined
       const packet: TaskPacket = {
         contract: {
           id: read.task.id,
@@ -1017,10 +1281,13 @@ export function createTaskPacketOperations(deps: {
         resources: {
           readOnly,
           repos: resolvedRepos,
+          context: contextFiles,
         },
-        facts,
+        context: contextFiles,
+        facts: factReferences,
         permissions,
-        delivery: deliveryContract(),
+        ...(regression === undefined ? {} : { regression }),
+        delivery: deliveryContract(regression !== undefined),
       }
       return {
         workspace: root,
@@ -1028,6 +1295,7 @@ export function createTaskPacketOperations(deps: {
         taskId: read.task.id,
         readOnly,
         cwd,
+        context: contextFiles,
         packet,
         markdown: renderTaskPacketMarkdown(packet, cwd),
       }

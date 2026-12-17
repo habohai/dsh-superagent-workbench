@@ -24,6 +24,8 @@ const REPORT_OUTPUT_SCHEMA = {
     verification: { type: 'array', required: true, items: { type: 'string' } },
     unresolved: { type: 'array', required: true, items: { type: 'string' } },
     continuation: { type: 'string', required: true },
+    commits: { type: 'array', items: { type: 'string' } },
+    needs: { type: 'array', items: { type: 'string' } },
   },
 } as const
 

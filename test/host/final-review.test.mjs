@@ -159,9 +159,12 @@ async function followupUser(agent, text) {
 
 async function runFeature(agent, feature, numbers) {
   await followupUser(agent, '/workspace-run')
+  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature })
+  assert.equal(issued.isError, false, issued.text)
   const started = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature,
+    grantId: issued.result.value.grantId,
     plan: numbers.map(number => runPlan(feature, number)),
   })
   assert.equal(started.isError, false, started.text)

@@ -14,6 +14,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { ContextOperations } from './context-operations.js'
@@ -31,7 +32,7 @@ import { WorkerSessionRecordError, readWorkerSessionEvidence } from './worker-se
 import type { WorkerSessionEvidence } from './worker-session-record.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import {
-  defaultWorkspaceRunActivity,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
   WorkspaceRunActivity,
 } from './workspace-run-activity.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
@@ -166,11 +167,16 @@ export function createRunRecoveryOperations(
     git: GitRunner
     store?: WorkspaceRunStore
     activity?: WorkspaceRunActivity
+    /** Age after which a lease heartbeat is stale; falls back to the Config default. */
+    heartbeatTimeoutMs?: number
   },
 ): RunRecoveryOperations {
   const { workspace, tasks } = deps
   const store = deps.store ?? new WorkspaceRunStore()
-  const activity = deps.activity ?? defaultWorkspaceRunActivity
+  const activity = deps.activity ?? new WorkspaceRunActivity({
+    heartbeatTimeoutMs: deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
+    isHolderActive: holder => ctx.agents.get(SessionId(holder)) !== undefined,
+  })
 
   async function boundRoot(agent: Agent, signal: AbortSignal | undefined): Promise<string> {
     return (await workspace.requireBoundMain({
@@ -351,6 +357,7 @@ export function createRunRecoveryOperations(
       verification: report.verification,
       unresolved: report.unresolved,
       continuation: report.continuation,
+      ...(report.needs === undefined ? {} : { needs: report.needs }),
       ...signalOption,
     })
     const mutated = await applyState(nextState)
@@ -457,13 +464,20 @@ export function createRunRecoveryOperations(
             `The Session's bound Workspace changed from ${root} to ${current} while recovery was waiting.`,
           )
         }
-        const lease = activity.tryAcquire(root, 'recovery')
+        const lease = await activity.tryAcquire(root, 'recovery', String(agent.id))
         if (lease === undefined) {
-          const active = activity.activeKind(root)
+          const snapshot = await activity.snapshot(root)
+          const active = snapshot?.kind ?? activity.activeKind(root)
+          const holder = snapshot === undefined
+            ? ''
+            : ` It is held by Session ${snapshot.holder} (${snapshot.kind}); `
+              + `heartbeat ${snapshot.heartbeatAt} is ${Number.isFinite(snapshot.heartbeatAgeMs) ? `${snapshot.heartbeatAgeMs}ms` : 'an unreadable age'} old `
+              + `and the holder is ${snapshot.holderActive ? 'live' : 'not live'}.`
           throw new RunRecoveryError(
             'workspace-busy',
             `Cannot recover while a live ${active === 'run' ? '/workspace-run loop' : 'Workspace activity'} is active for this Workspace. `
-              + 'Wait for it to finish; recovery will not reclassify a running Task with a live Worker or duplicate its Report.',
+              + 'Wait for it to finish; recovery will not reclassify a running Task with a live Worker or duplicate its Report.'
+              + holder,
           )
         }
         try {
@@ -484,6 +498,9 @@ export function createRunRecoveryOperations(
                 : `execution is ${task.execution}; recovery only scans running Tasks`,
             }))
           const warnings: string[] = []
+          if (lease.reclaimed !== undefined) {
+            warnings.push(`Reclaimed a stale Workspace recovery lease: ${lease.reclaimed.reason}.`)
+          }
           const results: RunRecoveryTaskResult[] = []
 
           const key = workspaceRunStateKey(root, feature)
@@ -558,8 +575,8 @@ export function createRunRecoveryOperations(
           if (followUpCount > 0) lines.push('Human follow-up is required for the recovered Task(s); see each followUp list.')
           if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
           lines.push(
-            'No Worker was launched, no merge or rollback was performed, no worktree, branch, or uncommitted content was deleted, '
-              + 'and no triage Status was changed.',
+            'No orchestrator Session was rebuilt, no Worker was launched, no merge or rollback was performed, '
+              + 'no worktree, branch, or uncommitted content was deleted, and no triage Status was changed.',
           )
           return {
             workspace: root,
@@ -572,7 +589,13 @@ export function createRunRecoveryOperations(
             message: lines.join('\n'),
           }
         } finally {
-          lease.release()
+          try {
+            await lease.release()
+          } catch (error) {
+            // The in-process entry is already gone; the durable heartbeat will
+            // go stale and become reclaimable. Preserve the recovery result.
+            ctx.logger.warn('superagent: releasing the Workspace recovery lease failed: %o', error)
+          }
         }
       })
     },

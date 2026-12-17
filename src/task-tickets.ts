@@ -3,9 +3,13 @@
  *
  * Tickets live in `.scratch/<feature>/issues/NN-slug.md`. Triage fields
  * (`What to build`, `Blocked by`, `Status`) are read-only for this module; the
- * plugin-owned execution fields and the `## Executions` section are the only
- * regions it rewrites. All other lines are preserved in place.
+ * plugin-owned execution fields, the human-triggered `External` links, and the
+ * `## Executions` section are the only regions it rewrites. All other lines are
+ * preserved in place.
  */
+
+import type { TrackerPlatform } from './issue-tracker.js'
+import { TRACKER_PLATFORMS } from './issue-tracker.js'
 
 export const EXECUTION_STATES = [
   'pending',
@@ -25,6 +29,52 @@ export const REPORT_STATUSES = ['done', 'blocked', 'needs-decision', 'failed'] a
 /** Report status a Worker can submit. */
 export type ReportStatus = (typeof REPORT_STATUSES)[number]
 
+/**
+ * Structured human need a Worker Report can declare. The value says what a
+ * person still has to do: answer a question, review/accept the result, or
+ * handle a blocked/failed ticket. The Host validates the value against the
+ * Report status and ticket execution state; it is never inferred from prose.
+ */
+export const REPORT_NEEDS = ['answer', 'review', 'blocked'] as const
+
+/** One structured human need declared by a Worker Report. */
+export type ReportNeed = (typeof REPORT_NEEDS)[number]
+
+/**
+ * Normalize a structured Report `needs` value.
+ * @param value - candidate array of need kinds.
+ * @returns the deduplicated needs, or a human-readable invalidity reason.
+ */
+export function normalizeReportNeeds(
+  value: unknown,
+): { ok: true; needs: ReportNeed[] } | { ok: false; reason: string } {
+  if (value === undefined) return { ok: true, needs: [] }
+  if (!Array.isArray(value)) {
+    return { ok: false, reason: 'Report needs must be an array of answer, review, or blocked.' }
+  }
+  const needs: ReportNeed[] = []
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== 'string' || !(REPORT_NEEDS as readonly string[]).includes(entry)) {
+      return {
+        ok: false,
+        reason: `Report needs[${index}] must be one of ${REPORT_NEEDS.join(', ')}; received ${JSON.stringify(entry)}.`,
+      }
+    }
+    if (!needs.includes(entry as ReportNeed)) needs.push(entry as ReportNeed)
+  }
+  return { ok: true, needs }
+}
+
+function parseReportNeedsText(value: string): ReportNeed[] {
+  const needs: ReportNeed[] = []
+  for (const raw of value.split(/[\s,，;；]+/u)) {
+    const token = raw.trim().toLowerCase()
+    if (token === '' || !(REPORT_NEEDS as readonly string[]).includes(token)) continue
+    if (!needs.includes(token as ReportNeed)) needs.push(token as ReportNeed)
+  }
+  return needs
+}
+
 export const EXECUTIONS_HEADING = '## Executions'
 export const EXECUTIONS_PLACEHOLDER = '<!-- Execution reports append below this line. -->'
 
@@ -40,6 +90,7 @@ export interface ExecutionEntry {
   verification?: string[]
   unresolved?: string[]
   continuation?: string
+  needs?: ReportNeed[]
 }
 
 /** Parsed fields of one Task ticket. */
@@ -49,10 +100,306 @@ export interface ParsedTicket {
   whatToBuild?: string
   blockedBy: string
   triageStatus?: string
+  kind?: string
+  regressionOf?: string
+  phenomenon?: string
+  reproduction?: string
+  expected?: string
+  actual?: string
+  originatingTask?: string
+  discoverySource?: string
   execution?: string
   worker?: string
   reports?: string
   executionEntries: ExecutionEntry[]
+  externals: TicketExternalReference[]
+}
+
+/** Ticket kinds the plugin understands; an absent Kind is a normal Task. */
+export const TICKET_KINDS = ['bug'] as const
+
+/** Recognized ticket kind value. */
+export type TicketKind = (typeof TICKET_KINDS)[number]
+
+/** One resolved feature-qualified regression reference. */
+export interface RegressionReference {
+  feature: string
+  number: string
+  id: string
+}
+
+/**
+ * One `**External:**` issue link recorded in a ticket head.
+ *
+ * The local ticket may carry several entries, one per remote repository. The
+ * `platform + owner/repo + number` triple is the idempotency key for pushes.
+ */
+export interface TicketExternalReference {
+  platform: TrackerPlatform
+  ownerRepo: string
+  number: string
+  url: string
+}
+
+const EXTERNAL_LINE_PATTERN = /^\*\*External:\*\*\s+([A-Za-z][A-Za-z0-9_-]*):(\S+?)#(\d+)\s+(\S+)\s*$/u
+
+function isTrackerPlatform(value: string): value is TrackerPlatform {
+  return (TRACKER_PLATFORMS as readonly string[]).includes(value)
+}
+
+function validOwnerRepo(value: string): boolean {
+  const segments = value.split('/')
+  if (segments.length < 2) return false
+  return segments.every(segment => segment !== '' && segment !== '.' && segment !== '..'
+    && !/[\s#]/u.test(segment))
+}
+
+function validExternalUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Normalize and validate one external issue reference.
+ * @param value - candidate reference.
+ * @returns the normalized reference, or undefined when invalid.
+ */
+export function normalizeTicketExternalReference(
+  value: TicketExternalReference,
+): TicketExternalReference | undefined {
+  if (!isTrackerPlatform(value.platform)) return undefined
+  if (!validOwnerRepo(value.ownerRepo)) return undefined
+  if (!/^\d+$/u.test(value.number)) return undefined
+  if (!validExternalUrl(value.url)) return undefined
+  return {
+    platform: value.platform,
+    ownerRepo: value.ownerRepo,
+    number: normalizeNumberKey(value.number),
+    url: value.url,
+  }
+}
+
+/**
+ * Parse one `**External:**` line.
+ * @param line - one ticket line.
+ * @returns the normalized reference, or undefined for any other line.
+ */
+export function parseExternalReferenceLine(line: string): TicketExternalReference | undefined {
+  const match = EXTERNAL_LINE_PATTERN.exec(line.trim())
+  if (match === null) return undefined
+  const platform = (match[1] ?? '').toLocaleLowerCase()
+  if (!isTrackerPlatform(platform)) return undefined
+  return normalizeTicketExternalReference({
+    platform,
+    ownerRepo: match[2] ?? '',
+    number: match[3] ?? '',
+    url: match[4] ?? '',
+  })
+}
+
+/**
+ * Format one external link exactly as it is stored in the ticket head.
+ * @param reference - normalized external reference.
+ * @returns the `**External:**` line.
+ */
+export function formatExternalReference(reference: TicketExternalReference): string {
+  return `**External:** ${reference.platform}:${reference.ownerRepo}#${reference.number} ${reference.url}`
+}
+
+/**
+ * Idempotency key for one external issue reference.
+ * @param reference - platform, owner/repo, and number of a recorded issue.
+ * @returns a case-insensitive key used to detect duplicates.
+ */
+export function ticketExternalKey(
+  reference: Pick<TicketExternalReference, 'platform' | 'ownerRepo' | 'number'>,
+): string {
+  return [
+    reference.platform.toLocaleLowerCase(),
+    reference.ownerRepo.toLocaleLowerCase(),
+    normalizeNumberKey(reference.number),
+  ].join('\u0000')
+}
+
+/**
+ * Normalize a `**Kind:**` value. An absent or blank Kind stays undefined so
+ * every pre-existing ticket keeps parsing as a normal Task.
+ * @param value - raw Kind field value.
+ * @returns the lowercase kind, or undefined.
+ */
+export function normalizeTicketKind(value: string | undefined): string | undefined {
+  const text = value?.trim().toLowerCase()
+  return text === undefined || text === '' ? undefined : text
+}
+
+/**
+ * Whether a ticket is explicitly marked as a bug.
+ * @param value - parsed Kind field value.
+ * @returns true only for `Kind: bug`.
+ */
+export function isBugKind(value: string | undefined): boolean {
+  return normalizeTicketKind(value) === 'bug'
+}
+
+/**
+ * Whether a `**Regression of:**` value explicitly opts out of a target.
+ * @param value - raw Regression of field value.
+ * @returns true for the explicit "无"/none forms.
+ */
+export function isNoRegression(value: string | undefined): boolean {
+  const text = value?.trim() ?? ''
+  if (text === '') return false
+  return /^(?:无|none|n\/a|—|–|-+)[.。]?$/iu.test(text)
+    || /^无\s*(?:[（(][^）)]*[）)])?[.。]?$/u.test(text)
+}
+
+/**
+ * Parse a `<feature>/<NN>` regression reference. A bare `<NN>` resolves
+ * against the ticket's own feature.
+ * @param value - raw Regression of field value.
+ * @param feature - feature owning the ticket.
+ * @returns the normalized reference, or undefined when the value is not a
+ *   ticket id.
+ */
+export function parseRegressionReference(
+  value: string,
+  feature: string,
+): RegressionReference | undefined {
+  const raw = value.trim()
+  const qualified = /^([^/\s]+)\/(\d+)$/u.exec(raw)
+  if (qualified !== null) {
+    const referencedFeature = qualified[1] ?? ''
+    const number = qualified[2] ?? ''
+    return { feature: referencedFeature, number, id: `${referencedFeature}/${number}` }
+  }
+  const numeric = /^#?(\d+)$/u.exec(raw)
+  if (numeric !== null) {
+    const number = numeric[1] ?? ''
+    return { feature, number, id: `${feature}/${number}` }
+  }
+  return undefined
+}
+
+/**
+ * Build the file-name slug for a new ticket title. Unicode letters and digits
+ * are kept so a Chinese bug title still yields a stable file name.
+ * @param title - ticket title.
+ * @returns a non-empty lowercase slug.
+ */
+export function ticketSlug(title: string): string {
+  const slug = title
+    .toLocaleLowerCase()
+    .replace(/[^\p{Letter}\p{Number}]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 60)
+    .replace(/-+$/u, '')
+  return slug === '' ? 'bug' : slug
+}
+
+/** Input for rendering one new bug ticket. */
+export interface BugTicketDraft {
+  number: string
+  title: string
+  phenomenon: string
+  reproduction: string
+  expected: string
+  actual: string
+  regressionOf: string
+  originatingTask: string
+  discoverySource?: string
+  /** External issue this ticket was imported from, recorded in the head. */
+  external?: TicketExternalReference
+  /** The main Session's verdict recorded for an imported bug issue. */
+  verdict?: ImportedBugVerdict
+}
+
+/** The verdict recorded on an imported bug ticket. */
+export interface ImportedBugVerdict {
+  verdict: string
+  reasoning: string
+  references: string[]
+}
+
+/**
+ * Render a new local bug Task ticket. The ticket is immediately dispatchable:
+ * `Status: ready-for-agent` and an empty `Blocked by`.
+ * @param draft - normalized bug report fields.
+ * @returns the whole ticket markdown.
+ */
+export function renderBugTicket(draft: BugTicketDraft): string {
+  return [
+    `# ${draft.number}: ${draft.title}`,
+    '',
+    `**What to build:** Fix the reported bug: ${draft.title}`,
+    '',
+    '**Blocked by:** None (can start immediately)',
+    '',
+    '**Status:** ready-for-agent',
+    '',
+    '**Kind:** bug',
+    `**Regression of:** ${draft.regressionOf}`,
+    ...(draft.discoverySource === undefined ? [] : [`**Discovery source:** ${draft.discoverySource}`]),
+    ...(draft.external === undefined ? [] : [formatExternalReference(draft.external)]),
+    '',
+    '## Bug report',
+    '',
+    `**Phenomenon:** ${draft.phenomenon}`,
+    `**Reproduction:** ${draft.reproduction}`,
+    `**Expected:** ${draft.expected}`,
+    `**Actual:** ${draft.actual}`,
+    `**Originating Task:** ${draft.originatingTask}`,
+    '',
+    ...(draft.verdict === undefined ? [] : [
+      '## Import verdict',
+      '',
+      `**Verdict:** ${draft.verdict.verdict}`,
+      `**Reasoning:** ${draft.verdict.reasoning}`,
+      '**References:**',
+      ...draft.verdict.references.map(reference => `- ${reference}`),
+      '',
+    ]),
+    '- [ ] Reproduce the reported phenomenon.',
+    '- [ ] Fix the root cause within the fix Task scope.',
+    '- [ ] Verify the fix with the reproduction steps and record the result.',
+    '',
+  ].join('\n')
+}
+
+function similarityTokens(text: string): Set<string> {
+  const normalized = text.toLocaleLowerCase()
+  const tokens = new Set<string>()
+  for (const word of normalized.match(/[a-z0-9]+/gu) ?? []) {
+    if (word.length > 1) tokens.add(word)
+  }
+  const han = normalized.replace(/[^\p{Script=Han}]/gu, '')
+  for (let index = 0; index < han.length - 1; index += 1) {
+    tokens.add(han.slice(index, index + 2))
+  }
+  if (han.length === 1) tokens.add(han)
+  return tokens
+}
+
+/**
+ * Token Jaccard similarity used for near-duplicate bug hints. ASCII words and
+ * Chinese character bigrams are compared so both languages work without an
+ * external search dependency.
+ * @param left - one text block.
+ * @param right - the other text block.
+ * @returns 0..1 similarity.
+ */
+export function bugTextSimilarity(left: string, right: string): number {
+  const first = similarityTokens(left)
+  const second = similarityTokens(right)
+  if (first.size === 0 || second.size === 0) return 0
+  let intersection = 0
+  for (const token of first) {
+    if (second.has(token)) intersection += 1
+  }
+  return intersection / (first.size + second.size - intersection)
 }
 
 interface DocumentLines {
@@ -118,7 +465,7 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
       continue
     }
     if (current === undefined) continue
-    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
+    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Needs|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
     if (field !== null) {
       listField = undefined
       const value = field[2] ?? ''
@@ -130,6 +477,11 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
         case 'Time': current.time = value; break
         case 'Summary': current.summary = value; break
         case 'Reference': current.reference = value; break
+        case 'Needs': {
+          const needs = parseReportNeedsText(value)
+          if (needs.length > 0) current.needs = needs
+          break
+        }
         case 'Artifacts':
           current.artifacts = listValue
           if (trimmed === '') listField = 'artifacts'
@@ -171,10 +523,28 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
   let whatToBuild: string | undefined
   let blockedBy = ''
   let triageStatus: string | undefined
+  let kind: string | undefined
+  let regressionOf: string | undefined
+  let phenomenon: string | undefined
+  let reproduction: string | undefined
+  let expected: string | undefined
+  let actual: string | undefined
+  let originatingTask: string | undefined
+  let discoverySource: string | undefined
   let execution: string | undefined
   let worker: string | undefined
   let reports: string | undefined
+  const externals: TicketExternalReference[] = []
+  let inHead = true
   for (const line of document.lines) {
+    if (/^## /u.test(line)) inHead = false
+    if (inHead) {
+      const external = parseExternalReferenceLine(line)
+      if (external !== undefined) {
+        externals.push(external)
+        continue
+      }
+    }
     if (heading === undefined) {
       const titleMatch = /^#\s+(.+?)\s*$/u.exec(line)
       if (titleMatch !== null) {
@@ -182,7 +552,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
         continue
       }
     }
-    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
+    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Kind|Regression of|Phenomenon|Reproduction|Expected|Actual|Originating Task|Discovery source|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
     if (fieldMatch === null) continue
     const key = fieldMatch[1]
     const value = (fieldMatch[2] ?? '').trim()
@@ -190,6 +560,14 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
       case 'What to build': if (whatToBuild === undefined) whatToBuild = value; break
       case 'Blocked by': if (blockedBy === '') blockedBy = value; break
       case 'Status': if (triageStatus === undefined && value !== '') triageStatus = value; break
+      case 'Kind': if (kind === undefined && value !== '') kind = value; break
+      case 'Regression of': if (regressionOf === undefined && value !== '') regressionOf = value; break
+      case 'Phenomenon': if (phenomenon === undefined && value !== '') phenomenon = value; break
+      case 'Reproduction': if (reproduction === undefined && value !== '') reproduction = value; break
+      case 'Expected': if (expected === undefined && value !== '') expected = value; break
+      case 'Actual': if (actual === undefined && value !== '') actual = value; break
+      case 'Originating Task': if (originatingTask === undefined && value !== '') originatingTask = value; break
+      case 'Discovery source': if (discoverySource === undefined && value !== '') discoverySource = value; break
       case 'Execution': if (execution === undefined && value !== '') execution = value; break
       case 'Worker': if (worker === undefined && value !== '') worker = value; break
       case 'Reports': if (reports === undefined && value !== '') reports = value; break
@@ -201,11 +579,65 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
     ...(whatToBuild === undefined ? {} : { whatToBuild }),
     blockedBy,
     ...(triageStatus === undefined ? {} : { triageStatus }),
+    ...(kind === undefined ? {} : { kind }),
+    ...(regressionOf === undefined ? {} : { regressionOf }),
+    ...(phenomenon === undefined ? {} : { phenomenon }),
+    ...(reproduction === undefined ? {} : { reproduction }),
+    ...(expected === undefined ? {} : { expected }),
+    ...(actual === undefined ? {} : { actual }),
+    ...(originatingTask === undefined ? {} : { originatingTask }),
+    ...(discoverySource === undefined ? {} : { discoverySource }),
     ...(execution === undefined ? {} : { execution }),
     ...(worker === undefined ? {} : { worker }),
     ...(reports === undefined ? {} : { reports }),
     executionEntries: parseExecutions(document.lines),
+    externals,
   }
+}
+
+/**
+ * Insert or replace one `**External:**` line in the ticket head. Other content
+ * is preserved byte-for-byte, and repeating the same triple/title/url is
+ * idempotent.
+ * @param content - current ticket markdown.
+ * @param reference - normalized external reference to record.
+ * @returns updated content and whether anything changed.
+ */
+export function upsertExternalReference(
+  content: string,
+  reference: TicketExternalReference,
+): { content: string; changed: boolean } {
+  const normalized = normalizeTicketExternalReference(reference)
+  if (normalized === undefined) {
+    throw new TypeError('External reference must name a supported platform, owner/repo, number, and http(s) URL.')
+  }
+  const document = splitDocument(content)
+  const formatted = formatExternalReference(normalized)
+  const key = ticketExternalKey(normalized)
+  for (let index = 0; index < document.lines.length; index += 1) {
+    const existing = parseExternalReferenceLine(document.lines[index] ?? '')
+    if (existing === undefined || ticketExternalKey(existing) !== key) continue
+    if (document.lines[index] === formatted) return { content, changed: false }
+    document.lines[index] = formatted
+    return { content: joinDocument(document), changed: true }
+  }
+  let headEnd = document.lines.findIndex(line => /^## /u.test(line))
+  if (headEnd === -1) headEnd = document.lines.length
+  let lastField = -1
+  for (let index = 0; index < headEnd; index += 1) {
+    if (/^\*\*[^*\n]+:\*\*/u.test(document.lines[index] ?? '')) lastField = index
+  }
+  let at = lastField === -1 ? 1 : lastField + 1
+  if (at > document.lines.length) at = document.lines.length
+  if (at > 0 && document.lines[at - 1] !== '') {
+    document.lines.splice(at, 0, '')
+    at += 1
+  }
+  document.lines.splice(at, 0, formatted)
+  if (document.lines[at + 1] !== undefined && document.lines[at + 1] !== '') {
+    document.lines.splice(at + 1, 0, '')
+  }
+  return { content: joinDocument(document), changed: true }
 }
 
 const RELATED_FIELDS = ['Execution', 'Worker', 'Reports'] as const
@@ -325,6 +757,7 @@ function appendExecutionEntryBlock(lines: string[], entry: ExecutionEntry): void
     ...(entry.time === undefined ? [] : [`- **Time:** ${entry.time}`]),
     ...(entry.summary === undefined ? [] : [`- **Summary:** ${entry.summary}`]),
     ...(entry.reference === undefined ? [] : [`- **Reference:** ${entry.reference}`]),
+    ...(entry.needs === undefined ? [] : [`- **Needs:** ${entry.needs.join(', ')}`]),
     ...reportListLines('Artifacts', entry.artifacts),
     ...reportListLines('Verification', entry.verification),
     ...reportListLines('Unresolved', entry.unresolved),
@@ -348,6 +781,7 @@ function reportIdentity(entry: {
   verification?: string[]
   unresolved?: string[]
   continuation?: string
+  needs?: ReportNeed[]
 }): string {
   return [
     entry.status,
@@ -358,6 +792,7 @@ function reportIdentity(entry: {
     JSON.stringify(entry.verification ?? null),
     JSON.stringify(entry.unresolved ?? null),
     entry.continuation ?? '',
+    JSON.stringify(entry.needs ?? null),
   ].join('\u0000')
 }
 
@@ -393,6 +828,7 @@ export function appendExecutionReport(
     verification?: string[]
     unresolved?: string[]
     continuation?: string
+    needs?: ReportNeed[]
     time: string
   },
 ): { content: string; entry: ExecutionEntry; changed: boolean } {
@@ -402,6 +838,8 @@ export function appendExecutionReport(
   const verification = singleLineList(values.verification)
   const unresolved = singleLineList(values.unresolved)
   const continuation = singleLine(values.continuation)
+  const normalizedNeeds = normalizeReportNeeds(values.needs)
+  if (!normalizedNeeds.ok) throw new TypeError(normalizedNeeds.reason)
   const candidate = {
     status: values.status,
     worker: values.worker,
@@ -411,6 +849,7 @@ export function appendExecutionReport(
     ...(verification === undefined ? {} : { verification }),
     ...(unresolved === undefined ? {} : { unresolved }),
     ...(continuation === undefined ? {} : { continuation }),
+    ...(normalizedNeeds.needs.length === 0 ? {} : { needs: normalizedNeeds.needs }),
   }
   let entry = entries.find(existing => reportIdentity(existing) === reportIdentity(candidate))
   let appended = false
@@ -427,6 +866,7 @@ export function appendExecutionReport(
       ...(candidate.verification === undefined ? {} : { verification: candidate.verification }),
       ...(candidate.unresolved === undefined ? {} : { unresolved: candidate.unresolved }),
       ...(candidate.continuation === undefined ? {} : { continuation: candidate.continuation }),
+      ...(candidate.needs === undefined ? {} : { needs: candidate.needs }),
     }
     entries.push(entry)
     appended = true

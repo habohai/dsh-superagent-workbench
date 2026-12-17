@@ -28,9 +28,21 @@ export interface WorkspaceRunRecord {
   workspace: string
   feature: string
   mainSessionId: string
+  /**
+   * Session that owns the run loop: the orchestrator Session for a delegated
+   * run, otherwise the main Session that started it. Absent only in legacy
+   * records written before ownership was recorded.
+   */
+  owner?: string
+  /** Run grant that authorized this run; absent only in legacy records. */
+  grantId?: string
   status: 'running' | 'stopped' | 'completed'
   startedAt: string
   updatedAt: string
+  /** RFC 3339 time of the latest heartbeat written by the live run loop. */
+  heartbeatAt?: string
+  /** Monotonic count of heartbeats recorded for this run. */
+  heartbeatCount?: number
   stoppedAt?: string
   stopReason?: string
   stopTaskId?: string
@@ -39,9 +51,34 @@ export interface WorkspaceRunRecord {
   tasks: Record<string, WorkspaceRunTaskState>
 }
 
-/** Consumed explicit-invocation event sequence for one main Session. */
+/**
+ * Consumed explicit-invocation event sequence for one main Session. Grant
+ * issuance (never run start) advances this counter; a new grant therefore
+ * always needs a new human invocation.
+ */
 export interface WorkspaceRunSessionState {
   consumedInvocationSeq: number
+}
+
+/**
+ * Durable per-Workspace activity lease.
+ *
+ * The run and recovery paths share one exclusive lease per Workspace root.
+ * Its validity comes from the holder's activity in the Host plus heartbeat
+ * freshness, never from the process-local map alone: a lease whose holder is
+ * gone, or whose heartbeat has fallen behind the configured timeout, is stale
+ * and may be reclaimed with an explicit reason.
+ */
+export interface WorkspaceRunLeaseRecord {
+  /** Unique id of this acquisition; a reclaimed lease gets a new one. */
+  id: string
+  /** Which orchestration activity holds the lease. */
+  kind: 'run' | 'recovery'
+  /** Session id of the holder: the run owner or the recovering main Session. */
+  holder: string
+  acquiredAt: string
+  heartbeatAt: string
+  heartbeatCount: number
 }
 
 /** Entire plugin-owned run state file. */
@@ -49,6 +86,8 @@ export interface WorkspaceRunState {
   version: 1
   sessions: Record<string, WorkspaceRunSessionState>
   runs: Record<string, WorkspaceRunRecord>
+  /** Durable activity leases keyed by canonical Workspace root. */
+  leases: Record<string, WorkspaceRunLeaseRecord>
 }
 
 /** Absolute path of this plugin's run state file. */
@@ -62,7 +101,7 @@ export function workspaceRunStateKey(workspace: string, feature: string): string
 }
 
 function emptyState(): WorkspaceRunState {
-  return { version: 1, sessions: {}, runs: {} }
+  return { version: 1, sessions: {}, runs: {}, leases: {} }
 }
 
 /**
@@ -90,13 +129,16 @@ export class WorkspaceRunStore {
     }
     if (parsed === null || typeof parsed !== 'object' || parsed.version !== 1
       || parsed.sessions === null || typeof parsed.sessions !== 'object'
-      || parsed.runs === null || typeof parsed.runs !== 'object') {
+      || parsed.runs === null || typeof parsed.runs !== 'object'
+      || (parsed.leases !== undefined
+        && (parsed.leases === null || typeof parsed.leases !== 'object' || Array.isArray(parsed.leases)))) {
       throw new Error(`superagent-workbench: run state at ${workspaceRunStatePath()} has an unsupported shape`)
     }
     return {
       version: 1,
       sessions: { ...parsed.sessions } as Record<string, WorkspaceRunSessionState>,
       runs: { ...parsed.runs } as Record<string, WorkspaceRunRecord>,
+      leases: { ...(parsed.leases ?? {}) } as Record<string, WorkspaceRunLeaseRecord>,
     }
   }
 

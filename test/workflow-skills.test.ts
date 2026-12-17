@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { readSkillBody } from './skill-asset.js'
 
 const root = new URL('../../', import.meta.url)
 
@@ -8,9 +9,10 @@ function read(path: string): string {
   return readFileSync(new URL(path, root), 'utf8')
 }
 
-const toSpec = read('assets/skills/workspace-to-spec.md')
-const toTickets = read('assets/skills/workspace-to-tickets.md')
-const implementSpec = read('assets/skills/workspace-implement-spec.md')
+const toSpec = readSkillBody('assets/skills/workspace-to-spec.md')
+const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
+const implementSpec = readSkillBody('assets/skills/workspace-implement-spec.md')
+const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -78,6 +80,45 @@ test('workspace-implement-spec is a thin alias of the shared workspace-run loop 
   assert.match(implementSpec, /never uses an external issue tracker or Gitee/)
 })
 
+test('workspace-report-bug writes a local bug Task ticket with the embedded diagnosis protocol', () => {
+  assert.match(reportBug, /explicitly invoking `\/workspace-report-bug`/)
+  assert.match(reportBug, /Regression of/)
+  assert.match(reportBug, /\*\*Kind:\*\* bug/)
+  assert.match(reportBug, /execution must\s+be `done`/)
+  assert.match(reportBug, /recorded discovery source/)
+  assert.match(reportBug, /reopen or change the original done Task/)
+  assert.match(reportBug, /bug_matches/)
+  assert.match(reportBug, /report_bug/)
+  assert.match(reportBug, /same `Regression of` first/)
+  assert.match(reportBug, /creation is never blocked/)
+  assert.match(reportBug, /ready-for-agent/)
+  assert.match(reportBug, /docs\/bugs/)
+  assert.match(reportBug, /single source of truth/)
+  assert.match(reportBug, /push_issue/)
+  assert.match(reportBug, /\*\*External:\*\*/)
+  assert.match(reportBug, /ticket creation itself never calls an external tracker/)
+  assert.match(reportBug, /Embedded diagnosis protocol/)
+  assert.match(reportBug, /\*\*Reproduce\*\*/)
+  assert.match(reportBug, /\*\*Locate layer\*\*/)
+  assert.match(reportBug, /\*\*Root-cause hypothesis\*\*/)
+  assert.match(reportBug, /\*\*Minimal verification\*\*/)
+  assert.match(reportBug, /\*\*Fix scope\*\*/)
+  assert.equal(reportBug.includes('diagnosing-bugs'), false,
+    'the skill does not reference or depend on the external diagnosis skill')
+  assert.match(reportBug, /gitee.*gh.*glab/is,
+    'the skill documents the CLI credential fallbacks')
+  assert.equal(reportBug.includes('Gitee'), true)
+  assert.match(reportBug, /import_issue_preview/)
+  assert.match(reportBug, /import_issue_apply/)
+  assert.match(reportBug, /approvalToken/)
+  assert.match(reportBug, /confirmed: true/)
+  assert.match(reportBug, /needs-more-info/)
+  assert.match(reportBug, /wontfix/)
+  assert.match(reportBug, /Only the first\s+post/)
+  assert.match(reportBug, /same `platform \+ owner\/repo \+ number`/)
+  assert.match(reportBug, /Never mutate the external issue/i)
+})
+
 test('active plugin docs and the grill handoff use the prefixed workflow commands', () => {
   for (const path of [
     'README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md',
@@ -91,7 +132,7 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
       assert.ok(text.includes(name), `${path} names ${name}`)
     }
   }
-  const runSkill = read('assets/skills/workspace-run.md')
+  const runSkill = readSkillBody('assets/skills/workspace-run.md')
   assert.ok(runSkill.includes('workspace-implement-spec'), 'the run skill names its thin alias')
   for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
     assert.equal(runSkill.includes(`/${bare}`), false, `assets/skills/workspace-run.md does not send users to the external short command ${bare}`)

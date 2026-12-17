@@ -4,12 +4,19 @@
  * Only a Task whose execution state is `review` and whose latest Worker Report
  * is `done` with verification evidence enters integration. The Task Packet
  * resources are recovered from the authoritative Worker Session log, never
- * invented. Each assigned repository is preflighted before any merge and then
- * merged with a non-fast-forward merge commit into the requirement worktree's
- * current branch. A failure stops the integration, marks the Task `blocked`,
- * reports integrated/not-integrated repositories, and preserves the scene.
- * Success marks the Task `done`, verifies the merged result, and cleans clean
- * task worktrees/task branches through T10. Nothing is pushed or opened as a PR.
+ * invented. A bug fix Task's done Report must also carry reproduction evidence
+ * and the post-fix result; otherwise integration refuses before any merge and
+ * preserves the scene. Before any merge, every assigned repository must show
+ * new commits after the recorded baseline, its task worktree must be clean,
+ * and the done Report must name commit SHAs inside baseline..taskBranch; a
+ * refused gate leaves the ticket in review and preserves the scene. Each
+ * repository is then preflighted and merged with a non-fast-forward merge
+ * commit into the requirement worktree's current branch. The requirement
+ * branch must actually differ from the baseline after the merge. A failure
+ * stops the integration, marks the Task `blocked`, reports
+ * integrated/not-integrated repositories, and preserves the scene. Success
+ * marks the Task `done`, verifies the merged result, and cleans clean task
+ * worktrees/task branches through T10. Nothing is pushed or opened as a PR.
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -17,18 +24,26 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { ExecutionEntry } from './task-tickets.js'
 import type { ExecutionState } from './task-tickets.js'
+import { isBugKind } from './task-tickets.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskWorktreeOperations } from './task-worktree-operations.js'
 import { ticketStem } from './task-worktree-operations.js'
 import { taskBranchName, taskRootPath } from './task-worktrees.js'
 import type { TaskWorktreeRepoState } from './task-worktrees.js'
-import { TaskPacketError } from './task-packet-operations.js'
+import { TaskPacketError, missingRegressionEvidence } from './task-packet-operations.js'
 import { WorkerSessionRecordError, readWorkerSessionEvidence } from './worker-session-record.js'
 import {
+  checkTaskRepoGates,
   mergeTaskBranch,
   preflightTaskRepoMerge,
+  requirementChangeSinceBaseline,
+  verifyReportCommits,
 } from './task-integration.js'
-import type { TaskRepoPreflight } from './task-integration.js'
+import type {
+  TaskRepoGateCheck,
+  TaskRepoPreflight,
+  TaskReportCommitCheck,
+} from './task-integration.js'
 import type { GitRunner } from './git-runner.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -40,6 +55,9 @@ export type TaskIntegrationErrorCode =
   | 'task-not-review'
   | 'invalid-worker-report'
   | 'invalid-task-packet'
+  | 'missing-regression-evidence'
+  | 'no-new-commits'
+  | 'dirty-task-worktree'
 
 /** Typed Task integration failure for preconditions that never enter merge. */
 export class TaskIntegrationError extends Error {
@@ -324,6 +342,21 @@ export function createTaskIntegrationOperations(
             `The recovered Task Packet names ${packet.taskId}, not ${task.id}.`,
           )
         }
+        // A bug fix Task only reaches done with the regression evidence the
+        // packet required. The check runs before any merge or ticket write, so
+        // a refusal preserves the task worktree, branch, and ticket scene.
+        if (isBugKind(task.kind)) {
+          const missing = missingRegressionEvidence(evidence.report.verification)
+          if (missing.length > 0) {
+            throw new TaskIntegrationError(
+              'missing-regression-evidence',
+              `Bug fix Task ${task.id} cannot reach done without regression evidence in its done Report. `
+                + `Missing: ${missing.join('; ')}. `
+                + 'No merge or cleanup happened; the task worktree, task branch, and ticket are preserved.',
+              { task: task.id, missing, worker: session.id },
+            )
+          }
+        }
         const stem = ticketStem(task.file, feature)
         const taskRoot = taskRootPath(root, feature, stem)
         const branchName = taskBranchName(feature, stem)
@@ -541,6 +574,34 @@ export function createTaskIntegrationOperations(
           }
           for (const problem of preflight.problems) problems.push(problem)
         }
+
+        // Pre-merge gates: the task branch must carry new commits and the
+        // task worktree must be clean. All repositories are checked before any
+        // merge, so a refusal never leaves a partial integration or a merge
+        // commit behind.
+        const gateChecks: TaskRepoGateCheck[] = []
+        for (const resource of packet.resources.repos) {
+          if (resource.branch === undefined || resource.baseline === undefined) continue
+          let check: TaskRepoGateCheck
+          try {
+            check = await checkTaskRepoGates({
+              repo: resource.repo,
+              requirementPath: resource.requirementWorktree,
+              ...(resource.taskWorktree === undefined ? {} : { taskWorktree: resource.taskWorktree }),
+              taskBranch: resource.branch,
+              baseline: resource.baseline,
+              runner: git,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            })
+          } catch (error) {
+            problems.push(
+              `pre-merge gate check for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`,
+            )
+            continue
+          }
+          gateChecks.push(check)
+          for (const problem of check.problems) problems.push(problem)
+        }
         if (problems.length > 0) {
           const joined = problems.join('; ')
           for (const result of repoResults) {
@@ -549,11 +610,113 @@ export function createTaskIntegrationOperations(
           return await blocked(joined, problems)
         }
 
+        const emptyMerges = gateChecks.filter(check => check.newCommits === 0)
+        if (emptyMerges.length > 0) {
+          const facts = emptyMerges.map(check => (
+            `repository ${JSON.stringify(check.repo)} task branch ${JSON.stringify(check.taskBranch)} has `
+              + `0 commits after baseline ${check.baseline}`
+              + (check.taskHead === undefined ? '' : ` (task head ${check.taskHead})`)
+          ))
+          throw new TaskIntegrationError(
+            'no-new-commits',
+            `no-new-commits: ${facts.join('; ')}. Refusing to integrate an empty merge; `
+              + 'the task worktree, task branch, and ticket stay in review.',
+            {
+              task: task.id,
+              repos: emptyMerges.map(check => ({
+                repo: check.repo,
+                branch: check.taskBranch,
+                baseline: check.baseline,
+                newCommits: check.newCommits,
+              })),
+            },
+          )
+        }
+
+        const dirtyWorktrees = gateChecks.filter(check => check.dirtyPaths.length > 0)
+        if (dirtyWorktrees.length > 0) {
+          const facts = dirtyWorktrees.map((check) => {
+            const shown = check.dirtyPaths.slice(0, 5)
+            const more = check.dirtyPaths.length > shown.length
+              ? ` (and ${check.dirtyPaths.length - shown.length} more)`
+              : ''
+            return `repository ${JSON.stringify(check.repo)} task worktree `
+              + `${JSON.stringify(check.taskWorktree ?? '')} is not clean: ${shown.join(', ')}${more}`
+          })
+          throw new TaskIntegrationError(
+            'dirty-task-worktree',
+            `dirty-task-worktree: ${facts.join('; ')}. Refusing to merge a partially committed task; `
+              + 'no merge commit was created and the task worktree, task branch, and ticket stay in review.',
+            {
+              task: task.id,
+              repos: dirtyWorktrees.map(check => ({
+                repo: check.repo,
+                branch: check.taskBranch,
+                taskWorktree: check.taskWorktree,
+                dirtyPaths: check.dirtyPaths,
+              })),
+            },
+          )
+        }
+
+        // A done Report for a write Task must name at least one commit that is
+        // actually inside a task branch's baseline..taskBranch range. Anything
+        // else makes the done Report invalid, so it is treated as failed and
+        // never reaches a merge.
+        const reportCommits = evidence.report.commits ?? []
+        const commitRepos: {
+          repo: string
+          requirementPath: string
+          taskBranch: string
+          baseline: string
+        }[] = []
+        for (const resource of packet.resources.repos) {
+          if (resource.branch === undefined || resource.baseline === undefined) continue
+          commitRepos.push({
+            repo: resource.repo,
+            requirementPath: resource.requirementWorktree,
+            taskBranch: resource.branch,
+            baseline: resource.baseline,
+          })
+        }
+        let commitCheck: TaskReportCommitCheck
+        try {
+          commitCheck = await verifyReportCommits({
+            commits: reportCommits,
+            repos: commitRepos,
+            runner: git,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          })
+        } catch (error) {
+          throw new TaskIntegrationError(
+            'invalid-worker-report',
+            `The done Worker Report for Task ${task.id} has commits that could not be verified: ${errorText(error)}. `
+              + 'The Report is treated as failed; no merge happened and the task worktree, task branch, and ticket stay in review.',
+            { task: task.id, worker: session.id, commits: reportCommits },
+          )
+        }
+        if (!commitCheck.ok) {
+          throw new TaskIntegrationError(
+            'invalid-worker-report',
+            `The done Worker Report for Task ${task.id} is invalid: ${commitCheck.problems.join('; ')}. `
+              + 'A done Report for a write Task must list at least one commit SHA inside '
+              + 'baseline..taskBranch; the Report is treated as failed and no merge happened. '
+              + 'The task worktree, task branch, and ticket stay in review.',
+            {
+              task: task.id,
+              worker: session.id,
+              commits: reportCommits,
+              problems: commitCheck.problems,
+            },
+          )
+        }
+
         let stopReason: string | undefined
         for (const resource of packet.resources.repos) {
           const preflight = preflights.get(resource.repo)
           const result = repoResults.find(candidate => candidate.repo === resource.repo)
-          if (preflight === undefined || result === undefined || resource.branch === undefined) {
+          if (preflight === undefined || result === undefined
+            || resource.branch === undefined || resource.baseline === undefined) {
             stopReason = `repository ${JSON.stringify(resource.repo)} has no preflight result`
             if (result !== undefined) result.reason = stopReason
             break
@@ -567,15 +730,33 @@ export function createTaskIntegrationOperations(
             break
           }
           result.previousHead = merged.previousHead
-          if (merged.status === 'merged' || merged.status === 'verification-failed') {
+          if (merged.status === 'merged') {
             if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
-            if (merged.status === 'merged') {
+            const change = await requirementChangeSinceBaseline(
+              git,
+              resource.requirementWorktree,
+              resource.baseline,
+              input.signal,
+            )
+            if (change.error !== undefined || !change.changed) {
               result.status = 'integrated'
-              continue
+              result.reason = change.error === undefined
+                ? `verification-failed: merging task branch ${JSON.stringify(resource.branch)} into `
+                  + `repository ${JSON.stringify(resource.repo)} produced no change between baseline `
+                  + `${resource.baseline} and requirement HEAD ${merged.mergeCommit ?? 'unknown'}`
+                : `verification-failed: cannot verify that baseline ${resource.baseline} differs from `
+                  + `the requirement HEAD for repository ${JSON.stringify(resource.repo)}: ${change.error}`
+              stopReason = result.reason
+              break
             }
             result.status = 'integrated'
-            result.reason = merged.reason ?? 'merge verification failed'
-            stopReason = `merge verification failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? 'unknown reason'}`
+            continue
+          }
+          if (merged.status === 'verification-failed') {
+            if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
+            result.status = 'integrated'
+            result.reason = `verification-failed: ${merged.reason ?? 'merge verification failed'}`
+            stopReason = `verification-failed: merge verification failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? 'unknown reason'}`
             break
           }
           result.status = 'not-integrated'
@@ -596,10 +777,16 @@ export function createTaskIntegrationOperations(
           return await blocked(stopReason, repoResults.filter(repo => repo.status === 'not-integrated').map(repo => repo.reason ?? 'not integrated'))
         }
 
-        const verification = repoResults.map(result => (
-          `repository ${result.repo}: task ${result.taskBranch} (${result.taskHead}) is an ancestor of requirement HEAD `
-            + `(merge commit ${result.mergeCommit}) and the requirement worktree is clean`
-        ))
+        const verification = [
+          ...repoResults.map(result => (
+            `repository ${result.repo}: task ${result.taskBranch} (${result.taskHead}) is an ancestor of requirement HEAD `
+              + `(merge commit ${result.mergeCommit}) and the requirement worktree is clean`
+          )),
+          ...repoResults.map(result => (
+            `repository ${result.repo}: requirement HEAD ${result.mergeCommit} differs from baseline ${result.baseline}`
+          )),
+          `Worker Report commits verified inside baseline..taskBranch: ${commitCheck.verified.join(', ')}`,
+        ]
         return await succeeded(
           verification,
           `Integration verified for Task ${task.id}: integrated ${repoResults.map(repo => repo.repo).join(', ')}.`,
