@@ -48,6 +48,12 @@ export interface ClientTabTypeDefinition {
   guide?: ClientSidebarGuideEntry[]
 }
 
+/** Workspace UI navigation capability used by the need-you row action entries. */
+export interface ClientWorkspaceNavigation {
+  /** Select one known Session and show its Conversation. */
+  openSession(sessionId: string): void
+}
+
 /** Right sidebar tab type registry. */
 export interface ClientSidebarRightTabs {
   register(definition: ClientTabTypeDefinition): () => void
@@ -121,6 +127,7 @@ export interface ClientContext {
   readonly slots: ClientSlots
   readonly sidebarRight?: ClientSidebarRight
   readonly sidebarRightTabs?: ClientSidebarRightTabs
+  readonly uiWorkspace?: ClientWorkspaceNavigation
   readonly remote?: { readonly commands?: ClientCommandsRemote }
   readonly locale?: ClientLocale
   effect?(callback: () => (() => void) | void, label?: string): void

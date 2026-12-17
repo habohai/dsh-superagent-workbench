@@ -10,8 +10,15 @@ import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
-import { WorkspaceClientError, readInitClaim, readInitSelect, readInitStatus } from './api.js'
-import type { WorkspaceRequest, WorkspaceRunStopRequest, WorkspaceSummary } from './api.js'
+import {
+  WorkspaceClientError,
+  needYouKind,
+  readInitClaim,
+  readInitSelect,
+  readInitStatus,
+  readNeedYou,
+} from './api.js'
+import type { NeedYouResult, WorkspaceRequest, WorkspaceRunStopRequest, WorkspaceSummary } from './api.js'
 import { fallbackTranslator } from './messages.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { Translator } from './types.js'
@@ -22,6 +29,8 @@ export interface WorkspacePanelProps {
   stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
   overview: WorkspaceOverviewStore
   t?: Translator
+  /** Optional Workspace navigation; when absent the need-you rows show a hint. */
+  openSession?: (sessionId: string) => void
 }
 
 const labelPrimary = 'var(--dsw-alias-label-primary)'
@@ -71,7 +80,14 @@ function errorOf(error: unknown): PanelError {
  * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
  */
-export function WorkspacePanel({ sessionId, run, stopRun, overview, t: providedT }: WorkspacePanelProps): ReactNode {
+export function WorkspacePanel({
+  sessionId,
+  run,
+  stopRun,
+  overview,
+  t: providedT,
+  openSession,
+}: WorkspacePanelProps): ReactNode {
   const t = providedT ?? fallbackTranslator
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -81,6 +97,8 @@ export function WorkspacePanel({ sessionId, run, stopRun, overview, t: providedT
   const [title, setTitle] = useState('')
   const [initTarget, setInitTarget] = useState<string | undefined>()
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
+  const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
+  const [needYouError, setNeedYouError] = useState<PanelError | undefined>()
   const [formOpen, setFormOpen] = useState(false)
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
@@ -113,6 +131,18 @@ export function WorkspacePanel({ sessionId, run, stopRun, overview, t: providedT
       setWorkspaces(value.workspaces)
       setError(undefined)
       const active = value.workspaces.find(workspace => workspace.mainSessionId === sessionId)
+      if (active === undefined) {
+        setNeedYou(undefined)
+        setNeedYouError(undefined)
+      } else {
+        try {
+          setNeedYou(readNeedYou(await run(sessionId, { action: 'need-you' })))
+          setNeedYouError(undefined)
+        } catch (caught) {
+          setNeedYou(undefined)
+          setNeedYouError(errorOf(caught))
+        }
+      }
       const target = initTarget !== undefined && value.workspaces.some(workspace => workspace.root === initTarget)
         ? initTarget
         : active?.root
@@ -294,6 +324,81 @@ export function WorkspacePanel({ sessionId, run, stopRun, overview, t: providedT
       <div style={{ color: labelSecondary, marginBottom: 12 }}>
         {t('panel.subtitle')}
       </div>
+
+      {needYouError !== undefined
+        ? (
+          <div role="alert" data-need-you-error style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
+            {'key' in needYouError ? t(needYouError.key, needYouError.params) : needYouError.text}
+          </div>
+        )
+        : needYou === undefined
+          ? null
+          : needYou.tasks.length === 0
+            ? (
+              <div data-need-you data-need-you-empty style={{ color: labelSecondary, marginBottom: 12 }}>
+                {t('needYou.empty')}
+              </div>
+            )
+            : (
+              <section
+                data-need-you
+                style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                  <span style={{ fontWeight: 600 }}>{t('needYou.title')}</span>
+                  <span
+                    data-need-you-count
+                    style={{ minWidth: 18, padding: '0 5px', textAlign: 'center', fontSize: 11, lineHeight: '16px', color: labelSecondary, background: 'var(--dsw-alias-bg-layer-3)', borderRadius: 8 }}
+                  >
+                    {needYou.tasks.length}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {needYou.tasks.map((task) => {
+                    const kind = needYouKind(task)
+                    const mainSessionId = workspaces.find(
+                      workspace => workspace.root === needYou.workspace,
+                    )?.mainSessionId
+                    return (
+                      <div
+                        key={`${task.feature}/${task.id}`}
+                        data-need-you-row
+                        data-need-you-kind={kind}
+                        data-need-you-waits-for={task.waitsFor}
+                        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                      >
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                          <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                            {task.id}
+                          </span>
+                          <span style={{ fontWeight: 500 }}>{task.title}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
+                          <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
+                          <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
+                          {openSession !== undefined && mainSessionId !== undefined
+                            ? (
+                              <button
+                                type="button"
+                                aria-label={t('needYou.aria.open', { title: task.title })}
+                                onClick={() => openSession(mainSessionId)}
+                                style={quietButton}
+                              >
+                                {t('needYou.action.open')}
+                              </button>
+                            )
+                            : (
+                              <span data-need-you-navigation-unavailable>
+                                {t('needYou.navigationUnavailable')}
+                              </span>
+                            )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
 
       {sessionId === undefined || sessionId === '' || stopRun === undefined
         ? null

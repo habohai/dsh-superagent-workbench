@@ -459,8 +459,9 @@ export function apply(ctx: Context, config: Config): void {
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
-  registerWorkspaceCommand(ctx, operations, initOperations)
-  registerWorkspaceReadRoute(ctx, operations, initOperations)
+  const taskOperations = createTaskOperations(ctx, operations)
+  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations)
+  registerWorkspaceReadRoute(ctx, operations, initOperations, taskOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
   registerWorkspaceRunSkill(ctx)
@@ -477,7 +478,6 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerContextBriefTools(ctx, briefOperations)
   registerContextBriefInjection(ctx, briefOperations)
-  const taskOperations = createTaskOperations(ctx, operations)
   const worktreeOperations = createTaskWorktreeOperations({
     workspace: operations,
     tasks: taskOperations,

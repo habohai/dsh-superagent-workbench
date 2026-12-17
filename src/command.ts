@@ -12,6 +12,7 @@ import { isInitRange } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { TaskOperations } from './task-operations.js'
 import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
 
 /** Slash command name used by the panel's Client module. */
@@ -28,6 +29,7 @@ type WorkspaceAction =
   | 'init-status'
   | 'init-claim'
   | 'init-select'
+  | 'need-you'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -40,6 +42,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-status',
   'init-claim',
   'init-select',
+  'need-you',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -106,7 +109,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('requirementSource must be a string of at most 2000 characters.')
     }
   }
-  if (typedAction === 'list' || typedAction === 'overview') {
+  if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you') {
     if (path !== undefined || title !== undefined || takeover !== undefined
       || range !== undefined || requirementSource !== undefined) {
       throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, or requirementSource.`)
@@ -148,6 +151,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
 async function executeRequest(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
+  taskOperations: TaskOperations,
   agent: Agent,
   request: WorkspaceCommandRequest,
   signal: AbortSignal,
@@ -207,6 +211,8 @@ async function executeRequest(
         ...(request.path === undefined ? {} : { path: request.path }),
         ...(request.requirementSource === undefined ? {} : { requirementSource: request.requirementSource }),
       })
+    case 'need-you':
+      return await taskOperations.needYou({ agent, signal })
   }
 }
 
@@ -214,11 +220,14 @@ async function executeRequest(
  * Register the panel's session command for the plugin's lifetime.
  * @param ctx - Host context carrying commands.
  * @param operations - shared Workspace operations.
+ * @param initOperations - shared initialization operations.
+ * @param taskOperations - shared Task operations for the read-only need-you query.
  */
 export function registerWorkspaceCommand(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
+  taskOperations: TaskOperations,
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
@@ -227,7 +236,7 @@ export function registerWorkspaceCommand(
     handler: async (invocation): Promise<CommandResult> => {
       try {
         const request = parseWorkspaceCommandInput(invocation.rawInput)
-        const value = await executeRequest(operations, initOperations, invocation.agent, request, invocation.signal)
+        const value = await executeRequest(operations, initOperations, taskOperations, invocation.agent, request, invocation.signal)
         return { kind: 'success', text: JSON.stringify(value) }
       } catch (error) {
         return {

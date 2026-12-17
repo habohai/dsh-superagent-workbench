@@ -15,7 +15,7 @@ import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
 import { createBrowserWorkspaceReadTransport } from './remote-read.js'
-import type { ClientContext, Translator } from './types.js'
+import type { ClientContext, ClientWorkspaceNavigation, Translator } from './types.js'
 
 export { LOCALE_NAMESPACE, messages } from './messages.js'
 
@@ -206,9 +206,30 @@ export function apply(ctx: ClientContext): void {
   const stopRun = (sessionId: string | undefined, request: WorkspaceRunStopRequest) =>
     runWorkspaceRunCommand(commands, sessionId, request)
   const overview = createWorkspaceOverviewStore(run)
-  const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => (
-    <WorkspacePanel sessionId={props.sessionId} t={props.t} run={run} stopRun={stopRun} overview={overview} />
+  // Workspace navigation is an optional Client capability: resolve it without
+  // an inject requirement (ctx.get) and re-check per render, so the need-you
+  // rows show a hint instead of a dead action button when it is unavailable.
+  const resolveNavigation = (): ClientWorkspaceNavigation | undefined => (
+    typeof ctx.get === 'function'
+      ? ctx.get('uiWorkspace') as ClientWorkspaceNavigation | undefined
+      : ctx.uiWorkspace
   )
+  const PanelBody = (props: { sessionId?: string; t?: Translator }): ReactNode => {
+    const uiWorkspace = resolveNavigation()
+    const openSession = uiWorkspace !== undefined && typeof uiWorkspace.openSession === 'function'
+      ? (sessionId: string) => uiWorkspace.openSession(sessionId)
+      : undefined
+    return (
+      <WorkspacePanel
+        sessionId={props.sessionId}
+        t={props.t}
+        run={run}
+        stopRun={stopRun}
+        overview={overview}
+        openSession={openSession}
+      />
+    )
+  }
   const register = (): (() => void) => {
     const disposePanel = registerPanel(ctx, PanelBody, t)
     const disposeAutoOpen = registerAutoOpen(ctx, overview)

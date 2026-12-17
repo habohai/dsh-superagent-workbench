@@ -159,6 +159,12 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
       delete workspace.mainSessionId
       return commandSuccess({ workspace })
     }
+    if (request.action === 'need-you') {
+      const workspace = workspaces.find(row => row.mainSessionId === agentId)
+      return commandSuccess(workspace === undefined
+        ? { workspace: '', tasks: [] }
+        : { workspace: workspace.root, tasks: [] })
+    }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
   return { execute, requests }

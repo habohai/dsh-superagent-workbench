@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, realpath, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -7,6 +7,7 @@ import { openRealHost } from './helpers/host.mjs'
 import {
   callPanel,
   callTool,
+  snapshotDirectory,
 } from './helpers/workspace-fixture.mjs'
 
 const TOOL = 'superagent_workspace'
@@ -153,6 +154,88 @@ test('the optional WebServer route reuses overview and init-status without loggi
     2,
     'only the explicit comparison commands are logged',
   )
+})
+
+function needYouTicket(number, title, execution, worker = 'none') {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the read-only need-you action.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** ${worker}
+**Reports:** none
+`
+}
+
+test('the read route answers need-you for the current Workspace and the command fallback agrees', async () => {
+  const base = await freshDir('read-need-you')
+  const root = join(base, 'feat-need-you')
+  const agent = await newAgent('route-need-you-agent', base)
+  const created = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Need You Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(issues, '01-review.md'), needYouTicket('01', 'Review me', 'review'), 'utf8')
+  await writeFile(join(issues, '02-blocked.md'), needYouTicket('02', 'Blocked on a human', 'blocked'), 'utf8')
+  await writeFile(join(issues, '03-answer.md'), needYouTicket('03', 'Answer me', 'needs-decision'), 'utf8')
+  await writeFile(join(issues, '04-failed.md'), needYouTicket('04', 'Failed, handle me', 'failed'), 'utf8')
+  await writeFile(join(issues, '05-pending.md'), needYouTicket('05', 'Waiting on dependency', 'pending'), 'utf8')
+  await writeFile(join(issues, '06-running.md'), needYouTicket('06', 'Worker is running', 'running', 'worker-1'), 'utf8')
+  await writeFile(join(issues, '07-done.md'), needYouTicket('07', 'Already accepted', 'done'), 'utf8')
+  const other = join(root, '.scratch', 'other', 'issues')
+  await mkdir(other, { recursive: true })
+  await writeFile(join(other, '01-review.md'), needYouTicket('01', 'Other feature review', 'review'), 'utf8')
+
+  const before = await snapshotDirectory(root)
+  const route = await readRoute({ sessionId: agent.id, action: 'need-you' })
+  assert.equal(route.status, 200, route.text)
+  assert.equal(route.value.workspace, canonical)
+  assert.deepEqual(
+    route.value.tasks.map(task => task.id),
+    ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'other/01'],
+    'only person-stage tickets across the Workspace are returned',
+  )
+  const byId = new Map(route.value.tasks.map(task => [task.id, task]))
+  assert.equal(byId.get('demo/01').title, 'Review me')
+  assert.equal(byId.get('demo/01').waitsFor, 'review')
+  assert.equal(byId.get('demo/02').waitsFor, 'blocked')
+  assert.equal(byId.get('demo/02').execution, 'blocked')
+  assert.equal(byId.get('demo/03').waitsFor, 'answer')
+  assert.equal(byId.get('demo/04').waitsFor, 'blocked')
+  assert.equal(byId.get('demo/04').execution, 'failed')
+  assert.deepEqual(await snapshotDirectory(root), before, 'the need-you read changes nothing')
+
+  const eventsAfterRoute = await agent.session.readEvents()
+  assert.equal(
+    eventsAfterRoute.filter(event => event.type === 'command/run').length,
+    0,
+    'the read route logs no command',
+  )
+
+  const viaCommand = await callPanel(ctx, agent, { action: 'need-you' })
+  assert.equal(viaCommand.ok, true, viaCommand.text)
+  assert.deepEqual(viaCommand.value, route.value, 'the command fallback uses the same need-you operation')
+
+  const withPath = await readRoute({ sessionId: agent.id, action: 'need-you', path: canonical })
+  assert.equal(withPath.status, 400)
+  assert.equal(withPath.value.error.code, 'invalid-request')
+  assert.match(withPath.value.error.message, /need-you read accepts no path/)
+
+  const missingAgent = 'route-need-you-missing'
+  const notLive = await readRoute({ sessionId: missingAgent, action: 'need-you' })
+  assert.equal(notLive.status, 404)
+  assert.equal(notLive.value.error.code, 'session-not-live')
+  assert.equal(ctx.agents.get(missingAgent), undefined, 'the need-you read never creates an Agent')
 })
 
 test('the read route validates requests and resolves only a live Agent without mutating state', async () => {

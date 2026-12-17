@@ -180,6 +180,12 @@ function createInitHarness(
       return commandSuccess({ workspaces, init: statusResult(agentId) })
     }
     if (request.action === 'init-status') return commandSuccess(statusResult(agentId, request.path))
+    if (request.action === 'need-you') {
+      const workspace = find(undefined, agentId)
+      return commandSuccess(workspace === undefined
+        ? { workspace: '', tasks: [] }
+        : { workspace: workspace.root, tasks: [] })
+    }
     if (request.action === 'init-claim') {
       const workspace = find(request.path, agentId)
       if (workspace === undefined) return commandSuccess({ found: false, claimed: false })
@@ -438,7 +444,7 @@ async function withPanel(
     }
     for (const action of harness.parsedRequests().map(request => request.action)) {
       assert.ok(
-        ['list', 'overview', 'init-status', 'init-claim', 'init-select'].includes(action),
+        ['list', 'overview', 'init-status', 'init-claim', 'init-select', 'need-you'].includes(action),
         `unexpected Client action ${action}`,
       )
     }
