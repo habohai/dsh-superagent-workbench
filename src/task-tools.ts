@@ -46,6 +46,42 @@ const EXECUTION_ENTRY_SCHEMA = {
   },
 } as const
 
+const VERIFICATION_REPO_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    repo: { type: 'string', required: true },
+    requirementPath: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    command: { type: 'string' },
+    timeoutMs: { type: 'number' },
+    durationMs: { type: 'number', required: true },
+    exitCode: { type: 'number' },
+    summary: { type: 'string', required: true },
+  },
+} as const
+
+const VERIFICATION_GATE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    outcome: { type: 'string', required: true },
+    repos: { type: 'array', required: true, items: VERIFICATION_REPO_SCHEMA },
+    verification: { type: 'array', required: true, items: { type: 'string' } },
+    unresolved: { type: 'array', required: true, items: { type: 'string' } },
+    message: { type: 'string', required: true },
+  },
+} as const
+
+const TICKET_VERIFY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    skip: { type: 'boolean', required: true },
+    reason: { type: 'string' },
+  },
+} as const
+
 const BLOCKER_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -148,6 +184,7 @@ const TASK_SCHEMA = {
     blockedBy: { type: 'string', required: true },
     blockers: { type: 'array', required: true, items: BLOCKER_SCHEMA },
     unresolvedBlockers: { type: 'array', required: true, items: UNRESOLVED_BLOCKER_SCHEMA },
+    verify: TICKET_VERIFY_SCHEMA,
     executionEntries: { type: 'array', required: true, items: EXECUTION_ENTRY_SCHEMA },
     externals: { type: 'array', required: true, items: EXTERNAL_REFERENCE_SCHEMA },
     eligibility: { type: 'string', required: true },
@@ -191,6 +228,7 @@ const INTEGRATION_REPO_SCHEMA = {
     mergeCommit: { type: 'string' },
     status: { type: 'string', required: true },
     reason: { type: 'string' },
+    verification: VERIFICATION_REPO_SCHEMA,
   },
 } as const
 
@@ -231,6 +269,7 @@ const INTEGRATION_SCHEMA = {
     notIntegratedRepos: { type: 'array', required: true, items: { type: 'string' } },
     repos: { type: 'array', required: true, items: INTEGRATION_REPO_SCHEMA },
     cleanup: INTEGRATION_CLEANUP_SCHEMA,
+    verification: VERIFICATION_GATE_SCHEMA,
     recordExecution: { type: 'integer' },
   },
 } as const
@@ -899,6 +938,7 @@ export function registerTaskTools(
             notIntegratedRepos: result.notIntegratedRepos,
             repos: result.repos,
             ...(result.cleanup === undefined ? {} : { cleanup: result.cleanup }),
+            ...(result.verification === undefined ? {} : { verification: result.verification }),
             ...(result.recordExecution === undefined ? {} : { recordExecution: result.recordExecution }),
           },
         }

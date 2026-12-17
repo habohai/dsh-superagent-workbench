@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import {
+  runPlan,
+  scriptedMain,
+  scriptedWorker,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const RUN_TOOL = 'superagent_run'
+
+let host
+let ctx
+let LlmAdapter
+const handles = []
+const disposers = []
+let adapterCounter = 0
+let verifyCommand
+
+const VERIFY_SCRIPT = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+
+const cwd = process.cwd()
+const workspace = dirname(cwd)
+const slot = basename(cwd)
+let control = {}
+try {
+  control = JSON.parse(readFileSync(join(workspace, '.verify-control.json'), 'utf8'))
+} catch {}
+const mode = control[slot] ?? control.default ?? 'pass'
+appendFileSync(join(workspace, '.verify-runs'), slot + '\\n')
+process.stdout.write('verify ' + slot + ' mode=' + mode + '\\n')
+if (mode === 'fail') {
+  process.stderr.write('verification failed intentionally for ' + slot + '\\n')
+  process.exit(1)
+}
+if (mode === 'sleep') {
+  setTimeout(() => process.exit(0), 30000)
+} else if (mode === 'dirty') {
+  writeFileSync(join(cwd, 'verify-dirty.txt'), 'left behind by verification\\n')
+  process.exit(0)
+} else {
+  process.exit(0)
+}
+`
+
+function shellQuote(text) {
+  return `'${text.replaceAll("'", "'\\''")}'`
+}
+
+before(async () => {
+  host = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  ctx = host.ctx
+  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  ;({ LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  ))
+  const scriptDir = await mkdtemp(join(host.home, 'verify-script-'))
+  const scriptPath = join(scriptDir, 'verify.mjs')
+  await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
+  verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  await ctx.plugin(pluginModule, pluginModule.Config({
+    verify: {
+      timing: 'each',
+      repos: {
+        'repo-a': { command: verifyCommand, timeoutMs: 10_000 },
+        'repo-b': { command: verifyCommand, timeoutMs: 10_000 },
+        'repo-timeout': { command: verifyCommand, timeoutMs: 120 },
+        'repo-missing': { command: 'superagent-verification-command-that-does-not-exist', timeoutMs: 5_000 },
+        'repo-empty': { command: '', timeoutMs: 5_000 },
+      },
+    },
+  }))
+})
+
+after(async () => {
+  for (const dispose of disposers.reverse()) {
+    try {
+      dispose()
+    } catch {
+      // The Host may already have disposed the registration.
+    }
+  }
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd, provider) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider, model: 'fake-model' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function createBoundWorkspaceWithRepos(label, slots, provider) {
+  const base = await mkdtemp(join(host.home, `${label}-`))
+  const workspace = join(base, 'workspace')
+  const repos = slots.map((slot, index) => ({
+    slot,
+    main: join(base, `${slot}-main`),
+    branch: `feature/${label}-${index}`,
+  }))
+  await createWorkbenchWorkspace(workspace, {
+    title: `${label} workbench`,
+    repos,
+  })
+  const agent = await newAgent(`${label}-main`, base, provider)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { base, workspace: await realpath(workspace), repos, agent }
+}
+
+async function writeTicket(workspace, feature, fileName, content) {
+  const directory = join(workspace, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  const path = join(directory, fileName)
+  await writeFile(path, content, 'utf8')
+  return path
+}
+
+function nextProvider(label) {
+  adapterCounter += 1
+  return `verification-${label}-${adapterCounter}`
+}
+
+function registerAdapter(provider, handler) {
+  const calls = []
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream(options) {
+      calls.push(options)
+      yield* handler(options)
+    }
+  }
+  const dispose = ctx.llm.registerAdapter([provider], new ScriptedAdapter())
+  disposers.push(dispose)
+  return calls
+}
+
+async function followupUser(agent, text) {
+  agent.followup({
+    id: `user-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+}
+
+async function issueGrant(agent, feature) {
+  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature })
+  assert.equal(issued.isError, false, issued.text)
+  return issued.result.value.grantId
+}
+
+async function startRun(agent, grantId, plan) {
+  return await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan,
+  })
+}
+
+async function verificationRuns(workspace) {
+  try {
+    const text = await readFile(join(workspace, '.verify-runs'), 'utf8')
+    return text.split('\n').filter(line => line !== '')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+async function setVerifyControl(workspace, control) {
+  await writeFile(join(workspace, '.verify-control.json'), JSON.stringify(control), 'utf8')
+}
+
+async function pathExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+function branchExists(requirementPath, branch) {
+  try {
+    runGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], requirementPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('runs the configured verification after each integration and continues the run', async () => {
+  const provider = nextProvider('pass')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-pass', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01'), runPlan('demo', '02')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual([...result.result.value.completedTaskIds].sort(), ['demo/01', 'demo/02'])
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the Host ran the configured full verification once after each integration')
+
+  const first = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
+  assert.match(first, /Post-integration verification passed/)
+  assert.match(first, /command "/)
+  assert.match(first, /duration \d+ms/)
+  assert.equal(runGit(['status', '--porcelain'], join(workspace, 'repo-a')).trim(), '')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
+})
+
+test('a verification failure blocks the ticket, stops the run, and preserves the merged commit and scene', async () => {
+  const provider = nextProvider('fail')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-fail', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed')
+  assert.equal(result.result.value.stopTaskId, 'demo/01')
+  assert.ok(result.result.value.stoppedTaskIds.includes('demo/01'))
+
+  const headAfter = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  assert.notEqual(headAfter, headBefore, 'the successful merge commit is preserved, not rolled back')
+  assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'), 'task demo/01 repo-a\n')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), true,
+    'the task worktree is preserved')
+  assert.equal(branchExists(requirement, 'task/demo/01-build-widget'), true, 'the task branch is preserved')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /Post-integration verification failed/)
+  assert.match(ticket, /verification failed intentionally/)
+  assert.match(ticket, /duration \d+ms/)
+  assert.match(ticket, /^- \*\*Reference:\*\* verification:demo\/01$/m)
+})
+
+test('an unconfigured repository does not run verification and integrates as before', async () => {
+  const provider = nextProvider('unconfigured')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-unconfigured', ['repo-unconfigured'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-unconfigured'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual(await verificationRuns(workspace), [], 'nothing ran for an unconfigured repository')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+})
+
+test('verification that leaves the requirement worktree dirty is reported and does not pass', async () => {
+  const provider = nextProvider('dirty')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-dirty', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { default: 'dirty' })
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /not clean after verification/)
+  assert.match(ticket, /verify-dirty\.txt/)
+  assert.equal(await pathExists(join(workspace, 'repo-a', 'verify-dirty.txt')), true,
+    'the dirty scene is reported and preserved, not cleaned or counted as passed')
+})
+
+test('a verification timeout blocks the ticket with a readable reason', async () => {
+  const provider = nextProvider('timeout')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-timeout', ['repo-timeout'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { default: 'sleep' })
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const startedAt = Date.now()
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-timeout'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed')
+  assert.ok(Date.now() - startedAt < 20_000, 'the timeout killed the command instead of waiting for it')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /timed out after 120ms/i)
+  assert.match(ticket, /duration \d+ms/)
+})
+
+test('a missing verification command is a readable failure, never a silent skip', async () => {
+  const provider = nextProvider('missing')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-missing', ['repo-missing'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-missing'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed')
+  assert.match(result.result.value.stopMessage, /superagent-verification-command-that-does-not-exist/)
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /not found|exit 127/i)
+})
+
+test('an invalid verification config entry is a readable failure', async () => {
+  const provider = nextProvider('empty')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-empty', ['repo-empty'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-empty'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /Invalid verify\.repos entry/)
+})
+
+test('verification is mapped per repository and the failure is attributed to its repository', async () => {
+  const provider = nextProvider('per-repo')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-per-repo', ['repo-a', 'repo-b'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { 'repo-b': 'fail' })
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-a', 'repo-b'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed')
+
+  const runs = await verificationRuns(workspace)
+  assert.deepEqual([...runs].sort(), ['repo-a', 'repo-b'], 'both configured repository commands ran')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /Post-integration verification passed for repository "repo-a"/)
+  assert.match(ticket, /Post-integration verification failed for repository "repo-b"/)
+  assert.match(ticket, /verification failed intentionally for repo-b/)
+  assert.equal(runGit(['status', '--porcelain'], join(workspace, 'repo-a')).trim(), '')
+  assert.equal(runGit(['status', '--porcelain'], join(workspace, 'repo-b')).trim(), '')
+})
+
+test('**Verify:** skip skips verification only when the ticket states a reason', async () => {
+  const provider = nextProvider('skip-reason')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-skip-reason', ['repo-a'], provider)
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    ticketBody('01', 'Build widget').replace(
+      '**Status:** ready-for-agent',
+      '**Verify:** skip — docs-only change\n\n**Status:** ready-for-agent',
+    ),
+  )
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual(await verificationRuns(workspace), [], 'the explicit skip prevented the verification command')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /Post-integration verification skipped/)
+  assert.match(ticket, /docs-only change/)
+
+  const listed = await callTool(ctx, agent, 'superagent_task', { action: 'list', feature: 'demo' })
+  assert.equal(listed.isError, false, listed.text)
+  assert.deepEqual(listed.result.value.tasks[0].verify, { skip: true, reason: 'docs-only change' },
+    'the task tool output schema accepts the parsed ticket Verify directive')
+})
+
+test('a **Verify:** skip without a stated reason still runs verification', async () => {
+  const provider = nextProvider('skip-no-reason')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-skip-no-reason', ['repo-a'], provider)
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    ticketBody('01', 'Build widget').replace(
+      '**Status:** ready-for-agent',
+      '**Verify:** skip\n\n**Status:** ready-for-agent',
+    ),
+  )
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'an unexplained skip does not opt out of the verification gate')
+})
+
+test('after the next authorization verification re-runs without re-dispatching the Worker', async () => {
+  const provider = nextProvider('retry')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': {
+      onStart(info) {
+        workerStarts.push(info.taskId)
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-retry', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  await followupUser(agent, '/workspace-run')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(workerStarts.length, 1)
+  const mergeHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // The human authorizes the next run explicitly; the verification now passes.
+  await setVerifyControl(workspace, { default: 'pass' })
+  await followupUser(agent, '/workspace-run')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [runPlan('demo', '01')])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.equal(workerStarts.length, 1, 'no Worker was dispatched again for the verification-only retry')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), mergeHead,
+    'the verification-only retry merges nothing again')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'])
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /Post-integration verification passed/)
+  assert.equal(branchExists(requirement, 'task/demo/01-build-widget'), false,
+    'the preserved task branch is cleaned up after the passed re-run')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
+})
+
+test('superagent_task integrate re-runs only verification for a verification-blocked ticket', async () => {
+  const provider = nextProvider('direct-retry')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-direct-retry', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  await followupUser(agent, '/workspace-run')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(workerStarts.length, 1)
+
+  await setVerifyControl(workspace, { default: 'pass' })
+  const retried = await callTool(ctx, agent, 'superagent_task', {
+    action: 'integrate',
+    feature: 'demo',
+    task: 'demo/01',
+  })
+  assert.equal(retried.isError, false, retried.text)
+  assert.equal(retried.result.value.integration.outcome, 'integrated')
+  assert.equal(retried.result.value.integration.execution, 'done')
+  assert.equal(retried.result.value.integration.verification.outcome, 'passed')
+  assert.equal(workerStarts.length, 1, 'the integration tool path also re-runs verification without a Worker')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+})

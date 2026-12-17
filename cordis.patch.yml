@@ -9,3 +9,6 @@
         git:
           timeoutMs: 120000
           concurrency: 4
+        verify:
+          timing: each
+          repos: {}

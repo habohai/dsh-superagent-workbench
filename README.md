@@ -98,6 +98,7 @@
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；缺资源拒绝，不自动扩范围。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用，`structured_output` 保留。
 - Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
+- 验证分两层：Worker 只跑与本次改动相关的测试加 build/typecheck（不跑无关的全量套件），并在 Report 的 `verification` 写明实际执行的命令与结果；Host 不解析、也不重跑 Worker 的命令。集成成功后由 Host 在需求 worktree 上跑插件 Config 配置的全量验证（见「集成与清理」）。
 - Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（等人验收）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；老票没有 `needs` 时按执行状态推导，不回填。
 - `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`pending`（等依赖）与 `running` 永远不是 `person`，`done` 是 `ended`。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
 
@@ -111,6 +112,11 @@
   - 写 Task 的 `done` Report 必须带至少一个 `commits` SHA，且每个 SHA 都存在于某个任务分支历史并落在其 `baseline..taskBranch` 区间内；缺失或不可验证时该 Report 视为无效 done（按 failed 处理），不进入合并。
 - 采用非 fast-forward 本地 merge；冲突中止并保留现场，任务转 `blocked`；多仓库部分失败不回滚已集成仓库。
 - 合并后兜底：需求分支必须相对 baseline 真的发生变化，完全没有变化时返回 `verification-failed`，不写 done。
+- 集成后验证闸门（`verify` Config）：默认 `verify.timing: each`，每张票集成成功后立即在该仓库的需求 worktree 运行它自己的 `verify.repos[slot].command`（有自己的 `timeoutMs`）。通过 → 继续；失败 / 超时 / 命令不存在 / 配置无效（空命令）/ 运行后 worktree 不干净或 HEAD 被改动 → 失败归因到该仓库，票转 `blocked`、run 停止，已合并提交与现场保留，**不自动回滚**。
+- 验证结果（命令、耗时、通过/失败与摘要）追加到票的 `## Executions`（`reference: verification:<task>`），失败原因写明是哪个仓库、哪条命令。
+- `verify.timing: closeout` 时不逐票跑，而是在全部集成完成后、整体 review 之前按仓库各跑一次；失败归因到该仓库最后集成的票并使其 `blocked`。
+- `verify` 没给某仓库配置（或整个 `verify.repos` 为空）时该仓库不跑验证、行为与以前一致；票面写 `**Verify:** skip — <理由>` 才跳过该票的集成后验证（缺理由不跳过，仍照跑）。只读 Task 不合并需求 worktree，不跑集成后验证。
+- 验证失败 blocked 后，下一次显式 `/workspace-run`（新授权）只重跑验证、不重派 Worker；通过则票 `done` 并清理任务 worktree/分支。验证运行不得改动 git 现场，脏了报告失败、不算通过。
 - 集成成功后清理干净的任务工作树/分支；脏现场或 `blocked`/`needs-decision`/`failed` 一律保留。
 - 合并前闸门失败保留任务 worktree、任务分支和现场，票停在 `review`。
 - 不 push、不创建 PR、不合并主干。
@@ -120,7 +126,7 @@
 - `workspace-run`（及其薄别名 `workspace-implement-spec`）仅人类可调用；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature。
 - Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
-- 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权。
+- 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权；集成后验证失败以 `stopReason: verification-failed` 停止（票 blocked，合并结果保留）。
 - 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
 - run 与 recovery 共享 per-Workspace 活动租约，租约持久记录在 run state 的 `leases`（按 Workspace 根路径）里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；live run 期间拒绝恢复和重叠 start。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
@@ -155,6 +161,19 @@
 
 插件 Config 还提供运行租约心跳参数：`run.heartbeatIntervalMs`（默认 10000，最小 100）和 `run.heartbeatTimeoutMs`（默认 30000，最小 200，必须大于间隔）。live run 按间隔写入 run state 与租约心跳；超过超时即视为陈旧租约，可被回收并报告原因。
 
+插件 Config 的 `verify` 按仓库槽位配置集成后的全量验证：
+
+```yaml
+verify:
+  timing: each            # each（默认，每张票集成后）| closeout（全部集成后、整体 review 前）
+  repos:
+    repo-a:
+      command: mise exec -- pnpm check
+      timeoutMs: 600000   # 默认 600000
+```
+
+某个槽位没有 `repos` 条目＝该仓库未配置、不运行；`command` 为空或 `timeoutMs` 非正数会在验证时给出可读失败而不是静默跳过；`verify.timing` 只接受 `each` / `closeout`，非法值使插件加载失败。验证命令按仓库槽位映射，集成哪个仓库就在哪个仓库的 requirement worktree 里运行，失败归因到那个仓库。
+
 ## 开发
 
 工具链由仓库根的 `.mise.toml` 固定（Node 24.22.3、pnpm 12.6.0）：
@@ -165,7 +184,7 @@ pnpm install
 pnpm check
 ```
 
-`pnpm check` 包含类型检查、Client 构建、单元/Client 测试，以及在真实 DSH 运行时中运行的 Host 契约测试；后者需要当前 DSH 环境提供的 `DSH_NODE_EXECUTABLE`。本插件不需要 Python 或 uv。
+`pnpm check` 包含类型检查、Client 构建、单元/Client 测试，以及在真实 DSH 运行时中运行的 Host 契约测试；后者需要当前 DSH 环境提供的 `DSH_NODE_EXECUTABLE`。本插件不需要 Python 或 uv。验证分两层：Worker 只跑与本次改动相关的测试加 build/typecheck；集成成功后由 Host 按 `verify` Config 运行全量命令（未配置不跑）。`pnpm check` 仍是维护者提交前的完整套件。
 
 `pnpm test` 会先清理 `.test-build` 再编译测试，避免已删除测试的旧编译产物继续执行。
 

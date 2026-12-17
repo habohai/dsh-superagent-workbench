@@ -7,6 +7,7 @@ import {
   normalizeTicketKind,
   parseRegressionReference,
   parseTicketContent,
+  parseVerifyDirectiveLine,
   renderBugTicket,
   ticketSlug,
 } from '../src/task-tickets.js'
@@ -146,4 +147,53 @@ test('bugTextSimilarity ranks related text above unrelated text in both language
   assert.equal(bugTextSimilarity('save button', 'network timeout'), 0)
   assert.ok(bugTextSimilarity('保存按钮点击无响应', '点击按钮没有响应') >= 0.25)
   assert.ok(bugTextSimilarity('Save button clears the form', 'Save button loses data') > 0.1)
+})
+
+
+test('parses the explicit **Verify:** skip directive together with its stated reason', () => {
+  assert.deepEqual(parseVerifyDirectiveLine('**Verify:** skip — docs-only change'), {
+    skip: true,
+    reason: 'docs-only change',
+  })
+  assert.deepEqual(parseVerifyDirectiveLine('**Verify:** skip (no test surface changed)'), {
+    skip: true,
+    reason: '(no test surface changed)',
+  })
+  assert.deepEqual(parseVerifyDirectiveLine('**Verify:** skip'), { skip: true })
+  assert.equal(parseVerifyDirectiveLine('**Verify:** yes'), undefined)
+  assert.equal(parseVerifyDirectiveLine('- [ ] Verify the fix'), undefined)
+
+  const ticket = parseTicketContent(`# 01: Docs
+
+**What to build:** Update docs.
+
+**Blocked by:** None
+
+**Status:** ready-for-agent
+
+**Verify:** skip — docs-only change
+
+## Executions
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** none
+- **Verification:**
+  - **Verify:** skip — not a ticket directive
+`, '01-docs.md')
+  assert.deepEqual(ticket.verify, { skip: true, reason: 'docs-only change' })
+
+  const multiline = parseTicketContent(`# 01: Docs
+
+**What to build:** Update docs.
+
+**Blocked by:** None
+
+**Status:** ready-for-agent
+
+**Verify:** skip
+**Reason:** docs-only change
+`, '01-docs.md')
+  assert.deepEqual(multiline.verify, { skip: true, reason: 'docs-only change' })
 })
