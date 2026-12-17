@@ -124,6 +124,7 @@ const RUN_RESULT_SCHEMA = {
     stoppedTaskIds: { type: 'array', items: { type: 'string' } },
     contextRecordIds: { type: 'array', items: { type: 'string' } },
     warnings: { type: 'array', items: { type: 'string' } },
+    pendingIntegrationIds: { type: 'array', items: { type: 'string' } },
     run: RUN_STATUS_SCHEMA,
     ready: { type: 'array', items: { type: 'string' } },
     running: { type: 'array', items: { type: 'string' } },
@@ -224,6 +225,7 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
       + 'Action "delegate" (the main Session default) issues the grant, spawns a fresh Run Orchestrator child Session bound to it, and returns immediately with the orchestrator Session id and grant id so the main Session can keep talking to the human. '
       + 'The orchestrator calls this same tool with action "start" and its grantId; the Host runs the loop under the grant, using the Task Packet plan the main Session delegated unchanged. '
       + 'Action "issue" only issues a grant; action "start" with a grantId bound to the calling main Session runs the loop synchronously for that grant. '
+      + 'Integration is asynchronous: task-worktree, merge, and verification work is queued on the per-Workspace serial integration queue and the loop keeps dispatching other ready work; when no Worker is in flight and only queue requests remain, "start" returns status "waiting-integration" and persists that suspended state. The grant stays valid while suspended: when a queue request finishes, the Host sends the orchestrator Session a message and it calls "start" again with the same grantId. Repeated wakes or repeated starts are idempotent (no second merge or Worker dispatch), and the grant is revoked only at the real terminal state. '
       + 'Pass Task Packet inputs for every pending Task that may become dispatchable. '
       + 'The Host schedules the ready frontier from Task execution/Blocked by, creates task worktrees, validates Task Packets, dispatches Workers up to Config worker.maxConcurrent and DSH subagent capacity, collects Reports, integrates done Tasks, updates Task tickets and pending agent-inferred Context records, and after a non-done Report applies at most one pre-authorized bounded repair before the one automatic re-dispatch: the plan repair may add confirmed Context facts and/or re-ensure the already-assigned Task worktrees, and cannot widen scope, acceptance, permissions, repositories, or write boundaries. Without an applicable repair the run stops and preserves the scene. '
       + 'It stops and preserves the scene on blocked/needs-decision/failed Tasks, missing authorization, no ready Task with unfinished Tasks, or an explicit stop condition. '

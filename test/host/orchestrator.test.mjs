@@ -136,6 +136,16 @@ function messageText(options) {
   }).join('\n')
 }
 
+function wakeMessagesOf(options) {
+  return (options.messages ?? []).filter(message => message.role === 'user'
+    && messageText({ messages: [message] }).includes('integration queue request'))
+}
+
+function lastMessageText(options) {
+  const messages = options.messages ?? []
+  return messages.length === 0 ? '' : messageText({ messages: [messages.at(-1)] })
+}
+
 function registerAdapter(provider, director) {
   const mainCalls = []
   const orchestratorCalls = []
@@ -219,12 +229,25 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const workerGate = deferred()
   const gatedWorker = scriptedWorker({ 'demo/01': { gates: [workerGate.promise] } })
   let orchestratorStep = 0
+  let handledWakes = 0
   const director = {
     worker: gatedWorker,
     main: async function* () {
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
+      // The Host wakes the suspended orchestrator Session with a message when
+      // an integration queue request finishes. The scripted model answers each
+      // wake by calling superagent_run start again under the SAME grant.
+      const wakeMessages = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (wakeMessages.length > handledWakes) {
+        handledWakes = wakeMessages.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakeMessages.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
       if (orchestratorStep === 0) {
         orchestratorStep = 1
         const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
@@ -276,6 +299,20 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   // a race. The captured Session carries the identity facts asserted below.
   const orchestratorAgent = ctx.agents.get(value.orchestrator)
   assert.ok(orchestratorAgent, 'the orchestrator Session exists')
+  // The orchestrator Session is cold-resumed by the Host wake message after a
+  // suspension, so its live identity/policy facts are asserted while it is
+  // still the exact live Agent (a later wake creates a new live Agent).
+  assert.equal(ctx.subagents.namesOf(orchestratorAgent).self, value.orchestratorName)
+  const visible = ctx.tools.getAll(orchestratorAgent).map(tool => tool.name)
+  for (const allowed of ['read', 'glob', 'grep', RUN_TOOL, TASK_TOOL, PACKET_TOOL, WORKER_TOOL, REVIEW_TOOL]) {
+    assert.ok(visible.includes(allowed), `orchestrator sees ${allowed}: ${visible.join(', ')}`)
+  }
+  for (const denied of [
+    'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill',
+    CONTEXT_TOOL, BRIEF_TOOL, RECOVER_TOOL, INIT_TOOL, WORKSPACE_TOOL,
+  ]) {
+    assert.equal(visible.includes(denied), false, `orchestrator does not see ${denied}`)
+  }
   const ticketDuringRun = await readFile(ticketPath, 'utf8')
   assert.equal(ticketDuringRun.includes('**Execution:** done'), false)
 
@@ -330,23 +367,9 @@ test('delegate returns immediately with the orchestrator and grant identity; the
     agent.session.header.agentPreset,
     'the orchestrator joins the main Session preset generation',
   )
-  assert.equal(ctx.subagents.namesOf(orchestratorAgent).self, value.orchestratorName)
   assert.equal(orchestratorCalls.length >= 1, true)
   assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the main Session model route')
   assert.equal(orchestratorCalls[0].model, 'fake-model')
-
-  // The orchestrator surfaced only scheduling authority: no definition or
-  // Context authority tools are visible to it.
-  const visible = ctx.tools.getAll(orchestratorAgent).map(tool => tool.name)
-  for (const allowed of ['read', 'glob', 'grep', RUN_TOOL, TASK_TOOL, PACKET_TOOL, WORKER_TOOL, REVIEW_TOOL]) {
-    assert.ok(visible.includes(allowed), `orchestrator sees ${allowed}: ${visible.join(', ')}`)
-  }
-  for (const denied of [
-    'write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill',
-    CONTEXT_TOOL, BRIEF_TOOL, RECOVER_TOOL, INIT_TOOL, WORKSPACE_TOOL,
-  ]) {
-    assert.equal(visible.includes(denied), false, `orchestrator does not see ${denied}`)
-  }
 
   // A successful run clears any orchestrator failure row for the feature.
   const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
@@ -500,17 +523,35 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
 test('the orchestrator performs the overall review after the run, refusing findingTasks and close_issues', async () => {
   const provider = nextProvider('review')
   let step = 0
+  let handledWakes = 0
   const director = {
     worker: scriptedWorker(),
     main: async function* () {
       yield* emitText('main acknowledged')
     },
     orchestrator: async function* (options) {
+      const wakes = wakeMessagesOf(options)
+      if (wakes.length > handledWakes) {
+        // A finished integration queue request wakes the suspended Session to
+        // call superagent_run start again under the SAME grant.
+        handledWakes = wakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
       if (step === 0) {
         step = 1
         const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      // After enqueueing a queue request the run is persisted as
+      // waiting-integration and returns. Wait for the Host wake instead of
+      // starting the overall review before the Task is done and integrated.
+      if (lastMessageText(options).includes('suspended in waiting-integration')) {
+        yield* emitText('waiting for the integration queue')
         return
       }
       if (step === 1) {
@@ -612,6 +653,7 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
   const provider = nextProvider('review-aux')
   let step = 0
   let reviewerTurns = 0
+  let handledWakes = 0
   const director = {
     worker: scriptedWorker(),
     main: async function* () {
@@ -626,11 +668,26 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
       })
     },
     orchestrator: async function* (options) {
+      const wakes = wakeMessagesOf(options)
+      if (wakes.length > handledWakes) {
+        // A finished integration queue request wakes the suspended Session to
+        // call superagent_run start again under the SAME grant.
+        handledWakes = wakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
       if (step === 0) {
         step = 1
         const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
         yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      // Wait for the Host wake while the run is suspended in waiting-integration.
+      if (lastMessageText(options).includes('suspended in waiting-integration')) {
+        yield* emitText('waiting for the integration queue')
         return
       }
       if (step === 1) {

@@ -53,7 +53,7 @@ import { registerWorkspaceRunTools } from './workspace-run-tools.js'
 import { createFinalReviewOperations } from './final-review-operations.js'
 import { registerFinalReviewTools } from './final-review-tools.js'
 import { WorkspaceRunActivity } from './workspace-run-activity.js'
-import { WorkspaceRunStore } from './workspace-run.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
 import { BatchStore } from './batch-authorization.js'
 import { createRunRecoveryOperations } from './run-recovery-operations.js'
@@ -637,7 +637,22 @@ export function apply(ctx: Context, config: Config): void {
   registerRunRecoveryTools(ctx, runRecoveryOperations)
 
   ctx.on('agent/disposed', ({ agent }) => {
-    orchestratorScopes.release(String(agent.id))
+    const sessionId = String(agent.id)
+    const scope = orchestratorScopes.get(sessionId)
+    if (scope === undefined) return undefined
+    // A suspended orchestrator run keeps its scope: the Host will wake this
+    // Session with a message and it must still resolve its grant/plan and keep
+    // its scheduling-only tool policy. Release once the run is terminal.
+    void runStore.read().then((state) => {
+      const record = state.runs[workspaceRunStateKey(scope.workspace, scope.feature)]
+      const keep = record !== undefined
+        && record.grantId === scope.grantId
+        && record.owner === sessionId
+        && (record.status === 'waiting-integration' || record.status === 'running')
+      if (!keep) orchestratorScopes.release(sessionId)
+    }).catch(() => {
+      orchestratorScopes.release(sessionId)
+    })
     return undefined
   }, { global: true })
   ctx.effect(() => () => {

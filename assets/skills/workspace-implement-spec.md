@@ -40,7 +40,12 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    skill's base directory and follow it exactly as if the human had invoked
    `/workspace-run`, starting with recovering interrupted work and preparing
    Task Packet inputs and calling `superagent_run`. All `workspace-run`
-   boundaries apply unchanged: the Host schedules and integrates Workers, the
+   boundaries apply unchanged: the Host schedules and integrates Workers
+   asynchronously through the Workspace serial integration queue — a run with
+   no Worker in flight and only queued integration requests left suspends as
+   `waiting-integration` and continues only after the Host wakes its
+   orchestrator Session to call `superagent_run` again under the same valid
+   grant — the
    plan must cover every dispatchable pending Task, and you never write
    implementation or call `superagent_worker` directly. The same two-layer
    verification gate applies: Workers run only change-relevant tests plus

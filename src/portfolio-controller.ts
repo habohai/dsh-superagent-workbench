@@ -730,7 +730,10 @@ export function createPortfolioControllerOperations(
         if (item.status !== 'started' || item.grantId === undefined) continue
         const record: WorkspaceRunRecord | undefined = runState.runs[workspaceRunStateKey(item.workspace, item.feature)]
         if (record !== undefined && record.grantId === item.grantId) {
-          if (record.status === 'running') continue
+          // A run suspended in waiting-integration is not terminal: the grant
+          // stays valid and a Host wake message resumes the same run. Keep the
+          // batch item started until the run really completes or stops.
+          if (record.status === 'running' || record.status === 'waiting-integration') continue
           item.status = record.status === 'completed' ? 'completed' : 'stopped'
           item.result = record.status === 'completed'
             ? 'completed'

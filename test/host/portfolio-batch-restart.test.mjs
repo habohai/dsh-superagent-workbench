@@ -33,6 +33,11 @@ function messageText(options) {
   }).join('\n')
 }
 
+function wakeMessagesOf(options) {
+  return (options.messages ?? []).filter(message => message.role === 'user'
+    && messageText({ messages: [message] }).includes('integration queue request'))
+}
+
 async function waitIdle(agent, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs
   while (agent.status !== 'idle' && Date.now() < deadline) {
@@ -164,6 +169,7 @@ test('a persisted batch resumes after a real Host restart and opens its remainin
     const workerBehaviors = {}
     const worker = scriptedWorker(workerBehaviors)
     const startedGrants = new Set()
+    const handledWakes = new Map()
     class SecondAdapter extends LlmAdapter {
       async *stream(options) {
         if (options.purpose === 'session-title') {
@@ -179,6 +185,18 @@ test('a persisted batch resumes after a real Host restart and opens its remainin
         if (text.includes('Superagent Run Orchestrator')) {
           const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
           assert.ok(grantId, 'the orchestrator prompt names its grant')
+          const wakes = wakeMessagesOf(options)
+          const handled = handledWakes.get(grantId) ?? 0
+          if (wakes.length > handled) {
+            // An integration queue result wakes the suspended orchestrator to
+            // call superagent_run start again under the SAME grant.
+            handledWakes.set(grantId, wakes.length)
+            const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+            assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
+            assert.equal(wakeGrantId, grantId, 'the wake names this orchestrator\'s grant')
+            yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+            return
+          }
           if (!startedGrants.has(grantId)) {
             startedGrants.add(grantId)
             yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })

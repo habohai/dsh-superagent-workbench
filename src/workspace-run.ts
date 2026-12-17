@@ -12,6 +12,87 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
+
+/**
+ * Lifecycle status of the persisted run record.
+ *
+ * `waiting-integration` is the suspended state: no Worker is in flight and the
+ * only remaining work is one or more requests in the per-Workspace serial
+ * integration queue. The grant is still `started`; it is revoked only when the
+ * run reaches `completed` or `stopped` (a real terminal state).
+ */
+export type WorkspaceRunStatus = 'running' | 'waiting-integration' | 'stopped' | 'completed'
+
+/** What the run loop should do with one finished integration queue request. */
+export type WorkspaceRunQueuePurpose = 'worktree' | 'integrate' | 'verify' | 'closeout'
+
+/** One integration queue request the suspended run is waiting for. */
+export interface WorkspaceRunPendingRequest {
+  /** Queue request id; also the idempotency handle for the wait. */
+  requestId: string
+  purpose: WorkspaceRunQueuePurpose
+  taskId: string
+  /** `worktree` only: this request re-dispatches after the one bounded repair. */
+  retry?: boolean
+  /** `verify` / `closeout` only: the repository slots and closeout flag submitted. */
+  repos?: string[]
+  closeout?: boolean
+  /** `worktree` retry only: the Worker outcome that preceded the retry. */
+  retryResult?: {
+    execution: string
+    outcome: string
+    worker?: string
+    reportStatus?: string
+  }
+}
+
+/** One Task's accumulated result, persisted across suspensions. */
+export interface WorkspaceRunProgressTaskResult {
+  taskId: string
+  execution: string
+  outcome: string
+  attempts: number
+  retried: boolean
+  worker?: string
+  workerReportStatus?: string
+  integrationOutcome?: string
+  contextRecordId?: string
+  message: string
+}
+
+/** One repository waiting for its closeout verification request. */
+export interface WorkspaceRunCloseoutRepo {
+  repo: string
+  requirementPath: string
+  taskId: string
+}
+
+/**
+ * Accumulated run-loop progress persisted with the run record.
+ *
+ * Keeping the summary and the pending queue requests durable is what makes a
+ * suspended `waiting-integration` run resumable: a later `superagent_run`
+ * start with the same grant reads this state instead of starting over.
+ */
+export interface WorkspaceRunProgress {
+  dispatchedTaskIds: string[]
+  completedTaskIds: string[]
+  stoppedTaskIds: string[]
+  contextRecordIds: string[]
+  warnings: string[]
+  tasks: Record<string, WorkspaceRunProgressTaskResult>
+  attempts: Record<string, number>
+  launched: string[]
+  closeoutRepos: WorkspaceRunCloseoutRepo[]
+  pending: WorkspaceRunPendingRequest[]
+  /** Tasks for which this run already submitted its verification re-run. */
+  verificationTaskIds: string[]
+  /** Repository slots whose closeout verification request was already applied. */
+  closeoutVerifiedRepos: string[]
+  /** Queue request ids for which a Host wake message was already sent. */
+  wokenRequestIds: string[]
+}
 
 /** How one Task's execution ended inside the most recent run. */
 export interface WorkspaceRunTaskState {
@@ -36,7 +117,7 @@ export interface WorkspaceRunRecord {
   owner?: string
   /** Run grant that authorized this run; absent only in legacy records. */
   grantId?: string
-  status: 'running' | 'stopped' | 'completed'
+  status: WorkspaceRunStatus
   startedAt: string
   updatedAt: string
   /** RFC 3339 time of the latest heartbeat written by the live run loop. */
@@ -49,6 +130,10 @@ export interface WorkspaceRunRecord {
   stopMessage?: string
   maxConcurrent: number
   tasks: Record<string, WorkspaceRunTaskState>
+  /** Task Packet plan fixed when the run started; kept so a suspended run can resume. */
+  plan?: WorkspaceRunTaskPlan[]
+  /** Accumulated loop summary and pending integration requests across suspensions. */
+  progress?: WorkspaceRunProgress
 }
 
 /**

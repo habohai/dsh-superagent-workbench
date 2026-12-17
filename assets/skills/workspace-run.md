@@ -94,6 +94,20 @@ same one-shot human authorization.
    plugin respects the Host limit and does not raise it; with insufficient
    depth, `delegate` returns the readable error `subagent-depth-insufficient`
    instead of failing silently.
+
+   Integration is asynchronous. The delegated run submits task-worktree,
+   merge, and verification requests to the Workspace serial integration queue
+   and keeps scheduling other ready work instead of waiting. When no Worker
+   is in flight and only queue requests remain, its `superagent_run` call
+   returns `status: "waiting-integration"`: the run is suspended and its grant
+   stays valid (never revoked at a suspension). When a queue request finishes,
+   the Host sends the orchestrator Session a wake message naming that grant;
+   the orchestrator then calls `superagent_run` with
+   `{"action": "start", "grantId": "<same grant>"}` to continue. A repeated
+   wake or repeated start is idempotent: do not issue a new grant, do not
+   change the delegated plan, and do not repeat an integration or a Worker
+   dispatch yourself. A `waiting-integration` result is not a terminal run
+   result, so do not close out or record the overall review from it.
 5. Stay free and report the handoff. After `delegate` returns, tell the human
    the orchestrator Session (its name or id) and the grant id, and that the run
    continues in that Session while this conversation stays free. The run result

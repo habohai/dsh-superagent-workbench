@@ -34,6 +34,7 @@ const handles = []
 const disposers = []
 
 let orchestratorStep = 0
+let handledWakes = 0
 let worker
 let controllerPrompts = 0
 
@@ -46,6 +47,11 @@ function messageText(options) {
       .map(block => block.text)
       .join('')
   }).join('\n')
+}
+
+function wakeMessagesOf(options) {
+  return (options.messages ?? []).filter(message => message.role === 'user'
+    && messageText({ messages: [message] }).includes('integration queue request'))
 }
 
 function errorCode(result) {
@@ -171,6 +177,16 @@ before(async () => {
         return
       }
       if (text.includes('Superagent Run Orchestrator')) {
+        const wakes = wakeMessagesOf(options)
+        if (wakes.length > handledWakes) {
+          // An integration queue result wakes the suspended orchestrator to
+          // call superagent_run start again under the SAME grant.
+          handledWakes = wakes.length
+          const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+          assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
+          yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: wakeGrantId })
+          return
+        }
         if (orchestratorStep === 0) {
           orchestratorStep = 1
           const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
@@ -314,6 +330,7 @@ test('the controller reads across Workspaces without a cwd binding and delegates
   assert.equal(authorized.isError, false, authorized.text)
   const batchId = authorized.result.value.batch.id
   orchestratorStep = 0
+  handledWakes = 0
   const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
     action: 'delegate',
     batchId,

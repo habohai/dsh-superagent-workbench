@@ -111,6 +111,40 @@ test('expiry only blocks an unstarted grant and never turns a started grant into
   assert.equal(result.code, 'grant-already-started')
 })
 
+test('a started grant resumes its suspended run only through the explicit suspended-resume path', () => {
+  const state = emptyState()
+  const grant = issue(state, 'demo', NOW, 'orchestrator-1')
+  grant.status = 'started'
+  grant.startedAt = new Date(NOW).toISOString()
+  grant.startedBy = 'orchestrator-1'
+
+  // Without the explicit suspended-run confirmation a started grant is still
+  // exactly one run and cannot be started again.
+  assert.equal(
+    failureCode(start(state, grant, { orchestrator: 'orchestrator-1' })),
+    'grant-already-started',
+  )
+  const resumed = start(state, grant, { orchestrator: 'orchestrator-1', allowSuspendedResume: true })
+  assert.equal(resumed.ok, true, 'the same grant resumes a waiting-integration run')
+  assert.equal(state.grants[grant.id]?.status, 'started')
+
+  // Resumption never bypasses the binding checks.
+  assert.equal(
+    failureCode(start(state, grant, { orchestrator: 'another-session', allowSuspendedResume: true })),
+    'grant-mismatch',
+  )
+  assert.equal(
+    failureCode(start(state, grant, { workspace: '/workspace/other', allowSuspendedResume: true })),
+    'grant-mismatch',
+  )
+
+  revokeRunGrant(state, grant.id, { at: new Date(NOW).toISOString(), reason: 'completed' })
+  assert.equal(
+    failureCode(start(state, grant, { orchestrator: 'orchestrator-1', allowSuspendedResume: true })),
+    'grant-revoked',
+  )
+})
+
 test('only one active grant may exist per feature', () => {
   const state = emptyState()
   const first = issue(state, 'demo', NOW)

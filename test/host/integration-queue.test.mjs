@@ -462,3 +462,29 @@ test('a real Host restart resumes persisted task-worktree requests without a mod
     await second.close()
   }
 })
+
+test('a terminal listener observes each finished request once, with its persisted result', async () => {
+  const workspace = uniqueWorkspace('terminal-listener')
+  const seen = []
+  const queue = new queueModule.IntegrationQueue({ runner: passThroughRunner() })
+  const dispose = queue.onTerminal(request => { seen.push(request) })
+  try {
+    await queue.start()
+    const submitted = await queue.submit({
+      kind: 'integrate',
+      workspace,
+      feature: 'demo',
+      task: 'demo/01',
+      submitter: 'session-listener',
+    })
+    await waitForRequest(queue, submitted.request.id)
+    assert.equal(seen.length, 1, 'the listener runs once for the terminal request')
+    assert.equal(seen[0].id, submitted.request.id)
+    assert.equal(seen[0].status, 'done')
+    assert.equal(seen[0].submitter, 'session-listener')
+    assert.equal(seen[0].result.outcome, 'passed')
+    assert.equal(typeof seen[0].result.message, 'string')
+  } finally {
+    dispose()
+  }
+})
