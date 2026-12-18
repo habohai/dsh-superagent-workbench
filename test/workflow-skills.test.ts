@@ -122,7 +122,7 @@ test('workspace-report-bug writes a local bug Task ticket with the embedded diag
 
 test('active plugin docs and the grill handoff use the prefixed workflow commands', () => {
   for (const path of [
-    'README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md',
+    'README.md', 'README.en.md', 'docs/detail/tasks.md', 'docs/detail/tasks.en.md',
     'assets/skills/workspace-grill-with-docs.md',
   ]) {
     const text = read(path)
@@ -139,7 +139,7 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
     assert.equal(runSkill.includes(`/${bare}`), false, `assets/skills/workspace-run.md does not send users to the external short command ${bare}`)
   }
 
-  for (const path of ['README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md']) {
+  for (const path of ['README.md', 'README.en.md', 'docs/detail/tasks.md', 'docs/detail/tasks.en.md']) {
     const text = read(path)
     assert.match(text, /未决问题|unresolved questions/i, `${path} documents unresolved-question handling`)
     assert.match(text, /Gitee/, `${path} says external Gitee work belongs outside this flow`)

@@ -47,7 +47,7 @@ test('the grill skill keeps the existing flow and falls back to prose when ask_u
 })
 
 test('README and DETAIL describe grill questions as DSH question cards in both languages', () => {
-  for (const path of ['README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md']) {
+  for (const path of ['README.md', 'README.en.md', 'docs/detail/tasks.md', 'docs/detail/tasks.en.md']) {
     const text = read(path)
     assert.match(text, /ask_user_question/, `${path} names the native question tool`)
     assert.match(text, /DSH[^.]*(?:card|卡片)/i, `${path} describes DSH question cards`)
