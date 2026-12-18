@@ -946,6 +946,66 @@ test('stops without launching a duplicate when a Task already references a runni
   assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
 })
 
+test('a run stopped by another Task turns a still-review Task into blocked and need_you surfaces it', async () => {
+  const provider = nextProvider('stop-review')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-stop-review', ['repo-a'], provider)
+  const reviewPath = await writeTicket(workspace, 'demo', '01-reviewed.md', `# 01: Done, waiting for Host integration
+
+**What to build:** A Task whose Worker already reported done.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** review
+**Worker:** none
+**Reports:** 1:done
+`)
+  await writeTicket(workspace, 'demo', '02-running.md', ticketBody('02', 'Already running'))
+  const forced = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/02',
+    state: 'running',
+    worker: 'existing-worker-session',
+  })
+  assert.equal(forced.isError, false, forced.text)
+
+  const before = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(before.isError, false, before.text)
+  assert.deepEqual(before.result.value.tasks, [],
+    'a review Task waiting for Host auto-integration is not a need_you person row')
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'running-task')
+
+  const ticket = await readFile(reviewPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m,
+    'the Task left in review when the run stopped is blocked, never failed')
+  assert.match(ticket, /^\*\*Worker:\*\* none$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:done$/m, 'the Worker Report is preserved')
+  assert.ok(result.result.value.warnings.some(line => /still in review/i.test(line)),
+    'the run result names the converted Task')
+
+  const after = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(after.isError, false, after.text)
+  assert.deepEqual(after.result.value.tasks.map(task => task.id), ['demo/01'],
+    'the blocked conversion enters need_you while the running Task stays out')
+  assert.equal(after.result.value.tasks[0].execution, 'blocked')
+  assert.equal(after.result.value.tasks[0].stage, 'person')
+  assert.equal(after.result.value.tasks[0].waitsFor, 'blocked')
+})
+
 test('stops and preserves a needs-decision Task after the one pre-authorized repair retry', async () => {
   const provider = nextProvider('needs-decision')
   const decision = report({

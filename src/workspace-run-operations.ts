@@ -2212,6 +2212,28 @@ export function createWorkspaceRunOperations(
               message: lines.join('\n'),
             }
           }
+          // A run stopped for a reason other than automatic integration must not
+          // leave a Task in `review`: review is the Host's auto-integration
+          // intermediate state, never a person's row. Move every Task still in
+          // review to `blocked` so it enters need_you and a person decides
+          // whether to continue or end (need-you-review-removed-20261217).
+          if (stopState !== undefined) {
+            try {
+              const stillReview = (await tasks.list({ agent, feature })).tasks
+                .filter(task => task.execution === 'review')
+              for (const task of stillReview) {
+                await tasks.setExecution({ agent, feature, task: task.id, state: 'blocked' })
+                warnings.push(
+                  `Task ${task.id} was still in review when the run stopped (${stopState.reason}); `
+                    + 'it is now blocked and enters need_you for a human decision.',
+                )
+              }
+            } catch (error) {
+              warnings.push(
+                `Tasks still in review when the run stopped could not be moved to blocked: ${errorText(error)}`,
+              )
+            }
+          }
           await persistProgress()
           await store.run(async (state) => {
             const record = state.runs[key]

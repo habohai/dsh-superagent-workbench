@@ -12,12 +12,16 @@
  *   idle    -> execution === pending (waiting for dependencies; never a person)
  *   working -> execution === running (a live Worker owns it; never a person)
  *   person / answer  -> needs answer, status needs-decision, or state needs-decision
- *   person / review  -> needs review, status done, or state review
  *   person / blocked -> needs blocked, status blocked/failed, or state blocked/failed
+ *   working -> execution === review (waiting for Host auto-integration; never a person)
  *   idle    -> any other (invalid or legacy) execution state
  *
  * `pending` and `running` are checked before any Report-driven rule so they are
- * never classified as `person`.
+ * never classified as `person`. `review` is the intermediate state after a
+ * Worker's done Report, while the Host still has to integrate it: the confirmed
+ * decision need-you-review-removed-20261217 keeps it out of `need_you`, so a
+ * `review` state, a done Report status, or a `needs: review` declaration never
+ * produces a `person` row.
  */
 
 import { EXECUTION_STATES, REPORT_NEEDS } from './task-tickets.js'
@@ -139,14 +143,15 @@ export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   if (needs.has('answer') || reportStatus === 'needs-decision' || execution === 'needs-decision') {
     return { stage: 'person', waitsFor: 'answer' }
   }
-  if (needs.has('review') || reportStatus === 'done' || execution === 'review') {
-    return { stage: 'person', waitsFor: 'review' }
-  }
   if (needs.has('blocked')
     || reportStatus === 'blocked' || reportStatus === 'failed'
     || execution === 'blocked' || execution === 'failed') {
     return { stage: 'person', waitsFor: 'blocked' }
   }
+  // `review` is the Host's automatic-integration intermediate state, never a
+  // person's job: a `review` state, a done Report status, or a `needs: review`
+  // declaration must not create a `person` row.
+  if (execution === 'review') return { stage: 'working' }
   return { stage: 'idle' }
 }
 

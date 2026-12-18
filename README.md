@@ -27,7 +27,7 @@
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
 - 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action，确保并打开插件数据里固定的唯一总控会话（不用人新建）。
 - 「总控 run 权限」区：显示持久 run 权限的状态、授予者 / 时间与范围（human-only 命令选的范围也显示在这里），可选「全部 feature」或按 `(workspace, feature)` 勾选后授予，并在生效时撤销；授予后总控在范围内自动调度 ready feature，撤销则停止新开工；文案走 `src/client/messages.ts` 的 zh/en 字典。
-- 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
+- 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（阻塞 / 失败 / 待决定；`review` 是等 Host 自动集成的中间态，不出现）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
 - 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
 - 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/待你处理/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。`superagent-authority` 的授予 / 撤销命令记录也使用插件本地化命令行（`AuthorityCommandRow`）；其他命令继续使用 DSH 通用命令卡片。命令协议、记录内容和只读路由均未改变。
@@ -102,8 +102,8 @@
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用，`structured_output` 保留。
 - Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
 - 验证分两层：Worker 只跑与本次改动相关的测试加 build/typecheck（不跑无关的全量套件），并在 Report 的 `verification` 写明实际执行的命令与结果；Host 不解析、也不重跑 Worker 的命令。集成成功后由 Host 在需求 worktree 上跑插件 Config 配置的全量验证（见「集成与清理」）。
-- Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（等人验收）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；老票没有 `needs` 时按执行状态推导，不回填。
-- `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`pending`（等依赖）与 `running` 永远不是 `person`，`done` 是 `ended`。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
+- Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（历史取值，保留兼容）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；`needs: review` 与 `done` Report 都不再让票进入 `need_you`；老票没有 `needs` 时按执行状态推导，不回填。
+- `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`pending`（等依赖）、`running` 与 `review`（等 Host 自动集成的中间态）永远不是 `person`，`done` 是 `ended`。`need_you` 只列 `blocked` / `failed` / `needs-decision` 与编排者失败：`review` 的票派生为 `working`，`done` Report 或 `needs: review` 不再让票成为「等人验收」行。run 因其他原因停下时，仍处 `review` 的票转 `blocked` 后进入 `need_you`，由人决定继续还是结束。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
 
 ### 集成与清理
 
@@ -132,7 +132,7 @@
 - Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发排队（不报错），run 记录 `waitReason` 并在结果 `warnings` 给出可读等待原因；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权；集成后验证失败以 `stopReason: verification-failed` 停止（票 blocked，合并结果保留）。
-- 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。
+- 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。run 因其他原因停下时，仍处 `review` 的票会转 `blocked` 并进入 `need_you`。
 - 每个 Task 结果追加 agent 推断、待确认的 Context record。
 - run 与 recovery 共享 feature 级活动租约（key = Workspace 根路径 + feature），租约持久记录在 run state 的 `leases` 里：有效 = 持有者 Session 仍活跃 **且** 心跳未超时；同一 Workspace 的不同 feature 可并行，同一 feature 的 live run 期间拒绝恢复和重叠 start。旧版本写入的 `{root}` Workspace 级租约记录仍兼容读取：有效时阻挡该 Workspace 的每个 feature，陈旧时被回收并写明原因。持有者已不在（例如重启后）或心跳超过 `run.heartbeatTimeoutMs` 的旧租约可被回收，并在结果 `warnings` 中给出原因（旧 holder / 旧心跳时间 / 超时值）。
 - 给人看的时间按 DSH 显示时区格式化：`superagent_run` 状态消息里的 `heartbeatAt`、`startedAt`、`updatedAt`、`stoppedAt` 走同一个格式化器，输出带数值偏移与 IANA 时区名的 `2026-12-17 20:40:38 +08:00 (Asia/Shanghai)`。显示时区优先本轮用户消息上的 `source.clientTimeZone`（唯一且有效时），缺失、多个或无效时用 `@deepseek-ai/dsh-time-context` 配置的 `timeZone`，再缺失用进程时区，不写死偏移。`runs.json` 与工具结果里的原始时间字段仍是 ISO UTC。

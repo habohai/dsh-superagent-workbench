@@ -1017,7 +1017,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a')), true)
 })
 
-test('a structured needs value survives the Worker Report into the ticket and need_you', async () => {
+test('a structured needs value survives the Worker Report into the ticket but review does not enter need_you', async () => {
   const value = report({ needs: ['review'] })
   const { agent, ticketPath } = await prepareTask(
     'worker-needs-review',
@@ -1032,12 +1032,12 @@ test('a structured needs value survives the Worker Report into the ticket and ne
   assert.deepEqual(outcome.report.needs, ['review'])
   assert.match(await readFile(ticketPath, 'utf8'), /^- \*\*Needs:\*\* review$/m)
   const task = await ticketText(agent, 'demo', 'demo/01')
-  assert.equal(task.stage, 'person')
-  assert.equal(task.waitsFor, 'review')
+  assert.equal(task.stage, 'working')
+  assert.equal(task.waitsFor, undefined)
   assert.deepEqual(task.needs, ['review'])
   const needYou = await callTask(agent, { action: 'need_you' })
   assert.equal(needYou.isError, false, needYou.text)
-  assert.deepEqual(needYou.result.value.tasks.map(row => row.id), ['demo/01'])
+  assert.deepEqual(needYou.result.value.tasks.map(row => row.id), [])
 })
 
 test('a Worker Report whose needs conflict with its status is an invalid Report, never success', async () => {

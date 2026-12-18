@@ -202,12 +202,12 @@ test('the read route answers need-you for the current Workspace and the command 
   assert.equal(route.value.workspace, canonical)
   assert.deepEqual(
     route.value.tasks.map(task => task.id),
-    ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'other/01'],
-    'only person-stage tickets across the Workspace are returned',
+    ['demo/02', 'demo/03', 'demo/04'],
+    'only blocked, failed, and needs-decision tickets across the Workspace are returned',
   )
   const byId = new Map(route.value.tasks.map(task => [task.id, task]))
-  assert.equal(byId.get('demo/01').title, 'Review me')
-  assert.equal(byId.get('demo/01').waitsFor, 'review')
+  assert.equal(byId.has('demo/01'), false, 'review waits for Host auto-integration, not a person')
+  assert.equal(byId.has('other/01'), false)
   assert.equal(byId.get('demo/02').waitsFor, 'blocked')
   assert.equal(byId.get('demo/02').execution, 'blocked')
   assert.equal(byId.get('demo/03').waitsFor, 'answer')
