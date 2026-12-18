@@ -98,6 +98,37 @@ it (the union).
 - `authority_status` also returns the spec's open decisions; report them as
   still pending rather than choosing an answer.
 
+## Automatic scheduling under the run authority
+
+While the run authority is active, the Host schedules inside its scope without
+a per-run `/workspace-implement-spec` or `/workspace-run` command. When this
+Session is idle (or cold) the Host sweeps the authorized scope for features
+that have a `spec.md`, at least one ready Task and no active run or run grant,
+then wakes this Session with a message whose first line is
+`SUPERAGENT_AUTO_SCHEDULE`. The message names exactly the ready pairs the Host
+scanned, and a `SUPERAGENT_AUTO_SCHEDULE_PAIRS` line carries the same list as
+JSON for tooling.
+
+- Start each named pair with `superagent_portfolio` `{"action": "delegate",
+  "workspace": "<root>", "feature": "<feature>", "plan": [...]}`. Read the
+  feature's tickets and Workspace documents first and build the same Task
+  Packet plan `/workspace-run` uses; never invent repositories, acceptance
+  criteria, permissions or write boundaries, and never add a pair the message
+  did not name.
+- The existing constraints still apply: `worker.globalMaxConcurrent`, the
+  per-run `worker.maxConcurrent`, the feature-level lease and the serial
+  Workspace integration queue. Never bypass, raise or reorder them, and never
+  retry a refused start; report the refusal instead.
+- A feature that is already running or still holds an active run grant is not
+  listed again, so a steady state produces no further wake. Do not delegate the
+  same pair twice or look for another authorization source inside this
+  automatic path.
+- Revoking the run authority only stops new automatic starts; runs already in
+  flight keep their grants and continue to completion. After a Host restart the
+  Host re-derives the sweep from `portfolio-run-authority.json`, the run records
+  and the run grants, so resuming needs no repeated authorization and never
+  starts a duplicate run.
+
 ## Read progress, expiry, revoke and resume
 
 - `superagent_portfolio` `{"action": "batch_status"}` returns all batches;

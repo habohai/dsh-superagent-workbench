@@ -79,6 +79,7 @@ import {
   registerPortfolioAuthorityCommand,
 } from './portfolio-run-authority-operations.js'
 import { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
+import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -378,6 +379,27 @@ export type {
   PortfolioRunAuthorityStatus,
   RevokePortfolioRunAuthorityInput,
 } from './portfolio-run-authority.js'
+export {
+  PORTFOLIO_AUTO_SCHEDULE_INTERVAL_MS,
+  PORTFOLIO_AUTO_SCHEDULE_MARKER,
+  PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX,
+  buildPortfolioAutoSchedulePrompt,
+  createPortfolioAutoScheduler,
+  scanPortfolioAutoSchedule,
+} from './portfolio-auto-schedule.js'
+export type {
+  PortfolioAutoScheduleCandidate,
+  PortfolioAutoScheduleScan,
+  PortfolioAutoScheduleScanDeps,
+  PortfolioAutoScheduleSkip,
+  PortfolioAutoScheduleSkipReason,
+  PortfolioAutoScheduleTickResult,
+  PortfolioAutoScheduleTickStatus,
+  PortfolioAutoScheduler,
+  PortfolioAutoSchedulerDeps,
+  PortfolioAutoSchedulerOptions,
+  PortfolioAutoScheduleRuntime,
+} from './portfolio-auto-schedule.js'
 export {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_PLUGIN_TOOLS,
@@ -680,11 +702,12 @@ export function apply(ctx: Context, config: Config): void {
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runAuthorityStore = new PortfolioRunAuthorityStore()
+  const portfolioControllerStore = new PortfolioControllerStore()
   const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
     runs: workspaceRunOperations,
-    store: new PortfolioControllerStore(),
+    store: portfolioControllerStore,
     batches: batchStore,
     authorities: runAuthorityStore,
     runStore,
@@ -697,6 +720,29 @@ export function apply(ctx: Context, config: Config): void {
     store: runAuthorityStore,
   })
   registerPortfolioAuthorityCommand(ctx, portfolioRunAuthorityOperations)
+  // Once the authority is active, the Host sweeps the authorized scope while the
+  // controller is idle and wakes it with the exact ready pairs. The authority,
+  // run records and grants stay the only durable scheduling state, so a Host
+  // restart resumes the sweep instead of starting a duplicate run.
+  const portfolioAutoScheduler = createPortfolioAutoScheduler({
+    controller: portfolioControllerStore,
+    authorities: runAuthorityStore,
+    workspace: operations,
+    tasks: taskOperations,
+    runs: runStore,
+    grants: runGrantStore,
+    leaseActive: async (workspace, feature) => {
+      const snapshot = await runActivity.snapshot(workspace, feature)
+      return snapshot?.valid === true
+    },
+    runtime: {
+      agent: sessionId => ctx.agents.get(SessionId(sessionId)),
+      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    },
+  })
+  portfolioAutoScheduler.start()
+  ctx.effect(() => () => portfolioAutoScheduler.stop(), 'superagent: portfolio auto schedule')
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,

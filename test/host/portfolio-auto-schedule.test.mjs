@@ -1,0 +1,597 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import {
+  callPanel,
+  callTool,
+  createWorkbenchWorkspace,
+} from './helpers/workspace-fixture.mjs'
+import {
+  deferred,
+  emitText,
+  emitToolCall,
+  runPlan,
+  scriptedWorker,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const RUN_TOOL = 'superagent_run'
+const PORTFOLIO_TOOL = 'superagent_portfolio'
+const AUTHORITY_COMMAND = 'superagent-authority'
+
+const MAX_DEPTH_PATCH = `- id: subagent
+  config:
+    maxDepth: 2
+`
+
+const STATE_DIR = 'dsh-superagent-workbench'
+const AUTO_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
+
+let host
+let ctx
+let controllerSessionId
+const handles = []
+const autoState = {
+  startedGrants: new Set(),
+  handledWakes: new Map(),
+  autoDelegated: new Set(),
+  activeWorkers: 0,
+  maxActiveWorkers: 0,
+  prompts: 0,
+}
+const workerBehaviors = {}
+
+function messageText(options) {
+  return (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+}
+
+function wakeMessagesOf(options) {
+  return (options.messages ?? []).filter(message => message.role === 'user'
+    && messageText({ messages: [message] }).includes('integration queue request'))
+}
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+async function waitUntil(predicate, label, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function newAgent(targetCtx, sessionId, cwd) {
+  const handle = await targetCtx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function createBoundWorkspace(label) {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  await createWorkbenchWorkspace(workspace, {
+    title: `${label} workbench`,
+    repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: `feature/${label}` }],
+  })
+  const agent = await newAgent(ctx, `${label}-main`, base)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  const { realpath } = await import('node:fs/promises')
+  return { base, workspace: await realpath(workspace), agent }
+}
+
+async function seedReadyFeature(workspace, feature, number = '01') {
+  const directory = join(workspace, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  const spec = join(directory, 'spec.md')
+  try {
+    await readFile(spec)
+  } catch {
+    await writeFile(spec, `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
+  }
+  await writeFile(join(directory, 'issues', `${number}-build-widget.md`), ticketBody(number, 'Build widget'), 'utf8')
+}
+
+async function ensureController() {
+  if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
+  const anchorBase = await freshDir('auto-anchor')
+  const anchor = await newAgent(ctx, 'auto-anchor-main', anchorBase)
+  const first = await callPanel(ctx, anchor, { action: 'controller-session' })
+  assert.equal(first.ok, true, first.text)
+  controllerSessionId = first.value.sessionId
+  await waitIdle(ctx.agents.get(controllerSessionId))
+  return ctx.agents.get(controllerSessionId)
+}
+
+async function importAuthority() {
+  return await import(pathToFileURL(join(host.workspace, 'lib', 'portfolio-run-authority.js')).href)
+}
+
+async function grantAuthority(scope, grantedBy = 'human:owner') {
+  const { PortfolioRunAuthorityStore, grantPortfolioRunAuthority } = await importAuthority()
+  return await new PortfolioRunAuthorityStore().run(async (state) => (
+    grantPortfolioRunAuthority(state, { scope, grantedBy })
+  ))
+}
+
+async function callAuthority(agent, payload) {
+  const execution = await ctx.commands.execute(
+    agent,
+    `/${AUTHORITY_COMMAND} ${JSON.stringify(payload)}`,
+    [],
+    new AbortController().signal,
+  )
+  if (execution === undefined) return { ok: false, text: 'command not registered', value: undefined }
+  const result = execution.result
+  if (result.kind === 'error') return { ok: false, text: result.text, value: undefined }
+  let value
+  try {
+    value = JSON.parse(result.text ?? '')
+  } catch {
+    value = undefined
+  }
+  return { ok: true, text: result.text ?? '', value }
+}
+
+async function readJson(name, fallback) {
+  try {
+    return JSON.parse(await readFile(join(host.home, 'data', STATE_DIR, name), 'utf8'))
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return fallback
+    throw error
+  }
+}
+
+function runKey(workspace, feature) {
+  return `${workspace}\u0000${feature}`
+}
+
+async function runRecord(workspace, feature) {
+  const state = await readJson('runs.json', { runs: {} })
+  return state.runs[runKey(workspace, feature)]
+}
+
+async function grantRecords(workspace, feature) {
+  const state = await readJson('run-grants.json', { grants: {} })
+  return Object.values(state.grants).filter(grant => grant.workspace === workspace && grant.feature === feature)
+}
+
+async function waitForRun(workspace, feature, status, label = `${feature} run ${status}`) {
+  let last
+  await waitUntil(async () => {
+    last = await runRecord(workspace, feature)
+    return last?.status === status
+  }, label)
+  return last
+}
+
+function autoPairsFrom(text) {
+  const line = text.split('\n').reverse().find(row => row.startsWith(AUTO_PAIRS_PREFIX))
+  return line === undefined ? undefined : JSON.parse(line.slice(AUTO_PAIRS_PREFIX.length))
+}
+
+function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
+  return (async () => {
+    const { LlmAdapter } = await import(
+      pathToFileURL(join(targetHost.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+    )
+    const worker = scriptedWorker(behaviors)
+    class ScriptedAdapter extends LlmAdapter {
+      async *stream(options) {
+        if (options.purpose === 'session-title') {
+          yield* emitText('title')
+          return
+        }
+        const toolNames = (options.tools ?? []).map(tool => tool.name)
+        if (toolNames.includes('structured_output')) {
+          yield* worker(options)
+          return
+        }
+        const text = messageText(options)
+        if (text.includes('Superagent Run Orchestrator')) {
+          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+          assert.ok(grantId, 'the orchestrator prompt names its grant')
+          const wakes = wakeMessagesOf(options)
+          const handled = state.handledWakes.get(grantId) ?? 0
+          if (wakes.length > handled) {
+            state.handledWakes.set(grantId, wakes.length)
+            const wakeGrantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+            assert.ok(wakeGrantId, 'the Host wake message names the same run grant')
+            assert.equal(wakeGrantId, grantId, 'the wake names this orchestrator\'s grant')
+            yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+            return
+          }
+          if (!state.startedGrants.has(grantId)) {
+            state.startedGrants.add(grantId)
+            yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+            return
+          }
+          yield* emitText('orchestrator finished')
+          return
+        }
+        const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
+        if (pairs !== undefined) {
+          state.prompts += 1
+          const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`))
+          if (pending !== undefined) {
+            state.autoDelegated.add(`${pending.workspace}\u0000${pending.feature}`)
+            yield* emitToolCall(PORTFOLIO_TOOL, {
+              action: 'delegate',
+              workspace: pending.workspace,
+              feature: pending.feature,
+              plan: pending.ready.map(id => runPlan(pending.feature, id.split('/').pop() ?? '01')),
+            })
+            return
+          }
+          yield* emitText('auto schedule complete')
+          return
+        }
+        yield* emitText('acknowledged')
+      }
+    }
+    return targetCtx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
+  })()
+}
+
+async function mountPlugin(targetCtx, targetHost) {
+  const pluginModule = await import(pathToFileURL(join(targetHost.workspace, 'lib', 'index.js')).href)
+  await targetCtx.plugin(pluginModule, pluginModule.Config({
+    worker: { maxConcurrent: 1, globalMaxConcurrent: 1 },
+  }))
+}
+
+before(async () => {
+  host = await openRealHost({ extraPatch: MAX_DEPTH_PATCH })
+  ctx = host.ctx
+  await mountPlugin(ctx, host)
+  await installScriptedAdapter(ctx, host, autoState, workerBehaviors)
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+test('granting the run authority automatically starts an in-scope ready feature and never starts out-of-scope work', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('auto-scope')
+  const other = await createBoundWorkspace('auto-scope-other')
+  await seedReadyFeature(target.workspace, 'auto-alpha')
+  await seedReadyFeature(target.workspace, 'auto-beta')
+  await seedReadyFeature(other.workspace, 'auto-gamma')
+
+  // The human-only command grants the scope; no per-run command is issued.
+  const granted = await callAuthority(target.agent, {
+    action: 'grant',
+    scope: { kind: 'selected', items: [{ workspace: target.workspace, feature: 'auto-alpha' }] },
+  })
+  assert.equal(granted.ok, true, granted.text)
+
+  const completed = await waitForRun(
+    target.workspace,
+    'auto-alpha',
+    'completed',
+    'the auto-scheduled in-scope run to complete',
+  )
+  assert.ok(completed.grantId)
+  let grants = await grantRecords(target.workspace, 'auto-alpha')
+  assert.equal(grants.length, 1, 'the auto start issued exactly one grant')
+  assert.equal(grants[0].authorizedBy, controllerSessionId)
+  await waitUntil(
+    async () => (await grantRecords(target.workspace, 'auto-alpha'))[0]?.status === 'revoked',
+    'the terminal auto run to revoke its own grant',
+  )
+  grants = await grantRecords(target.workspace, 'auto-alpha')
+  assert.equal(grants.length, 1, 'the terminal run did not issue another grant')
+
+  // Out-of-scope ready features never received a grant or a run.
+  assert.equal(await runRecord(target.workspace, 'auto-beta'), undefined)
+  assert.deepEqual(await grantRecords(target.workspace, 'auto-beta'), [])
+  assert.equal(await runRecord(other.workspace, 'auto-gamma'), undefined)
+  assert.deepEqual(await grantRecords(other.workspace, 'auto-gamma'), [])
+  assert.equal(autoState.autoDelegated.has(`${target.workspace}\u0000auto-beta`), false)
+  assert.equal(autoState.autoDelegated.has(`${other.workspace}\u0000auto-gamma`), false)
+
+  // The controller was woken by the Host, not by a human /workspace-implement-spec.
+  assert.ok(autoState.prompts > 0)
+  assert.ok(controller)
+})
+
+test('a feature whose run is already active is never started a second time', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-duplicate')
+  await seedReadyFeature(target.workspace, 'auto-solo')
+  const gate = deferred()
+  workerBehaviors['auto-solo/01'] = { gates: [gate.promise] }
+
+  await grantAuthority({
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: 'auto-solo' }],
+  })
+  const started = await waitForRun(target.workspace, 'auto-solo', 'running', 'the gated auto run to start')
+  const firstGrantId = started.grantId
+  assert.ok(firstGrantId)
+  assert.equal((await grantRecords(target.workspace, 'auto-solo')).length, 1)
+
+  // Several scheduler sweeps happen while the run is active; none creates a
+  // second grant or run record for the same feature.
+  await sleep(2500)
+  const stillOne = await grantRecords(target.workspace, 'auto-solo')
+  assert.equal(stillOne.length, 1, 'the active feature never got a second grant')
+  assert.equal(stillOne[0].id, firstGrantId)
+  assert.equal((await runRecord(target.workspace, 'auto-solo')).grantId, firstGrantId)
+
+  gate.resolve()
+  await waitForRun(target.workspace, 'auto-solo', 'completed', 'the gated auto run to complete')
+})
+
+test('revoking the authority stops new automatic starts while the running run finishes', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-revoke')
+  await seedReadyFeature(target.workspace, 'auto-rev-run')
+  const gate = deferred()
+  workerBehaviors['auto-rev-run/01'] = { gates: [gate.promise] }
+
+  await grantAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature: 'auto-rev-run' },
+      { workspace: target.workspace, feature: 'auto-rev-next' },
+    ],
+  })
+  await waitForRun(target.workspace, 'auto-rev-run', 'running', 'the in-flight auto run to start')
+
+  const revoked = await callAuthority(target.agent, { action: 'revoke' })
+  assert.equal(revoked.ok, true, revoked.text)
+  assert.equal(revoked.value.status, 'revoked')
+
+  // A new ready feature appears after the revoke; automatic scheduling is off,
+  // so it never gets a run or a grant.
+  await seedReadyFeature(target.workspace, 'auto-rev-next')
+  await sleep(2500)
+  assert.equal(await runRecord(target.workspace, 'auto-rev-next'), undefined)
+  assert.deepEqual(await grantRecords(target.workspace, 'auto-rev-next'), [])
+
+  // The run already in flight keeps its grant and completes normally.
+  const inFlight = await runRecord(target.workspace, 'auto-rev-run')
+  assert.notEqual(inFlight.status, 'stopped', 'the revoke did not stop the in-flight run')
+  const grants = await grantRecords(target.workspace, 'auto-rev-run')
+  assert.equal(grants.length, 1)
+  assert.equal(grants[0].status, 'started', 'the started grant survives the revoke')
+  gate.resolve()
+  await waitForRun(target.workspace, 'auto-rev-run', 'completed', 'the in-flight run to finish after revoke')
+})
+
+test('the global and per-run Worker caps still hold across automatically started runs', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-cap')
+  await seedReadyFeature(target.workspace, 'auto-cap-a', '01')
+  await seedReadyFeature(target.workspace, 'auto-cap-b', '02')
+  for (const taskId of ['auto-cap-a/01', 'auto-cap-b/02']) {
+    workerBehaviors[taskId] = {
+      onStart: () => {
+        autoState.activeWorkers += 1
+        autoState.maxActiveWorkers = Math.max(autoState.maxActiveWorkers, autoState.activeWorkers)
+      },
+      onEnd: () => {
+        autoState.activeWorkers -= 1
+      },
+    }
+  }
+
+  await grantAuthority({
+    kind: 'selected',
+    items: [
+      { workspace: target.workspace, feature: 'auto-cap-a' },
+      { workspace: target.workspace, feature: 'auto-cap-b' },
+    ],
+  })
+  const first = await waitForRun(target.workspace, 'auto-cap-a', 'completed', 'auto-cap-a to complete')
+  let second
+  try {
+    second = await waitForRun(target.workspace, 'auto-cap-b', 'completed', 'auto-cap-b to complete')
+  } catch (error) {
+    const diagnostics = {
+      runs: await readJson('runs.json', { runs: {} }),
+      grants: await readJson('run-grants.json', { grants: {} }),
+      failures: await readJson('orchestrator-failures.json', {}),
+    }
+    throw new Error(`${error.message}\n${JSON.stringify(diagnostics, null, 2)}`)
+  }
+  assert.equal(first.maxConcurrent, 1, 'the per-run worker.maxConcurrent=1 is recorded on the run')
+  assert.equal(second.maxConcurrent, 1)
+  assert.equal(autoState.maxActiveWorkers, 1, 'worker.globalMaxConcurrent=1 was never bypassed')
+  assert.equal(autoState.activeWorkers, 0)
+})
+
+test('the authority and automatic scheduling resume after a Host restart without duplicating a run', async () => {
+  const firstHost = await openRealHost({ keepHome: true, extraPatch: MAX_DEPTH_PATCH })
+  let firstSessionId
+  let workspace
+  let firstGrantId
+  try {
+    const firstCtx = firstHost.ctx
+    await mountPlugin(firstCtx, firstHost)
+    const firstState = {
+      startedGrants: new Set(),
+      handledWakes: new Map(),
+      autoDelegated: new Set(),
+      activeWorkers: 0,
+      maxActiveWorkers: 0,
+      prompts: 0,
+    }
+    const firstAdapter = await installScriptedAdapter(firstCtx, firstHost, firstState, {})
+    try {
+      const anchorBase = await mkdtemp(join(firstHost.home, 'restart-auto-anchor-'))
+      const anchor = await firstCtx.agents.create({
+        sessionId: 'restart-auto-anchor',
+        meta: { cwd: anchorBase },
+        agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+      })
+      try {
+        const ensured = await callPanel(firstCtx, anchor.agent, { action: 'controller-session' })
+        assert.equal(ensured.ok, true, ensured.text)
+        firstSessionId = ensured.value.sessionId
+        await waitIdle(firstCtx.agents.get(firstSessionId))
+
+        const base = await mkdtemp(join(firstHost.home, 'restart-auto-workspace-'))
+        workspace = join(base, 'workspace')
+        await createWorkbenchWorkspace(workspace, {
+          title: 'restart auto workbench',
+          repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/restart-auto' }],
+        })
+        const { realpath } = await import('node:fs/promises')
+        workspace = await realpath(workspace)
+        const mainHandle = await firstCtx.agents.create({
+          sessionId: 'restart-auto-main',
+          meta: { cwd: base },
+          agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+        })
+        try {
+          const entered = await callTool(firstCtx, mainHandle.agent, WORKSPACE_TOOL, {
+            action: 'enter',
+            path: workspace,
+          })
+          assert.equal(entered.isError, false, entered.text)
+          const directory = join(workspace, '.scratch', 'resume-auto')
+          await mkdir(join(directory, 'issues'), { recursive: true })
+          await writeFile(join(directory, 'spec.md'), '# resume-auto spec\n\nResume after restart.\n', 'utf8')
+          await writeFile(join(directory, 'issues', '01-build-widget.md'), ticketBody('01', 'Build widget'), 'utf8')
+
+          const { PortfolioRunAuthorityStore, grantPortfolioRunAuthority } = await import(
+            pathToFileURL(join(firstHost.workspace, 'lib', 'portfolio-run-authority.js')).href
+          )
+          await new PortfolioRunAuthorityStore().run(async (state) => (
+            grantPortfolioRunAuthority(state, {
+              scope: { kind: 'selected', items: [{ workspace, feature: 'resume-auto' }] },
+              grantedBy: 'human:owner',
+            })
+          ))
+
+          let firstRun
+          await waitUntil(async () => {
+            const raw = await readFile(join(firstHost.home, 'data', STATE_DIR, 'runs.json'), 'utf8')
+              .then(JSON.parse)
+              .catch(() => undefined)
+            firstRun = raw?.runs?.[`${workspace}\u0000resume-auto`]
+            return firstRun?.status === 'completed'
+          }, 'the first auto run to complete before the restart')
+          firstGrantId = firstRun.grantId
+          await firstCtx.sessionPersistence.flush()
+        } finally {
+          await mainHandle.dispose()
+        }
+      } finally {
+        await anchor.dispose()
+      }
+    } finally {
+      firstAdapter()
+    }
+  } finally {
+    await firstHost.close()
+  }
+
+  const secondHost = await openRealHost({ home: firstHost.home, extraPatch: MAX_DEPTH_PATCH })
+  let secondCtx
+  try {
+    secondCtx = secondHost.ctx
+    await mountPlugin(secondCtx, secondHost)
+    const secondState = {
+      startedGrants: new Set(),
+      handledWakes: new Map(),
+      autoDelegated: new Set(),
+      activeWorkers: 0,
+      maxActiveWorkers: 0,
+      prompts: 0,
+    }
+    await installScriptedAdapter(secondCtx, secondHost, secondState, {})
+
+    // Before any new ready work exists the resumed authority schedules nothing
+    // and the completed run is not duplicated.
+    await sleep(1800)
+    const beforeState = JSON.parse(
+      await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
+    )
+    const beforeGrants = Object.values(beforeState.grants)
+      .filter(grant => grant.workspace === workspace && grant.feature === 'resume-auto')
+    assert.equal(beforeGrants.length, 1, 'the restart did not issue a duplicate grant')
+    assert.equal(beforeGrants[0].id, firstGrantId)
+
+    // Service the restarted controller Session and confirm the authority is
+    // still active and readable.
+    const anchorBase = await mkdtemp(join(secondHost.home, 'restart-auto-anchor-second-'))
+    const anchor = await secondCtx.agents.create({
+      sessionId: 'restart-auto-anchor-second',
+      meta: { cwd: anchorBase },
+      agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+    })
+    try {
+      const ensured = await callPanel(secondCtx, anchor.agent, { action: 'controller-session' })
+      assert.equal(ensured.ok, true, ensured.text)
+      assert.equal(ensured.value.sessionId, firstSessionId, 'the same controller Session resumes')
+      const resumed = await secondCtx.agents.resume({
+        resumeSessionId: firstSessionId,
+        agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+      })
+      try {
+        const status = await callTool(secondCtx, resumed.agent, PORTFOLIO_TOOL, { action: 'authority_status' })
+        assert.equal(status.isError, false, status.text)
+        assert.equal(status.result.value.authority.status, 'active')
+      } finally {
+        await resumed.dispose()
+      }
+
+      // A newly ready Task in the same feature makes scheduling resume.
+      const directory = join(workspace, '.scratch', 'resume-auto', 'issues')
+      await writeFile(join(directory, '02-build-widget.md'), ticketBody('02', 'Build widget again'), 'utf8')
+      await waitUntil(async () => {
+        const state = JSON.parse(
+          await readFile(join(secondHost.home, 'data', STATE_DIR, 'runs.json'), 'utf8'),
+        )
+        const record = state.runs[`${workspace}\u0000resume-auto`]
+        return record?.status === 'completed' && record.grantId !== firstGrantId
+      }, 'the resumed scheduling to start and finish the newly ready Task')
+
+      const grantsState = JSON.parse(
+        await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
+      )
+      const grants = Object.values(grantsState.grants)
+        .filter(grant => grant.workspace === workspace && grant.feature === 'resume-auto')
+      assert.equal(grants.length, 2, 'exactly one new run started after the restart')
+      assert.equal(grants.filter(grant => grant.id === firstGrantId).length, 1)
+    } finally {
+      await anchor.dispose()
+    }
+  } finally {
+    await secondHost.close()
+  }
+})

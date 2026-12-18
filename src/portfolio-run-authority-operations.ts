@@ -316,7 +316,8 @@ function statusMessage(authority: PortfolioRunAuthorityRecord | undefined): stri
     + (revoked
       ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
       : ' Inside this scope the controller may start a run without a per-run human command, according to the '
-        + 'union with the authorized batch items.')
+        + 'union with the authorized batch items. While the controller is idle the Host sweeps this scope for '
+        + 'ready features with no active run and wakes it to schedule them automatically.')
 }
 
 /**
@@ -385,7 +386,8 @@ export function createPortfolioRunAuthorityOperations(
         authority: record,
         message: `Granted Portfolio Controller run authority ${record.id} covering `
           + `${describePortfolioRunAuthorityScope(record.scope)}. It never expires; a human can revoke it, `
-          + 'and revoking only stops new starts.',
+          + 'and revoking only stops new starts. While the controller is idle the Host sweeps this scope for ready '
+          + 'features with no active run and wakes it to schedule them automatically.',
       }
     },
 
