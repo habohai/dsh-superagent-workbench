@@ -7,18 +7,24 @@
  *    feature and ticket;
  * 2. the pending list: the computed `need_you` inventory (blocked and
  *    needs-decision tickets plus every derived row that waits for a person);
- * 3. one recently settled `accepted` and one `rejected` request as examples.
+ * 3. the most recently settled `accepted`, `rejected` and `stale` request, each
+ *    one selected in `settledAt`-descending order.
  *
  * The report is strictly read-only. It writes no ticket, no repair-request
  * record and no run state, and it carries no wall-clock timestamp, so running
- * it twice against the same inputs prints exactly the same text.
- *
- * Reading is one reusable function (`readRepairReport`) plus one pure builder
+ * it twice against the same inputs prints exactly the same text. Reading is
+ * one reusable function (`readRepairReport`) plus one pure builder
  * (`buildRepairReport`) and one renderer (`renderRepairReport`); the
- * `/workspace-repair` skill and the read-only `superagent_repair` tool both go
+ * `/workspace-repair` skill and the `superagent_repair` read action both go
  * through it, so a planning Session can read the ledger and the pending list
  * when a human simply asks, not only through the command. The command is the
  * explicit entry, never the only one.
+ *
+ * The same `superagent_repair` tool also owns the one settle write path: the
+ * bound Workspace planning Session may move one `open` request to `accepted`,
+ * `rejected` or `stale`. That action modifies only the repair-request ledger
+ * (plus the settle note and the current Session identity); it changes no
+ * ticket, run or batch state, and the Portfolio Controller cannot call it.
  */
 
 import { readFileSync } from 'node:fs'
@@ -29,16 +35,33 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SkillRegistration } from '@deepseek-ai/dsh-skill'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
-import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import {
+  REPAIR_REQUEST_SETTLE_ROLE,
+  REPAIR_REQUEST_SETTLED_STATUSES,
+  RepairRequestError,
+  settleRepairRequest,
+} from './repair-requests.js'
+import type {
+  RepairRequest,
+  RepairRequestSettledStatus,
+  RepairRequestState,
+} from './repair-requests.js'
 import { stripSkillFrontmatter } from './skills.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Human-only slash command that prints the repair report. */
 export const WORKSPACE_REPAIR_SKILL_NAME = 'workspace-repair'
 
-/** Model-facing read-only tool that returns the same repair report. */
+/** Model-facing tool that returns the repair report and settles requests. */
 export const WORKSPACE_REPAIR_TOOL_NAME = 'superagent_repair'
+
+/** Every action of the `superagent_repair` tool. */
+export const WORKSPACE_REPAIR_ACTIONS = ['read', 'settle'] as const
+
+/** One action of the `superagent_repair` tool. */
+export type WorkspaceRepairAction = (typeof WORKSPACE_REPAIR_ACTIONS)[number]
 
 /** Heading of the first block: open repair requests by workspace/feature/ticket. */
 export const REPAIR_REPORT_OPEN_HEADING = '## Open repair requests'
@@ -46,12 +69,12 @@ export const REPAIR_REPORT_OPEN_HEADING = '## Open repair requests'
 /** Heading of the second block: blocked / needs-decision tickets and person waits. */
 export const REPAIR_REPORT_PENDING_HEADING = '## Pending list'
 
-/** Heading of the third block: one recent accepted and one recent rejected example. */
+/** Heading of the third block: the latest accepted, rejected and stale examples. */
 export const REPAIR_REPORT_SETTLED_HEADING = '## Recently settled'
 
-const REPAIR_SKILL_DESCRIPTION = 'Human command that prints the read-only repair report for the bound Workspace after the human explicitly invokes /workspace-repair: open Portfolio Controller repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and one recently settled accepted and one rejected request as examples. It never creates or changes a ticket, repair request or run state.'
+const REPAIR_SKILL_DESCRIPTION = 'Human command that prints the read-only repair report for the bound Workspace after the human explicitly invokes /workspace-repair: open Portfolio Controller repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and the most recently settled accepted, rejected and stale requests as examples. It never creates or changes a ticket, repair request or run state.'
 
-const REPAIR_TOOL_DESCRIPTION = 'Read the read-only repair report for the bound Workspace: open Portfolio Controller repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and one recently settled accepted and one rejected request as examples. Call this when a human asks what still needs attention in this Workspace. It never creates or edits a ticket, a repair request, run state or any file, and it prints the same text for the same inputs. Only the bound Workspace main Session may call it; Worker and subagent Sessions never receive it.'
+const REPAIR_TOOL_DESCRIPTION = 'Read the repair report for the bound Workspace, or settle one open Portfolio Controller repair request. Action "read" (the default) returns the open repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and the most recently settled accepted, rejected and stale requests as examples. Action "settle" moves one open request to accepted, rejected or stale with a required non-empty resolution note and an optional evidence reference; it records settledAt and settledBy from the calling Session and refuses an unknown request, a request owned by another Workspace and any terminal request, because accepted, rejected and stale never reopen or convert to each other. Only the bound Workspace main Session (the owning planning Session) may call this tool; Worker and subagent Sessions never receive it, and the Portfolio Controller cannot call it. The read action changes no ticket, request or run state, though it may clean up derived state such as stale orchestrator-failure rows on the need_you read path; the settle action modifies the repair-request ledger and changes no ticket, run or batch state.'
 
 /** One open repair request, reduced to the fields the report prints. */
 export interface RepairReportOpenRequest {
@@ -85,7 +108,7 @@ export interface RepairReportSettledExample {
   task: string
   kind: string
   risk: string
-  status: 'accepted' | 'rejected'
+  status: RepairRequestSettledStatus
   settledAt?: string
   resolution?: string
 }
@@ -108,6 +131,7 @@ export interface RepairReport {
   recent: {
     accepted?: RepairReportSettledExample
     rejected?: RepairReportSettledExample
+    stale?: RepairReportSettledExample
   }
 }
 
@@ -135,6 +159,33 @@ export interface RepairReportDeps {
   tasks: Pick<TaskOperations, 'needYou'>
   /** The repair-request ledger; reading never creates the file. */
   repairRequests: { read(): Promise<RepairRequestState> }
+}
+
+/** Runtime seams the `superagent_repair` tool needs for both actions. */
+export interface WorkspaceRepairDeps extends RepairReportDeps {
+  /** The Workspace binding; only the bound main Session may settle. */
+  workspace: Pick<WorkspaceOperations, 'requireBoundMain'>
+  /** The repair-request ledger; `run` is the settle write seam. */
+  repairRequests: {
+    read(): Promise<RepairRequestState>
+    run<T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T>
+  }
+}
+
+/** Input for one settle write through the `superagent_repair` tool. */
+export interface SettleWorkspaceRepairRequestInput {
+  /** The calling Agent; it must be the bound Workspace main Session. */
+  agent: Agent
+  /** Id of the open request to settle. */
+  requestId: string
+  /** accepted / rejected / stale. */
+  status: string
+  /** Non-empty resolution note recorded as the settle note. */
+  resolution: string
+  /** Optional evidence reference (path, commit or link). */
+  reference?: string
+  signal?: AbortSignal
+  now?: number
 }
 
 /** Input for one repair-report read. */
@@ -188,22 +239,34 @@ function sortedPendingRows(tickets: readonly RepairReportPendingInput[]): Repair
 }
 
 function settledExample(request: RepairRequest): RepairReportSettledExample {
+  if (request.status === 'open') {
+    throw new Error(`superagent-workbench: repair request ${request.id} is open and cannot be a settled example`)
+  }
   return {
     workspace: request.workspace,
     feature: request.feature,
     task: request.task,
     kind: request.kind,
     risk: request.risk,
-    status: request.status === 'accepted' ? 'accepted' : 'rejected',
+    status: request.status,
     ...(request.settledAt === undefined ? {} : { settledAt: request.settledAt }),
     ...(request.resolution === undefined ? {} : { resolution: request.resolution }),
   }
 }
 
+/**
+ * Select the most recently settled request of one terminal status. Sorting is
+ * `settledAt`-descending (ties fall back to the stable request id), so the
+ * first row is always the latest and the block never depends on ledger order.
+ * @param workspace - canonical Workspace root the report is scoped to.
+ * @param requests - every ledger record.
+ * @param status - accepted, rejected or stale.
+ * @returns the latest settled example, or undefined when none exists.
+ */
 function latestSettled(
   workspace: string,
   requests: readonly RepairRequest[],
-  status: 'accepted' | 'rejected',
+  status: RepairRequestSettledStatus,
 ): RepairReportSettledExample | undefined {
   const eligible = requests
     .filter(request => request.status === status && request.workspace === workspace)
@@ -211,9 +274,9 @@ function latestSettled(
     .sort((left, right) => {
       const leftTime = left.settledAt ?? left.createdAt
       const rightTime = right.settledAt ?? right.createdAt
-      return leftTime.localeCompare(rightTime) || left.id.localeCompare(right.id)
+      return rightTime.localeCompare(leftTime) || right.id.localeCompare(left.id)
     })
-  const latest = eligible.at(-1)
+  const latest = eligible[0]
   return latest === undefined ? undefined : settledExample(latest)
 }
 
@@ -228,6 +291,7 @@ export function buildRepairReport(input: BuildRepairReportInput): RepairReport {
   const rows = sortedPendingRows(input.tickets)
   const accepted = latestSettled(input.workspace, input.requests, 'accepted')
   const rejected = latestSettled(input.workspace, input.requests, 'rejected')
+  const stale = latestSettled(input.workspace, input.requests, 'stale')
   return {
     workspace: input.workspace,
     open: sortedOpenRequests(input.workspace, input.requests),
@@ -242,6 +306,7 @@ export function buildRepairReport(input: BuildRepairReportInput): RepairReport {
     recent: {
       ...(accepted === undefined ? {} : { accepted }),
       ...(rejected === undefined ? {} : { rejected }),
+      ...(stale === undefined ? {} : { stale }),
     },
   }
 }
@@ -274,6 +339,61 @@ export async function readRepairReport(
       ...(task.waitsFor === undefined ? {} : { waitsFor: task.waitsFor }),
     })),
     requests: Object.values(state.requests),
+  })
+}
+
+/**
+ * Settle one open repair request through the one write path the tool exposes.
+ *
+ * The caller must be the bound Workspace main Session: `requireBoundMain`
+ * resolves the Workspace from the Session's working directory and verifies the
+ * record's `mainSessionId`. A request that belongs to a different Workspace is
+ * refused even when the same Session id is the main Session elsewhere. The
+ * ledger read-modify-write is serialized by `RepairRequestStore.run`, so a
+ * refusal leaves the file untouched.
+ * @param deps - the Workspace binding and the repair-request ledger.
+ * @param input - the caller, the request id, the terminal status and the note.
+ * @returns the settled request.
+ */
+export async function settleWorkspaceRepairRequest(
+  deps: WorkspaceRepairDeps,
+  input: SettleWorkspaceRepairRequestInput,
+): Promise<RepairRequest> {
+  const id = typeof input.requestId === 'string' ? input.requestId.trim() : ''
+  if (id === '') {
+    throw new RepairRequestError('invalid-request', 'requestId must be a non-empty repair-request id.')
+  }
+  const resolution = typeof input.resolution === 'string' ? input.resolution.trim() : ''
+  if (resolution === '') {
+    throw new RepairRequestError(
+      'invalid-request',
+      'resolution must be a non-empty settle note; the planning Session records why the request was accepted, rejected or marked stale.',
+    )
+  }
+  const bound = await deps.workspace.requireBoundMain({
+    agent: input.agent,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const sessionId = String(input.agent.id)
+  return deps.repairRequests.run(async (state) => {
+    const existing = state.requests[id]
+    if (existing !== undefined && existing.workspace !== bound.workspace.root) {
+      throw new RepairRequestError(
+        'wrong-workspace-planning-session',
+        `Repair request ${id} belongs to Workspace ${existing.workspace}, not ${bound.workspace.root}; `
+          + 'only the owning Workspace planning Session may settle it.',
+        { workspace: existing.workspace, boundWorkspace: bound.workspace.root },
+      )
+    }
+    return settleRepairRequest(state, {
+      id,
+      status: input.status,
+      actor: { role: REPAIR_REQUEST_SETTLE_ROLE, sessionId },
+      workspaceMainSessionId: bound.workspace.mainSessionId,
+      resolution,
+      ...(input.reference === undefined ? {} : { reference: input.reference }),
+      ...(input.now === undefined ? {} : { now: input.now }),
+    })
   })
 }
 
@@ -338,6 +458,7 @@ export function renderRepairReport(report: RepairReport): string {
   lines.push('', REPAIR_REPORT_SETTLED_HEADING, '')
   lines.push(`accepted: ${settledLine(report.recent.accepted)}`)
   lines.push(`rejected: ${settledLine(report.recent.rejected)}`)
+  lines.push(`stale: ${settledLine(report.recent.stale)}`)
 
   return `${lines.join('\n')}\n`
 }
@@ -386,41 +507,111 @@ export function registerWorkspaceRepairSkill(ctx: Context): void {
   }))
 }
 
+const REPAIR_SETTLED_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    task: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    risk: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    phenomenon: { type: 'string', required: true },
+    evidence: { type: 'string', required: true },
+    suggestion: { type: 'string', required: true },
+    createdAt: { type: 'string', required: true },
+    requestedBy: { type: 'string', required: true },
+    settledAt: { type: 'string' },
+    settledBy: { type: 'string' },
+    resolution: { type: 'string' },
+    reference: { type: 'string' },
+  },
+} as const
+
 const REPAIR_TOOL_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    workspaceRoot: { type: 'string', required: true, description: 'Canonical Workspace root the report is scoped to.' },
-    report: { type: 'string', required: true, description: 'The exact three-block report text.' },
-    openRequests: { type: 'integer', required: true, description: 'Number of open repair requests in the report.' },
-    pendingRows: { type: 'integer', required: true, description: 'Number of pending-list rows in the report.' },
+    action: { type: 'string', required: true, description: 'read or settle.' },
+    workspaceRoot: { type: 'string', required: true, description: 'Canonical Workspace root the call is scoped to.' },
+    message: { type: 'string', required: true, description: 'Human-readable result of the action.' },
+    report: { type: 'string', description: 'The exact three-block report text returned by read.' },
+    openRequests: { type: 'integer', description: 'Number of open repair requests in the read report.' },
+    pendingRows: { type: 'integer', description: 'Number of pending-list rows in the read report.' },
+    request: REPAIR_SETTLED_REQUEST_SCHEMA,
   },
 } as const
 
 /**
- * Register the read-only `superagent_repair` tool for the bound Workspace main
- * Session. It is the shared read path: a planning Session can read the ledger
- * and pending list when a human simply asks, without the explicit command.
+ * Register the `superagent_repair` tool for the bound Workspace main Session.
+ * The read action is the shared read path: a planning Session can read the
+ * ledger and pending list when a human simply asks, without the explicit
+ * command. The settle action is the one write path: it moves an open request to
+ * accepted / rejected / stale and is refused for every other role.
  * @param ctx - real DSH Host context.
- * @param deps - the `need_you` scan and the repair-request ledger.
+ * @param deps - the Workspace binding, the `need_you` scan and the ledger.
  */
-export function registerWorkspaceRepairTools(ctx: Context, deps: RepairReportDeps): void {
+export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_REPAIR_TOOL_NAME,
     description: REPAIR_TOOL_DESCRIPTION,
-    isConcurrencySafe: () => true,
-    parameters: {},
+    isConcurrencySafe: () => false,
+    parameters: {
+      action: {
+        type: 'string',
+        enum: WORKSPACE_REPAIR_ACTIONS,
+        description: 'Action to perform: "read" (the default) returns the three-block repair report; "settle" closes one open repair request as accepted, rejected or stale.',
+      },
+      requestId: {
+        type: 'string',
+        description: 'Id of the repair request to settle. Required for the settle action.',
+      },
+      status: {
+        type: 'string',
+        enum: REPAIR_REQUEST_SETTLED_STATUSES,
+        description: 'Target status for settle: accepted, rejected or stale. A terminal request never reopens or converts to another status.',
+      },
+      resolution: {
+        type: 'string',
+        description: 'Non-empty resolution note recorded with the settle. Required for the settle action.',
+      },
+      reference: {
+        type: 'string',
+        description: 'Optional evidence reference (path, commit or link) recorded with the settle note.',
+      },
+    },
     output: {
       schema: REPAIR_TOOL_RESULT_SCHEMA,
-      render: (_args, value) => [{ type: 'text', text: value.report }],
+      render: (_args, value) => [{ type: 'text', text: value.report ?? value.message }],
     },
-    async execute(_args, exec) {
+    async execute(args, exec) {
       if (exec.agent === undefined) {
         throw new Error('superagent_repair requires the bound Workspace main Session as its caller.')
       }
+      const action = args.action ?? 'read'
+      if (action === 'settle') {
+        const request = await settleWorkspaceRepairRequest(deps, {
+          agent: exec.agent,
+          requestId: args.requestId ?? '',
+          status: args.status ?? '',
+          resolution: args.resolution ?? '',
+          ...(args.reference === undefined ? {} : { reference: args.reference }),
+          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        })
+        return {
+          action: 'settle',
+          workspaceRoot: request.workspace,
+          message: `Settled repair request ${request.id} as ${request.status} with resolution ${JSON.stringify(request.resolution ?? '')}.`,
+          request,
+        }
+      }
       const report = await readRepairReport(deps, { agent: exec.agent, signal: exec.signal })
       return {
+        action: 'read',
         workspaceRoot: report.workspace,
+        message: `${report.open.length} open repair request(s), ${report.pending.rows.length} pending row(s).`,
         report: renderRepairReport(report),
         openRequests: report.open.length,
         pendingRows: report.pending.rows.length,
@@ -430,7 +621,7 @@ export function registerWorkspaceRepairTools(ctx: Context, deps: RepairReportDep
 
   guardToolFromWorkers(ctx, {
     toolName: WORKSPACE_REPAIR_TOOL_NAME,
-    denialReason: 'Worker and subagent Sessions never receive the read-only repair report; only the bound Workspace main Session can read it.',
+    denialReason: 'Worker and subagent Sessions never receive the repair report or the settle action; only the bound Workspace main Session can read and settle repair requests.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_REPAIR_FORBIDDEN' },
   })
 }

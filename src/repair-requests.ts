@@ -106,6 +106,8 @@ export interface RepairRequest {
   settledBy?: string
   /** Resolution or rejection reason written by the planning Session. */
   resolution?: string
+  /** Optional evidence reference (path, commit or link) recorded with the settlement. */
+  reference?: string
 }
 
 /** Entire plugin-owned repair-request ledger. */
@@ -321,6 +323,8 @@ export interface SettleRepairRequestInput {
   workspaceMainSessionId: string | undefined
   /** Resolution or rejection reason. */
   resolution?: string
+  /** Optional evidence reference (path, commit or link) recorded with the settlement. */
+  reference?: string
   now?: number
 }
 
@@ -374,6 +378,9 @@ export function settleRepairRequest(
   request.settledBy = sessionId
   if (typeof input.resolution === 'string' && input.resolution.trim() !== '') {
     request.resolution = input.resolution.trim()
+  }
+  if (typeof input.reference === 'string' && input.reference.trim() !== '') {
+    request.reference = input.reference.trim()
   }
   return request
 }
