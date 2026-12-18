@@ -201,3 +201,15 @@ The controller still only schedules. It never creates or edits tickets,
 acceptance criteria, goals, non-goals, Context authority or permission
 boundaries; those stay with each Workspace main Session and over-privileged
 calls are refused.
+
+Instead of only reporting to the human, the controller may also leave one
+structured repair request for the affected Workspace's planning Session with
+`superagent_portfolio` `{"action": "requestRepair", "workspace": "<root>",
+"feature": "<feature>", "task": "<task>", "kind": "<kind>", "risk": "routine" |
+"major", "phenomenon": "...", "evidence": "...", "suggestion": "..."}`. A
+`routine` request only records `open`, and that planning Session judges and
+acts on it. A `major` request also lands in `need_you` marked as needing
+approval and never executes automatically: it stays out of every execution
+queue until a human explicitly approves it in the conversation. A repair
+request is feedback, not a grant — it schedules nothing and changes no ticket,
+file or code.
