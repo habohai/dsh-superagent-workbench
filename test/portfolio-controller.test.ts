@@ -41,6 +41,8 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.match(prompt, /batch_authorize/)
   assert.match(prompt, /authority_status/)
   assert.match(prompt, /run authority/u)
+  assert.match(prompt, /SUPERAGENT_AUTO_SCHEDULE/u)
+  assert.match(prompt, /without waiting for a per-run \/workspace-implement-spec/u)
   assert.match(prompt, /SUPERAGENT_REPORT <state>/u)
   assert.match(prompt, /- "completed":/u)
   assert.match(prompt, /- "need-human":/u)

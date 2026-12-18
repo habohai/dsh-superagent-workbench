@@ -10,7 +10,7 @@
 
 - **Workspace**：需求目录，保存仓库 Worktree、文档、票和上下文记录。
 - **主控**：绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
-- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态，按人授权的持久 run 权限范围或批次为 `(workspace, feature)` 派编排者，两者取并集）；不建票、不改验收、不写 Context 权威。
+- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态，按人授权的持久 run 权限范围或批次为 `(workspace, feature)` 派编排者，两者取并集；run 权限生效时在范围内自动调度 ready feature）；不建票、不改验收、不写 Context 权威。
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
 - **收尾**：所有 Task 完成后只做一次整体 code review（由该 feature 的编排者或主控做），最终 PR 和合并由人决定。
 
@@ -26,7 +26,7 @@
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
 - 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action，确保并打开插件数据里固定的唯一总控会话（不用人新建）。
-- 「总控 run 权限」区：显示持久 run 权限的状态、授予者 / 时间与范围（human-only 命令选的范围也显示在这里），可选「全部 feature」或按 `(workspace, feature)` 勾选后授予，并在生效时撤销；文案走 `src/client/messages.ts` 的 zh/en 字典。
+- 「总控 run 权限」区：显示持久 run 权限的状态、授予者 / 时间与范围（human-only 命令选的范围也显示在这里），可选「全部 feature」或按 `(workspace, feature)` 勾选后授予，并在生效时撤销；授予后总控在范围内自动调度 ready feature，撤销则停止新开工；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
 - 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
@@ -169,6 +169,7 @@
 ### 总控 run 权限（portfolio-run-authority）
 
 - 人能给总控一份**持久、可撤销、不过期**的 run 权限：范围为「全部 Workspace 的 feature」，或所选的 `(workspace, feature)` 集合。记录写在插件数据 `portfolio-run-authority.json`（`version: 1`，最多一条）：`{ id, scope, grantedBy, grantedAt, updatedAt, status, revokedAt?, revokedBy?, revokeReason? }`；`scope` 是 `{ kind: "all" }` 或 `{ kind: "selected", items: [{ workspace, feature }] }`。重新授予会替换同一条记录，不存在多条授权叠加。写入走和其它插件状态相同的串行读改写 + 临时文件 + rename；读取不缓存，Host 重启后下一次总控调用直接读回文件。
+- **授权即自动调度**：Host 在总控空闲时自动扫描授权范围（`portfolio-auto-schedule.ts`）：默认每 1 秒读一次持久 run 权限、run 记录与 run grant；只枚举范围内已知 Workspace 的 feature，复用既有 ready 语义（有 `spec.md` 且 `TaskOperations.readiness.ready` 非空），跳过已在跑（`running` / `waiting-integration`）、仍持有未过期 active run grant 或 feature 级租约仍有效的 feature。命中时 Host 用 `SUPERAGENT_AUTO_SCHEDULE` 唤醒总控并列出这些 pair；总控用既有 `delegate` 逐条开工（Task Packet plan 仍由总控只读准备），无需逐条 `/workspace-implement-spec`。`worker.globalMaxConcurrent`、每 run 的 `worker.maxConcurrent`、feature 级租约和串行集成队列完全照旧，Host 不自行开 run、不绕过或提高任何上限、也不重排优先级。范围外 feature 不会被列出；正在跑或已有 active grant 的 feature 不会被再次开工。撤销后下一次扫描即停止新唤醒，在跑的 run 继续；重启后调度状态由 `portfolio-run-authority.json`、run 记录与 run grant 重新推导（不新增缓存文件），不会重复开工。
 - **总控可开工的依据 = run 权限范围 ∪ 批次授权条目**：`delegate` 先读该记录；pair 在生效范围内时，即使没有任何批次也能开工（`batchId` 可省），若同一 pair 还落在某个 pending 批次项上，Host 会把该项记 `started`，批次进度不丢；pair 不在范围内时，仍必须命中一个已授权批次的 pending 项（与原来一致）。两者都不命中的 pair 被拒为 `batch-item-not-authorized`，理由同时写出「权限范围覆盖了什么 / 是否已撤销」和「没有任何已授权批次点名它」，不会只给一个笼统的拒绝。并集更细的优先级与去重规则仍待补；当前靠 Host「同一 feature 只允许一张 active run grant」保证同一 feature 不会重复开工。
 - **撤销只阻止新开工**：`revokePortfolioRunAuthority` 只把记录改成 `revoked` 并写 `revokedAt` / `revokedBy?` / `revokeReason?`；重复撤销幂等，保留第一次的撤销时间。记录本身没有 `expiresAt`。已经在跑的 run 不受影响：它持有的是开办时签发的普通 run grant，run state、feature 级租约和串行集成队列都照旧，一直跑到终态。
 - **主控权限不变**：`/workspace-run` / `/workspace-implement-spec` 的 `consumedInvocationSeq` 校验、主控自己签发 run grant 的路径、以及非总控的 `delegate` 完全没有改动，也从不读这份 run 权限记录。总控的 run 权限只作用于总控 Session。

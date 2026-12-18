@@ -130,6 +130,8 @@ export function portfolioControllerPrompt(): string {
     'A batch exists only after a human /workspace-batch invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
     'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
     '',
+    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run /workspace-implement-spec or /workspace-run command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
+    '',
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
     '',
@@ -1533,7 +1535,8 @@ export function createPortfolioControllerOperations(
           + (revoked
             ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
             : ' Inside this scope the controller may start a run without a per-run human command, according to the '
-              + 'union with the authorized batch items.'),
+              + 'union with the authorized batch items. While this Session is idle the Host sweeps this scope for '
+              + 'ready features with no active run and wakes the Session to schedule them automatically.'),
       }
     },
 
