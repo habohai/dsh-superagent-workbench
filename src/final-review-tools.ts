@@ -10,12 +10,15 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { FinalReviewOperations } from './final-review-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const FINAL_REVIEW_TOOL_NAME = 'superagent_review'
+
+/** Chinese text for the `superagent_review` tool description. */
+export const FINAL_REVIEW_TOOL_DESCRIPTION_ZH = "在每个 Task 完成并集成后，检查、执行并记录该 Superagent feature 的唯一一次总体代码评审，并且仅在人类显式授权后才关闭外部 issue。使用 action status 获取全部完成门禁、评审状态以及人类可读的收尾摘要（已完成的 Task、未决事项、带 Regression of 目标的未修复 bug 票、挂在本地已修复 bug 票上的可关闭外部 issue、保留的 worktree/分支、后续动作）。使用 action record 记录主会话或该 feature 的 run 编排者自己执行的评审，verdict 为 pass 或 findings 并提供 findings 文本；findings 可通过 findingTasks 创建新的 Task 票（仅主会话可用），且绝不伪造 pass。使用 action auxiliary 派发官方的只读辅助评审者：它没有 Task 票，不是正式 Worker，仅限使用只读工具加 structured_output，且不能写入票或 Context 记录。仅主会话可在人类显式勾选 issue 或同意可关闭批次后使用 action close_issues：它关闭所选的外部 Gitee/GitHub/GitLab issue，把关闭结果或失败原因回写到本地票，并且绝不重复关闭。没有该显式授权时不会改动任何外部状态。每个已完成的 Task 集合最多记录一次评审；新增 Task 会重新打开评审，并绝不允许将该 feature 报告为全部完成。已绑定的主会话与该 feature 的 run 编排者可以调用本工具；编排者只能使用 action status、不带 findingTasks 的 record 以及 auxiliary，findingTasks 与 close_issues 会被拒绝。它绝不编辑实现、打开 PR、推送、合并主干分支或创建 Review Task。"
 
 const REVIEW_TASK_SCHEMA = {
   type: 'object',
@@ -166,42 +169,42 @@ const REVIEW_RESULT_SCHEMA = {
 export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOperations): void {
   registerHostTool(ctx, defineTool({
     name: FINAL_REVIEW_TOOL_NAME,
-    description: 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated, and close external issues only after explicit human authorization. '
+    description: localizeHostText(ctx, 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated, and close external issues only after explicit human authorization. '
       + 'Use action status for the all-done gate, review state, and the human-readable closeout summary (completed Tasks, unresolved items, unrepaired bug tickets with their Regression of target, external issues attached to locally fixed bug tickets that are closeable, preserved worktrees/branches, next actions). '
       + 'Use action record to record a review the main Session or the feature\'s run orchestrator performed itself with verdict pass or findings and findings text; findings can create new Task tickets from findingTasks (main Session only) and never fake a pass. '
       + 'Use action auxiliary to dispatch the official read-only auxiliary reviewer: it has no Task ticket, is not a formal Worker, is restricted to read-only tools plus structured_output, and cannot write tickets or Context records. '
       + 'Use action close_issues (main Session only) only after the human explicitly selects issues or approves the closeable batch: it closes those external Gitee/GitHub/GitLab issues, writes the close result or failure reason back onto the local ticket, and never closes an issue twice. Without that explicit authorization nothing external changes. '
       + 'The review is recorded at most once per completed Task set; a new Task reopens it and never lets the feature be reported all-done. '
-      + 'The bound main Session and the feature\'s run orchestrator may call this tool. An orchestrator may use only action status, record without findingTasks, and auxiliary; findingTasks and close_issues are refused for an orchestrator. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.',
+      + 'The bound main Session and the feature\'s run orchestrator may call this tool. An orchestrator may use only action status, record without findingTasks, and auxiliary; findingTasks and close_issues are refused for an orchestrator. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.', FINAL_REVIEW_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: ['status', 'record', 'auxiliary', 'close_issues'],
         required: true,
-        description: 'Read the gate/closeout, record a review by the main Session or the run orchestrator, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.',
+        description: localizeHostText(ctx, 'Read the gate/closeout, record a review by the main Session or the run orchestrator, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.', "读取门禁/收尾信息，记录主会话或 run 编排者的评审，派发只读辅助评审者，或关闭已获显式授权的外部 issue。"),
       },
       feature: {
         type: 'string',
         required: true,
-        description: 'Feature directory name under .scratch/ whose Task tickets are reviewed.',
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/ whose Task tickets are reviewed.', ".scratch/ 下的 feature 目录名，评审其 Task 票。"),
       },
       reviewer: {
         type: 'string',
-        description: 'Reviewer label used in the review file name; defaults to main-controller (record) or auxiliary-review (auxiliary).',
+        description: localizeHostText(ctx, 'Reviewer label used in the review file name; defaults to main-controller (record) or auxiliary-review (auxiliary).', "评审文件名中使用的评审者标签；默认为 main-controller（record）或 auxiliary-review（auxiliary）。"),
       },
       verdict: {
         type: 'string',
         enum: ['pass', 'findings'],
-        description: 'Record: pass with no findings, or findings with at least one finding.',
+        description: localizeHostText(ctx, 'Record: pass with no findings, or findings with at least one finding.', "Record：pass 无问题，或 findings 至少有一条发现。"),
       },
       summary: {
         type: 'string',
-        description: 'Record: non-empty human-readable review conclusion.',
+        description: localizeHostText(ctx, 'Record: non-empty human-readable review conclusion.', "Record：非空的人类可读评审结论。"),
       },
       findings: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Record: concrete findings. Required for verdict findings; must be empty for pass.',
+        description: localizeHostText(ctx, 'Record: concrete findings. Required for verdict findings; must be empty for pass.', "Record：具体发现。verdict 为 findings 时必填；为 pass 时必须为空。"),
       },
       findingTasks: {
         type: 'array',
@@ -213,24 +216,24 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
             whatToBuild: { type: 'string' },
           },
         },
-        description: 'Record: optional new Task ticket drafts that turn findings into follow-up Tasks (main Session only; refused for an orchestrator).',
+        description: localizeHostText(ctx, 'Record: optional new Task ticket drafts that turn findings into follow-up Tasks (main Session only; refused for an orchestrator).', "Record：可选的新 Task 票草稿，将发现转化为后续 Task（仅主会话可用；对编排者拒绝）。"),
       },
       pr: {
         type: 'string',
-        description: 'Optional existing PR identifier; when present the review is written to docs/pr/<pr>/review-<reviewer>.md.',
+        description: localizeHostText(ctx, 'Optional existing PR identifier; when present the review is written to docs/pr/<pr>/review-<reviewer>.md.', "可选的现有 PR 标识；存在时评审写入 docs/pr/<pr>/review-<reviewer>.md。"),
       },
       focus: {
         type: 'string',
-        description: 'Auxiliary: optional review focus passed to the read-only reviewer.',
+        description: localizeHostText(ctx, 'Auxiliary: optional review focus passed to the read-only reviewer.', "Auxiliary：传递给只读评审者的可选评审重点。"),
       },
       closeIssues: {
         type: 'array',
         items: CLOSE_ISSUE_SELECTION_SCHEMA,
-        description: 'Close_issues: the exact external issues the human selected from the closeout; only these are closed.',
+        description: localizeHostText(ctx, 'Close_issues: the exact external issues the human selected from the closeout; only these are closed.', "Close_issues：人类从收尾信息中勾选的确切外部 issue；只关闭这些。"),
       },
       closeAllCloseable: {
         type: 'boolean',
-        description: 'Close_issues: set true only after the human explicitly approves closing the whole closeable batch listed in the closeout; issues on unfinished bug tickets are still never closed.',
+        description: localizeHostText(ctx, 'Close_issues: set true only after the human explicitly approves closing the whole closeable batch listed in the closeout; issues on unfinished bug tickets are still never closed.', "Close_issues：仅当人类显式同意关闭收尾信息中列出的整批可关闭 issue 时才设为 true；未完成 bug 票上的 issue 仍然绝不关闭。"),
       },
     },
     isConcurrencySafe: () => false,

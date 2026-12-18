@@ -5,13 +5,16 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
+
+/** Chinese text for the `superagent_workspace` tool description. */
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出或释放一个 Superagent 需求 Workspace。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -75,21 +78,21 @@ export function registerWorkspaceTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.',
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: ['list', 'inspect', 'create', 'import', 'enter', 'release'],
         required: true,
-        description: 'Workspace operation to perform.',
+        description: localizeHostText(ctx, 'Workspace operation to perform.', "要执行的 Workspace 操作。"),
       },
       path: {
         type: 'string',
-        description: 'Workspace directory path. Relative paths resolve from the Session working directory.',
+        description: localizeHostText(ctx, 'Workspace directory path. Relative paths resolve from the Session working directory.', "Workspace 目录路径。相对路径从 Session 工作目录解析。"),
       },
       title: {
         type: 'string',
-        description: 'Display title used when creating a new Workspace.',
+        description: localizeHostText(ctx, 'Display title used when creating a new Workspace.', "创建新 Workspace 时使用的显示标题。"),
       },
     },
     output: {

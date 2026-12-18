@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import { localizeHostText } from '../src/host-i18n.js'
+import { CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH } from '../src/context-brief-tools.js'
+import { CONTEXT_TOOL_DESCRIPTION_ZH } from '../src/context-tools.js'
+import { FINAL_REVIEW_TOOL_DESCRIPTION_ZH } from '../src/final-review-tools.js'
+import { INIT_TOOL_DESCRIPTION_ZH } from '../src/init-tools.js'
+import { PORTFOLIO_TOOL_DESCRIPTION_ZH } from '../src/portfolio-controller-tools.js'
+import { REPAIR_SKILL_DESCRIPTION_ZH, REPAIR_TOOL_DESCRIPTION_ZH } from '../src/repair-command.js'
+import { RUN_RECOVERY_TOOL_DESCRIPTION_ZH } from '../src/run-recovery-tools.js'
+import {
+  WORKSPACE_BATCH_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_GRILL_WITH_DOCS_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_IMPLEMENT_SPEC_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_INIT_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_RUN_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_TO_SPEC_SKILL_DESCRIPTION_ZH,
+  WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH,
+} from '../src/skills.js'
+import { TASK_PACKET_TOOL_DESCRIPTION_ZH } from '../src/task-packet-tools.js'
+import { TASK_TOOL_DESCRIPTION_ZH } from '../src/task-tools.js'
+import { WORKSPACE_TOOL_DESCRIPTION_ZH } from '../src/tools.js'
+import { WORKER_TOOL_DESCRIPTION_ZH } from '../src/worker-tools.js'
+import { WORKSPACE_RUN_TOOL_DESCRIPTION_ZH } from '../src/workspace-run-tools.js'
+
+function context(preference: 'zh' | 'en' | undefined): Context {
+  return {
+    reflect: {
+      get: (name: string) => name === 'settings'
+        ? {
+          describe: () => [{
+            ns: 'locale',
+            value: preference === undefined ? undefined : { preference },
+          }],
+        }
+        : undefined,
+    },
+  } as unknown as Context
+}
+
+test('localizeHostText returns the Chinese text supplied by the definition in a zh locale', () => {
+  assert.equal(
+    localizeHostText(context('zh'), 'Workspace operation to perform.', '要执行的 Workspace 操作。'),
+    '要执行的 Workspace 操作。',
+  )
+})
+
+test('localizeHostText keeps the English description in an en locale even when Chinese text is supplied', () => {
+  assert.equal(
+    localizeHostText(context('en'), 'Workspace operation to perform.', '要执行的 Workspace 操作。'),
+    'Workspace operation to perform.',
+  )
+  assert.equal(
+    localizeHostText(context(undefined), 'Workspace operation to perform.', '要执行的 Workspace 操作。'),
+    'Workspace operation to perform.',
+  )
+})
+
+test('localizeHostText falls back to English when the definition supplies no Chinese text', () => {
+  assert.equal(
+    localizeHostText(context('zh'), 'Description without a Chinese text.'),
+    'Description without a Chinese text.',
+  )
+  assert.equal(
+    localizeHostText(context('zh'), 'Description without a Chinese text.', undefined),
+    'Description without a Chinese text.',
+  )
+})
+
+test('the repository has no central host description translation table', () => {
+  const root = new URL('../../', import.meta.url)
+  assert.equal(existsSync(new URL('src/host-description-zh.ts', root)), false)
+})
+
+const CJK = /[\u3400-\u9fff]/
+
+test('every tool and skill definition file exports its own Chinese text', () => {
+  const texts: Record<string, string> = {
+    CONTEXT_BRIEF_TOOL_DESCRIPTION_ZH,
+    CONTEXT_TOOL_DESCRIPTION_ZH,
+    FINAL_REVIEW_TOOL_DESCRIPTION_ZH,
+    INIT_TOOL_DESCRIPTION_ZH,
+    PORTFOLIO_TOOL_DESCRIPTION_ZH,
+    REPAIR_SKILL_DESCRIPTION_ZH,
+    REPAIR_TOOL_DESCRIPTION_ZH,
+    RUN_RECOVERY_TOOL_DESCRIPTION_ZH,
+    TASK_PACKET_TOOL_DESCRIPTION_ZH,
+    TASK_TOOL_DESCRIPTION_ZH,
+    WORKER_TOOL_DESCRIPTION_ZH,
+    WORKSPACE_BATCH_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_GRILL_WITH_DOCS_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_IMPLEMENT_SPEC_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_INIT_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_RUN_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_RUN_TOOL_DESCRIPTION_ZH,
+    WORKSPACE_TO_SPEC_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH,
+    WORKSPACE_TOOL_DESCRIPTION_ZH,
+  }
+  for (const [name, text] of Object.entries(texts)) {
+    assert.match(text, CJK, `${name} carries Chinese text in its own definition file`)
+  }
+})

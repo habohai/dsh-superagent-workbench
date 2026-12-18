@@ -96,3 +96,9 @@
 - **`src/register/tasks.ts`**：`registerTasks(ctx, shared)` 负责 Task 域的注册：`createTaskOperations` 与 planning wakeup、`superagent_task`、`superagent_task_packet`、`superagent_worker` 与 `GlobalWorkerCapacityLimiter`（`createWorkerPolicyRegistry` 也在这一域内、按原顺序在 task tools 之后创建）、worktree / 集成（verify）/ 外部 issue、`superagent_repair` 与修复请求、`workspace-repair` skill。
 - **其余三个域**：`src/register/workspace.ts` 负责 Workspace / context / init / context brief operations、对应工具、面板只读 route（client 的 read route 归 workspace，不单独建模块）、`superagent-workspace` 命令与 workspace-init / grill / to-spec / to-tickets / report-bug skill；`src/register/runs.ts` 负责 run operations 与 `superagent_run`、恢复、整体 review 与 workspace-run / implement-spec skill；`src/register/portfolio.ts` 负责 Portfolio Controller、run authority、`superagent_portfolio` / `/superagent-authority` 与 workspace-batch skill。
 - **对外 API 与扩展点**：原 `index.ts` 的 `export` 汇总按域搬到四个模块，`index.ts` 用 `export * from './register/<domain>.js'` 逐域再导出，调用方 import 路径与既有导出名不变。新增一个工具只改它所在域的 `src/register/<domain>.ts` 和工具文件，`index.ts` 不用动。
+
+### Host 描述的 zh/en 文案
+
+- 工具与 skill 的英文描述和它的中文文案写在同一个定义文件里：每个工具文件（如 `src/task-tools.ts`）导出自己的 `*_DESCRIPTION_ZH`，参数的中文文案通过 `localizeHostText(ctx, english, chinese)` 就近写在参数 schema 旁；skill 文案同样在 `src/skills.ts` / `src/repair-command.ts` 的 skill 定义处成对出现。仓库不再有集中的英文→中文映射表。
+- `localizeHostText` 只在 Host 激活语言为 `zh` 且传入了中文文案时返回中文；英文环境或缺少中文文案时一律回退英文原文。工具名、参数名、枚举值与执行逻辑不随语言改变。
+- 新增一个工具（或给新工具加中文文案）只改该工具自己的定义文件；新增中文文案不需要、也不应该改其它文件。

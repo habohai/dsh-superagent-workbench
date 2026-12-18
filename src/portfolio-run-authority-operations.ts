@@ -47,6 +47,9 @@ import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
  */
 export const PORTFOLIO_AUTHORITY_COMMAND_NAME = 'superagent-authority'
 
+/** Chinese text for the `superagent-authority` command description. */
+export const PORTFOLIO_AUTHORITY_COMMAND_DESCRIPTION_ZH = "授予、撤销或读取人类授予的总控 run 权限：选择全部已知 Workspace 的 feature，或所选的 (workspace, feature) 对，或撤销已记录的那一份权限。只有人能授予或撤销；总控和任何其它模型路径都不能给自己授予 run 权限。"
+
 /**
  * Provisional granter label stored in the record. The "who may grant or
  * revoke" question is still pending, so this deliberately does not claim a
@@ -537,7 +540,7 @@ export function registerPortfolioAuthorityCommand(
       'Grant, revoke, or read the human-granted Portfolio Controller run authority: choose every feature of '
         + 'every known Workspace or selected (workspace, feature) pairs, or revoke the one recorded authority. '
         + 'Only a human can grant or revoke it; the controller and every other model path cannot grant '
-        + 'themselves run authority.',
+        + 'themselves run authority.', PORTFOLIO_AUTHORITY_COMMAND_DESCRIPTION_ZH,
     ),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {

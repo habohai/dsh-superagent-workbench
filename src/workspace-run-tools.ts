@@ -8,7 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
-import { TASK_PACKET_INPUT_PARAMETERS } from './task-packet-tools.js'
+import { taskPacketInputParameters } from './task-packet-tools.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import type { WorkspaceRunOperations } from './workspace-run-operations.js'
 import type { WorkspaceRunStopMode } from './workspace-run-operations.js'
@@ -16,38 +16,48 @@ import type { WorkspaceRunStopMode } from './workspace-run-operations.js'
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_RUN_TOOL_NAME = 'superagent_run'
 
+/** Chinese text for the `superagent_run` tool description. */
+export const WORKSPACE_RUN_TOOL_DESCRIPTION_ZH = "为单个 Superagent feature 启动、委派或检查一次确定性的 /workspace-run 循环。run 只凭调用方主会话日志中真实的人类 /workspace-run 或 /workspace-implement-spec 调用之后签发的持久 run grant 启动；该调用只被消费一次。action delegate（主控默认）会签发 grant、派生一个绑定该 grant 的编排者子 Session，并立即返回编排者 Session id 与 grant id，主控可继续与人对话。编排者用 action start 加它的 grantId 调用同一个工具；Host 在 grant 下运行循环，并使用主控委派且未经改动的 Task Packet 计划。action issue 只签发 grant；action start 出示绑定调用方主控 Session 的 grantId 时同步运行该 grant 的循环。集成是异步的：建 task worktree、merge 与验证都提交到每 Workspace 一条的串行集成队列，循环继续派发其它就绪工作；当没有在飞的 Worker、只剩队列请求时，action start 返回 status \"waiting-integration\" 并持久化这个挂起状态。挂起期间 grant 仍然有效：一个队列请求完成后，Host 给编排者 Session 发消息，它用同一个 grantId 再调 start。重复唤醒或重复 start 是幂等的（不会二次 merge 或重复派 Worker），grant 只在真正的终态才作废。为每个可能变为可派发的待补 Task 传入 Task Packet 输入。Host 依据 Task execution/Blocked by 调度就绪前沿，创建任务 worktree，校验 Task Packet，按 Config worker.maxConcurrent（每个 run）与 Host 级 worker.globalMaxConcurrent 上限以及 DSH 子代理容量上限派发 Worker（超过全局上限时排队并给出可读等待原因），收集 Report，集成已完成的 Task，更新 Task 票和待补的 Agent 推断 Context 记录，并在收到非 done 的 Report 后、唯一一次自动重新派发之前，最多应用一次预授权的有界修复：计划修复可以添加已确认的 Context 事实和/或重新确保已分配的 Task worktree，且不能扩大范围、验收标准、权限、仓库或写入边界。没有适用的修复时，run 停止并保留现场。在 blocked/needs-decision/failed Task、缺少授权、没有就绪 Task 但仍有未完成工作，或遇到显式停止条件时停止并保留现场。它绝不写实现、不就每个 Worker 征求确认、不创建 PR、不 push、不合并主干分支、不发布。存活的 run 持有 feature 级活动租约（Workspace 根路径 + feature），因此同一 feature 的恢复或重叠启动会被拒绝，而不会重复派发 Worker 或 Report；同一 Workspace 的不同 feature 可以并行。只有已绑定的主会话可以委派、签发或启动自己签发的 grant；绑定 grant 的编排者 Session 只能启动该 grant 并查看 status。Worker 不能调用本工具。run 编排者要求 Host 设置 subagent.maxDepth >= 2（主控 Session -> 编排者 -> Worker）；默认深度 1 时委派会给出可读错误。action stop 停止本 Workspace 当前的 run：mode \"soft\"（默认）不再派发新 Task，并让在跑的 Worker 做完；mode \"hard\" 还会通过祖先权限取消在跑的 Worker activation，并把正在跑的票移入 blocked，任务 worktree 与任务分支提交保留（绝不写 failed）。run 的拥有者或其创建祖先链上的任一祖先可以停止它；其他人会被拒绝。用 action status 做只读查看。 每张 Task 都 done 且集成后，Host 会对委派（编排者拥有）的 run 做整体验收硬检查：只要该 feature 还没有当前 pass 的整体 review，run 就返回状态 \"waiting-review\" 而不是 \"completed\"，其 grant 仍然有效，Host 会给编排者发一条「现在做整体验收」的消息。记录 pass review 后 run 才完成；verdict 为 findings 时 run 标为 \"needs-decision\"（由人决定，不自动建 Task 票）。更早因票失败/阻塞停下的 run 不触发整体验收。"
+
 /** Slash command the panel uses to stop the active run. */
 export const WORKSPACE_RUN_COMMAND_NAME = 'superagent-run'
 
-const RUN_REPAIR_PARAMETERS = {
+/** Chinese text for the `superagent-run` command description. */
+export const WORKSPACE_RUN_COMMAND_DESCRIPTION_ZH = "停止本 Workspace 当前的 Superagent run：\"soft\"（默认）不再派发新 Task，并让在跑的 Worker 做完；\"hard\" 取消在跑的 Worker，并把其正在跑的票移入 blocked、保留现场。"
+
+function runRepairParameters(ctx: Context) {
+  return {
   facts: {
     type: 'array',
-    items: TASK_PACKET_INPUT_PARAMETERS.facts.items,
-    description: 'Additional confirmed human-origin Context record references to add to the retried Task Packet. Missing, pending, superseded, or agent-inferred records are refused by Task Packet validation; the repair cannot invent or rewrite facts.',
+    items: taskPacketInputParameters(ctx).facts.items,
+    description: localizeHostText(ctx, 'Additional confirmed human-origin Context record references to add to the retried Task Packet. Missing, pending, superseded, or agent-inferred records are refused by Task Packet validation; the repair cannot invent or rewrite facts.', "要加入重试 Task Packet 的额外已确认人工来源 Context 记录引用。缺失、待补、已取代或 Agent 推断的记录会被 Task Packet 校验拒绝；修复不能凭空生成或改写事实。"),
   },
   reEnsureWorktrees: {
     type: 'boolean',
-    description: 'Pre-authorize re-ensuring the Task worktrees already assigned by the plan (same repositories, branches, and write scope; T10 is idempotent).',
+    description: localizeHostText(ctx, 'Pre-authorize re-ensuring the Task worktrees already assigned by the plan (same repositories, branches, and write scope; T10 is idempotent).', "预授权重新确保计划已分配的 Task worktree（相同的仓库、分支和写入范围；T10 是幂等的）。"),
   },
 } as const
+}
 
 /** Task Packet plan item parameters shared by `superagent_run` and the controller's `superagent_portfolio`. */
-export const RUN_PLAN_PARAMETERS = {
-  task: TASK_PACKET_INPUT_PARAMETERS.task,
-  goal: TASK_PACKET_INPUT_PARAMETERS.goal,
-  acceptance: TASK_PACKET_INPUT_PARAMETERS.acceptance,
-  nonGoals: TASK_PACKET_INPUT_PARAMETERS.nonGoals,
-  readOnly: TASK_PACKET_INPUT_PARAMETERS.readOnly,
-  repos: TASK_PACKET_INPUT_PARAMETERS.repos,
-  facts: TASK_PACKET_INPUT_PARAMETERS.facts,
-  permissions: TASK_PACKET_INPUT_PARAMETERS.permissions,
+export function runPlanParameters(ctx: Context) {
+  return {
+  task: taskPacketInputParameters(ctx).task,
+  goal: taskPacketInputParameters(ctx).goal,
+  acceptance: taskPacketInputParameters(ctx).acceptance,
+  nonGoals: taskPacketInputParameters(ctx).nonGoals,
+  readOnly: taskPacketInputParameters(ctx).readOnly,
+  repos: taskPacketInputParameters(ctx).repos,
+  facts: taskPacketInputParameters(ctx).facts,
+  permissions: taskPacketInputParameters(ctx).permissions,
   repair: {
     type: 'object',
     additionalProperties: false,
-    properties: RUN_REPAIR_PARAMETERS,
-    description: 'Pre-authorized bounded repair for the one automatic retry after the first non-done Report. Only confirmed fact references and re-ensuring the already-assigned Task worktrees are allowed; scope, acceptance criteria, permissions, repositories, read-only mode, and write boundaries cannot be changed by a repair.',
+    properties: runRepairParameters(ctx),
+    description: localizeHostText(ctx, 'Pre-authorized bounded repair for the one automatic retry after the first non-done Report. Only confirmed fact references and re-ensuring the already-assigned Task worktrees are allowed; scope, acceptance criteria, permissions, repositories, read-only mode, and write boundaries cannot be changed by a repair.', "针对首次非 done Report 之后唯一一次自动重试的预授权有界修复。仅允许引用已确认事实和重新确保已分配的 Task worktree；修复不能更改范围、验收标准、权限、仓库、只读模式或写入边界。"),
   },
 } as const
+}
 
 const RUN_TASK_RESULT_SCHEMA = {
   type: 'object',
@@ -194,7 +204,7 @@ export function parseWorkspaceRunCommandInput(rawInput: string): WorkspaceRunCom
 export function registerWorkspaceRunCommand(ctx: Context, operations: WorkspaceRunOperations): void {
   ctx.commands.register({
     name: WORKSPACE_RUN_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Stop the active Superagent run for this Workspace: "soft" (the default) stops dispatching new Tasks and lets running Workers finish; "hard" cancels the running Workers and moves their running Tickets to blocked with the scene preserved.'),
+    description: localizeHostText(ctx, 'Stop the active Superagent run for this Workspace: "soft" (the default) stops dispatching new Tasks and lets running Workers finish; "hard" cancels the running Workers and moves their running Tickets to blocked with the scene preserved.', WORKSPACE_RUN_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation) => {
       try {
@@ -221,7 +231,7 @@ export function registerWorkspaceRunCommand(ctx: Context, operations: WorkspaceR
 export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRunOperations): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_RUN_TOOL_NAME,
-    description: 'Start, delegate, or inspect one deterministic /workspace-run loop for a single Superagent feature. '
+    description: localizeHostText(ctx, 'Start, delegate, or inspect one deterministic /workspace-run loop for a single Superagent feature. '
       + 'A run starts only with a durable run grant issued after a real human /workspace-run or /workspace-implement-spec invocation in the invoking main Session log; the invocation is consumed once. '
       + 'Action "delegate" (the main Session default) issues the grant, spawns a fresh Run Orchestrator child Session bound to it, and returns immediately with the orchestrator Session id and grant id so the main Session can keep talking to the human. '
       + 'The orchestrator calls this same tool with action "start" and its grantId; the Host runs the loop under the grant, using the Task Packet plan the main Session delegated unchanged. '
@@ -236,39 +246,39 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
       + 'A run orchestrator requires Host setting subagent.maxDepth >= 2 (main Session -> orchestrator -> Worker); with the default depth 1 the delegation fails with a readable error. '
       + 'Action "stop" stops the active run for this Workspace: mode "soft" (the default) stops dispatching new Tasks and lets running Workers finish; mode "hard" also cancels the running Worker activations through ancestor authority and moves their running Tickets to blocked with the worktree and task-branch commits preserved (never failed). '
       + 'The run owner or an ancestor on its creation chain may stop it; anyone else is refused. '
-      + 'Use action status for a read-only view.',
+      + 'Use action status for a read-only view.', WORKSPACE_RUN_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: ['start', 'status', 'issue', 'delegate', 'stop'],
         required: true,
-        description: 'Start a run, delegate it to an orchestrator Session, issue a run grant, read the current run/task status, or stop the active run.',
+        description: localizeHostText(ctx, 'Start a run, delegate it to an orchestrator Session, issue a run grant, read the current run/task status, or stop the active run.', "开始一次 run、把它委派给编排者 Session、签发 run grant、读取当前 run/task 状态，或停止当前 run。"),
       },
       mode: {
         type: 'string',
         enum: ['soft', 'hard'],
-        description: 'Stop mode for action stop: "soft" (the default) stops dispatching new Tasks and lets running Workers finish; "hard" also cancels the running Worker activations and moves their running Tickets to blocked with the scene preserved. Omit to use the default soft stop.',
+        description: localizeHostText(ctx, 'Stop mode for action stop: "soft" (the default) stops dispatching new Tasks and lets running Workers finish; "hard" also cancels the running Worker activations and moves their running Tickets to blocked with the scene preserved. Omit to use the default soft stop.', "action stop 的停止模式：\"soft\"（默认）不再派发新 Task，并让在跑的 Worker 做完；\"hard\" 还会取消在跑的 Worker activation，并把其正在跑的票移入 blocked、保留现场。省略时使用默认的柔和停。"),
       },
       feature: {
         type: 'string',
-        description: 'Feature directory name under .scratch/. Omit only when the Workspace has exactly one feature.',
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Omit only when the Workspace has exactly one feature.', ".scratch/ 下的 feature 目录名。仅当 Workspace 恰好只有一个 feature 时可省略。"),
       },
       grantId: {
         type: 'string',
-        description: 'Run grant id presented at start. An orchestrator Session must pass the grantId bound to it; a main Session may start a grant it issued itself.',
+        description: localizeHostText(ctx, 'Run grant id presented at start. An orchestrator Session must pass the grantId bound to it; a main Session may start a grant it issued itself.', "start 时出示的 run grant id。编排者 Session 必须传入绑定给它的 grantId；主控 Session 可以启动自己签发的 grant。"),
       },
       orchestrator: {
         type: 'string',
-        description: 'Orchestrator Session id an issued grant is bound to. The Host sets this itself when the main Session delegates a run; pass it only with action issue.',
+        description: localizeHostText(ctx, 'Orchestrator Session id an issued grant is bound to. The Host sets this itself when the main Session delegates a run; pass it only with action issue.', "签发的 grant 绑定的编排者 Session id。主控委派运行时由 Host 自行设置；仅在 action issue 时传入。"),
       },
       plan: {
         type: 'array',
         items: {
           type: 'object',
           additionalProperties: false,
-          properties: RUN_PLAN_PARAMETERS,
+          properties: runPlanParameters(ctx),
         },
-        description: 'Task Packet inputs for pending Tasks, each optionally carrying a pre-authorized bounded repair. Required for delegate and for a main-Session start when any pending Task may become dispatchable; a grant-bound orchestrator may omit it (the Host uses the delegated plan) but cannot change it. Optional for a status query.',
+        description: localizeHostText(ctx, 'Task Packet inputs for pending Tasks, each optionally carrying a pre-authorized bounded repair. Required for delegate and for a main-Session start when any pending Task may become dispatchable; a grant-bound orchestrator may omit it (the Host uses the delegated plan) but cannot change it. Optional for a status query.', "待补 Task 的 Task Packet 输入，每个可带一个预授权的有界修复。delegate 与主控 start 时，当任一待补 Task 可能变为可派发时必填；受 grant 绑定的编排者可以省略（Host 使用委派计划）但不能更改它。status 查询时可省略。"),
       },
     },
     isConcurrencySafe: () => false,

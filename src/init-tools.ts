@@ -9,13 +9,16 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { initRangeDefinition } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const INIT_TOOL_NAME = 'superagent_init'
+
+/** Chinese text for the `superagent_init` tool description. */
+export const INIT_TOOL_DESCRIPTION_ZH = "解析已绑定 Workspace 的 Superagent 工作台初始化范围。以 action \"prepare\" 调用可继续 workspace 初始化：仅当尚未选择范围时，才向用户询问固定的范围问题（以及范围 2 的固定可选需求来源问题），并返回遵循 workspace-init skill 的固定指令。以 action \"execute\" 调用可执行选定范围：对于范围 1，本工具负责固定的五问访谈以及探测得到的启动命令确认，只填充可填充的 AGENTS.md 槽位，并追加初始化上下文记录。对于范围 2，它执行相同的固定访谈和 AGENTS.md 补全，然后仅在缺失时起草 docs/prd.md 和 docs/design.md（已有文件绝不覆盖，并报告为已跳过），把已记录的需求来源或 待补 写入缺失的草稿和范围 2 的初始化上下文记录，将未知项标记为 待补，且不提出额外问题。不得通过任何其他工具询问初始化范围、需求来源或需求访谈，也不得自行选择范围或自行编写需求来源/PRD/design。Action \"recon\" 执行选定的范围 3 侦察：读取现有仓库和文档，写入一份唯一的、带日期的现状笔记，并追加范围 3 的初始化上下文记录；它不提出访谈问题，也绝不更改 PRD 或 design。Action \"status\" 报告已记录的状态。"
 
 const INIT_RESULT_SCHEMA = {
   type: 'object',
@@ -93,7 +96,7 @@ function render(result: InitToolResult): string {
 export function registerInitTools(ctx: Context, operations: InitOperations): void {
   registerHostTool(ctx, defineTool({
     name: INIT_TOOL_NAME,
-    description: 'Resolve the Superagent Workbench initialization range for the bound Workspace. '
+    description: localizeHostText(ctx, 'Resolve the Superagent Workbench initialization range for the bound Workspace. '
       + 'Call with action "prepare" to continue workspace initialization: it asks the user the fixed range question '
       + '(and the fixed optional requirement source question for range 2) only when no range is selected, and returns '
       + 'the fixed instruction to follow the workspace-init skill. Call with action "execute" to run the selected '
@@ -107,13 +110,13 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
       + 'not choose a range yourself or write the source/PRD/design yourself. Action "recon" executes the selected range-3 '
       + 'reconnaissance: it reads existing repos and docs, writes a unique dated current-state note, and appends the '
       + 'range-3 initialization context record; it asks no interview questions and never changes PRD or design. '
-      + 'Action "status" reports the recorded state.',
+      + 'Action "status" reports the recorded state.', INIT_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: ['prepare', 'execute', 'status', 'recon'],
         required: true,
-        description: 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (ranges 1 and 2 run the fixed interview; range 2 also drafts missing PRD/design); recon executes the selected range-3 reconnaissance; status reports the recorded state.',
+        description: localizeHostText(ctx, 'prepare resolves or asks the fixed range and returns the initialization instruction; execute runs the selected range (ranges 1 and 2 run the fixed interview; range 2 also drafts missing PRD/design); recon executes the selected range-3 reconnaissance; status reports the recorded state.', "prepare 解析或询问固定范围并返回初始化指令；execute 执行选定范围（范围 1 和 2 执行固定访谈；范围 2 还会起草缺失的 PRD/design）；recon 执行选定的范围 3 侦察；status 报告已记录的状态。"),
       },
     },
     output: {
