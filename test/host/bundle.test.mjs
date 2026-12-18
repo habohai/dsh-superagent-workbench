@@ -66,6 +66,7 @@ test('the official profile bundle patch loads the plugin and its validated confi
   assert.match(batchSkillDetail.content, /batch_authorize/, 'the batch skill tells the controller to authorize a batch')
   assert.match(batchSkillDetail.content, /batch_open/, 'the batch skill tells the controller to open the batch items')
   assert.match(batchSkillDetail.content, /batches\.json/, 'the batch skill names the Host-owned batch record')
+  assert.match(batchSkillDetail.content, /authority_status/, 'the batch skill explains the durable run authority')
 
   const grillSkill = skills.find(skill => skill.name === 'workspace-grill-with-docs')
   assert.ok(grillSkill, 'the plugin registers the workspace-grill-with-docs skill')

@@ -51,6 +51,14 @@ import type {
   BatchItemStatus,
   BatchRecord,
 } from './batch-authorization.js'
+import {
+  PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
+  PortfolioRunAuthorityStore,
+  describePortfolioRunAuthorityScope,
+  resolvePortfolioRunAuthorization,
+  runAuthorityCovers,
+} from './portfolio-run-authority.js'
+import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import type {
   WorkspaceRunDelegateResult,
   WorkspaceRunOperations,
@@ -86,6 +94,7 @@ export const PORTFOLIO_CONTROLLER_ACTIONS = [
   'workspaces',
   'need_you',
   'status',
+  'authority_status',
   'delegate',
   'batch_authorize',
   'batch_status',
@@ -109,15 +118,16 @@ export function portfolioControllerPrompt(): string {
     '- action "workspaces": list the Superagent Workspaces and their roots.',
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
+    '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
     '- action "batch_authorize": after the human explicitly invokes /workspace-batch in this Session, authorize the (workspace, feature) pairs they listed (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
     '- action "batch_advance": call after an orchestration report says a feature passed its overall review. It records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Then open the next item with batch_open and its Task Packet plan so the batch continues; if none remains, tell the human the batch ended.',
     '- action "batch_revoke": after the human explicitly invokes /workspace-batch revoke in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
-    '- action "delegate": schedule one pending item of an authorized batch by naming the explicit Workspace root, the feature, the batch id (batchId) and its Task Packet plan. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it; a feature that no authorized batch names is refused.',
+    '- action "delegate": schedule one (workspace, feature) by naming the explicit Workspace root, the feature and its Task Packet plan. Your run authority to start it is the union of the durable run authority scope and the authorized batch items: a pair inside the active run authority is schedulable on its own (batchId optional), a pair an authorized batch names is schedulable through that batch, and a pair outside both is refused. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it.',
     '',
     'Always pass the Workspace root explicitly. Never rely on or report a working directory.',
-    'A batch exists only after a human /workspace-batch invocation in this Session. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
+    'A batch exists only after a human /workspace-batch invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
     'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
     '',
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
@@ -170,8 +180,8 @@ export function portfolioControllerToolDenial(
   if (!(PORTFOLIO_CONTROLLER_ACTIONS as readonly string[]).includes(action)) {
     return {
       reason: `Portfolio Controller Sessions may only call superagent_portfolio actions `
-        + '"workspaces", "need_you", "status", "delegate", "batch_authorize", "batch_status", '
-        + '"batch_open", "batch_revoke" and "batch_advance"; action '
+        + '"workspaces", "need_you", "status", "authority_status", "delegate", "batch_authorize", '
+        + '"batch_status", "batch_open", "batch_revoke" and "batch_advance"; action '
         + `${JSON.stringify(action)} is not allowed. The controller schedules only and never defines tickets, `
         + 'acceptance criteria, Context authority or permission boundaries.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN' },
@@ -389,6 +399,9 @@ const controllerStore = new PortfolioControllerStore()
 
 /** Process-wide store for the human-authorized batch records. */
 const batchStore = new BatchStore()
+
+/** Process-wide store for the one human-granted controller run authority. */
+const runAuthorityStore = new PortfolioRunAuthorityStore()
 
 /**
  * The exact-Session-id membership of the one Portfolio Controller. Membership
@@ -610,6 +623,15 @@ export interface PortfolioControllerAdvanceResult {
   message: string
 }
 
+/** Result of reading the durable controller run authority. */
+export interface PortfolioControllerAuthorityResult {
+  /** The stored record, when a human has granted one. */
+  authority?: PortfolioRunAuthorityRecord
+  /** The spec's still-undecided items, verbatim, so the controller never pretends they are settled. */
+  openDecisions: string[]
+  message: string
+}
+
 /** Operations the controller Session and the panel entry share. */
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
@@ -629,6 +651,8 @@ export interface PortfolioControllerOperations {
     feature?: string
     signal?: AbortSignal
   }): Promise<PortfolioControllerStatusResult>
+  /** Read the durable run authority this controller starts runs from (read-only). */
+  authorityStatus(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerAuthorityResult>
   /**
    * Authorize one batch after the human explicitly invoked /workspace-batch in
    * this Session: the listed items, or all ready features across Workspaces.
@@ -807,6 +831,7 @@ export function createPortfolioControllerOperations(
     runs: WorkspaceRunOperations
     store?: PortfolioControllerStore
     batches?: BatchStore
+    authorities?: PortfolioRunAuthorityStore
     runStore?: WorkspaceRunStore
     /** Plugin-owned overall review state read to confirm a review pass. */
     reviews?: FinalReviewStore
@@ -815,6 +840,7 @@ export function createPortfolioControllerOperations(
   const { workspace, tasks, runs } = deps
   const store = deps.store ?? controllerStore
   const batches = deps.batches ?? batchStore
+  const authorities = deps.authorities ?? runAuthorityStore
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
 
@@ -1191,6 +1217,130 @@ export function createPortfolioControllerOperations(
     return { newlyPassed, passed }
   }
 
+  /**
+   * Claim a pending batch item for one pair when a batch names it, without
+   * requiring one. Used when the durable run authority already covers the
+   * pair: the union allows the start, and a matching pending batch item is
+   * still marked started so the batch bookkeeping stays truthful.
+   */
+  async function claimOptionalBatchItem(
+    pair: { workspace: string; feature: string },
+    batchIdInput: string,
+    now: number,
+  ): Promise<{ batch: BatchRecord; item: BatchItemRecord } | undefined> {
+    return batches.run(async (state) => {
+      sweepExpiredBatchItems(state, now)
+      await reconcileBatchState(state)
+      if (batchIdInput !== '') {
+        const batch = state.batches[batchIdInput]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
+            { batchId: batchIdInput },
+          )
+        }
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        return item !== undefined && item.status === 'pending' ? { batch, item } : undefined
+      }
+      const pending: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
+      for (const batch of Object.values(state.batches)) {
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        if (item !== undefined && item.status === 'pending') pending.push({ batch, item })
+      }
+      if (pending.length > 1) {
+        throw new BatchAuthorizationError(
+          'invalid-request',
+          `(${pair.workspace}, ${pair.feature}) is pending in more than one batch; pass batchId to choose.`,
+          { batches: pending.map(match => match.batch.id) },
+        )
+      }
+      return pending[0]
+    })
+  }
+
+  /**
+   * Claim the pending batch item that authorizes one pair. This is the batch
+   * half of the union: when the durable run authority does not cover the pair,
+   * a pending item of an authorized batch is the only way in, and everything
+   * outside both sources is refused with one readable reason.
+   */
+  async function claimRequiredBatchItem(
+    pair: { workspace: string; feature: string },
+    batchIdInput: string,
+    now: number,
+    authority: PortfolioRunAuthorityRecord | undefined,
+  ): Promise<{ batch: BatchRecord; item: BatchItemRecord }> {
+    return batches.run(async (state) => {
+      sweepExpiredBatchItems(state, now)
+      await reconcileBatchState(state)
+      if (batchIdInput !== '') {
+        const batch = state.batches[batchIdInput]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
+            { batchId: batchIdInput },
+          )
+        }
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        if (item === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-item-not-authorized',
+            `Batch ${batch.id} does not authorize (${pair.workspace}, ${pair.feature}); `
+              + 'the controller opens only items of the authorized batch and never crosses outside it.',
+            { batchId: batch.id, workspace: pair.workspace, feature: pair.feature },
+          )
+        }
+        if (item.status !== 'pending') {
+          throw new BatchAuthorizationError(
+            'batch-item-unavailable',
+            `Batch ${batch.id} item (${pair.workspace}, ${pair.feature}) is ${item.status}, not pending; `
+              + 'only an unstarted, unexpired, unrevoked authorized item can be opened.',
+            { batchId: batch.id, status: item.status },
+          )
+        }
+        return { batch, item }
+      }
+      const matches: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
+      for (const batch of Object.values(state.batches)) {
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        if (item !== undefined) matches.push({ batch, item })
+      }
+      const pending = matches.filter(match => match.item.status === 'pending')
+      if (pending.length === 1) return pending[0]!
+      if (pending.length > 1) {
+        throw new BatchAuthorizationError(
+          'invalid-request',
+          `(${pair.workspace}, ${pair.feature}) is pending in more than one batch; pass batchId to choose.`,
+          { batches: pending.map(match => match.batch.id) },
+        )
+      }
+      if (matches.length > 0) {
+        throw new BatchAuthorizationError(
+          'batch-item-unavailable',
+          `The authorized item (${pair.workspace}, ${pair.feature}) is not pending `
+            + `(${matches.map(match => match.item.status).join(', ')}); `
+            + 'only a pending item of an authorized batch can be opened.',
+          { statuses: matches.map(match => match.item.status) },
+        )
+      }
+      const resolution = resolvePortfolioRunAuthorization({
+        ...(authority === undefined ? {} : { authority }),
+        workspace: pair.workspace,
+        feature: pair.feature,
+        batchAuthorized: false,
+      })
+      throw new BatchAuthorizationError(
+        'batch-item-not-authorized',
+        resolution.allowed
+          ? `No authorized batch names (${pair.workspace}, ${pair.feature}) and the run authority does not cover it.`
+          : resolution.reason,
+        { workspace: pair.workspace, feature: pair.feature },
+      )
+    })
+  }
+
   return {
     async ensure(input) {
       input.signal?.throwIfAborted()
@@ -1356,6 +1506,34 @@ export function createPortfolioControllerOperations(
           ? `No run status across ${listing.length} Workspace(s).`
           : rows.map(row => `${row.workspace} ${row.feature}: ${row.status}`
             + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '),
+      }
+    },
+
+    async authorityStatus(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const state = await authorities.read()
+      const authority = state.authority
+      if (authority === undefined) {
+        return {
+          openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+          message: 'No Portfolio Controller run authority is recorded. The controller may start a run only for an '
+            + 'item an authorized batch names. Granting the durable run authority still needs the human-only entry '
+            + 'point, which is pending (command name, scope selection UI and granter are undecided).',
+        }
+      }
+      const revoked = authority.status === 'revoked'
+      return {
+        authority,
+        openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+        message: `Portfolio Controller run authority ${authority.id} is ${authority.status}`
+          + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
+          + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
+          + `${describePortfolioRunAuthorityScope(authority.scope)}; it never expires.`
+          + (revoked
+            ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
+            : ' Inside this scope the controller may start a run without a per-run human command, according to the '
+              + 'union with the authorized batch items.'),
       }
     },
 
@@ -1743,67 +1921,15 @@ export function createPortfolioControllerOperations(
       )
       const batchIdInput = typeof input.batchId === 'string' ? input.batchId.trim() : ''
       const now = Date.now()
-      const claim = await batches.run(async (state) => {
-        sweepExpiredBatchItems(state, now)
-        await reconcileBatchState(state)
-        if (batchIdInput !== '') {
-          const batch = state.batches[batchIdInput]
-          if (batch === undefined) {
-            throw new BatchAuthorizationError(
-              'batch-not-found',
-              `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
-              { batchId: batchIdInput },
-            )
-          }
-          const item = findBatchItem(batch, ready.workspace, ready.feature)
-          if (item === undefined) {
-            throw new BatchAuthorizationError(
-              'batch-item-not-authorized',
-              `Batch ${batch.id} does not authorize (${ready.workspace}, ${ready.feature}); `
-                + 'the controller opens only items of the authorized batch and never crosses outside it.',
-              { batchId: batch.id, workspace: ready.workspace, feature: ready.feature },
-            )
-          }
-          return { batch, item }
-        }
-        const matches: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
-        for (const batch of Object.values(state.batches)) {
-          const item = findBatchItem(batch, ready.workspace, ready.feature)
-          if (item !== undefined) matches.push({ batch, item })
-        }
-        const pending = matches.filter(match => match.item.status === 'pending')
-        if (pending.length === 1) return pending[0]!
-        if (pending.length > 1) {
-          throw new BatchAuthorizationError(
-            'invalid-request',
-            `(${ready.workspace}, ${ready.feature}) is pending in more than one batch; pass batchId to choose.`,
-            { batches: pending.map(match => match.batch.id) },
-          )
-        }
-        if (matches.length > 0) {
-          throw new BatchAuthorizationError(
-            'batch-item-unavailable',
-            `The authorized item (${ready.workspace}, ${ready.feature}) is not pending `
-              + `(${matches.map(match => match.item.status).join(', ')}); `
-              + 'only a pending item of an authorized batch can be opened.',
-            { statuses: matches.map(match => match.item.status) },
-          )
-        }
-        throw new BatchAuthorizationError(
-          'batch-item-not-authorized',
-          `No authorized batch names (${ready.workspace}, ${ready.feature}). `
-            + 'The controller opens only items a human authorized with /workspace-batch; the Host refuses a delegate outside the batch.',
-          { workspace: ready.workspace, feature: ready.feature },
-        )
-      })
-      if (claim.item.status !== 'pending') {
-        throw new BatchAuthorizationError(
-          'batch-item-unavailable',
-          `Batch ${claim.batch.id} item (${ready.workspace}, ${ready.feature}) is ${claim.item.status}, not pending; `
-            + 'only an unstarted, unexpired, unrevoked authorized item can be opened.',
-          { batchId: claim.batch.id, status: claim.item.status },
-        )
-      }
+      const authority = (await authorities.read()).authority
+      const covered = runAuthorityCovers(authority, ready.workspace, ready.feature)
+      // Union of the two authorization sources: the durable run authority may
+      // start the run on its own; otherwise the pair must be a pending item of
+      // an authorized batch. A matching pending batch item is still recorded
+      // as started when both sources cover the pair, so batches stay truthful.
+      const claim = covered
+        ? await claimOptionalBatchItem(ready, batchIdInput, now)
+        : await claimRequiredBatchItem(ready, batchIdInput, now, authority)
       try {
         const result = await runs.delegate({
           agent: input.agent,
@@ -1812,12 +1938,12 @@ export function createPortfolioControllerOperations(
           plan: input.plan,
           ...signalOption(input.signal),
         })
-        await markBatchItemStarted(claim.batch.id, claim.item.id, result)
+        if (claim !== undefined) await markBatchItemStarted(claim.batch.id, claim.item.id, result)
         return result
       } catch (error) {
-        await markBatchItemFailed(claim.batch.id, claim.item.id, error)
+        if (claim !== undefined) await markBatchItemFailed(claim.batch.id, claim.item.id, error)
         throw error
       }
-    },
+    }
   }
 }

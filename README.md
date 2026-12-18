@@ -10,7 +10,7 @@
 
 - **Workspace**：需求目录，保存仓库 Worktree、文档、票和上下文记录。
 - **主控**：绑定 Workspace 的主会话，负责初始化、任务拆分、资源分配、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
-- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态、按人授权的批次为 `(workspace, feature)` 派编排者）；不建票、不改验收、不写 Context 权威。
+- **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态，按人授权的持久 run 权限范围或批次为 `(workspace, feature)` 派编排者，两者取并集）；不建票、不改验收、不写 Context 权威。
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
 - **收尾**：所有 Task 完成后只做一次整体 code review（由该 feature 的编排者或主控做），最终 PR 和合并由人决定。
 
@@ -149,9 +149,9 @@
 
 - 插件数据 `portfolio-controller.json` 里固定**唯一一个**总控会话（一个安装/profile 一个）：`{ sessionId, name: "portfolio-controller", createdAt, updatedAt, promptedAt?, dshWorkspaceId? }`。它不是任何 Workspace 的 main Session，`workspaces.json` 的 `mainSessionId` 从不指向它；它不按 cwd 解析 Workspace。面板的「总控会话」入口（`superagent-workspace` action `controller-session`）确保该会话存在并返回其 id 供面板打开，首次创建时注入一次总控简报。
 - 总控在 DSH 侧栏里有一个固定标题 **SuperAgent Portfolio Control** 的 DSH 工作区分组（英文标题，不按语言切换）。总控 `ensure` 用 `workspaceController.create({ path: 总控 cwd })` 登记/复用该 DSH 工作区，首次创建时 `rename` 成这个标题，通过 `workspaceRegistry` 把总控会话 `attachSession` 进去（已有的总控会话也补），并用 `workspaceController.insertBefore(总控工作区 id, 当前顺序第一个)` 置顶；只在第一次创建/补齐这个分组时置顶一次，之后重复 ensure 不再重建、不再 attach、不再改顺序，用户改名或拖动后不强行改回，用户删掉该工作区后下次 ensure 缺失重建。该 cwd 已有别人建的 DSH 工作区时复用它、只 attach 并置顶，不改它已有的标题；`workspaceController` / `workspaceRegistry` 不可用时跳过这一块，不影响总控会话本身的创建。这个 DSH 工作区与插件自己的 Superagent Workspace（`workspaces.json`）是两回事，`dshWorkspaceId` 只记在 controller 记录里。
-- 总控是普通（非 subagent）会话，只拿白名单 `read` / `glob` / `grep` 与 `superagent_portfolio`。其它工具（`superagent_task`、`superagent_context`、`superagent_run`、`superagent_workspace` 等）被拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`；`superagent_portfolio` 只允许 `workspaces` / `need_you` / `status` / `delegate` 与批次 action `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance`，其它 action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。Worker、编排者和普通主控不能调用 `superagent_portfolio`；Worker 策略不变。
-- `superagent_portfolio`：`workspaces` 列出 Workspace；`need_you` 跨 Workspace 聚合 person 阶段票（只读派生，可带 `workspace` 过滤）；`status` 跨 Workspace 读 run 状态（可带 `workspace` / `feature` 过滤）；`delegate` 为已授权批次中的一个 pending `(workspace, feature)` 派编排者；`batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance` 管批次（见下）。每个跨 Workspace 调用都显式带 `workspace` root，**不带 cwd 绑定**；`withPortfolioControllerWorkspaceBinding` 只在总控的精确 Session id 上用显式 root 查插件自己的 Workspace 记录。
-- 总控 delegate 先只读校验该 feature 有 `.scratch/<feature>/spec.md` 且有 ready 票；随后 Host 签发总控自己的 run grant（`authorizedBy` = 总控，`workspace` = 该 root，`feature` = 该 feature），不消耗 `/workspace-run` invocation、不依赖调用方 cwd，再派生绑定该 grant 的编排者。编排者启动时 `orchestratorGrantRoot` 用 grant 的 `workspace` 根，且接受 `authorizedBy` 为该 Workspace 主控 **或** 已记录的总控；校验失败仍然拒绝，绝不启动 run。
+- 总控是普通（非 subagent）会话，只拿白名单 `read` / `glob` / `grep` 与 `superagent_portfolio`。其它工具（`superagent_task`、`superagent_context`、`superagent_run`、`superagent_workspace` 等）被拒为 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED`；`superagent_portfolio` 只允许 `workspaces` / `need_you` / `status` / `authority_status` / `delegate` 与批次 action `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance`，其它 action 被拒为 `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`。Worker、编排者和普通主控不能调用 `superagent_portfolio`；Worker 策略不变。
+- `superagent_portfolio`：`workspaces` 列出 Workspace；`need_you` 跨 Workspace 聚合 person 阶段票（只读派生，可带 `workspace` 过滤）；`status` 跨 Workspace 读 run 状态（可带 `workspace` / `feature` 过滤）；`authority_status` 读持久的 run 权限（生效 / 撤销、范围、授予者与时间，以及 spec 的未决项）；`delegate` 为「生效 run 权限范围内」或「已授权批次中仍 pending」的 `(workspace, feature)` 派编排者（取并集，见下）；`batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance` 管批次（见下）。每个跨 Workspace 调用都显式带 `workspace` root，**不带 cwd 绑定**；`withPortfolioControllerWorkspaceBinding` 只在总控的精确 Session id 上用显式 root 查插件自己的 Workspace 记录。
+- 总控 delegate 先只读校验该 feature 有 `.scratch/<feature>/spec.md` 且有 ready 票，并确认该 pair 在生效 run 权限范围内或是一个已授权批次的 pending 项（取并集，见下）；随后 Host 签发总控自己的 run grant（`authorizedBy` = 总控，`workspace` = 该 root，`feature` = 该 feature），不消耗 `/workspace-run` invocation、不依赖调用方 cwd，再派生绑定该 grant 的编排者。编排者启动时 `orchestratorGrantRoot` 用 grant 的 `workspace` 根，且接受 `authorizedBy` 为该 Workspace 主控 **或** 已记录的总控；校验失败仍然拒绝，绝不启动 run。
 - 总控只调度不定义：建票、改验收/权限边界、写 Context 权威等定义权动作都被白名单拒绝；定义权仍在每个 Workspace 的主控。
 
 ### 批次授权与批次记录
@@ -164,6 +164,14 @@
 - `batch_open` 只接受 `batchId` 那批里列出的 item：对批次外的 pair（或未知 `batchId`）直接拒绝，绝不越界。逐项只读复查 spec / ready 票后，Host 为每项单独签发 run grant（`authorizedBy` = 总控 Session、`workspace` = 该项 root、`feature` = 该项 feature）并派生绑定该 grant 的编排者，把 `grantId` / `orchestrator` / `startedAt` 记在该 item 上。某条开工失败会把该条记 `failed` 并写 `reason` / `result`（`result` 以 `failed:` 开头），不影响其它条。省略 `items` 用空 plan 开全部 pending 项；对已 started / expired / revoked 的项是跳过，不会重复开工。
 - `batch_status` 把 `started` 项的终态 run 结果折入：run record 的 `grantId` 与 item 的 grant 相同时，`completed` → `completed`，`stopped` → `stopped`（带 `stopReason`）；`running` 保持 `started`；编排者未能启动 run 的 Host failure（`orchestrator-failures.json` 中同 grantId）→ `failed`。`result` 是简短结果行（`completed` / `stopped: <reason>` / `failed: ...` / `expired` / `revoked`）。没有 pending / started 项时 `endFinishedBatches` 写一次 `endedAt`；`reviewPassedAt` 由 `batch_advance` 写一次（见下）。
 - 重启可接：`batches.json` 与唯一的 `portfolio-controller.json` 都在插件数据里；Host 重启后总控 Session 身份不变，`batch_status` 读回同一批次（状态、提交时间、结果都在），`batch_open` 继续开工同一批中仍 `pending` 的项，不需要也不接受重复授权。批次只是授权来源，不是新的定义权：总控仍不能建票、改验收 / 权限边界、写 Context 权威。
+
+### 总控 run 权限（portfolio-run-authority）
+
+- 人能给总控一份**持久、可撤销、不过期**的 run 权限：范围为「全部 Workspace 的 feature」，或所选的 `(workspace, feature)` 集合。记录写在插件数据 `portfolio-run-authority.json`（`version: 1`，最多一条）：`{ id, scope, grantedBy, grantedAt, updatedAt, status, revokedAt?, revokedBy?, revokeReason? }`；`scope` 是 `{ kind: "all" }` 或 `{ kind: "selected", items: [{ workspace, feature }] }`。重新授予会替换同一条记录，不存在多条授权叠加。写入走和其它插件状态相同的串行读改写 + 临时文件 + rename；读取不缓存，Host 重启后下一次总控调用直接读回文件。
+- **总控可开工的依据 = run 权限范围 ∪ 批次授权条目**：`delegate` 先读该记录；pair 在生效范围内时，即使没有任何批次也能开工（`batchId` 可省），若同一 pair 还落在某个 pending 批次项上，Host 会把该项记 `started`，批次进度不丢；pair 不在范围内时，仍必须命中一个已授权批次的 pending 项（与原来一致）。两者都不命中的 pair 被拒为 `batch-item-not-authorized`，理由同时写出「权限范围覆盖了什么 / 是否已撤销」和「没有任何已授权批次点名它」，不会只给一个笼统的拒绝。并集更细的优先级与去重规则仍待补；当前靠 Host「同一 feature 只允许一张 active run grant」保证同一 feature 不会重复开工。
+- **撤销只阻止新开工**：`revokePortfolioRunAuthority` 只把记录改成 `revoked` 并写 `revokedAt` / `revokedBy?` / `revokeReason?`；重复撤销幂等，保留第一次的撤销时间。记录本身没有 `expiresAt`。已经在跑的 run 不受影响：它持有的是开办时签发的普通 run grant，run state、feature 级租约和串行集成队列都照旧，一直跑到终态。
+- **主控权限不变**：`/workspace-run` / `/workspace-implement-spec` 的 `consumedInvocationSeq` 校验、主控自己签发 run grant 的路径、以及非总控的 `delegate` 完全没有改动，也从不读这份 run 权限记录。总控的 run 权限只作用于总控 Session。
+- 总控只能读不能写：`authority_status` 只返回记录、状态、范围和 spec 的未决项；没有授予 / 扩权 / 撤销的 action。**入口仍是未决项**：human-only 命令名、范围选择 UI、谁能授予 / 撤销、扫描范围时复用哪套 ready 判定、并集优先级 / 去重细节都照 spec 记为待补（`PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS`），本实现没有替人选定。总控仍只做调度：run 权限不带来建票、改验收 / 权限边界或写 Context 权威的能力。
 
 ### 编排者上报与自动推进
 

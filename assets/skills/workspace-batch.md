@@ -68,6 +68,32 @@ records the grant id and orchestrator on the item as `started`.
   the Host refused (and why), and each orchestrator's name and grant id. Do not
   run the loop yourself and do not call `superagent_run`.
 
+## The durable run authority
+
+The controller may also hold a **durable run authority**: a human-granted,
+revocable, non-expiring permission covering every feature of every Workspace or
+a selected set of `(workspace, feature)` pairs. Read it with
+`superagent_portfolio` `{"action": "authority_status"}`. It is a second
+authorization source that coexists with batches: the controller may start a
+pair when the active run authority covers it **or** an authorized batch names
+it (the union).
+
+- Inside the authority scope `delegate` needs no batch at all, so do not wait
+  for a `/workspace-batch` invocation before scheduling a pair the authority
+  covers. If the pair is also a pending batch item, `delegate` marks that item
+  `started` so the batch stays truthful.
+- Outside the scope, the batch rules above still apply exactly.
+- A pair in neither source is refused as `batch-item-not-authorized` with a
+  readable reason; never retry around the refusal.
+- `authority_status` is read-only. The controller can never grant, widen or
+  revoke the run authority, and the granting entry point (command name, scope
+  selection UI, granter) is still pending; do not invent one or claim the
+  authority exists when the action reports none.
+- Revoking the run authority only stops new starts; a run that already started
+  keeps its grant and continues to completion, exactly like a batch item.
+- `authority_status` also returns the spec's open decisions; report them as
+  still pending rather than choosing an answer.
+
 ## Read progress, expiry, revoke and resume
 
 - `superagent_portfolio` `{"action": "batch_status"}` returns all batches;

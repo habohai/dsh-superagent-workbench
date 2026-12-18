@@ -329,6 +329,31 @@ export type {
   CreateBatchInput,
 } from './batch-authorization.js'
 export {
+  PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
+  PortfolioRunAuthorityStore,
+  createPortfolioRunAuthority,
+  describePortfolioRunAuthorityScope,
+  grantPortfolioRunAuthority,
+  normalizePortfolioRunAuthorityScope,
+  portfolioRunAuthorityStatePath,
+  resolvePortfolioRunAuthorization,
+  revokePortfolioRunAuthority,
+  runAuthorityCovers,
+} from './portfolio-run-authority.js'
+export type {
+  GrantPortfolioRunAuthorityInput,
+  PortfolioRunAuthorization,
+  PortfolioRunAuthorizationAllowed,
+  PortfolioRunAuthorizationBasis,
+  PortfolioRunAuthorizationRefused,
+  PortfolioRunAuthorityItem,
+  PortfolioRunAuthorityRecord,
+  PortfolioRunAuthorityScope,
+  PortfolioRunAuthorityState,
+  PortfolioRunAuthorityStatus,
+  RevokePortfolioRunAuthorityInput,
+} from './portfolio-run-authority.js'
+export {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_PLUGIN_TOOLS,
   ORCHESTRATOR_PROMPT_MARKER,
