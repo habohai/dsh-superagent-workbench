@@ -74,7 +74,13 @@ export const REPAIR_REPORT_SETTLED_HEADING = '## Recently settled'
 
 const REPAIR_SKILL_DESCRIPTION = 'Human command that prints the read-only repair report for the bound Workspace after the human explicitly invokes /workspace-repair: open Portfolio Controller repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and the most recently settled accepted, rejected and stale requests as examples. It never creates or changes a ticket, repair request or run state.'
 
+/** Chinese text for the `workspace-repair` skill description. */
+export const REPAIR_SKILL_DESCRIPTION_ZH = "人类命令：在人类显式调用 /workspace-repair 后，打印已绑定 Workspace 的只读修复报告：按 Workspace、feature 与票分组的 open 修复请求、待办清单（blocked 或 needs-decision 的票，以及每一行等待人的 need_you 行），以及最近结算的 accepted、rejected 与 stale 请求示例。它绝不创建或修改任何票、修复请求或 run 状态。"
+
 const REPAIR_TOOL_DESCRIPTION = 'Read the repair report for the bound Workspace, or settle one open Portfolio Controller repair request. Action "read" (the default) returns the open repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and the most recently settled accepted, rejected and stale requests as examples. Action "settle" moves one open request to accepted, rejected or stale with a required non-empty resolution note and an optional evidence reference; it records settledAt and settledBy from the calling Session and refuses an unknown request, a request owned by another Workspace and any terminal request, because accepted, rejected and stale never reopen or convert to each other. Only the bound Workspace main Session (the owning planning Session) may call this tool; Worker and subagent Sessions never receive it, and the Portfolio Controller cannot call it. The read action changes no ticket, request or run state, though it may clean up derived state such as stale orchestrator-failure rows on the need_you read path; the settle action modifies the repair-request ledger and changes no ticket, run or batch state.'
+
+/** Chinese text for the `superagent_repair` tool description. */
+export const REPAIR_TOOL_DESCRIPTION_ZH = "读取已绑定 Workspace 的修复报告，或结算一条 open 的总控修复请求。action \"read\"（默认）返回按 Workspace、feature 与票分组的 open 修复请求、待办清单（blocked 或 needs-decision 的票，以及每一行等待人的 need_you 行），以及最近结算的 accepted、rejected 与 stale 请求示例。action \"settle\" 把一条 open 请求结算为 accepted、rejected 或 stale，必须带非空的 resolution 结算说明，可选 reference 证据引用；它用当前 Session 身份写入 settledAt 与 settledBy，并拒绝不存在的请求、属于其它 Workspace 的请求以及任何终态请求（accepted、rejected、stale 绝不重开，也不互相转换）。只有已绑定的 Workspace 主会话（所属规划会话）可以调用本工具；Worker 与 subagent Session 永远不会获得它，总控也不能调用。read 动作不改票、不改请求、不改 run 状态，但可能清理派生状态（如 need_you 读路径清理过期的 orchestrator-failure 行）；settle 动作会修改修复请求台账，但不改任何票、run 或批次状态。"
 
 /** One open repair request, reduced to the fields the report prints. */
 export interface RepairReportOpenRequest {
@@ -503,7 +509,7 @@ export function registerWorkspaceRepairSkill(ctx: Context): void {
   ctx.skills.register(workspaceRepairSkillRegistration({
     path,
     content: readFileSync(path, 'utf8'),
-    description: localizeHostText(ctx, REPAIR_SKILL_DESCRIPTION),
+    description: localizeHostText(ctx, REPAIR_SKILL_DESCRIPTION, REPAIR_SKILL_DESCRIPTION_ZH),
   }))
 }
 
@@ -556,30 +562,30 @@ const REPAIR_TOOL_RESULT_SCHEMA = {
 export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_REPAIR_TOOL_NAME,
-    description: REPAIR_TOOL_DESCRIPTION,
+    description: localizeHostText(ctx, REPAIR_TOOL_DESCRIPTION, REPAIR_TOOL_DESCRIPTION_ZH),
     isConcurrencySafe: () => false,
     parameters: {
       action: {
         type: 'string',
         enum: WORKSPACE_REPAIR_ACTIONS,
-        description: 'Action to perform: "read" (the default) returns the three-block repair report; "settle" closes one open repair request as accepted, rejected or stale.',
+        description: localizeHostText(ctx, 'Action to perform: "read" (the default) returns the three-block repair report; "settle" closes one open repair request as accepted, rejected or stale.', "要执行的动作：\"read\"（默认）返回三段式修复报告；\"settle\" 把一条 open 修复请求结算为 accepted、rejected 或 stale。"),
       },
       requestId: {
         type: 'string',
-        description: 'Id of the repair request to settle. Required for the settle action.',
+        description: localizeHostText(ctx, 'Id of the repair request to settle. Required for the settle action.', "要结算的修复请求 id。settle 动作必填。"),
       },
       status: {
         type: 'string',
         enum: REPAIR_REQUEST_SETTLED_STATUSES,
-        description: 'Target status for settle: accepted, rejected or stale. A terminal request never reopens or converts to another status.',
+        description: localizeHostText(ctx, 'Target status for settle: accepted, rejected or stale. A terminal request never reopens or converts to another status.', "settle 的目标状态：accepted、rejected 或 stale。终态请求绝不重开，也不转换为其它状态。"),
       },
       resolution: {
         type: 'string',
-        description: 'Non-empty resolution note recorded with the settle. Required for the settle action.',
+        description: localizeHostText(ctx, 'Non-empty resolution note recorded with the settle. Required for the settle action.', "结算时记录的非空说明。settle 动作必填且不能为空。"),
       },
       reference: {
         type: 'string',
-        description: 'Optional evidence reference (path, commit or link) recorded with the settle note.',
+        description: localizeHostText(ctx, 'Optional evidence reference (path, commit or link) recorded with the settle note.', "可选证据引用（路径、commit 或链接），随结算说明一起记录。"),
       },
     },
     output: {

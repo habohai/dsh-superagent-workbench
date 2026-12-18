@@ -8,16 +8,14 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
-import { HOST_DESCRIPTION_ZH } from './host-description-zh.js'
-import { hostLanguage } from './host-language.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import {
   PORTFOLIO_CONTROLLER_TOOL_NAME,
 } from './portfolio-controller.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import type { RepairRequestPlanningSignal } from './planning-wakeup.js'
-import { RUN_PLAN_PARAMETERS } from './workspace-run-tools.js'
+import { runPlanParameters } from './workspace-run-tools.js'
 
 const PORTFOLIO_WORKSPACE_SCHEMA = {
   type: 'object',
@@ -264,21 +262,8 @@ const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
   + '且在人类明确批准前绝不进入任何执行队列。总控只能创建 open；accepted / rejected / stale 只能由所属 Workspace '
   + '的规划会话写。它写 repair-requests.json，绝不改票、改文件或改代码。'
 
-/**
- * Register the Portfolio Controller scheduling tool.
- * @param ctx - real DSH Host context.
- * @param operations - shared controller operations.
- */
-export function registerPortfolioControllerTools(
-  ctx: Context,
-  operations: PortfolioControllerOperations,
-  planningWakeup?: RepairRequestPlanningSignal,
-): void {
-  const zh = hostLanguage(ctx) === 'zh'
-  const text = (english: string, chinese: string): string => (zh ? chinese : english)
-  const definition = defineTool({
-    name: PORTFOLIO_CONTROLLER_TOOL_NAME,
-    description: 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
+/** English description of the Portfolio Controller scheduling tool (base text). */
+const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
       + 'The controller is not bound to any Workspace: every cross-Workspace call names the Workspace root explicitly and never resolves one from a working directory. '
       + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
       + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
@@ -292,7 +277,24 @@ export function registerPortfolioControllerTools(
       + 'Action "delegate" schedules one (workspace, feature): the controller may start it when the active run authority covers it or an authorized batch names it (the union of both sources; a pair outside both is refused with a readable reason). The Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
       + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace main Session and over-privileged calls are refused. '
       + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
-      + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary main Sessions are refused.',
+      + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary main Sessions are refused.'
+
+/** Chinese text for the Portfolio Controller scheduling tool description. */
+export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-batch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-batch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的主会话，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且有 ready 的票。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通主会话都会被拒绝。"
+
+/**
+ * Register the Portfolio Controller scheduling tool.
+ * @param ctx - real DSH Host context.
+ * @param operations - shared controller operations.
+ */
+export function registerPortfolioControllerTools(
+  ctx: Context,
+  operations: PortfolioControllerOperations,
+  planningWakeup?: RepairRequestPlanningSignal,
+): void {
+  const definition = defineTool({
+    name: PORTFOLIO_CONTROLLER_TOOL_NAME,
+    description: localizeHostText(ctx, PORTFOLIO_TOOL_DESCRIPTION + PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN, PORTFOLIO_TOOL_DESCRIPTION_ZH + PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -310,54 +312,54 @@ export function registerPortfolioControllerTools(
           'batch_advance',
         ],
         required: true,
-        description: 'Read Workspaces, aggregate need_you, read run status, read the durable run authority, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.',
+        description: localizeHostText(ctx, 'Read Workspaces, aggregate need_you, read run status, read the durable run authority, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.', "读取 Workspace、聚合 need_you、读 run 状态、读取持久 run 权限、把一个已授权的 (workspace, feature) 委派给 Run Orchestrator，或授权、开工、查看、推进并撤销一个 (workspace, feature) 批次。"),
       },
       workspace: {
         type: 'string',
-        description: 'Explicit Workspace root path. Required for delegate; optional filter for need_you and status. The Portfolio Controller never resolves a Workspace from its cwd.',
+        description: localizeHostText(ctx, 'Explicit Workspace root path. Required for delegate; optional filter for need_you and status. The Portfolio Controller never resolves a Workspace from its cwd.', "显式的 Workspace 根路径。delegate 必填；need_you 与 status 可选作过滤。Portfolio Controller 绝不从自己的 cwd 解析 Workspace。"),
       },
       feature: {
         type: 'string',
-        description: 'Feature directory name under .scratch/. Required for delegate; optional filter for status.',
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for delegate; optional filter for status.', ".scratch/ 下的 feature 目录名。delegate 必填；status 可选作过滤。"),
       },
       task: {
         type: 'string',
-        description: text(
+        description: localizeHostText(ctx,
           'Feature-qualified task id <feature>/<NN> (or <NN>) the repair request names. Required for requestRepair.',
           '修复请求所指的带 feature 限定的 task id <feature>/<NN>（或 <NN>）。requestRepair 必填。',
         ),
       },
       kind: {
         type: 'string',
-        description: text(
+        description: localizeHostText(ctx,
           'Repair-request kind for requestRepair: ticket, spec, docs, conflict, config, authorization, refactor or branch.',
           'requestRepair 的修复请求类型：ticket、spec、docs、conflict、config、authorization、refactor 或 branch。',
         ),
       },
       risk: {
         type: 'string',
-        description: text(
+        description: localizeHostText(ctx,
           'Repair-request risk for requestRepair: routine records open only; major also produces a need_you row marked as needing approval and never enters an execution queue until a human approves it.',
           'requestRepair 的风险档：routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，且在人类批准前绝不进入执行队列。',
         ),
       },
       phenomenon: {
         type: 'string',
-        description: text(
+        description: localizeHostText(ctx,
           'What the controller observed. Required and non-empty for requestRepair.',
           '总控观察到的现象。requestRepair 必填且不能为空。',
         ),
       },
       evidence: {
         type: 'string',
-        description: text(
+        description: localizeHostText(ctx,
           'Evidence the Workspace planning Session can check: paths, logs, ticket entries or commands.',
           '所属 Workspace 规划会话可核查的证据：路径、日志、票内记录或命令。',
         ),
       },
       suggestion: {
         type: 'string',
-        description: text(
+        description: localizeHostText(ctx,
           'Suggested repair action. It is a suggestion; the Workspace planning Session decides whether to follow it.',
           '建议的修复动作。它只是建议；是否采纳由所属 Workspace 的规划会话决定。',
         ),
@@ -367,17 +369,17 @@ export function registerPortfolioControllerTools(
         items: {
           type: 'object',
           additionalProperties: false,
-          properties: RUN_PLAN_PARAMETERS,
+          properties: runPlanParameters(ctx),
         },
-        description: 'Task Packet inputs for pending Tasks, for delegate. The Host fixes this plan for the run; the controller cannot widen acceptance, permissions, repositories, or write boundaries.',
+        description: localizeHostText(ctx, 'Task Packet inputs for pending Tasks, for delegate. The Host fixes this plan for the run; the controller cannot widen acceptance, permissions, repositories, or write boundaries.', "delegate 使用的待办 Task 的 Task Packet 输入。Host 会为这次 run 固定该计划；总控不能扩大验收、权限、仓库或写入边界。"),
       },
       batchId: {
         type: 'string',
-        description: 'Batch id returned by batch_authorize. Required for delegate, batch_open and batch_revoke; optional filter for batch_status.',
+        description: localizeHostText(ctx, 'Batch id returned by batch_authorize. Required for delegate, batch_open and batch_revoke; optional filter for batch_status.', "batch_authorize 返回的批次 id。delegate、batch_open 和 batch_revoke 必填；batch_status 可选作过滤。"),
       },
       allReady: {
         type: 'boolean',
-        description: 'Use true with batch_authorize to authorize every feature that has a spec and at least one ready ticket across the known Workspaces (the human\'s "all ready" command). Do not combine with items.',
+        description: localizeHostText(ctx, 'Use true with batch_authorize to authorize every feature that has a spec and at least one ready ticket across the known Workspaces (the human\'s "all ready" command). Do not combine with items.', "与 batch_authorize 一起设为 true，授权已知 Workspace 中所有已有 spec 且至少有一张 ready 票的 feature（即人类的 \"all ready\" 命令）。不要与 items 同时传入。"),
       },
       items: {
         type: 'array',
@@ -392,16 +394,16 @@ export function registerPortfolioControllerTools(
               items: {
                 type: 'object',
                 additionalProperties: false,
-                properties: RUN_PLAN_PARAMETERS,
+                properties: runPlanParameters(ctx),
               },
             },
           },
         },
-        description: 'Batch items. For batch_authorize: the exact (workspace, feature) pairs the human listed. For batch_open: the pending items to open, each with its Task Packet plan. Never name an item outside the authorized batch.',
+        description: localizeHostText(ctx, 'Batch items. For batch_authorize: the exact (workspace, feature) pairs the human listed. For batch_open: the pending items to open, each with its Task Packet plan. Never name an item outside the authorized batch.', "批次条目。batch_authorize 时为人类列出的确切 (workspace, feature) 对；batch_open 时为要开工的待办条目，每条带自己的 Task Packet 计划。绝不能点名已授权批次之外的条目。"),
       },
       reason: {
         type: 'string',
-        description: 'Optional human reason recorded on the revoked items of batch_revoke.',
+        description: localizeHostText(ctx, 'Optional human reason recorded on the revoked items of batch_revoke.', "可选的人类理由，记录在 batch_revoke 撤销的条目上。"),
       },
     },
     isConcurrencySafe: () => false,
@@ -615,12 +617,7 @@ export function registerPortfolioControllerTools(
     },
   })
 
-  registerHostTool(ctx, {
-    ...definition,
-    description: zh
-      ? `${HOST_DESCRIPTION_ZH[definition.description] ?? definition.description}${PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH}`
-      : `${definition.description}${PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN}`,
-  })
+  registerHostTool(ctx, definition)
 
   guardToolFromWorkers(ctx, {
     toolName: PORTFOLIO_CONTROLLER_TOOL_NAME,

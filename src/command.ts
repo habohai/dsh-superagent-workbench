@@ -19,6 +19,9 @@ import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
+/** Chinese text for the `superagent-workspace` command description. */
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入或释放 Superagent Workspace"
+
 type WorkspaceAction =
   | 'list'
   | 'overview'
@@ -240,7 +243,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, or release Superagent Workspaces'),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, or release Superagent Workspaces', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {

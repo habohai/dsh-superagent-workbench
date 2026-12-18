@@ -7,7 +7,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type {
   TaskBugMatchResult,
@@ -27,6 +27,9 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const TASK_TOOL_NAME = 'superagent_task'
+
+/** Chinese text for the `superagent_task` tool description. */
+export const TASK_TOOL_DESCRIPTION_ZH = "读取 Superagent Task 票及其就绪前沿，为已报告的 bug 列出相近票、创建带 Kind: bug 且 Regression of 已校验的本地 bug 票，更改 Task 执行状态，追加 Report 摘要/引用，创建/清理 Task 的临时 Git worktree 和 task 分支，或通过使用非快进合并提交将 Task 的 task 分支合并到需求 worktree 来集成已评审的 Task。集成会从 Worker Session 日志恢复 Task Packet，拒绝存在未提交改动/超出范围/冲突的合并且不回滚，将失败的 Task 标记为 blocked，并且只在验证成功后才清理干净的任务 worktree。显式的 push_issue 操作仅在人类要求时，把一张本地 bug 票推送到 Gitee、GitHub 或 GitLab issue：从目标仓库的 Git remote 识别平台与 owner/repo，复用已记录的 External 条目而不是重复创建 issue，从 DSH 凭据/环境或本机 gitee/gh/glab CLI 登录解析 token，并把 External 回写票头。建票绝不推送，push_issue 也绝不关闭或更改外部 issue 状态，不调用工作项。只有绑定到 Workspace 且其根目录为当前工作目录的主会话可以调用本工具；Worker/subagent Session 会被拒绝。Triage Status 和 Blocked by 永远不会被改写。 import_issue_preview 与 import_issue_apply 把外部 Gitee/GitHub/GitLab issue 带入同一套 bug 流程：preview 接受 issue URL 或 <owner>/<repo>#<number>，默认只读首帖（仅当 includeComments 显式为 true 时才取评论），返回标题、正文、作者与内容绑定的 approvalToken，且不写任何文件，已导入的 issue 只报告而不重复拉取或建票。主控必须给出 yes、no 或 needs-more-info 的预判，并附理由与具体代码/文档位置，不能只复述 issue。import_issue_apply 只有在人确认并收到 confirmed: true 与 preview 的 approvalToken 后才写：yes 建一张带 Kind: bug 与 External 的本地 bug 票，no 记录带理由的本地 wontfix 决定，needs-more-info 不写，同一 platform + owner/repo + number 永不重复导入。导入只读外部 issue（不改标签、评论、指派或状态），并复用 push_issue 的同一套凭据解析与 HTTP 传输。 只读的 need_you action 返回当前 Workspace 中每张 person 阶段的票，以及各票在等什么。"
 
 const EXECUTION_ENTRY_SCHEMA = {
   type: 'object',
@@ -430,132 +433,132 @@ export function registerTaskTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
-    description: 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The main Session must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.',
+    description: localizeHostText(ctx, 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification. The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The main Session must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the main Session bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.', TASK_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: ['list', 'need_you', 'readiness', 'set_execution', 'answer', 'resolve', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
-        description: 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. resolve records the human resolution of a blocked Task (disposition done or needs-decision, a resolution note, and an evidence reference) as an Execution entry and moves the Task to the disposition without a fake running hop. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.',
+        description: localizeHostText(ctx, 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. resolve records the human resolution of a blocked Task (disposition done or needs-decision, a resolution note, and an evidence reference) as an Execution entry and moves the Task to the disposition without a fake running hop. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.', "要执行的 Task 操作。answer 把人对 needs-decision 票的回答记录为一条 answered 执行记录，并把票放回 pending 以便再次调度。resolve 把人对 blocked 票的人工处置（disposition 为 done 或 needs-decision、处置说明、证据引用）记录为一条执行记录，并把票直接推到处置目标状态，不经过虚假的 running 中间态。need_you 是只读操作：返回整个 Workspace 中每张处于 person 阶段的票，以及每张票在等什么。"),
       },
       feature: {
         type: 'string',
-        description: 'Feature directory name under .scratch/ whose issues/ tickets are read. Required for every action except need_you, which reads every feature in the Workspace.',
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/ whose issues/ tickets are read. Required for every action except need_you, which reads every feature in the Workspace.', ".scratch/ 下的 feature 目录名，读取其中 issues/ 的票。除 need_you 外的每个 action 都必填；need_you 读取 Workspace 中所有 feature。"),
       },
       task: {
         type: 'string',
-        description: 'Feature-qualified task id <feature>/<NN> (or <NN> within the feature) for mutations.',
+        description: localizeHostText(ctx, 'Feature-qualified task id <feature>/<NN> (or <NN> within the feature) for mutations.', "用于变更的带 feature 限定的 task id <feature>/<NN>（或在 feature 内使用 <NN>）。"),
       },
       state: {
         type: 'string',
         enum: ['pending', 'running', 'review', 'done', 'blocked', 'needs-decision', 'failed'],
-        description: 'Target execution state for set_execution. Legal transitions only.',
+        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only.', "set_execution 的目标执行状态。仅限合法转换。"),
       },
       worker: {
         type: 'string',
-        description: 'Active Worker name/id when setting running; must be omitted or none otherwise. Also the Worker name for append_report when not defaulted.',
+        description: localizeHostText(ctx, 'Active Worker name/id when setting running; must be omitted or none otherwise. Also the Worker name for append_report when not defaulted.', "设置为 running 时的活动 Worker 名称/id；其他情况下必须省略或为 none。也是 append_report 未使用默认值时的 Worker 名称。"),
       },
       answer: {
         type: 'string',
-        description: 'Human answer recorded by the answer action; mandatory. It is appended under ## Executions and the needs-decision Task returns to pending.',
+        description: localizeHostText(ctx, 'Human answer recorded by the answer action; mandatory. It is appended under ## Executions and the needs-decision Task returns to pending.', "answer 操作记录的人工回答；必填。它会追加在 ## Executions 下，并把 needs-decision 票放回 pending。"),
       },
       disposition: {
         type: 'string',
         enum: ['done', 'needs-decision'],
-        description: 'Target state for the resolve action: done when the person resolved the blocked Task, or needs-decision when the resolution needs a human decision next.',
+        description: localizeHostText(ctx, 'Target state for the resolve action: done when the person resolved the blocked Task, or needs-decision when the resolution needs a human decision next.', "resolve 操作的目标状态：人已解决 blocked 票时用 done；解决后仍需人决策时用 needs-decision。"),
       },
       resolution: {
         type: 'string',
-        description: 'What the person did to resolve the blocked Task, for the resolve action; mandatory and appended as the Execution Summary.',
+        description: localizeHostText(ctx, 'What the person did to resolve the blocked Task, for the resolve action; mandatory and appended as the Execution Summary.', "resolve 操作中人对 blocked 票所做的处置说明；必填，作为执行记录的 Summary 追加。"),
       },
       evidence: {
         type: 'string',
-        description: 'Merge commit, verification output, or other proof of the resolution, for the resolve action; mandatory and appended as the Execution Verification evidence.',
+        description: localizeHostText(ctx, 'Merge commit, verification output, or other proof of the resolution, for the resolve action; mandatory and appended as the Execution Verification evidence.', "resolve 操作中证明处置结果的证据引用（merge commit、验证输出等）；必填，作为执行记录的 Verification 证据追加。"),
       },
       reportStatus: {
         type: 'string',
         enum: ['done', 'blocked', 'needs-decision', 'failed'],
-        description: 'Report status for append_report.',
+        description: localizeHostText(ctx, 'Report status for append_report.', "append_report 的 Report 状态。"),
       },
       summary: {
         type: 'string',
-        description: 'Short Report summary appended under ## Executions for append_report.',
+        description: localizeHostText(ctx, 'Short Report summary appended under ## Executions for append_report.', "为 append_report 追加在 ## Executions 下的简短 Report 摘要。"),
       },
       reference: {
         type: 'string',
-        description: 'Reference (path, commit, or link) for append_report or answer.',
+        description: localizeHostText(ctx, 'Reference (path, commit, or link) for append_report or answer.', "append_report 或 answer 的引用（路径、commit 或链接）。"),
       },
       needs: {
         type: 'array',
         items: { type: 'string', enum: ['answer', 'review', 'blocked'] },
-        description: 'Optional structured human needs for append_report: answer (a human answer), review (human acceptance), or blocked (human handling). Must agree with reportStatus: done -> review, needs-decision -> answer, blocked/failed -> blocked; a conflicting value is rejected.',
+        description: localizeHostText(ctx, 'Optional structured human needs for append_report: answer (a human answer), review (human acceptance), or blocked (human handling). Must agree with reportStatus: done -> review, needs-decision -> answer, blocked/failed -> blocked; a conflicting value is rejected.', "append_report 的可选结构化人工需求：answer（等人回答）、review（等人验收）或 blocked（等人处置）。必须与 reportStatus 一致：done -> review，needs-decision -> answer，blocked/failed -> blocked；冲突的取值会被拒绝。"),
       },
       title: {
         type: 'string',
-        description: 'Concise bug title for bug_matches and report_bug.',
+        description: localizeHostText(ctx, 'Concise bug title for bug_matches and report_bug.', "bug_matches 和 report_bug 使用的简短 bug 标题。"),
       },
       phenomenon: {
         type: 'string',
-        description: 'What the human observed, for bug_matches and report_bug.',
+        description: localizeHostText(ctx, 'What the human observed, for bug_matches and report_bug.', "人类观察到的现象，用于 bug_matches 和 report_bug。"),
       },
       reproduction: {
         type: 'string',
-        description: 'Reproduction steps for report_bug; summarize numbered steps on one line.',
+        description: localizeHostText(ctx, 'Reproduction steps for report_bug; summarize numbered steps on one line.', "report_bug 的复现步骤；请把编号步骤概括在一行内。"),
       },
       expected: {
         type: 'string',
-        description: 'Expected behavior for report_bug.',
+        description: localizeHostText(ctx, 'Expected behavior for report_bug.', "report_bug 的期望行为。"),
       },
       actual: {
         type: 'string',
-        description: 'Actual behavior for report_bug.',
+        description: localizeHostText(ctx, 'Actual behavior for report_bug.', "report_bug 的实际行为。"),
       },
       regressionOf: {
         type: 'string',
-        description: 'Regression of target <feature>/<NN> whose Task execution is done, or 无 with discoverySource for report_bug/bug_matches.',
+        description: localizeHostText(ctx, 'Regression of target <feature>/<NN> whose Task execution is done, or 无 with discoverySource for report_bug/bug_matches.', "report_bug/bug_matches 的 Regression of 目标 <feature>/<NN>（其 Task 执行状态须为 done），或配合 discoverySource 写 无。"),
       },
       discoverySource: {
         type: 'string',
-        description: 'Who/when/where the bug was discovered; required when Regression of is 无.',
+        description: localizeHostText(ctx, 'Who/when/where the bug was discovered; required when Regression of is 无.', "bug 的发现来源（谁、何时、何处）；Regression of 为 无 时必填。"),
       },
       issue: {
         type: 'string',
-        description: 'Gitee, GitHub, or GitLab issue URL, or <owner>/<repo>#<number>, for import_issue_preview and import_issue_apply.',
+        description: localizeHostText(ctx, 'Gitee, GitHub, or GitLab issue URL, or <owner>/<repo>#<number>, for import_issue_preview and import_issue_apply.', "import_issue_preview 与 import_issue_apply 使用的 Gitee/GitHub/GitLab issue URL，或 <owner>/<repo>#<number>。"),
       },
       includeComments: {
         type: 'boolean',
-        description: 'Set true to fetch issue comments too; the default false fetches only the first post.',
+        description: localizeHostText(ctx, 'Set true to fetch issue comments too; the default false fetches only the first post.', "设为 true 时同时拉取 issue 评论；默认 false 只取首帖。"),
       },
       verdict: {
         type: 'string',
         enum: ['yes', 'no', 'needs-more-info'],
-        description: 'Main Session judgement for the previewed issue: yes, no, or needs-more-info.',
+        description: localizeHostText(ctx, 'Main Session judgement for the previewed issue: yes, no, or needs-more-info.', "主控对已预览 issue 的预判：yes、no 或 needs-more-info。"),
       },
       reasoning: {
         type: 'string',
-        description: 'Why the issue is or is not a real problem, with evidence; never a restatement of the issue.',
+        description: localizeHostText(ctx, 'Why the issue is or is not a real problem, with evidence; never a restatement of the issue.', "说明该 issue 是否真是问题及依据；不得只复述 issue。"),
       },
       references: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Concrete code or document locations used for the verdict, such as src/task-tools.ts:517 or docs/DETAIL.md.',
+        description: localizeHostText(ctx, 'Concrete code or document locations used for the verdict, such as src/task-tools.ts:517 or docs/DETAIL.md.', "支撑预判的具体代码或文档位置，例如 src/task-tools.ts:517 或 docs/DETAIL.md。"),
       },
       approvalToken: {
         type: 'string',
-        description: 'Content-bound token returned by import_issue_preview; required for a yes/no import_issue_apply.',
+        description: localizeHostText(ctx, 'Content-bound token returned by import_issue_preview; required for a yes/no import_issue_apply.', "import_issue_preview 返回的内容绑定 token；yes/no 的 import_issue_apply 必填。"),
       },
       confirmed: {
         type: 'boolean',
-        description: 'Set true only after the human explicitly confirmed this verdict and write; required for yes/no.',
+        description: localizeHostText(ctx, 'Set true only after the human explicitly confirmed this verdict and write; required for yes/no.', "仅当人类显式确认该预判与写入后才设为 true；yes/no 必填。"),
       },
       repo: {
         type: 'string',
-        description: 'Repository worktree slot from WORKSPACE.md for push_issue or a short import reference; optional when the Workspace has exactly one repository.',
+        description: localizeHostText(ctx, 'Repository worktree slot from WORKSPACE.md for push_issue or a short import reference; optional when the Workspace has exactly one repository.', "push_issue 或短导入引用使用的 WORKSPACE.md 仓库 worktree 槽位；Workspace 只有一个仓库时可省略。"),
       },
       repos: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Assigned repository names from the Workspace repository table (WORKSPACE.md); required for create_worktree.',
+        description: localizeHostText(ctx, 'Assigned repository names from the Workspace repository table (WORKSPACE.md); required for create_worktree.', "来自 Workspace 仓库表（WORKSPACE.md）的已分配仓库名；create_worktree 必填。"),
       },
     },
     output: {
