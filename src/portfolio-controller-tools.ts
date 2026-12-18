@@ -9,6 +9,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { registerHostTool } from './host-i18n.js'
+import { HOST_DESCRIPTION_ZH } from './host-description-zh.js'
+import { hostLanguage } from './host-language.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import {
   PORTFOLIO_CONTROLLER_TOOL_NAME,
@@ -37,6 +39,10 @@ const PORTFOLIO_NEED_YOU_ROW_SCHEMA = {
     title: { type: 'string', required: true },
     execution: { type: 'string', required: true },
     waitsFor: { type: 'string' },
+    source: { type: 'string' },
+    kind: { type: 'string' },
+    risk: { type: 'string' },
+    approvalRequired: { type: 'boolean' },
   },
 } as const
 
@@ -55,6 +61,28 @@ const PORTFOLIO_RUN_ROW_SCHEMA = {
     review: { type: 'array', required: true, items: { type: 'string' } },
     unfinished: { type: 'array', required: true, items: { type: 'string' } },
     message: { type: 'string', required: true },
+  },
+} as const
+
+const PORTFOLIO_REPAIR_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    task: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    risk: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    phenomenon: { type: 'string', required: true },
+    evidence: { type: 'string', required: true },
+    suggestion: { type: 'string', required: true },
+    createdAt: { type: 'string', required: true },
+    requestedBy: { type: 'string', required: true },
+    settledAt: { type: 'string' },
+    settledBy: { type: 'string' },
+    resolution: { type: 'string' },
   },
 } as const
 
@@ -198,6 +226,10 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     passed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
     next: PORTFOLIO_NEXT_ITEM_SCHEMA,
     ended: { type: 'boolean' },
+    request: PORTFOLIO_REPAIR_REQUEST_SCHEMA,
+    created: { type: 'boolean' },
+    approvalRequired: { type: 'boolean' },
+    needYou: PORTFOLIO_NEED_YOU_ROW_SCHEMA,
     warnings: { type: 'array', items: { type: 'string' } },
     autoSchedule: PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA,
     workspace: { type: 'string' },
@@ -212,6 +244,25 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
   },
 } as const
 
+/** English tail documenting the repair-request action. */
+const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
+  + 'Action "requestRepair" leaves one structured repair request for the owning Workspace planning Session: '
+  + 'workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), '
+  + 'risk (routine or major), phenomenon, evidence and suggestion. It dedupes on (workspace, feature, task, kind) '
+  + 'and refreshes the existing open request instead of adding a row. A routine request only records open; a major '
+  + 'request also produces a need_you row marked as needing approval and never enters any execution queue until a '
+  + 'human explicitly approves it. The controller may create open only; accepted / rejected / stale belong to the '
+  + 'owning Workspace planning Session. It writes repair-requests.json and never edits a ticket, file or code.'
+
+/** Chinese tail documenting the repair-request action. */
+const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
+  + 'action "requestRepair" 为所属 Workspace 的规划会话留下一条结构化修复请求：'
+  + 'workspace、feature、task、kind（ticket / spec / docs / conflict / config / authorization / refactor / branch）、'
+  + 'risk（routine 或 major）、phenomenon、evidence 与 suggestion。它按 (workspace, feature, task, kind) 去重，'
+  + '同键再来会刷新现有 open 请求而不是新增条目。routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，'
+  + '且在人类明确批准前绝不进入任何执行队列。总控只能创建 open；accepted / rejected / stale 只能由所属 Workspace '
+  + '的规划会话写。它写 repair-requests.json，绝不改票、改文件或改代码。'
+
 /**
  * Register the Portfolio Controller scheduling tool.
  * @param ctx - real DSH Host context.
@@ -221,7 +272,9 @@ export function registerPortfolioControllerTools(
   ctx: Context,
   operations: PortfolioControllerOperations,
 ): void {
-  registerHostTool(ctx, defineTool({
+  const zh = hostLanguage(ctx) === 'zh'
+  const text = (english: string, chinese: string): string => (zh ? chinese : english)
+  const definition = defineTool({
     name: PORTFOLIO_CONTROLLER_TOOL_NAME,
     description: 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
       + 'The controller is not bound to any Workspace: every cross-Workspace call names the Workspace root explicitly and never resolves one from a working directory. '
@@ -246,6 +299,7 @@ export function registerPortfolioControllerTools(
           'need_you',
           'status',
           'authority_status',
+          'requestRepair',
           'delegate',
           'batch_authorize',
           'batch_status',
@@ -263,6 +317,48 @@ export function registerPortfolioControllerTools(
       feature: {
         type: 'string',
         description: 'Feature directory name under .scratch/. Required for delegate; optional filter for status.',
+      },
+      task: {
+        type: 'string',
+        description: text(
+          'Feature-qualified task id <feature>/<NN> (or <NN>) the repair request names. Required for requestRepair.',
+          '修复请求所指的带 feature 限定的 task id <feature>/<NN>（或 <NN>）。requestRepair 必填。',
+        ),
+      },
+      kind: {
+        type: 'string',
+        description: text(
+          'Repair-request kind for requestRepair: ticket, spec, docs, conflict, config, authorization, refactor or branch.',
+          'requestRepair 的修复请求类型：ticket、spec、docs、conflict、config、authorization、refactor 或 branch。',
+        ),
+      },
+      risk: {
+        type: 'string',
+        description: text(
+          'Repair-request risk for requestRepair: routine records open only; major also produces a need_you row marked as needing approval and never enters an execution queue until a human approves it.',
+          'requestRepair 的风险档：routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，且在人类批准前绝不进入执行队列。',
+        ),
+      },
+      phenomenon: {
+        type: 'string',
+        description: text(
+          'What the controller observed. Required and non-empty for requestRepair.',
+          '总控观察到的现象。requestRepair 必填且不能为空。',
+        ),
+      },
+      evidence: {
+        type: 'string',
+        description: text(
+          'Evidence the Workspace planning Session can check: paths, logs, ticket entries or commands.',
+          '所属 Workspace 规划会话可核查的证据：路径、日志、票内记录或命令。',
+        ),
+      },
+      suggestion: {
+        type: 'string',
+        description: text(
+          'Suggested repair action. It is a suggestion; the Workspace planning Session decides whether to follow it.',
+          '建议的修复动作。它只是建议；是否采纳由所属 Workspace 的规划会话决定。',
+        ),
       },
       plan: {
         type: 'array',
@@ -376,6 +472,28 @@ export function registerPortfolioControllerTools(
           openDecisions: result.openDecisions,
         }
       }
+      if (args.action === 'requestRepair') {
+        const result = await operations.requestRepair({
+          agent,
+          workspace: args.workspace ?? '',
+          feature: args.feature ?? '',
+          task: args.task ?? '',
+          kind: args.kind ?? '',
+          risk: args.risk ?? '',
+          phenomenon: args.phenomenon ?? '',
+          evidence: args.evidence ?? '',
+          suggestion: args.suggestion ?? '',
+          signal: exec.signal,
+        })
+        return {
+          action: 'requestRepair',
+          message: result.message,
+          request: result.request,
+          created: result.created,
+          approvalRequired: result.approvalRequired,
+          ...(result.needYou === undefined ? {} : { needYou: result.needYou }),
+        }
+      }
       if (args.action === 'batch_authorize') {
         const items = args.items?.map(item => ({ workspace: item.workspace, feature: item.feature }))
         const result = await operations.authorizeBatch({
@@ -480,7 +598,14 @@ export function registerPortfolioControllerTools(
       }
       throw new Error(`unsupported action ${String(args.action)}`)
     },
-  }))
+  })
+
+  registerHostTool(ctx, {
+    ...definition,
+    description: zh
+      ? `${HOST_DESCRIPTION_ZH[definition.description] ?? definition.description}${PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH}`
+      : `${definition.description}${PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN}`,
+  })
 
   guardToolFromWorkers(ctx, {
     toolName: PORTFOLIO_CONTROLLER_TOOL_NAME,

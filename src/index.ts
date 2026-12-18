@@ -81,6 +81,7 @@ import {
   registerPortfolioAuthorityCommand,
 } from './portfolio-run-authority-operations.js'
 import { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
+import { RepairRequestStore } from './repair-requests.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
 
 export { Config } from './config.js'
@@ -336,6 +337,34 @@ export type {
   BatchSessionState,
   CreateBatchInput,
 } from './batch-authorization.js'
+export {
+  REPAIR_REQUEST_KINDS,
+  REPAIR_REQUEST_RISKS,
+  REPAIR_REQUEST_SETTLED_STATUSES,
+  REPAIR_REQUEST_STATUSES,
+  RepairRequestError,
+  RepairRequestStore,
+  normalizeRepairRequestKind,
+  normalizeRepairRequestRisk,
+  openMajorRepairRequests,
+  repairRequestKey,
+  repairRequestStatePath,
+  requestRepair,
+  settleRepairRequest,
+} from './repair-requests.js'
+export type {
+  CreateRepairRequestInput,
+  CreateRepairRequestResult,
+  RepairRequest,
+  RepairRequestActor,
+  RepairRequestErrorCode,
+  RepairRequestKind,
+  RepairRequestRisk,
+  RepairRequestSettledStatus,
+  RepairRequestState,
+  RepairRequestStatus,
+  SettleRepairRequestInput,
+} from './repair-requests.js'
 export {
   PORTFOLIO_AUTHORITY_ACTIONS,
   PORTFOLIO_AUTHORITY_COMMAND_NAME,
@@ -737,6 +766,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runAuthorityStore = new PortfolioRunAuthorityStore()
   const portfolioControllerStore = new PortfolioControllerStore()
+  const repairRequestStore = new RepairRequestStore()
   // Once the authority is active, the Host sweeps the authorized scope while the
   // controller is idle and wakes it with the exact ready pairs. The authority,
   // run records and grants stay the only durable scheduling state, so a Host
@@ -769,6 +799,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     authorities: runAuthorityStore,
     runStore,
     reviews: finalReviewStore,
+    repairRequests: repairRequestStore,
     autoSchedule: () => portfolioAutoScheduler.snapshot(),
   })
   registerPortfolioControllerTools(ctx, portfolioControllerOperations)

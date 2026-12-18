@@ -52,6 +52,13 @@ import type {
   BatchRecord,
 } from './batch-authorization.js'
 import {
+  RepairRequestStore,
+  openMajorRepairRequests,
+  repairRequestStatePath,
+  requestRepair as recordRepairRequest,
+} from './repair-requests.js'
+import type { RepairRequest } from './repair-requests.js'
+import {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
   describePortfolioRunAuthorityScope,
@@ -96,6 +103,7 @@ export const PORTFOLIO_CONTROLLER_ACTIONS = [
   'need_you',
   'status',
   'authority_status',
+  'requestRepair',
   'delegate',
   'batch_authorize',
   'batch_status',
@@ -120,6 +128,7 @@ export function portfolioControllerPrompt(): string {
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
     '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
+    '- action "requestRepair": leave one structured repair request for a Workspace planning Session instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace planning Session may settle accepted / rejected / stale.',
     '- action "batch_authorize": after the human explicitly invokes /workspace-batch in this Session, authorize the (workspace, feature) pairs they listed (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
@@ -183,8 +192,8 @@ export function portfolioControllerToolDenial(
   if (!(PORTFOLIO_CONTROLLER_ACTIONS as readonly string[]).includes(action)) {
     return {
       reason: `Portfolio Controller Sessions may only call superagent_portfolio actions `
-        + '"workspaces", "need_you", "status", "authority_status", "delegate", "batch_authorize", '
-        + '"batch_status", "batch_open", "batch_revoke" and "batch_advance"; action '
+        + '"workspaces", "need_you", "status", "authority_status", "requestRepair", "delegate", '
+        + '"batch_authorize", "batch_status", "batch_open", "batch_revoke" and "batch_advance"; action '
         + `${JSON.stringify(action)} is not allowed. The controller schedules only and never defines tickets, `
         + 'acceptance criteria, Context authority or permission boundaries.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN' },
@@ -406,6 +415,9 @@ const batchStore = new BatchStore()
 /** Process-wide store for the one human-granted controller run authority. */
 const runAuthorityStore = new PortfolioRunAuthorityStore()
 
+/** Process-wide store for the durable repair-request ledger. */
+const repairRequestStore = new RepairRequestStore()
+
 /**
  * The exact-Session-id membership of the one Portfolio Controller. Membership
  * is durable (the record in plugin data), not a live-orchestrator style scope:
@@ -520,7 +532,7 @@ export interface PortfolioControllerWorkspaceRow {
   registered: boolean
 }
 
-/** One person-stage ticket row the controller aggregates across Workspaces. */
+/** One person-stage ticket or open major repair request the controller surfaces. */
 export interface PortfolioControllerNeedYouRow {
   workspace: string
   feature: string
@@ -528,6 +540,14 @@ export interface PortfolioControllerNeedYouRow {
   title: string
   execution: string
   waitsFor?: string
+  /** 'repair-request' only for a derived major-request approval row. */
+  source?: 'repair-request'
+  /** Repair-request kind, when this row is a repair request. */
+  kind?: string
+  /** Repair-request risk, when this row is a repair request. */
+  risk?: string
+  /** True when the row cannot proceed before a human approves it. */
+  approvalRequired?: boolean
 }
 
 /** One run-status row the controller reads across Workspaces. */
@@ -565,6 +585,19 @@ export interface PortfolioControllerWorkspacesResult {
 export interface PortfolioControllerNeedYouResult {
   tasks: PortfolioControllerNeedYouRow[]
   warnings: string[]
+  message: string
+}
+
+/** Result of leaving one structured repair request. */
+export interface PortfolioControllerRequestRepairResult {
+  /** The created or refreshed durable request. */
+  request: RepairRequest
+  /** True when a new row was added; false when the open row was refreshed. */
+  created: boolean
+  /** True when the request is major and still needs human approval. */
+  approvalRequired: boolean
+  /** The need_you row a major request produces; absent for routine. */
+  needYou?: PortfolioControllerNeedYouRow
   message: string
 }
 
@@ -662,6 +695,23 @@ export interface PortfolioControllerOperations {
     feature?: string
     signal?: AbortSignal
   }): Promise<PortfolioControllerStatusResult>
+  /**
+   * Leave one structured repair request for the owning Workspace planning
+   * Session. Only the controller may create open; a major request also derives
+   * a need_you row marked as needing approval and never enters a queue.
+   */
+  requestRepair(input: {
+    agent: Agent
+    workspace: string
+    feature: string
+    task: string
+    kind: string
+    risk: string
+    phenomenon: string
+    evidence?: string
+    suggestion?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerRequestRepairResult>
   /** Read the durable run authority this controller starts runs from (read-only). */
   authorityStatus(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerAuthorityResult>
   /**
@@ -840,6 +890,26 @@ function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspace
 }
 
 /**
+ * Project one open major repair request into the existing need_you shape. The
+ * row is derived, never a ticket: it carries `needs-approval` so no scheduler
+ * or planning Session can mistake it for executable work.
+ */
+function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNeedYouRow {
+  return {
+    workspace: request.workspace,
+    feature: request.feature,
+    id: request.id,
+    title: request.phenomenon,
+    execution: 'needs-approval',
+    waitsFor: 'human approval',
+    source: 'repair-request',
+    kind: request.kind,
+    risk: request.risk,
+    approvalRequired: true,
+  }
+}
+
+/**
  * Create the Portfolio Controller Host operations.
  * @param ctx - real Host context with the Session controller service.
  * @param deps - shared Workspace, Task and run operations.
@@ -857,6 +927,8 @@ export function createPortfolioControllerOperations(
     runStore?: WorkspaceRunStore
     /** Plugin-owned overall review state read to confirm a review pass. */
     reviews?: FinalReviewStore
+    /** Durable repair-request ledger shared by requestRepair and need_you. */
+    repairRequests?: RepairRequestStore
     /** Read the Host auto-scheduler's readable wake state for status surfaces. */
     autoSchedule?: () => PortfolioAutoScheduleState | undefined
   },
@@ -865,6 +937,7 @@ export function createPortfolioControllerOperations(
   const store = deps.store ?? controllerStore
   const batches = deps.batches ?? batchStore
   const authorities = deps.authorities ?? runAuthorityStore
+  const repairRequests = deps.repairRequests ?? repairRequestStore
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
 
@@ -1472,13 +1545,123 @@ export function createPortfolioControllerOperations(
           warnings.push(`${target.root}: ${errorText(error)}`)
         }
       }
+      // need_you is derived, not a stored event: an open major repair request
+      // adds its approval row on every read and disappears once settled.
+      const ticketRows = rows.length
+      let repairRows = 0
+      try {
+        const ledger = await repairRequests.read()
+        for (const target of listing) {
+          input.signal?.throwIfAborted()
+          for (const request of openMajorRepairRequests(ledger, target.root)) {
+            rows.push(repairRequestNeedYouRow(request))
+            repairRows += 1
+          }
+        }
+      } catch (error) {
+        warnings.push(`${repairRequestStatePath()}: ${errorText(error)}`)
+      }
+      const base = ticketRows === 0
+        ? `No person-stage ticket across ${listing.length} Workspace(s).`
+        : `${ticketRows} person-stage ticket(s) across ${listing.length} Workspace(s): `
+          + rows.slice(0, ticketRows).map(row => `${row.workspace} ${row.id}`).join(', ') + '.'
       return {
         tasks: rows,
         warnings,
-        message: rows.length === 0
-          ? `No person-stage ticket across ${listing.length} Workspace(s).`
-          : `${rows.length} person-stage ticket(s) across ${listing.length} Workspace(s): `
-            + rows.map(row => `${row.workspace} ${row.id}`).join(', ') + '.',
+        message: repairRows === 0
+          ? base
+          : `${base} ${repairRows} open major repair request(s) need human approval and are not in any execution queue.`,
+      }
+    },
+
+    async requestRepair(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const requestedRoot = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (requestedRoot === '') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'requestRepair requires an explicit Workspace root; the Portfolio Controller has no cwd binding.',
+        )
+      }
+      const listing = await targets(requestedRoot)
+      const workspaceRoot = listing[0]?.root
+      if (workspaceRoot === undefined) {
+        throw new WorkspaceOperationError(
+          'workspace-not-found',
+          `workspace-not-found: ${requestedRoot} is not a Superagent Workspace known to this plugin.`,
+        )
+      }
+      let feature: string
+      try {
+        feature = normalizeTaskFeature(input.feature)
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `requestRepair requires a valid feature directory name under .scratch/: ${errorText(error)}`,
+        )
+      }
+      let featureInfo: Awaited<ReturnType<typeof stat>>
+      try {
+        featureInfo = await stat(join(workspaceRoot, '.scratch', feature))
+      } catch (error) {
+        if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+          throw new WorkspaceOperationError(
+            'invalid-request',
+            `Unknown feature ${JSON.stringify(feature)} in ${workspaceRoot}: there is no .scratch/${feature} directory. `
+              + 'A repair request names an existing feature; it never invents one.',
+          )
+        }
+        throw error
+      }
+      if (!featureInfo.isDirectory()) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Unknown feature ${JSON.stringify(feature)} in ${workspaceRoot}: .scratch/${feature} is not a directory.`,
+        )
+      }
+      const task = typeof input.task === 'string' ? input.task.trim() : ''
+      if (task === '') {
+        throw new WorkspaceOperationError('invalid-request', 'requestRepair requires a non-empty task.')
+      }
+      const phenomenon = typeof input.phenomenon === 'string' ? input.phenomenon.trim() : ''
+      if (phenomenon === '') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'requestRepair requires a non-empty phenomenon: describe what you observed.',
+        )
+      }
+      const outcome = await repairRequests.run(async (state) => recordRepairRequest(state, {
+        workspace: workspaceRoot,
+        feature,
+        task,
+        kind: input.kind,
+        risk: input.risk,
+        phenomenon,
+        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        ...(input.suggestion === undefined ? {} : { suggestion: input.suggestion }),
+        actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
+      }))
+      const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'
+      const needYou = approvalRequired ? repairRequestNeedYouRow(outcome.request) : undefined
+      const action = outcome.created ? 'Recorded' : 'Updated the open'
+      const lines = [
+        `${action} repair request ${outcome.request.id} for ${workspaceRoot} ${feature} ${task} `
+          + `(${outcome.request.kind}, ${outcome.request.risk}, ${outcome.request.status}).`,
+        'It is a suggestion for the owning Workspace planning Session, never an execution instruction.',
+      ]
+      if (approvalRequired) {
+        lines.push(
+          'This is a major request: it also appears as a need_you row marked needs-approval and stays out of '
+            + 'every execution queue until a human explicitly approves it.',
+        )
+      }
+      return {
+        request: outcome.request,
+        created: outcome.created,
+        approvalRequired,
+        ...(needYou === undefined ? {} : { needYou }),
+        message: lines.join(' '),
       }
     },
 
