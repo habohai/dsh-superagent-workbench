@@ -44,6 +44,8 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.match(prompt, /SUPERAGENT_AUTO_SCHEDULE/u)
   assert.match(prompt, /without waiting for a per-run \/workspace-implement-spec/u)
   assert.match(prompt, /SUPERAGENT_REPORT <state>/u)
+  assert.match(prompt, /Host message/u)
+  assert.equal(prompt.includes('send_message'), false, 'the controller prompt no longer names a messaging tool')
   assert.match(prompt, /- "completed":/u)
   assert.match(prompt, /- "need-human":/u)
   assert.match(prompt, /- "failed":/u)

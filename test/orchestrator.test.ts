@@ -3,10 +3,13 @@ import { test } from 'node:test'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_TOOL_ALLOWLIST,
+  assistantOutputText,
   orchestratorPrompt,
   orchestratorScopes,
   orchestratorSessionName,
   orchestratorToolDenial,
+  parseOrchestratorReport,
+  renderOrchestratorReport,
   sameTaskPlan,
 } from '../src/orchestrator.js'
 import { orchestratorFailureNeedYouRow } from '../src/task-stage.js'
@@ -80,17 +83,63 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
   assert.match(prompt, /superagent_review/u)
   assert.match(prompt, /findingTasks/u)
   assert.match(prompt, /close_issues/u)
-  assert.match(prompt, /send_message/u)
+  assert.equal(prompt.includes('send_message'), false, 'the prompt never names a messaging tool')
   assert.match(prompt, /SUPERAGENT_REPORT completed/u)
   assert.match(prompt, /SUPERAGENT_REPORT need-human/u)
   assert.match(prompt, /SUPERAGENT_REPORT failed/u)
-  assert.match(prompt, /"lead"/u)
+  assert.match(prompt, /final answer/u)
+  assert.match(prompt, /Host parses this line/u)
+  assert.equal(prompt.includes('"lead"'), false, 'the prompt never hard-codes a recipient')
+})
+
+test('the orchestrator report parser reads the three states and keeps the free-form detail', () => {
+  const completed = parseOrchestratorReport(
+    'SUPERAGENT_REPORT completed\nworkspace: /ws\nfeature: demo\ngrant: grant-1\nThe review passed.',
+  )
+  assert.equal(completed?.state, 'completed')
+  assert.match(completed?.detail ?? '', /workspace: \/ws/u)
+  assert.match(completed?.detail ?? '', /The review passed\./u)
+  assert.equal(completed?.text, 'SUPERAGENT_REPORT completed\nworkspace: /ws\nfeature: demo\ngrant: grant-1\nThe review passed.')
+
+  assert.equal(parseOrchestratorReport('SUPERAGENT_REPORT need-human')?.state, 'need-human')
+  assert.equal(parseOrchestratorReport('SUPERAGENT_REPORT failed')?.state, 'failed')
+  // A marker line after a short preamble is still a valid report.
+  const late = parseOrchestratorReport('Finished the loop.\r\n**SUPERAGENT_REPORT completed**\r\nreview.md')
+  assert.equal(late?.state, 'completed')
+  assert.match(late?.detail ?? '', /review\.md/u)
+
+  assert.equal(parseOrchestratorReport('all done, I think'), undefined)
+  assert.equal(parseOrchestratorReport('SUPERAGENT_REPORT maybe later'), undefined)
+  assert.equal(parseOrchestratorReport('SUPERAGENT_REPORTcompleted'), undefined)
+  assert.equal(parseOrchestratorReport(''), undefined)
+})
+
+test('the Host renders the parsed report with authoritative facts and reads terminal output text', () => {
+  const parsed = parseOrchestratorReport('SUPERAGENT_REPORT need-human — waiting for the header colour')
+  assert.ok(parsed)
+  const text = renderOrchestratorReport(parsed, {
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+  })
+  assert.match(text, /^SUPERAGENT_REPORT need-human\nworkspace: \/ws\nfeature: demo\ngrant: grant-1\n/u)
+  assert.match(text, /waiting for the header colour/u)
+
+  assert.equal(
+    assistantOutputText([
+      { type: 'text', text: 'SUPERAGENT_REPORT ' },
+      { type: 'tool-call', id: 'x', name: 'y', arguments: '{}' } as never,
+      { type: 'text', text: 'completed' },
+    ]),
+    'SUPERAGENT_REPORT completed',
+  )
+  assert.equal(assistantOutputText(undefined), '')
 })
 
 test('the orchestrator tool whitelist is read-only tools plus the scheduling and review families', () => {
   assert.deepEqual(
     [...ORCHESTRATOR_TOOL_ALLOWLIST].sort(),
-    ['glob', 'grep', 'read', 'send_message', 'superagent_review', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
+    ['glob', 'grep', 'read', 'superagent_review', 'superagent_run', 'superagent_task', 'superagent_task_packet', 'superagent_worker'].sort(),
   )
   assert.equal(ORCHESTRATOR_MIN_SUBAGENT_DEPTH, 2)
 })
@@ -117,7 +166,11 @@ test('a registered orchestrator may use scheduling authority but no definition a
       undefined,
     )
     assert.equal(orchestratorToolDenial(sessionId, 'superagent_review', { action: 'auxiliary', feature: 'demo' }), undefined)
-    assert.equal(orchestratorToolDenial(sessionId, 'send_message', { agent: 'lead', message: 'SUPERAGENT_REPORT completed' }), undefined)
+    assert.equal(
+      orchestratorToolDenial(sessionId, 'send_message', { agent: 'lead', message: 'SUPERAGENT_REPORT completed' })?.info?.code,
+      'ORCHESTRATOR_TOOL_NOT_ALLOWED',
+      'the report path never depends on a messaging tool being granted',
+    )
 
     assert.equal(orchestratorToolDenial(sessionId, 'write', {} )?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
     assert.equal(orchestratorToolDenial(sessionId, 'run_code', {})?.info?.code, 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
@@ -231,4 +284,19 @@ test('the derived orchestrator-failure need-you row asks a person to re-authoriz
   assert.match(row.title, /Re-authorize or retry/u)
   assert.match(row.title, /model-error/u)
   assert.match(row.message, /the model stopped with reason error/u)
+})
+
+test('a missing orchestrator report gets its own derived need-you row with the closing text', () => {
+  const row = orchestratorFailureNeedYouRow({
+    feature: 'demo',
+    kind: 'report-missing',
+    message: 'orchestrator-report-missing: the orchestrator said it was done.',
+  })
+  assert.equal(row.id, 'orchestrator-report-missing:demo')
+  assert.equal(row.feature, 'demo')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.match(row.title, /Orchestrator report missing for feature demo/u)
+  assert.match(row.title, /orchestrator-report-missing/u)
+  assert.match(row.title, /the orchestrator said it was done/u)
+  assert.match(row.title, /Re-authorize or retry/u)
 })

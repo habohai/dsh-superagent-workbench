@@ -135,7 +135,7 @@ export function portfolioControllerPrompt(): string {
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
     '',
-    'Run Orchestrators report to you with the same-tree send_message tool, which wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
+    'Run Orchestrators report through their final answer; the Host parses the report and delivers it to you as a Host message that wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
     '- "completed": the feature finished and its overall review verdict is pass. Confirm with batch_status / batch_advance, report the pass to the human, then continue the batch with the next pending ready item (batch_open with its Task Packet plan). If no next item remains, report that the batch ended and stop.',
     '- "need-human": a feature waits for a person. Keep every other item running — do not stop, revoke or wait for them. Read the ticket with need_you (aggregated across Workspaces; pass workspace to narrow) and surface that need_you item to the human, naming the Workspace, feature, ticket and what it waits for.',
     '- "failed": a run stopped or failed. Report the failure and its stop reason to the human; the other items keep running.',
@@ -807,7 +807,8 @@ function batchSummary(batch: BatchRecord): string {
     + batch.items.map(item => `\n- ${item.workspace} ${item.feature}: ${item.status}`
       + `${item.grantId === undefined ? '' : ` grant ${item.grantId}`}`
       + `${item.result === undefined ? '' : ` (${item.result})`}`
-      + `${item.reviewPassedAt === undefined ? '' : ` review pass ${item.reviewPassedAt}`}`).join('')
+      + `${item.reviewPassedAt === undefined ? '' : ` review pass ${item.reviewPassedAt}`}`
+      + `${item.reportState === undefined ? '' : ` report ${item.reportState} at ${item.reportedAt ?? 'unknown'}`}`).join('')
 }
 
 function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspaceRow {

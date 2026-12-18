@@ -208,6 +208,13 @@ export interface ReportNeedsConflictInput {
  */
 export const ORCHESTRATOR_FAILURE_ROW_PREFIX = 'orchestrator-failure:'
 
+/**
+ * Id prefix of the derived `orchestrator-report-missing` row in `need-you`.
+ * The row is not a ticket: it exists only while the Host has recorded that an
+ * orchestrator finished without a valid `SUPERAGENT_REPORT` line.
+ */
+export const ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX = 'orchestrator-report-missing:'
+
 /** Input for the pure orchestrator-failure need-you row derivation. */
 export interface OrchestratorFailureNeedYouInput {
   /** Feature the orchestrator was trying to run. */
@@ -239,6 +246,17 @@ export interface OrchestratorFailureNeedYouRow {
 export function orchestratorFailureNeedYouRow(
   input: OrchestratorFailureNeedYouInput,
 ): OrchestratorFailureNeedYouRow {
+  if (input.kind === 'report-missing') {
+    const message = `Orchestrator report missing for feature ${input.feature}: ${input.message} `
+      + 'The orchestrator finished without a valid SUPERAGENT_REPORT line. Re-authorize or retry the run.'
+    return {
+      id: `${ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX}${input.feature}`,
+      feature: input.feature,
+      title: message,
+      waitsFor: 'blocked',
+      message,
+    }
+  }
   const message = `Orchestrator failed for feature ${input.feature} (${input.kind}): ${input.message} `
     + 'Re-authorize or retry the run.'
   return {
