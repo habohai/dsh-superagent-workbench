@@ -22,6 +22,7 @@ import {
   WORKSPACE_TO_SPEC_SKILL_NAME,
   WORKSPACE_TO_TICKETS_SKILL_NAME,
 } from './skills.js'
+import { WORKSPACE_REPAIR_SKILL_NAME } from './repair-command.js'
 import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
 import {
   ORCHESTRATOR_TOOL_ALLOWLIST,
@@ -44,6 +45,7 @@ export const PLUGIN_SKILL_IDS = [
   WORKSPACE_TO_TICKETS_SKILL_NAME,
   WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
+  WORKSPACE_REPAIR_SKILL_NAME,
 ] as const
 
 /**

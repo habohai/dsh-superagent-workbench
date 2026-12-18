@@ -85,6 +85,10 @@ import { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
 import { RepairRequestStore } from './repair-requests.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
 import { createPlanningWakeup, withPlanningWakeupScanBinding } from './planning-wakeup.js'
+import {
+  registerWorkspaceRepairSkill,
+  registerWorkspaceRepairTools,
+} from './repair-command.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -367,6 +371,28 @@ export type {
   RepairRequestStatus,
   SettleRepairRequestInput,
 } from './repair-requests.js'
+export {
+  REPAIR_REPORT_OPEN_HEADING,
+  REPAIR_REPORT_PENDING_HEADING,
+  REPAIR_REPORT_SETTLED_HEADING,
+  WORKSPACE_REPAIR_SKILL_NAME,
+  WORKSPACE_REPAIR_TOOL_NAME,
+  buildRepairReport,
+  readRepairReport,
+  registerWorkspaceRepairSkill,
+  registerWorkspaceRepairTools,
+  renderRepairReport,
+} from './repair-command.js'
+export type {
+  BuildRepairReportInput,
+  ReadRepairReportInput,
+  RepairReport,
+  RepairReportDeps,
+  RepairReportOpenRequest,
+  RepairReportPendingInput,
+  RepairReportPendingRow,
+  RepairReportSettledExample,
+} from './repair-command.js'
 export {
   PORTFOLIO_AUTHORITY_ACTIONS,
   PORTFOLIO_AUTHORITY_COMMAND_NAME,
@@ -688,6 +714,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   const taskOperations = createTaskOperations(ctx, operations, planningWakeup)
   taskOperationsRef.current = taskOperations
+  // The read-only repair report is the planning Session's own read path: a
+  // human asking in prose reads the same ledger and pending list as the
+  // human-only /workspace-repair command, through one shared function.
+  registerWorkspaceRepairTools(ctx, { tasks: taskOperations, repairRequests: repairRequestStore })
   // One-shot inventory on boot: rebuild the in-process snapshot and re-deliver
   // whatever the Host could not deliver while it was down. No periodic tick.
   ctx.effect(() => {
@@ -706,6 +736,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   registerWorkspaceImplementSpecSkill(ctx)
   registerWorkspaceReportBugSkill(ctx)
   registerWorkspaceBatchSkill(ctx)
+  registerWorkspaceRepairSkill(ctx)
   const git = createGitRunner(effective.git)
   registerContextTools(ctx, contextOperations)
   const briefOperations = createContextBriefOperations(ctx, operations)
