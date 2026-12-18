@@ -51,7 +51,7 @@
 
 ### 整体 review 与收尾
 
-`superagent_review` 只在所有 Task 都 `done` 且已集成后允许记录，且每个完成的 Task 集只做一次：
+`superagent_review` 只在所有 Task 都 `done` 且已集成后允许记录，且每个完成的 Task 集只做一次。「已集成」的判据是票内存在 `done` + `reference: integration:<task>` 的执行条目：集成+验证一次通过时由集成写入；集成成功但验证失败、之后验证重跑通过时，由重跑在 `verification:<task>` 条目之后补写同样格式的一条，重复重跑不会重复追加。
 
 - 该 feature 的 run 编排者或主控自己做 review，或调用 `auxiliary` 通过官方 subagent runtime 派只读辅助审阅者（无 Task 票、不是 Worker，只允许只读工具与 `structured_output`）。编排者可调用 `status` / `record`（可写 findings 文本）/ `auxiliary`，但 `record` 带 `findingTasks` 被拒、`close_issues` 被拒。主控不再被要求做这个 feature 的整体 review，但仍保留定义与 Context 权威。
 - 评审按工作区约定落盘：PR 前 `.scratch/<feature>/reviews/<agent>.md`，有 PR 时 `docs/pr/<n>/review-<agent>.md`，并在最后完成的 Task 的 `## Executions` 中追加 `review:` 引用。

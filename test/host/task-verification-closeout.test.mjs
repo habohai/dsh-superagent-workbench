@@ -7,6 +7,7 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
 import {
   deferred,
+  executionEntries,
   runPlan,
   scriptedMain,
   scriptedWorker,
@@ -231,6 +232,12 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   assert.match(secondTicket, /^\*\*Execution:\*\* blocked$/m)
   assert.match(secondTicket, /Post-integration verification failed/)
   assert.equal((await verificationRuns(workspace)).length, 1)
+  const beforeRetry = executionEntries(secondTicket)
+  assert.equal(beforeRetry.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/02').length, 1,
+  'the closeout integration already recorded the integration evidence before verification failed')
+  assert.equal(beforeRetry.at(-1).status, 'blocked')
+  assert.equal(beforeRetry.at(-1).reference, 'verification:demo/02')
 
   await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'pass' }), 'utf8')
   await followupUser(agent, '/workspace-run')
@@ -244,7 +251,15 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   assert.equal(second.isError, false, second.text)
   assert.equal(second.result.value.status, 'completed')
   assert.equal(workerStarts.length, 2, 'the verification-only re-run dispatched no Worker again')
-  assert.match(await readFile(secondTicketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+  const retriedTicket = await readFile(secondTicketPath, 'utf8')
+  assert.match(retriedTicket, /^\*\*Execution:\*\* done$/m)
+  const afterRetry = executionEntries(retriedTicket)
+  assert.deepEqual(afterRetry.slice(0, beforeRetry.length), beforeRetry,
+    'the earlier integration and blocked verification entries stay untouched and in order')
+  assert.equal(afterRetry.length, 4)
+  assert.equal(afterRetry.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/02').length, 1,
+  're-running verification does not accumulate a duplicate integration evidence entry')
   assert.equal((await verificationRuns(workspace)).length, 2,
     'the only command run by the next authorization was the verification re-run')
 })

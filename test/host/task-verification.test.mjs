@@ -6,6 +6,7 @@ import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import {
+  executionEntries,
   runPlan,
   scriptedMain,
   scriptedWorker,
@@ -226,6 +227,12 @@ test('runs the configured verification after each integration and continues the 
 
   const first = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
   assert.match(first, /Post-integration verification passed/)
+  const firstEntries = executionEntries(first)
+  assert.equal(firstEntries.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/01').length, 1,
+  'the one-shot integration path writes exactly one integration evidence entry')
+  assert.equal(firstEntries.filter(entry => entry.reference?.startsWith('verification:')).length, 0,
+    'the one-shot path folds verification evidence into the integration entry, not a separate verification entry')
   assert.match(first, /command "/)
   assert.match(first, /duration \d+ms/)
   assert.equal(runGit(['status', '--porcelain'], join(workspace, 'repo-a')).trim(), '')
@@ -464,6 +471,12 @@ test('after the next authorization verification re-runs without re-dispatching t
   assert.equal(first.result.value.stopReason, 'verification-failed')
   assert.equal(workerStarts.length, 1)
   const mergeHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const beforeRetry = executionEntries(await readFile(ticketPath, 'utf8'))
+  assert.equal(beforeRetry.length, 2)
+  assert.equal(beforeRetry[0].status, 'done')
+  assert.match(beforeRetry[0].reference ?? '', /^worker-session:/)
+  assert.equal(beforeRetry[1].status, 'blocked')
+  assert.equal(beforeRetry[1].reference, 'verification:demo/01')
 
   // The human authorizes the next run explicitly; the verification now passes.
   await setVerifyControl(workspace, { default: 'pass' })
@@ -480,6 +493,19 @@ test('after the next authorization verification re-runs without re-dispatching t
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
   assert.match(ticket, /Post-integration verification passed/)
+  const afterRetry = executionEntries(ticket)
+  assert.equal(afterRetry.length, 4,
+    'the passing re-run appends the verification entry and then the integration evidence entry')
+  assert.deepEqual(afterRetry.slice(0, beforeRetry.length), beforeRetry,
+    'the worker-session entry and every verification entry stay untouched and in order')
+  assert.equal(afterRetry[2].status, 'done')
+  assert.equal(afterRetry[2].reference, 'verification:demo/01')
+  assert.equal(afterRetry[3].status, 'done')
+  assert.equal(afterRetry[3].reference, 'integration:demo/01')
+  assert.match(afterRetry[3].summary, /merge happened earlier/)
+  assert.match(afterRetry[3].summary, /verification re-run passed/)
+  assert.equal(afterRetry.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/01').length, 1)
   assert.equal(branchExists(requirement, 'task/demo/01-build-widget'), false,
     'the preserved task branch is cleaned up after the passed re-run')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
@@ -514,5 +540,9 @@ test('superagent_task integrate re-runs only verification for a verification-blo
   assert.equal(retried.result.value.integration.execution, 'done')
   assert.equal(retried.result.value.integration.verification.outcome, 'passed')
   assert.equal(workerStarts.length, 1, 'the integration tool path also re-runs verification without a Worker')
-  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.equal(executionEntries(ticket).filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/01').length, 1,
+  'the superagent_task integrate retry path records the same integration evidence')
 })

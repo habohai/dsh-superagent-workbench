@@ -94,6 +94,37 @@ export function ticketBody(number, title, blockedBy = 'None (can start immediate
 `
 }
 
+/**
+ * Parse the append-only `## Executions` entries of a ticket markdown file.
+ * Fields other than Status/Worker/Summary/Reference stay in `fields` so a test
+ * can compare an entry before and after a later append byte-for-byte.
+ */
+export function executionEntries(ticket) {
+  const lines = ticket.split('\n')
+  const start = lines.findIndex(line => /^## Executions\s*$/u.test(line))
+  if (start === -1) return []
+  const entries = []
+  let current
+  for (const line of lines.slice(start + 1)) {
+    if (/^## /u.test(line)) break
+    const heading = /^### Execution (\d+)\s*$/u.exec(line)
+    if (heading !== null) {
+      current = { execution: Number(heading[1]), status: '', worker: '', fields: {} }
+      entries.push(current)
+      continue
+    }
+    const field = /^- \*\*([A-Za-z]+):\*\*\s*(.*)$/u.exec(line)
+    if (current === undefined || field === null) continue
+    const [, name, value] = field
+    current.fields[name] = value
+    if (name === 'Status') current.status = value
+    if (name === 'Worker') current.worker = value
+    if (name === 'Summary') current.summary = value
+    if (name === 'Reference') current.reference = value
+  }
+  return entries
+}
+
 export function deferred() {
   let resolve
   const promise = new Promise(grant => { resolve = grant })

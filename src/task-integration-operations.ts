@@ -265,6 +265,27 @@ export function isVerificationBlockedTask(task: TaskView): boolean {
     && isVerificationReference(latest.reference)
 }
 
+/**
+ * Whether a passing post-integration verification re-run must also append the
+ * `integration:<taskId>` done entry that a one-shot integration writes.
+ *
+ * `isIntegrated()` and the overall review gate keep accepting only that entry.
+ * A Task blocked by the verification gate has none, so the passing re-run
+ * records it after the earlier merge. A Task that already carries it (for
+ * example a closeout verification re-run of an already integrated Task) must
+ * never accumulate a duplicate.
+ */
+function needsIntegrationEvidence(
+  task: TaskView,
+  outcome: VerificationGateResult['outcome'],
+): boolean {
+  if (outcome === 'failed' || outcome === 'not-configured') return false
+  if (task.execution !== 'blocked') return false
+  return !task.executionEntries.some(entry => (
+    entry.status === 'done' && entry.reference === `integration:${task.id}`
+  ))
+}
+
 export function isWorkerReportEntry(entry: ExecutionEntry): boolean {
   if (typeof entry.reference === 'string' && entry.reference.startsWith('worker-session:')) return true
   const worker = typeof entry.worker === 'string' ? entry.worker.trim() : ''
@@ -532,6 +553,7 @@ export function createTaskIntegrationOperations(
       ...(signal === undefined ? {} : { signal }),
     })
     let updatedTask = appended.task
+    let recordExecution = appended.execution
     let cleanup: TaskIntegrationCleanupResult | undefined
     if (failed) {
       if (task.execution === 'done') {
@@ -553,6 +575,30 @@ export function createTaskIntegrationOperations(
         ...(signal === undefined ? {} : { signal }),
       })
       updatedTask = changed.task
+      if (needsIntegrationEvidence(task, gate.outcome)) {
+        // The first integration merged but its verification failed, so the
+        // one-shot done `integration:<taskId>` entry was never written. The
+        // passing re-run records that missing evidence now, after the
+        // verification entry, without touching any existing entry.
+        const evidence = await tasks.appendReport({
+          agent,
+          feature,
+          task: task.id,
+          status: 'done',
+          worker: 'none',
+          summary: `Integration for Task ${task.id} completed before this entry (the merge happened earlier); `
+            + (gate.outcome === 'skipped'
+              ? 'this entry records that the post-integration verification re-run was skipped per the ticket directive.'
+              : 'this entry records that the post-integration verification re-run passed.'),
+          reference: `integration:${task.id}`,
+          continuation: gate.outcome === 'skipped'
+            ? 'The earlier merge and the skipped verification re-run are both recorded; the Task is done.'
+            : 'The earlier merge and the passing verification re-run are both recorded; the Task is done.',
+          ...(signal === undefined ? {} : { signal }),
+        })
+        updatedTask = evidence.task
+        if (evidence.execution !== undefined) recordExecution = evidence.execution
+      }
       const stem = ticketStem(task.file, feature)
       const taskRoot = taskRootPath(root, feature, stem)
       const branchName = taskBranchName(feature, stem)
@@ -586,7 +632,7 @@ export function createTaskIntegrationOperations(
       repos: gate.repos,
       verification: gate.verification,
       unresolved: gate.unresolved,
-      ...(appended.execution === undefined ? {} : { recordExecution: appended.execution }),
+      ...(recordExecution === undefined ? {} : { recordExecution }),
       message: failed
         ? `Post-integration verification failed for Task ${task.id}: ${gate.message}. `
           + 'The Task is blocked; merged commits and the requirement worktree are preserved and nothing was rolled back.'
