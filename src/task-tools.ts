@@ -434,9 +434,9 @@ export function registerTaskTools(
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'need_you', 'readiness', 'set_execution', 'answer', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        enum: ['list', 'need_you', 'readiness', 'set_execution', 'answer', 'resolve', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
-        description: 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.',
+        description: 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. resolve records the human resolution of a blocked Task (disposition done or needs-decision, a resolution note, and an evidence reference) as an Execution entry and moves the Task to the disposition without a fake running hop. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.',
       },
       feature: {
         type: 'string',
@@ -458,6 +458,19 @@ export function registerTaskTools(
       answer: {
         type: 'string',
         description: 'Human answer recorded by the answer action; mandatory. It is appended under ## Executions and the needs-decision Task returns to pending.',
+      },
+      disposition: {
+        type: 'string',
+        enum: ['done', 'needs-decision'],
+        description: 'Target state for the resolve action: done when the person resolved the blocked Task, or needs-decision when the resolution needs a human decision next.',
+      },
+      resolution: {
+        type: 'string',
+        description: 'What the person did to resolve the blocked Task, for the resolve action; mandatory and appended as the Execution Summary.',
+      },
+      evidence: {
+        type: 'string',
+        description: 'Merge commit, verification output, or other proof of the resolution, for the resolve action; mandatory and appended as the Execution Verification evidence.',
       },
       reportStatus: {
         type: 'string',
@@ -628,6 +641,31 @@ export function registerTaskTools(
             + `${result.execution ?? result.task.executionEntries.length} and is ${result.task.execution} again `
             + '(ready for scheduling).'
             + (result.changed ? ' The answer was appended under ## Executions.' : ' The same answer was already recorded.'),
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+          ...(result.execution === undefined ? {} : { execution: result.execution }),
+        }
+      }
+      if (action === 'resolve') {
+        if (args.task === undefined) throw new Error('task is required for resolve.')
+        if (args.disposition === undefined) throw new Error('disposition is required for resolve.')
+        const result = await operations.resolve({
+          agent,
+          feature,
+          task: args.task,
+          disposition: args.disposition,
+          resolution: args.resolution ?? '',
+          evidence: args.evidence ?? '',
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Task ${result.task.id} recorded the human resolution as Execution `
+            + `${result.execution ?? result.task.executionEntries.length} and is ${result.task.execution} `
+            + '(Worker none).'
+            + (result.changed ? ' The resolution and evidence were appended under ## Executions.' : ' The same resolution was already recorded.'),
           workspace: result.workspace,
           feature: result.feature,
           task: result.task,

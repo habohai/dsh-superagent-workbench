@@ -103,6 +103,7 @@
 - Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
 - 验证分两层：Worker 只跑与本次改动相关的测试加 build/typecheck（不跑无关的全量套件），并在 Report 的 `verification` 写明实际执行的命令与结果；Host 不解析、也不重跑 Worker 的命令。集成成功后由 Host 在需求 worktree 上跑插件 Config 配置的全量验证（见「集成与清理」）。
 - Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（历史取值，保留兼容）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；`needs: review` 与 `done` Report 都不再让票进入 `need_you`；老票没有 `needs` 时按执行状态推导，不回填。
+- `blocked` 票的人工出口：人手工解冲突/合并并验证后，主会话用 `superagent_task` 的 `resolve` action 记录 `disposition`（`done` / `needs-decision`）、处置说明与证据（merge commit / 验证输出）；它追加一条 `Worker: none` 的 Execution 记录并直接把票推到目标状态，`done` 记录带 `Reference: integration:<task>` 供 `isIntegrated` 读取，不再需要伪造 Worker 或走 `running -> review -> done`。`set_execution` 仍拒绝 `blocked -> done` 并提示改用 `resolve`；`done` 票永不重开，bug 票仍须先有带回归证据的 done Worker Report。
 - `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`pending`（等依赖）、`running` 与 `review`（等 Host 自动集成的中间态）永远不是 `person`，`done` 是 `ended`。`need_you` 只列 `blocked` / `failed` / `needs-decision` 与编排者失败：`review` 的票派生为 `working`，`done` Report 或 `needs: review` 不再让票成为「等人验收」行。run 因其他原因停下时，仍处 `review` 的票转 `blocked` 后进入 `need_you`，由人决定继续还是结束。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
 
 ### 集成与清理

@@ -1001,4 +1001,54 @@ export function appendExecutionAnswer(
   }, values.time, { reuseIdentical: false })
 }
 
+/** Target states a human resolution of a blocked Task may record. */
+export const RESOLUTION_DISPOSITIONS = ['done', 'needs-decision'] as const
+
+/** One human-resolution disposition for a blocked Task. */
+export type ResolutionDisposition = (typeof RESOLUTION_DISPOSITIONS)[number]
+
+/**
+ * Append the human resolution of a `blocked` Task to `## Executions`.
+ *
+ * The entry names no Worker (`Worker: none`), records what the person did as
+ * `Summary`, and records the merge commit / verification output as
+ * `Verification` evidence. A `done` disposition also carries the
+ * `reference: integration:<taskId>` marker that the integration-completeness
+ * gates (`isIntegrated`) read, so a hand-merged and hand-verified Task counts
+ * as integrated without fabricating a Worker or an integration run. A
+ * resolution is a human event and is always appended, never deduplicated, so
+ * two resolution rounds with the same wording both stay in history. Every
+ * earlier entry stays untouched; the caller moves the execution field to the
+ * disposition.
+ * @param content - current ticket markdown.
+ * @param values - disposition, resolution note, evidence, task id, and timestamp.
+ * @returns updated content, the new or existing entry, and the Reports summary.
+ */
+export function appendExecutionResolution(
+  content: string,
+  values: {
+    disposition: ResolutionDisposition
+    resolution: string
+    evidence: string
+    taskId: string
+    time: string
+  },
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
+  const resolution = singleLine(values.resolution)
+  if (resolution === undefined) {
+    throw new TypeError('A human resolution must be non-empty to resolve a blocked Task.')
+  }
+  const evidence = singleLine(values.evidence)
+  if (evidence === undefined) {
+    throw new TypeError('A human resolution must record non-empty evidence to resolve a blocked Task.')
+  }
+  return appendExecutionEntry(content, {
+    status: values.disposition,
+    worker: 'none',
+    summary: resolution,
+    ...(values.disposition === 'done' ? { reference: `integration:${values.taskId}` } : {}),
+    verification: [evidence],
+  }, values.time, { reuseIdentical: false })
+}
+
 export { normalizeNumberKey }

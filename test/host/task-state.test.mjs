@@ -8,6 +8,7 @@ import { callTool, snapshotDirectory } from './helpers/workspace-fixture.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
+const REVIEW_TOOL = 'superagent_review'
 
 let host
 let ctx
@@ -1063,4 +1064,328 @@ test('answer refuses every state except needs-decision and never reopens a done 
   const missingAnswer = await callTask(agent, { action: 'answer', feature: 'demo', task: 'demo/01' })
   assert.equal(missingAnswer.isError, true)
   assert.match(missingAnswer.text, /answer is required/)
+})
+
+
+const blockedResolutionTicket = `# 01: Manually resolved task
+
+**What to build:** Finish the widget after a person resolved the integration conflict.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** blocked
+**Worker:** none
+**Reports:** 1:done; 2:blocked
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** worker-7
+- **Summary:** Implemented the widget.
+- **Verification:**
+  - pnpm typecheck: pass
+
+### Execution 2
+
+- **Status:** blocked
+- **Worker:** none
+- **Summary:** Integration stopped for Task demo/01: merge conflict in src/widget.ts
+- **Reference:** integration:demo/01
+- **Unresolved:**
+  - merge conflict in src/widget.ts
+`
+
+const blockedBugTicket = `# 01: Blocked bug fix
+
+**What to build:** Fix the widget crash.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Kind:** bug
+**Regression of:** 无
+**Discovery source:** task-state fixture
+
+**Execution:** blocked
+**Worker:** none
+**Reports:** none
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+test('a blocked Task resolved by a person reaches done in one resolve call with real evidence and no fake Worker', async () => {
+  const { workspace, agent } = await createBoundWorkspace('blocked-resolution')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-blocked.md', blockedResolutionTicket)
+  const before = await readFile(ticketPath, 'utf8')
+
+  const readinessBefore = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessBefore.isError, false, readinessBefore.text)
+  assert.deepEqual(readinessBefore.result.value.ready, [], 'a blocked ticket is not on the ready frontier')
+
+  // Repro step 3: the direct blocked -> done transition is still refused, and
+  // the refusal now names the formal human exit.
+  const direct = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'done',
+  })
+  assert.equal(direct.isError, true)
+  assert.match(direct.text, /is blocked and cannot go straight to done/)
+  assert.match(direct.text, /"resolve" action/)
+  assert.match(direct.text, /Allowed from blocked: running/)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'the refused transition changes nothing')
+
+  // A resolution without a note or without evidence must not move the ticket:
+  // done can never be reached by an empty resolution.
+  const noNote = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'done',
+    evidence: 'merge commit 0123456789abcdef',
+  })
+  assert.equal(noNote.isError, true)
+  assert.match(noNote.text, /non-empty resolution note/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'a missing resolution note writes nothing')
+
+  const noEvidence = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'done',
+    resolution: 'Person merged the conflict by hand.',
+    evidence: '   ',
+  })
+  assert.equal(noEvidence.isError, true)
+  assert.match(noEvidence.text, /non-empty evidence reference/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'missing evidence writes nothing')
+
+  const resolution = 'Person merged the conflict by hand into dev and re-ran verification.'
+  const evidence = 'merge commit 0123456789abcdef; pnpm typecheck && pnpm build: pass'
+  const resolved = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'done',
+    resolution,
+    evidence,
+  })
+  assert.equal(resolved.isError, false, resolved.text)
+  assert.equal(resolved.result.value.changed, true)
+  assert.equal(resolved.result.value.execution, 3)
+  const task = resolved.result.value.task
+  assert.equal(task.execution, 'done')
+  assert.equal(task.worker, 'none')
+  assert.equal(task.stage, 'ended')
+  assert.equal(task.ready, false)
+  assert.equal(task.reportsSummary, '1:done; 2:blocked; 3:done')
+  assert.equal(task.executionEntries.length, 3)
+  assert.deepEqual(
+    task.executionEntries.map(entry => entry.status),
+    ['done', 'blocked', 'done'],
+    'the whole history stays, and the resolution is the only new entry',
+  )
+  assert.deepEqual(
+    task.executionEntries.map(entry => entry.worker),
+    ['worker-7', 'none', 'none'],
+    'the resolution records no invented Worker',
+  )
+  assert.equal(task.executionEntries[2].summary, resolution)
+  assert.equal(task.executionEntries[2].reference, 'integration:demo/01')
+  assert.deepEqual(task.executionEntries[2].verification, [evidence])
+
+  const after = await readFile(ticketPath, 'utf8')
+  assert.match(after, /^\*\*Execution:\*\* done$/m)
+  assert.match(after, /^\*\*Worker:\*\* none$/m)
+  assert.match(after, /^\*\*Reports:\*\* 1:done; 2:blocked; 3:done$/m)
+  assert.match(after, /^### Execution 1$/m)
+  assert.match(after, /^### Execution 2$/m)
+  assert.match(after, /^### Execution 3$/m)
+  assert.match(after, /^- \*\*Status:\*\* done$/m)
+  assert.match(after, /^- \*\*Reference:\*\* integration:demo\/01$/m)
+  assert.match(after, /^- \*\*Verification:\*\*$/m)
+  assert.match(after, /^  - merge commit 0123456789abcdef; pnpm typecheck && pnpm build: pass$/m)
+  assert.ok(!after.includes('manual-integration'), 'no fabricated Worker identity is recorded')
+  assertLinesPreserved(before, after, 'resolve append', /^\*\*(Execution|Worker|Reports):\*\*/)
+
+  // The integration-completeness gate reads the recorded resolution as a real
+  // integration record: the feature is all done and integrated for review.
+  const reviewStatus = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(reviewStatus.isError, false, reviewStatus.text)
+  assert.equal(reviewStatus.result.value.allDone, true)
+  assert.equal(reviewStatus.result.value.tasks[0].integrated, true)
+
+  // done stays terminal, and re-resolving cannot append a second record.
+  const resolvedAgain = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'done',
+    resolution,
+    evidence,
+  })
+  assert.equal(resolvedAgain.isError, true)
+  assert.match(resolvedAgain.text, /is done, not blocked/)
+  assert.equal(await readFile(ticketPath, 'utf8'), after, 'done is terminal and a repeat resolve changes nothing')
+
+  const reopen = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-9',
+  })
+  assert.equal(reopen.isError, true)
+  assert.match(reopen.text, /done -> running/)
+})
+
+test('the blocked resolution can hand off to needs-decision without weakening the transition table', async () => {
+  const { workspace, agent } = await createBoundWorkspace('blocked-resolution-decision')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-blocked.md', blockedResolutionTicket)
+  const before = await readFile(ticketPath, 'utf8')
+
+  // The transition table is unchanged for every other pair: blocked may still
+  // only go to running through set_execution.
+  const directDecision = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'needs-decision',
+  })
+  assert.equal(directDecision.isError, true)
+  assert.match(directDecision.text, /is blocked and cannot go straight to needs-decision/)
+  assert.match(directDecision.text, /"resolve" action/)
+  assert.match(directDecision.text, /Allowed from blocked: running/)
+  assert.equal(await readFile(ticketPath, 'utf8'), before)
+
+  const resolution = 'The conflict needs a product decision on the new API shape.'
+  const evidence = 'verification log: pnpm typecheck fails with the proposed shape'
+  const resolved = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'needs-decision',
+    resolution,
+    evidence,
+  })
+  assert.equal(resolved.isError, false, resolved.text)
+  assert.equal(resolved.result.value.changed, true)
+  assert.equal(resolved.result.value.execution, 3)
+  const task = resolved.result.value.task
+  assert.equal(task.execution, 'needs-decision')
+  assert.equal(task.worker, 'none')
+  assert.equal(task.stage, 'person')
+  assert.equal(task.waitsFor, 'answer')
+  assert.equal(task.reportsSummary, '1:done; 2:blocked; 3:needs-decision')
+  assert.equal(task.executionEntries[2].status, 'needs-decision')
+  assert.equal(task.executionEntries[2].worker, 'none')
+  assert.equal(task.executionEntries[2].summary, resolution)
+  assert.deepEqual(task.executionEntries[2].verification, [evidence])
+  const after = await readFile(ticketPath, 'utf8')
+  assert.match(after, /^\*\*Execution:\*\* needs-decision$/m)
+  assert.match(after, /^\*\*Worker:\*\* none$/m)
+  assertLinesPreserved(before, after, 'resolve needs-decision append', /^\*\*(Execution|Worker|Reports):\*\*/)
+
+  // The existing answer exit still owns the needs-decision -> pending hop.
+  const answered = await callTask(agent, {
+    action: 'answer',
+    feature: 'demo',
+    task: 'demo/01',
+    answer: 'Keep the existing API shape and ship the small fix.',
+    reference: 'human-decision:2026-12-18',
+  })
+  assert.equal(answered.isError, false, answered.text)
+  assert.equal(answered.result.value.execution, 4)
+  assert.equal(answered.result.value.task.execution, 'pending')
+  assert.equal(answered.result.value.task.worker, 'none')
+  assert.equal(answered.result.value.task.stage, 'idle')
+  assert.equal(answered.result.value.task.executionEntries[2].status, 'needs-decision', 'the resolution entry stays in history')
+  assert.equal(answered.result.value.task.executionEntries[3].status, 'answered')
+
+  // A second blocked round with the same resolution wording is a separate
+  // human event and is appended again, never deduplicated.
+  const runningAgain = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-8',
+  })
+  assert.equal(runningAgain.isError, false, runningAgain.text)
+  const blockedAgain = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'blocked',
+  })
+  assert.equal(blockedAgain.isError, false, blockedAgain.text)
+  const resolvedAgain = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'needs-decision',
+    resolution,
+    evidence,
+  })
+  assert.equal(resolvedAgain.isError, false, resolvedAgain.text)
+  assert.equal(resolvedAgain.result.value.execution, 5)
+  assert.deepEqual(
+    resolvedAgain.result.value.task.executionEntries.map(entry => entry.status),
+    ['done', 'blocked', 'needs-decision', 'answered', 'needs-decision'],
+    'both resolution rounds stay in history',
+  )
+})
+
+test('resolve refuses non-blocked Tasks and keeps the bug regression gate', async () => {
+  const { workspace, agent } = await createBoundWorkspace('resolve-guard')
+  const pendingPath = await writeTicket(workspace, 'demo', '01-pending.md', stateTicket('01', 'Pending', 'pending'))
+  const pendingBefore = await readFile(pendingPath, 'utf8')
+  const pendingResolve = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/01',
+    disposition: 'done',
+    resolution: 'Not blocked',
+    evidence: 'none',
+  })
+  assert.equal(pendingResolve.isError, true)
+  assert.match(pendingResolve.text, /is pending, not blocked/)
+  assert.equal(await readFile(pendingPath, 'utf8'), pendingBefore, 'a pending Task is never resolved')
+
+  const failedPath = await writeTicket(workspace, 'demo', '02-failed.md', stateTicket('02', 'Failed', 'failed'))
+  const failedBefore = await readFile(failedPath, 'utf8')
+  const failedResolve = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/02',
+    disposition: 'done',
+    resolution: 'Not blocked',
+    evidence: 'none',
+  })
+  assert.equal(failedResolve.isError, true)
+  assert.match(failedResolve.text, /is failed, not blocked/, 'resolve does not widen the failed exit')
+  assert.equal(await readFile(failedPath, 'utf8'), failedBefore)
+
+  const donePath = await writeTicket(workspace, 'demo', '03-done.md', stateTicket('03', 'Done', 'done'))
+  const doneBefore = await readFile(donePath, 'utf8')
+  const doneResolve = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/03',
+    disposition: 'done',
+    resolution: 'Already done',
+    evidence: 'commit abc',
+  })
+  assert.equal(doneResolve.isError, true)
+  assert.match(doneResolve.text, /is done, not blocked/)
+  assert.equal(await readFile(donePath, 'utf8'), doneBefore, 'done is terminal and never re-resolved')
+
+  // A bug fix Task still needs a done Worker Report with regression evidence;
+  // resolve does not weaken the existing bug gate.
+  const bugPath = await writeTicket(workspace, 'demo', '04-bug.md', blockedBugTicket)
+  const bugBefore = await readFile(bugPath, 'utf8')
+  const bugResolve = await callTask(agent, {
+    action: 'resolve',
+    feature: 'demo',
+    task: 'demo/04',
+    disposition: 'done',
+    resolution: 'Person merged the bug fix by hand.',
+    evidence: 'merge commit fedcba9876543210; pnpm typecheck: pass',
+  })
+  assert.equal(bugResolve.isError, true)
+  assert.match(bugResolve.text, /regression evidence/i)
+  assert.equal(await readFile(bugPath, 'utf8'), bugBefore, 'the bug gate refuses before any ticket write')
 })
