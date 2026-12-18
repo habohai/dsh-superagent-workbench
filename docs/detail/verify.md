@@ -28,5 +28,6 @@
 - `verify.timing: closeout`：逐票集成只做合并与 done，不逐票验证；所有集成完成后、整体 review 前，run 循环按仓库各运行一次配置命令；失败则把该仓库最后集成的票从 `done` 转 `blocked` 并停止。
 - 票面显式 `**Verify:** skip — <理由>` 才跳过该票的集成后验证（理由须写在同一行；缺理由仍照跑），跳过也写入执行记录。只读 Task 不合并需求 worktree，不触发集成后验证。
 - 验证失败 blocked 后，下一次显式 `/workspace-run`（新 grant）先只重跑验证：从 Worker Session log 恢复 Task Packet，不重派 Worker、不再 merge。通过则 `blocked -> done` 并清理任务 worktree/分支；仍失败则继续 blocked 并停止。`TaskOperations.setVerificationState` 是验证闸门专用的 `blocked -> done` / `done -> blocked` 转换，不开放为模型工具动作。
+- 重跑通过时，除了写 `verification:<task>` 条目，还会在它之后追加一条 `done` + `reference: integration:<task>` 的执行条目，summary 写明 merge 在更早时候已完成、这一条记录验证重跑通过。整体评审的 `isIntegrated()` 仍只认这种 `integration:<task>` done 条目，判定语义不变；一次就集成+验证通过的路径仍只写一条 `integration:` 条目，closeout 验证重跑这类票面已有该证据的情况不会重复追加。早于此规则、已经由验证重跑放行为 `done` 但缺少该条目的历史票不会自动补齐，需人工在票内 `## Executions` 追加一条同格式的 `done` + `reference: integration:<task>` 记录（其余历史条目保持原样）。
 - 成功集成并验证后任务转 `done`，清理干净的任务工作树/分支；有未提交内容或清理失败则保留现场。
 - `blocked` / `needs-decision` / `failed` 不做自动清理；不做每题独立 code review；不 git push、不创建 PR、不合并主干。

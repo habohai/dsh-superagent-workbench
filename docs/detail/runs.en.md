@@ -50,7 +50,7 @@ Back to the [DETAIL index](../DETAIL.en.md). This file covers only `/workspace-r
 
 ### Overall review and wrap-up
 
-`superagent_review` can only be recorded after all Tasks are `done` and integrated, and it is performed only once per completed Task set:
+`superagent_review` can only be recorded after all Tasks are `done` and integrated, and it is performed only once per completed Task set. "Integrated" means the Ticket carries a `done` Execution entry with `reference: integration:<task>`: a one-shot integration writes it, and when integration succeeds but verification fails and a later verification re-run passes, that re-run appends an entry of the same shape after the `verification:<task>` entry; repeated re-runs never accumulate duplicates.
 
 - The feature's run orchestrator or the main Session performs the review itself, or calls `auxiliary` to dispatch a read-only auxiliary reviewer through the official subagent runtime (no Task ticket, not a Worker, only read-only tools and `structured_output` allowed). The orchestrator may call `status` / `record` (findings text allowed) / `auxiliary`, but `record` with `findingTasks` and `close_issues` are refused for it. The main Session is no longer required to do this feature's overall review, while it keeps definition and Context authority.
 - Reviews are written to disk according to workspace conventions: before a PR, `.scratch/<feature>/reviews/<agent>.md`; when a PR exists, `docs/pr/<n>/review-<agent>.md`; and a `review:` reference is appended to the `## Executions` of the last completed Task.
