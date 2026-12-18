@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
+import { join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
@@ -453,6 +453,66 @@ test('the global and per-run Worker caps still hold across automatically started
   assert.equal(second.maxConcurrent, 1)
   assert.equal(autoState.maxActiveWorkers, 1, 'worker.globalMaxConcurrent=1 was never bypassed')
   assert.equal(autoState.activeWorkers, 0)
+})
+
+test('selected Workspace roots are canonicalized at grant time so a trailing slash, symlink, or relative root auto-starts', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-canonical-root')
+  const aliasBase = await mkdtemp(join(host.home, 'auto-canonical-alias-'))
+  const alias = join(aliasBase, 'workspace-link')
+  await symlink(target.workspace, alias)
+
+  const variants = [
+    { label: 'trailing slash', feature: 'auto-canon-slash', root: `${target.workspace}/` },
+    { label: 'symlink', feature: 'auto-canon-symlink', root: alias },
+    { label: 'relative path', feature: 'auto-canon-relative', root: relative(process.cwd(), target.workspace) },
+  ]
+  for (const variant of variants) {
+    await seedReadyFeature(target.workspace, variant.feature)
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: variant.root, feature: variant.feature }] },
+    })
+    assert.equal(granted.ok, true, `${variant.label}: ${granted.text}`)
+    assert.deepEqual(
+      granted.value.authority.scope,
+      { kind: 'selected', items: [{ workspace: target.workspace, feature: variant.feature }] },
+      `${variant.label} is stored as the canonical Workspace root at grant time`,
+    )
+    const stored = JSON.parse(await readFile(
+      join(host.home, 'data', STATE_DIR, 'portfolio-run-authority.json'),
+      'utf8',
+    ))
+    assert.deepEqual(
+      stored.authority.scope.items,
+      [{ workspace: target.workspace, feature: variant.feature }],
+      `${variant.label} is persisted canonically`,
+    )
+    const completed = await waitForRun(
+      target.workspace,
+      variant.feature,
+      'completed',
+      `the ${variant.label} grant to auto-start and complete without workspace-not-found`,
+    )
+    assert.ok(completed.grantId)
+    assert.equal((await grantRecords(target.workspace, variant.feature)).length, 1)
+  }
+
+  // An unknown root is refused by the same command and leaves the record untouched.
+  const unknownRoot = join(aliasBase, 'not-a-workspace')
+  await mkdir(unknownRoot)
+  const before = await readFile(join(host.home, 'data', STATE_DIR, 'portfolio-run-authority.json'), 'utf8')
+  const refused = await callAuthority(target.agent, {
+    action: 'grant',
+    scope: { kind: 'selected', items: [{ workspace: unknownRoot, feature: 'auto-canon-relative' }] },
+  })
+  assert.equal(refused.ok, false, 'an unknown Workspace root is not granted')
+  assert.match(refused.text, /not a Superagent Workspace known/u)
+  assert.equal(
+    await readFile(join(host.home, 'data', STATE_DIR, 'portfolio-run-authority.json'), 'utf8'),
+    before,
+    'the refused unknown root never replaced the stored authority record',
+  )
 })
 
 test('the authority and automatic scheduling resume after a Host restart without duplicating a run', async () => {
