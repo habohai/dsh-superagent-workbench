@@ -68,3 +68,9 @@
 - Host 硬检查：委派 run 的全部 Task `done` 且集成后，没有当前 pass review 就不算完成，run 停 `waiting-review` 并由 Host 给编排者发消息催它现在做；编排者执行 `status` + `record` / `auxiliary` 后 run 才被结算。因票失败 / 阻塞中途停下时不做 review，直接 `stopped` 并把失败票的现场留在 `need_you`。
 - 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
 - `close_issues` 仅主控可在人显式授权后调用（编排者被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝）：人可勾选收尾列出的具体 issue，或明确同意整批 `closeAllCloseable`；未授权时只返回可关闭列表且不动外部状态。关闭结果/失败原因回写票内，已关闭的 issue 不重复调用。
+
+### 按域注册（`src/register/`）
+
+- `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。
+- `src/register/runs.ts` 的 `registerRuns(ctx, shared)` 创建并注册 run 域：`createFinalReviewOperations` 与 `superagent_review`、`createWorkspaceRunOperations` 与 `superagent_run`、`createRunRecoveryOperations` 与 `superagent_recover`，以及 `workspace-run` / `workspace-implement-spec` skill。它从 `shared.tasks` 取 TaskOperations / worktree / Task Packet / Worker / 集成句柄，从 `shared.workspace` 取 Workspace / context operations，并读写共享的 run / grant / lease / review store。
+- 其余域：`src/register/workspace.ts` 负责 Workspace / init / context / 只读 route / workspace 命令，`src/register/tasks.ts` 负责 Task 与 Worker、planning wakeup、Task Packet、worktree / 集成 / 外部 issue / repair，`src/register/portfolio.ts` 负责总控、run authority 与批次。`index.ts` 只 `export *` 再导出各域导出，调用方 import 路径不变；新增 run 域工具只改 `src/register/runs.ts` 与工具文件。完整分工见[任务与工作流](tasks.md)的「按域注册」。
