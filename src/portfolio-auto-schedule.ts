@@ -85,6 +85,14 @@ export const PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS = 30_000
  */
 export const PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS = 3
 
+/**
+ * Ceiling of the exponential idle re-probe backoff. Once the durable
+ * scheduling state stops changing, the expensive per-feature readiness sweep
+ * is repeated at most once per this interval instead of every timer tick, so
+ * an idle system stops re-reading every in-scope `spec.md` and `issues/`.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS = 30_000
+
 /** Why one authorized-in-scope feature is not ready to start right now. */
 export type PortfolioAutoScheduleSkipReason =
   | 'workspace-not-found'
@@ -431,6 +439,10 @@ export interface PortfolioAutoSchedulerOptions {
   wakeRetryMs?: number
   /** Maximum wake prompts per candidate signature, including the first; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS}. */
   maxWakeAttempts?: number
+  /** First idle re-probe backoff in milliseconds; defaults to {@link intervalMs}. */
+  idleBackoffMs?: number
+  /** Ceiling of the exponential idle re-probe backoff; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS}. */
+  maxIdleBackoffMs?: number
 }
 
 /** Outcome of one sweep attempt. */
@@ -501,6 +513,42 @@ function signatureOf(
   ].join('\n')
 }
 
+/**
+ * Fingerprint of the cheap durable records a tick already reads anyway. An
+ * unchanged fingerprint is what lets the scheduler skip the expensive
+ * per-feature readiness sweep while the idle backoff window is open.
+ * @param authority - current active run authority record.
+ * @param controllerSessionId - recorded Portfolio Controller Session id.
+ * @param runState - durable run records and feature leases.
+ * @param grantState - durable run grants.
+ * @returns a stable string that changes only when scheduling state changes.
+ */
+function schedulingStateStamp(
+  authority: PortfolioRunAuthorityRecord,
+  controllerSessionId: string,
+  runState: WorkspaceRunState,
+  grantState: RunGrantState,
+): string {
+  const runs = Object.entries(runState.runs)
+    .map(([key, record]) => `${key}\u0001${record.status}`)
+    .sort()
+  const grants = Object.entries(grantState.grants)
+    .map(([key, grant]) => `${key}\u0001${grant.status}\u0001${grant.expiresAt}`)
+    .sort()
+  const leases = Object.entries(runState.leases)
+    .map(([key, lease]) => `${key}\u0001${lease.id}`)
+    .sort()
+  return [
+    authority.id,
+    authority.status,
+    authority.updatedAt,
+    controllerSessionId,
+    ...runs,
+    ...grants,
+    ...leases,
+  ].join('\n')
+}
+
 /** One delivered wake prompt for one candidate signature. */
 interface PortfolioAutoScheduleWake {
   signature: string
@@ -536,12 +584,24 @@ export function createPortfolioAutoScheduler(
   const now = options.now ?? (() => Date.now())
   const wakeRetryMs = options.wakeRetryMs ?? PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS
   const maxWakeAttempts = Math.max(1, options.maxWakeAttempts ?? PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS)
+  const initialIdleBackoffMs = options.idleBackoffMs ?? intervalMs
+  const maxIdleBackoffMs = Math.max(
+    options.maxIdleBackoffMs ?? PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS,
+    initialIdleBackoffMs,
+  )
   let timer: ReturnType<typeof setInterval> | undefined
   let inFlight = false
   let wake: PortfolioAutoScheduleWake | undefined
   let failedSignature: string | undefined
   let failedAt = 0
   let lastState: PortfolioAutoScheduleState | undefined
+  /** Durable scheduling-state fingerprint recorded by the last scan. */
+  let lastScanState: string | undefined
+  /** Result of the last idle scan, replayed while the backoff suppresses a rescan. */
+  let idleResult: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'message'> | undefined
+  /** When the next filesystem sweep is allowed while the fingerprint is unchanged. */
+  let nextScanAt = 0
+  let idleBackoffMs = initialIdleBackoffMs
 
   function publish(
     status: PortfolioAutoScheduleTickStatus,
@@ -564,12 +624,37 @@ export function createPortfolioAutoScheduler(
     return { status, candidates: [...candidates], message }
   }
 
+  /** Forget every per-signature and per-fingerprint memo. */
+  function resetSchedulingState(): void {
+    wake = undefined
+    failedSignature = undefined
+    lastScanState = undefined
+    idleResult = undefined
+    nextScanAt = 0
+    idleBackoffMs = initialIdleBackoffMs
+  }
+
+  /**
+   * Remember an idle sweep and delay the next unconditional filesystem scan by
+   * the current backoff, doubling it for the following one.
+   */
+  function recordIdleScan(
+    stamp: string,
+    result: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'message'>,
+    windowMs?: number,
+  ): PortfolioAutoScheduleTickResult {
+    lastScanState = stamp
+    idleResult = result
+    nextScanAt = now() + (windowMs ?? idleBackoffMs)
+    idleBackoffMs = Math.min(idleBackoffMs * 2, maxIdleBackoffMs)
+    return result
+  }
+
   async function tick(input: { signal?: AbortSignal } = {}): Promise<PortfolioAutoScheduleTickResult> {
     input.signal?.throwIfAborted()
     const authority = (await deps.authorities.read()).authority
     if (authority === undefined || authority.status !== 'active') {
-      wake = undefined
-      failedSignature = undefined
+      resetSchedulingState()
       return publish(
         'inactive',
         [],
@@ -578,7 +663,7 @@ export function createPortfolioAutoScheduler(
     }
     const controller = (await deps.controller.read()).controller
     if (controller === undefined) {
-      wake = undefined
+      resetSchedulingState()
       return publish(
         'no-controller',
         [],
@@ -599,13 +684,27 @@ export function createPortfolioAutoScheduler(
     // A cold controller is still a valid scanner: the explicit-root Workspace
     // binding only needs its Session id, and the queued prompt resumes it.
     const agent = live ?? ({ id: SessionId(controller.sessionId) } as Agent)
+    // These two records are small JSON files and are read on every tick: their
+    // change is what invalidates the idle backoff. The per-feature `spec.md`
+    // and `issues/` readiness scan below is the expensive part we are gating.
+    const runState = await deps.runs.read()
+    const grantState = await deps.grants.read()
+    const stamp = schedulingStateStamp(authority, controller.sessionId, runState, grantState)
+    if (stamp !== lastScanState) idleBackoffMs = initialIdleBackoffMs
+    if (idleResult !== undefined && stamp === lastScanState && now() < nextScanAt) {
+      return {
+        status: idleResult.status,
+        candidates: idleResult.candidates.map(candidate => ({ ...candidate, ready: [...candidate.ready] })),
+        message: idleResult.message,
+      }
+    }
     const scan = await scanPortfolioAutoSchedule({
       authority,
       agent,
       workspace: deps.workspace,
       tasks: deps.tasks,
-      runs: deps.runs,
-      grants: deps.grants,
+      runs: { read: async () => runState },
+      grants: { read: async () => grantState },
       ...(deps.leaseActive === undefined ? {} : { leaseActive: deps.leaseActive }),
       ...(deps.hasSpec === undefined ? {} : { hasSpec: deps.hasSpec }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -613,7 +712,7 @@ export function createPortfolioAutoScheduler(
     const signature = signatureOf(authority, scan.candidates)
     if (scan.candidates.length === 0) {
       wake = undefined
-      return publish('no-candidates', [], scan.message)
+      return recordIdleScan(stamp, publish('no-candidates', [], scan.message))
     }
     // A changed candidate set (a delegation appeared, a run ended, a newly
     // ready Task arrived) or a new authority is a new signature: the wake
@@ -621,25 +720,32 @@ export function createPortfolioAutoScheduler(
     if (wake !== undefined && wake.signature !== signature) wake = undefined
     if (wake !== undefined) {
       if (wake.attempts >= maxWakeAttempts) {
-        return publish(
-          'woken-not-started',
-          scan.candidates,
-          `The Portfolio Controller was woken ${wake.attempts} time(s) for ${scan.candidates.length} ready `
-            + 'feature(s) but has not delegated them. Retries for this candidate set are exhausted; a new grant, '
-            + 'a changed candidate set or a Host restart wakes it again.',
+        return recordIdleScan(
+          stamp,
+          publish(
+            'woken-not-started',
+            scan.candidates,
+            `The Portfolio Controller was woken ${wake.attempts} time(s) for ${scan.candidates.length} ready `
+              + 'feature(s) but has not delegated them. Retries for this candidate set are exhausted; a new grant, '
+              + 'a changed candidate set or a Host restart wakes it again.',
+          ),
         )
       }
       if (now() - wake.lastPromptedAt < wakeRetryMs) {
-        return publish(
-          'already-prompted',
-          scan.candidates,
-          `The Portfolio Controller was woken for ${scan.candidates.length} ready feature(s) `
-            + `(attempt ${wake.attempts} of ${maxWakeAttempts}) but has not delegated them yet; the Host will retry at `
-            + `${new Date(wake.lastPromptedAt + wakeRetryMs).toISOString()}.`,
+        const result = publish(
+            'already-prompted',
+            scan.candidates,
+            `The Portfolio Controller was woken for ${scan.candidates.length} ready feature(s) `
+              + `(attempt ${wake.attempts} of ${maxWakeAttempts}) but has not delegated them yet; the Host will retry at `
+              + `${new Date(wake.lastPromptedAt + wakeRetryMs).toISOString()}.`,
         )
+        // Back off exactly until the retry instant: no rescans meanwhile, and
+        // the retry itself still happens on time.
+        return recordIdleScan(stamp, result, wake.lastPromptedAt + wakeRetryMs - now())
       }
     }
     if (signature === failedSignature && now() - failedAt < WAKE_FAILURE_RETRY_MS) {
+      idleResult = undefined
       return publish(
         'failed',
         scan.candidates,
@@ -658,6 +764,7 @@ export function createPortfolioAutoScheduler(
       failedSignature = signature
       failedAt = now()
       deps.runtime.warn('superagent: waking the Portfolio Controller to auto-schedule failed', error)
+      idleResult = undefined
       return publish(
         'failed',
         scan.candidates,
@@ -670,6 +777,12 @@ export function createPortfolioAutoScheduler(
       lastPromptedAt: now(),
     }
     failedSignature = undefined
+    // A delivered prompt is not an idle state: clear the replayed result so the
+    // next tick rescans instead of replaying the pre-wake view.
+    lastScanState = stamp
+    idleResult = undefined
+    nextScanAt = 0
+    idleBackoffMs = initialIdleBackoffMs
     return publish(
       'prompted',
       scan.candidates,
