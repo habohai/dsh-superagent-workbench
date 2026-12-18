@@ -1264,9 +1264,14 @@ export function createWorkspaceRunOperations(
         const runGrantId = grantOutcome.grant.id
         startedGrantId = runGrantId
         const invocationSeq = grantOutcome.grant.invocationSeq ?? 0
-        if (orchestratorScope !== undefined) {
-          orchestratorScopes.markStarted(sessionId)
+        if (orchestratorScope !== undefined) orchestratorScopes.markStarted(sessionId)
+        // A successful start clears the feature's recorded orchestrator failure
+        // on both the orchestrator path and the legacy direct path. A failure
+        // to clear the sidecar must not fail the started run.
+        try {
           await clearOrchestratorFailures(root, feature)
+        } catch (error) {
+          ctx.logger.warn('superagent: clearing the orchestrator failure record after a successful run start failed: %o', error)
         }
 
         // The live run loop refreshes both the run record heartbeat and the
@@ -1978,6 +1983,17 @@ export function createWorkspaceRunOperations(
             })
           })
           grantRevoked = true
+          // A successful run completion is proof that the feature's
+          // orchestrator did start and finish its granted run: drop any older
+          // run-start-failed / model-error row for the feature. Clearing must
+          // never turn a completed run into a failed one.
+          if (finalStop === undefined) {
+            try {
+              await clearOrchestratorFailures(root, feature)
+            } catch (error) {
+              ctx.logger.warn('superagent: clearing the orchestrator failure record after run completion failed: %o', error)
+            }
+          }
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
             `Workspace run for feature ${feature} finished: ${status}${finalStop === undefined ? '' : ` (${finalStop.reason})`}.`,
@@ -2738,6 +2754,38 @@ export function createWorkspaceRunOperations(
   }
 
   /**
+   * Whether the orchestrator ever started its granted run.
+   *
+   * The in-memory scope is the fast path, but it is legitimately dropped when
+   * the subagent activation disposes the orchestrator Session before
+   * `activation.result` settles (the `agent/disposed` handler releases a scope
+   * whose run is already terminal). The persisted run record and the started
+   * grant survive that release, so a normally completed run is never mistaken
+   * for an orchestrator that never started.
+   */
+  async function orchestratorRunStarted(
+    workspace: string,
+    feature: string,
+    grantId: string,
+    orchestratorId: string,
+  ): Promise<boolean> {
+    if (orchestratorScopes.get(orchestratorId)?.started === true) return true
+    try {
+      const record = (await store.read()).runs[workspaceRunStateKey(workspace, feature)]
+      if (record !== undefined && record.grantId === grantId && record.owner === orchestratorId) return true
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run state for the orchestrator terminal check failed: %o', error)
+    }
+    try {
+      const grant = (await grants.read()).grants[grantId]
+      if (grant !== undefined && grant.startedAt !== undefined && grant.startedBy === orchestratorId) return true
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the grant for the orchestrator terminal check failed: %o', error)
+    }
+    return false
+  }
+
+  /**
    * Revoke a grant whose orchestrator ended without ever starting the run.
    * Without this, an unstarted failed grant would keep the feature's single
    * active grant slot for 24 hours and the human could not re-authorize.
@@ -2979,7 +3027,12 @@ export function createWorkspaceRunOperations(
     // Session wait for it. A model error, or an orchestrator that finishes
     // without starting its granted run, becomes a derived need-you row.
     void activation.result.then(async (result) => {
+      // The scope may be gone (the disposing Session released it before this
+      // terminal observation); only the durable run/grant state can tell a
+      // completed run from one that never started.
+      let started = false
       try {
+        started = await orchestratorRunStarted(root, feature, issued.grantId, orchestratorId)
         if (result.stopReason !== 'completed') {
           const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
             ? ''
@@ -2993,7 +3046,7 @@ export function createWorkspaceRunOperations(
             orchestrator: orchestratorId,
             at: new Date().toISOString(),
           })
-        } else if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+        } else if (!started) {
           // A failed `start` may already have recorded the specific reason (for
           // example the Workspace check refusal) for this same orchestrator.
           // Never replace that actionable message with this generic one.
@@ -3015,13 +3068,15 @@ export function createWorkspaceRunOperations(
       } catch (error) {
         ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)
       } finally {
-        if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+        if (!started) {
           await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
         }
         await releaseOrchestratorScopeIfSettled(orchestratorId, root, feature, issued.grantId)
       }
     }, async (error) => {
+      let started = false
       try {
+        started = await orchestratorRunStarted(root, feature, issued.grantId, orchestratorId)
         await recordOrchestratorFailure({
           workspace: root,
           feature,
@@ -3034,7 +3089,7 @@ export function createWorkspaceRunOperations(
       } catch (recordError) {
         ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', recordError)
       } finally {
-        if (!(orchestratorScopes.get(orchestratorId)?.started ?? false)) {
+        if (!started) {
           await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
         }
         await releaseOrchestratorScopeIfSettled(orchestratorId, root, feature, issued.grantId)

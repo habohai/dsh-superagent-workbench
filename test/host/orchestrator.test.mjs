@@ -868,3 +868,251 @@ test('a failed orchestrator Workspace check refuses the start and never begins t
     'the failed Workspace check surfaces as the orchestrator-failure need-you row',
   )
 })
+
+/**
+ * A scripted orchestrator that keeps ONE activation alive for the whole run:
+ * after `start` suspends in `waiting-integration` it does not end the turn (as
+ * a real model may keep working), so the Host wake message steers the same
+ * activation and the run completes there. Its final turn stays open until
+ * `finishGate` resolves, which lets a test release the orchestrator scope
+ * first — the ordering in which `agent/disposed` drops a terminal scope before
+ * `activation.result` settles.
+ */
+function sameActivationRunDirector(finishGate) {
+  let initialStarted = false
+  let handledWakes = 0
+  return {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const messages = options.messages ?? []
+      const wakeMessages = messages.filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (wakeMessages.length > handledWakes) {
+        handledWakes = wakeMessages.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakeMessages.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (!initialStarted) {
+        initialStarted = true
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      const last = messages.at(-1)
+      const lastText = last === undefined ? '' : messageText({ messages: [last] })
+      if (last?.role === 'tool' && lastText.includes('suspended in waiting-integration')) {
+        // Stay in the same activation while integration finishes so the wake
+        // arrives as a steering message instead of a cold resume.
+        await new Promise(resolve => setTimeout(resolve, 1500))
+        yield* emitText('orchestrator still waiting for integration')
+        return
+      }
+      if (last?.role === 'tool' && lastText.includes('finished: completed')) {
+        await finishGate.promise
+        yield* emitText('orchestrator finished')
+        return
+      }
+      yield* emitText('orchestrator idle')
+    },
+  }
+}
+
+test('a completed delegated run is not recorded as run-start-failed after its orchestrator scope is released', async () => {
+  const provider = nextProvider('completed-scope-race')
+  const finishGate = deferred()
+  registerAdapter(provider, sameActivationRunDirector(finishGate))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-scope-race', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await followupUser(agent, '/workspace-run')
+
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the delegated run to complete')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+
+  // What the `agent/disposed` handler does for an already terminal run: the
+  // in-memory scope is dropped before `activation.result` settles. That must
+  // not turn a normally finished orchestrator into a run-start-failed alarm.
+  orchestratorModule.orchestratorScopes.release(value.orchestrator)
+  finishGate.resolve()
+  await waitUntil(() => ctx.agents.get(value.orchestrator) === undefined, 'the orchestrator session to settle')
+  await new Promise(resolve => setTimeout(resolve, 1000))
+
+  assert.deepEqual(
+    await orchestratorModule.readOrchestratorFailures(workspace),
+    [],
+    'a completed run leaves no orchestrator-failure record',
+  )
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(
+    needYou.result.value.tasks.some(task => String(task.id).startsWith('orchestrator-failure:')),
+    false,
+    'a completed run leaves no orchestrator-failure need-you row',
+  )
+})
+
+test('a successful run start and a successful run completion clear the feature orchestrator-failure record', async () => {
+  const provider = nextProvider('failure-clear')
+  const finishGate = deferred()
+  const workerGate = deferred()
+  const director = sameActivationRunDirector(finishGate)
+  director.worker = scriptedWorker({ 'demo/01': { gates: [workerGate.promise] } })
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-failure-clear', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await followupUser(agent, '/workspace-run')
+
+  const recordStaleFailure = async (message) => {
+    await orchestratorModule.recordOrchestratorFailure({
+      workspace,
+      feature: 'demo',
+      kind: 'run-start-failed',
+      message,
+      grantId: 'earlier-grant',
+      orchestrator: 'earlier-orchestrator',
+      at: new Date().toISOString(),
+    })
+  }
+  await recordStaleFailure('An earlier attempt never started.')
+  assert.equal((await orchestratorModule.readOrchestratorFailures(workspace)).length, 1)
+
+  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const value = delegated.result.value
+
+  // The Worker is gated, so the run is genuinely in flight when the start
+  // succeeds: that successful start has already cleared the old row.
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'running'
+  }, 'the delegated run to start')
+  // The clear runs just after the start persists the run record; observe its
+  // effect instead of racing that write.
+  await waitUntil(async () => (await orchestratorModule.readOrchestratorFailures(workspace)).length === 0,
+    'the successful start to clear the old orchestrator-failure record')
+
+  // A row written while the run is in flight is still gone once the run
+  // completes (a resumed start and the completion both clear it).
+  await recordStaleFailure('Written while the run was in flight.')
+  workerGate.resolve()
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the delegated run to complete')
+  assert.deepEqual(
+    await orchestratorModule.readOrchestratorFailures(workspace),
+    [],
+    'a successful run completion leaves no orchestrator-failure record',
+  )
+  finishGate.resolve()
+  await waitUntil(() => ctx.agents.get(value.orchestrator) === undefined, 'the orchestrator session to settle')
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.deepEqual(
+    await orchestratorModule.readOrchestratorFailures(workspace),
+    [],
+    'the terminal check does not re-add a failure after completion',
+  )
+})
+
+const acceptedDoneTicket = `# 01: Build save button
+
+**What to build:** Build the save button.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+test('need_you hides and clears an orchestrator failure for a fully done feature but keeps a live one', async () => {
+  const provider = nextProvider('done-feature-failure')
+  registerAdapter(provider, {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield* emitText('orchestrator idle')
+    },
+  })
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-done-failure', ['repo-a'], provider)
+  await writeTicket(workspace, 'done-feature', '01-done.md', acceptedDoneTicket)
+  await writeTicket(workspace, 'open-feature', '01-waiting.md')
+  const at = new Date().toISOString()
+  await orchestratorModule.recordOrchestratorFailure({
+    workspace,
+    feature: 'done-feature',
+    kind: 'run-start-failed',
+    message: 'The old false alarm for an already accepted feature.',
+    grantId: 'old-grant',
+    orchestrator: 'old-orchestrator',
+    at,
+  })
+  await orchestratorModule.recordOrchestratorFailure({
+    workspace,
+    feature: 'open-feature',
+    kind: 'run-start-failed',
+    message: 'The orchestrator of a feature that is not done yet.',
+    grantId: 'live-grant',
+    orchestrator: 'live-orchestrator',
+    at,
+  })
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const ids = needYou.result.value.tasks.map(task => task.id)
+  assert.equal(
+    ids.includes('orchestrator-failure:done-feature'),
+    false,
+    'a fully done feature does not show an orchestrator-failure row',
+  )
+  assert.equal(
+    ids.includes('orchestrator-failure:open-feature'),
+    true,
+    'a feature that is not done keeps its orchestrator-failure row',
+  )
+
+  const rows = await orchestratorModule.readOrchestratorFailures(workspace)
+  assert.deepEqual(
+    rows.map(row => row.feature).sort(),
+    ['open-feature'],
+    'the already-done feature stale row is cleared through the normal code path',
+  )
+  const again = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(again.isError, false, again.text)
+  assert.equal(
+    again.result.value.tasks.some(task => task.id === 'orchestrator-failure:done-feature'),
+    false,
+    'the stale row stays hidden after it was cleared',
+  )
+})
