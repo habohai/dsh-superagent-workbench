@@ -15,12 +15,12 @@
 | 需求拆成任务后缺执行状态和调度依据 | Task 票执行状态、`Blocked by` 就绪 frontier、并发上限 |
 | 大需求一次性做完风险高 | 每个 Task 一个临时 Worker，独立任务工作树，结构化 Report 后主控验收 |
 | 执行过程需要人盯 | 显式 `/workspace-run` 后确定性循环；只在失败/需决策/需授权时停下 |
-| 结束后没人做整体把关 | 所有 Task 完成后只做一次整体 review，收尾摘要交给人 |
+| 结束后没人做整体把关 | 所有 Task 完成后只做一次整体 review；Host 硬检查：没有当前 pass review 时 run 不算完成并主动催编排者，findings 转 needs-decision 进 need_you，中途失败不做 review；收尾摘要交给人 |
 
 ## 核心模型
 
 - **Workspace**：需求目录，持有仓库 Worktree、`AGENTS.md`、`WORKSPACE.md`、`docs/`、`.scratch/<feature>/` 和上下文记录。
-- **主控**：绑定 Workspace 的主会话。负责初始化、任务拆分、资源分配、Task Packet、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
+- **主控**：绑定 Workspace 的主会话。负责初始化、任务拆分、资源分配、Task Packet、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做，并由 Host 硬检查（见「整体 review 与收尾」）。
 - **Worker**：一次临时 subagent 执行。只拿 Task Packet 和分配的上下文，返回结构化 Report，没有长期身份或语义记忆。
 - **人**：决定最终 PR 与合并；显式触发 `/workspace-run`；需要接管 Workspace 或改变授权时由人操作。
 
@@ -179,7 +179,7 @@
 
 - 主控的 `superagent_run` action `delegate`（`feature` + `plan`）签发一张持久 run grant 并派生一个编排者子 Agent 会话后立即返回（`orchestrator` Session id、`orchestratorName`、`grantId`、`authorizedBy`）；主控的 turn 随即空闲，可继续与人对话。`issue` + 主控自己 `start` 的同步路径仍保留；`start` + 绑定编排者的 grantId 是编排者路径。
 - grant 记录 `{ id, workspace, feature, authorizedBy, orchestrator, issuedAt, expiresAt, status, invocationSeq?, startedAt?, startedBy?, revokedAt? }`，保存在 `$DSH_HOME/data/dsh-superagent-workbench/run-grants.json`（串行读改写 + 临时文件 rename）。同一 feature 同时只允许一张有效 grant；未启动 24 小时过期只阻挡尚未启动的 run；run 进终态在 finalize 时作废；`issue`/`delegate` 消费主会话日志里最近一条显式 `/workspace-run` / `/workspace-implement-spec` 调用。
-- 编排者由官方 `spawn` subagent 创建（`name`、`childId` = grant.orchestrator、`parent` = 主控、`cwd` = grant 根路径、`delivery: caller`），`origin: subagent`、delegation depth 1；一次 run 一个、与 grant 一一对应，run 结束（激活结果落定）后释放编排者角色。命名 `orchestrator-<feature-slug>-<grantId 前 8 位>`；preset 继承主控当前 preset（不传 `agentPreset`）；模型路由继承主控当前模型（不传 `agentOptions`）；初始 prompt 声明 `Superagent Run Orchestrator` 并给出 grantId 与唯一启动动作 `superagent_run action start`，不把 plan 交给模型改写；run 全部完成并集成后，由编排者用 `superagent_review` 的 `status` / `record`（可写 findings 文本）/ `auxiliary` 做该 feature 的整体 review。
+- 编排者由官方 `spawn` subagent 创建（`name`、`childId` = grant.orchestrator、`parent` = 主控、`cwd` = grant 根路径、`delivery: caller`），`origin: subagent`、delegation depth 1；一次 run 一个、与 grant 一一对应，run 结束（激活结果落定）后释放编排者角色。命名 `orchestrator-<feature-slug>-<grantId 前 8 位>`；preset 继承主控当前 preset（不传 `agentPreset`）；模型路由继承主控当前模型（不传 `agentOptions`）；初始 prompt 声明 `Superagent Run Orchestrator` 并给出 grantId 与唯一启动动作 `superagent_run action start`，不把 plan 交给模型改写；run 全部完成并集成后，由编排者用 `superagent_review` 的 `status` / `record`（可写 findings 文本）/ `auxiliary` 做该 feature 的整体 review。prompt 说明这是 Host 硬检查，而不是只靠 prompt 提醒。
 - 编排者调用的是同一个 `superagent_run` Host 循环（同一份 `createWorkspaceRunOperations`）。`delegate` 把主控的 Task Packet plan 克隆后存入 `OrchestratorScope`；编排者 `start` 省略 plan 时使用它，传入不同 plan 抛出 `invalid-plan`（不能改 goal / acceptance / nonGoals / permissions / repos / facts / readOnly / 写边界）。run state 的 `mainSessionId` 是 `authorizedBy` 的主控会话，`owner` 记录编排者 Session（主控自己 `start` 的 run 记为发起主控会话）。run 记录还带 `heartbeatAt` / `heartbeatCount`：run 循环按 `run.heartbeatIntervalMs` 用 `store.run` 串行写 run state，并同时刷新 feature 租约心跳；run 进入终态后停止心跳并释放租约。
 - 显示时区与格式：`src/time-display.ts` 的 `resolveTimeDisplay(ctx, agent)` 从 `ctx.sessionQuery.readSession(agent.id)` 读取最近一个 `turn/start` 之后（含该事件）的 `user/message`，收集 `source.kind === 'user'` 的 `source.clientTimeZone`。唯一有效（`UTC` 或 IANA Area/Location，按 `Intl` canonicalize）时用它；缺失、多个不同值或无效时回落。回落优先读 `ctx.get('loader')` 中 state 为 ACTIVE 的 `@deepseek-ai/dsh-time-context` 条目的 `fiber.effectiveConfig.timeZone`（该插件不暴露 service；这是 Cordis 公开 loader 与 Fiber 的公开读取，与其它 DSH 插件一致），读不到或无效时用 `new Intl.DateTimeFormat().resolvedOptions().timeZone` 进程时区。`formatDisplayTime(iso, zone)` 用 `Intl.DateTimeFormat('en-US', { timeZone, year/month/day/hour/minute/second, hourCycle: 'h23', timeZoneName: 'longOffset' })` 输出 `YYYY-MM-DD HH:mm:ss +HH:MM (IANA zone)`，时区名取 `formatter.resolvedOptions().timeZone`；未硬编码任何偏移，无法解析的时间串原样返回。`superagent_run action status` 的 `message` 对 `heartbeatAt`、`startedAt`、`updatedAt`、`stoppedAt` 全部调用同一 formatter（并新增 `Run times: started …; updated …[; stopped …].` 行）。`runs.json` 与工具结果的结构化时间字段（`run.startedAt` / `updatedAt` / `stoppedAt` 等）保持原 ISO UTC 值，不做任何改写。
 - 编排者权限是角色白名单（`worker-policy` 按正式 Session id 判定，Worker 的策略不变）：`superagent_run`（`start`/`status`/`stop`）、`superagent_task`（`list`/`need_you`/`readiness`/`set_execution`/`append_report`/`create_worktree`/`cleanup_worktree`/`integrate`）、`superagent_task_packet`、`superagent_worker`、`superagent_review`（仅 `status` / `record` / `auxiliary`）、`send_message`（仅同一棵 subagent 树内，用于向授权它的 Session 上报），以及只读 `read`/`glob`/`grep`。`superagent_worker`/`superagent_task_packet` 的参数必须与主控委派的 plan 完全一致，否则被 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝；`issue` 被 `ORCHESTRATOR_RUN_ACTION_FORBIDDEN` 拒绝；`superagent_review record` 带 `findingTasks` 被 `ORCHESTRATOR_DEFINITION_FORBIDDEN` 拒绝，`close_issues` 被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝；白名单之外的 `superagent_context`、`superagent_workspace`、`superagent_init`、`superagent_recover`、`superagent_context_brief` 与非白名单工具被 `ORCHESTRATOR_TOOL_NOT_ALLOWED` 拒绝（均有可读 reason）。Worker 与辅助审阅者仍拒绝全部 `superagent_*` 插件工具。
@@ -250,7 +250,8 @@
 
 - 该 feature 的 run 编排者或主控自己做 review，或调用 `auxiliary` 通过官方 subagent runtime 派只读辅助审阅者（无 Task 票、不是 Worker，只允许只读工具与 `structured_output`）。编排者可调用 `status` / `record`（可写 findings 文本）/ `auxiliary`，但 `record` 带 `findingTasks` 被拒、`close_issues` 被拒。主控不再被要求做这个 feature 的整体 review，但仍保留定义与 Context 权威。
 - 评审按工作区约定落盘：PR 前 `.scratch/<feature>/reviews/<agent>.md`，有 PR 时 `docs/pr/<n>/review-<agent>.md`，并在最后完成的 Task 的 `## Executions` 中追加 `review:` 引用。
-- findings 必须转成新 Task（主控可用 `findingTasks` 建票；编排者不能用 `findingTasks`，应把 findings 文本报告给主控或人）或留给人工，绝不能带着 findings 报 pass。
+- findings 必须转成新 Task（主控可用 `findingTasks` 建票；编排者不能用 `findingTasks`，应把 findings 文本报告给主控或人）或留给人工，绝不能带着 findings 报 pass。review verdict 是 findings 时，正在 `waiting-review` 的 run 被标 `needs-decision` 并进入 `need_you`（`run-needs-decision:<feature>`），**不自动建票**。
+- Host 硬检查：委派 run 的全部 Task `done` 且集成后，没有当前 pass review 就不算完成，run 停 `waiting-review` 并由 Host 给编排者发消息催它现在做；编排者执行 `status` + `record` / `auxiliary` 后 run 才被结算。因票失败 / 阻塞中途停下时不做 review，直接 `stopped` 并把失败票的现场留在 `need_you`。
 - 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
 - `close_issues` 仅主控可在人显式授权后调用（编排者被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝）：人可勾选收尾列出的具体 issue，或明确同意整批 `closeAllCloseable`；未授权时只返回可关闭列表且不动外部状态。关闭结果/失败原因回写票内，已关闭的 issue 不重复调用。
 

@@ -163,6 +163,8 @@ tool, which wakes this Session. The report's first line is one of
 one-line reason.
 
 - `completed`: the feature finished and its overall review verdict is pass.
+  A run suspended in `waiting-review` is not complete: the Host is prompting
+  the orchestrator to perform the missing overall review.
   Read `batch_status` (or call `batch_advance`) before acting so a duplicate
   report is a no-op. Call `superagent_portfolio`
   `{"action": "batch_advance", "batchId": "<id>"}`. It records the pass once

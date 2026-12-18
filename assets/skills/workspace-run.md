@@ -112,6 +112,18 @@ same one-shot human authorization.
    change the delegated plan, and do not repeat an integration or a Worker
    dispatch yourself. A `waiting-integration` result is not a terminal run
    result, so do not close out or record the overall review from it.
+
+   The overall review is a Host hard check, not a prompt expectation. After
+   every Task is done and integrated, if the feature has no current `pass`
+   overall review the Host does not report the run as `completed`: it returns
+   `status: "waiting-review"`, keeps the grant valid, and sends the orchestrator
+   a `SUPERAGENT_REVIEW_REQUIRED` message telling it to perform the overall
+   review now. The orchestrator must do that before anything else; recording a
+   `pass` review makes the Host close the run as `completed`, while a `findings`
+   verdict marks it `needs-decision` and surfaces a `run-needs-decision:<feature>`
+   row in `need_you` (no Task ticket is created automatically). A run that stops
+   mid-way on a failed or blocked Task performs no review and goes straight to
+   `stopped`, with the failed ticket's scene preserved in `need_you`.
 5. Stay free and report the handoff. After `delegate` returns, tell the human
    the orchestrator Session (its name or id) and the grant id, and that the run
    continues in that Session while this conversation stays free. The run result
@@ -134,12 +146,15 @@ same one-shot human authorization.
    scene preserved; it never records `failed`. Stopping never auto-resumes the
    run: after it ends, wait for a new explicit invocation. The human can also
    use the panel's stop block, which offers the same two modes (soft default).
-6. Close out the run once the delegated run has finished. The orchestrator owns
-   this feature's overall review: after every Task is done and integrated it
-   calls `superagent_review` `status`, then `record` (verdict pass, or findings
-   with findings text) or `auxiliary` for the official read-only auxiliary
-   reviewer. The main Session is no longer required to perform or record that
-   review. When you need the closeout, call `superagent_review` with
+6. Close out the run once the delegated run has finished. The Host hard-checks
+   this feature's overall review: the orchestrator performs it (only that can
+   turn a `waiting-review` run into `completed`), and a missing `pass` review
+   means the run is not complete. The orchestrator calls `superagent_review`
+   `status`, then `record` (verdict pass, or findings with findings text) or
+   `auxiliary` for the official read-only auxiliary reviewer. The main Session
+   is no longer required to perform or record that review. A `findings` verdict
+   is reported as `need-human`; it is not a pass and does not create tickets.
+   When you need the closeout, call `superagent_review` with
    `{"action": "status", "feature": "<feature>"}` and report its human-readable
    closeout to the human: completed Tasks, unresolved items, unrepaired bug
    tickets (ticket id, title, and `Regression of` target), external issues

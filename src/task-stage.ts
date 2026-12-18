@@ -150,6 +150,49 @@ export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   return { stage: 'idle' }
 }
 
+/** Id prefix of the derived run-needs-decision row in `need-you`. */
+export const RUN_NEEDS_DECISION_ROW_PREFIX = 'run-needs-decision:'
+
+/** Input for the pure run-needs-decision need-you row derivation. */
+export interface RunNeedsDecisionNeedYouInput {
+  /** Feature whose delegated run stopped on review findings. */
+  feature: string
+  /** Human-readable reason, naming the recorded review file. */
+  message: string
+}
+
+/** One derived `need-you` row for a run stopped at `needs-decision`. */
+export interface RunNeedsDecisionNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'answer'
+  message: string
+}
+
+/**
+ * Derive the run-needs-decision row of `need-you`: the overall review recorded
+ * findings, so the run is not complete and a person must decide how to resolve
+ * them. The row is synthetic — it uses the derived id prefix instead of a
+ * ticket number and never creates a Task ticket or touches ticket files.
+ * @param input - feature and human-readable reason.
+ * @returns the row text and the `answer` wait reason.
+ */
+export function runNeedsDecisionNeedYouRow(
+  input: RunNeedsDecisionNeedYouInput,
+): RunNeedsDecisionNeedYouRow {
+  const message = input.message.trim() === ''
+    ? `Run for feature ${input.feature} needs a decision: the overall review recorded findings.`
+    : input.message
+  return {
+    id: `${RUN_NEEDS_DECISION_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'answer',
+    message,
+  }
+}
+
 /** Input for validating a structured `needs` value against the ticket. */
 export interface ReportNeedsConflictInput {
   needs?: readonly ReportNeed[]

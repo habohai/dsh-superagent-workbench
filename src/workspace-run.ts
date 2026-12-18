@@ -17,12 +17,22 @@ import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 /**
  * Lifecycle status of the persisted run record.
  *
- * `waiting-integration` is the suspended state: no Worker is in flight and the
- * only remaining work is one or more requests in the per-Workspace serial
- * integration queue. The grant is still `started`; it is revoked only when the
- * run reaches `completed` or `stopped` (a real terminal state).
+ * `waiting-integration` and `waiting-review` are suspended states: no Worker
+ * is in flight. In `waiting-integration` the only remaining work is one or
+ * more requests in the per-Workspace serial integration queue. In
+ * `waiting-review` every Task is done and integrated but the feature has no
+ * current `pass` overall review, so the Host refuses to call the run complete
+ * and prompts the orchestrator to perform the review. The grant is still
+ * `started`; it is revoked only at a real terminal state: `completed`,
+ * `needs-decision` (a review recorded findings) or `stopped`.
  */
-export type WorkspaceRunStatus = 'running' | 'waiting-integration' | 'stopped' | 'completed'
+export type WorkspaceRunStatus =
+  | 'running'
+  | 'waiting-integration'
+  | 'waiting-review'
+  | 'stopped'
+  | 'needs-decision'
+  | 'completed'
 
 /** What the run loop should do with one finished integration queue request. */
 export type WorkspaceRunQueuePurpose = 'worktree' | 'integrate' | 'verify' | 'closeout'
@@ -92,6 +102,8 @@ export interface WorkspaceRunProgress {
   closeoutVerifiedRepos: string[]
   /** Queue request ids for which a Host wake message was already sent. */
   wokenRequestIds: string[]
+  /** True once the Host prompted the orchestrator to perform the overall review. */
+  reviewWoken?: boolean
 }
 
 /** How one Task's execution ended inside the most recent run. */
