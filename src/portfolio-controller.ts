@@ -66,6 +66,12 @@ export const PORTFOLIO_CONTROLLER_PROMPT_MARKER = 'Superagent Portfolio Controll
 /** Deterministic Session name of the one Portfolio Controller. */
 export const PORTFOLIO_CONTROLLER_SESSION_NAME = 'portfolio-controller'
 
+/**
+ * Fixed DSH Workspace title of the Portfolio Controller group.
+ * It is never localized.
+ */
+export const PORTFOLIO_CONTROLLER_WORKSPACE_TITLE = 'SuperAgent Portfolio Control'
+
 /** Read-only tools the controller may call in addition to its own tool. */
 export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
 
@@ -184,6 +190,11 @@ export interface PortfolioControllerRecord {
   updatedAt: string
   /** ISO timestamp after which the initial controller briefing was accepted. */
   promptedAt?: string
+  /**
+   * DSH Workspace id of the Portfolio Controller's sidebar group, once the
+   * controller has been ensured. Absent until the group is created or adopted.
+   */
+  dshWorkspaceId?: string
 }
 
 /** The plugin-owned Portfolio Controller identity file. */
@@ -200,6 +211,115 @@ export function portfolioControllerStatePath(): string {
 /** Working directory of the controller: plugin data, never a Workspace root. */
 export function portfolioControllerWorkingDirectory(): string {
   return dshPath('data', 'dsh-superagent-workbench')
+}
+
+/** One DSH Workspace projection as the controller grouping needs it. */
+export interface PortfolioControllerDshWorkspace {
+  readonly workspaceId: string
+  readonly path: string
+  readonly title: string
+  readonly sessionIds: readonly string[]
+}
+
+/** DSH workspace controller operations used to group the controller Session. */
+export interface PortfolioControllerDshWorkspaceController {
+  create(request: { path: string }): Promise<{
+    workspace: PortfolioControllerDshWorkspace
+    created: boolean
+  }>
+  rename(request: { workspaceId: string; title: string }): Promise<unknown>
+  insertBefore(request: { workspaceId: string; beforeWorkspaceId?: string }): Promise<unknown>
+}
+
+/** One DSH workspace registry entity the controller grouping attaches to. */
+export interface PortfolioControllerDshWorkspaceEntity {
+  readonly id: string
+  readonly path: string
+  readonly title: string
+  readonly sessionIds: readonly string[]
+  attachSession(sessionId: string): Promise<void>
+}
+
+/** DSH workspace registry reads used by the controller grouping. */
+export interface PortfolioControllerDshWorkspaceRegistry {
+  list(): readonly PortfolioControllerDshWorkspaceEntity[]
+}
+
+/** The DSH workspace services needed to group the controller Session. */
+export interface PortfolioControllerDshWorkspaceServices {
+  controller: PortfolioControllerDshWorkspaceController
+  registry: PortfolioControllerDshWorkspaceRegistry
+}
+
+/**
+ * Read the optional DSH workspace services. Both are optional for the
+ * controller: an installation without them still ensures its Session.
+ * @param ctx - Host context.
+ * @returns the services, or undefined when either is unavailable.
+ */
+export function portfolioControllerDshWorkspaceServices(
+  ctx: Context,
+): PortfolioControllerDshWorkspaceServices | undefined {
+  const controller = ctx.get('workspaceController') as unknown as PortfolioControllerDshWorkspaceController | undefined
+  const registry = ctx.get('workspaceRegistry') as unknown as PortfolioControllerDshWorkspaceRegistry | undefined
+  if (controller === undefined || registry === undefined) return undefined
+  return { controller, registry }
+}
+
+/**
+ * Ensure the Portfolio Controller's DSH Workspace group exists and holds its
+ * Session.
+ *
+ * The first creation/repair (no recorded group, or the recorded one was
+ * deleted) creates or reuses the workspace at the controller cwd, titles only
+ * a newly created workspace, attaches the Session and moves the workspace to
+ * the top. A live recorded group is only repaired for a missing Session
+ * attachment: it is never retitled or reordered again, so a user rename or
+ * drag sticks. An existing workspace at the cwd that this plugin did not
+ * create is reused without renaming it.
+ *
+ * @param input - controller Session, its cwd, the recorded group id, and DSH services.
+ * @returns the DSH workspace id that should be recorded for this controller.
+ */
+export async function syncPortfolioControllerDshWorkspace(input: {
+  sessionId: string
+  cwd: string
+  recordedWorkspaceId?: string
+  controller: PortfolioControllerDshWorkspaceController
+  registry: PortfolioControllerDshWorkspaceRegistry
+}): Promise<string> {
+  const { sessionId, controller, registry } = input
+  const workspaces = registry.list()
+  const recorded = input.recordedWorkspaceId === undefined
+    ? undefined
+    : workspaces.find(workspace => String(workspace.id) === input.recordedWorkspaceId)
+  if (recorded !== undefined) {
+    // The group is still there. Respect later user changes: only repair a
+    // missing Session attachment, never retitle or reorder.
+    if (!recorded.sessionIds.includes(sessionId)) await recorded.attachSession(sessionId)
+    return String(recorded.id)
+  }
+
+  // First creation, or the recorded group was deleted: create/reuse the
+  // workspace at the controller cwd. `created` is false when someone else
+  // already made a workspace there; that title belongs to the user.
+  const canonical = await realpath(input.cwd)
+  const ensured = await controller.create({ path: canonical })
+  const workspaceId = String(ensured.workspace.workspaceId)
+  if (ensured.created) {
+    await controller.rename({ workspaceId, title: PORTFOLIO_CONTROLLER_WORKSPACE_TITLE })
+  }
+  const current = registry.list()
+  const workspace = current.find(candidate => String(candidate.id) === workspaceId)
+  if (workspace === undefined) {
+    throw new Error(`the DSH Workspace ${workspaceId} holding the Portfolio Controller is not in the registry`)
+  }
+  if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
+  const first = current[0]
+  if (first !== undefined && String(first.id) !== workspaceId) {
+    await controller.insertBefore({ workspaceId, beforeWorkspaceId: String(first.id) })
+  }
+  return workspaceId
 }
 
 function emptyControllerState(): PortfolioControllerState {
@@ -747,6 +867,34 @@ export function createPortfolioControllerOperations(
     }
   }
 
+  /**
+   * Ensure the controller's DSH Workspace group on every ensure (including an
+   * existing controller). A missing/unavailable workspace service or any
+   * failure is logged and skipped so the controller Session itself is never
+   * lost.
+   */
+  async function groupControllerWorkspace(record: PortfolioControllerRecord): Promise<void> {
+    try {
+      const services = portfolioControllerDshWorkspaceServices(ctx)
+      if (services === undefined) return
+      const workspaceId = await syncPortfolioControllerDshWorkspace({
+        sessionId: record.sessionId,
+        cwd: portfolioControllerWorkingDirectory(),
+        ...(record.dshWorkspaceId === undefined ? {} : { recordedWorkspaceId: record.dshWorkspaceId }),
+        ...services,
+      })
+      if (workspaceId === record.dshWorkspaceId) return
+      await store.run(async (state) => {
+        const controller = state.controller
+        if (controller?.sessionId !== record.sessionId) return
+        controller.dshWorkspaceId = workspaceId
+        controller.updatedAt = new Date().toISOString()
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: grouping the Portfolio Controller in a DSH Workspace failed: %o', error)
+    }
+  }
+
   async function targets(requested: string | undefined): Promise<WorkspaceSummary[]> {
     const listing = await workspace.list()
     if (requested === undefined || requested.trim() === '') return listing.workspaces
@@ -1049,6 +1197,7 @@ export function createPortfolioControllerOperations(
       const existing = await store.read()
       if (existing.controller !== undefined) {
         portfolioControllerScopes.set(existing.controller.sessionId)
+        await groupControllerWorkspace(existing.controller)
         const prompted = existing.controller.promptedAt === undefined
           ? await prime(existing.controller, input.signal).catch((error) => {
             ctx.logger.warn('superagent: priming the Portfolio Controller failed: %o', error)
@@ -1089,6 +1238,7 @@ export function createPortfolioControllerOperations(
         portfolioControllerScopes.set(actualId)
         return { record, created: true as const }
       })
+      await groupControllerWorkspace(outcome.record)
       let prompted = false
       try {
         prompted = await prime(outcome.record, input.signal)

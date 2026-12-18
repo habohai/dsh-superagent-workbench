@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   PORTFOLIO_CONTROLLER_ACTIONS,
@@ -6,10 +9,13 @@ import {
   PORTFOLIO_CONTROLLER_SESSION_NAME,
   PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
+  PORTFOLIO_CONTROLLER_WORKSPACE_TITLE,
+  portfolioControllerDshWorkspaceServices,
   portfolioControllerPrompt,
   portfolioControllerScopes,
   portfolioControllerStatePath,
   portfolioControllerToolDenial,
+  syncPortfolioControllerDshWorkspace,
 } from '../src/portfolio-controller.js'
 
 test('the Portfolio Controller has one deterministic Session name and marker', () => {
@@ -113,4 +119,194 @@ test('only the exact controller Session is subject to the controller role guard'
 
 test('the controller state path lives in the plugin data directory', () => {
   assert.match(portfolioControllerStatePath().replaceAll('\\', '/'), /data\/dsh-superagent-workbench\/portfolio-controller\.json$/u)
+})
+
+interface FakeDshWorkspace {
+  id: string
+  path: string
+  title: string
+  sessionIds: string[]
+  attachSession(sessionId: string): Promise<void>
+}
+
+function fakeDshWorkspaceServices(cwd: string, initial: { id: string; path: string; title: string }[]) {
+  const state: FakeDshWorkspace[] = initial.map((workspace): FakeDshWorkspace => ({
+    ...workspace,
+    sessionIds: [] as string[],
+    async attachSession(sessionId: string) {
+      calls.attach.push([workspace.id, sessionId])
+      if (!this.sessionIds.includes(sessionId)) this.sessionIds.unshift(sessionId)
+    },
+  }))
+  const calls = {
+    create: 0,
+    rename: [] as [string, string][],
+    insertBefore: [] as [string, string | undefined][],
+    attach: [] as [string, string][],
+  }
+  let next = 0
+  const view = (workspace: FakeDshWorkspace) => ({
+    workspaceId: workspace.id,
+    path: workspace.path,
+    title: workspace.title,
+    sessionIds: [...workspace.sessionIds],
+  })
+  return {
+    state,
+    calls,
+    controller: {
+      async create(request: { path: string }) {
+        calls.create += 1
+        const existing = state.find(workspace => workspace.path === request.path)
+        if (existing !== undefined) return { workspace: view(existing), created: false }
+        const created = {
+          id: `dsh-${++next}`,
+          path: request.path,
+          title: 'default-title',
+          sessionIds: [] as string[],
+          attachSession: async (sessionId: string) => {
+            calls.attach.push([created.id, sessionId])
+            if (!created.sessionIds.includes(sessionId)) created.sessionIds.unshift(sessionId)
+          },
+        }
+        state.push(created)
+        return { workspace: view(created), created: true }
+      },
+      async rename(request: { workspaceId: string; title: string }) {
+        calls.rename.push([request.workspaceId, request.title])
+        const workspace = state.find(candidate => candidate.id === request.workspaceId)
+        assert.ok(workspace)
+        workspace.title = request.title
+        return { workspace: view(workspace) }
+      },
+      async insertBefore(request: { workspaceId: string; beforeWorkspaceId?: string }) {
+        calls.insertBefore.push([request.workspaceId, request.beforeWorkspaceId])
+        const moving = state.splice(state.findIndex(workspace => workspace.id === request.workspaceId), 1)[0]
+        assert.ok(moving)
+        const at = request.beforeWorkspaceId === undefined
+          ? state.length
+          : state.findIndex(workspace => workspace.id === request.beforeWorkspaceId)
+        state.splice(at, 0, moving)
+        return { workspaceIds: state.map(workspace => workspace.id) }
+      },
+    },
+    registry: {
+      list: () => state,
+    },
+  }
+}
+
+test('the controller DSH Workspace group is created first, then idempotent and user changes are respected', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'portfolio-controller-group-'))
+  try {
+    const cwd = await realpath(directory)
+    const fake = fakeDshWorkspaceServices(cwd, [
+      { id: 'other', path: join(cwd, 'other'), title: 'Other Workspace' },
+    ])
+
+    const first = await syncPortfolioControllerDshWorkspace({
+      sessionId: 'controller-session',
+      cwd,
+      controller: fake.controller,
+      registry: fake.registry,
+    })
+    assert.equal(first, 'dsh-1')
+    assert.equal(fake.state[0].id, 'dsh-1', 'first ensure places the group before the current first workspace')
+    assert.equal(fake.state[0].title, PORTFOLIO_CONTROLLER_WORKSPACE_TITLE)
+    assert.equal(PORTFOLIO_CONTROLLER_WORKSPACE_TITLE, 'SuperAgent Portfolio Control')
+    assert.deepEqual(fake.state[0].sessionIds, ['controller-session'])
+    assert.deepEqual(fake.calls.rename, [['dsh-1', 'SuperAgent Portfolio Control']])
+    assert.deepEqual(fake.calls.insertBefore, [['dsh-1', 'other']])
+
+    const second = await syncPortfolioControllerDshWorkspace({
+      sessionId: 'controller-session',
+      cwd,
+      recordedWorkspaceId: first,
+      controller: fake.controller,
+      registry: fake.registry,
+    })
+    assert.equal(second, first)
+    assert.equal(fake.calls.create, 1, 'repeated ensure reuses the recorded workspace')
+    assert.deepEqual(fake.calls.rename, [['dsh-1', 'SuperAgent Portfolio Control']])
+    assert.deepEqual(fake.calls.attach, [['dsh-1', 'controller-session']])
+    assert.deepEqual(fake.calls.insertBefore, [['dsh-1', 'other']])
+
+    // User renames the workspace: the next ensure must not rename it back.
+    fake.state[0].title = 'My Controller Group'
+    await syncPortfolioControllerDshWorkspace({
+      sessionId: 'controller-session',
+      cwd,
+      recordedWorkspaceId: first,
+      controller: fake.controller,
+      registry: fake.registry,
+    })
+    assert.equal(fake.state[0].title, 'My Controller Group')
+
+    // User drags another workspace above it: the next ensure must not reorder.
+    fake.state.reverse()
+    await syncPortfolioControllerDshWorkspace({
+      sessionId: 'controller-session',
+      cwd,
+      recordedWorkspaceId: first,
+      controller: fake.controller,
+      registry: fake.registry,
+    })
+    assert.equal(fake.state[0].id, 'other')
+    assert.deepEqual(fake.calls.insertBefore, [['dsh-1', 'other']])
+
+    // User deletes the workspace: the next ensure recreates it, titled and first.
+    fake.state.splice(fake.state.findIndex(workspace => workspace.id === first), 1)
+    const recreated = await syncPortfolioControllerDshWorkspace({
+      sessionId: 'controller-session',
+      cwd,
+      recordedWorkspaceId: first,
+      controller: fake.controller,
+      registry: fake.registry,
+    })
+    assert.notEqual(recreated, first)
+    assert.equal(fake.state[0].id, recreated, 'a missing group is recreated first again')
+    assert.equal(fake.state[0].title, PORTFOLIO_CONTROLLER_WORKSPACE_TITLE)
+    assert.deepEqual(fake.state[0].sessionIds, ['controller-session'])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('an existing DSH Workspace at the controller cwd is reused without renaming its title', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'portfolio-controller-group-'))
+  try {
+    const cwd = await realpath(directory)
+    const fake = fakeDshWorkspaceServices(cwd, [
+      { id: 'other', path: join(cwd, 'other'), title: 'Other Workspace' },
+      { id: 'user-workspace', path: cwd, title: 'My Own Workspace' },
+    ])
+
+    const workspaceId = await syncPortfolioControllerDshWorkspace({
+      sessionId: 'controller-session',
+      cwd,
+      controller: fake.controller,
+      registry: fake.registry,
+    })
+    assert.equal(workspaceId, 'user-workspace')
+    assert.equal(fake.state[0].id, 'user-workspace', 'the reused group is placed first')
+    assert.equal(fake.state[0].title, 'My Own Workspace', "someone else's title is never changed")
+    assert.deepEqual(fake.calls.rename, [])
+    assert.deepEqual(fake.calls.insertBefore, [['user-workspace', 'other']])
+    assert.deepEqual(fake.calls.attach, [['user-workspace', 'controller-session']])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('the controller DSH Workspace grouping is skipped when its services are unavailable', () => {
+  const missing = { get: () => undefined }
+  assert.equal(portfolioControllerDshWorkspaceServices(missing as never), undefined)
+  const controller = { create: async () => undefined }
+  assert.equal(
+    portfolioControllerDshWorkspaceServices({ get: (name: string) => name === 'workspaceController' ? controller : undefined } as never),
+    undefined,
+  )
+  assert.ok(portfolioControllerDshWorkspaceServices({
+    get: () => controller,
+  } as never))
 })
