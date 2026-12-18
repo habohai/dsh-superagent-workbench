@@ -887,3 +887,180 @@ test('append_report validates structured needs against the ticket execution stat
   assert.equal(listed.isError, false, listed.text)
   assert.deepEqual(listed.result.value.tasks, [], 'review is the Host auto-integration state, not a need_you row')
 })
+
+const answeredNeedsDecisionTicket = `# 01: Needs a human decision
+
+**What to build:** Finish the widget after the human answers.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** needs-decision
+**Worker:** none
+**Reports:** 1:needs-decision
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** needs-decision
+- **Worker:** worker-7
+- **Summary:** Which path should the widget write to?
+`
+
+test('a needs-decision Task records the human answer and returns to the ready frontier', async () => {
+  const { workspace, agent } = await createBoundWorkspace('needs-decision-exit')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-answer.md', answeredNeedsDecisionTicket)
+  const before = await readFile(ticketPath, 'utf8')
+
+  const readinessBefore = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessBefore.isError, false, readinessBefore.text)
+  assert.deepEqual(
+    readinessBefore.result.value.ready,
+    [],
+    'a needs-decision ticket is not on the ready frontier, which is what the controller reports as "no ready Task to schedule"',
+  )
+  assert.equal(readinessBefore.result.value.tasks[0].eligibility, 'not-pending')
+  assert.equal(readinessBefore.result.value.tasks[0].ready, false)
+
+  // The direct state transition stays refused; the refusal must name the exit.
+  const direct = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'pending',
+  })
+  assert.equal(direct.isError, true)
+  assert.match(direct.text, /is needs-decision and cannot go straight to pending/)
+  assert.match(direct.text, /"answer" action/)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'the refused transition changes nothing')
+
+  // An answer is mandatory: reopening cannot skip the recorded human answer.
+  const empty = await callTask(agent, {
+    action: 'answer', feature: 'demo', task: 'demo/01', answer: '   ',
+  })
+  assert.equal(empty.isError, true)
+  assert.match(empty.text, /non-empty answer/i)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'an empty answer writes nothing')
+
+  const answered = await callTask(agent, {
+    action: 'answer',
+    feature: 'demo',
+    task: 'demo/01',
+    answer: 'Write to .scratch/demo/output.json; keep the existing directory.',
+    reference: 'human-answer:2026-12-18',
+  })
+  assert.equal(answered.isError, false, answered.text)
+  assert.equal(answered.result.value.changed, true)
+  assert.equal(answered.result.value.execution, 2)
+  const task = answered.result.value.task
+  assert.equal(task.execution, 'pending')
+  assert.equal(task.worker, 'none')
+  assert.equal(task.stage, 'idle')
+  assert.equal(task.eligibility, 'ready')
+  assert.equal(task.ready, true)
+  assert.equal(task.reportsSummary, '1:needs-decision; 2:answered')
+  assert.equal(task.executionEntries.length, 2)
+  assert.equal(task.executionEntries[0].execution, 1)
+  assert.equal(task.executionEntries[0].status, 'needs-decision')
+  assert.equal(task.executionEntries[0].worker, 'worker-7')
+  assert.equal(task.executionEntries[0].summary, 'Which path should the widget write to?')
+  assert.equal(task.executionEntries[1].execution, 2)
+  assert.equal(task.executionEntries[1].status, 'answered')
+  assert.equal(task.executionEntries[1].worker, 'none')
+  assert.equal(task.executionEntries[1].summary, 'Write to .scratch/demo/output.json; keep the existing directory.')
+  assert.equal(task.executionEntries[1].reference, 'human-answer:2026-12-18')
+
+  const after = await readFile(ticketPath, 'utf8')
+  assert.match(after, /^\*\*Execution:\*\* pending$/m)
+  assert.match(after, /^\*\*Worker:\*\* none$/m)
+  assert.match(after, /^\*\*Reports:\*\* 1:needs-decision; 2:answered$/m)
+  assert.match(after, /^### Execution 1$/m)
+  assert.match(after, /^### Execution 2$/m)
+  assert.match(after, /^- \*\*Status:\*\* answered$/m)
+  assert.match(after, /^- \*\*Worker:\*\* none$/m)
+  assert.match(after, /^- \*\*Reference:\*\* human-answer:2026-12-18$/m)
+  assert.match(after, /^- \*\*Summary:\*\* Write to \.scratch\/demo\/output\.json; keep the existing directory\.$/m)
+  assertLinesPreserved(before, after, 'answer append', /^\*\*(Execution|Worker|Reports):\*\*/)
+
+  const readinessAfter = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessAfter.isError, false, readinessAfter.text)
+  assert.deepEqual(readinessAfter.result.value.ready, ['demo/01'], 'the reopened Task is schedulable again')
+  assert.equal(readinessAfter.result.value.tasks[0].eligibility, 'ready')
+
+  // The controller's next step reserves the reopened Task for a Worker.
+  const running = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-8',
+  })
+  assert.equal(running.isError, false, running.text)
+  assert.equal(running.result.value.task.execution, 'running')
+  const afterRunning = await readFile(ticketPath, 'utf8')
+  assert.match(afterRunning, /^### Execution 2$/m, 'the recorded answer stays in history')
+  assert.match(afterRunning, /^- \*\*Status:\*\* answered$/m)
+
+  // A second needs-decision round records its answer again even with the very
+  // same wording: answers are events, never deduplicated history.
+  const secondReport = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'needs-decision',
+    summary: 'Still which path?',
+    needs: ['answer'],
+  })
+  assert.equal(secondReport.isError, false, secondReport.text)
+  const needsAgain = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'needs-decision',
+  })
+  assert.equal(needsAgain.isError, false, needsAgain.text)
+  const secondAnswer = await callTask(agent, {
+    action: 'answer',
+    feature: 'demo',
+    task: 'demo/01',
+    answer: 'Write to .scratch/demo/output.json; keep the existing directory.',
+    reference: 'human-answer:2026-12-18',
+  })
+  assert.equal(secondAnswer.isError, false, secondAnswer.text)
+  assert.equal(secondAnswer.result.value.execution, 4)
+  assert.equal(secondAnswer.result.value.task.execution, 'pending')
+  assert.equal(secondAnswer.result.value.task.executionEntries.length, 4)
+  assert.deepEqual(
+    secondAnswer.result.value.task.executionEntries.map(entry => entry.status),
+    ['needs-decision', 'answered', 'needs-decision', 'answered'],
+  )
+})
+
+test('answer refuses every state except needs-decision and never reopens a done Task', async () => {
+  const { workspace, agent } = await createBoundWorkspace('answer-guard')
+  const pendingPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-pending.md',
+    stateTicket('01', 'Already pending', 'pending'),
+  )
+  const pendingBefore = await readFile(pendingPath, 'utf8')
+  const pendingAnswer = await callTask(agent, {
+    action: 'answer', feature: 'demo', task: 'demo/01', answer: 'Too late to answer',
+  })
+  assert.equal(pendingAnswer.isError, true)
+  assert.match(pendingAnswer.text, /not needs-decision/)
+  assert.equal(await readFile(pendingPath, 'utf8'), pendingBefore, 'a pending Task is not changed by answer')
+
+  const donePath = await writeTicket(
+    workspace,
+    'demo',
+    '02-done.md',
+    stateTicket('02', 'Already done', 'done'),
+  )
+  const doneBefore = await readFile(donePath, 'utf8')
+  const doneAnswer = await callTask(agent, {
+    action: 'answer', feature: 'demo', task: 'demo/02', answer: 'Reopen please',
+  })
+  assert.equal(doneAnswer.isError, true)
+  assert.match(doneAnswer.text, /not needs-decision/)
+  assert.equal(await readFile(donePath, 'utf8'), doneBefore, 'done is terminal and answer never reopens it')
+
+  const missingAnswer = await callTask(agent, { action: 'answer', feature: 'demo', task: 'demo/01' })
+  assert.equal(missingAnswer.isError, true)
+  assert.match(missingAnswer.text, /answer is required/)
+})

@@ -16,6 +16,7 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import {
   EXECUTION_STATES,
   REPORT_STATUSES,
+  appendExecutionAnswer,
   appendExecutionReport,
   bugTextSimilarity,
   isBugKind,
@@ -199,6 +200,18 @@ export interface TaskSetExecutionInput extends TaskQueryInput {
 }
 
 /**
+ * Input for recording the human answer that reopens one `needs-decision`
+ * Task. The answer is mandatory: it is appended to `## Executions` and the
+ * Task returns to `pending`, so a reopened Task can never skip its recorded
+ * human answer.
+ */
+export interface TaskAnswerInput extends TaskQueryInput {
+  task: string
+  answer: string
+  reference?: string
+}
+
+/**
  * Input for applying the post-integration verification gate's verdict. This is
  * plugin-internal: it is the only path that may move a `blocked` Task back to
  * `done` after a passing verification re-run, or move a `done` Task to
@@ -322,6 +335,8 @@ export interface TaskOperations {
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
+  /** Record the human answer and reopen a needs-decision Task to pending. */
+  answer(input: TaskAnswerInput): Promise<TaskMutationResult>
   /** Apply the verification gate's verdict without a Worker transition. */
   setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
@@ -1166,6 +1181,16 @@ export function createTaskOperations(
             `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before changing it.`,
           )
         }
+        if (current === 'needs-decision' && state === 'pending') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is needs-decision and cannot go straight to pending; `
+              + 'record the human answer with the superagent_task "answer" action, which appends it under '
+              + '## Executions and returns the Task to pending. '
+              + `Allowed from needs-decision: ${allowedTargets(current).join(', ')}.`,
+            { from: current, to: state },
+          )
+        }
         if (current !== state && !isLegalTransition(current, state)) {
           throw new TaskOperationError(
             'invalid-transition',
@@ -1211,6 +1236,63 @@ export function createTaskOperations(
           feature,
           task: buildTaskView(updated, refreshed, feature),
           changed,
+        }
+      })
+    },
+
+    async answer(input) {
+      const feature = normalizeFeature(input.feature)
+      const answer = typeof input.answer === 'string' ? input.answer.trim() : ''
+      if (answer === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty answer is required: the human answer is appended under ## Executions before the Task returns to pending.',
+        )
+      }
+      const reference = typeof input.reference === 'string' ? input.reference.trim() : ''
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for answer.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? 'pending'
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before recording an answer.`,
+          )
+        }
+        if (current !== 'needs-decision') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not needs-decision; only a needs-decision Task can record a human answer and return to pending.`,
+            { from: current, to: 'pending' },
+          )
+        }
+        const appended = appendExecutionAnswer(ticket.content, {
+          answer,
+          ...(reference === '' ? {} : { reference }),
+          time: new Date().toISOString(),
+        })
+        const content = writeExecutionState(appended.content, {
+          execution: 'pending',
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
         }
       })
     },
