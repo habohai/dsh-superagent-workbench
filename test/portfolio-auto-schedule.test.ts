@@ -415,3 +415,97 @@ test('a failed wake is not retried for the same candidate set until the backoff 
   assert.equal(attempts, 2, 'a later tick retries after the backoff')
   assert.equal(warnings.length, 2)
 })
+
+test('an unanswered wake is retried a bounded number of times and then exposed as woken-not-started', async () => {
+  const prompts: SessionPromptRequest[] = []
+  const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(schedulerDeps({ authority: active, prompts }), {
+    now: () => clock,
+    wakeRetryMs: 10_000,
+    maxWakeAttempts: 3,
+  })
+
+  const first = await scheduler.tick()
+  assert.equal(first.status, 'prompted')
+  assert.equal(prompts.length, 1)
+  let state = scheduler.snapshot()
+  assert.equal(state?.awaitingStart, true, 'a delivered wake is readable as woken but not started')
+  assert.equal(state?.wakeAttempts, 1)
+  assert.equal(state?.maxWakeAttempts, 3)
+  assert.equal(state?.lastWokenAt, new Date(NOW).toISOString())
+  assert.equal(state?.nextRetryAt, new Date(NOW + 10_000).toISOString())
+  assert.match(state?.message ?? '', /has not delegated/u)
+
+  // Inside the retry window the same signature is not prompted again.
+  clock += 9_999
+  assert.equal((await scheduler.tick()).status, 'already-prompted')
+  assert.equal(prompts.length, 1)
+
+  // The window elapses: the Host re-wakes the controller for the same candidates.
+  clock += 1
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  assert.equal(prompts.length, 2)
+  assert.equal(scheduler.snapshot()?.wakeAttempts, 2)
+
+  // Third and last attempt.
+  clock += 10_000
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  assert.equal(prompts.length, 3)
+
+  // The retry budget is bounded: no further prompt is sent for this signature.
+  clock += 10_000
+  const exhausted = await scheduler.tick()
+  assert.equal(exhausted.status, 'woken-not-started')
+  assert.equal(prompts.length, 3)
+  clock += 10 * 60_000
+  assert.equal((await scheduler.tick()).status, 'woken-not-started')
+  assert.equal(prompts.length, 3, 'the exhausted retry budget never prompts again')
+
+  state = scheduler.snapshot()
+  assert.equal(state?.status, 'woken-not-started')
+  assert.equal(state?.awaitingStart, true, 'the exhausted state is still readable as not started')
+  assert.equal(state?.wakeAttempts, 3)
+  assert.equal(state?.nextRetryAt, undefined)
+  assert.match(state?.message ?? '', /has not delegated/u)
+  assert.deepEqual(state?.candidates.map(candidate => candidate.feature), ['alpha'])
+})
+
+test('a changed candidate set clears the woken-not-started state and starts a fresh bounded retry', async () => {
+  const prompts: SessionPromptRequest[] = []
+  const candidates: PortfolioAutoScheduleCandidate[] = [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
+  ]
+  const active = authority({
+    kind: 'selected',
+    items: [
+      { workspace: '/ws/one', feature: 'alpha' },
+      { workspace: '/ws/one', feature: 'beta' },
+    ],
+  })
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(schedulerDeps({ authority: active, prompts, candidates }), {
+    now: () => clock,
+    wakeRetryMs: 10_000,
+    maxWakeAttempts: 1,
+  })
+
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  clock += 10_000
+  assert.equal((await scheduler.tick()).status, 'woken-not-started')
+  assert.equal(prompts.length, 1)
+
+  // The controller delegated alpha and a newly ready beta appears: that is a
+  // new candidate signature, so the wake budget resets and beta is prompted.
+  candidates.splice(0, candidates.length, { workspace: '/ws/one', feature: 'beta', ready: ['beta/01'] })
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  assert.equal(prompts.length, 2)
+  assert.equal(scheduler.snapshot()?.wakeAttempts, 1)
+  assert.equal(scheduler.snapshot()?.status, 'prompted')
+
+  // Once no candidate is left the readable state says so and is not awaiting.
+  candidates.splice(0, candidates.length)
+  assert.equal((await scheduler.tick()).status, 'no-candidates')
+  assert.equal(scheduler.snapshot()?.awaitingStart, false)
+  assert.equal(scheduler.snapshot()?.wakeAttempts, 0)
+})

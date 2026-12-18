@@ -39,6 +39,7 @@ import type {
   PortfolioRunAuthorityScope,
 } from './portfolio-run-authority.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
 
 /**
  * Provisional human-only command name. The spec's command-name question is
@@ -85,6 +86,8 @@ export interface PortfolioAuthorityStatusResult {
   authority?: PortfolioRunAuthorityRecord
   /** The spec's still-undecided items, verbatim. */
   openDecisions: string[]
+  /** The Host auto-scheduler's readable wake state, when a scheduler is wired. */
+  autoSchedule?: PortfolioAutoScheduleState
   message: string
 }
 
@@ -379,6 +382,8 @@ export function createPortfolioRunAuthorityOperations(
   deps: {
     workspace: Pick<WorkspaceOperations, 'list'>
     store?: PortfolioRunAuthorityStore
+    /** Read the Host auto-scheduler's readable wake state for the status read. */
+    autoSchedule?: () => PortfolioAutoScheduleState | undefined
   },
 ): PortfolioRunAuthorityOperations {
   const store = deps.store ?? new PortfolioRunAuthorityStore()
@@ -388,10 +393,13 @@ export function createPortfolioRunAuthorityOperations(
     async status(input = {}) {
       input.signal?.throwIfAborted()
       const state = await store.read()
+      const autoSchedule = deps.autoSchedule?.()
       return {
         ...(state.authority === undefined ? {} : { authority: state.authority }),
         openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
-        message: statusMessage(state.authority),
+        ...(autoSchedule === undefined ? {} : { autoSchedule }),
+        message: statusMessage(state.authority)
+          + (autoSchedule?.awaitingStart === true ? ` Automatic scheduling: ${autoSchedule.message}` : ''),
       }
     },
 
