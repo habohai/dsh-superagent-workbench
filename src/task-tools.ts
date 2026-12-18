@@ -434,9 +434,9 @@ export function registerTaskTools(
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'need_you', 'readiness', 'set_execution', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        enum: ['list', 'need_you', 'readiness', 'set_execution', 'answer', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
-        description: 'Task operation to perform. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.',
+        description: 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.',
       },
       feature: {
         type: 'string',
@@ -455,6 +455,10 @@ export function registerTaskTools(
         type: 'string',
         description: 'Active Worker name/id when setting running; must be omitted or none otherwise. Also the Worker name for append_report when not defaulted.',
       },
+      answer: {
+        type: 'string',
+        description: 'Human answer recorded by the answer action; mandatory. It is appended under ## Executions and the needs-decision Task returns to pending.',
+      },
       reportStatus: {
         type: 'string',
         enum: ['done', 'blocked', 'needs-decision', 'failed'],
@@ -466,7 +470,7 @@ export function registerTaskTools(
       },
       reference: {
         type: 'string',
-        description: 'Report reference (path, commit, or link) for append_report.',
+        description: 'Reference (path, commit, or link) for append_report or answer.',
       },
       needs: {
         type: 'array',
@@ -605,6 +609,30 @@ export function registerTaskTools(
           feature: result.feature,
           task: result.task,
           changed: result.changed,
+        }
+      }
+      if (action === 'answer') {
+        if (args.task === undefined) throw new Error('task is required for answer.')
+        if (args.answer === undefined) throw new Error('answer is required for answer.')
+        const result = await operations.answer({
+          agent,
+          feature,
+          task: args.task,
+          answer: args.answer,
+          ...(args.reference === undefined ? {} : { reference: args.reference }),
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Task ${result.task.id} recorded the human answer as Execution `
+            + `${result.execution ?? result.task.executionEntries.length} and is ${result.task.execution} again `
+            + '(ready for scheduling).'
+            + (result.changed ? ' The answer was appended under ## Executions.' : ' The same answer was already recorded.'),
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+          ...(result.execution === undefined ? {} : { execution: result.execution }),
         }
       }
       if (action === 'append_report') {
