@@ -1,0 +1,445 @@
+/**
+ * Worker dispatch and Task Packet execution.
+ *
+ * Responsibility: validating the Task Packet, submitting the worktree queue
+ * request and continuing it after a wake, dispatching the real Worker,
+ * handling settled dispatch results, the single pre-authorized repair retry,
+ * and applying worktree-queue terminal results to the run state.
+ */
+
+import { isIntegrationQueueTerminal } from '../integration-queue.js'
+import type { IntegrationQueueRequest } from '../integration-queue.js'
+import { integrationQueueFailure } from '../task-integration-operations.js'
+import type { TaskView } from '../task-operations.js'
+import type { WorkerDispatchResult } from '../worker-operations.js'
+import type { WorkspaceRunPendingRequest } from '../workspace-run.js'
+import type { SettledDispatch, WorkspaceRunTaskPlan } from './contracts.js'
+import {
+  applyRepair,
+  errorText,
+  packetInput,
+  recordContext,
+  repairHasEffect,
+  signalOption,
+  workerReportCount,
+} from './plan.js'
+import type { RunStateHelpers, WorkspaceRunExecution } from './run-state.js'
+
+/**
+ * Build the Worker-dispatch helpers for one run execution.
+ * @param run - shared per-invocation run state.
+ * @param helpers - bound state mutation helpers.
+ */
+export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunStateHelpers) {
+  const { ctx, taskPackets, workers, tasks, integration, context } = run.rt
+  const {
+    agent,
+    feature,
+    input,
+    runControl,
+    warnings,
+    capacityWaits,
+    attempts,
+    plans,
+    settled,
+    inFlight,
+    dispatchedTaskIds,
+    pendingOps,
+    integrationDue,
+  } = run
+  const { updateRunTask, recordTaskResult, syncCapacityWaitReason } = helpers
+
+  /** The single Worker dispatch after its worktree exists and the packet validates. */
+  const dispatchWorker = async (
+    taskId: string,
+    plan: WorkspaceRunTaskPlan,
+    signal: AbortSignal | undefined,
+  ): Promise<WorkerDispatchResult> => {
+    const packet = packetInput(agent, feature, taskId, plan, signal)
+    let reservedWorker: string | undefined
+    try {
+      await taskPackets.validate(packet)
+      // The caller abort signal is a soft run.stop: the loop above stops
+      // dispatching, but a Worker that is already running is left alone
+      // to finish. Only an explicit hard run.stop cancels its activation.
+      const { signal: _callerSignal, ...dispatchPacket } = packet
+      return await workers.dispatch({
+        ...dispatchPacket,
+        hardStop: runControl.hardStop.signal,
+        onCapacityWait: (wait) => {
+          const message = `Task ${taskId} is queued behind the global Worker cap: ${wait.reason}`
+          if (!warnings.includes(message)) warnings.push(message)
+          capacityWaits.set(taskId, wait.reason)
+          void syncCapacityWaitReason().catch((error) => {
+            ctx.logger.warn('superagent: persisting the global Worker wait reason failed: %o', error)
+          })
+        },
+        onWorkerReserved: async (workerId) => {
+          reservedWorker = workerId
+          runControl.runningWorkers.add(workerId)
+          await updateRunTask(taskId, {
+            attempts: attempts.get(taskId) ?? 1,
+            lastWorker: workerId,
+            execution: 'running',
+          })
+          if (capacityWaits.delete(taskId)) {
+            try {
+              await syncCapacityWaitReason()
+            } catch (error) {
+              ctx.logger.warn('superagent: clearing the global Worker wait reason failed: %o', error)
+            }
+          }
+        },
+      })
+    } finally {
+      if (reservedWorker !== undefined) runControl.runningWorkers.delete(reservedWorker)
+      if (capacityWaits.delete(taskId)) {
+        try {
+          await syncCapacityWaitReason()
+        } catch (error) {
+          ctx.logger.warn('superagent: clearing the global Worker wait reason failed: %o', error)
+        }
+      }
+    }
+  }
+
+  const handleDispatchResult = async (
+    taskId: string,
+    result: WorkerDispatchResult,
+    allowRetry: boolean,
+    plan: WorkspaceRunTaskPlan,
+  ): Promise<void> => {
+    const attempt = attempts.get(taskId) ?? 1
+    await updateRunTask(taskId, {
+      attempts: attempt,
+      lastWorker: result.worker,
+      lastOutcome: result.outcome,
+      execution: result.execution,
+    })
+    const read = await tasks.read({
+      agent,
+      feature,
+      task: taskId,
+      ...signalOption(input.signal),
+    })
+    if (result.outcome === 'done' || result.execution === 'review') {
+      // The Ticket is in `review` now. The loop's integration scheduler
+      // enqueues the request on the Workspace serial queue without
+      // blocking this loop, and may keep dispatching other ready work.
+      integrationDue.add(taskId)
+      return
+    }
+
+    const reports = workerReportCount(read.task)
+    const canRepair = repairHasEffect(plan)
+    if (allowRetry && run.stop === undefined && reports <= 1 && canRepair) {
+      const retryPlan = applyRepair(plan)
+      // Enqueue the retry's worktree instead of awaiting the queue: the
+      // retry continues through the same suspend/resume path.
+      await beginDispatch(taskId, retryPlan, true, {
+        execution: result.execution,
+        outcome: result.outcome,
+        worker: result.worker,
+        reportStatus: result.reportStatus,
+      })
+      return
+    }
+
+    const repairDetail = attempt > 1
+      ? 'after the one pre-authorized bounded repair retry'
+      : canRepair
+        ? 'without another automatic re-dispatch (retry bound or run already stopping)'
+        : 'with no pre-authorized bounded repair'
+    const message = `Task ${taskId} ended ${result.execution} ${repairDetail}; the scene is preserved for follow-up.`
+    const reason = result.execution === 'needs-decision'
+      ? 'task-needs-decision'
+      : result.execution === 'failed'
+        ? 'task-failed'
+        : 'task-blocked'
+    run.stop = run.stop ?? { reason, taskId, message }
+    const contextRecordId = await recordContext(context,
+      agent,
+      feature,
+      taskId,
+      read.task.file,
+      plan.repos.map(resource => resource.repo),
+      `Automatic run record for Task ${taskId}: stopped at execution ${result.execution}. ${message}`,
+      result.report?.unresolved ?? [],
+      [read.task.file, `worker-session:${result.worker}`],
+      warnings,
+    )
+    recordTaskResult({
+      taskId,
+      execution: result.execution,
+      outcome: result.outcome,
+      attempts: attempt,
+      retried: attempt > 1,
+      worker: result.worker,
+      workerReportStatus: result.reportStatus,
+      ...(contextRecordId === undefined ? {} : { contextRecordId }),
+      message,
+    })
+    await updateRunTask(taskId, { execution: result.execution, lastOutcome: result.outcome })
+  }
+
+  /** Record the failure of the one pre-authorized bounded repair retry. */
+  const recordRepairDispatchFailure = async (
+    taskId: string,
+    error: unknown,
+    retryResult: NonNullable<WorkspaceRunPendingRequest['retryResult']>,
+    plan: WorkspaceRunTaskPlan | undefined,
+  ): Promise<void> => {
+    const message = `Bounded repair retry for Task ${taskId} could not be dispatched without new authorization: ${errorText(error)}`
+    run.stop = run.stop ?? { reason: 'repair-failed', taskId, message }
+    let file: string | undefined
+    try {
+      file = (await tasks.read({
+        agent,
+        feature,
+        task: taskId,
+        ...signalOption(input.signal),
+      })).task.file
+    } catch {
+      file = undefined
+    }
+    const contextRecordId = await recordContext(context,
+      agent,
+      feature,
+      taskId,
+      file,
+      (plan?.repos ?? []).map(resource => resource.repo),
+      `Automatic run record for Task ${taskId}: the pre-authorized bounded repair could not be applied. ${message}`,
+      [message],
+      file === undefined
+        ? []
+        : [file, ...(retryResult.worker === undefined ? [] : [`worker-session:${retryResult.worker}`])],
+      warnings,
+    )
+    recordTaskResult({
+      taskId,
+      execution: retryResult.execution,
+      outcome: retryResult.outcome,
+      attempts: attempts.get(taskId) ?? 1,
+      retried: true,
+      ...(retryResult.worker === undefined ? {} : { worker: retryResult.worker }),
+      ...(retryResult.reportStatus === undefined ? {} : { workerReportStatus: retryResult.reportStatus }),
+      ...(contextRecordId === undefined ? {} : { contextRecordId }),
+      message,
+    })
+    await updateRunTask(taskId, {
+      attempts: attempts.get(taskId) ?? 1,
+      lastOutcome: 'repair-failed',
+      execution: retryResult.execution,
+    })
+  }
+
+  /** Dispatch one Worker (packet validation + Host dispatch) in flight. */
+  const runWorker = (
+    taskId: string,
+    plan: WorkspaceRunTaskPlan,
+    retry: boolean,
+    retryResult?: WorkspaceRunPendingRequest['retryResult'],
+  ): void => {
+    const promise = (async () => {
+      try {
+        const result = await dispatchWorker(taskId, plan, input.signal)
+        settled.push({ taskId, result, plan, retry, ...(retryResult === undefined ? {} : { retryResult }) })
+      } catch (error) {
+        settled.push({ taskId, error, plan, retry, ...(retryResult === undefined ? {} : { retryResult }) })
+      }
+    })()
+    inFlight.set(taskId, promise)
+  }
+
+  /**
+   * Apply the terminal result of one worktree queue request. A success
+   * continues the dispatch (packet validation then Worker dispatch); a
+   * failure becomes a dispatch error or the bounded-repair failure.
+   */
+  const applyWorktreeRequest = async (
+    request: IntegrationQueueRequest,
+    op: WorkspaceRunPendingRequest,
+  ): Promise<void> => {
+    const taskId = op.taskId
+    const basePlan = plans.get(taskId)
+    if (request.status !== 'done') {
+      const detail = request.status === 'failed'
+        ? integrationQueueFailure(request).message
+        : (request.result?.message ?? `the worktree request ${request.id} ended ${request.status}`)
+      const error = new Error(detail)
+      if (op.retry === true) {
+        await recordRepairDispatchFailure(
+          taskId,
+          error,
+          op.retryResult ?? { execution: 'pending', outcome: 'failed' },
+          basePlan,
+        )
+      } else {
+        settled.push({ taskId, error, ...(basePlan === undefined ? {} : { plan: basePlan }) })
+      }
+      return
+    }
+    if (basePlan === undefined) {
+      const message = `Task ${taskId} became ready without a Task Packet input; describe its plan and start a new explicit run.`
+      run.stop = run.stop ?? { reason: 'plan-required', taskId, message }
+      recordTaskResult({
+        taskId,
+        execution: 'pending',
+        outcome: 'plan-required',
+        attempts: attempts.get(taskId) ?? 1,
+        retried: true,
+        message,
+      })
+      return
+    }
+    runWorker(
+      taskId,
+      op.retry === true ? applyRepair(basePlan) : basePlan,
+      op.retry === true,
+      op.retryResult,
+    )
+  }
+
+  /**
+   * Begin one dispatch: bump the attempt, submit the worktree request to
+   * the serial integration queue and return immediately. When the
+   * worktree exists (maybe after a suspend/wake) the Worker dispatch
+   * continues. Read-only Tasks have no worktree stage.
+   */
+  const beginDispatch = async (
+    taskId: string,
+    plan: WorkspaceRunTaskPlan,
+    retry: boolean,
+    retryResult?: NonNullable<WorkspaceRunPendingRequest['retryResult']>,
+  ): Promise<void> => {
+    attempts.set(taskId, (attempts.get(taskId) ?? 0) + 1)
+    if (!retry) dispatchedTaskIds.push(taskId)
+    if (plan.readOnly === true) {
+      runWorker(taskId, plan, retry, retryResult)
+      return
+    }
+    let request: IntegrationQueueRequest
+    try {
+      request = await integration.enqueueCreateWorktree({
+        agent,
+        feature,
+        task: taskId,
+        repos: plan.repos.map(resource => resource.repo),
+        ...signalOption(input.signal),
+      })
+    } catch (error) {
+      if (retry) {
+        await recordRepairDispatchFailure(
+          taskId,
+          error,
+          retryResult ?? { execution: 'pending', outcome: 'failed' },
+          plan,
+        )
+      } else {
+        settled.push({ taskId, error, plan })
+      }
+      return
+    }
+    const op: WorkspaceRunPendingRequest = {
+      requestId: request.id,
+      purpose: 'worktree',
+      taskId,
+      ...(retry
+        ? { retry: true, ...(retryResult === undefined ? {} : { retryResult }) }
+        : {}),
+    }
+    if (isIntegrationQueueTerminal(request.status)) {
+      await applyWorktreeRequest(request, op)
+      return
+    }
+    pendingOps.push(op)
+  }
+
+  const handleSettled = async (item: SettledDispatch): Promise<void> => {
+    const plan = item.plan ?? plans.get(item.taskId)
+    if (item.error !== undefined || item.result === undefined) {
+      if (item.retry === true) {
+        await recordRepairDispatchFailure(
+          item.taskId,
+          item.error,
+          item.retryResult ?? { execution: 'pending', outcome: 'failed' },
+          plan,
+        )
+        return
+      }
+      const message = `Task ${item.taskId} could not be prepared or dispatched: ${errorText(item.error)}`
+      run.stop = run.stop ?? { reason: 'dispatch-failed', taskId: item.taskId, message }
+      let task: TaskView | undefined
+      try {
+        task = (await tasks.read({
+          agent,
+          feature,
+          task: item.taskId,
+          ...signalOption(input.signal),
+        })).task
+      } catch {
+        task = undefined
+      }
+      recordTaskResult({
+        taskId: item.taskId,
+        execution: task?.execution ?? 'pending',
+        outcome: 'dispatch-error',
+        attempts: attempts.get(item.taskId) ?? 1,
+        retried: (attempts.get(item.taskId) ?? 1) > 1,
+        message,
+      })
+      await updateRunTask(item.taskId, {
+        attempts: attempts.get(item.taskId) ?? 1,
+        lastOutcome: 'dispatch-error',
+        ...(task === undefined ? {} : { execution: task.execution }),
+      })
+      return
+    }
+    if (plan === undefined) {
+      const message = `Task ${item.taskId} became ready without a Task Packet input; describe its plan and start a new explicit run.`
+      run.stop = run.stop ?? { reason: 'plan-required', taskId: item.taskId, message }
+      recordTaskResult({
+        taskId: item.taskId,
+        execution: item.result.execution,
+        outcome: item.result.outcome,
+        attempts: attempts.get(item.taskId) ?? 1,
+        retried: (attempts.get(item.taskId) ?? 1) > 1,
+        worker: item.result.worker,
+        workerReportStatus: item.result.reportStatus,
+        message,
+      })
+      return
+    }
+    try {
+      await handleDispatchResult(
+        item.taskId,
+        item.result,
+        item.retry === true ? false : run.stop === undefined,
+        plan,
+      )
+    } catch (error) {
+      const message = `Task ${item.taskId} outcome handling failed: ${errorText(error)}`
+      run.stop = run.stop ?? { reason: 'run-failed', taskId: item.taskId, message }
+      recordTaskResult({
+        taskId: item.taskId,
+        execution: item.result.execution,
+        outcome: 'handling-error',
+        attempts: attempts.get(item.taskId) ?? 1,
+        retried: (attempts.get(item.taskId) ?? 1) > 1,
+        worker: item.result.worker,
+        workerReportStatus: item.result.reportStatus,
+        message,
+      })
+    }
+  }
+
+  return {
+    dispatchWorker,
+    handleDispatchResult,
+    recordRepairDispatchFailure,
+    runWorker,
+    applyWorktreeRequest,
+    beginDispatch,
+    handleSettled,
+  }
+}

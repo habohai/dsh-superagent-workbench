@@ -69,6 +69,24 @@ Back to the [DETAIL index](../DETAIL.en.md). This file covers only `/workspace-r
 - The wrap-up summary includes completed Tasks, open issues, still-unrepaired bug tickets, closeable external issues, preserved worktrees/branches, and human next steps; it does not automatically change implementation, create a PR, git push, or merge to trunk.
 - `close_issues` is available only to the main Session, after explicit human authorization (an orchestrator is refused with `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN`): the human either selects the issues listed by the closeout or explicitly approves the whole `closeAllCloseable` batch; without authorization it only reports the closeable list and changes nothing external. Close results and failure reasons are written back onto the ticket, and an issue already recorded as closed is never closed twice.
 
+### Run-domain code structure (`src/workspace-run/`)
+
+`src/workspace-run-operations.ts` is now only a facade: its public exports, `WorkspaceRunError`, `resolveWorkspaceFeature`, and the signature of `createWorkspaceRunOperations(ctx, deps)` are unchanged, so caller import paths stay the same. The implementation lives under `src/workspace-run/`, assembled by `operations.ts`:
+
+- `contracts.ts`: the public request/result/error contracts, internal `StopState` / `ActiveRunControl` / `SettledDispatch` types, `WorkspaceRunDeps`, and the resolved `WorkspaceRunRuntime`.
+- `plan.ts`: feature and plan resolution, repair validation/normalisation, explicit-invocation scanning, Task Packet shaping, the Context record helper, and pure progress helpers.
+- `grant-authority.ts`: the bound Workspace root, the orchestrator grant's Workspace root check, and the check that the delegated plan cannot change.
+- `lease-capacity.ts`: acquiring/reclaiming the feature-level run lease, Worker capacity calculation, and the run heartbeat timer.
+- `run-control.ts`: stop-checkpoint decisions and run owner / ancestor-chain authorisation.
+- `run-state.ts`: the mutable state of one run invocation plus the persistence helpers for progress, Task state, results, and the global Worker-cap waitReason.
+- `worker-dispatch.ts`: Task Packet validation, beginning/continuing the worktree request, Worker dispatch, settled-result handling, and the one pre-authorized repair retry.
+- `integration-queue.ts`: submitting and reaping integration-queue requests, applying their results (integrate / verify / closeout), and the waiting-integration suspension summary.
+- `run-lifecycle.ts`: `runStart` startup validation, state initialisation, the main loop, the overall-review gate, and finalize.
+- `orchestrator.ts`: grant issue / status / stop / delegate, suspended-run wake messages, and orchestrator terminal-report handling.
+- `operations.ts`: resolves store/heartbeat defaults, creates the shared runtime, and assembles the domains above.
+
+Recovery remains in the existing `src/run-recovery-operations.ts` (it was never part of this 3506-line file and is unchanged by this split). The split only moves code and adjusts imports/scoping: criteria, log text, error codes, state transitions, and timing are unchanged.
+
 ### By-domain registration (`src/register/`)
 
 - `apply()` in `src/index.ts` only does: validate `Config` → `createRegisterShared` builds `shared` → call `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` in order → run the deferred registrations → centrally install the role policy and the `portfolioAutoScheduler`. `shared` (`src/register/shared.ts`) carries only cross-domain dependencies (stores, git, the validated `Config`, run / lease / authority read-write handles); each domain creates its own operations. The role-restore listener is registered before every domain's Worker visibility listener (`agent/created` is dispatched serially).
