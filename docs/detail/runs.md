@@ -74,3 +74,9 @@
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。
 - `src/register/runs.ts` 的 `registerRuns(ctx, shared)` 创建并注册 run 域：`createFinalReviewOperations` 与 `superagent_review`、`createWorkspaceRunOperations` 与 `superagent_run`、`createRunRecoveryOperations` 与 `superagent_recover`，以及 `workspace-run` / `workspace-implement-spec` skill。它从 `shared.tasks` 取 TaskOperations / worktree / Task Packet / Worker / 集成句柄，从 `shared.workspace` 取 Workspace / context operations，并读写共享的 run / grant / lease / review store。
 - 其余域：`src/register/workspace.ts` 负责 Workspace / init / context / 只读 route / workspace 命令，`src/register/tasks.ts` 负责 Task 与 Worker、planning wakeup、Task Packet、worktree / 集成 / 外部 issue / repair，`src/register/portfolio.ts` 负责总控、run authority 与批次。`index.ts` 只 `export *` 再导出各域导出，调用方 import 路径不变；新增 run 域工具只改 `src/register/runs.ts` 与工具文件。完整分工见[任务与工作流](tasks.md)的「按域注册」。
+
+### Host 测试按域拆文件（`test/host/`）
+
+- `test/host/*.test.mjs` 是真实 Host 契约测试；`pnpm test:host` 用该通配自动收集所有主题文件（`--test-concurrency=1`），新增文件不需要改脚本。`test/host/helpers/` 只放共享 fixture，不会被当成测试收集。
+- 新增 host 测试放进与改动域同名的文件，**不再**追加到 `orchestrator.test.mjs` 末尾：该大文件已按主题拆分并删除，拆成 `orchestrator-delegate.test.mjs`（委派后主会话继续对话）、`orchestrator-grant.test.mjs`（grant 白名单 / 定义权与重启后由持久 grant 恢复）、`orchestrator-review.test.mjs`（整体 review、辅助审阅者、findings 与缺 pass review 的硬检查）、`orchestrator-failure.test.mjs`（编排者失败记录与 need-you）和 `orchestrator-scope-recovery.test.mjs`（编排者 scope 释放）。拆分前后 `test:host` 的用例数与通过数一致。
+- 共享的真实 Host fixture（启动 Host、脚本化 LLM adapter、常用工具名与 Workspace / Task / grant fixture）在 `test/host/helpers/orchestrator-fixture.mjs`；主题文件只保留该域自己的脚本化用例。
