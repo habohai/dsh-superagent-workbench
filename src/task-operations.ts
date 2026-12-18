@@ -345,6 +345,23 @@ export interface TaskBugReportResult extends TaskMutationResult {
   matches: TaskBugMatch[]
 }
 
+/**
+ * The state change a Task write reports to the Host's planning wake-up.
+ *
+ * The signal fires after the ticket file was written and re-read, so the wake-up
+ * never summarises a state the write did not actually persist. A signal is only
+ * a hint that something may need a person or the planning Session; the wake-up
+ * re-scans the computed `need_you` inventory before deciding to deliver.
+ */
+export interface TaskPlanningSignal {
+  taskStateChanged(input: {
+    workspace: string
+    feature: string
+    task: string
+    execution: string
+  }): void
+}
+
 /** Operations exposed through the task tool and reusable by later tickets. */
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
@@ -1015,11 +1032,14 @@ async function writeAtomic(path: string, content: string): Promise<void> {
  * Create the plugin's Task operation surface.
  * @param ctx - real Host context.
  * @param workspaceOperations - T02's shared Workspace operations and binding store.
+ * @param planningSignal - optional signal fired after a write moved a ticket to
+ *   a person state; the Host wires this to the planning-session wake-up.
  * @returns serialized Task operations for the bound main Session.
  */
 export function createTaskOperations(
   ctx: Context,
   workspaceOperations: WorkspaceOperations,
+  planningSignal?: TaskPlanningSignal,
 ): TaskOperations {
   const queues = new Map<string, Promise<void>>()
 
@@ -1054,6 +1074,30 @@ export function createTaskOperations(
 
   async function viewsFor(root: string, feature: string, tickets: LoadedTicket[]) {
     return tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+  }
+
+  /**
+   * Tell the Host's planning wake-up that a write moved a ticket into a state a
+   * person or the planning Session must look at. A failing signal must never
+   * turn a successful ticket write into a failed operation.
+   */
+  function signalPersonState(
+    root: string,
+    feature: string,
+    number: string,
+    execution: string,
+  ): void {
+    if (planningSignal === undefined) return
+    try {
+      planningSignal.taskStateChanged({
+        workspace: root,
+        feature,
+        task: `${feature}/${number}`,
+        execution,
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: signalling the planning wake-up failed: %o', error)
+    }
   }
 
   return {
@@ -1260,6 +1304,15 @@ export function createTaskOperations(
         const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        // Judge the new state after the write and re-read, never from the
+        // requested input: only a real transition into a person state wakes
+        // the Workspace planning Session.
+        const nextExecution = updated.parsed.execution ?? 'pending'
+        if (changed
+          && nextExecution !== current
+          && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
+          signalPersonState(root, feature, updated.number, nextExecution)
         }
         return {
           workspace: root,
@@ -1552,6 +1605,13 @@ export function createTaskOperations(
         const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        // A Worker Report that blocks the Task or asks for a decision makes it a
+        // person-stage row in need_you even though `**Execution:**` stays
+        // running; judge the freshly appended Report, and let the idempotent
+        // repeat (changed === false) stay silent.
+        if (appended.changed && (input.status === 'blocked' || input.status === 'needs-decision')) {
+          signalPersonState(root, feature, updated.number, input.status)
         }
         return {
           workspace: root,

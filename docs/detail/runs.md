@@ -16,6 +16,15 @@
 - 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 git push、不合并主干。
 - run 与 recovery 共享 feature 级活动租约，key = Workspace 根路径 + feature（`workspaceRunLeaseKey(root, feature)`，格式同 `workspaceRunStateKey`），持久记录在 run state 的 `leases[<key>]`（`{ id, kind: run | recovery, holder, acquiredAt, heartbeatAt, heartbeatCount }`，沿用同一串行读改写 + 临时文件 rename）：租约有效 = 持有者 Session 在 `ctx.agents` 中仍活跃 **且** `heartbeatAt` 未超过 `run.heartbeatTimeoutMs`。同一 Workspace 的不同 feature 可并行；同一 feature 的 live run 期间 recovery 与重叠 start 被拒绝。旧版本写入的 `leases[root]` Workspace 级记录仍被兼容读取：有效时阻挡该 Workspace 的每个 feature，陈旧时随 feature 获取被回收并写明原因。持有者已不在（重启/会话释放）或心跳超时的旧租约可被回收，`warnings` 写明原因（旧 holder / 旧心跳时间 / 超时值 / holder 是否 live）。`activeRuns` 也按 feature key 记录，stop / 清理不会串到同一 Workspace 的另一 feature。进程内 Map 仍做同实例互斥，但不再单独决定租约有效性。
 
+### 规划会话唤醒（planning-wakeup）
+
+- **目标与通道**：唤醒目标固定取 Workspace 记录里的 `mainSessionId`（不是总控、也不新建会话）；投递走 `sessionController.prompt`，形态与 `portfolio-auto-schedule` 的唤醒相同（`mode: 'queue'`，冷会话随之 resume），不新造传输通道。规划会话 `agent.status !== 'idle'` 时同样投递：消息排入当前轮次之后，不打断、不丢弃，本轮结束自然开始下一轮。
+- **事件源**：三个。① `superagent_task` 的 `set_execution` / `append_report` 写完票后判定新状态，转入 `blocked` 或 `needs-decision` 时发一次信号（`append_report` 判定的是 Worker Report 状态：即使票的 `**Execution:**` 仍为 `running`，Report 已 blocked / needs-decision 也进入 person 阶段）；`running` / `done` / `failed` 等其它状态不发信号。② `need_you` 是计算出来的（`needYou()` 每次扫 `.scratch`），因此不监听持久事件，而是在每次盘点时把「本次 need_you 条目集合」与进程内上次快照比较，集合变化才算一次事件；快照由 Host 启动的那次全量盘点重建。③ 总控经 `requestRepair` 写入一条 `open` 请求后发一次信号。清单同时汇总当前 Workspace 的 need_you 行与全部 open 修复请求。
+- **去抖与去重**：事件本身不投递，只标记「该 Workspace 有待办」；默认 250ms 的短窗口结束后做一次汇总投递，所以同一批里多张票同时转 `blocked` 只唤醒一次，清单包含全部条目。同一动作重复（Report 幂等重复、刷新同一条 open 请求）不改变清单，不重复唤醒；清单为空时不投递任何消息，不产生空唤醒。
+- **消息约定**：首行固定 `SUPERAGENT_REPAIR`；第二行 `SUPERAGENT_REPAIR_ITEMS ` 后跟条目 JSON（ticket 条目带 `task` / `execution` / `waitsFor`，repair 条目带 `requestId` / `requestKind` / `risk` / `status`）；其余为人类可读摘要，列出票号与状态、open 请求条数与 major / routine 分布。消息声明这是汇总而非执行指令。
+- **启动兜底**：`ctx.effect` 在插件启动时做一次全量盘点：重建每 Workspace 的进程内快照，并把停机期间错过、当前仍非空的清单补发一次；之后完全事件驱动，不增加周期扫描 tick。进程内快照不落盘，所以重启后的首次盘点把每个非空清单当作可能漏发处理（幂等的信息汇总，重复一次无害）；空清单仍然保持静默。
+- **边界与测试**：扫描经 `withPlanningWakeupScanBinding` 走 `TaskOperations.needYou`，该绑定只接受 wake-up 自己的内部 scan Agent，并复核 Workspace 记录的 `mainSessionId`，因此规划会话冷启动的 Workspace 也能盘点而普通调用者的绑定不被放宽。`src/planning-wakeup.ts` 是唯一实现；单测 `test/planning-wakeup.test.ts` 覆盖三个事件源、去抖合并、空清单、忙时 queue 与清单去重，真实 Host 契约测试 `test/host/planning-wakeup.test.mjs` 覆盖「票转 blocked → 规划会话恰好收到一条含该票的消息」。
+
 ### 停止：柔和停与硬停
 
 - 人可随时停：`superagent_run` 的 action `stop`（参数 `mode: "soft" | "hard"`，省略即默认 `soft`），或面板中的停止区（柔和/硬两种模式显式可选，默认柔和）。面板命令 `superagent-run`（`{ action: "stop", mode?, feature? }`）与工具 action 调用同一个 `operations.stop`、同一套拥有者/祖先校验。同一 Workspace 有多个 feature 的 run 同时活跃时，stop 必须给出 `feature`；省略会以 `feature-required` 拒绝并列出活跃 feature（只停指定 feature，不影响其它 feature 的 run）。

@@ -16,6 +16,7 @@ import {
   PORTFOLIO_CONTROLLER_TOOL_NAME,
 } from './portfolio-controller.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
+import type { RepairRequestPlanningSignal } from './planning-wakeup.js'
 import { RUN_PLAN_PARAMETERS } from './workspace-run-tools.js'
 
 const PORTFOLIO_WORKSPACE_SCHEMA = {
@@ -271,6 +272,7 @@ const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
 export function registerPortfolioControllerTools(
   ctx: Context,
   operations: PortfolioControllerOperations,
+  planningWakeup?: RepairRequestPlanningSignal,
 ): void {
   const zh = hostLanguage(ctx) === 'zh'
   const text = (english: string, chinese: string): string => (zh ? chinese : english)
@@ -485,6 +487,19 @@ export function registerPortfolioControllerTools(
           suggestion: args.suggestion ?? '',
           signal: exec.signal,
         })
+        // The ledger was written above. Tell the Host to wake the owning
+        // planning Session with the summarised inventory; a signal failure
+        // must never turn a recorded request into a failed tool call.
+        if (planningWakeup !== undefined) {
+          try {
+            planningWakeup.repairRequestRecorded({
+              workspace: result.request.workspace,
+              requestId: result.request.id,
+            })
+          } catch (error) {
+            ctx.logger.warn('superagent: signalling the planning wake-up after requestRepair failed: %o', error)
+          }
+        }
         return {
           action: 'requestRepair',
           message: result.message,

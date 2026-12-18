@@ -28,6 +28,7 @@ import { registerInitTools } from './init-tools.js'
 import { registerWorkspaceTools } from './tools.js'
 import { createGitRunner } from './git-runner.js'
 import { createTaskOperations } from './task-operations.js'
+import type { TaskOperations } from './task-operations.js'
 import { createTaskPacketOperations } from './task-packet-operations.js'
 import { registerTaskPacketTools } from './task-packet-tools.js'
 import { registerTaskTools } from './task-tools.js'
@@ -83,6 +84,7 @@ import {
 import { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
 import { RepairRequestStore } from './repair-requests.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
+import { createPlanningWakeup, withPlanningWakeupScanBinding } from './planning-wakeup.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -619,10 +621,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
 
   const store = new WorkspaceStore()
-  const baseOperations = createWorkspaceOperations(ctx, store)
+  // The planning wake-up scans need_you for every Workspace, including one
+  // whose planning Session is cold. Only its private scan Agents bypass the
+  // normal main-Session binding, and the wrapper re-checks the record.
+  const scanAwareOperations = withPlanningWakeupScanBinding(createWorkspaceOperations(ctx, store))
   // The Portfolio Controller is a normal Session that is never bound to a
   // Workspace: its reads and delegation name the explicit Workspace root.
-  const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(baseOperations)
+  const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(scanAwareOperations)
   // A live run orchestrator is a subagent-origin Session, never a bound main
   // Session; its Workspace check resolves through the grant root registered
   // at delegation time. Every other Agent keeps the normal main binding.
@@ -659,7 +664,38 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
-  const taskOperations = createTaskOperations(ctx, operations)
+  // The event-driven wake-up needs `TaskOperations.needYou`, which is created
+  // below; the holder keeps that one dependency late-bound without a cycle.
+  const repairRequestStore = new RepairRequestStore()
+  const taskOperationsRef: { current?: TaskOperations } = {}
+  const planningWakeup = createPlanningWakeup({
+    workspaces: operations,
+    tasks: {
+      async needYou(input) {
+        const tasks = taskOperationsRef.current
+        if (tasks === undefined) {
+          throw new Error('superagent-workbench: the planning wake-up ran before TaskOperations were created')
+        }
+        return await tasks.needYou(input)
+      },
+    },
+    repairRequests: repairRequestStore,
+    runtime: {
+      agent: sessionId => ctx.agents.get(SessionId(sessionId)),
+      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    },
+  })
+  const taskOperations = createTaskOperations(ctx, operations, planningWakeup)
+  taskOperationsRef.current = taskOperations
+  // One-shot inventory on boot: rebuild the in-process snapshot and re-deliver
+  // whatever the Host could not deliver while it was down. No periodic tick.
+  ctx.effect(() => {
+    void planningWakeup.scan().catch((error: unknown) => {
+      ctx.logger.warn('superagent: the planning wake-up startup inventory failed: %o', error)
+    })
+    return () => planningWakeup.stop()
+  }, 'superagent: planning session wake-up')
   registerWorkspaceReadRoute(ctx, operations, initOperations, taskOperations)
   registerInitTools(ctx, initOperations)
   registerWorkspaceInitSkill(ctx)
@@ -766,7 +802,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runAuthorityStore = new PortfolioRunAuthorityStore()
   const portfolioControllerStore = new PortfolioControllerStore()
-  const repairRequestStore = new RepairRequestStore()
   // Once the authority is active, the Host sweeps the authorized scope while the
   // controller is idle and wakes it with the exact ready pairs. The authority,
   // run records and grants stay the only durable scheduling state, so a Host
@@ -802,7 +837,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     repairRequests: repairRequestStore,
     autoSchedule: () => portfolioAutoScheduler.snapshot(),
   })
-  registerPortfolioControllerTools(ctx, portfolioControllerOperations)
+  registerPortfolioControllerTools(ctx, portfolioControllerOperations, planningWakeup)
   registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
   const portfolioRunAuthorityOperations = createPortfolioRunAuthorityOperations(ctx, {
     workspace: operations,
