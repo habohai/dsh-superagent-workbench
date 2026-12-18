@@ -6,9 +6,35 @@
  * deliberately does not construct a fake Host or fake service interfaces.
  */
 
+import { rmSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+
+/**
+ * A DSH_HOME owned by the whole test process. Host work is fire-and-forget
+ * (for example the orchestrator terminal observer that records a model
+ * error), so plugin data writes can still arrive after `close()`. Restoring
+ * the ambient `DSH_HOME` — usually the developer's `~/.dsh` — at that point
+ * lets such a late write land in the real plugin data files. Closing the
+ * outermost Host therefore parks the process on this temporary directory.
+ */
+const ambientDshHome = process.env.DSH_HOME
+let processIsolatedHome
+
+async function processIsolatedDshHome(workspace) {
+  if (processIsolatedHome === undefined) {
+    processIsolatedHome = await mkdtemp(join(workspace, '.host-test-dsh-home-'))
+    process.once('exit', () => {
+      try {
+        rmSync(processIsolatedHome, { recursive: true, force: true })
+      } catch {
+        // Best-effort cleanup of a gitignored test directory.
+      }
+    })
+  }
+  return processIsolatedHome
+}
 
 /**
  * Boot a temporary profile based on the official base bundle plus the real
@@ -97,8 +123,12 @@ ${typeof options.extraPatch === 'string' ? `${options.extraPatch.trimEnd()}\n` :
     try {
       await shutdown.shutdown(0)
     } finally {
-      if (previousHome === undefined) delete process.env.DSH_HOME
-      else process.env.DSH_HOME = previousHome
+      // A nested Host restores the still-open Host's home that it replaced.
+      // The ambient user home is never restored: Host work that settles after
+      // close() must stay inside this process's temporary test homes.
+      process.env.DSH_HOME = previousHome === undefined || previousHome === ambientDshHome
+        ? await processIsolatedDshHome(workspace)
+        : previousHome
       if (options.keepHome !== true) await rm(home, { recursive: true, force: true })
     }
   }
