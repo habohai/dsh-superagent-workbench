@@ -9,6 +9,7 @@ import { encodeWorkspaceCommandError } from '../src/workspace-error-contract.js'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
+const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 
 interface Registration {
   spec: { name: string; key?: string; id?: string }
@@ -169,6 +170,18 @@ function createInitHarness(
     line: string,
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    // The run-authority block is independent of the initialization flow; answer
+    // it without counting it among the Workspace requests under test.
+    if (line.startsWith(AUTHORITY_COMMAND_PREFIX)) {
+      const authorityRequest = JSON.parse(line.slice(AUTHORITY_COMMAND_PREFIX.length))
+      if (authorityRequest.action === 'status') {
+        return commandSuccess({ openDecisions: [], message: 'no run authority' })
+      }
+      if (authorityRequest.action === 'options') {
+        return commandSuccess({ workspaces: [], message: 'no option' })
+      }
+      return commandError(`unexpected authority action ${authorityRequest.action}`)
+    }
     requests.push({ agentId, line, attachments: [...attachments] })
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))

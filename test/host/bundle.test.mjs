@@ -121,6 +121,10 @@ test('the official profile bundle patch loads the plugin and its validated confi
       host.ctx.commands.find(handle.agent, 'superagent-workspace'),
       'bundle patch registered the panel session command',
     )
+    assert.ok(
+      host.ctx.commands.find(handle.agent, 'superagent-authority'),
+      'bundle patch registered the human-only run-authority command',
+    )
   } finally {
     await handle.dispose()
   }

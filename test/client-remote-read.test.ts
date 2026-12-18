@@ -8,6 +8,7 @@ import { JSDOM } from 'jsdom'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
+const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 const READ_PATH = '/superagent-workbench/api/read'
 
 interface Registration {
@@ -165,6 +166,18 @@ function createHarness(
     line: string,
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    // The panel also reads the unrelated run-authority block; answer it
+    // without counting it as a Workspace request under test.
+    if (line.startsWith(AUTHORITY_COMMAND_PREFIX)) {
+      const authorityRequest = JSON.parse(line.slice(AUTHORITY_COMMAND_PREFIX.length))
+      if (authorityRequest.action === 'status') {
+        return commandSuccess({ openDecisions: [], message: 'no run authority' })
+      }
+      if (authorityRequest.action === 'options') {
+        return commandSuccess({ workspaces: [], message: 'no option' })
+      }
+      return commandError(`unexpected authority action ${authorityRequest.action}`)
+    }
     requests.push({ agentId, line, attachments: [...attachments] })
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))

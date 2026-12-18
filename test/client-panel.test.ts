@@ -9,6 +9,7 @@ import { JSDOM } from 'jsdom'
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
 const RUN_COMMAND_PREFIX = '/superagent-run '
+const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 
 interface Registration {
   spec: { name: string; key?: string; id?: string; order?: number; label?: () => string }
@@ -91,6 +92,16 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     line: string,
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    if (line.startsWith(AUTHORITY_COMMAND_PREFIX)) {
+      const authorityRequest = JSON.parse(line.slice(AUTHORITY_COMMAND_PREFIX.length))
+      if (authorityRequest.action === 'status') {
+        return commandSuccess({ openDecisions: [], message: 'no run authority' })
+      }
+      if (authorityRequest.action === 'options') {
+        return commandSuccess({ workspaces: [], message: 'no option' })
+      }
+      return commandFailure(`unexpected authority action ${authorityRequest.action}`)
+    }
     requests.push({ agentId, line, attachments: [...attachments] })
     if (line.startsWith(RUN_COMMAND_PREFIX)) {
       const runRequest = JSON.parse(line.slice(RUN_COMMAND_PREFIX.length))

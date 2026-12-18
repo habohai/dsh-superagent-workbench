@@ -26,10 +26,11 @@
 - 主会话绑定与显式接管：一个 Workspace 只有一个主会话，一个 Session 可拥有多个 Workspace，Worker 永不成为主会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
 - 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action，确保并打开插件数据里固定的唯一总控会话（不用人新建）。
+- 「总控 run 权限」区：显示持久 run 权限的状态、授予者 / 时间与范围（human-only 命令选的范围也显示在这里），可选「全部 feature」或按 `(workspace, feature)` 勾选后授予，并在生效时撤销；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 「待你处理」区块：绑定 Workspace 的主会话里，页签读取只读 `need-you` 并列出当前 Workspace 的 person 阶段票（验收 / 阻塞 / 失败 / 待决定）；每行显示票号、标题、在等什么，并提供打开该 Workspace 绑定主会话的入口（`uiWorkspace.openSession`；导航不可用时显示不可点击提示）。没有待办时只留一行空态且不显示计数徽标；文案走 `src/client/messages.ts` 的 zh/en 字典。
 - 面板、页签、初始化范围名称/描述、客户端错误和面板 Host 操作错误跟随 DSH 全局语言（Settings → General → Language；当前 zh/en）。
 - 在 Web 与 DSH Desktop 上，面板自动打开检查与挂载的只读 `overview` / `init-status` / `need-you` 走 Host 只读 HTTP 路由（`GET /superagent-workbench/api/read`，依赖 profile 的 `webServer`），不再把只读读取写进会话时间线；Web 页面通过同源 HTTP(S) fetch 访问该路由，DSH Desktop 页面（`dsh-app://app`）通过同源 fetch 经 Desktop 的 `dsh-app` 协议桥转发到已认证的 Host。`webServer`、路由或传输不可用，或页面 origin 不是 HTTP(S) / `dsh-app://app`（如 `file:`、`data:`）时，只读读取回退到同一会话命令。共享 overview store 与一次 attach 合并读取保持不变。写操作（创建/导入/进入/接管/释放）与 `init-claim` / `init-select` 仍走 `superagent-workspace` 会话命令并保留命令记录；全局 Workspace 列表的可见范围未改变。
-- 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/待你处理/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。其他命令继续使用 DSH 通用命令卡片；命令协议、记录内容和只读路由均未改变。
+- 会话时间线中仍保留的 `superagent-workspace` 写操作与 `init-claim` / `init-select` 命令记录使用插件自定义行：标题为本地化的「Superagent 工作台」，并按 action（进入/接管/创建/导入/释放/初始化选择/领取/状态/概览/待你处理/列表/检查等）显示可读摘要；运行中、失败、请求或返回无法解析时都有可读回退。每行都有可用键盘操作的展开/收起控件，展开后显示该操作的说明以及格式化后的请求 JSON 与返回 JSON。`superagent-authority` 的授予 / 撤销命令记录也使用插件本地化命令行（`AuthorityCommandRow`）；其他命令继续使用 DSH 通用命令卡片。命令协议、记录内容和只读路由均未改变。
 - 工具/参数 description、skill description 和命令 description 在插件加载时按 DSH 已保存的 `locale.preference` 选择 zh/en；切换语言后重启 DSH 生效。skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 
 ### 初始化（`workspace-init` skill）
@@ -171,7 +172,10 @@
 - **总控可开工的依据 = run 权限范围 ∪ 批次授权条目**：`delegate` 先读该记录；pair 在生效范围内时，即使没有任何批次也能开工（`batchId` 可省），若同一 pair 还落在某个 pending 批次项上，Host 会把该项记 `started`，批次进度不丢；pair 不在范围内时，仍必须命中一个已授权批次的 pending 项（与原来一致）。两者都不命中的 pair 被拒为 `batch-item-not-authorized`，理由同时写出「权限范围覆盖了什么 / 是否已撤销」和「没有任何已授权批次点名它」，不会只给一个笼统的拒绝。并集更细的优先级与去重规则仍待补；当前靠 Host「同一 feature 只允许一张 active run grant」保证同一 feature 不会重复开工。
 - **撤销只阻止新开工**：`revokePortfolioRunAuthority` 只把记录改成 `revoked` 并写 `revokedAt` / `revokedBy?` / `revokeReason?`；重复撤销幂等，保留第一次的撤销时间。记录本身没有 `expiresAt`。已经在跑的 run 不受影响：它持有的是开办时签发的普通 run grant，run state、feature 级租约和串行集成队列都照旧，一直跑到终态。
 - **主控权限不变**：`/workspace-run` / `/workspace-implement-spec` 的 `consumedInvocationSeq` 校验、主控自己签发 run grant 的路径、以及非总控的 `delegate` 完全没有改动，也从不读这份 run 权限记录。总控的 run 权限只作用于总控 Session。
-- 总控只能读不能写：`authority_status` 只返回记录、状态、范围和 spec 的未决项；没有授予 / 扩权 / 撤销的 action。**入口仍是未决项**：human-only 命令名、范围选择 UI、谁能授予 / 撤销、扫描范围时复用哪套 ready 判定、并集优先级 / 去重细节都照 spec 记为待补（`PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS`），本实现没有替人选定。总控仍只做调度：run 权限不带来建票、改验收 / 权限边界或写 Context 权威的能力。
+- **授予 / 撤销入口（人）**：`/superagent-authority`（临时命令名，最终名仍按 spec 待补）接窄 JSON：`{"action":"status"}`、`{"action":"options"}`、`{"action":"grant","scope":...}`、`{"action":"revoke","reason"?: "..."}`。`grant` 的 `scope` 是 `{ kind: "all" }` 或 `{ kind: "selected", items: [{ workspace, feature }] }`，直接写 01 的那条记录（`grantedBy` 暂记 `human`；谁能授予 / 撤销仍待补）；`revoke` 走 01 的语义，只置 `revoked` 并写 `revokedAt` / `revokedBy` / 可选 `revokeReason`，只挡新开工。`options` 只读列出已知 Workspace 与 `.scratch/` 下的 feature 目录，供面板勾选。
+- **面板**：「总控 run 权限」区显示当前状态、授予者 / 时间和范围（命令选的范围也在这里显示），可选「全部 feature」或按 `(workspace, feature)` 勾选后授予，并在生效时撤销。面板与命令的文字都走 `src/client/messages.ts` 的 zh / en；`superagent-authority` 命令记录另有本地化 command row。范围 UI 仍是 spec 未决项，本实现用 per-feature 勾选作为临时方案。
+- **只允许人**：命令是 DSH 的 human command（`ctx.commands`），不是 Agent tool；`superagent_portfolio` 仍只有 `authority_status`，没有授予 / 扩权 / 撤销 action。每次授予 / 撤销在写记录前还会校验本 Session 日志里与本次 invocation 配对的 `command/run` 记录（`source.kind === "user"`）；没有该记录的内部 / 模型调用以 `human-command-required` 拒绝，不会写文件。
+- **未决项**：human-only 命令名、范围选择 UI、谁能授予 / 撤销、扫描范围时复用哪套 ready 判定、并集优先级 / 去重细节都照 spec 记为待补（`PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS`）。本实现只把命令名 `/superagent-authority`、per-feature 勾选和 `grantedBy: "human"` 当作临时实现选择，没有在 spec 里定案。总控仍只做调度：run 权限不带来建票、改验收 / 权限边界或写 Context 权威的能力。
 
 ### 编排者上报与自动推进
 

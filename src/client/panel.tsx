@@ -18,8 +18,22 @@ import {
   readControllerSession,
   readInitStatus,
   readNeedYou,
+  readPortfolioAuthorityGrant,
+  readPortfolioAuthorityOptions,
+  readPortfolioAuthorityRevoke,
+  readPortfolioAuthorityStatus,
 } from './api.js'
-import type { NeedYouResult, WorkspaceRequest, WorkspaceRunStopRequest, WorkspaceSummary } from './api.js'
+import type {
+  NeedYouResult,
+  PortfolioAuthorityItem,
+  PortfolioAuthorityRequest,
+  PortfolioAuthorityScope,
+  PortfolioAuthorityStatusResult,
+  PortfolioAuthorityWorkspaceOption,
+  WorkspaceRequest,
+  WorkspaceRunStopRequest,
+  WorkspaceSummary,
+} from './api.js'
 import { fallbackTranslator } from './messages.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { Translator } from './types.js'
@@ -28,6 +42,8 @@ export interface WorkspacePanelProps {
   sessionId?: string
   run: (sessionId: string | undefined, request: WorkspaceRequest) => Promise<unknown>
   stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  /** Optional human-only run-authority command bridge for the grant/revoke block. */
+  authorityRun?: (sessionId: string | undefined, request: PortfolioAuthorityRequest) => Promise<unknown>
   overview: WorkspaceOverviewStore
   t?: Translator
   /** Optional Workspace navigation; when absent the need-you rows show a hint. */
@@ -63,6 +79,18 @@ const quietButton = {
 
 type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
 
+/** Internal key separating a Workspace root from its feature name. */
+const AUTHORITY_PAIR_SEPARATOR = '\u0000'
+
+function authorityPairKey(item: PortfolioAuthorityItem): string {
+  return `${item.workspace}${AUTHORITY_PAIR_SEPARATOR}${item.feature}`
+}
+
+function authorityPairFromKey(key: string): PortfolioAuthorityItem {
+  const index = key.indexOf(AUTHORITY_PAIR_SEPARATOR)
+  return { workspace: key.slice(0, index), feature: key.slice(index + 1) }
+}
+
 function errorOf(error: unknown): PanelError {
   if (error instanceof WorkspaceClientError) {
     if (error.hostCode !== undefined) {
@@ -85,6 +113,7 @@ export function WorkspacePanel({
   sessionId,
   run,
   stopRun,
+  authorityRun,
   overview,
   t: providedT,
   openSession,
@@ -107,6 +136,14 @@ export function WorkspacePanel({
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState<string | undefined>()
   const [controllerBusy, setControllerBusy] = useState(false)
+  const [authorityStatus, setAuthorityStatus] = useState<PortfolioAuthorityStatusResult | undefined>()
+  const [authorityOptions, setAuthorityOptions] = useState<PortfolioAuthorityWorkspaceOption[]>([])
+  const [authorityMode, setAuthorityMode] = useState<'all' | 'selected'>('all')
+  const [authorityPairs, setAuthorityPairs] = useState<string[]>([])
+  const [authorityBusy, setAuthorityBusy] = useState<'grant' | 'revoke' | undefined>()
+  const [authorityNotice, setAuthorityNotice] = useState<string | undefined>()
+  const [authorityError, setAuthorityError] = useState<PanelError | undefined>()
+  const [authorityLoaded, setAuthorityLoaded] = useState(false)
 
   const resetForm = useCallback(() => {
     setSelectedRange(undefined)
@@ -193,6 +230,42 @@ export function WorkspacePanel({
     void refresh()
   }, [refresh])
 
+  const loadAuthority = useCallback(async () => {
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '') {
+      setAuthorityLoaded(true)
+      return
+    }
+    try {
+      const [statusValue, optionsValue] = await Promise.all([
+        authorityRun(sessionId, { action: 'status' }),
+        authorityRun(sessionId, { action: 'options' }),
+      ])
+      const status = readPortfolioAuthorityStatus(statusValue)
+      const options = readPortfolioAuthorityOptions(optionsValue)
+      setAuthorityStatus(status)
+      setAuthorityOptions(options.workspaces)
+      const record = status.authority
+      if (record === undefined) {
+        setAuthorityMode('all')
+        setAuthorityPairs([])
+      } else {
+        setAuthorityMode(record.scope.kind)
+        setAuthorityPairs(record.scope.kind === 'selected'
+          ? record.scope.items.map(authorityPairKey)
+          : [])
+      }
+      setAuthorityError(undefined)
+    } catch (caught) {
+      setAuthorityError(errorOf(caught))
+    } finally {
+      setAuthorityLoaded(true)
+    }
+  }, [authorityRun, sessionId])
+
+  useEffect(() => {
+    void loadAuthority()
+  }, [loadAuthority])
+
   const perform = async (key: string, request: WorkspaceRequest): Promise<void> => {
     setBusy(key)
     setError(undefined)
@@ -252,6 +325,56 @@ export function WorkspacePanel({
       setError(errorOf(caught))
     } finally {
       setControllerBusy(false)
+    }
+  }
+
+  const toggleAuthorityPair = (key: string): void => {
+    setAuthorityPairs(current => (
+      current.includes(key) ? current.filter(entry => entry !== key) : [...current, key]
+    ))
+  }
+
+  const authorityScope = (): PortfolioAuthorityScope => (
+    authorityMode === 'all'
+      ? { kind: 'all' }
+      : { kind: 'selected', items: authorityPairs.map(authorityPairFromKey) }
+  )
+
+  const grantAuthority = async (): Promise<void> => {
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    if (authorityMode === 'selected' && authorityPairs.length === 0) {
+      setAuthorityError({ key: 'authority.error.chooseScope' })
+      return
+    }
+    setAuthorityBusy('grant')
+    setAuthorityNotice(undefined)
+    setAuthorityError(undefined)
+    try {
+      const value = await authorityRun(sessionId, { action: 'grant', scope: authorityScope() })
+      readPortfolioAuthorityGrant(value)
+      setAuthorityNotice(t('authority.granted'))
+      await loadAuthority()
+    } catch (caught) {
+      setAuthorityError(errorOf(caught))
+    } finally {
+      setAuthorityBusy(undefined)
+    }
+  }
+
+  const revokeAuthority = async (): Promise<void> => {
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    setAuthorityBusy('revoke')
+    setAuthorityNotice(undefined)
+    setAuthorityError(undefined)
+    try {
+      const value = await authorityRun(sessionId, { action: 'revoke' })
+      readPortfolioAuthorityRevoke(value)
+      setAuthorityNotice(t('authority.revokedNotice'))
+      await loadAuthority()
+    } catch (caught) {
+      setAuthorityError(errorOf(caught))
+    } finally {
+      setAuthorityBusy(undefined)
     }
   }
 
@@ -335,6 +458,15 @@ export function WorkspacePanel({
       : source
   )
 
+  const authorityRecord = authorityStatus?.authority
+  const authorityScopeText = (scope: PortfolioAuthorityScope): string => {
+    if (scope.kind === 'all') return t('authority.scopeAll')
+    if (scope.items.length === 0) return t('authority.scopeEmpty')
+    return scope.items
+      .map(item => t('authority.scopePair', { workspace: item.workspace, feature: item.feature }))
+      .join(' · ')
+  }
+
   return (
     <div style={{ padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
       <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
@@ -362,6 +494,180 @@ export function WorkspacePanel({
             </button>
           )}
       </section>
+
+      {authorityRun === undefined || sessionId === undefined || sessionId === ''
+        ? null
+        : (
+          <section
+            data-authority
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('authority.title')}</div>
+            <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('authority.hint')}</div>
+            {!authorityLoaded
+              ? <div style={{ color: labelSecondary, fontSize: 12 }}>{t('authority.loading')}</div>
+              : (
+                <>
+                  {authorityStatus === undefined && authorityError !== undefined
+                    ? null
+                    : (
+                      <div
+                        data-authority-status
+                        data-authority-state={authorityRecord?.status ?? 'none'}
+                        style={{ fontSize: 12, marginBottom: 8, overflowWrap: 'anywhere' }}
+                      >
+                        {authorityRecord === undefined
+                          ? t('authority.none')
+                          : authorityRecord.status === 'active'
+                            ? t('authority.summary.active', {
+                              by: authorityRecord.grantedBy,
+                              at: authorityRecord.grantedAt,
+                              scope: authorityScopeText(authorityRecord.scope),
+                            })
+                            : t('authority.summary.revoked', {
+                              at: authorityRecord.revokedAt === undefined
+                                ? ''
+                                : t('authority.revokedAt', { at: authorityRecord.revokedAt }),
+                              by: authorityRecord.grantedBy,
+                              scope: authorityScopeText(authorityRecord.scope),
+                            })}
+                      </div>
+                    )}
+
+                  <fieldset style={{ border: 'none', padding: 0, margin: '0 0 8px' }}>
+                    <legend style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                      {t('authority.scopeLegend')}
+                    </legend>
+                    <label style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4 }}>
+                      <input
+                        type="radio"
+                        name="superagent-authority-scope"
+                        value="all"
+                        checked={authorityMode === 'all'}
+                        aria-label={t('authority.modeAll')}
+                        onChange={() => setAuthorityMode('all')}
+                      />
+                      <span>{t('authority.modeAll')}</span>
+                    </label>
+                    <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <input
+                        type="radio"
+                        name="superagent-authority-scope"
+                        value="selected"
+                        checked={authorityMode === 'selected'}
+                        aria-label={t('authority.modeSelected')}
+                        onChange={() => setAuthorityMode('selected')}
+                      />
+                      <span>{t('authority.modeSelected')}</span>
+                    </label>
+                  </fieldset>
+
+                  {authorityMode === 'selected'
+                    ? (
+                      <div data-authority-options style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 4 }}>
+                          {t('authority.optionsTitle')}
+                        </div>
+                        {authorityOptions.length === 0
+                          ? (
+                            <div style={{ fontSize: 12, color: labelSecondary }}>
+                              {t('authority.noOptions')}
+                            </div>
+                          )
+                          : authorityOptions.map(workspace => (
+                            <fieldset
+                              key={workspace.root}
+                              data-authority-workspace={workspace.root}
+                              style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
+                            >
+                              <legend style={{ fontSize: 12, color: labelSecondary }}>
+                                {workspace.title} · {workspace.root}
+                              </legend>
+                              {workspace.features.length === 0
+                                ? (
+                                  <div style={{ fontSize: 11.5, color: labelSecondary }}>
+                                    {t('authority.noFeatures')}
+                                  </div>
+                                )
+                                : workspace.features.map(feature => {
+                                  const key = authorityPairKey({ workspace: workspace.root, feature })
+                                  return (
+                                    <label
+                                      key={key}
+                                      style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        data-authority-workspace={workspace.root}
+                                        data-authority-feature={feature}
+                                        checked={authorityPairs.includes(key)}
+                                        aria-label={t('authority.pairAria', {
+                                          workspace: workspace.title,
+                                          feature,
+                                        })}
+                                        onChange={() => toggleAuthorityPair(key)}
+                                      />
+                                      <span>{feature}</span>
+                                    </label>
+                                  )
+                                })}
+                            </fieldset>
+                          ))}
+                      </div>
+                    )
+                    : null}
+
+                  <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      data-authority-grant
+                      disabled={authorityBusy !== undefined}
+                      onClick={() => { void grantAuthority() }}
+                      style={secondaryButton}
+                    >
+                      {authorityBusy === 'grant' ? t('authority.granting') : t('authority.grant')}
+                    </button>
+                    <button
+                      type="button"
+                      data-authority-revoke
+                      disabled={authorityBusy !== undefined || authorityRecord?.status !== 'active'}
+                      onClick={() => { void revokeAuthority() }}
+                      style={{ ...secondaryButton, color: danger }}
+                    >
+                      {authorityBusy === 'revoke' ? t('authority.revoking') : t('authority.revoke')}
+                    </button>
+                  </div>
+
+                  {authorityNotice === undefined
+                    ? null
+                    : (
+                      <div
+                        data-authority-notice
+                        style={{ color: labelSecondary, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                      >
+                        {authorityNotice}
+                      </div>
+                    )}
+
+                  {authorityError === undefined
+                    ? null
+                    : (
+                      <div
+                        role="alert"
+                        data-authority-error
+                        style={{ color: danger, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                      >
+                        {'key' in authorityError ? t(authorityError.key, authorityError.params) : authorityError.text}
+                      </div>
+                    )}
+
+                  <div data-authority-pending style={{ fontSize: 11.5, color: labelSecondary }}>
+                    {t('authority.pending')}
+                  </div>
+                </>
+              )}
+          </section>
+        )}
 
       {needYouError !== undefined
         ? (
