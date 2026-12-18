@@ -72,15 +72,21 @@ import type {
 } from './workspace-run.js'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  assistantOutputText,
   clearOrchestratorFailures,
+  createOrchestratorReportMessage,
   orchestratorPrompt,
   orchestratorScopes,
   orchestratorSessionName,
+  parseOrchestratorReport,
   readOrchestratorFailures,
   recordOrchestratorFailure,
+  renderOrchestratorReport,
   sameTaskPlan,
 } from './orchestrator.js'
-import type { OrchestratorScope } from './orchestrator.js'
+import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from './orchestrator.js'
+import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
+import { BatchStore } from './batch-authorization.js'
 import {
   isPortfolioControllerSession,
   portfolioControllerScopes,
@@ -749,9 +755,12 @@ export function createWorkspaceRunOperations(
     verifyTiming?: VerificationTiming
     /** Plugin-owned overall-review state read by the completion hard check. */
     reviews?: FinalReviewStore
+    /** Shared batch store, annotated with each Host-parsed orchestrator report. */
+    batches?: BatchStore
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, taskPackets, workers, integration, context } = deps
+  const batches = deps.batches
   const verifyTiming: VerificationTiming = deps.verifyTiming ?? 'each'
   const store = deps.store ?? new WorkspaceRunStore()
   const reviews = deps.reviews ?? new FinalReviewStore()
@@ -3049,6 +3058,130 @@ export function createWorkspaceRunOperations(
   }
 
   /**
+   * Record on the matching batch item that the Host parsed a report state from
+   * the orchestrator's final answer. The item lifecycle itself stays derived
+   * from the run record; this marker is the Host-side proof that the report
+   * path ran and is what `batch_status` shows.
+   */
+  async function recordBatchReport(
+    scope: OrchestratorScope,
+    state: OrchestratorReportState,
+  ): Promise<void> {
+    if (batches === undefined) return
+    const at = new Date().toISOString()
+    try {
+      await batches.run(async (batchState) => {
+        let changed = false
+        for (const batch of Object.values(batchState.batches)) {
+          for (const item of batch.items) {
+            if (item.grantId !== scope.grantId) continue
+            if (item.workspace !== scope.workspace || item.feature !== scope.feature) continue
+            item.reportState = state
+            item.reportedAt = at
+            batch.updatedAt = at
+            changed = true
+          }
+        }
+        if (!changed) return
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: recording the orchestrator report on the batch failed: %o', error)
+    }
+  }
+
+  /**
+   * Deliver one Host-parsed orchestrator report to the Session recorded as the
+   * grant's authorizer. The Host queues a normal user message with the plugin
+   * report source, which wakes that Session without the orchestrator holding
+   * any messaging tool.
+   */
+  function deliverOrchestratorReport(scope: OrchestratorScope, report: OrchestratorReport): void {
+    const authorizer = ctx.agents.get(SessionId(scope.authorizedBy))
+    if (authorizer === undefined) {
+      ctx.logger.warn(
+        'superagent: cannot deliver the report of orchestrator %s: the authorizing Session %s is not live',
+        scope.sessionId,
+        scope.authorizedBy,
+      )
+      return
+    }
+    try {
+      authorizer.followup(createOrchestratorReportMessage(
+        renderOrchestratorReport(report, {
+          workspace: scope.workspace,
+          feature: scope.feature,
+          grantId: scope.grantId,
+        }),
+        { state: report.state, grantId: scope.grantId },
+      ))
+    } catch (error) {
+      ctx.logger.warn('superagent: delivering the orchestrator report failed: %o', error)
+    }
+  }
+
+  /**
+   * Whether the run this orchestrator owns is already terminal. An interim
+   * final answer while the run is running or suspended is not a missing
+   * report: the Host can still wake the same orchestrator under the grant.
+   */
+  async function orchestratorRunTerminal(scope: OrchestratorScope): Promise<boolean> {
+    try {
+      const record = (await store.read()).runs[workspaceRunStateKey(scope.workspace, scope.feature)]
+      return record !== undefined
+        && record.grantId === scope.grantId
+        && record.owner === scope.sessionId
+        && (record.status === 'completed'
+          || record.status === 'stopped'
+          || record.status === 'needs-decision')
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run state for the orchestrator report check failed: %o', error)
+      return false
+    }
+  }
+
+  /**
+   * Handle the terminal answer of any orchestrator activation, including cold
+   * resumes woken by a Host message. A valid `SUPERAGENT_REPORT` line is
+   * delivered to the grant's authorizer and recorded on the batch. With no
+   * valid line and a terminal run, the Host records the
+   * `orchestrator-report-missing` need_you row carrying the actual closing
+   * text; a model crash keeps its existing model-error row.
+   */
+  async function handleOrchestratorEnd(info: SubagentRunEndInfo): Promise<void> {
+    const scope = orchestratorScopes.get(String(info.id))
+    if (scope === undefined) return
+    const text = assistantOutputText(info.lastAssistantMessage)
+    const report = parseOrchestratorReport(text)
+    if (report !== undefined) {
+      await recordBatchReport(scope, report.state)
+      deliverOrchestratorReport(scope, report)
+      return
+    }
+    if (info.stopReason !== 'completed') return
+    if (!(await orchestratorRunTerminal(scope))) return
+    try {
+      await recordOrchestratorFailure({
+        workspace: scope.workspace,
+        feature: scope.feature,
+        kind: 'report-missing',
+        message: `orchestrator-report-missing: run orchestrator ${scope.sessionId} finished without a valid `
+          + `SUPERAGENT_REPORT line. Closing text: ${text === '' ? '(empty)' : text}`,
+        grantId: scope.grantId,
+        orchestrator: scope.sessionId,
+        at: new Date().toISOString(),
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: recording the missing orchestrator report failed: %o', error)
+    }
+  }
+
+  ctx.on('subagent/end', (info) => {
+    void handleOrchestratorEnd(info).catch((error: unknown) => {
+      ctx.logger.warn('superagent: handling the orchestrator terminal report failed: %o', error)
+    })
+  }, { global: true })
+
+  /**
    * Release an orchestrator scope only when its run no longer needs a wake.
    * A run suspended in `waiting-integration` or `waiting-review` (or still
    * active) keeps its scope so the Host message can resume the same Session
@@ -3194,15 +3327,10 @@ export function createWorkspaceRunOperations(
       })
     const name = orchestratorSessionName(feature, issued.grantId)
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
-    // The orchestrator reports to the Session that authorized it: the root of
-    // its own subagent tree (address `lead`; a nested authorizer keeps its
-    // full tree path). It never resolves a recipient by working directory.
-    let reportTo = 'lead'
-    try {
-      reportTo = ctx.subagents.namesOf(agent).self
-    } catch {
-      // Fall back to the tree root's fixed model-facing name.
-    }
+    // The Host delivers the orchestrator's final-answer report to the Session
+    // recorded as the grant's authorizer (the Portfolio Controller for a batch
+    // run, the main Session for a direct delegate); the orchestrator prompt
+    // never names or addresses a recipient.
     orchestratorScopes.register({
       sessionId: orchestratorId,
       workspace: root,
@@ -3232,7 +3360,6 @@ export function createWorkspaceRunOperations(
             grantId: issued.grantId,
             workspace: root,
             taskCount: planEntries.size,
-            reportTo,
           }),
         }] as ContentBlock[],
         delivery: 'caller',
@@ -3285,11 +3412,13 @@ export function createWorkspaceRunOperations(
           const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
             ? ''
             : `: ${result.diagnostic}`
+          const closing = assistantOutputText(result.output)
           await recordOrchestratorFailure({
             workspace: root,
             feature,
             kind: 'model-error',
-            message: `Run orchestrator ${orchestratorId} stopped with reason ${result.stopReason}${diagnostic}.`,
+            message: `Run orchestrator ${orchestratorId} stopped with reason ${result.stopReason}${diagnostic}.`
+              + (closing === '' ? '' : ` Closing text: ${closing}`),
             grantId: issued.grantId,
             orchestrator: orchestratorId,
             at: new Date().toISOString(),

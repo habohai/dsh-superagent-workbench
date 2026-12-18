@@ -20,11 +20,13 @@ import {
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const RUN_TOOL = 'superagent_run'
+const TASK_TOOL = 'superagent_task'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
 const REVIEW_TOOL = 'superagent_review'
 
 let host
 let ctx
+let pluginModule
 let LlmAdapter
 let controllerSessionId
 const handles = []
@@ -50,17 +52,20 @@ function messageText(options) {
   }).join('\n')
 }
 
-function lastUserMessageText(options) {
-  const messages = (options.messages ?? []).filter(message => message.role === 'user')
-  return messages.length === 0 ? '' : messageText({ messages: [messages.at(-1)] })
-}
-
 function lastMessageText(options) {
   const messages = options.messages ?? []
   return messages.length === 0 ? '' : messageText({ messages: [messages.at(-1)] })
 }
 
-/** Delivered orchestrator report messages (not the controller's own prompt). */
+/** The orchestrator's initial matter text, without the generic DSH reminder. */
+function initialMatterText(options) {
+  return (options.messages ?? [])
+    .filter(message => message.role === 'user')
+    .map(message => messageText({ messages: [message] }))
+    .find(text => text.includes('# Superagent Run Orchestrator')) ?? ''
+}
+
+/** Delivered report messages (Host messages, not the controller's own prompt). */
 function reportMessagesOf(options) {
   return (options.messages ?? [])
     .filter(message => message.role === 'user')
@@ -74,9 +79,19 @@ function wakeMessagesOf(options) {
     && messageText({ messages: [message] }).includes('integration queue request'))
 }
 
-function errorCode(result) {
-  return result.result.error?.info?.code
-    ?? /\[([a-z-]+)\]\s*$/u.exec(result.text)?.[1]
+function eventText(event) {
+  const content = event.data?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter(block => block?.type === 'text').map(block => block.text).join('')
+}
+
+/** Host-delivered orchestrator reports in one Session log. */
+function hostReportsOf(agent) {
+  return agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'superagent-orchestrator-report')
+    .map(event => ({ source: event.data.source, text: eventText(event) }))
 }
 
 async function newAgent(sessionId, cwd) {
@@ -172,6 +187,23 @@ async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
   )
 }
 
+async function invokeWorkspaceRun(agent, text = '/workspace-run') {
+  agent.followup({
+    id: `workspace-run-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await agent.whenIdle()
+  const events = agent.session.snapshotEvents()
+  assert.ok(
+    events.some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'skill-invocation'
+      && event.data.source?.name === 'workspace-run'),
+    'the real Host injected the workspace-run skill instructions for the user message',
+  )
+}
+
 function batchStatePath() {
   return join(host.home, 'data', 'dsh-superagent-workbench', 'batches.json')
 }
@@ -203,6 +235,10 @@ async function waitForBatchTerminal(controller, batchId, label, timeoutMs = 3000
   }
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
 before(async () => {
   host = await openRealHost({
     extraPatch: `- id: subagent
@@ -211,7 +247,7 @@ before(async () => {
 `,
   })
   ctx = host.ctx
-  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
   ;({ LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
@@ -260,87 +296,11 @@ after(async () => {
   await host?.close()
 })
 
-test('the orchestrator reports completed / need-human / failed to the controller with same-tree send_message', async () => {
-  const controller = await ensureController()
-  const bound = await createBoundWorkspace('report-states')
-  await seedReadyFeature(bound.workspace, 'triage')
-
-  const states = ['completed', 'need-human', 'failed']
-  let step = 0
-  let delivered = 0
-  orchestratorHandlers.set('triage', async function* (options) {
-    const text = messageText(options)
-    assert.match(text, /send_message/u, 'the orchestrator prompt names the reporting tool')
-    assert.match(text, /SUPERAGENT_REPORT completed/u)
-    assert.match(text, /"lead"/u, 'the prompt names the authorizing Session by its tree address')
-    if (step < states.length) {
-      if (step > 0) {
-        assert.match(text, /message delivered to agent lead/u, 'the previous same-tree send_message succeeded')
-        delivered += 1
-      }
-      const state = states[step]
-      step += 1
-      yield* emitToolCall('send_message', {
-        agent: 'lead',
-        message: `SUPERAGENT_REPORT ${state}\nworkspace: ${bound.workspace}\nfeature: triage\ngrant: test-grant\nOne-line detail for ${state}.`,
-      })
-      return
-    }
-    assert.match(text, /message delivered to agent lead/u, 'the last same-tree send_message succeeded')
-    delivered += 1
-    yield* emitText('reported the three states')
-  })
-
-  const controllerReports = []
-  let handledReports = 0
-  controllerHandler = async function* (options) {
-    const reports = reportMessagesOf(options)
-    if (reports.length > handledReports) {
-      controllerReports.push(...reports.slice(handledReports))
-      handledReports = reports.length
-      yield* emitText('acknowledged the orchestrator report')
-      return
-    }
-    yield* emitText('Portfolio Controller ready.')
-  }
-
-  await invokeWorkspaceBatch(controller)
-  const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
-    action: 'batch_authorize',
-    items: [{ workspace: bound.workspace, feature: 'triage' }],
-  })
-  assert.equal(authorized.isError, false, authorized.text)
-  const batch = authorized.result.value.batch
-  const opened = await callTool(ctx, controller, PORTFOLIO_TOOL, {
-    action: 'batch_open',
-    batchId: batch.id,
-    items: [{ workspace: bound.workspace, feature: 'triage', plan: [runPlan('triage', '01')] }],
-  })
-  assert.equal(opened.isError, false, opened.text)
-  const orchestratorId = opened.result.value.batch.items[0].orchestrator
-  assert.equal(typeof orchestratorId, 'string')
-
-  await waitUntil(() => step >= 3 && delivered >= 3 && controllerReports.length >= 3, 'the controller to be woken by all three reports')
-  assert.equal(delivered, 3, 'all three same-tree send_message calls succeeded')
-  for (const state of states) {
-    assert.ok(
-      controllerReports.some(report => report.includes(`SUPERAGENT_REPORT ${state}`)),
-      `the controller was woken with the ${state} report`,
-    )
-  }
-  assert.ok(controllerReports.every(report => report.includes(bound.workspace) && report.includes('triage')))
-  await waitUntil(
-    () => !ctx.agents.get(orchestratorId) || ctx.agents.get(orchestratorId).status === 'idle',
-    'the orchestrator turn to finish',
-  )
-})
-
 /**
  * Scripted orchestrator for a feature that runs to completion: start the
  * granted run, resume on the Host integration wake, record the overall review
- * as pass, then report `completed` to the authorizing Session with the
- * same-tree send_message tool. Returns to the Host wake path with the same
- * grant (the Host never issues a second grant).
+ * as pass, then end its final answer with the `SUPERAGENT_REPORT` line the Host
+ * parses. It never calls a messaging tool because the Host does not grant one.
  */
 function completingOrchestrator(feature, workspace, options = {}) {
   let phase = 'initial'
@@ -352,6 +312,16 @@ function completingOrchestrator(feature, workspace, options = {}) {
     const latest = lastMessageText(turn)
     grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
     assert.ok(grantId, `the orchestrator prompt names its grant for ${feature}`)
+    const toolNames = (turn.tools ?? []).map(tool => tool.name)
+    assert.equal(
+      toolNames.includes('send_message'),
+      false,
+      'the orchestrator has no messaging tool; reporting must work without one',
+    )
+    const matter = initialMatterText(turn)
+    assert.match(matter, /final answer/u, 'the prompt explains that the Host reads the final answer')
+    assert.equal(matter.includes('send_message'), false, 'the prompt never names a messaging tool')
+    assert.match(matter, /SUPERAGENT_REPORT completed/u)
     const wakes = wakeMessagesOf(turn)
     if (wakes.length > handledWakes) {
       handledWakes = wakes.length
@@ -401,45 +371,71 @@ function completingOrchestrator(feature, workspace, options = {}) {
     }
     if (phase === 'review') {
       assert.match(latest, /Recorded overall review cycle 1/u)
-      phase = 'report'
-      yield* emitToolCall('send_message', {
-        agent: 'lead',
-        message: `SUPERAGENT_REPORT completed\nworkspace: ${workspace}\nfeature: ${feature}\ngrant: ${grantId}\nThe overall review verdict is pass.`,
-      })
-      return
-    }
-    if (phase === 'report') {
-      assert.match(latest, /message delivered to agent lead/u)
-      if (options.duplicateReport === true) {
-        phase = 'duplicate'
-        yield* emitToolCall('send_message', {
-          agent: 'lead',
-          message: `SUPERAGENT_REPORT completed\nworkspace: ${workspace}\nfeature: ${feature}\ngrant: ${grantId}\nThe overall review verdict is pass (duplicate report).`,
-        })
+      phase = 'done'
+      if (options.missingReport === true) {
+        yield* emitText('The run and its overall review finished, but I forgot the marker line.')
         return
       }
-      phase = 'done'
-      yield* emitText('reported completed to the controller')
-      return
-    }
-    if (phase === 'duplicate') {
-      assert.match(latest, /message delivered to agent lead/u)
-      phase = 'done'
-      yield* emitText('reported the duplicate completed report to the controller')
+      yield* emitText([
+        'SUPERAGENT_REPORT completed',
+        `workspace: ${workspace}`,
+        `feature: ${feature}`,
+        `grant: ${grantId}`,
+        'The overall review verdict is pass.',
+      ].join('\n'))
       return
     }
     yield* emitText('orchestrator finished')
   }
 }
 
-test('a feature that passed review is reported to the human and the batch advances to the next ready item, then ends; duplicates are idempotent', async () => {
+/** Scripted orchestrator whose run stops at a blocked Worker and reports `failed`. */
+function failingOrchestrator(feature, workspace) {
+  let phase = 'initial'
+  let handledWakes = 0
+  let grantId = ''
+  return async function* handler(turn) {
+    const text = messageText(turn)
+    const latest = lastMessageText(turn)
+    grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1] ?? grantId
+    assert.ok(grantId)
+    assert.equal((turn.tools ?? []).some(tool => tool.name === 'send_message'), false)
+    assert.equal(initialMatterText(turn).includes('send_message'), false)
+    const wakes = wakeMessagesOf(turn)
+    if (wakes.length > handledWakes) {
+      handledWakes = wakes.length
+      yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+      return
+    }
+    if (phase === 'initial') {
+      phase = 'running'
+      yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+      return
+    }
+    if (phase === 'running') {
+      assert.match(latest, /finished: stopped \(task-blocked\)/u, latest)
+      phase = 'done'
+      yield* emitText([
+        'SUPERAGENT_REPORT failed',
+        `workspace: ${workspace}`,
+        `feature: ${feature}`,
+        `grant: ${grantId}`,
+        'The Worker stopped blocked on Task 01; a person must re-authorize or retry.',
+      ].join('\n'))
+      return
+    }
+    yield* emitText('orchestrator idle')
+  }
+}
+
+test('a feature that passed review is reported to the human and the batch advances; the Host records the report on the batch', async () => {
   const controller = await ensureController()
   const bound = await createBoundWorkspace('report-advance')
   await seedReadyFeature(bound.workspace, 'alpha')
   await seedReadyFeature(bound.workspace, 'beta')
 
   const humanReports = []
-  orchestratorHandlers.set('alpha', completingOrchestrator('alpha', bound.workspace, { duplicateReport: true }))
+  orchestratorHandlers.set('alpha', completingOrchestrator('alpha', bound.workspace))
   orchestratorHandlers.set('beta', completingOrchestrator('beta', bound.workspace))
 
   let activeBatchId
@@ -506,8 +502,8 @@ test('a feature that passed review is reported to the human and the batch advanc
   assert.equal(opened.result.value.batch.items.find(item => item.feature === 'beta').status, 'pending')
 
   // alpha completes on its own → the orchestrator records the overall review
-  // pass → its same-tree report wakes the controller → the controller reports
-  // to the human and opens beta, the next pending item of the batch.
+  // pass and ends with the SUPERAGENT_REPORT line → the Host parses it and
+  // wakes the controller → the controller reports to the human and opens beta.
   await waitUntil(
     async () => {
       const stored = await readBatchFile()
@@ -532,6 +528,12 @@ test('a feature that passed review is reported to the human and the batch advanc
   assert.equal(finalBatch.items.every(item => item.status === 'completed'), true, JSON.stringify(finalBatch.items))
   assert.equal(finalBatch.items.every(item => typeof item.reviewPassedAt === 'string'), true)
   assert.equal(typeof finalBatch.endedAt, 'string', 'the batch ended when no pending item remained')
+  // The Host parsed the orchestrator's final-answer report and recorded it on
+  // the batch item before the controller advanced the item.
+  for (const item of finalBatch.items) {
+    assert.equal(item.reportState, 'completed', `the Host recorded the completed report on ${item.feature}`)
+    assert.equal(typeof item.reportedAt, 'string')
+  }
   await waitUntil(
     () => humanReports.some(report => report.includes('batch ended')),
     'the controller to report the batch end to the human',
@@ -540,7 +542,19 @@ test('a feature that passed review is reported to the human and the batch advanc
     humanReports.some(report => report.includes('Overall review passed')),
     'the controller reported the review pass to the human',
   )
-  assert.ok(humanReports.some(report => report.includes('batch ended')))
+
+  await waitUntil(
+    () => hostReportsOf(controller).filter(report => report.text.includes('SUPERAGENT_REPORT completed')).length >= 2,
+    'the Host to deliver both completed reports to the Controller',
+  )
+  const controllerReports = hostReportsOf(controller)
+  assert.ok(controllerReports.some(report => report.text.includes('SUPERAGENT_REPORT completed')
+    && report.text.includes('feature: alpha')), 'the Host delivered alpha\'s report to the Controller')
+  assert.ok(controllerReports.some(report => report.text.includes('SUPERAGENT_REPORT completed')
+    && report.text.includes('feature: beta')), 'the Host delivered beta\'s report to the Controller')
+  assert.ok(controllerReports.every(report => report.source.state === 'completed'))
+  assert.ok(controllerReports.every(report => typeof report.source.grantId === 'string'))
+
   const controllerLog = await ctx.sessionQuery.readSession(controllerSessionId)
   const assistantTexts = controllerLog.events
     .filter(event => event.type === 'assistant/message')
@@ -559,8 +573,8 @@ test('a feature that passed review is reported to the human and the batch advanc
   assert.notEqual(alpha.grantId, beta.grantId, 'each advanced item gets its own grant')
   assert.ok(alpha.orchestrator !== beta.orchestrator, 'the next feature gets its own orchestrator')
 
-  // Duplicate reports and duplicate advances change nothing: no newly passed
-  // item is reported again, no item is opened again, the batch stays ended.
+  // Repeated advances change nothing: no newly passed item is reported again,
+  // no item is opened again, the batch stays ended.
   const storedBefore = await readBatchFile()
   const repeated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
     action: 'batch_advance',
@@ -583,16 +597,13 @@ test('a feature that passed review is reported to the human and the batch advanc
   assert.equal(storedAfter.batches[activeBatchId].endedAt, storedBefore.batches[activeBatchId].endedAt)
   const snapshot = await ctx.sessionQuery.readSession(controllerSessionId)
   const reportEvents = snapshot.events
-    .filter(event => event.type === 'user/message')
-    .map(event => Array.isArray(event.data?.content)
-      ? event.data.content.filter(block => block?.type === 'text').map(block => block.text).join('')
-      : '')
-    .filter(text => text.includes('SUPERAGENT_REPORT completed'))
-  assert.equal(reportEvents.filter(text => text.includes('feature: alpha')).length, 2,
-    'the duplicate completed report from alpha reached the controller')
+    .filter(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'superagent-orchestrator-report')
+    .map(event => eventText(event))
+  assert.equal(reportEvents.filter(text => text.includes('feature: alpha')).length, 1,
+    'alpha\'s completed report reached the controller exactly once')
   assert.equal(reportEvents.filter(text => text.includes('feature: beta')).length, 1)
 })
-
 
 test('a feature waiting for a human does not stop the others; the controller aggregates and surfaces its need_you item across Workspaces', async () => {
   const controller = await ensureController()
@@ -627,6 +638,8 @@ test('a feature waiting for a human does not stop the others; the controller agg
     const latest = lastMessageText(options)
     const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
     assert.ok(grantId)
+    assert.equal((options.tools ?? []).some(tool => tool.name === 'send_message'), false)
+    assert.equal(initialMatterText(options).includes('send_message'), false)
     const wakes = wakeMessagesOf(options)
     if (wakes.length > blockedWakes) {
       blockedWakes = wakes.length
@@ -645,20 +658,17 @@ test('a feature waiting for a human does not stop the others; the controller agg
       }
       assert.match(latest, /finished: stopped \(task-blocked\)/u,
         `the Worker's blocked Report stopped the run for this feature: ${latest}`)
-      blockedPhase = 'report'
-      yield* emitToolCall('send_message', {
-        agent: 'lead',
-        message: `SUPERAGENT_REPORT need-human\nworkspace: ${first.workspace}\nfeature: blocked-one\ngrant: ${grantId}\nTask blocked-one/01 waits for a human: which color should the header be?`,
-      })
-      return
-    }
-    if (blockedPhase === 'report') {
-      assert.match(latest, /message delivered to agent lead/u)
       blockedPhase = 'done'
-      yield* emitText('reported need-human to the controller')
+      yield* emitText([
+        'SUPERAGENT_REPORT need-human',
+        `workspace: ${first.workspace}`,
+        'feature: blocked-one',
+        `grant: ${grantId}`,
+        'Task blocked-one/01 waits for a human: which color should the header be?',
+      ].join('\n'))
       return
     }
-    yield* emitText('orchestrator finished')
+    yield* emitText('orchestrator idle')
   })
   orchestratorHandlers.set('continues', completingOrchestrator('continues', second.workspace))
 
@@ -715,13 +725,33 @@ test('a feature waiting for a human does not stop the others; the controller agg
     humanSurfaced.some(text => text.includes(first.workspace) && text.includes('blocked-one')),
     `the controller surfaced the blocked feature across Workspaces: ${JSON.stringify(humanSurfaced)}`,
   )
+  await waitUntil(
+    () => hostReportsOf(controller).some(report => report.text.includes('SUPERAGENT_REPORT need-human')
+      && report.text.includes('feature: blocked-one')),
+    'the Host to deliver the need-human report to the Controller',
+  )
+  const controllerReports = hostReportsOf(controller)
+  assert.ok(controllerReports.some(report => report.text.includes('SUPERAGENT_REPORT need-human')
+    && report.text.includes('feature: blocked-one')), 'the Host delivered the need-human report')
+  assert.equal(controllerReports.some(report => report.text.includes('send_message')), false)
 
-  const finalBatch = await waitForBatchTerminal(controller, batchId, 'the continuing feature to finish')
+  await waitForBatchTerminal(controller, batchId, 'the continuing feature to finish')
+  // The Host records the parsed report on the activation teardown, so wait for
+  // both report markers before asserting the batch snapshot.
+  await waitUntil(async () => {
+    const current = await batchStatus(controller, batchId)
+    const items = current.result.value.batches[0].items
+    return items.find(item => item.feature === 'blocked-one')?.reportState === 'need-human'
+      && items.find(item => item.feature === 'continues')?.reportState === 'completed'
+  }, 'the Host to record both reports on the batch items')
+  const finalBatch = (await batchStatus(controller, batchId)).result.value.batches[0]
   const blockedItem = finalBatch.items.find(item => item.feature === 'blocked-one')
   const continuing = finalBatch.items.find(item => item.feature === 'continues')
   assert.equal(blockedItem.status, 'stopped')
   assert.equal(blockedItem.stopReason, 'task-blocked')
+  assert.equal(blockedItem.reportState, 'need-human', 'the Host recorded the need-human report on the batch item')
   assert.equal(continuing.status, 'completed', 'the other feature kept running and completed while one feature needed a human')
+  assert.equal(continuing.reportState, 'completed')
 
   // The aggregate need_you read is derived and names the Workspace and what it
   // waits for; it is not limited to the controller's working directory.
@@ -737,4 +767,113 @@ test('a feature waiting for a human does not stop the others; the controller agg
   )), `the aggregate need_you read includes the other Workspace: ${needYou.text}`)
   assert.equal(needYou.result.value.tasks.some(row => row.feature === 'continues'), false,
     'the finished feature is not a person-stage need_you row')
+})
+
+test('a directly delegated run delivers its final-answer report to the main Session, not the controller', async () => {
+  const bound = await createBoundWorkspace('report-main-recipient')
+  await seedReadyFeature(bound.workspace, 'direct')
+  orchestratorHandlers.set('direct', completingOrchestrator('direct', bound.workspace))
+
+  await invokeWorkspaceRun(bound.agent)
+  const delegated = await callTool(ctx, bound.agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'direct',
+    plan: [runPlan('direct', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const grantId = delegated.result.value.grantId
+
+  await waitUntil(
+    () => hostReportsOf(bound.agent).some(report => report.text.includes('SUPERAGENT_REPORT completed')),
+    'the Host to deliver the orchestrator report to the main Session',
+  )
+  const reports = hostReportsOf(bound.agent)
+  assert.equal(reports.length, 1, 'the main Session receives the one report of its direct delegate')
+  const text = reports[0].text
+  assert.match(text, /^SUPERAGENT_REPORT completed\n/u)
+  assert.match(text, new RegExp(`workspace: ${escapeRegExp(bound.workspace)}`, 'u'))
+  assert.match(text, /feature: direct/u)
+  assert.match(text, new RegExp(`grant: ${grantId}`, 'u'))
+  assert.match(text, /overall review verdict is pass/u)
+  assert.equal(reports[0].source.state, 'completed')
+  assert.equal(reports[0].source.grantId, grantId)
+  assert.equal(text.includes('send_message'), false, 'the delivered report never depends on a messaging tool')
+})
+
+test('a final answer without a report line records the orchestrator-report-missing need_you row with the closing text', async () => {
+  const bound = await createBoundWorkspace('report-missing')
+  await seedReadyFeature(bound.workspace, 'silent')
+  orchestratorHandlers.set('silent', completingOrchestrator('silent', bound.workspace, { missingReport: true }))
+
+  await invokeWorkspaceRun(bound.agent)
+  const delegated = await callTool(ctx, bound.agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'silent',
+    plan: [runPlan('silent', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const grantId = delegated.result.value.grantId
+
+  await waitUntil(async () => {
+    const rows = await pluginModule.readOrchestratorFailures(bound.workspace)
+    return rows.some(row => row.feature === 'silent' && row.kind === 'report-missing')
+  }, 'the Host to record the missing orchestrator report')
+
+  const failures = (await pluginModule.readOrchestratorFailures(bound.workspace))
+    .filter(row => row.feature === 'silent' && row.kind === 'report-missing')
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].grantId, grantId)
+  assert.match(failures[0].message, /orchestrator-report-missing/u)
+  assert.match(failures[0].message, /I forgot the marker line/u, 'the record carries the actual closing text')
+
+  const needYou = await callTool(ctx, bound.agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const row = needYou.result.value.tasks.find(task => task.id === 'orchestrator-report-missing:silent')
+  assert.ok(row, 'need-you carries the derived orchestrator-report-missing row')
+  assert.equal(row.stage, 'person')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.match(row.title, /Orchestrator report missing for feature silent/u)
+  assert.match(row.title, /I forgot the marker line/u)
+  assert.match(needYou.text, /orchestrator-report-missing:silent/u)
+
+  assert.equal(
+    hostReportsOf(bound.agent).some(report => report.text.includes('SUPERAGENT_REPORT')),
+    false,
+    'a missing report dispatches nothing to the main Session',
+  )
+})
+
+test('a failed orchestrator report is parsed and delivered to the main Session as well', async () => {
+  const bound = await createBoundWorkspace('report-failed')
+  await seedReadyFeature(bound.workspace, 'failing')
+  workerBehaviors['failing/01'] = {
+    reports: [report({
+      status: 'blocked',
+      artifacts: [],
+      verification: [],
+      unresolved: ['The header API is missing.'],
+      continuation: 'The Worker stopped and needs a human decision.',
+    })],
+  }
+  orchestratorHandlers.set('failing', failingOrchestrator('failing', bound.workspace))
+
+  await invokeWorkspaceRun(bound.agent)
+  const delegated = await callTool(ctx, bound.agent, RUN_TOOL, {
+    action: 'delegate',
+    feature: 'failing',
+    plan: [runPlan('failing', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  const grantId = delegated.result.value.grantId
+
+  await waitUntil(
+    () => hostReportsOf(bound.agent).some(report => report.source.state === 'failed'),
+    'the Host to deliver the failed report to the main Session',
+  )
+  const delivered = hostReportsOf(bound.agent).find(candidate => candidate.source.state === 'failed')
+  assert.ok(delivered)
+  assert.match(delivered.text, /^SUPERAGENT_REPORT failed\n/u)
+  assert.match(delivered.text, /feature: failing/u)
+  assert.match(delivered.text, new RegExp(`grant: ${grantId}`, 'u'))
+  assert.match(delivered.text, /re-authorize or retry/u)
 })

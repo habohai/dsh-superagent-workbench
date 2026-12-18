@@ -951,10 +951,14 @@ function sameActivationRunDirector(finishGate) {
       }
       if (last?.role === 'tool' && lastText.includes('finished: completed')) {
         await finishGate.promise
-        yield* emitText('orchestrator finished')
+        yield* emitText(reviewRecorded
+          ? 'SUPERAGENT_REPORT completed\nThe overall review verdict is pass.'
+          : 'orchestrator finished')
         return
       }
-      yield* emitText('orchestrator idle')
+      yield* emitText(reviewRecorded
+        ? 'SUPERAGENT_REPORT completed\nThe overall review verdict is pass.'
+        : 'orchestrator idle')
     },
   }
 }

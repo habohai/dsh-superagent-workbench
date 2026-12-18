@@ -1062,8 +1062,10 @@ export function createTaskOperations(
             // A feature whose every ticket is done needs no re-authorization or
             // retry: an old orchestrator-failure row for it is a false alarm.
             // Hide it and clear it through the same normal code path as a
-            // successful start/completion.
-            if (completed.has(failure.feature)) {
+            // successful start/completion. A missing report is different: the
+            // run may be fully done yet the human still has to know the
+            // orchestrator never reported a terminal state.
+            if (completed.has(failure.feature) && failure.kind !== 'report-missing') {
               stale.push(failure)
               continue
             }

@@ -182,12 +182,18 @@ same one-shot human authorization.
    Task, and do not record the review before every Task is done and integrated.
    New Tasks reopen the review; report them instead of claiming the feature is
    all done.
-   The orchestrator reports its state to the Session that authorized it with
-   the same-tree `send_message` tool: `SUPERAGENT_REPORT completed` after a
-   recorded review pass, `SUPERAGENT_REPORT need-human` when a ticket waits
-   for a person (other features keep running), and `SUPERAGENT_REPORT failed`
-   when the run stopped or failed. Those reports wake that Session; they are
-   notifications, not a new authorization. A duplicate report is harmless.
+   The orchestrator reports its state by putting a `SUPERAGENT_REPORT` line in
+   its final answer: `SUPERAGENT_REPORT completed` after a recorded review
+   pass, `SUPERAGENT_REPORT need-human` when a ticket waits for a person
+   (other features keep running), and `SUPERAGENT_REPORT failed` when the run
+   stopped or failed. The Host parses that line and delivers the report to the
+   Session that authorized the run (the Portfolio Controller for a batch run,
+   the main Session for a direct delegate); no messaging tool is needed and the
+   orchestrator never chooses a recipient. Those reports are notifications, not
+   a new authorization. A duplicate report is harmless. If the final answer has
+   no valid report line after a terminal run, the Host records an
+   `orchestrator-report-missing:<feature>` need_you row with the actual closing
+   text.
  Preserve review history in the Workspace review file and do not
    duplicate a recorded cycle. Final PR/merge remains with the human; do not
    open a PR, push, or merge a trunk branch.

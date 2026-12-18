@@ -66,6 +66,10 @@ export interface BatchItemRecord {
   finishedAt?: string
   /** When the controller observed this item's overall review verdict pass. */
   reviewPassedAt?: string
+  /** State the Host parsed from the Run Orchestrator's final answer. */
+  reportState?: 'completed' | 'need-human' | 'failed'
+  /** When the Host parsed that report. */
+  reportedAt?: string
   /** Short outcome line once the item is terminal. */
   result?: string
   /** Run stop reason when the run ended `stopped`. */

@@ -156,11 +156,17 @@ JSON for tooling.
 
 ## Orchestrator reports and advancing the batch
 
-Run Orchestrators report to this controller with the same-tree `send_message`
-tool, which wakes this Session. The report's first line is one of
-`SUPERAGENT_REPORT completed`, `SUPERAGENT_REPORT need-human` or
-`SUPERAGENT_REPORT failed`, followed by the workspace, feature, grant and a
-one-line reason.
+Run Orchestrators report through their final answer: the Host parses the
+`SUPERAGENT_REPORT` line from that answer and delivers it to this controller as
+a Host message, which wakes this Session. No messaging tool is needed. The
+report's first line is one of `SUPERAGENT_REPORT completed`,
+`SUPERAGENT_REPORT need-human` or `SUPERAGENT_REPORT failed`, followed by the
+workspace, feature, grant and a one-line reason. The Host also records the
+parsed state as `reportState` / `reportedAt` on the batch item. A terminal run
+whose final answer has no valid report line produces the
+`orchestrator-report-missing:<feature>` need_you row with the orchestrator's
+actual closing text; treat it like a feature that needs a person instead of
+guessing that the run succeeded.
 
 - `completed`: the feature finished and its overall review verdict is pass.
   A run suspended in `waiting-review` is not complete: the Host is prompting

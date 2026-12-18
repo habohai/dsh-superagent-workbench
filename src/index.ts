@@ -701,6 +701,7 @@ export function apply(ctx: Context, config: Config): void {
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
     verifyTiming: effective.verify.timing,
     reviews: finalReviewStore,
+    batches: batchStore,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runAuthorityStore = new PortfolioRunAuthorityStore()

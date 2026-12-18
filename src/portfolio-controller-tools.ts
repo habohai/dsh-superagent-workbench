@@ -74,6 +74,8 @@ const PORTFOLIO_BATCH_ITEM_SCHEMA = {
     startedAt: { type: 'string' },
     finishedAt: { type: 'string' },
     reviewPassedAt: { type: 'string' },
+    reportState: { type: 'string' },
+    reportedAt: { type: 'string' },
     result: { type: 'string' },
     stopReason: { type: 'string' },
     reason: { type: 'string' },

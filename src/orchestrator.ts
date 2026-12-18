@@ -19,7 +19,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import type { WorkspaceOperations, WorkspaceResult } from './workspace-operations.js'
@@ -50,7 +51,6 @@ export const ORCHESTRATOR_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
 export const ORCHESTRATOR_TOOL_ALLOWLIST = [
   ...ORCHESTRATOR_READ_ONLY_TOOLS,
   ...ORCHESTRATOR_PLUGIN_TOOLS,
-  'send_message',
 ] as const
 
 /**
@@ -65,6 +65,32 @@ export type OrchestratorReportState = (typeof ORCHESTRATOR_REPORT_STATES)[number
 /** The marker and state that open an orchestrator report message. */
 export const ORCHESTRATOR_REPORT_PREFIX = 'SUPERAGENT_REPORT'
 
+/** Plugin-unique message source of one Host-delivered orchestrator report. */
+export const ORCHESTRATOR_REPORT_SOURCE_KIND = 'superagent-orchestrator-report' as const
+
+/** Source carried by every Host-delivered orchestrator report. */
+export interface OrchestratorReportSource {
+  readonly kind: 'superagent-orchestrator-report'
+  readonly state: OrchestratorReportState
+  readonly grantId: string
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'superagent-orchestrator-report': OrchestratorReportSource
+  }
+}
+
+/** One report parsed from an orchestrator's final answer. */
+export interface OrchestratorReport {
+  /** The reported state. */
+  state: OrchestratorReportState
+  /** Everything after the marker line, or an empty string when there is no more text. */
+  detail: string
+  /** The complete final-answer text the report was parsed from. */
+  text: string
+}
+
 /**
  * Render the first line of one orchestrator report. The controller reads the
  * state from this line; the rest is free-form detail.
@@ -73,6 +99,96 @@ export const ORCHESTRATOR_REPORT_PREFIX = 'SUPERAGENT_REPORT'
  */
 export function orchestratorReportLine(state: OrchestratorReportState): string {
   return `${ORCHESTRATOR_REPORT_PREFIX} ${state}`
+}
+
+/** Decorations a model may put around the marker line (bullets, bold, code ticks). */
+function cleanReportLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^[-*][ \t]+/u, '')
+    .replace(/^\*\*/u, '')
+    .replace(/\*\*$/u, '')
+    .replace(/^`+/u, '')
+    .replace(/`+$/u, '')
+    .trim()
+}
+
+/**
+ * Parse the `SUPERAGENT_REPORT <state>` line from an orchestrator's final
+ * answer. The line must name one of `completed`, `need-human` or `failed`; any
+ * trailing text on the line and every following line become the free-form
+ * detail delivered with the report. A missing or malformed marker returns
+ * undefined so the caller can record the need_you fallback.
+ * @param text - the orchestrator's final-answer text.
+ * @returns the parsed report, or undefined when no valid marker line is present.
+ */
+export function parseOrchestratorReport(text: string): OrchestratorReport | undefined {
+  const normalized = text.replace(/\r\n?/gu, '\n')
+  const lines = normalized.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = cleanReportLine(lines[index] ?? '')
+    const match = /^SUPERAGENT_REPORT[ \t]+(completed|need-human|failed)(?:[ \t]+(.*))?$/u.exec(line)
+    if (match === null) continue
+    const state = match[1] as OrchestratorReportState
+    const sameLine = (match[2] ?? '').trim()
+    const rest = lines.slice(index + 1).join('\n').trim()
+    const detail = [sameLine, rest].filter(part => part !== '').join('\n')
+    return { state, detail, text: normalized.trim() }
+  }
+  return undefined
+}
+
+/**
+ * Join the text blocks of a terminal assistant output.
+ * @param output - the orchestrator's final assistant output.
+ * @returns the text content, trimmed; an empty string when there is none.
+ */
+export function assistantOutputText(output: readonly ContentBlock[] | undefined): string {
+  if (output === undefined) return ''
+  return output
+    .filter(block => block.type === 'text')
+    .map(block => (block as { text: string }).text)
+    .join('')
+    .trim()
+}
+
+/**
+ * Render the Host-delivered report message. It keeps the marker line first and
+ * carries the Workspace, feature and grant so the authorizing Session can route
+ * the report without trusting the orchestrator's prose.
+ * @param report - the parsed report.
+ * @param facts - authorizing run facts.
+ * @returns the Host-delivered report text.
+ */
+export function renderOrchestratorReport(
+  report: OrchestratorReport,
+  facts: { workspace: string; feature: string; grantId: string },
+): string {
+  return [
+    orchestratorReportLine(report.state),
+    `workspace: ${facts.workspace}`,
+    `feature: ${facts.feature}`,
+    `grant: ${facts.grantId}`,
+    report.detail.trim() === '' ? '(no further detail)' : report.detail.trim(),
+  ].join('\n')
+}
+
+/**
+ * Build the Host-delivered report message. It is a normal Host-authored user
+ * message with a plugin-unique source, so it wakes the authorizing Session
+ * without requiring the orchestrator to hold any messaging tool.
+ * @param text - the rendered report text.
+ * @param source - state and grant facts recorded on the message source.
+ * @returns a frozen user message carrying the plugin report source.
+ */
+export function createOrchestratorReportMessage(
+  text: string,
+  source: Omit<OrchestratorReportSource, 'kind'>,
+): UserMessage {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: ORCHESTRATOR_REPORT_SOURCE_KIND, ...source },
+  })
 }
 
 /** `superagent_task` actions that keep scheduling authority but not definition authority. */
@@ -196,10 +312,7 @@ export function orchestratorPrompt(input: {
   grantId: string
   workspace: string
   taskCount: number
-  /** Address of the authorizing Session in the subagent tree; `lead` by default. */
-  reportTo?: string
 }): string {
-  const reportTo = input.reportTo ?? 'lead'
   return [
     `# ${ORCHESTRATOR_PROMPT_MARKER}`,
     '',
@@ -213,7 +326,7 @@ export function orchestratorPrompt(input: {
     'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
     '',
     'You have scheduling authority plus this feature\'s overall review. You may call superagent_run, superagent_task,',
-    'superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
+    'superagent_task_packet, superagent_worker, superagent_review and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
     'those belong to the main Session.',
     '',
     'The Host enforces the overall review; stating this requirement here is not what makes it happen. A run does',
@@ -229,17 +342,21 @@ export function orchestratorPrompt(input: {
     'close_issues; report findings and closeable external issues to the main Session or the human instead.',
     '',
     '',
-    `Report to the Session that authorized you — the root of your subagent tree, address ${JSON.stringify(reportTo)} —`,
-    `with the same-tree send_message tool: {"agent": ${JSON.stringify(reportTo)}, "message": "..."}.`,
-    'Send the report yourself as soon as one of these three states is reached; do not wait to be asked:',
+    'When one of these three states is reached, say so in your final answer with this exact marker line',
+    '(do not call a messaging tool; the Host reads your final answer):',
     `- "${orchestratorReportLine('completed')}" — every Task is done and integrated and the overall review verdict is pass. Name the review file and say the feature passed review.`,
     `- "${orchestratorReportLine('need-human')}" — a Task or a decision now waits for a person (a person-stage ticket, a blocked or needs-decision Report, or an unanswered question). Name the ticket and what it waits for. Other features keep running: do not stop or wait for them.`,
     `- "${orchestratorReportLine('failed')}" — the run stopped or failed and a person must re-authorize or retry. Name the stop reason and Task when there is one.`,
     'Put that state line first, followed by the workspace, feature, grant id and a one-line detail.',
+    'The Host parses this line from your final answer and delivers the report to the Session that authorized this run;',
+    'never choose or address a recipient yourself. Ignore any generic subagent reminder about messaging another agent:',
+    'this role has no messaging tool, so do not try to message anyone and do not wait for a tool to be granted. Always',
+    'end a terminal turn with one of these lines: a final answer without a valid report line is recorded as a missing',
+    'report and surfaced to a person as need-you.',
     'A report is a state notification only: never ask for wider acceptance criteria, permissions or Context authority.',
-    'A duplicate report is harmless: the controller treats the same state for the same feature as a no-op.',
+    'A duplicate report is harmless: the Host and the controller treat the same state for the same feature as a no-op.',
     '',
-    'After the report is sent, stop and wait. Do not start another run and do not call superagent_portfolio.',
+    'After the report, stop and wait. Do not start another run and do not call superagent_portfolio.',
   ].join('\n')
 }
 
@@ -317,7 +434,7 @@ export function orchestratorToolDenial(
   if (!(ORCHESTRATOR_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
-        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools). '
+        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and read-only tools). '
         + 'A run orchestrator has scheduling and review authority only; defining tickets, acceptance, Context '
         + 'authority and permission boundaries belongs to the main Session.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },
@@ -392,7 +509,7 @@ export function orchestratorToolDenial(
 }
 
 /** A failure of the orchestrator itself that a person must clear. */
-export type OrchestratorFailureKind = 'launch-failed' | 'run-start-failed' | 'model-error'
+export type OrchestratorFailureKind = 'launch-failed' | 'run-start-failed' | 'model-error' | 'report-missing'
 
 /** One durable orchestrator failure shown by the derived `need-you` query. */
 export interface OrchestratorFailureRecord {
