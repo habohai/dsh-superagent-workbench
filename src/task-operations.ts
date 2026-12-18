@@ -16,8 +16,10 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import {
   EXECUTION_STATES,
   REPORT_STATUSES,
+  RESOLUTION_DISPOSITIONS,
   appendExecutionAnswer,
   appendExecutionReport,
+  appendExecutionResolution,
   bugTextSimilarity,
   isBugKind,
   isNoRegression,
@@ -212,6 +214,21 @@ export interface TaskAnswerInput extends TaskQueryInput {
 }
 
 /**
+ * Input for resolving one `blocked` Task after a person fixed it by hand. The
+ * disposition, the resolution note, and the evidence are all mandatory: the
+ * resolution is appended to `## Executions` with `Worker: none`, and the Task
+ * moves straight to the disposition without a fake `running` hop.
+ */
+export interface TaskResolveInput extends TaskQueryInput {
+  task: string
+  disposition: 'done' | 'needs-decision'
+  /** What the person did to resolve the blocked Task. */
+  resolution: string
+  /** Merge commit, verification output, or other proof of the resolution. */
+  evidence: string
+}
+
+/**
  * Input for applying the post-integration verification gate's verdict. This is
  * plugin-internal: it is the only path that may move a `blocked` Task back to
  * `done` after a passing verification re-run, or move a `done` Task to
@@ -337,6 +354,8 @@ export interface TaskOperations {
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
   /** Record the human answer and reopen a needs-decision Task to pending. */
   answer(input: TaskAnswerInput): Promise<TaskMutationResult>
+  /** Record the human resolution of a blocked Task and move it to the disposition. */
+  resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Apply the verification gate's verdict without a Worker transition. */
   setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
@@ -1191,6 +1210,17 @@ export function createTaskOperations(
             { from: current, to: state },
           )
         }
+        if (current === 'blocked' && (state === 'done' || state === 'needs-decision')) {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is blocked and cannot go straight to ${state} through set_execution; `
+              + 'record the human resolution with the superagent_task "resolve" action. It takes a disposition '
+              + '(done or needs-decision), a resolution note, and an evidence reference such as a merge commit '
+              + 'or verification output; it appends an Execution entry and moves the Task without a fake running hop. '
+              + `Allowed from blocked: ${allowedTargets(current).join(', ')}.`,
+            { from: current, to: state },
+          )
+        }
         if (current !== state && !isLegalTransition(current, state)) {
           throw new TaskOperationError(
             'invalid-transition',
@@ -1277,6 +1307,91 @@ export function createTaskOperations(
         })
         const content = writeExecutionState(appended.content, {
           execution: 'pending',
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async resolve(input) {
+      const feature = normalizeFeature(input.feature)
+      const disposition = input.disposition as string
+      if (!(RESOLUTION_DISPOSITIONS as readonly string[]).includes(disposition)) {
+        throw new TaskOperationError(
+          'invalid-request',
+          `A blocked Task can only be resolved to ${RESOLUTION_DISPOSITIONS.join(' or ')}; `
+            + `received ${JSON.stringify(input.disposition)}.`,
+        )
+      }
+      const resolution = typeof input.resolution === 'string' ? input.resolution.trim() : ''
+      if (resolution === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty resolution note is required: it is appended under ## Executions as the human resolution.',
+        )
+      }
+      const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+      if (evidence === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty evidence reference is required (for example a merge commit or verification output): '
+            + 'without it the resolved Task could reach done without proof of the resolution.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for resolve.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? 'pending'
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before resolving it.`,
+          )
+        }
+        if (current !== 'blocked') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not blocked; only a blocked Task can be resolved by a person.`,
+            { from: current, to: disposition },
+          )
+        }
+        if (disposition === 'done' && isBugKind(ticket.parsed.kind)) {
+          const missing = regressionEvidenceGap(ticket.parsed)
+          if (missing.length > 0) {
+            throw new TaskOperationError(
+              'invalid-report',
+              `Bug fix Task ${feature}/${ticket.number} cannot reach done without regression evidence in its Report. `
+                + `Missing: ${missing.join('; ')}. The ticket is unchanged.`,
+              { task: `${feature}/${ticket.number}`, missing },
+            )
+          }
+        }
+        const appended = appendExecutionResolution(ticket.content, {
+          disposition: disposition as 'done' | 'needs-decision',
+          resolution,
+          evidence,
+          taskId: `${feature}/${ticket.number}`,
+          time: new Date().toISOString(),
+        })
+        const content = writeExecutionState(appended.content, {
+          execution: disposition,
           worker: 'none',
           reports: appended.reports,
         })
