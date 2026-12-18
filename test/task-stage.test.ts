@@ -60,15 +60,15 @@ test('needs-decision is person/answer from state or Report status without needs'
   )
 })
 
-test('review is person/review from state, status, or needs', () => {
-  assert.deepEqual(deriveTaskStage({ execution: 'review' }), { stage: 'person', waitsFor: 'review' })
+test('review (waiting for Host auto-integration) is working from state, status, or needs', () => {
+  assert.deepEqual(deriveTaskStage({ execution: 'review' }), { stage: 'working' })
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done' }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done', needs: ['review'] }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
 })
 
@@ -92,15 +92,21 @@ test('structured needs are consulted before the execution-state fallback in fixe
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'blocked', reportStatus: 'blocked', needs: ['review', 'blocked'] }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'person', waitsFor: 'blocked' },
+    'a leftover review need never outranks the blocked execution state',
+  )
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'blocked', reportStatus: 'done', needs: ['review'] }),
+    { stage: 'person', waitsFor: 'blocked' },
+    'a review need alone is not a person signal; the blocked state still is',
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done', needs: ['review'] }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done', needs: ['unknown'] as never }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
 })
 

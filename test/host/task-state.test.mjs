@@ -790,21 +790,19 @@ test('need_you returns every person-stage ticket across the Workspace and change
   assert.equal(result.result.value.workspace, workspace)
   assert.deepEqual(
     result.result.value.tasks.map(task => task.id),
-    ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'other/01'],
-    'only person-stage tickets are returned; pending, running, and done are excluded',
+    ['demo/02', 'demo/03', 'demo/04'],
+    'only blocked, failed, and needs-decision tickets are returned; review, pending, running, and done are excluded',
   )
   const byId = new Map(result.result.value.tasks.map(task => [task.id, task]))
-  assert.equal(byId.get('demo/01').title, 'Review me')
-  assert.equal(byId.get('demo/01').feature, 'demo')
-  assert.equal(byId.get('demo/01').stage, 'person')
-  assert.equal(byId.get('demo/01').waitsFor, 'review')
   assert.equal(byId.get('demo/02').waitsFor, 'blocked')
   assert.equal(byId.get('demo/03').waitsFor, 'answer')
   assert.equal(byId.get('demo/04').waitsFor, 'blocked')
-  assert.equal(byId.get('other/01').waitsFor, 'review')
-  assert.match(result.text, /demo\/01/)
-  assert.match(result.text, /other\/01/)
-  assert.match(result.text, /waiting for a person|answer|review/i)
+  assert.equal(byId.has('demo/01'), false, 'review waits for Host auto-integration, not a person')
+  assert.equal(byId.has('other/01'), false)
+  assert.doesNotMatch(result.text, /demo\/01/)
+  assert.doesNotMatch(result.text, /other\/01/)
+  assert.match(result.text, /demo\/02/)
+  assert.equal(result.result.value.tasks.some(task => task.waitsFor === 'review'), false)
   assert.deepEqual(await snapshotDirectory(workspace), before, 'need_you is read-only')
 
   // Old tickets without structured needs fall back to execution-state derivation.
@@ -883,10 +881,9 @@ test('append_report validates structured needs against the ticket execution stat
     action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'review',
   })
   assert.equal(reviewed.isError, false, reviewed.text)
-  assert.equal(reviewed.result.value.task.stage, 'person')
-  assert.equal(reviewed.result.value.task.waitsFor, 'review')
+  assert.equal(reviewed.result.value.task.stage, 'working')
+  assert.equal(reviewed.result.value.task.waitsFor, undefined)
   const listed = await callTask(agent, { action: 'need_you' })
   assert.equal(listed.isError, false, listed.text)
-  assert.equal(listed.result.value.tasks[0].id, 'demo/01')
-  assert.equal(listed.result.value.tasks[0].waitsFor, 'review')
+  assert.deepEqual(listed.result.value.tasks, [], 'review is the Host auto-integration state, not a need_you row')
 })
