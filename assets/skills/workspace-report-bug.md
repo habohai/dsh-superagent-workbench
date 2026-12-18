@@ -59,9 +59,19 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    Regression of is 无>"}`. The Host validates the regression target, writes
    `.scratch/<feature>/issues/NN-<slug>.md` with `**Kind:** bug`,
    `**Regression of:**`, `**Status:** ready-for-agent`, and an empty
-   `**Blocked by:**`, and returns the ticket plus the near matches. Do not write
-   the ticket by hand and do not write `docs/bugs/`: the Task ticket is the
-   single source of truth for this bug.
+   `**Blocked by:**`, and returns the ticket plus the near matches. Before the
+   call, choose the ticket's mandatory
+   `**Docs domain:** <domain>[, <domain>...]` from the same six documentation
+   domains as `/workspace-to-tickets` (`runs`, `tasks`, `portfolio`, `verify`,
+   `repos`, `client`), listing every domain the fix will touch comma-separated
+   (for example `verify, tasks`). The Host-written head does not carry that
+   field, so add the one header line to the returned ticket and change nothing
+   else in it. Its documentation acceptance is
+   「只更新 docs/detail/<domain>.md 与其 .en.md」, never a README / DETAIL sweep:
+   `README.md` / `README.en.md` are updated once by the planning Session at
+   feature closeout. Do not write the ticket body by hand and do not
+   write `docs/bugs/`: the Task ticket is the single source of truth for this
+   bug.
 7. Import an external issue only when the human explicitly asks to pull one in.
    Accept a Gitee (first), GitHub, or GitLab issue URL, or
    `<owner>/<repo>#<number>` for the repository worktree named with `repo`.

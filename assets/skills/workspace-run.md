@@ -35,12 +35,27 @@ same one-shot human authorization.
    `goal`, `acceptance` (non-empty), `nonGoals` (non-empty), `readOnly` when
    explicitly read-only, `repos` with writable paths/modules and test
    environment or evidence, optional confirmed `facts`, and `permissions`.
-   A read-only Task lists no writable paths and no writable modules. Missing
-   resources or facts stay missing; do not invent them. Optionally add a
-   `repair` object to a Task's plan to pre-authorize the one bounded repair
-   after that Task's first non-done Report. A repair may add missing confirmed
-   Context record references in `facts` (ids that already exist as
-   human-confirmed records in `docs/notes/context.md`) and may set
+   A read-only Task lists no writable paths and no writable modules. Every
+   ticket carries a mandatory `**Docs domain:** <domain>[, <domain>...]` line
+   over the six documentation domains (`runs`, `tasks`, `portfolio`, `verify`,
+   `repos`, `client`); a ticket that touches several domains lists each one
+   comma-separated. Its documentation acceptance is
+   「只更新 docs/detail/<domain>.md 与其 .en.md」 for every listed domain, never
+   a README / DETAIL sweep: `README.md`, `README.en.md`, `docs/DETAIL.md`, and
+   `docs/DETAIL.en.md` are updated once by the planning Session at feature
+   closeout, not per ticket. Do not widen a ticket to add a README update;
+   report a newly written ticket whose acceptance still asks for a sweep
+   instead of dispatching it. When a ticket's acceptance requires tests to
+   pass, its writable paths must name the affected test files or the ticket
+   must say 「本票不要求改测试，测试改动由 <票号> 负责」; if it does neither, stop
+   and report that ticket to the human instead of dispatching a Task that
+   cannot pass. These template rules apply to tickets written from now on; do
+   not rewrite an existing ticket's acceptance to retrofit them. Missing
+   resources or facts stay missing; do not invent them.
+   Optionally add a `repair` object to a Task's plan to pre-authorize the one
+   bounded repair after that Task's first non-done Report. A repair may add
+   missing confirmed Context record references in `facts` (ids that already
+   exist as human-confirmed records in `docs/notes/context.md`) and may set
    `reEnsureWorktrees: true` to re-ensure the Task worktrees already assigned
    by the plan. It cannot change the goal, acceptance criteria, non-goals,
    permissions, tools, repositories, read-only mode, or write boundaries; do
@@ -178,8 +193,11 @@ same one-shot human authorization.
    `{"action": "auxiliary", "feature": "<feature>"}`. The main Session may still
    perform the review itself and then use `record` (with `findingTasks` to
    create new Task tickets for findings, which only the main Session may do) or
-   `auxiliary`. Never claim a pass while findings exist, never create a Review
-   Task, and do not record the review before every Task is done and integrated.
+   `auxiliary`. Every ticket created from `findingTasks` carries the same
+   mandatory `**Docs domain:**` line and the domain-detail documentation
+   acceptance as any other ticket. Never claim a pass while findings exist,
+   never create a Review Task, and do not record the review before every Task
+   is done and integrated.
    New Tasks reopen the review; report them instead of claiming the feature is
    all done.
    The orchestrator reports its state by putting a `SUPERAGENT_REPORT` line in

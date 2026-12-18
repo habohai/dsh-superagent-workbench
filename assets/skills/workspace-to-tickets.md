@@ -35,19 +35,48 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    step, not a hard gate, and it does not claim shared understanding. Do not
    remove or settle unresolved items here.
 5. Propose the breakdown and wait for confirmation. Show, for every proposed
-   ticket: its title, `Blocked by`, its delivery scope (what end-to-end result
-   it delivers), and its slicing granularity. Prefer small vertical slices that
-   each deliver an end-to-end verifiable outcome; do not create layer-only
-   horizontal tickets. Number tickets from the dependency upstream (blockers
-   first) and keep the `Blocked by` relations between slices. Show the intended
-   local file names. Do not write anything until the human explicitly confirms
-   the proposal or asks for changes; revise and show it again until confirmed.
+   ticket: its title, its `Docs domain`, `Blocked by`, its delivery scope (what
+   end-to-end result it delivers), and its slicing granularity. Prefer small
+   vertical slices that each deliver an end-to-end verifiable outcome; do not
+   create layer-only horizontal tickets. Number tickets from the dependency
+   upstream (blockers first) and keep the `Blocked by` relations between
+   slices. Show the intended local file names.
+   Do not write anything until the human explicitly confirms the proposal or
+   asks for changes; revise and show it again until confirmed.
 6. Write the confirmed tickets locally. Create one file per ticket at
    `.scratch/<feature>/issues/NN-<slug>.md` using the plugin Task ticket
-   format: a `# NN: <title>` heading, `**What to build:**`,
-   `**Blocked by:**`, `**Status:** ready-for-agent`, and checkable acceptance
-   criteria as `- [ ]` items. Do not create or close a parent issue, and do not
-   create or modify an external work item.
+   format: a `# NN: <title>` heading, `**What to build:**`, the mandatory
+   `**Docs domain:** <domain>[, <domain>...]` line, `**Blocked by:**`,
+   `**Status:** ready-for-agent`, and checkable acceptance criteria as `- [ ]`
+   items. Do not create or close a parent issue, and do not create or modify an
+   external work item.
+
+   `Docs domain` is mandatory whenever this skill writes tickets. Its values are
+   exactly the six documentation domains and nothing else: `runs`, `tasks`,
+   `portfolio`, `verify`, `repos`, `client`. A ticket that touches more than one
+   domain lists every domain, comma-separated (for example `runs, portfolio`);
+   it does not record only its primary domain and does not add a note pointing
+   at another document. Each listed domain is a promise that the ticket updates
+   that domain's `docs/detail/<domain>.md` and `docs/detail/<domain>.en.md`.
+   There is no seventh domain and no catch-all value: when a change fits none of
+   the six, stop and ask the human to revise the spec's domain split instead of
+   inventing a domain.
+
+   The documentation part of a ticket's acceptance is
+   「只更新 docs/detail/<domain>.md 与其 .en.md」 for every listed domain, never
+   a README / DETAIL sweep. A ticket does not touch `README.md`,
+   `README.en.md`, `docs/DETAIL.md`, or `docs/DETAIL.en.md`: the planning
+   Session updates the README pair once at feature closeout, not ticket by
+   ticket. Self-check the acceptance before writing the file; if it still asks
+   for a README / DETAIL sweep, it came from the old template — rewrite it to
+   the domain-detail form.
+
+   A ticket whose acceptance requires tests to pass must also settle the test
+   scope in that acceptance: either name the affected test files and include
+   them in the ticket's writable paths, or state
+   「本票不要求改测试，测试改动由 <票号> 负责」. Never require tests to pass while
+   the write scope excludes the test files: the Worker can then only stop at
+   `needs-decision`, and the integrated full verification fails.
 7. Report the written ticket paths and the next step:
    `/workspace-implement-spec`. This skill does not create Task worktrees,
    dispatch Workers, or start a run; it does not change the spec.

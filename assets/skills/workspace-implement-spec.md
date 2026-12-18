@@ -55,7 +55,15 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    the run with the scene preserved on failure, and after the next explicit
    authorization re-runs only verification without dispatching a Worker.
    Only a ticket body with `**Verify:** skip — <reason>` opts out of that
-   ticket's post-integration verification.
+   ticket's post-integration verification. The ticket convention is the same
+   one: every ticket carries a mandatory `**Docs domain:**` line over one or
+   more of `runs`, `tasks`, `portfolio`, `verify`, `repos`, `client`, its
+   documentation acceptance is
+   「只更新 docs/detail/<domain>.md 与其 .en.md」, and `README.md` /
+   `README.en.md` are updated once by the planning Session at feature closeout
+   rather than per ticket. A ticket that requires tests to pass names those
+   test files inside its own write scope or names the ticket that owns the
+   change.
 5. Share the authorization. A human invocation of either
    `/workspace-implement-spec` or `/workspace-run` authorizes the same one-shot
    `superagent_run` loop and is consumed once. Do not start another run without
