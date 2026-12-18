@@ -5,6 +5,7 @@ import {
   ORCHESTRATOR_TOOL_ALLOWLIST,
   assistantOutputText,
   orchestratorPrompt,
+  orchestratorScopeFromGrant,
   orchestratorScopes,
   orchestratorSessionName,
   orchestratorToolDenial,
@@ -13,6 +14,8 @@ import {
   sameTaskPlan,
 } from '../src/orchestrator.js'
 import { orchestratorFailureNeedYouRow } from '../src/task-stage.js'
+import type { RunGrantRecord } from '../src/run-grant.js'
+import type { WorkspaceRunRecord } from '../src/workspace-run.js'
 import type { WorkspaceRunTaskPlan } from '../src/workspace-run-operations.js'
 
 const plan = [{
@@ -269,6 +272,58 @@ test('the orchestrator cannot change acceptance, permissions or scope of the del
 test('an unregistered Session never gets the orchestrator whitelist', () => {
   assert.equal(orchestratorToolDenial('not-an-orchestrator', 'superagent_run', { action: 'start' }), undefined)
   assert.equal(orchestratorScopes.has('not-an-orchestrator'), false)
+})
+
+test('a durable orchestrator grant rebuilds the role scope without any in-memory registration', () => {
+  const grant: RunGrantRecord = {
+    id: 'grant-1',
+    workspace: '/workspace',
+    feature: 'demo',
+    authorizedBy: 'main-1',
+    orchestrator: 'orchestrator-1',
+    issuedAt: '2026-01-01T00:00:00.000Z',
+    expiresAt: '2026-01-02T00:00:00.000Z',
+    status: 'revoked',
+  }
+  const record = {
+    workspace: '/workspace',
+    feature: 'demo',
+    mainSessionId: 'main-1',
+    owner: 'orchestrator-1',
+    grantId: 'grant-1',
+    status: 'stopped',
+    startedAt: '2026-01-01T00:01:00.000Z',
+    updatedAt: '2026-01-01T00:02:00.000Z',
+    maxConcurrent: 1,
+    tasks: {},
+    plan,
+  } as unknown as WorkspaceRunRecord
+
+  const rebuilt = orchestratorScopeFromGrant(grant, record)
+  assert.ok(rebuilt)
+  assert.equal(rebuilt.sessionId, 'orchestrator-1')
+  assert.equal(rebuilt.workspace, '/workspace')
+  assert.equal(rebuilt.feature, 'demo')
+  assert.equal(rebuilt.grantId, 'grant-1')
+  assert.equal(rebuilt.authorizedBy, 'main-1')
+  assert.equal(rebuilt.name, orchestratorSessionName('demo', 'grant-1'))
+  assert.deepEqual(rebuilt.plan, plan)
+  assert.equal(rebuilt.started, true)
+  assert.equal(rebuilt.startedAt, '2026-01-01T00:01:00.000Z')
+  assert.equal(orchestratorScopes.has('orchestrator-1'), false, 'the mapping itself registers nothing')
+
+  // A grant that names no orchestrator never identifies a role.
+  assert.equal(orchestratorScopeFromGrant({ ...grant, orchestrator: undefined }), undefined)
+
+  // A foreign run record never supplies the delegated plan.
+  const foreign = orchestratorScopeFromGrant(grant, { ...record, owner: 'someone-else' } as unknown as WorkspaceRunRecord)
+  assert.equal(foreign?.sessionId, 'orchestrator-1')
+  assert.deepEqual(foreign?.plan, [])
+
+  // A revoked grant still names the Session: revocation stops a run, it does
+  // not turn the orchestrator Session into an ordinary subagent.
+  assert.equal(orchestratorScopeFromGrant({ ...grant, status: 'revoked' })?.sessionId, 'orchestrator-1')
+  assert.equal(orchestratorScopeFromGrant({ ...grant, status: 'revoked' }, record)?.started, true)
 })
 
 test('the derived orchestrator-failure need-you row asks a person to re-authorize or retry', () => {

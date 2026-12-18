@@ -28,6 +28,10 @@ import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { RunGrantStore } from './run-grant.js'
+import type { RunGrantRecord } from './run-grant.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
 
 /**
  * The Host subagent recursion budget an orchestrator needs: main Session
@@ -280,6 +284,115 @@ export class OrchestratorScopes {
 
 /** The process-wide orchestrator role registry read by the Worker policy guards. */
 export const orchestratorScopes = new OrchestratorScopes()
+
+/**
+ * Build the orchestrator scope a durable grant describes. The grant is the
+ * identity predicate: its `orchestrator` field names the exact Session bound
+ * at delegation time, while `workspace`, `feature` and `authorizedBy` carry
+ * the rest of the role. The run record, when it belongs to this grant and
+ * owner, supplies the delegated Task Packet plan and the run start time.
+ * @param grant - durable run grant record.
+ * @param record - the run record of this grant, when one exists.
+ * @returns the rebuilt scope, or undefined for a grant without an orchestrator.
+ */
+export function orchestratorScopeFromGrant(
+  grant: RunGrantRecord,
+  record?: WorkspaceRunRecord,
+): OrchestratorScope | undefined {
+  const sessionId = grant.orchestrator
+  if (sessionId === undefined) return undefined
+  const own = record !== undefined
+    && record.owner === sessionId
+    && record.grantId === grant.id
+    && record.workspace === grant.workspace
+    && record.feature === grant.feature
+    ? record
+    : undefined
+  return {
+    sessionId,
+    workspace: grant.workspace,
+    feature: grant.feature,
+    grantId: grant.id,
+    authorizedBy: grant.authorizedBy,
+    name: orchestratorSessionName(grant.feature, grant.id),
+    plan: own?.plan ?? [],
+    startedAt: own?.startedAt ?? grant.startedAt ?? grant.issuedAt,
+    started: own !== undefined || grant.status === 'started' || grant.startedAt !== undefined,
+  }
+}
+
+/** Find the run record owned by one orchestrator under its exact grant. */
+function orchestratorRunRecord(
+  state: WorkspaceRunState,
+  grant: RunGrantRecord,
+): WorkspaceRunRecord | undefined {
+  return Object.values(state.runs).find(record => (
+    record.grantId === grant.id
+    && record.owner === grant.orchestrator
+    && record.workspace === grant.workspace
+    && record.feature === grant.feature
+  ))
+}
+
+/**
+ * Rebuild the in-memory scope of one Session from the durable run grants.
+ *
+ * `orchestratorScopes` is process memory only: a Host restart drops it. The
+ * durable `run-grants.json` keeps the exact orchestrator Session id of every
+ * delegated run (`orchestrator`), together with its `workspace`, `feature`
+ * and `authorizedBy`, so a restored orchestrator Session is still recognised
+ * as the orchestrator and keeps its whitelist. A grant record names the role
+ * regardless of its lifecycle status: revocation stops a run, it does not
+ * turn the Session into an ordinary subagent.
+ * @param sessionId - Session id to restore.
+ * @returns the restored scope, or undefined when no durable grant names it.
+ */
+export async function restoreOrchestratorScope(sessionId: string): Promise<OrchestratorScope | undefined> {
+  if (sessionId === '') return undefined
+  const known = orchestratorScopes.get(sessionId)
+  if (known !== undefined) return known
+  const grantState = await new RunGrantStore().read()
+  const grant = Object.values(grantState.grants)
+    .find(candidate => candidate.orchestrator === sessionId)
+  if (grant === undefined) return undefined
+  let record: WorkspaceRunRecord | undefined
+  try {
+    record = orchestratorRunRecord(await new WorkspaceRunStore().read(), grant)
+  } catch {
+    // The whitelist identity still holds without the delegated plan.
+  }
+  const scope = orchestratorScopeFromGrant(grant, record)
+  if (scope === undefined) return undefined
+  orchestratorScopes.register(scope)
+  return scope
+}
+
+/**
+ * Restore every orchestrator identity a durable run grant names. Called once
+ * when the plugin mounts, before any restored Session can call a tool: the
+ * in-memory map died with the previous Host process, while `run-grants.json`
+ * kept the exact orchestrator Session ids.
+ * @returns the Session ids whose in-memory scope was rebuilt.
+ */
+export async function refreshOrchestratorScopesFromGrants(): Promise<string[]> {
+  const grantState = await new RunGrantStore().read()
+  let runState: WorkspaceRunState | undefined
+  try {
+    runState = await new WorkspaceRunStore().read()
+  } catch {
+    // Register the whitelist identities; delegated plans stay unknown.
+  }
+  const restored: string[] = []
+  for (const grant of Object.values(grantState.grants)) {
+    if (grant.orchestrator === undefined || orchestratorScopes.has(grant.orchestrator)) continue
+    const record = runState === undefined ? undefined : orchestratorRunRecord(runState, grant)
+    const scope = orchestratorScopeFromGrant(grant, record)
+    if (scope === undefined) continue
+    orchestratorScopes.register(scope)
+    restored.push(scope.sessionId)
+  }
+  return restored
+}
 
 /**
  * The orchestrator Session naming rule: `orchestrator-<feature-slug>-<grant8>`.
