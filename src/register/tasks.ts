@@ -1,0 +1,426 @@
+/**
+ * Task-domain registration: TaskOperations and the task / Worker tools,
+ * planning wake-up, task packets, worktrees, integration / verification,
+ * external issues and the repair-request surface.
+ *
+ * Operations are created here from the shared handles; the values later
+ * domains need are published on `shared.tasks` at the end.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { requireWorkspaceRegistration } from './shared.js'
+import type { RegisterShared } from './shared.js'
+import { createTaskOperations } from '../task-operations.js'
+import type { TaskOperations } from '../task-operations.js'
+import { createPlanningWakeup } from '../planning-wakeup.js'
+import type { PlanningWakeup } from '../planning-wakeup.js'
+import { registerWorkspaceRepairSkill, registerWorkspaceRepairTools } from '../repair-command.js'
+import { createTaskWorktreeOperations } from '../task-worktree-operations.js'
+import type { TaskWorktreeOperations } from '../task-worktree-operations.js'
+import { createTaskIntegrationOperations } from '../task-integration-operations.js'
+import type { TaskIntegrationOperations } from '../task-integration-operations.js'
+import { createExternalIssueOperations } from '../external-issue-operations.js'
+import { createExternalIssueImportOperations } from '../external-issue-import-operations.js'
+import { createTaskPacketOperations } from '../task-packet-operations.js'
+import type { TaskPacketOperations } from '../task-packet-operations.js'
+import { registerTaskTools } from '../task-tools.js'
+import { registerTaskPacketTools } from '../task-packet-tools.js'
+import { createWorkerPolicyRegistry } from '../worker-policy.js'
+import type { WorkerPolicyRegistry } from '../worker-policy.js'
+import { GlobalWorkerCapacityLimiter } from '../worker-capacity.js'
+import { createWorkerOperations } from '../worker-operations.js'
+import type { WorkerOperations } from '../worker-operations.js'
+import { registerWorkerTools } from '../worker-tools.js'
+
+export { TASK_TOOL_NAME } from '../task-tools.js'
+export {
+  ExternalIssueError,
+  createExternalIssueOperations,
+  createFetchTransport,
+} from '../external-issue-operations.js'
+export type {
+  ExternalIssueErrorCode,
+  ExternalIssueOperations,
+  ExternalIssueOperationsDependencies,
+  ExternalIssuePushInput,
+  ExternalIssuePushResult,
+  IssueTrackerTransport,
+  IssueTrackerTransportRequest,
+  IssueTrackerTransportResponse,
+  PushRepository,
+} from '../external-issue-operations.js'
+export {
+  ExternalIssueImportError,
+  createExternalIssueImportOperations,
+} from '../external-issue-import-operations.js'
+export type {
+  ExternalIssueImportApplyInput,
+  ExternalIssueImportApplyResult,
+  ExternalIssueImportErrorCode,
+  ExternalIssueImportOperations,
+  ExternalIssueImportOperationsDependencies,
+  ExternalIssueImportOutcome,
+  ExternalIssueImportPreviewInput,
+  ExternalIssueImportPreviewResult,
+  WontfixRecordSummary,
+} from '../external-issue-import-operations.js'
+export {
+  IMPORT_VERDICTS,
+  IssueReferenceError,
+  IssueVerdictError,
+  assertVerdictNotRestatement,
+  canonicalIssueUrl,
+  issueApprovalToken,
+  normalizeIssueVerdict,
+  parseIssueComments,
+  parseIssuePayload,
+  parseIssueReference,
+  parseWontfixRecord,
+  renderWontfixRecord,
+  truncateIssueBody,
+  wontfixFileName,
+} from '../external-issue-import.js'
+export type {
+  ImportVerdict,
+  ImportedIssue,
+  ImportedIssueAuthor,
+  ImportedIssueComment,
+  IssueReferenceContext,
+  IssueVerdict,
+  ParsedWontfixRecord,
+  RenderedWontfixRecord,
+  ResolvedIssueReference,
+  WontfixRecordInput,
+} from '../external-issue-import.js'
+export {
+  TRACKER_LABELS,
+  TRACKER_PLATFORMS,
+  apiFailureMessage,
+  apiReadFailureMessage,
+  issueReadRequest,
+  issueRequest,
+  parseIssueResponse,
+  parseTrackerRemote,
+  sanitizeRemoteUrl,
+  trackerApiBase,
+  trackerAuthHeaders,
+  trackerCliHint,
+  trackerCredentialRefs,
+  trackerIssueLocation,
+  trackerPlatformForHost,
+} from '../issue-tracker.js'
+export type {
+  IssueDraft,
+  IssueTrackerIssue,
+  IssueTrackerRequest,
+  IssueTrackerWriteRequest,
+  TrackerPlatform,
+  TrackerIssueLocation,
+  TrackerRemote,
+} from '../issue-tracker.js'
+export {
+  createTrackerTokenResolver,
+} from '../credential-resolver.js'
+export type {
+  CredentialCommandResult,
+  CredentialCommandRunner,
+  TrackerCredential,
+  TrackerTokenResolver,
+  TrackerTokenResolverOptions,
+} from '../credential-resolver.js'
+export {
+  formatExternalReference,
+  normalizeTicketExternalReference,
+  parseExternalReferenceLine,
+  upsertExternalReference,
+} from '../task-tickets.js'
+export type { TicketExternalReference } from '../task-tickets.js'
+export { TASK_PACKET_TOOL_NAME } from '../task-packet-tools.js'
+export { parseTaskPacketMarkdown } from '../task-packet-operations.js'
+export type { ParsedTaskPacket } from '../task-packet-operations.js'
+export {
+  WorkerSessionRecordError,
+  readWorkerSessionEvidence,
+} from '../worker-session-record.js'
+export type {
+  WorkerSessionEvidence,
+  WorkerSessionRecordErrorCode,
+} from '../worker-session-record.js'
+export {
+  TaskIntegrationError,
+  createTaskIntegrationOperations,
+} from '../task-integration-operations.js'
+export type {
+  TaskIntegrationCleanupResult,
+  TaskIntegrationErrorCode,
+  TaskIntegrationInput,
+  TaskIntegrationOperations,
+  TaskIntegrationRepoResult,
+  TaskIntegrationResult,
+} from '../task-integration-operations.js'
+export {
+  INTEGRATION_QUEUE_TERMINAL_STATUSES,
+  IntegrationQueue,
+  IntegrationQueueStore,
+  integrationQueueStatePath,
+  isIntegrationQueueTerminal,
+} from '../integration-queue.js'
+export type {
+  IntegrationQueueFailure,
+  IntegrationQueueRequest,
+  IntegrationQueueRequestKind,
+  IntegrationQueueResult,
+  IntegrationQueueRunner,
+  IntegrationQueueRunnerOutcome,
+  IntegrationQueueState,
+  IntegrationQueueStatus,
+  IntegrationQueueSubmitInput,
+  IntegrationQueueSubmitResult,
+  IntegrationQueueWorkspace,
+} from '../integration-queue.js'
+export {
+  checkTaskRepoGates,
+  isPathInScope,
+  mergeTaskBranch,
+  outOfScopePaths,
+  preflightTaskRepoMerge,
+  requirementChangeSinceBaseline,
+  taskBranchMergeState,
+  verifyReportCommits,
+} from '../task-integration.js'
+export type {
+  RequirementChangeCheck,
+  TaskBranchMergeState,
+  TaskBranchMergeStateResult,
+  TaskRepoGateCheck,
+  TaskRepoGateInput,
+  TaskRepoMergeResult,
+  TaskRepoPreflight,
+  TaskRepoPreflightInput,
+  TaskReportCommitCheck,
+  TaskReportCommitCheckInput,
+  TaskReportCommitRepo,
+} from '../task-integration.js'
+export { WORKER_TOOL_NAME } from '../worker-tools.js'
+export {
+  WORKER_REPORT_FIELDS,
+  WORKER_REPORT_OPTIONAL_FIELDS,
+  validateWorkerReport,
+} from '../worker-report.js'
+export type { WorkerReport } from '../worker-report.js'
+export {
+  createWorkerOperations,
+} from '../worker-operations.js'
+export type {
+  WorkerDispatchInput,
+  WorkerDispatchOutcome,
+  WorkerDispatchResult,
+  WorkerOperations,
+} from '../worker-operations.js'
+export { GlobalWorkerCapacityLimiter } from '../worker-capacity.js'
+export type {
+  GlobalWorkerCapacity,
+  WorkerCapacityAcquireOptions,
+  WorkerCapacitySlot,
+  WorkerCapacityWait,
+} from '../worker-capacity.js'
+export {
+  REPAIR_REQUEST_KINDS,
+  REPAIR_REQUEST_RISKS,
+  REPAIR_REQUEST_SETTLED_STATUSES,
+  REPAIR_REQUEST_STATUSES,
+  RepairRequestError,
+  RepairRequestStore,
+  normalizeRepairRequestKind,
+  normalizeRepairRequestRisk,
+  openMajorRepairRequests,
+  repairRequestKey,
+  repairRequestStatePath,
+  requestRepair,
+  settleRepairRequest,
+} from '../repair-requests.js'
+export type {
+  CreateRepairRequestInput,
+  CreateRepairRequestResult,
+  RepairRequest,
+  RepairRequestActor,
+  RepairRequestErrorCode,
+  RepairRequestKind,
+  RepairRequestRisk,
+  RepairRequestSettledStatus,
+  RepairRequestState,
+  RepairRequestStatus,
+  SettleRepairRequestInput,
+} from '../repair-requests.js'
+export {
+  REPAIR_REPORT_OPEN_HEADING,
+  REPAIR_REPORT_PENDING_HEADING,
+  REPAIR_REPORT_SETTLED_HEADING,
+  WORKSPACE_REPAIR_ACTIONS,
+  WORKSPACE_REPAIR_SKILL_NAME,
+  WORKSPACE_REPAIR_TOOL_NAME,
+  buildRepairReport,
+  readRepairReport,
+  registerWorkspaceRepairSkill,
+  registerWorkspaceRepairTools,
+  renderRepairReport,
+  settleWorkspaceRepairRequest,
+} from '../repair-command.js'
+export type {
+  BuildRepairReportInput,
+  ReadRepairReportInput,
+  RepairReport,
+  RepairReportDeps,
+  RepairReportOpenRequest,
+  RepairReportPendingInput,
+  RepairReportPendingRow,
+  RepairReportSettledExample,
+  SettleWorkspaceRepairRequestInput,
+  WorkspaceRepairAction,
+  WorkspaceRepairDeps,
+} from '../repair-command.js'
+export {
+  TASK_PACKET_REPORT_FIELDS,
+  TASK_PACKET_REPORT_TOOL,
+  TaskPacketError,
+  createTaskPacketOperations,
+} from '../task-packet-operations.js'
+export type {
+  TaskPacket,
+  TaskPacketContract,
+  TaskPacketDelivery,
+  TaskPacketFact,
+  TaskPacketFactInput,
+  TaskPacketInput,
+  TaskPacketModelRoute,
+  TaskPacketOperations,
+  TaskPacketPermissions,
+  TaskPacketPermissionsInput,
+  TaskPacketRepoResource,
+  TaskPacketResourceInput,
+  TaskPacketResources,
+  TaskPacketResult,
+} from '../task-packet-operations.js'
+
+/** Operations the task domain publishes for the later domains. */
+export interface TasksRegistration {
+  readonly taskOperations: TaskOperations
+  readonly planningWakeup: PlanningWakeup
+  readonly worktreeOperations: TaskWorktreeOperations
+  readonly taskIntegrationOperations: TaskIntegrationOperations
+  readonly taskPacketOperations: TaskPacketOperations
+  readonly workerOperations: WorkerOperations
+  readonly workerPolicies: WorkerPolicyRegistry
+}
+
+/**
+ * Create and register the task domain.
+ * @param ctx - real DSH Host context.
+ * @param shared - cross-domain dependencies built by `index.ts`.
+ */
+export function registerTasks(ctx: Context, shared: RegisterShared): void {
+  const { workspaceOperations } = requireWorkspaceRegistration(shared)
+  const repairRequestStore = shared.repairRequestStore
+
+  // The event-driven wake-up needs `TaskOperations.needYou`, which is created
+  // below; the holder keeps that one dependency late-bound without a cycle.
+  const taskOperationsRef: { current?: TaskOperations } = {}
+  const planningWakeup = createPlanningWakeup({
+    workspaces: workspaceOperations,
+    tasks: {
+      async needYou(input) {
+        const tasks = taskOperationsRef.current
+        if (tasks === undefined) {
+          throw new Error('superagent-workbench: the planning wake-up ran before TaskOperations were created')
+        }
+        return await tasks.needYou(input)
+      },
+    },
+    repairRequests: repairRequestStore,
+    runtime: {
+      agent: sessionId => ctx.agents.get(SessionId(sessionId)),
+      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    },
+  })
+  const taskOperations = createTaskOperations(ctx, workspaceOperations, planningWakeup)
+  taskOperationsRef.current = taskOperations
+
+  // The repair report is the planning Session's own read path: a human asking
+  // in prose reads the same ledger and pending list as the human-only
+  // /workspace-repair command, through one shared read function. The same tool
+  // exposes the only settle write path, bound to the Workspace main Session.
+  registerWorkspaceRepairTools(ctx, {
+    tasks: taskOperations,
+    repairRequests: repairRequestStore,
+    workspace: workspaceOperations,
+  })
+  // One-shot inventory on boot: rebuild the in-process snapshot and re-deliver
+  // whatever the Host could not deliver while it was down. No periodic tick.
+  ctx.effect(() => {
+    void planningWakeup.scan().catch((error: unknown) => {
+      ctx.logger.warn('superagent: the planning wake-up startup inventory failed: %o', error)
+    })
+    return () => planningWakeup.stop()
+  }, 'superagent: planning session wake-up')
+  registerWorkspaceRepairSkill(ctx)
+
+  const git = shared.git
+  const worktreeOperations = createTaskWorktreeOperations({
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git,
+  })
+  const taskIntegrationOperations = createTaskIntegrationOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+    git,
+    verify: shared.config.verify,
+  })
+  const externalIssueOperations = createExternalIssueOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git,
+  })
+  const externalIssueImportOperations = createExternalIssueImportOperations(ctx, {
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    git,
+  })
+  registerTaskTools(
+    ctx,
+    taskOperations,
+    worktreeOperations,
+    taskIntegrationOperations,
+    externalIssueOperations,
+    externalIssueImportOperations,
+  )
+  const taskPacketOperations = createTaskPacketOperations({
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    worktrees: worktreeOperations,
+  })
+  registerTaskPacketTools(ctx, taskPacketOperations)
+
+  const workerPolicies = createWorkerPolicyRegistry(ctx)
+  const globalWorkerCapacity = new GlobalWorkerCapacityLimiter(shared.config.worker.globalMaxConcurrent)
+  const workerOperations = createWorkerOperations(ctx, {
+    tasks: taskOperations,
+    taskPackets: taskPacketOperations,
+    policies: workerPolicies,
+    capacity: globalWorkerCapacity,
+  })
+  registerWorkerTools(ctx, workerOperations)
+
+  shared.tasks = {
+    taskOperations,
+    planningWakeup,
+    worktreeOperations,
+    taskIntegrationOperations,
+    taskPacketOperations,
+    workerOperations,
+    workerPolicies,
+  }
+}
