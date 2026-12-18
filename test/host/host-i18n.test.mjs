@@ -46,6 +46,16 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
       'list', 'inspect', 'create', 'import', 'enter', 'release',
     ], 'identifiers and enum values stay unchanged')
 
+    const repair = tools.find(tool => tool.name === 'superagent_repair')
+    assert.equal(repair.name, 'superagent_repair')
+    assert.equal(
+      Object.keys(repair.parameters.properties ?? {}).length,
+      5,
+      'the repair tool description entries match its action, settle parameters',
+    )
+    assert.deepEqual(repair.parameters.properties.action.enum, ['read', 'settle'])
+    assert.deepEqual(repair.parameters.properties.status.enum, ['accepted', 'rejected', 'stale'])
+
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
     assert.equal(skills.length, 9)
     for (const skill of skills) {

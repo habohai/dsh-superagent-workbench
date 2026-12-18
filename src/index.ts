@@ -375,6 +375,7 @@ export {
   REPAIR_REPORT_OPEN_HEADING,
   REPAIR_REPORT_PENDING_HEADING,
   REPAIR_REPORT_SETTLED_HEADING,
+  WORKSPACE_REPAIR_ACTIONS,
   WORKSPACE_REPAIR_SKILL_NAME,
   WORKSPACE_REPAIR_TOOL_NAME,
   buildRepairReport,
@@ -382,6 +383,7 @@ export {
   registerWorkspaceRepairSkill,
   registerWorkspaceRepairTools,
   renderRepairReport,
+  settleWorkspaceRepairRequest,
 } from './repair-command.js'
 export type {
   BuildRepairReportInput,
@@ -392,6 +394,9 @@ export type {
   RepairReportPendingInput,
   RepairReportPendingRow,
   RepairReportSettledExample,
+  SettleWorkspaceRepairRequestInput,
+  WorkspaceRepairAction,
+  WorkspaceRepairDeps,
 } from './repair-command.js'
 export {
   PORTFOLIO_AUTHORITY_ACTIONS,
@@ -714,10 +719,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   const taskOperations = createTaskOperations(ctx, operations, planningWakeup)
   taskOperationsRef.current = taskOperations
-  // The read-only repair report is the planning Session's own read path: a
-  // human asking in prose reads the same ledger and pending list as the
-  // human-only /workspace-repair command, through one shared function.
-  registerWorkspaceRepairTools(ctx, { tasks: taskOperations, repairRequests: repairRequestStore })
+  // The repair report is the planning Session's own read path: a human asking
+  // in prose reads the same ledger and pending list as the human-only
+  // /workspace-repair command, through one shared read function. The same tool
+  // exposes the only settle write path, bound to the Workspace main Session.
+  registerWorkspaceRepairTools(ctx, {
+    tasks: taskOperations,
+    repairRequests: repairRequestStore,
+    workspace: operations,
+  })
   // One-shot inventory on boot: rebuild the in-process snapshot and re-deliver
   // whatever the Host could not deliver while it was down. No periodic tick.
   ctx.effect(() => {
