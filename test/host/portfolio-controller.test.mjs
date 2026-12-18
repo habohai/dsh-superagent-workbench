@@ -481,3 +481,51 @@ test('the controller schedules only: ticket, acceptance, Context, and permission
   assert.match(noSpec.text, /spec/i)
   assert.equal(missing.agent === controller, false, 'the controller never became the Workspace main Session')
 })
+
+test('a needs-decision-only feature is refused as having no ready Task until the answer reopens it', async () => {
+  const controller = await ensureController()
+  const { workspace, agent: workspaceMain } = await createBoundWorkspace('ctrl-needs-decision')
+  await writeSpec(workspace, 'demo')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-needs-answer.md',
+    '# 01: Needs a human answer\n\n**What to build:** Finish the widget.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** needs-decision\n**Worker:** none\n'
+      + '**Reports:** 1:needs-decision\n\n## Executions\n\n'
+      + '<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** needs-decision\n- **Worker:** worker-7\n- **Summary:** Which path?\n',
+  )
+
+  // The controller's readiness gate reports the documented deadlock message.
+  await invokeWorkspaceBatch(controller)
+  const refused = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace, feature: 'demo' }],
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /has no ready Task to schedule/)
+
+  // The Workspace main Session records the human answer and reopens the Task.
+  const answered = await callTool(ctx, workspaceMain, TASK_TOOL, {
+    action: 'answer',
+    feature: 'demo',
+    task: 'demo/01',
+    answer: 'Write to .scratch/demo/output.json; keep the existing directory.',
+  })
+  assert.equal(answered.isError, false, answered.text)
+  assert.equal(answered.result.value.task.execution, 'pending')
+  assert.equal(answered.result.value.task.ready, true)
+
+  // The same controller call now authorizes and schedules the reopened Task.
+  await invokeWorkspaceBatch(controller)
+  const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace, feature: 'demo' }],
+  })
+  assert.equal(authorized.isError, false, authorized.text)
+  assert.ok(
+    authorized.result.value.batch.items.some(item => item.workspace === workspace && item.feature === 'demo'),
+    'the reopened feature is authorized for scheduling',
+  )
+})
