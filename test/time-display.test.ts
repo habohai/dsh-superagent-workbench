@@ -173,7 +173,7 @@ test('formatDisplayTime carries the numeric offset and IANA zone name', () => {
 })
 
 test('the source contains no hardcoded numeric offset', async () => {
-  for (const file of ['src/time-display.ts', 'src/workspace-run-operations.ts']) {
+  for (const file of ['src/time-display.ts', 'src/workspace-run/orchestrator.ts']) {
     const source = await readFile(new URL(file, root), 'utf8')
     assert.equal(/[+-]\d{2}:\d{2}(?!\d)/u.test(source), false, file)
     assert.equal(/GMT[+-]\d/u.test(source), false, file)
@@ -182,7 +182,7 @@ test('the source contains no hardcoded numeric offset', async () => {
 })
 
 test('superagent_run message times all go through the resolved display formatter', async () => {
-  const source = await readFile(new URL('src/workspace-run-operations.ts', root), 'utf8')
+  const source = await readFile(new URL('src/workspace-run/orchestrator.ts', root), 'utf8')
   assert.equal(source.includes('last heartbeat: ${record.heartbeatAt'), false)
   for (const field of ['heartbeatAt', 'startedAt', 'updatedAt', 'stoppedAt']) {
     assert.ok(source.includes(`display.format(record.${field})`), field)

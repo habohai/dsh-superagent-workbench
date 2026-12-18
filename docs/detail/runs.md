@@ -69,6 +69,24 @@
 - 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
 - `close_issues` 仅主控可在人显式授权后调用（编排者被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝）：人可勾选收尾列出的具体 issue，或明确同意整批 `closeAllCloseable`；未授权时只返回可关闭列表且不动外部状态。关闭结果/失败原因回写票内，已关闭的 issue 不重复调用。
 
+### run 域代码结构（`src/workspace-run/`）
+
+`src/workspace-run-operations.ts` 现在只是门面：原 public 导出、`WorkspaceRunError`、`resolveWorkspaceFeature` 与 `createWorkspaceRunOperations(ctx, deps)` 的签名均不变，调用方 import 路径不需要修改；实现按下述职责拆在 `src/workspace-run/`，由 `operations.ts` 组装。
+
+- `contracts.ts`：公开请求/结果/错误契约、内部 `StopState` / `ActiveRunControl` / `SettledDispatch` 类型、`WorkspaceRunDeps` 与已解析的 `WorkspaceRunRuntime`。
+- `plan.ts`：feature 与 plan 解析、repair 校验归一化、显式调用扫描、Task Packet 组装、Context record 辅助及进度纯函数。
+- `grant-authority.ts`：绑定 Workspace 根、编排者 grant 的 Workspace 根校验、委派 plan 不可变更的校验。
+- `lease-capacity.ts`：feature 级 run 租约的获取/回收、Worker 容量计算与 run 心跳定时器。
+- `run-control.ts`：停止检查点的判断，以及 run owner / 祖先链权限判断。
+- `run-state.ts`：单次 run 的可变状态，以及进度、Task 状态、结果与全局 Worker 容量 waitReason 的持久化辅助。
+- `worker-dispatch.ts`：Task Packet 校验、worktree 请求的发起/继续、Worker 派发、settled 结果处理与一次预授权 repair 重试。
+- `integration-queue.ts`：集成队列请求的提交/回收与结果应用（integrate / verify / closeout），以及 waiting-integration 挂起摘要。
+- `run-lifecycle.ts`：`runStart` 的启动校验、状态初始化、主循环、整体 review 门禁与 finalize。
+- `orchestrator.ts`：grant 的 issue / status / stop / delegate、挂起 run 的唤醒消息与编排者终态 report 处理。
+- `operations.ts`：解析 store 与心跳等默认配置、创建共享 runtime，并组装上述域。
+
+恢复逻辑仍由既有的 `src/run-recovery-operations.ts` 承担（该文件原本就不包含在这个 3506 行文件中；本次未改）。此次拆分只搬移代码与调整 import/scoping：判据、日志文本、错误码、状态转换与时序均未改变。
+
 ### 按域注册（`src/register/`）
 
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。
