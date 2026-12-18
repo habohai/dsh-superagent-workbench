@@ -19,7 +19,7 @@
  * `PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS`.
  */
 
-import { readdir } from 'node:fs/promises'
+import { readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -34,6 +34,7 @@ import {
   revokePortfolioRunAuthority,
 } from './portfolio-run-authority.js'
 import type {
+  PortfolioRunAuthorityItem,
   PortfolioRunAuthorityRecord,
   PortfolioRunAuthorityScope,
 } from './portfolio-run-authority.js'
@@ -303,6 +304,53 @@ async function assertHumanAuthorityCommand(
   }
 }
 
+/**
+ * Canonicalize the selected Workspace roots against the roots the scheduler
+ * sees. The panel options already carry canonical roots, but a command can
+ * repeat one with a trailing slash, through a symlink, or as a relative path;
+ * storing that string verbatim would make the scheduler's exact-root lookup
+ * skip the granted pair as `workspace-not-found`. A root that is not one of the
+ * known Workspace roots is refused instead of being stored permanently
+ * unmatched.
+ * @param scope - normalized grant scope.
+ * @param workspace - Workspace operations used for the known-root listing.
+ * @param signal - abort signal of the grant command.
+ * @returns the scope with each selected root replaced by its canonical root.
+ */
+async function canonicalizeSelectedScopeRoots(
+  scope: PortfolioRunAuthorityScope,
+  workspace: Pick<WorkspaceOperations, 'list'>,
+  signal: AbortSignal | undefined,
+): Promise<PortfolioRunAuthorityScope> {
+  if (scope.kind !== 'selected') return scope
+  const listing = await workspace.list()
+  signal?.throwIfAborted()
+  const knownRoots = new Set(listing.workspaces.map(entry => entry.root))
+  const items: PortfolioRunAuthorityItem[] = []
+  for (const item of scope.items) {
+    let canonical: string
+    try {
+      canonical = await realpath(item.workspace)
+    } catch (error) {
+      throw new PortfolioAuthorityError(
+        'invalid-request',
+        `Selected Workspace root ${JSON.stringify(item.workspace)} is not a known Superagent Workspace: `
+          + `${isNotFound(error) ? 'the path does not exist' : errorText(error)}.`,
+      )
+    }
+    if (!knownRoots.has(canonical)) {
+      throw new PortfolioAuthorityError(
+        'invalid-request',
+        `Selected Workspace root ${JSON.stringify(item.workspace)} resolves to ${JSON.stringify(canonical)}, `
+          + 'which is not a Superagent Workspace known to this plugin.',
+      )
+    }
+    items.push({ workspace: canonical, feature: item.feature })
+    signal?.throwIfAborted()
+  }
+  return { kind: 'selected', items }
+}
+
 function statusMessage(authority: PortfolioRunAuthorityRecord | undefined): string {
   if (authority === undefined) {
     return 'No Portfolio Controller run authority is recorded. A human can grant it through the '
@@ -377,8 +425,18 @@ export function createPortfolioRunAuthorityOperations(
       }
       await assertHumanAuthorityCommand(ctx, input.agent, input.commandId)
       input.signal?.throwIfAborted()
+      let canonicalScope = scope
+      if (scope.kind === 'selected') {
+        try {
+          canonicalScope = await canonicalizeSelectedScopeRoots(scope, workspace, input.signal)
+        } catch (error) {
+          if (error instanceof PortfolioAuthorityError) throw error
+          throw new PortfolioAuthorityError('invalid-request', errorText(error))
+        }
+      }
+      input.signal?.throwIfAborted()
       const record = await store.run(async (state) => grantPortfolioRunAuthority(state, {
-        scope,
+        scope: canonicalScope,
         grantedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
       }))
       return {
