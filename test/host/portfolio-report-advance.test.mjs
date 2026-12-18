@@ -371,6 +371,21 @@ function completingOrchestrator(feature, workspace, options = {}) {
       }
       throw new Error('the suspended run was not woken again')
     }
+    // The Host refuses to complete the delegated run until the overall review
+    // is recorded: answer its review hard check with one pass review.
+    if (phase === 'running' && (latest.includes('waiting-review')
+      || text.includes('SUPERAGENT_REVIEW_REQUIRED'))) {
+      phase = 'review'
+      yield* emitToolCall(REVIEW_TOOL, {
+        action: 'record',
+        feature,
+        reviewer: 'orchestrator-review',
+        verdict: 'pass',
+        summary: 'The orchestrator reviewed the completed Task set against the spec.',
+        findings: [],
+      })
+      return
+    }
     if (phase === 'running') {
       assert.match(latest, /finished: completed/u, `the run finished completed for ${feature}: ${latest}`)
       phase = 'review'

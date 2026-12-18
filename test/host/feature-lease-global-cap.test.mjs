@@ -28,6 +28,7 @@ import {
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const RUN_TOOL = 'superagent_run'
+const REVIEW_TOOL = 'superagent_review'
 const RECOVER_TOOL = 'superagent_recover'
 
 let host
@@ -112,8 +113,30 @@ function scriptedOrchestrator() {
   const states = new Map()
   return async function* orchestrator(options) {
     const key = sessionKeyOf(options)
-    const state = states.get(key) ?? { started: false, wakes: 0 }
+    const state = states.get(key) ?? { started: false, wakes: 0, reviewRecorded: false, feature: undefined }
     states.set(key, state)
+    if (state.feature === undefined) {
+      state.feature = /Superagent feature "([^"]+)"/u.exec(allText(options))?.[1] ?? 'demo'
+    }
+    // The Host refuses to complete a delegated run until the overall review is
+    // recorded; answer its prompt with one pass review.
+    const reviewPrompts = (options.messages ?? []).filter(message => message.role === 'user'
+      && messageText(message).includes('SUPERAGENT_REVIEW_REQUIRED'))
+    if (reviewPrompts.length > 0) {
+      if (!state.reviewRecorded) {
+        state.reviewRecorded = true
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: state.feature,
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The orchestrator reviewed the completed Task set against the spec.',
+        })
+        return
+      }
+      yield* emitText('orchestrator recorded the overall review')
+      return
+    }
     const wakes = wakeMessages(options)
     if (wakes.length > state.wakes) {
       state.wakes = wakes.length

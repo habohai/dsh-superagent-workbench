@@ -20,6 +20,7 @@ import {
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const RUN_TOOL = 'superagent_run'
+const REVIEW_TOOL = 'superagent_review'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
 
 let host
@@ -31,6 +32,7 @@ const disposers = []
 const startedGrants = new Set()
 const handledWakes = new Map()
 const orchestratorTurns = []
+const reviewedGrants = new Set()
 const workerBehaviors = {}
 let worker
 
@@ -234,6 +236,23 @@ before(async () => {
       if (text.includes('Superagent Run Orchestrator')) {
         const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
+        if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          if (!reviewedGrants.has(grantId)) {
+            reviewedGrants.add(grantId)
+            const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
+            assert.ok(feature, 'the orchestrator prompt names the feature')
+            yield* emitToolCall(REVIEW_TOOL, {
+              action: 'record',
+              feature,
+              reviewer: 'orchestrator-review',
+              verdict: 'pass',
+              summary: 'The orchestrator reviewed the completed Task set against the spec.',
+            })
+            return
+          }
+          yield* emitText('orchestrator recorded the overall review')
+          return
+        }
         const wakes = wakeMessagesOf(options)
         const handled = handledWakes.get(grantId) ?? 0
         if (wakes.length > handled) {

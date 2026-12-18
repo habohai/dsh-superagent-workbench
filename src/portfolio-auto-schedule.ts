@@ -16,7 +16,8 @@
  * `worker.globalMaxConcurrent`, the per-run `worker.maxConcurrent`, the
  * feature-level activity lease and the serial Workspace integration queue.
  *
- * A pair is skipped when its run is still `running`/`waiting-integration`, when
+ * A pair is skipped when its run is still `running`/`waiting-integration`/
+ * `waiting-review`, when
  * it still holds an unexpired active run grant (the window between delegation
  * and the orchestrator's start), or while a live feature-level activity lease
  * holds it. That, plus the existing one-active-grant-per-feature rule, is what
@@ -225,7 +226,10 @@ async function authorizedPairs(
 
 function activeRunFor(state: WorkspaceRunState, workspace: string, feature: string): boolean {
   const record = state.runs[workspaceRunStateKey(workspace, feature)]
-  return record !== undefined && (record.status === 'running' || record.status === 'waiting-integration')
+  return record !== undefined
+    && (record.status === 'running'
+      || record.status === 'waiting-integration'
+      || record.status === 'waiting-review')
 }
 
 function activeGrantFor(state: RunGrantState, workspace: string, feature: string): boolean {

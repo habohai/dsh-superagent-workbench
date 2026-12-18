@@ -682,6 +682,7 @@ export function apply(ctx: Context, config: Config): void {
     policies: workerPolicies,
     store: finalReviewStore,
     runStore,
+    grants: runGrantStore,
   })
   registerFinalReviewTools(ctx, finalReviewOperations)
   const workspaceRunOperations = createWorkspaceRunOperations(ctx, {
@@ -699,6 +700,7 @@ export function apply(ctx: Context, config: Config): void {
     heartbeatIntervalMs: effective.run.heartbeatIntervalMs,
     heartbeatTimeoutMs: effective.run.heartbeatTimeoutMs,
     verifyTiming: effective.verify.timing,
+    reviews: finalReviewStore,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runAuthorityStore = new PortfolioRunAuthorityStore()
@@ -766,7 +768,9 @@ export function apply(ctx: Context, config: Config): void {
       const keep = record !== undefined
         && record.grantId === scope.grantId
         && record.owner === sessionId
-        && (record.status === 'waiting-integration' || record.status === 'running')
+        && (record.status === 'waiting-integration'
+          || record.status === 'waiting-review'
+          || record.status === 'running')
       if (!keep) orchestratorScopes.release(sessionId)
     }).catch(() => {
       orchestratorScopes.release(sessionId)

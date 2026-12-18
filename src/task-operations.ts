@@ -37,10 +37,13 @@ import {
   isWorkerReportEntry,
   latestWorkerReportEntry,
   orchestratorFailureNeedYouRow,
+  runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
 import type { TaskStage } from './task-stage.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import type { WorkspaceRunRecord } from './workspace-run.js'
 import type {
   ExecutionEntry,
   ExecutionState,
@@ -788,6 +791,41 @@ function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
   }
 }
 
+/**
+ * Build the synthetic `need-you` Task view for one run stopped at
+ * `needs-decision` because the overall review recorded findings. It is derived
+ * state, never a ticket: the id comes from the run row prefix and no ticket
+ * file is written or changed.
+ */
+function runNeedsDecisionView(record: WorkspaceRunRecord): TaskView {
+  const row = runNeedsDecisionNeedYouRow({
+    feature: record.feature,
+    message: record.stopMessage ?? '',
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'run',
+    title: row.title,
+    file: '',
+    execution: 'needs-decision',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['answer'],
+  }
+}
+
 async function loadTickets(root: string, feature: string): Promise<LoadedTicket[]> {
   const issuesDirectory = join(root, '.scratch', feature, 'issues')
   let entries
@@ -1040,6 +1078,16 @@ export function createTaskOperations(
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading orchestrator failure state failed: %o', error)
+        }
+        try {
+          const runState = await new WorkspaceRunStore().read()
+          for (const record of Object.values(runState.runs)) {
+            if (record.workspace !== root) continue
+            if (record.status !== 'needs-decision') continue
+            tasks.push(runNeedsDecisionView(record))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
         }
         return { workspace: root, tasks }
       })

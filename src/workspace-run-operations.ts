@@ -25,6 +25,8 @@ import { join } from 'node:path'
 import { isIntegrationQueueTerminal } from './integration-queue.js'
 import type { IntegrationQueueRequest } from './integration-queue.js'
 import type { ContextOperations } from './context-operations.js'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
+import type { FinalReviewRecord } from './final-review.js'
 import type { ContextScopeEntry } from './context-record.js'
 import { WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES } from './skills.js'
 import {
@@ -65,6 +67,7 @@ import type {
   WorkspaceRunProgress,
   WorkspaceRunProgressTaskResult,
   WorkspaceRunRecord,
+  WorkspaceRunStatus,
   WorkspaceRunTaskState,
 } from './workspace-run.js'
 import {
@@ -273,8 +276,12 @@ export interface WorkspaceRunTaskSummary {
 export interface WorkspaceRunResult {
   workspace: string
   feature: string
-  /** `waiting-integration` means the run is suspended and the same grant stays valid. */
-  status: 'completed' | 'stopped' | 'waiting-integration'
+  /**
+   * `waiting-integration` and `waiting-review` mean the run is suspended and
+   * the same grant stays valid; `needs-decision` means the overall review
+   * recorded findings and a person must decide.
+   */
+  status: 'completed' | 'stopped' | 'needs-decision' | 'waiting-integration' | 'waiting-review'
   stopReason?: string
   stopTaskId?: string
   stopMessage?: string
@@ -381,6 +388,7 @@ function emptyRunProgress(): WorkspaceRunProgress {
     verificationTaskIds: [],
     closeoutVerifiedRepos: [],
     wokenRequestIds: [],
+    reviewWoken: false,
   }
 }
 
@@ -400,12 +408,33 @@ function normalizeRunProgress(raw: Partial<WorkspaceRunProgress> | undefined): W
     verificationTaskIds: [...(raw?.verificationTaskIds ?? [])],
     closeoutVerifiedRepos: [...(raw?.closeoutVerifiedRepos ?? [])],
     wokenRequestIds: [...(raw?.wokenRequestIds ?? [])],
+    ...(raw?.reviewWoken === true ? { reviewWoken: true } : {}),
   }
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
+
+/** Whether one Task carries the integration record every completed run requires. */
+function isIntegratedTask(task: TaskView): boolean {
+  return task.executionEntries.some(entry => (
+    entry.status === 'done' && entry.reference === `integration:${task.id}`
+  ))
+}
+
+function sameTaskIdSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false
+  const leftSorted = [...left].sort()
+  const rightSorted = [...right].sort()
+  return leftSorted.every((value, index) => value === rightSorted[index])
+}
+
+/** Host-side result of the overall-review hard check at run completion. */
+type RunReviewGate =
+  | { kind: 'pass' }
+  | { kind: 'findings'; record: FinalReviewRecord }
+  | { kind: 'missing' }
 
 function isEnoent(error: unknown): boolean {
   return error !== null && typeof error === 'object' && 'code' in error
@@ -718,11 +747,14 @@ export function createWorkspaceRunOperations(
     heartbeatTimeoutMs?: number
     /** Configured post-integration verification timing; omitted means `each`. */
     verifyTiming?: VerificationTiming
+    /** Plugin-owned overall-review state read by the completion hard check. */
+    reviews?: FinalReviewStore
   },
 ): WorkspaceRunOperations {
   const { workspace, tasks, taskPackets, workers, integration, context } = deps
   const verifyTiming: VerificationTiming = deps.verifyTiming ?? 'each'
   const store = deps.store ?? new WorkspaceRunStore()
+  const reviews = deps.reviews ?? new FinalReviewStore()
   const grants = deps.grants ?? new RunGrantStore()
   const activity = deps.activity ?? new WorkspaceRunActivity({
     heartbeatTimeoutMs: deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
@@ -841,7 +873,8 @@ export function createWorkspaceRunOperations(
       const state = await store.read()
       const grantState = await grants.read()
       for (const record of Object.values(state.runs)) {
-        if (record.status !== 'waiting-integration' || record.grantId === undefined) continue
+        if ((record.status !== 'waiting-integration' && record.status !== 'waiting-review')
+          || record.grantId === undefined) continue
         const grant = grantState.grants[record.grantId]
         if (grant !== undefined) ensureSuspendedOrchestratorScope(record, grant)
       }
@@ -1083,17 +1116,18 @@ export function createWorkspaceRunOperations(
       // can run in parallel while the same feature still allows one run.
       const feature = await resolveFeature(root, requestedFeature)
 
-      // A run suspended in `waiting-integration` may resume under its SAME
-      // started grant after the Host wake message. Only that exact persisted
-      // state (same grant, same owner) re-opens start validation; any other
-      // second start of a started grant stays `grant-already-started`.
+      // A run suspended in `waiting-integration` or `waiting-review` may resume
+      // under its SAME started grant after the Host wake message. Only that
+      // exact persisted state (same grant, same owner) re-opens start
+      // validation; any other second start of a started grant stays
+      // `grant-already-started`.
       const suspendedResume = typeof input.grantId === 'string'
         ? await (async () => {
             const candidate = (await grants.read()).grants[input.grantId!.trim()]
             if (candidate === undefined || candidate.status !== 'started') return false
             const record = (await store.read()).runs[workspaceRunStateKey(candidate.workspace, candidate.feature)]
             return record !== undefined
-              && record.status === 'waiting-integration'
+              && (record.status === 'waiting-integration' || record.status === 'waiting-review')
               && record.grantId === candidate.id
               && record.owner === sessionId
           })()
@@ -1174,7 +1208,7 @@ export function createWorkspaceRunOperations(
         const resuming = priorRecord !== undefined
           && priorRecord.grantId === requestedGrantId
           && priorRecord.owner === sessionId
-          && priorRecord.status === 'waiting-integration'
+          && (priorRecord.status === 'waiting-integration' || priorRecord.status === 'waiting-review')
         // A resumed run uses the plan it was started with when the caller does
         // not repeat it (the Orchestrator omits the plan by contract).
         const effectivePlan = resuming && requestedPlan.length === 0
@@ -1955,20 +1989,231 @@ export function createWorkspaceRunOperations(
           }
         }
 
+        /**
+         * Whether this run is owned by a delegated Run Orchestrator (the
+         * product path). Only a real orchestrator scope returns to a separate
+         * Session that must perform the feature's overall review; a legacy
+         * main-Session-owned start (even one that names itself as the grant
+         * orchestrator) finishes in the same call and the main Session records
+         * the review through the same review tool, so the Host completion gate
+         * does not apply to it.
+         */
+        const reviewGateApplies = orchestratorScope !== undefined
+
+        /**
+         * The Host's hard overall-review check: every Task is done and
+         * integrated, and the feature's latest recorded review covers exactly
+         * this Task id set. A missing or stale review is never a completion.
+         */
+        const readReviewGate = async (tasksNow: readonly TaskView[]): Promise<RunReviewGate> => {
+          const everyTaskIntegrated = tasksNow.length > 0
+            && tasksNow.every(task => task.execution === 'done' && isIntegratedTask(task))
+          if (!everyTaskIntegrated) return { kind: 'missing' }
+          try {
+            const state = await reviews.read()
+            const record = state.reviews[finalReviewStateKey(root, feature)]
+            if (record === undefined) return { kind: 'missing' }
+            const taskIds = tasksNow.map(task => task.id).sort()
+            if (!sameTaskIdSet(record.reviewedTaskIds, taskIds)) return { kind: 'missing' }
+            return record.verdict === 'pass' ? { kind: 'pass' } : { kind: 'findings', record }
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the overall review state for the run completion check failed: %o', error)
+            return { kind: 'missing' }
+          }
+        }
+
+        /**
+         * Prompt the orchestrator to perform the overall review now, through
+         * the same tree message mechanism that wakes a suspended integration
+         * run. The run is persisted as `waiting-review` and its grant stays
+         * valid; recording the review (or `auxiliary`) closes the run on the
+         * Host side. At most one prompt is sent per suspension.
+         */
+        const sendReviewWake = async (): Promise<boolean> => {
+          if (progress.reviewWoken === true) return true
+          let record: WorkspaceRunRecord | undefined
+          try {
+            record = (await store.read()).runs[key]
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the run state for the overall-review prompt failed: %o', error)
+            return false
+          }
+          if (record === undefined || record.grantId !== runGrantId || record.owner === undefined) return false
+          let grant: RunGrantRecord | undefined
+          try {
+            grant = (await grants.read()).grants[runGrantId]
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the run grant for the overall-review prompt failed: %o', error)
+            return false
+          }
+          if (grant === undefined || grant.orchestrator !== record.owner) return false
+          progress.reviewWoken = true
+          await persistProgress()
+          const text = [
+            `SUPERAGENT_REVIEW_REQUIRED: the run for feature ${record.feature} is not complete.`,
+            `Every Task of feature ${record.feature} is done and integrated, but the feature has no current pass overall review.`,
+            'Perform the overall review now, before anything else.',
+            `Call superagent_review action "status" for feature ${record.feature}, then action "record" with verdict "pass" `
+              + '(or verdict "findings" with the findings text) or action "auxiliary" for the official read-only reviewer.',
+            'Do not final-reply while the run is waiting-review, and do not start a new run: the grant stays valid and the Host closes the run when the review is recorded.',
+            'A pass review completes the run; a findings verdict marks the run needs-decision and leaves the decision to the human (no Task ticket is created automatically).',
+          ].join('\n')
+          const mainAgent = ctx.agents.get(SessionId(record.mainSessionId))
+          const owner = record.owner
+          if (mainAgent === undefined) {
+            progress.reviewWoken = false
+            try {
+              await persistProgress()
+            } catch {
+              // The run record is already persisted; a later start retries.
+            }
+            ctx.logger.warn(
+              'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing main Session is not live',
+              record.owner,
+            )
+            return false
+          }
+          // Deliver the prompt as its own turn instead of steering the turn
+          // that is still inside this start call. The delayed send is what lets
+          // an orchestrator that final-replies right after start get a fresh
+          // turn from the Host; the delivery re-reads the run and skips when the
+          // review was already recorded in the meantime.
+          const timer = setTimeout(() => {
+            void (async () => {
+              try {
+                const current = (await store.read()).runs[key]
+                if (current === undefined
+                  || current.status !== 'waiting-review'
+                  || current.grantId !== runGrantId) {
+                  return
+                }
+                await ctx.subagents.sendMessage(
+                  mainAgent,
+                  SessionId(owner),
+                  [{ type: 'text', text }],
+                  { signal: new AbortController().signal },
+                )
+              } catch (error) {
+                progress.reviewWoken = false
+                try {
+                  await persistProgress()
+                } catch {
+                  // Preserve the original delivery failure.
+                }
+                ctx.logger.warn('superagent: prompting the run orchestrator for the overall review failed: %o', error)
+              }
+            })()
+          }, 250)
+          timer.unref?.()
+          return true
+        }
+
         const finalize = async (finalStop: StopState | undefined): Promise<WorkspaceRunResult> => {
-          const status: 'completed' | 'stopped' = finalStop === undefined ? 'completed' : 'stopped'
+          let status: WorkspaceRunStatus = finalStop === undefined ? 'completed' : 'stopped'
+          let stopState: StopState | undefined = finalStop
+          let waitingReview = false
+          let reviewWakeSent = false
+          if (finalStop === undefined && reviewGateApplies) {
+            try {
+              const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+              const gate = await readReviewGate(listed.tasks)
+              if (gate.kind === 'missing') {
+                status = 'waiting-review'
+                waitingReview = true
+              } else if (gate.kind === 'findings') {
+                status = 'needs-decision'
+                stopState = {
+                  reason: 'review-findings',
+                  message: `The overall review for feature ${feature} recorded findings in ${gate.record.file}. `
+                    + 'The run is not complete and needs a human decision; no Task ticket was created automatically.',
+                }
+              }
+            } catch (error) {
+              status = 'stopped'
+              stopState = {
+                reason: 'run-failed',
+                message: `The overall review check could not read the Task list: ${errorText(error)}`,
+              }
+            }
+          }
           const now = new Date().toISOString()
+          if (waitingReview) {
+            await persistProgress()
+            await store.run(async (state) => {
+              const record = state.runs[key]
+              if (record === undefined || record.grantId !== runGrantId) return
+              record.status = 'waiting-review'
+              record.updatedAt = now
+              delete record.stoppedAt
+              delete record.stopReason
+              delete record.stopTaskId
+              delete record.stopMessage
+            })
+            // Close the race with a review recorded while this finalize was
+            // deciding: re-read the gate before prompting, and settle directly
+            // when the review arrived in the meantime.
+            let lateGate: RunReviewGate | undefined
+            try {
+              const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+              lateGate = await readReviewGate(listed.tasks)
+            } catch (error) {
+              ctx.logger.warn('superagent: re-reading the overall review after suspending failed: %o', error)
+            }
+            if (lateGate?.kind === 'pass') {
+              status = 'completed'
+              stopState = undefined
+              waitingReview = false
+            } else if (lateGate?.kind === 'findings') {
+              status = 'needs-decision'
+              stopState = {
+                reason: 'review-findings',
+                message: `The overall review for feature ${feature} recorded findings in ${lateGate.record.file}. `
+                  + 'The run is not complete and needs a human decision; no Task ticket was created automatically.',
+              }
+              waitingReview = false
+            }
+          }
+          if (waitingReview) {
+            reviewWakeSent = await sendReviewWake()
+            const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
+            const lines: string[] = [
+              `Workspace run for feature ${feature} is suspended in waiting-review: every Task is done and integrated, `
+                + 'but the feature has no current pass overall review.',
+              'The run is not complete. '
+                + (reviewWakeSent
+                  ? 'The Host prompted the run orchestrator to perform the overall review now.'
+                  : 'The Host could not deliver the prompt; the orchestrator must perform the overall review before the run can complete.'),
+              `Record it with superagent_review action "status" then action "record" (verdict pass or findings) or action "auxiliary" for feature ${feature}.`,
+              `The grant ${runGrantId} is still valid; the Host closes the run when the review is recorded.`,
+            ]
+            if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
+            return {
+              workspace: root,
+              feature,
+              status: 'waiting-review',
+              grantId: runGrantId,
+              invocationSeq,
+              maxConcurrent,
+              tasks: taskSummary,
+              dispatchedTaskIds: [...dispatchedTaskIds],
+              completedTaskIds: [...completedTaskIds],
+              stoppedTaskIds: [...stoppedTaskIds],
+              contextRecordIds: [...contextRecordIds],
+              warnings: [...warnings],
+              message: lines.join('\n'),
+            }
+          }
           await persistProgress()
           await store.run(async (state) => {
             const record = state.runs[key]
             if (record === undefined) return
             record.status = status
             record.updatedAt = now
-            if (finalStop !== undefined) {
+            if (stopState !== undefined) {
               record.stoppedAt = now
-              record.stopReason = finalStop.reason
-              if (finalStop.taskId !== undefined) record.stopTaskId = finalStop.taskId
-              record.stopMessage = finalStop.message
+              record.stopReason = stopState.reason
+              if (stopState.taskId !== undefined) record.stopTaskId = stopState.taskId
+              record.stopMessage = stopState.message
             } else {
               delete record.stoppedAt
               delete record.stopReason
@@ -1979,15 +2224,15 @@ export function createWorkspaceRunOperations(
           await grants.run(async (grantState) => {
             revokeRunGrant(grantState, runGrantId, {
               at: now,
-              reason: finalStop === undefined ? 'completed' : finalStop.reason,
+              reason: status === 'completed' ? 'completed' : stopState?.reason ?? status,
             })
           })
           grantRevoked = true
-          // A successful run completion is proof that the feature's
-          // orchestrator did start and finish its granted run: drop any older
-          // run-start-failed / model-error row for the feature. Clearing must
-          // never turn a completed run into a failed one.
-          if (finalStop === undefined) {
+          // A completed or reviewed-needs-decision run is proof that the
+          // feature's orchestrator did start and finish its granted run: drop
+          // any older run-start-failed / model-error row for the feature.
+          // Clearing must never turn a completed run into a failed one.
+          if (status !== 'stopped') {
             try {
               await clearOrchestratorFailures(root, feature)
             } catch (error) {
@@ -1996,12 +2241,12 @@ export function createWorkspaceRunOperations(
           }
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
-            `Workspace run for feature ${feature} finished: ${status}${finalStop === undefined ? '' : ` (${finalStop.reason})`}.`,
+            `Workspace run for feature ${feature} finished: ${status}${stopState === undefined ? '' : ` (${stopState.reason})`}.`,
             `Workers dispatched: ${dispatchedTaskIds.length === 0 ? 'none' : dispatchedTaskIds.join(', ')}; `
               + `integrated: ${completedTaskIds.length === 0 ? 'none' : completedTaskIds.join(', ')}; `
               + `stopped: ${stoppedTaskIds.length === 0 ? 'none' : stoppedTaskIds.join(', ')}.`,
           ]
-          if (finalStop !== undefined) lines.push(finalStop.message)
+          if (stopState !== undefined) lines.push(stopState.message)
           if (contextRecordIds.length > 0) {
             lines.push(`Context records appended (agent-inferred, pending): ${contextRecordIds.join(', ')}.`)
           }
@@ -2011,9 +2256,9 @@ export function createWorkspaceRunOperations(
             workspace: root,
             feature,
             status,
-            ...(finalStop === undefined ? {} : { stopReason: finalStop.reason }),
-            ...(finalStop?.taskId === undefined ? {} : { stopTaskId: finalStop.taskId }),
-            ...(finalStop === undefined ? {} : { stopMessage: finalStop.message }),
+            ...(stopState === undefined ? {} : { stopReason: stopState.reason }),
+            ...(stopState?.taskId === undefined ? {} : { stopTaskId: stopState.taskId }),
+            ...(stopState === undefined ? {} : { stopMessage: stopState.message }),
             grantId: runGrantId,
             invocationSeq,
             maxConcurrent,
@@ -2805,8 +3050,9 @@ export function createWorkspaceRunOperations(
 
   /**
    * Release an orchestrator scope only when its run no longer needs a wake.
-   * A run suspended in `waiting-integration` (or still active) keeps its scope
-   * so the Host wake message can resume the same Session under the same grant.
+   * A run suspended in `waiting-integration` or `waiting-review` (or still
+   * active) keeps its scope so the Host message can resume the same Session
+   * under the same grant.
    */
   async function releaseOrchestratorScopeIfSettled(
     sessionId: string,
@@ -2817,7 +3063,9 @@ export function createWorkspaceRunOperations(
     try {
       const record = (await store.read()).runs[workspaceRunStateKey(workspace, feature)]
       if (record !== undefined && record.grantId === grantId && record.owner === sessionId
-        && (record.status === 'waiting-integration' || record.status === 'running')) {
+        && (record.status === 'waiting-integration'
+          || record.status === 'waiting-review'
+          || record.status === 'running')) {
         return
       }
     } catch {

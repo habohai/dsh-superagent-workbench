@@ -66,6 +66,9 @@ You are the main Session bound to one Workspace. Workers never run this skill.
 6. Report the returned result to the human and close out exactly as
    `workspace-run` describes, including the `superagent_review` closeout after
    every Task is done and integrated: the orchestrator performs the feature's
-   overall review, and the main Session is no longer required to. The final
+   overall review, the Host hard-checks it (a run stays `waiting-review` and is
+   prompted until a `pass` review exists; findings become `needs-decision` in
+   `need_you`; a mid-run failure triggers no review), and the main Session is
+   no longer required to. The final
    PR/merge remains with the human; no external issue tracker, Gitee API, Gitee
    work item, or PR is created by this skill.
