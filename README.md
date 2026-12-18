@@ -190,6 +190,17 @@
 - 一个 feature 需要人时，其它 feature 照常跑：`need-human` 上报只让总控用跨 Workspace 的 `need_you` 读出该票（只读、派生）并把它转述给人（Workspace、feature、票号、在等什么），不 revoke / stop / 等待别的 item；每个 feature 有自己的编排者和 feature 级租约。
 - 幂等：`reviewPassedAt` / `endedAt` 都只写一次；重复 report 后再 `batch_advance` 的 `newlyPassed` 为空、`next` / `ended` 不变。重复推进只会走 `batch_open` 的既有 pending 检查：已 started / terminal 的项被跳过，批次结束后 `batch_open` 返回没有 pending 项可开，绝不重复 delegate 或签发新 grant。
 
+### 规划会话的唤醒与修复请求
+
+- **唤醒目标就是该 Workspace 的规划会话**：`workspaces.json` 记录里的 `mainSessionId`。唤醒复用自动调度的同一调用形态（`sessionController.prompt`，`mode: "queue"`），冷会话随队列里的 prompt 恢复；不新造通道，也不引入周期 tick。
+- **事件驱动、合并投递**：票执行状态写入后转入 `blocked` / `needs-decision`、`need_you` 盘点集合与上次快照不同、总控写入一条修复请求，这三种事件都把该 Workspace 标记为 pending；250ms 去抖窗口内只做一次汇总，同一清单只叫一次，空清单不唤醒。Host 启动时额外做一次全量盘点，补上停机期间错过的变化；清单不变不重复叫，投递失败由下一次事件或启动盘点重试。
+- **消息可解析**：首行 `SUPERAGENT_REPAIR`，第二行 `SUPERAGENT_REPAIR_ITEMS <json>`（机器可读条目：`kind: "ticket"` 的票行与 `kind: "request"` 的请求行），随后是人类可读摘要。规划会话忙（`agent.status !== "idle"`）时仍以 `queue` 模式投递：不打断当前轮次，也不丢弃。
+- **修复请求台账**：插件数据 `repair-requests.json`（`version: 1`，与 `runs.json` / `batches.json` 并列，沿用同一套串行读改写 + 临时文件 + rename）。每条记录带 `workspace / feature / task / kind / risk / status / phenomenon / evidence / suggestion / createdAt / requestedBy`，结算时补 `settledAt / settledBy / resolution`；去重键是 `(workspace, feature, task, kind)`，同键再来只刷新现有 `open` 那条，不新增条目。
+- **写权限按角色切开**：只有总控能写 `open`（`superagent_portfolio` 的 `requestRepair`）；只有该 Workspace 的规划会话能把它结算成 `accepted` / `rejected` / `stale`，`accepted → open` 这类反向转移被拒，终态不可重开。
+- **风险分两档**：`routine`（票定义与状态、工作区文档、解小冲突、调配置值）总控可直接请求；`major`（改授权边界、大重构、动主分支）同时产生一条带「需审批」的 need_you 行、**不进入执行**，直到人在对话里明确批准，规划会话才执行并把结果记入台账；驳回记 `rejected` + 理由。规划会话不能替人批准 `major`，也不能把 `major` 当 `routine` 自行执行。
+- **人主动拉取有两个入口**：人直接说话（如「看看有什么要处理的」）时，规划会话用只读 `superagent_repair` 工具读同一份台账与清单；显式命令 `/workspace-repair`（human-only：`userInvocable: true` / `modelInvocable: false`，并加入 Worker 的插件 skill 禁用列表）打印三段——当前 `open` 请求（按 workspace / feature / 票分组，带风险档、现象、证据与建议）、待办清单摘要（blocked / needs-decision 票 + 带等人的 need_you 行）、最近一条 `accepted` 与一条 `rejected` 示例。命令**只读**：不建票、不改请求状态、不改 run 状态，输出不含当前时间，重复执行结果一致。
+- **与总控调度、自动调度的边界**：修复请求是**建议**，不是派活指令、不是授权，也不消耗 run 权限或批次条目。总控仍只有 `read` / `glob` / `grep` / `superagent_portfolio`，不能改票、改文件或改代码；`requestRepair` 不签发 run grant、不写 run state。自动调度仍只按「run 权限范围 ∪ 批次授权条目」枚举 ready feature 并唤醒总控；唤醒规划会话与这条调度链彼此独立：唤醒只让规划会话处理定义类问题（改票、补验收、补文档），开工仍要经 run 权限 / 批次与编排者，Host 不因修复请求自动开工，也不绕过任何并发上限。
+
 ### 恢复与收尾
 
 - `superagent_recover`：Host 重启/插件重载后扫描 running Task，回收持有者已不在或心跳超时的陈旧租约（原因写进 warnings），读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，只按已有 Worker Session 日志结算：不重建编排者会话、不重新派工、不合并、不回滚、不清理。
