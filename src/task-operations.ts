@@ -39,7 +39,7 @@ import {
   orchestratorFailureNeedYouRow,
 } from './task-stage.js'
 import type { TaskStage } from './task-stage.js'
-import { readOrchestratorFailures } from './orchestrator.js'
+import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import type {
   ExecutionEntry,
@@ -996,6 +996,8 @@ export function createTaskOperations(
     async needYou(input) {
       return await locked(input, async (root) => {
         const tasks: TaskView[] = []
+        /** Features whose every ticket already reached `done`. */
+        const completed = new Set<string>()
         for (const name of await featureDirectories(root)) {
           let feature: string
           try {
@@ -1010,13 +1012,31 @@ export function createTaskOperations(
             if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
             throw error
           }
-          for (const task of await viewsFor(root, feature, tickets)) {
+          const views = await viewsFor(root, feature, tickets)
+          if (views.length > 0 && views.every(task => task.execution === 'done')) completed.add(feature)
+          for (const task of views) {
             if (task.stage === 'person') tasks.push(task)
           }
         }
         try {
+          const stale: OrchestratorFailureRecord[] = []
           for (const failure of await readOrchestratorFailures(root)) {
+            // A feature whose every ticket is done needs no re-authorization or
+            // retry: an old orchestrator-failure row for it is a false alarm.
+            // Hide it and clear it through the same normal code path as a
+            // successful start/completion.
+            if (completed.has(failure.feature)) {
+              stale.push(failure)
+              continue
+            }
             tasks.push(orchestratorFailureView(failure))
+          }
+          for (const failure of stale) {
+            try {
+              await clearOrchestratorFailures(root, failure.feature)
+            } catch (error) {
+              ctx.logger.warn('superagent: clearing a completed feature orchestrator failure failed: %o', error)
+            }
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading orchestrator failure state failed: %o', error)

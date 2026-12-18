@@ -483,10 +483,18 @@ export async function recordOrchestratorFailure(record: OrchestratorFailureRecor
   })
 }
 
-/** Clear the open orchestrator-failure row after a new delegation or run start succeeds. */
+/**
+ * Clear the open orchestrator-failure row for one feature: a successful run
+ * start or completion, or the observation that every ticket of the feature is
+ * already done, proves the recorded alarm is stale. Nothing is written when no
+ * row is open.
+ */
 export async function clearOrchestratorFailures(workspace: string, feature: string): Promise<void> {
+  const key = orchestratorFailureKey(workspace, feature)
+  const current = await failureStore.read()
+  if (current.failures[key] === undefined) return
   await failureStore.run(async (state) => {
-    delete state.failures[orchestratorFailureKey(workspace, feature)]
+    delete state.failures[key]
   })
 }
 
