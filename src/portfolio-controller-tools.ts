@@ -98,6 +98,40 @@ const PORTFOLIO_BATCH_SCHEMA = {
   },
 } as const
 
+const PORTFOLIO_RUN_AUTHORITY_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+  },
+} as const
+
+const PORTFOLIO_RUN_AUTHORITY_SCOPE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true },
+    items: { type: 'array', items: PORTFOLIO_RUN_AUTHORITY_ITEM_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_RUN_AUTHORITY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    scope: { ...PORTFOLIO_RUN_AUTHORITY_SCOPE_SCHEMA, required: true },
+    grantedBy: { type: 'string', required: true },
+    grantedAt: { type: 'string', required: true },
+    updatedAt: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    revokedAt: { type: 'string' },
+    revokedBy: { type: 'string' },
+    revokeReason: { type: 'string' },
+  },
+} as const
+
 const PORTFOLIO_PASSED_ROW_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -131,6 +165,8 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     runs: { type: 'array', items: PORTFOLIO_RUN_ROW_SCHEMA },
     batches: { type: 'array', items: PORTFOLIO_BATCH_SCHEMA },
     batch: PORTFOLIO_BATCH_SCHEMA,
+    authority: PORTFOLIO_RUN_AUTHORITY_SCHEMA,
+    openDecisions: { type: 'array', items: { type: 'string' } },
     newlyPassed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
     passed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
     next: PORTFOLIO_NEXT_ITEM_SCHEMA,
@@ -164,12 +200,13 @@ export function registerPortfolioControllerTools(
       + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
       + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
       + 'Action "status" reads run status across Workspaces, optionally filtered by workspace root and feature (read-only). '
+      + 'Action "authority_status" reads the durable human-granted run authority (active or revoked, its scope, who granted it and when; it never expires) plus the spec\'s still-undecided items; the controller can read it but never grant, widen or revoke it. '
       + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-batch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
       + 'Action "batch_status" reads all batches (or one by batchId), sweeps unstarted items past their deadline to expired, and folds terminal run results. '
       + 'Action "batch_open" opens pending items of one authorized batch by batchId with their Task Packet plans: each item gets its own run grant (authorizedBy = this Session) and Run Orchestrator, and an item outside the batch is refused. '
       + 'Action "batch_revoke" is called after a human /workspace-batch revoke and revokes only still-pending items; started runs continue. '
       + 'Action "batch_advance" is called after an orchestration report says a feature passed its overall review: it records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Open the next item with batch_open and its Task Packet plan; a repeated advance never opens an item twice. '
-      + 'Action "delegate" schedules one (workspace, feature): the Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
+      + 'Action "delegate" schedules one (workspace, feature): the controller may start it when the active run authority covers it or an authorized batch names it (the union of both sources; a pair outside both is refused with a readable reason). The Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
       + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace main Session and over-privileged calls are refused. '
       + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
       + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary main Sessions are refused.',
@@ -180,6 +217,7 @@ export function registerPortfolioControllerTools(
           'workspaces',
           'need_you',
           'status',
+          'authority_status',
           'delegate',
           'batch_authorize',
           'batch_status',
@@ -188,7 +226,7 @@ export function registerPortfolioControllerTools(
           'batch_advance',
         ],
         required: true,
-        description: 'Read Workspaces, aggregate need_you, read run status, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.',
+        description: 'Read Workspaces, aggregate need_you, read run status, read the durable run authority, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.',
       },
       workspace: {
         type: 'string',
@@ -283,6 +321,29 @@ export function registerPortfolioControllerTools(
           message: result.message,
           runs: result.runs,
           warnings: result.warnings,
+        }
+      }
+      if (args.action === 'authority_status') {
+        const result = await operations.authorityStatus({ agent, signal: exec.signal })
+        const authority = result.authority === undefined
+          ? undefined
+          : {
+            ...result.authority,
+            scope: result.authority.scope.kind === 'all'
+              ? { kind: 'all' as const }
+              : {
+                kind: 'selected' as const,
+                items: result.authority.scope.items.map(item => ({
+                  workspace: item.workspace,
+                  feature: item.feature,
+                })),
+              },
+          }
+        return {
+          action: 'authority_status',
+          message: result.message,
+          ...(authority === undefined ? {} : { authority }),
+          openDecisions: result.openDecisions,
         }
       }
       if (args.action === 'batch_authorize') {

@@ -30,6 +30,7 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.match(prompt, /permission/i)
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('need_you'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('status'))
+  assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('authority_status'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('delegate'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_authorize'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_status'))
@@ -38,6 +39,8 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_advance'))
   assert.match(prompt, /workspace-batch/)
   assert.match(prompt, /batch_authorize/)
+  assert.match(prompt, /authority_status/)
+  assert.match(prompt, /run authority/u)
   assert.match(prompt, /SUPERAGENT_REPORT <state>/u)
   assert.match(prompt, /- "completed":/u)
   assert.match(prompt, /- "need-human":/u)
@@ -71,6 +74,7 @@ test('only the exact controller Session is subject to the controller role guard'
     for (const action of [
       'need_you',
       'status',
+      'authority_status',
       'delegate',
       'batch_authorize',
       'batch_status',
