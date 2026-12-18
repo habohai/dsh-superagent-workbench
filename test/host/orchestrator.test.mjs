@@ -1477,3 +1477,194 @@ test('a run that stops on a failed Task triggers no overall review and surfaces 
     'a stopped run is not reported as a needs-decision review run',
   )
 })
+
+test('a restored orchestrator Session keeps its whitelist from the durable grant after a Host restart', async () => {
+  const RESTART_PATCH = `- id: subagent
+  config:
+    maxDepth: 2
+`
+  const provider = nextProvider('restart-whitelist')
+  const orchestratorGate = deferred()
+  let orchestratorId
+  let grantId
+  let workspace
+
+  const firstHost = await openRealHost({ keepHome: true, extraPatch: RESTART_PATCH })
+  try {
+    const firstCtx = firstHost.ctx
+    const pluginModule = await import(pathToFileURL(join(firstHost.workspace, 'lib', 'index.js')).href)
+    await firstCtx.plugin(pluginModule, pluginModule.Config({}))
+    const { LlmAdapter: FirstLlmAdapter } = await import(
+      pathToFileURL(join(firstHost.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+    )
+    class FirstRestartAdapter extends FirstLlmAdapter {
+      async *stream(options) {
+        if (options.purpose === 'session-title') {
+          yield* emitText('title')
+          return
+        }
+        if (messageText(options).includes('Superagent Run Orchestrator')) {
+          // Hold the orchestrator open while the first Host is alive so its
+          // Session is persisted with a durable grant bound to it.
+          await orchestratorGate.promise
+          yield* emitText('orchestrator waiting')
+          return
+        }
+        yield* emitText('main acknowledged')
+      }
+    }
+    firstCtx.llm.registerAdapter([provider], new FirstRestartAdapter())
+
+    const base = await mkdtemp(join(firstHost.home, 'orch-restart-'))
+    const workspacePath = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspacePath, {
+      title: 'orch restart workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/orch-restart' }],
+    })
+    workspace = await realpath(workspacePath)
+    const mainHandle = await firstCtx.agents.create({
+      sessionId: 'orch-restart-main',
+      meta: { cwd: base },
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    try {
+      const main = mainHandle.agent
+      const entered = await callTool(firstCtx, main, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+      assert.equal(entered.isError, false, entered.text)
+      await writeTicket(workspace, 'demo', '01-build-widget.md')
+      await followupUser(main, '/workspace-run')
+      const delegated = await callTool(firstCtx, main, RUN_TOOL, {
+        action: 'delegate',
+        feature: 'demo',
+        plan: [runPlan('demo', '01')],
+      })
+      assert.equal(delegated.isError, false, delegated.text)
+      orchestratorId = delegated.result.value.orchestrator
+      grantId = delegated.result.value.grantId
+      assert.ok(orchestratorId, 'delegate names the orchestrator Session')
+      assert.ok(grantId, 'delegate names the durable run grant')
+      assert.ok(firstCtx.agents.get(orchestratorId), 'the orchestrator Session is live before the restart')
+      assert.equal(orchestratorModule.orchestratorScopes.has(orchestratorId), true)
+
+      // Let the orchestrator's activation settle and the Host release its
+      // in-memory scope. The grant record stays durable and still names the
+      // exact orchestrator Session.
+      orchestratorGate.resolve()
+      await waitUntil(
+        () => !orchestratorModule.orchestratorScopes.has(orchestratorId),
+        'the orchestrator to settle and release its in-memory scope',
+      )
+      const revoked = (await new grantModule.RunGrantStore().read()).grants[grantId]
+      assert.equal(revoked?.orchestrator, orchestratorId, 'the durable grant still names the orchestrator Session')
+      await firstCtx.sessionPersistence.flush()
+    } finally {
+      await mainHandle.dispose()
+    }
+  } finally {
+    await firstHost.close()
+  }
+  assert.equal(
+    orchestratorModule.orchestratorScopes.has(orchestratorId),
+    false,
+    'the Host restart cleared the in-memory orchestrator scope',
+  )
+
+  const secondHost = await openRealHost({ home: firstHost.home, extraPatch: RESTART_PATCH })
+  try {
+    const secondCtx = secondHost.ctx
+    const pluginModule = await import(pathToFileURL(join(secondHost.workspace, 'lib', 'index.js')).href)
+    await secondCtx.plugin(pluginModule, pluginModule.Config({}))
+    const { LlmAdapter: SecondLlmAdapter } = await import(
+      pathToFileURL(join(secondHost.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+    )
+    class SecondRestartAdapter extends SecondLlmAdapter {
+      async *stream(options) {
+        if (options.purpose === 'session-title') {
+          yield* emitText('title')
+          return
+        }
+        yield* emitText('restored orchestrator acknowledged')
+      }
+    }
+    secondCtx.llm.registerAdapter([provider], new SecondRestartAdapter())
+
+    const resumed = await secondCtx.agents.resume({
+      resumeSessionId: orchestratorId,
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    try {
+      assert.equal(resumed.agent.session.header.origin, 'subagent', 'the restored Session is still the subagent-origin orchestrator')
+
+      // PRE-FIX PHENOMENON: with no in-memory scope the guard lets a tool
+      // outside the orchestrator whitelist by. The write below must be refused.
+      const escaped = await callTool(secondCtx, resumed.agent, 'write', {
+        file_path: join(workspace, 'orchestrator-escaped.txt'),
+        content: 'a restored orchestrator must never write files\n',
+      })
+      assert.equal(
+        escaped.isError,
+        true,
+        `a restored orchestrator cannot call a tool outside its whitelist: ${escaped.text}`,
+      )
+      assert.equal(errorCode(escaped), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+
+      // A whitelisted plugin tool outside the whitelist stays denied too.
+      const context = await callTool(secondCtx, resumed.agent, CONTEXT_TOOL, {
+        id: 'ctx-orch-restart-escape',
+        date: '2026-12-18',
+        author: 'orchestrator',
+        origin: 'human-confirmed',
+        status: 'confirmed',
+        scope: [{ kind: 'repo', value: 'repo-a' }],
+        statement: 'A restored orchestrator cannot write Context authority.',
+      })
+      assert.equal(context.isError, true)
+      assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+
+      // The restored role still has its scheduling authority: status is allowed
+      // and resolves the Workspace root through the durable grant.
+      const status = await callTool(secondCtx, resumed.agent, RUN_TOOL, { action: 'status', feature: 'demo' })
+      assert.equal(status.isError, false, status.text)
+
+      // The existing orchestrator tests cover the delegated-plan checks; the
+      // restored Session must at least see exactly the same tool whitelist.
+      const visible = secondCtx.tools.getAll(resumed.agent).map(tool => tool.name)
+      for (const allowed of ['read', 'glob', 'grep', RUN_TOOL, TASK_TOOL, PACKET_TOOL, WORKER_TOOL, REVIEW_TOOL]) {
+        assert.ok(visible.includes(allowed), `restored orchestrator sees ${allowed}: ${visible.join(', ')}`)
+      }
+      for (const denied of ['write', 'edit', 'apply_patch', 'bash', 'subagent', 'skill', CONTEXT_TOOL, WORKSPACE_TOOL]) {
+        assert.equal(visible.includes(denied), false, `restored orchestrator does not see ${denied}`)
+      }
+    } finally {
+      await resumed.dispose()
+    }
+
+    // The scope is released again when the resumed Session disposes; every
+    // later cold resume must still re-derive the role from the durable grant.
+    await waitUntil(
+      () => !orchestratorModule.orchestratorScopes.has(orchestratorId),
+      'the restored scope to be released when the resumed Session disposes',
+    )
+    const resumedAgain = await secondCtx.agents.resume({
+      resumeSessionId: orchestratorId,
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    try {
+      const escapedAgain = await callTool(secondCtx, resumedAgain.agent, 'write', {
+        file_path: join(workspace, 'orchestrator-escaped-again.txt'),
+        content: 'a second restored orchestrator must never write files\n',
+      })
+      assert.equal(
+        escapedAgain.isError,
+        true,
+        `a re-resumed orchestrator keeps its whitelist: ${escapedAgain.text}`,
+      )
+      assert.equal(errorCode(escapedAgain), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
+      assert.equal(orchestratorModule.orchestratorScopes.has(orchestratorId), true)
+    } finally {
+      await resumedAgain.dispose()
+    }
+  } finally {
+    await secondHost.close()
+  }
+})

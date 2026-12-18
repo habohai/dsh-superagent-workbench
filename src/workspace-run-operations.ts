@@ -874,24 +874,6 @@ export function createWorkspaceRunOperations(
   }
   const stopQueueWake = integration.onQueueTerminal(queueWake)
   ctx.effect(() => () => stopQueueWake(), 'superagent: integration queue wake')
-
-  // A Host restart dropped the in-memory orchestrator scopes. Rebuild them from
-  // the persisted suspended run records so a resumed Session keeps its policy.
-  void (async () => {
-    try {
-      const state = await store.read()
-      const grantState = await grants.read()
-      for (const record of Object.values(state.runs)) {
-        if ((record.status !== 'waiting-integration' && record.status !== 'waiting-review')
-          || record.grantId === undefined) continue
-        const grant = grantState.grants[record.grantId]
-        if (grant !== undefined) ensureSuspendedOrchestratorScope(record, grant)
-      }
-    } catch (error) {
-      ctx.logger.warn('superagent: restoring suspended orchestrator scopes failed: %o', error)
-    }
-  })()
-
   const signalOption = (signal: AbortSignal | undefined) => (
     signal === undefined ? {} : { signal }
   )

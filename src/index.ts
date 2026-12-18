@@ -64,6 +64,8 @@ import { createWorkspaceOperations } from './workspace-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 import {
   orchestratorScopes,
+  refreshOrchestratorScopesFromGrants,
+  restoreOrchestratorScope,
   withOrchestratorWorkspaceBinding,
 } from './orchestrator.js'
 import {
@@ -412,11 +414,14 @@ export {
   orchestratorFailureKey,
   orchestratorFailureStatePath,
   orchestratorPrompt,
+  orchestratorScopeFromGrant,
   orchestratorScopes,
   orchestratorSessionName,
   orchestratorToolDenial,
   readOrchestratorFailures,
   recordOrchestratorFailure,
+  refreshOrchestratorScopesFromGrants,
+  restoreOrchestratorScope,
   sameTaskPlan,
   withOrchestratorWorkspaceBinding,
 } from './orchestrator.js'
@@ -572,7 +577,7 @@ export const inject = [
  * @param ctx - real DSH Host context.
  * @param config - validated plugin configuration.
  */
-export function apply(ctx: Context, config: Config): void {
+export async function apply(ctx: Context, config: Config): Promise<void> {
   // The loader validates Config, but direct mounting must not silently accept a
   // hand-built invalid object and fall back to defaults.
   const effective = ConfigSchema(config)
@@ -596,6 +601,31 @@ export function apply(ctx: Context, config: Config): void {
   void refreshPortfolioControllerScopes().catch((error: unknown) => {
     ctx.logger.warn('superagent: reading the Portfolio Controller identity failed: %o', error)
   })
+  // A Host restart dropped the in-memory orchestrator scopes. The durable
+  // run grants still name every orchestrator Session (`orchestrator`), so
+  // rebuild the role membership from them before any restored Session can
+  // call a tool; otherwise its whitelist guard would fall through.
+  try {
+    await refreshOrchestratorScopesFromGrants()
+  } catch (error) {
+    ctx.logger.warn('superagent: restoring orchestrator identities from the run grants failed: %o', error)
+  }
+  // The startup restore above is not the only door back in: the in-memory
+  // scope is released again when a restored orchestrator turn is disposed.
+  // Every later cold resume must re-derive the role from the same durable
+  // grant before the Worker visibility and policy listeners read the scope.
+  // This listener is registered before all of them, and `agent/created` is
+  // dispatched serially, so the restored role is in place for that resume.
+  ctx.on('agent/created', async ({ agent }) => {
+    if (agent.session.header.origin !== 'subagent') return
+    const sessionId = String(agent.id)
+    if (orchestratorScopes.has(sessionId)) return
+    try {
+      await restoreOrchestratorScope(sessionId)
+    } catch (error) {
+      ctx.logger.warn('superagent: restoring the orchestrator identity of Session %s failed: %o', sessionId, error)
+    }
+  }, { global: true })
   const contextOperations = createContextOperations(operations)
   const initOperations = createInitOperations(ctx, store, operations, contextOperations)
   registerWorkspaceTools(ctx, operations, initOperations)
