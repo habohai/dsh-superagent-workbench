@@ -156,6 +156,31 @@ const PORTFOLIO_NEXT_ITEM_SCHEMA = {
   },
 } as const
 
+const PORTFOLIO_AUTO_SCHEDULE_CANDIDATE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    ready: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+const PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    status: { type: 'string', required: true },
+    awaitingStart: { type: 'boolean', required: true },
+    wakeAttempts: { type: 'number', required: true },
+    maxWakeAttempts: { type: 'number', required: true },
+    lastWokenAt: { type: 'string' },
+    nextRetryAt: { type: 'string' },
+    candidates: { type: 'array', required: true, items: PORTFOLIO_AUTO_SCHEDULE_CANDIDATE_SCHEMA },
+    message: { type: 'string', required: true },
+  },
+} as const
+
 const PORTFOLIO_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -174,6 +199,7 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     next: PORTFOLIO_NEXT_ITEM_SCHEMA,
     ended: { type: 'boolean' },
     warnings: { type: 'array', items: { type: 'string' } },
+    autoSchedule: PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA,
     workspace: { type: 'string' },
     feature: { type: 'string' },
     grantId: { type: 'string' },
@@ -323,6 +349,7 @@ export function registerPortfolioControllerTools(
           message: result.message,
           runs: result.runs,
           warnings: result.warnings,
+          ...(result.autoSchedule === undefined ? {} : { autoSchedule: result.autoSchedule }),
         }
       }
       if (args.action === 'authority_status') {
@@ -345,6 +372,7 @@ export function registerPortfolioControllerTools(
           action: 'authority_status',
           message: result.message,
           ...(authority === undefined ? {} : { authority }),
+          ...(result.autoSchedule === undefined ? {} : { autoSchedule: result.autoSchedule }),
           openDecisions: result.openDecisions,
         }
       }

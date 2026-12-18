@@ -40,6 +40,7 @@ const autoState = {
   startedGrants: new Set(),
   handledWakes: new Map(),
   autoDelegated: new Set(),
+  suppressAutoDelegation: new Set(),
   activeWorkers: 0,
   maxActiveWorkers: 0,
   prompts: 0,
@@ -263,7 +264,8 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
         const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
         if (pairs !== undefined) {
           state.prompts += 1
-          const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`))
+          const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`)
+            && !(state.suppressAutoDelegation?.has(`${pair.workspace}\u0000${pair.feature}`) ?? false))
           if (pending !== undefined) {
             state.autoDelegated.add(`${pending.workspace}\u0000${pending.feature}`)
             yield* emitToolCall(PORTFOLIO_TOOL, {
@@ -615,5 +617,61 @@ test('the authority and automatic scheduling resume after a Host restart without
     }
   } finally {
     await secondHost.close()
+  }
+})
+
+test('a wake the controller does not act on is exposed as woken but not started', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('auto-noack')
+  await seedReadyFeature(target.workspace, 'auto-noack')
+  const key = `${target.workspace}\u0000auto-noack`
+  autoState.suppressAutoDelegation.add(key)
+  const wakeBaseline = autoState.prompts
+  try {
+    // The authority is active and the feature is ready, but this scripted
+    // controller answers the Host wake with text only (no delegate call):
+    // the model refused / errored without starting any work.
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: target.workspace, feature: 'auto-noack' }] },
+    })
+    assert.equal(granted.ok, true, granted.text)
+
+    await waitUntil(() => autoState.prompts > wakeBaseline, 'the non-delegating auto-schedule wake')
+    // Let the controller finish its turn and let several further sweeps pass
+    // with the authority and the candidate set unchanged.
+    await sleep(2500)
+
+    const wakeCount = autoState.prompts - wakeBaseline
+    assert.equal(wakeCount, 1, 'before any retry window the same candidate signature is woken once')
+    assert.equal(await runRecord(target.workspace, 'auto-noack'), undefined, 'the unanswered wake started no run')
+    assert.deepEqual(await grantRecords(target.workspace, 'auto-noack'), [], 'the unanswered wake issued no grant')
+
+    const status = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+      action: 'status',
+      workspace: target.workspace,
+      feature: 'auto-noack',
+    })
+    assert.equal(status.isError, false, status.text)
+    const auto = status.result.value.autoSchedule
+    assert.ok(
+      auto !== undefined,
+      'status exposes the woken-but-not-started state instead of stalling silently; observed '
+        + JSON.stringify({ wakeCount, autoSchedule: auto }),
+    )
+    assert.equal(auto.awaitingStart, true, 'the scan still has a candidate the controller has not started')
+    assert.ok(auto.wakeAttempts >= 1, 'the exposed state counts the wake that was sent')
+    assert.equal(auto.maxWakeAttempts > 1, true, 'the wake has a bounded retry budget')
+    assert.equal(auto.candidates.some(candidate => candidate.feature === 'auto-noack'), true)
+    assert.match(auto.message, /has not delegated/u)
+    assert.match(status.text, /has not delegated/u, 'the readable status text names the pending wake')
+
+    const authority = await callTool(ctx, controller, PORTFOLIO_TOOL, { action: 'authority_status' })
+    assert.equal(authority.isError, false, authority.text)
+    assert.equal(authority.result.value.autoSchedule?.awaitingStart, true)
+    assert.match(authority.text, /has not delegated/u)
+  } finally {
+    await callAuthority(target.agent, { action: 'revoke' })
+    autoState.suppressAutoDelegation.delete(key)
   }
 })

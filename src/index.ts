@@ -706,23 +706,6 @@ export function apply(ctx: Context, config: Config): void {
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
   const runAuthorityStore = new PortfolioRunAuthorityStore()
   const portfolioControllerStore = new PortfolioControllerStore()
-  const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
-    workspace: operations,
-    tasks: taskOperations,
-    runs: workspaceRunOperations,
-    store: portfolioControllerStore,
-    batches: batchStore,
-    authorities: runAuthorityStore,
-    runStore,
-    reviews: finalReviewStore,
-  })
-  registerPortfolioControllerTools(ctx, portfolioControllerOperations)
-  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
-  const portfolioRunAuthorityOperations = createPortfolioRunAuthorityOperations(ctx, {
-    workspace: operations,
-    store: runAuthorityStore,
-  })
-  registerPortfolioAuthorityCommand(ctx, portfolioRunAuthorityOperations)
   // Once the authority is active, the Host sweeps the authorized scope while the
   // controller is idle and wakes it with the exact ready pairs. The authority,
   // run records and grants stay the only durable scheduling state, so a Host
@@ -746,6 +729,25 @@ export function apply(ctx: Context, config: Config): void {
   })
   portfolioAutoScheduler.start()
   ctx.effect(() => () => portfolioAutoScheduler.stop(), 'superagent: portfolio auto schedule')
+  const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+    runs: workspaceRunOperations,
+    store: portfolioControllerStore,
+    batches: batchStore,
+    authorities: runAuthorityStore,
+    runStore,
+    reviews: finalReviewStore,
+    autoSchedule: () => portfolioAutoScheduler.snapshot(),
+  })
+  registerPortfolioControllerTools(ctx, portfolioControllerOperations)
+  registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
+  const portfolioRunAuthorityOperations = createPortfolioRunAuthorityOperations(ctx, {
+    workspace: operations,
+    store: runAuthorityStore,
+    autoSchedule: () => portfolioAutoScheduler.snapshot(),
+  })
+  registerPortfolioAuthorityCommand(ctx, portfolioRunAuthorityOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,

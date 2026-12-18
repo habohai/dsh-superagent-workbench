@@ -64,6 +64,7 @@ import type {
   WorkspaceRunOperations,
   WorkspaceRunTaskPlan,
 } from './workspace-run-operations.js'
+import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
 
 /** Model-facing tool reserved for the one Portfolio Controller Session. */
 export const PORTFOLIO_CONTROLLER_TOOL_NAME = 'superagent_portfolio'
@@ -571,6 +572,12 @@ export interface PortfolioControllerNeedYouResult {
 export interface PortfolioControllerStatusResult {
   runs: PortfolioControllerRunRow[]
   warnings: string[]
+  /**
+   * The Host auto-scheduler's readable wake state, when a scheduler is wired.
+   * `awaitingStart: true` means the controller was woken for these candidates
+   * but has not delegated them yet.
+   */
+  autoSchedule?: PortfolioAutoScheduleState
   message: string
 }
 
@@ -631,6 +638,8 @@ export interface PortfolioControllerAuthorityResult {
   authority?: PortfolioRunAuthorityRecord
   /** The spec's still-undecided items, verbatim, so the controller never pretends they are settled. */
   openDecisions: string[]
+  /** The Host auto-scheduler's readable wake state, when a scheduler is wired. */
+  autoSchedule?: PortfolioAutoScheduleState
   message: string
 }
 
@@ -713,6 +722,16 @@ function errorText(error: unknown): string {
 
 function signalOption(signal: AbortSignal | undefined): { signal?: AbortSignal } {
   return signal === undefined ? {} : { signal }
+}
+
+/**
+ * One readable line about a wake that has not turned into a delegation yet.
+ * Empty unless the auto-scheduler reports a pending `woken but not started`
+ * candidate set, so status text stays unchanged otherwise.
+ */
+function autoScheduleNote(state: PortfolioAutoScheduleState | undefined): string {
+  if (state === undefined || state.awaitingStart !== true) return ''
+  return ` Automatic scheduling: ${state.message}`
 }
 
 function assertController(agent: Agent): void {
@@ -838,6 +857,8 @@ export function createPortfolioControllerOperations(
     runStore?: WorkspaceRunStore
     /** Plugin-owned overall review state read to confirm a review pass. */
     reviews?: FinalReviewStore
+    /** Read the Host auto-scheduler's readable wake state for status surfaces. */
+    autoSchedule?: () => PortfolioAutoScheduleState | undefined
   },
 ): PortfolioControllerOperations {
   const { workspace, tasks, runs } = deps
@@ -1505,13 +1526,16 @@ export function createPortfolioControllerOperations(
           }
         }
       }
+      const autoSchedule = deps.autoSchedule?.()
       return {
         runs: rows,
         warnings,
-        message: rows.length === 0
+        ...(autoSchedule === undefined ? {} : { autoSchedule }),
+        message: (rows.length === 0
           ? `No run status across ${listing.length} Workspace(s).`
           : rows.map(row => `${row.workspace} ${row.feature}: ${row.status}`
-            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '),
+            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '))
+          + autoScheduleNote(autoSchedule),
       }
     },
 
@@ -1520,18 +1544,22 @@ export function createPortfolioControllerOperations(
       input.signal?.throwIfAborted()
       const state = await authorities.read()
       const authority = state.authority
+      const autoSchedule = deps.autoSchedule?.()
       if (authority === undefined) {
         return {
           openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+          ...(autoSchedule === undefined ? {} : { autoSchedule }),
           message: 'No Portfolio Controller run authority is recorded. The controller may start a run only for an '
             + 'item an authorized batch names. Granting the durable run authority still needs the human-only entry '
-            + 'point, which is pending (command name, scope selection UI and granter are undecided).',
+            + 'point, which is pending (command name, scope selection UI and granter are undecided).'
+            + autoScheduleNote(autoSchedule),
         }
       }
       const revoked = authority.status === 'revoked'
       return {
         authority,
         openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+        ...(autoSchedule === undefined ? {} : { autoSchedule }),
         message: `Portfolio Controller run authority ${authority.id} is ${authority.status}`
           + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
           + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
@@ -1540,7 +1568,8 @@ export function createPortfolioControllerOperations(
             ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
             : ' Inside this scope the controller may start a run without a per-run human command, according to the '
               + 'union with the authorized batch items. While this Session is idle the Host sweeps this scope for '
-              + 'ready features with no active run and wakes the Session to schedule them automatically.'),
+              + 'ready features with no active run and wakes the Session to schedule them automatically.')
+          + autoScheduleNote(autoSchedule),
       }
     },
 

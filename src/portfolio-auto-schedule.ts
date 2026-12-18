@@ -71,6 +71,20 @@ export const PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PA
  */
 export const PORTFOLIO_AUTO_SCHEDULE_INTERVAL_MS = 1000
 
+/**
+ * Delay before the Host re-wakes the controller for the same candidate
+ * signature when the previous wake produced no delegation.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS = 30_000
+
+/**
+ * Maximum wake prompts sent for one candidate signature. The first prompt
+ * counts, so two bounded retries follow it. Once spent, the scheduler stops
+ * re-waking and reports `woken-not-started` until a grant, candidate set or
+ * Host restart changes the picture.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS = 3
+
 /** Why one authorized-in-scope feature is not ready to start right now. */
 export type PortfolioAutoScheduleSkipReason =
   | 'workspace-not-found'
@@ -413,6 +427,10 @@ export interface PortfolioAutoSchedulerOptions {
   intervalMs?: number
   /** Injectable clock for deterministic callers. */
   now?: () => number
+  /** Delay before re-waking after a wake produced no delegation; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS}. */
+  wakeRetryMs?: number
+  /** Maximum wake prompts per candidate signature, including the first; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS}. */
+  maxWakeAttempts?: number
 }
 
 /** Outcome of one sweep attempt. */
@@ -424,6 +442,7 @@ export type PortfolioAutoScheduleTickStatus =
   | 'already-prompted'
   | 'prompted'
   | 'failed'
+  | 'woken-not-started'
 
 /** Result of one sweep attempt. */
 export interface PortfolioAutoScheduleTickResult {
@@ -432,10 +451,36 @@ export interface PortfolioAutoScheduleTickResult {
   message: string
 }
 
+/** Readable wake state of the automatic scheduler, exposed through `status` / `authority_status`. */
+export interface PortfolioAutoScheduleState {
+  /** Outcome of the sweep that produced this state. */
+  status: PortfolioAutoScheduleTickStatus
+  /** True when the controller was woken for these candidates and has not delegated them. */
+  awaitingStart: boolean
+  /** Successful wake prompts sent for the current candidate signature. */
+  wakeAttempts: number
+  /** Upper bound on wake prompts for one candidate signature. */
+  maxWakeAttempts: number
+  /** ISO time of the latest successful wake for this signature. */
+  lastWokenAt?: string
+  /** ISO time the next wake retry is due, while the retry budget remains. */
+  nextRetryAt?: string
+  /** Ready candidates that are still waiting for the controller to delegate. */
+  candidates: PortfolioAutoScheduleCandidate[]
+  /** Readable sentence naming the wake state and what happens next. */
+  message: string
+}
+
 /** Lifecycle of the process-wide automatic scheduler. */
 export interface PortfolioAutoScheduler {
   /** Run one sweep; safe to call directly from tests or a manual trigger. */
   tick(input?: { signal?: AbortSignal }): Promise<PortfolioAutoScheduleTickResult>
+  /**
+   * Readable state of the last sweep: which ready candidates were woken, how
+   * many wake attempts were sent for that signature, and whether the
+   * controller has not delegated them yet. Absent before the first tick.
+   */
+  snapshot(): PortfolioAutoScheduleState | undefined
   /** Start the periodic sweep (idempotent). */
   start(): void
   /** Stop the periodic sweep (idempotent). */
@@ -456,17 +501,32 @@ function signatureOf(
   ].join('\n')
 }
 
+/** One delivered wake prompt for one candidate signature. */
+interface PortfolioAutoScheduleWake {
+  signature: string
+  /** How many successful wake prompts were sent for this signature. */
+  attempts: number
+  /** Clock time of the most recent successful wake prompt. */
+  lastPromptedAt: number
+}
+
 /**
  * Create the Host-side automatic scheduler.
  *
  * The controller is woken only while it is idle (or cold, where the queued
- * prompt resumes it), and only once per candidate signature. The signature is
- * the authority id/update time plus the exact ready pair set, so a new grant,
- * a newly ready feature or a finished run produces exactly one new wake while a
- * steady state produces none.
+ * prompt resumes it). The signature is the authority id/update time plus the
+ * exact ready pair set. A delivered wake prompt is not treated as a start: the
+ * scheduler keeps the readable "woken but not started" state for that
+ * signature, re-wakes the controller after
+ * {@link PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS} for at most
+ * {@link PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS} prompts in all, and then
+ * reports `woken-not-started` until the candidate set or the authority
+ * changes. `snapshot()` exposes what was woken and whether it is still
+ * waiting, so a controller that was woken but never delegated no longer
+ * stalls behind a silent `already-prompted`.
  * @param deps - durable records, read-only operations and the live runtime.
- * @param options - cadence and injectable clock.
- * @returns the scheduler lifecycle and a directly callable tick.
+ * @param options - cadence, wake-retry window and injectable clock.
+ * @returns the scheduler lifecycle, a status snapshot and a directly callable tick.
  */
 export function createPortfolioAutoScheduler(
   deps: PortfolioAutoSchedulerDeps,
@@ -474,36 +534,62 @@ export function createPortfolioAutoScheduler(
 ): PortfolioAutoScheduler {
   const intervalMs = options.intervalMs ?? PORTFOLIO_AUTO_SCHEDULE_INTERVAL_MS
   const now = options.now ?? (() => Date.now())
+  const wakeRetryMs = options.wakeRetryMs ?? PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS
+  const maxWakeAttempts = Math.max(1, options.maxWakeAttempts ?? PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS)
   let timer: ReturnType<typeof setInterval> | undefined
   let inFlight = false
-  let lastSignature: string | undefined
+  let wake: PortfolioAutoScheduleWake | undefined
   let failedSignature: string | undefined
   let failedAt = 0
+  let lastState: PortfolioAutoScheduleState | undefined
+
+  function publish(
+    status: PortfolioAutoScheduleTickStatus,
+    candidates: readonly PortfolioAutoScheduleCandidate[],
+    message: string,
+  ): PortfolioAutoScheduleTickResult {
+    const waiting = wake !== undefined && wake.attempts > 0 && candidates.length > 0
+    lastState = {
+      status,
+      awaitingStart: waiting,
+      wakeAttempts: wake?.attempts ?? 0,
+      maxWakeAttempts,
+      ...(wake === undefined ? {} : { lastWokenAt: new Date(wake.lastPromptedAt).toISOString() }),
+      ...(waiting && wake !== undefined && wake.attempts < maxWakeAttempts
+        ? { nextRetryAt: new Date(wake.lastPromptedAt + wakeRetryMs).toISOString() }
+        : {}),
+      candidates: [...candidates],
+      message,
+    }
+    return { status, candidates: [...candidates], message }
+  }
 
   async function tick(input: { signal?: AbortSignal } = {}): Promise<PortfolioAutoScheduleTickResult> {
     input.signal?.throwIfAborted()
     const authority = (await deps.authorities.read()).authority
     if (authority === undefined || authority.status !== 'active') {
-      lastSignature = undefined
+      wake = undefined
       failedSignature = undefined
-      return {
-        status: 'inactive',
-        candidates: [],
-        message: 'No active Portfolio Controller run authority; automatic scheduling is inactive.',
-      }
+      return publish(
+        'inactive',
+        [],
+        'No active Portfolio Controller run authority; automatic scheduling is inactive.',
+      )
     }
     const controller = (await deps.controller.read()).controller
     if (controller === undefined) {
-      lastSignature = undefined
-      return {
-        status: 'no-controller',
-        candidates: [],
-        message: 'No Portfolio Controller Session is recorded yet; automatic scheduling waits for it.',
-      }
+      wake = undefined
+      return publish(
+        'no-controller',
+        [],
+        'No Portfolio Controller Session is recorded yet; automatic scheduling waits for it.',
+      )
     }
     portfolioControllerScopes.set(controller.sessionId)
     const live = deps.runtime.agent(controller.sessionId)
     if (live !== undefined && live.status !== 'idle') {
+      // Do not overwrite the readable state: the last scan still says whether
+      // a wake is waiting for this controller to start a run.
       return {
         status: 'busy',
         candidates: [],
@@ -526,18 +612,39 @@ export function createPortfolioAutoScheduler(
     })
     const signature = signatureOf(authority, scan.candidates)
     if (scan.candidates.length === 0) {
-      lastSignature = signature
-      return { status: 'no-candidates', candidates: [], message: scan.message }
+      wake = undefined
+      return publish('no-candidates', [], scan.message)
     }
-    if (signature === lastSignature) {
-      return { status: 'already-prompted', candidates: scan.candidates, message: scan.message }
+    // A changed candidate set (a delegation appeared, a run ended, a newly
+    // ready Task arrived) or a new authority is a new signature: the wake
+    // attempt count starts over.
+    if (wake !== undefined && wake.signature !== signature) wake = undefined
+    if (wake !== undefined) {
+      if (wake.attempts >= maxWakeAttempts) {
+        return publish(
+          'woken-not-started',
+          scan.candidates,
+          `The Portfolio Controller was woken ${wake.attempts} time(s) for ${scan.candidates.length} ready `
+            + 'feature(s) but has not delegated them. Retries for this candidate set are exhausted; a new grant, '
+            + 'a changed candidate set or a Host restart wakes it again.',
+        )
+      }
+      if (now() - wake.lastPromptedAt < wakeRetryMs) {
+        return publish(
+          'already-prompted',
+          scan.candidates,
+          `The Portfolio Controller was woken for ${scan.candidates.length} ready feature(s) `
+            + `(attempt ${wake.attempts} of ${maxWakeAttempts}) but has not delegated them yet; the Host will retry at `
+            + `${new Date(wake.lastPromptedAt + wakeRetryMs).toISOString()}.`,
+        )
+      }
     }
     if (signature === failedSignature && now() - failedAt < WAKE_FAILURE_RETRY_MS) {
-      return {
-        status: 'failed',
-        candidates: scan.candidates,
-        message: 'The previous wake for this exact candidate set could not be delivered; retrying later.',
-      }
+      return publish(
+        'failed',
+        scan.candidates,
+        'The previous wake for this exact candidate set could not be delivered; retrying later.',
+      )
     }
     const text = buildPortfolioAutoSchedulePrompt({ authority, candidates: scan.candidates })
     try {
@@ -551,19 +658,24 @@ export function createPortfolioAutoScheduler(
       failedSignature = signature
       failedAt = now()
       deps.runtime.warn('superagent: waking the Portfolio Controller to auto-schedule failed', error)
-      return {
-        status: 'failed',
-        candidates: scan.candidates,
-        message: `Could not wake the Portfolio Controller: ${error instanceof Error ? error.message : String(error)}`,
-      }
+      return publish(
+        'failed',
+        scan.candidates,
+        `Could not wake the Portfolio Controller: ${error instanceof Error ? error.message : String(error)}`,
+      )
     }
-    lastSignature = signature
+    wake = {
+      signature,
+      attempts: (wake?.attempts ?? 0) + 1,
+      lastPromptedAt: now(),
+    }
     failedSignature = undefined
-    return {
-      status: 'prompted',
-      candidates: scan.candidates,
-      message: `Woke the Portfolio Controller to schedule ${scan.candidates.length} ready feature(s).`,
-    }
+    return publish(
+      'prompted',
+      scan.candidates,
+      `Woke the Portfolio Controller to schedule ${scan.candidates.length} ready feature(s) `
+        + `(attempt ${wake.attempts} of ${maxWakeAttempts}); it has not delegated them yet.`,
+    )
   }
 
   function runTick(): void {
@@ -580,6 +692,9 @@ export function createPortfolioAutoScheduler(
 
   return {
     tick,
+    snapshot() {
+      return lastState
+    },
     start() {
       if (timer !== undefined) return
       timer = setInterval(runTick, intervalMs)
