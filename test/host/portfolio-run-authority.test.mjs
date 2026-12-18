@@ -659,3 +659,143 @@ test('the run authority survives a real Host restart and is read back on the nex
     await secondHost.close()
   }
 })
+
+async function callAuthority(agent, payload) {
+  const execution = await ctx.commands.execute(
+    agent,
+    `/superagent-authority ${JSON.stringify(payload)}`,
+    [],
+    new AbortController().signal,
+  )
+  if (execution === undefined) return { ok: false, text: 'command not registered', value: undefined }
+  const result = execution.result
+  if (result.kind === 'error') return { ok: false, text: result.text, value: undefined }
+  let value
+  try {
+    value = JSON.parse(result.text ?? '')
+  } catch {
+    value = undefined
+  }
+  return { ok: true, text: result.text ?? '', value }
+}
+
+test('the human-only authority command grants and revokes, and a model grant is refused', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('authority-entry')
+  await seedReadyFeature(target.workspace, 'entry-a')
+  await seedReadyFeature(target.workspace, 'entry-b')
+
+  // The panel's scope options come from the same human command.
+  const options = await callAuthority(target.agent, { action: 'options' })
+  assert.equal(options.ok, true, options.text)
+  const optionRow = options.value.workspaces.find(workspace => workspace.root === target.workspace)
+  assert.ok(optionRow, 'the command lists the known Workspace')
+  assert.deepEqual(optionRow.features.sort(), ['entry-a', 'entry-b'])
+
+  // The human command grants the Task 01 record with a selected scope.
+  const granted = await callAuthority(target.agent, {
+    action: 'grant',
+    scope: { kind: 'selected', items: [{ workspace: target.workspace, feature: 'entry-a' }] },
+  })
+  assert.equal(granted.ok, true, granted.text)
+  assert.equal(granted.value.status, 'granted')
+  assert.equal(granted.value.authority.status, 'active')
+  assert.equal(granted.value.authority.grantedBy, 'human')
+  assert.equal('expiresAt' in granted.value.authority, false, 'the authority never expires')
+  assert.deepEqual(granted.value.authority.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: 'entry-a' }],
+  })
+  const stored = await readAuthorityFile()
+  assert.equal(stored.version, 1)
+  assert.equal(stored.authority.id, granted.value.authority.id)
+  assert.deepEqual(stored.authority.scope, granted.value.authority.scope)
+
+  // The controller and the panel read the same record and scope back.
+  const status = await authorityStatus(controller)
+  assert.equal(status.authority?.id, granted.value.authority.id)
+  assert.equal(status.authority?.status, 'active')
+  assert.deepEqual(status.authority?.scope, {
+    kind: 'selected',
+    items: [{ workspace: target.workspace, feature: 'entry-a' }],
+  })
+  assert.equal(status.openDecisions.length, 5, 'the spec open items remain pending')
+
+  // The granted scope starts a run without any batch. Gate the Worker so the
+  // command revoke can be observed while this run is still in flight.
+  const gate = deferred()
+  workerBehaviors['entry-a/01'] = { gates: [gate.promise] }
+  const started = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'delegate',
+    workspace: target.workspace,
+    feature: 'entry-a',
+    plan: [runPlan('entry-a', '01')],
+  })
+  assert.equal(started.isError, false, started.text)
+  await waitUntil(
+    async () => (await runRecord(target.workspace, 'entry-a'))?.status === 'running',
+    'the command-authorized run to start',
+  )
+
+  // A model-facing call has no grant action: the only controller tool refuses it.
+  const modelToolGrant = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'authority_grant',
+    scope: { kind: 'all' },
+  })
+  assert.equal(modelToolGrant.isError, true, 'the controller tool has no grant action')
+  assert.equal(
+    (await readAuthorityFile()).authority.id,
+    granted.value.authority.id,
+    'the refused controller-tool call changed nothing',
+  )
+
+  // Even the internal operations refuse a grant without the human command record.
+  const { PortfolioAuthorityError, createPortfolioRunAuthorityOperations } = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'portfolio-run-authority-operations.js')).href
+  )
+  const operations = createPortfolioRunAuthorityOperations(ctx, {
+    workspace: { list: async () => ({ workspaces: [] }) },
+  })
+  await assert.rejects(
+    operations.grant({
+      agent: target.agent,
+      commandId: 'cmd-model-forged',
+      scope: { kind: 'all' },
+    }),
+    error => error instanceof PortfolioAuthorityError
+      && error.code === 'human-command-required'
+      && /model cannot grant itself/u.test(error.message),
+  )
+  assert.equal(
+    (await readAuthorityFile()).authority.id,
+    granted.value.authority.id,
+    'the model-forged grant changed nothing',
+  )
+
+  // A human revoke only blocks new starts: the in-flight run keeps its grant.
+  const revoked = await callAuthority(target.agent, { action: 'revoke' })
+  assert.equal(revoked.ok, true, revoked.text)
+  assert.equal(revoked.value.status, 'revoked')
+  assert.ok(revoked.value.authority.revokedAt)
+  const afterRevoke = await authorityStatus(controller)
+  assert.equal(afterRevoke.authority?.status, 'revoked')
+  const afterRevokeRun = await runRecord(target.workspace, 'entry-a')
+  assert.ok(afterRevokeRun, 'the started run still exists after the command revoke')
+  assert.notEqual(afterRevokeRun.status, 'stopped', 'the command revoke did not stop the run')
+  assert.ok(
+    afterRevokeRun.status === 'running' || afterRevokeRun.status === 'waiting-integration',
+    `the command revoke left the started run active, not ${afterRevokeRun.status}`,
+  )
+  gate.resolve()
+  await waitForRun(target.workspace, 'entry-a', 'completed', 'the already-started run to finish after the command revoke')
+  const refused = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'delegate',
+    workspace: target.workspace,
+    feature: 'entry-b',
+    plan: [runPlan('entry-b', '01')],
+  })
+  assert.equal(refused.isError, true)
+  assert.equal(errorCode(refused), 'batch-item-not-authorized')
+  assert.match(refused.text, /revoked/u)
+  assert.equal(await runRecord(target.workspace, 'entry-b'), undefined, 'the revoked pair never started a run')
+})

@@ -7,9 +7,15 @@
  */
 
 import type { ReactNode } from 'react'
-import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest, runWorkspaceRunCommand } from './api.js'
-import type { WorkspaceRequest, WorkspaceRunStopRequest } from './api.js'
-import { WorkspaceCommandRow } from './command-view.js'
+import {
+  PORTFOLIO_AUTHORITY_COMMAND_NAME,
+  WORKSPACE_COMMAND_NAME,
+  runPortfolioAuthorityCommand,
+  runWorkspaceRequest,
+  runWorkspaceRunCommand,
+} from './api.js'
+import type { PortfolioAuthorityRequest, WorkspaceRequest, WorkspaceRunStopRequest } from './api.js'
+import { AuthorityCommandRow, WorkspaceCommandRow } from './command-view.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
@@ -174,16 +180,29 @@ function registerAutoOpen(
  * @returns disposer that removes the slot entry.
  */
 function registerCommandView(ctx: ClientContext): () => void {
+  const disposers: Array<() => void> = []
   try {
-    return ctx.slots.inject('conversation.chat.commandview', () =>
-      ctx.slots.register({
+    disposers.push(ctx.slots.inject('conversation.chat.commandview', () => {
+      const disposeWorkspace = ctx.slots.register({
         name: 'conversation.chat.commandview',
         key: WORKSPACE_COMMAND_NAME,
         locale: LOCALE_NAMESPACE,
-      }, WorkspaceCommandRow))
+      }, WorkspaceCommandRow)
+      const disposeAuthority = ctx.slots.register({
+        name: 'conversation.chat.commandview',
+        key: PORTFOLIO_AUTHORITY_COMMAND_NAME,
+        locale: LOCALE_NAMESPACE,
+      }, AuthorityCommandRow)
+      return () => {
+        disposeAuthority()
+        disposeWorkspace()
+      }
+    }))
   } catch (error) {
     console.warn('[dsh-superagent-workbench] 命令行视图槽位注册失败：', error)
-    return () => {}
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) dispose()
   }
 }
 
@@ -205,6 +224,8 @@ export function apply(ctx: ClientContext): void {
     runWorkspaceRequest(commands, sessionId, request, readTransport)
   const stopRun = (sessionId: string | undefined, request: WorkspaceRunStopRequest) =>
     runWorkspaceRunCommand(commands, sessionId, request)
+  const authorityRun = (sessionId: string | undefined, request: PortfolioAuthorityRequest) =>
+    runPortfolioAuthorityCommand(commands, sessionId, request)
   const overview = createWorkspaceOverviewStore(run)
   // Workspace navigation is an optional Client capability: resolve it without
   // an inject requirement (ctx.get) and re-check per render, so the need-you
@@ -225,6 +246,7 @@ export function apply(ctx: ClientContext): void {
         t={props.t}
         run={run}
         stopRun={stopRun}
+        authorityRun={authorityRun}
         overview={overview}
         openSession={openSession}
       />

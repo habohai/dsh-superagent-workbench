@@ -26,11 +26,79 @@ export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 /** Slash command the panel uses to stop the active run. */
 export const WORKSPACE_RUN_COMMAND_NAME = 'superagent-run'
 
+/** Human-only slash command the panel uses to grant or revoke the controller run authority. */
+export const PORTFOLIO_AUTHORITY_COMMAND_NAME = 'superagent-authority'
+
 /** Panel request to stop the active run; the mode defaults to soft on the Host. */
 export interface WorkspaceRunStopRequest {
   action: 'stop'
   mode?: 'soft' | 'hard'
   feature?: string
+}
+
+/** One `(workspace, feature)` pair named by a selected run-authority scope. */
+export interface PortfolioAuthorityItem {
+  workspace: string
+  feature: string
+}
+
+/** What the durable run authority covers. */
+export type PortfolioAuthorityScope =
+  | { kind: 'all' }
+  | { kind: 'selected'; items: PortfolioAuthorityItem[] }
+
+/** One durable run-authority record, as the Host stores it. */
+export interface PortfolioAuthorityRecord {
+  id: string
+  scope: PortfolioAuthorityScope
+  grantedBy: string
+  grantedAt: string
+  updatedAt: string
+  status: 'active' | 'revoked'
+  revokedAt?: string
+  revokedBy?: string
+  revokeReason?: string
+}
+
+/** Read-only result of the run-authority status query. */
+export interface PortfolioAuthorityStatusResult {
+  authority?: PortfolioAuthorityRecord
+  openDecisions: string[]
+  message: string
+}
+
+/** One Workspace and its known feature directories. */
+export interface PortfolioAuthorityWorkspaceOption {
+  root: string
+  title: string
+  features: string[]
+}
+
+/** Read-only result of the scope-option query. */
+export interface PortfolioAuthorityOptionsResult {
+  workspaces: PortfolioAuthorityWorkspaceOption[]
+  message: string
+}
+
+/** Panel request to read, grant, or revoke the run authority. */
+export type PortfolioAuthorityRequest =
+  | { action: 'status' }
+  | { action: 'options' }
+  | { action: 'grant'; scope: PortfolioAuthorityScope }
+  | { action: 'revoke'; reason?: string }
+
+/** Result of a successful grant. */
+export interface PortfolioAuthorityGrantResult {
+  status: 'granted'
+  authority: PortfolioAuthorityRecord
+  message: string
+}
+
+/** Result of a revoke, or a no-op when nothing was recorded. */
+export interface PortfolioAuthorityRevokeResult {
+  status: 'revoked' | 'none'
+  authority?: PortfolioAuthorityRecord
+  message: string
 }
 
 export interface WorkspaceSummary {
@@ -179,6 +247,10 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedController'
   | 'unexpectedClaim'
   | 'unexpectedSelect'
+  | 'unexpectedAuthorityStatus'
+  | 'unexpectedAuthorityOptions'
+  | 'unexpectedAuthorityGrant'
+  | 'unexpectedAuthorityRevoke'
 
 export class WorkspaceClientError extends Error {
   constructor(
@@ -265,6 +337,23 @@ export async function runWorkspaceRunCommand(
   request: WorkspaceRunStopRequest,
 ): Promise<unknown> {
   return await runHostCommand(commands, sessionId, WORKSPACE_RUN_COMMAND_NAME, request)
+}
+
+/**
+ * Call the human-only Host command that grants or revokes the controller run
+ * authority. The command handler additionally verifies the human command
+ * record; the panel is one of its human-facing surfaces.
+ * @param commands - Client `remote.commands` face.
+ * @param sessionId - Session the panel belongs to; the Host resolves the actor.
+ * @param request - explicit status, option, grant, or revoke request.
+ * @returns the command's parsed JSON success value.
+ */
+export async function runPortfolioAuthorityCommand(
+  commands: ClientCommandsRemote | undefined,
+  sessionId: string | undefined,
+  request: PortfolioAuthorityRequest,
+): Promise<unknown> {
+  return await runHostCommand(commands, sessionId, PORTFOLIO_AUTHORITY_COMMAND_NAME, request)
 }
 
 /**
@@ -376,4 +465,108 @@ export function readInitSelect(value: unknown): InitSelectResult {
     return value as InitSelectResult
   }
   throw new WorkspaceClientError('Unexpected response from the initialization selection operation.', 'unexpectedSelect')
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isPortfolioAuthorityItem(value: unknown): value is PortfolioAuthorityItem {
+  return isJsonRecord(value)
+    && typeof value.workspace === 'string' && value.workspace !== ''
+    && typeof value.feature === 'string' && value.feature !== ''
+}
+
+function isPortfolioAuthorityScope(value: unknown): value is PortfolioAuthorityScope {
+  if (!isJsonRecord(value)) return false
+  if (value.kind === 'all') return true
+  return value.kind === 'selected'
+    && Array.isArray(value.items)
+    && value.items.every(isPortfolioAuthorityItem)
+}
+
+function isPortfolioAuthorityRecord(value: unknown): value is PortfolioAuthorityRecord {
+  return isJsonRecord(value)
+    && typeof value.id === 'string' && value.id !== ''
+    && isPortfolioAuthorityScope(value.scope)
+    && typeof value.grantedBy === 'string'
+    && typeof value.grantedAt === 'string'
+    && typeof value.updatedAt === 'string'
+    && (value.status === 'active' || value.status === 'revoked')
+    && (value.revokedAt === undefined || typeof value.revokedAt === 'string')
+    && (value.revokedBy === undefined || typeof value.revokedBy === 'string')
+    && (value.revokeReason === undefined || typeof value.revokeReason === 'string')
+}
+
+/**
+ * Read the authority status shape from one command result.
+ * @param value - parsed command result.
+ * @returns the recorded authority (when any), open decisions, and message.
+ */
+export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthorityStatusResult {
+  if (isJsonRecord(value)
+    && (value.authority === undefined || isPortfolioAuthorityRecord(value.authority))
+    && Array.isArray(value.openDecisions)
+    && value.openDecisions.every(entry => typeof entry === 'string')
+    && typeof value.message === 'string') {
+    return value as unknown as PortfolioAuthorityStatusResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority status operation.',
+    'unexpectedAuthorityStatus',
+  )
+}
+
+/**
+ * Read the scope-option shape from one command result.
+ * @param value - parsed command result.
+ * @returns Workspaces and their feature directories.
+ */
+export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
+  if (isJsonRecord(value) && Array.isArray(value.workspaces)
+    && value.workspaces.every(workspace => isJsonRecord(workspace)
+      && typeof workspace.root === 'string' && workspace.root !== ''
+      && typeof workspace.title === 'string'
+      && Array.isArray(workspace.features)
+      && workspace.features.every(feature => typeof feature === 'string' && feature !== ''))) {
+    return value as unknown as PortfolioAuthorityOptionsResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority option operation.',
+    'unexpectedAuthorityOptions',
+  )
+}
+
+/**
+ * Read the grant result shape from one command result.
+ * @param value - parsed command result.
+ * @returns the stored authority.
+ */
+export function readPortfolioAuthorityGrant(value: unknown): PortfolioAuthorityGrantResult {
+  if (isJsonRecord(value) && value.status === 'granted'
+    && isPortfolioAuthorityRecord(value.authority)) {
+    return value as unknown as PortfolioAuthorityGrantResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority grant operation.',
+    'unexpectedAuthorityGrant',
+  )
+}
+
+/**
+ * Read the revoke result shape from one command result.
+ * @param value - parsed command result.
+ * @returns the revoked record, or the no-op status.
+ */
+export function readPortfolioAuthorityRevoke(value: unknown): PortfolioAuthorityRevokeResult {
+  if (isJsonRecord(value)
+    && (value.status === 'revoked' || value.status === 'none')
+    && (value.authority === undefined || isPortfolioAuthorityRecord(value.authority))
+    && typeof value.message === 'string') {
+    return value as unknown as PortfolioAuthorityRevokeResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority revoke operation.',
+    'unexpectedAuthorityRevoke',
+  )
 }

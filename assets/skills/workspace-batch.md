@@ -86,9 +86,13 @@ it (the union).
 - A pair in neither source is refused as `batch-item-not-authorized` with a
   readable reason; never retry around the refusal.
 - `authority_status` is read-only. The controller can never grant, widen or
-  revoke the run authority, and the granting entry point (command name, scope
-  selection UI, granter) is still pending; do not invent one or claim the
-  authority exists when the action reports none.
+  revoke the run authority. A human does that with the human-only
+  `/superagent-authority` command (status / options / grant / revoke) or the
+  panel's run-authority block; the command name, scope-selection UI and granter
+  identity are still spec open items, so report them as provisional rather
+  than choosing an answer. Do not call the authority command yourself, do not
+  invent a scope, and do not claim the authority exists when the action reports
+  none.
 - Revoking the run authority only stops new starts; a run that already started
   keeps its grant and continues to completion, exactly like a batch item.
 - `authority_status` also returns the spec's open decisions; report them as

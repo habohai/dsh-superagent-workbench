@@ -74,6 +74,11 @@ import {
   withPortfolioControllerWorkspaceBinding,
 } from './portfolio-controller.js'
 import { registerPortfolioControllerTools } from './portfolio-controller-tools.js'
+import {
+  createPortfolioRunAuthorityOperations,
+  registerPortfolioAuthorityCommand,
+} from './portfolio-run-authority-operations.js'
+import { PortfolioRunAuthorityStore } from './portfolio-run-authority.js'
 
 export { Config } from './config.js'
 export { WORKSPACE_COMMAND_NAME } from './command.js'
@@ -328,6 +333,26 @@ export type {
   BatchSessionState,
   CreateBatchInput,
 } from './batch-authorization.js'
+export {
+  PORTFOLIO_AUTHORITY_ACTIONS,
+  PORTFOLIO_AUTHORITY_COMMAND_NAME,
+  PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
+  PortfolioAuthorityError,
+  createPortfolioRunAuthorityOperations,
+  parsePortfolioAuthorityCommandInput,
+  registerPortfolioAuthorityCommand,
+} from './portfolio-run-authority-operations.js'
+export type {
+  PortfolioAuthorityAction,
+  PortfolioAuthorityCommandRequest,
+  PortfolioAuthorityErrorCode,
+  PortfolioAuthorityGrantResult,
+  PortfolioAuthorityOptionsResult,
+  PortfolioAuthorityRevokeResult,
+  PortfolioAuthorityStatusResult,
+  PortfolioAuthorityWorkspaceOption,
+  PortfolioRunAuthorityOperations,
+} from './portfolio-run-authority-operations.js'
 export {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
@@ -654,17 +679,24 @@ export function apply(ctx: Context, config: Config): void {
     verifyTiming: effective.verify.timing,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
+  const runAuthorityStore = new PortfolioRunAuthorityStore()
   const portfolioControllerOperations = createPortfolioControllerOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,
     runs: workspaceRunOperations,
     store: new PortfolioControllerStore(),
     batches: batchStore,
+    authorities: runAuthorityStore,
     runStore,
     reviews: finalReviewStore,
   })
   registerPortfolioControllerTools(ctx, portfolioControllerOperations)
   registerWorkspaceCommand(ctx, operations, initOperations, taskOperations, portfolioControllerOperations)
+  const portfolioRunAuthorityOperations = createPortfolioRunAuthorityOperations(ctx, {
+    workspace: operations,
+    store: runAuthorityStore,
+  })
+  registerPortfolioAuthorityCommand(ctx, portfolioRunAuthorityOperations)
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: operations,
     tasks: taskOperations,

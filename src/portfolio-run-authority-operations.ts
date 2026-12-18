@@ -1,0 +1,496 @@
+/**
+ * Human-only entry point for the durable Portfolio Controller run authority.
+ *
+ * The authority record itself lives in `portfolio-run-authority.ts`; this
+ * module adds the one human command that grants or revokes it, plus the
+ * read-only status / option queries the panel uses. The command is a normal
+ * DSH Session command, not an Agent tool: only a human-facing UI dispatches it,
+ * and every mutation is additionally checked against the Session log for the
+ * matching `command/run` record whose source is `user`. A model path that
+ * reaches these operations without such a human command record is refused with
+ * `human-command-required`, so the controller cannot grant itself run
+ * authority.
+ *
+ * The spec still leaves the final command name, the scope-selection UI and the
+ * granter identity undecided. This module uses the provisional name
+ * `/superagent-authority`, a provisional `grantedBy` of `human`, and a
+ * per-(workspace, feature) checkbox UI in the panel; those are implementation
+ * choices, not decisions recorded as settled. The open items stay listed in
+ * `PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS`.
+ */
+
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import { localizeHostText } from './host-i18n.js'
+import {
+  PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
+  PortfolioRunAuthorityStore,
+  describePortfolioRunAuthorityScope,
+  grantPortfolioRunAuthority,
+  normalizePortfolioRunAuthorityScope,
+  revokePortfolioRunAuthority,
+} from './portfolio-run-authority.js'
+import type {
+  PortfolioRunAuthorityRecord,
+  PortfolioRunAuthorityScope,
+} from './portfolio-run-authority.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+
+/**
+ * Provisional human-only command name. The spec's command-name question is
+ * still pending; this name is what this implementation happens to use.
+ */
+export const PORTFOLIO_AUTHORITY_COMMAND_NAME = 'superagent-authority'
+
+/**
+ * Provisional granter label stored in the record. The "who may grant or
+ * revoke" question is still pending, so this deliberately does not claim a
+ * durable human identity.
+ */
+export const PORTFOLIO_AUTHORITY_HUMAN_GRANTER = 'human'
+
+/** Actions accepted by the `/superagent-authority` command. */
+export const PORTFOLIO_AUTHORITY_ACTIONS = ['status', 'options', 'grant', 'revoke'] as const
+
+/** One action of the authority command. */
+export type PortfolioAuthorityAction = typeof PORTFOLIO_AUTHORITY_ACTIONS[number]
+
+/** Validated JSON request accepted by the command. */
+export interface PortfolioAuthorityCommandRequest {
+  action: PortfolioAuthorityAction
+  scope?: PortfolioRunAuthorityScope
+  reason?: string
+}
+
+/** Machine-readable refusal codes of the human-only entry point. */
+export type PortfolioAuthorityErrorCode = 'invalid-request' | 'human-command-required'
+
+/** Refusal raised by the authority command / operations. */
+export class PortfolioAuthorityError extends Error {
+  constructor(
+    readonly code: PortfolioAuthorityErrorCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'PortfolioAuthorityError'
+  }
+}
+
+/** Read-only status of the one authority record. */
+export interface PortfolioAuthorityStatusResult {
+  authority?: PortfolioRunAuthorityRecord
+  /** The spec's still-undecided items, verbatim. */
+  openDecisions: string[]
+  message: string
+}
+
+/** One Workspace and its known feature directories, offered to the panel. */
+export interface PortfolioAuthorityWorkspaceOption {
+  root: string
+  title: string
+  features: string[]
+}
+
+/** Read-only scope options the panel renders as checkboxes. */
+export interface PortfolioAuthorityOptionsResult {
+  workspaces: PortfolioAuthorityWorkspaceOption[]
+  message: string
+}
+
+/** Successful grant. */
+export interface PortfolioAuthorityGrantResult {
+  status: 'granted'
+  authority: PortfolioRunAuthorityRecord
+  message: string
+}
+
+/** Successful revoke, or a no-op when no authority was recorded. */
+export interface PortfolioAuthorityRevokeResult {
+  status: 'revoked' | 'none'
+  authority?: PortfolioRunAuthorityRecord
+  message: string
+}
+
+/** The human-only entry point shared by the command and the panel command. */
+export interface PortfolioRunAuthorityOperations {
+  /** Read the one record and the spec's open items (read-only). */
+  status(input?: { signal?: AbortSignal }): Promise<PortfolioAuthorityStatusResult>
+  /** List the Workspaces and feature directories the panel may offer. */
+  options(input?: { signal?: AbortSignal }): Promise<PortfolioAuthorityOptionsResult>
+  /** Grant or replace the one record after a human command. */
+  grant(input: {
+    agent: Agent
+    commandId: string
+    scope: PortfolioRunAuthorityScope
+    signal?: AbortSignal
+  }): Promise<PortfolioAuthorityGrantResult>
+  /** Revoke the one record after a human command; only new starts are blocked. */
+  revoke(input: {
+    agent: Agent
+    commandId: string
+    reason?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioAuthorityRevokeResult>
+}
+
+function signalOption(signal: AbortSignal | undefined): { signal?: AbortSignal } {
+  return signal === undefined ? {} : { signal }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isAction(value: unknown): value is PortfolioAuthorityAction {
+  return typeof value === 'string' && (PORTFOLIO_AUTHORITY_ACTIONS as readonly string[]).includes(value)
+}
+
+/**
+ * Validate the command's narrow JSON grammar before any operation runs.
+ * @param rawInput - text after the command name.
+ * @returns the validated request.
+ */
+export function parsePortfolioAuthorityCommandInput(
+  rawInput: string,
+): PortfolioAuthorityCommandRequest {
+  const text = typeof rawInput === 'string' ? rawInput.trim() : ''
+  if (text === '') {
+    throw new PortfolioAuthorityError(
+      'invalid-request',
+      'Expected a JSON run-authority request after the command.',
+    )
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text) as unknown
+  } catch {
+    throw new PortfolioAuthorityError('invalid-request', 'Run-authority command input must be valid JSON.')
+  }
+  if (!isRecord(parsed)) {
+    throw new PortfolioAuthorityError('invalid-request', 'Run-authority command input must be a JSON object.')
+  }
+  const allowed = new Set(['action', 'scope', 'reason'])
+  for (const key of Object.keys(parsed)) {
+    if (!allowed.has(key)) {
+      throw new PortfolioAuthorityError(
+        'invalid-request',
+        `Unsupported run-authority command field ${JSON.stringify(key)}.`,
+      )
+    }
+  }
+  if (!isAction(parsed.action)) {
+    throw new PortfolioAuthorityError(
+      'invalid-request',
+      `Unsupported run-authority action ${JSON.stringify(parsed.action)}.`,
+    )
+  }
+  const action = parsed.action
+  const scope = parsed.scope
+  const reason = parsed.reason
+  if (reason !== undefined
+    && (typeof reason !== 'string' || reason.length > 2000)) {
+    throw new PortfolioAuthorityError('invalid-request', 'reason must be a string of at most 2000 characters.')
+  }
+  if (reason !== undefined && action !== 'revoke') {
+    throw new PortfolioAuthorityError('invalid-request', `reason is only supported for revoke, not ${action}.`)
+  }
+  if (action === 'grant') {
+    if (scope === undefined) {
+      throw new PortfolioAuthorityError('invalid-request', 'scope is required for grant.')
+    }
+    let normalized
+    try {
+      normalized = normalizePortfolioRunAuthorityScope(scope as PortfolioRunAuthorityScope)
+    } catch (error) {
+      throw new PortfolioAuthorityError('invalid-request', errorText(error))
+    }
+    return { action, scope: normalized }
+  }
+  if (scope !== undefined) {
+    throw new PortfolioAuthorityError('invalid-request', `scope is only supported for grant, not ${action}.`)
+  }
+  if (action === 'revoke' && reason !== undefined && reason.trim() !== '') {
+    return { action, reason: reason.trim() }
+  }
+  return { action }
+}
+
+function isNotFound(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+/**
+ * Known feature directories of one Workspace, read from `.scratch/`.
+ * The ready predicate is a pending spec item, so this only lists directories;
+ * it does not decide which feature is ready or validate that it has tickets.
+ * @param root - canonical Workspace root.
+ * @returns sorted feature directory names.
+ */
+async function listAuthorityFeatureDirectories(root: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (isNotFound(error)) return []
+    throw error
+  }
+  return entries
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map(entry => entry.name)
+    .sort((left, right) => left.localeCompare(right))
+}
+
+/**
+ * Require the exact human command record that dispatches one mutation.
+ *
+ * A DSH `command/run` record is written only by the human command registry
+ * before the handler runs, and `source.kind` is `user` for every UI-issued
+ * command. A model-facing tool call cannot produce it, so an operation reached
+ * without this record is refused instead of granting run authority.
+ * @param ctx - Host context with the Session query service.
+ * @param agent - Session that owns the command invocation.
+ * @param commandId - pairing id of the command invocation being served.
+ */
+async function assertHumanAuthorityCommand(
+  ctx: Context,
+  agent: Agent,
+  commandId: string,
+): Promise<void> {
+  const id = typeof commandId === 'string' ? commandId.trim() : ''
+  if (id === '') {
+    throw new PortfolioAuthorityError(
+      'human-command-required',
+      'Granting or revoking the Portfolio Controller run authority requires a human-issued '
+        + `/${PORTFOLIO_AUTHORITY_COMMAND_NAME} command. The model cannot grant itself run authority.`,
+    )
+  }
+  let snapshot
+  try {
+    snapshot = await ctx.sessionQuery.readSession(agent.id)
+  } catch (error) {
+    throw new PortfolioAuthorityError(
+      'human-command-required',
+      'Granting or revoking the Portfolio Controller run authority requires a human-issued '
+        + `/${PORTFOLIO_AUTHORITY_COMMAND_NAME} command in this Session; the command could not be verified: `
+        + errorText(error),
+    )
+  }
+  const found = snapshot.events.some((event) => {
+    if (event.type !== 'command/run') return false
+    const data = event.data as {
+      commandId?: unknown
+      name?: unknown
+      source?: { kind?: unknown }
+    }
+    return data.commandId === id
+      && data.name === PORTFOLIO_AUTHORITY_COMMAND_NAME
+      && data.source?.kind === 'user'
+  })
+  if (!found) {
+    throw new PortfolioAuthorityError(
+      'human-command-required',
+      'Granting or revoking the Portfolio Controller run authority requires a human-issued '
+        + `/${PORTFOLIO_AUTHORITY_COMMAND_NAME} command in this Session. The model cannot grant itself run authority.`,
+    )
+  }
+}
+
+function statusMessage(authority: PortfolioRunAuthorityRecord | undefined): string {
+  if (authority === undefined) {
+    return 'No Portfolio Controller run authority is recorded. A human can grant it through the '
+      + `/${PORTFOLIO_AUTHORITY_COMMAND_NAME} command or the panel; the controller itself can only read it.`
+  }
+  const revoked = authority.status === 'revoked'
+  return `Portfolio Controller run authority ${authority.id} is ${authority.status}`
+    + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
+    + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
+    + `${describePortfolioRunAuthorityScope(authority.scope)}; it never expires.`
+    + (revoked
+      ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
+      : ' Inside this scope the controller may start a run without a per-run human command, according to the '
+        + 'union with the authorized batch items.')
+}
+
+/**
+ * Create the human-only run-authority entry operations.
+ * @param ctx - Host context with the Session query service.
+ * @param deps - Workspace read access and the shared authority store.
+ * @returns operations used by the command and the panel entry.
+ */
+export function createPortfolioRunAuthorityOperations(
+  ctx: Context,
+  deps: {
+    workspace: Pick<WorkspaceOperations, 'list'>
+    store?: PortfolioRunAuthorityStore
+  },
+): PortfolioRunAuthorityOperations {
+  const store = deps.store ?? new PortfolioRunAuthorityStore()
+  const workspace = deps.workspace
+
+  return {
+    async status(input = {}) {
+      input.signal?.throwIfAborted()
+      const state = await store.read()
+      return {
+        ...(state.authority === undefined ? {} : { authority: state.authority }),
+        openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+        message: statusMessage(state.authority),
+      }
+    },
+
+    async options(input = {}) {
+      input.signal?.throwIfAborted()
+      const listing = await workspace.list()
+      const workspaces: PortfolioAuthorityWorkspaceOption[] = []
+      for (const summary of listing.workspaces) {
+        input.signal?.throwIfAborted()
+        workspaces.push({
+          root: summary.root,
+          title: summary.title,
+          features: await listAuthorityFeatureDirectories(summary.root),
+        })
+      }
+      return {
+        workspaces,
+        message: workspaces.length === 0
+          ? 'No Superagent Workspace is known to this plugin.'
+          : `${workspaces.length} Workspace(s) and their feature directories are available as run-authority scope options.`,
+      }
+    },
+
+    async grant(input) {
+      input.signal?.throwIfAborted()
+      let scope
+      try {
+        scope = normalizePortfolioRunAuthorityScope(input.scope)
+      } catch (error) {
+        throw new PortfolioAuthorityError('invalid-request', errorText(error))
+      }
+      await assertHumanAuthorityCommand(ctx, input.agent, input.commandId)
+      input.signal?.throwIfAborted()
+      const record = await store.run(async (state) => grantPortfolioRunAuthority(state, {
+        scope,
+        grantedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
+      }))
+      return {
+        status: 'granted',
+        authority: record,
+        message: `Granted Portfolio Controller run authority ${record.id} covering `
+          + `${describePortfolioRunAuthorityScope(record.scope)}. It never expires; a human can revoke it, `
+          + 'and revoking only stops new starts.',
+      }
+    },
+
+    async revoke(input) {
+      input.signal?.throwIfAborted()
+      await assertHumanAuthorityCommand(ctx, input.agent, input.commandId)
+      input.signal?.throwIfAborted()
+      const current = await store.read()
+      if (current.authority === undefined) {
+        return {
+          status: 'none',
+          message: 'No Portfolio Controller run authority is recorded, so there is nothing to revoke.',
+        }
+      }
+      const reason = typeof input.reason === 'string' && input.reason.trim() !== ''
+        ? input.reason.trim()
+        : undefined
+      const record = await store.run(async (state) => revokePortfolioRunAuthority(state, {
+        revokedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
+        ...(reason === undefined ? {} : { reason }),
+      }))
+      if (record === undefined) {
+        return {
+          status: 'none',
+          message: 'No Portfolio Controller run authority is recorded, so there is nothing to revoke.',
+        }
+      }
+      return {
+        status: 'revoked',
+        authority: record,
+        message: `Revoked Portfolio Controller run authority ${record.id}`
+          + `${record.revokedAt === undefined ? '' : ` at ${record.revokedAt}`}. `
+          + 'New runs in its scope are refused; runs that already started keep running to completion.',
+      }
+    },
+  }
+}
+
+async function executeRequest(
+  operations: PortfolioRunAuthorityOperations,
+  agent: Agent,
+  commandId: string,
+  request: PortfolioAuthorityCommandRequest,
+  signal: AbortSignal,
+): Promise<unknown> {
+  switch (request.action) {
+    case 'status':
+      return await operations.status(signalOption(signal))
+    case 'options':
+      return await operations.options(signalOption(signal))
+    case 'grant':
+      return await operations.grant({
+        agent,
+        commandId,
+        scope: request.scope ?? { kind: 'all' },
+        signal,
+      })
+    case 'revoke':
+      return await operations.revoke({
+        agent,
+        commandId,
+        ...(request.reason === undefined ? {} : { reason: request.reason }),
+        signal,
+      })
+  }
+}
+
+/**
+ * Register the human-only run-authority command for the plugin's lifetime.
+ * @param ctx - Host context carrying commands.
+ * @param operations - shared authority operations.
+ */
+export function registerPortfolioAuthorityCommand(
+  ctx: Context,
+  operations: PortfolioRunAuthorityOperations,
+): void {
+  ctx.commands.register({
+    name: PORTFOLIO_AUTHORITY_COMMAND_NAME,
+    description: localizeHostText(
+      ctx,
+      'Grant, revoke, or read the human-granted Portfolio Controller run authority: choose every feature of '
+        + 'every known Workspace or selected (workspace, feature) pairs, or revoke the one recorded authority. '
+        + 'Only a human can grant or revoke it; the controller and every other model path cannot grant '
+        + 'themselves run authority.',
+    ),
+    input: { hint: '<json>' },
+    handler: async (invocation): Promise<CommandResult> => {
+      try {
+        const request = parsePortfolioAuthorityCommandInput(invocation.rawInput)
+        const value = await executeRequest(
+          operations,
+          invocation.agent,
+          invocation.commandId,
+          request,
+          invocation.signal,
+        )
+        return { kind: 'success', text: JSON.stringify(value) }
+      } catch (error) {
+        return {
+          kind: 'error',
+          text: error instanceof PortfolioAuthorityError
+            ? error.message
+            : error instanceof Error ? error.message : String(error),
+        }
+      }
+    },
+  })
+}
