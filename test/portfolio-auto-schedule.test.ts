@@ -415,3 +415,164 @@ test('a failed wake is not retried for the same candidate set until the backoff 
   assert.equal(attempts, 2, 'a later tick retries after the backoff')
   assert.equal(warnings.length, 2)
 })
+
+test('an already-prompted scheduler backs off instead of re-probing every in-scope feature every second', async () => {
+  const prompts: SessionPromptRequest[] = []
+  const active = authority({
+    kind: 'selected',
+    items: [
+      { workspace: '/ws/one', feature: 'alpha' },
+      { workspace: '/ws/one', feature: 'beta' },
+    ],
+  })
+  const candidates: PortfolioAutoScheduleCandidate[] = [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
+    { workspace: '/ws/one', feature: 'beta', ready: ['beta/01'] },
+  ]
+  const deps = schedulerDeps({ authority: active, prompts, candidates })
+  let specProbes = 0
+  let readinessProbes = 0
+  deps.hasSpec = async () => {
+    specProbes += 1
+    return true
+  }
+  const readiness = deps.tasks.readiness
+  deps.tasks.readiness = async (input) => {
+    readinessProbes += 1
+    return readiness(input)
+  }
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
+
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  assert.equal(prompts.length, 1)
+  assert.equal(specProbes, 2, 'the productive sweep probes each in-scope feature once')
+
+  // Simulate the default one-second timer for ten idle seconds.
+  for (let second = 0; second < 10; second += 1) {
+    clock += 1000
+    assert.equal((await scheduler.tick()).status, 'already-prompted')
+  }
+  assert.equal(prompts.length, 1, 'the same candidate set is never prompted twice')
+  assert.ok(
+    specProbes <= 10,
+    `ten idle seconds probed spec.md ${specProbes} times; without a backoff it is 22 (2 features x 11 sweeps)`,
+  )
+  assert.ok(
+    readinessProbes <= 10,
+    `ten idle seconds re-read issues/ readiness ${readinessProbes} times; without a backoff it is 22`,
+  )
+  assert.equal(specProbes, readinessProbes)
+})
+
+test('the idle backoff skips duplicate scans yet still rescans when scheduling state changes', async () => {
+  const prompts: SessionPromptRequest[] = []
+  const active = authority({
+    kind: 'selected',
+    items: [
+      { workspace: '/ws/one', feature: 'alpha' },
+      { workspace: '/ws/one', feature: 'beta' },
+    ],
+  })
+  const candidates: PortfolioAutoScheduleCandidate[] = [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
+  ]
+  const deps = schedulerDeps({ authority: active, prompts, candidates })
+  let specProbes = 0
+  let readinessProbes = 0
+  deps.hasSpec = async () => {
+    specProbes += 1
+    return true
+  }
+  const readiness = deps.tasks.readiness
+  deps.tasks.readiness = async (input) => {
+    readinessProbes += 1
+    return readiness(input)
+  }
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
+
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  clock += 1000
+  assert.equal((await scheduler.tick()).status, 'already-prompted')
+  clock += 1000
+  assert.equal((await scheduler.tick()).status, 'already-prompted')
+  clock += 1000
+  const idleProbes = { spec: specProbes, readiness: readinessProbes }
+  assert.equal((await scheduler.tick()).status, 'already-prompted')
+  assert.deepEqual(
+    { spec: specProbes, readiness: readinessProbes },
+    idleProbes,
+    'a tick inside the idle backoff window does not probe the scope',
+  )
+
+  // A durable run-state change invalidates the backoff immediately: the run
+  // record appears and the next tick scans without waiting for the timer.
+  deps.runs.read = async () => ({
+    version: 1,
+    sessions: {},
+    leases: {},
+    runs: {
+      '/ws/one\u0000alpha': {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        mainSessionId: 'main',
+        status: 'running',
+        startedAt: new Date(NOW).toISOString(),
+        updatedAt: new Date(NOW).toISOString(),
+        maxConcurrent: 1,
+        tasks: {},
+      },
+    },
+  })
+  assert.equal((await scheduler.tick()).status, 'no-candidates')
+  assert.equal(specProbes, idleProbes.spec + 2, 'the changed run state triggered a scan of both in-scope features')
+  assert.equal(
+    readinessProbes,
+    idleProbes.readiness + 1,
+    'the active run is skipped before readiness is read, beta is still checked',
+  )
+
+  // A candidate-set change on disk is still found once the backoff elapses.
+  candidates.push({ workspace: '/ws/one', feature: 'beta', ready: ['beta/01'] })
+  assert.equal((await scheduler.tick()).status, 'no-candidates', 'the backoff window still suppresses the probe')
+  assert.equal(specProbes, idleProbes.spec + 2)
+  clock += 60_000
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  assert.equal(prompts.length, 2, 'the newly ready in-scope feature was woken after the backoff')
+  assert.equal(specProbes, idleProbes.spec + 4, 'the post-backoff sweep probed alpha and beta')
+
+  // A changed ready Task set for the same feature is a changed wake signature:
+  // the prompt names the ready Task ids, so it must not be swallowed as a
+  // duplicate of the earlier prompt for the same pair.
+  candidates[1] = { workspace: '/ws/one', feature: 'beta', ready: ['beta/01', 'beta/02'] }
+  clock += 60_000
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  assert.equal(prompts.length, 3)
+  const text = prompts[2]!.content.map(part => part.type === 'text' ? part.text : '').join('')
+  assert.ok(text.includes('beta/01, beta/02'), 'the new wake names the newly ready Task')
+})
+
+test('an idle sweep with no ready candidate also backs off', async () => {
+  const prompts: SessionPromptRequest[] = []
+  const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
+  const deps = schedulerDeps({ authority: active, prompts, candidates: [] })
+  let specProbes = 0
+  deps.hasSpec = async () => {
+    specProbes += 1
+    return true
+  }
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
+
+  assert.equal((await scheduler.tick()).status, 'no-candidates')
+  for (let second = 0; second < 10; second += 1) {
+    clock += 1000
+    assert.equal((await scheduler.tick()).status, 'no-candidates')
+  }
+  assert.equal(prompts.length, 0)
+  assert.ok(
+    specProbes <= 5,
+    `ten idle seconds probed spec.md ${specProbes} times; without a backoff it is 11`,
+  )
+})
