@@ -13,11 +13,13 @@ import {
   createPortfolioRunAuthorityOperations,
   parsePortfolioAuthorityCommandInput,
 } from '../src/portfolio-run-authority-operations.js'
+import { finalReviewStateKey } from '../src/final-review.js'
 import {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
   runAuthorityCovers,
 } from '../src/portfolio-run-authority.js'
+import type { TaskOperations, TaskView } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 const AGENT = { id: 'authority-session' } as unknown as Agent
@@ -281,7 +283,231 @@ test('the option query lists known feature directories and ignores hidden or non
       const options = await operations.options()
       assert.equal(options.workspaces.length, 1)
       assert.equal(options.workspaces[0].root, root)
+      // The original name list keeps its shape for older consumers.
       assert.deepEqual(options.workspaces[0].features, ['alpha', 'beta'])
+      // Without a calling Agent no projection can be computed: each feature
+      // degrades to an empty stage with a readable reason instead of throwing.
+      assert.deepEqual(
+        options.workspaces[0].featureStates.map(option => ({
+          name: option.name,
+          hasSpec: option.hasSpec,
+          stage: option.stage,
+          flags: option.flags,
+          counts: option.counts,
+        })),
+        [
+          {
+            name: 'alpha',
+            hasSpec: false,
+            stage: 'empty',
+            flags: [],
+            counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+          },
+          {
+            name: 'beta',
+            hasSpec: false,
+            stage: 'empty',
+            flags: [],
+            counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+          },
+        ],
+      )
+      assert.match(options.workspaces[0].featureStates[0]?.degraded ?? '', /no calling Agent/u)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+function optionTask(
+  feature: string,
+  number: string,
+  overrides: Partial<TaskView>,
+): TaskView {
+  return {
+    id: `${feature}/${number}`,
+    feature,
+    number,
+    title: `Task ${number}`,
+    file: `.scratch/${feature}/issues/${number}-task.md`,
+    execution: 'pending',
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: 'None (can start immediately)',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'ready',
+    ready: true,
+    reasons: [],
+    errors: [],
+    stage: 'idle',
+    ...overrides,
+  } as TaskView
+}
+
+test('option feature projections carry stage, flags and counts from feature-state for three features', async () => {
+  await withHome('authority-ops-options-state', async (home) => {
+    const root = await mkdtemp(join(tmpdir(), 'authority-options-state-workspace-'))
+    try {
+      for (const feature of ['blocked-feature', 'done-feature', 'mixed-feature']) {
+        await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+        await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+      }
+
+      // The ticket views are the same shape `TaskOperations.list` returns.
+      const views: Record<string, TaskView[]> = {
+        // all done, and a current review pass covers exactly the ticket set.
+        'done-feature': [
+          optionTask('done-feature', '01', {
+            execution: 'done',
+            ready: false,
+            eligibility: 'not-pending',
+            stage: 'ended',
+          }),
+        ],
+        // all blocked, nothing ready, no run in flight.
+        'blocked-feature': [
+          optionTask('blocked-feature', '01', {
+            execution: 'blocked',
+            ready: false,
+            eligibility: 'not-pending',
+            stage: 'person',
+          }),
+        ],
+        // a ready ticket next to a blocked one: stage ready, blocked flag set.
+        'mixed-feature': [
+          optionTask('mixed-feature', '01', { execution: 'pending', ready: true, stage: 'idle' }),
+          optionTask('mixed-feature', '02', {
+            execution: 'blocked',
+            ready: false,
+            eligibility: 'not-pending',
+            stage: 'person',
+          }),
+        ],
+      }
+      const tasks: Pick<TaskOperations, 'list'> = {
+        async list(input) {
+          return {
+            workspace: root,
+            feature: input.feature,
+            tasks: views[input.feature] ?? [],
+          }
+        },
+      }
+
+      // The current pass review the projection reads from FinalReviewStore.
+      const data = join(home, 'data', 'dsh-superagent-workbench')
+      await mkdir(data, { recursive: true })
+      await writeFile(
+        join(data, 'reviews.json'),
+        `${JSON.stringify({
+          version: 1,
+          reviews: {
+            [finalReviewStateKey(root, 'done-feature')]: {
+              workspace: root,
+              feature: 'done-feature',
+              reviewer: 'main-controller',
+              reviewerKind: 'main-controller',
+              verdict: 'pass',
+              summary: 'Looks good.',
+              findings: [],
+              findingTaskIds: [],
+              reviewedTaskIds: ['done-feature/01'],
+              cycle: 1,
+              recordedAt: '2026-12-18T00:00:00.000Z',
+              file: '.scratch/done-feature/reviews/main-controller.md',
+              referenceTaskId: 'done-feature/01',
+              requestFingerprint: 'fp',
+            },
+          },
+        })}\n`,
+        'utf8',
+      )
+
+      const operations = createPortfolioRunAuthorityOperations(contextWith([]), {
+        workspace: workspaceOperations(root),
+        store: new PortfolioRunAuthorityStore(),
+        tasks,
+      })
+      const options = await operations.options({ agent: AGENT })
+      const option = options.workspaces[0]
+      assert.deepEqual(option?.features, ['blocked-feature', 'done-feature', 'mixed-feature'])
+      assert.deepEqual(option?.featureStates, [
+        {
+          name: 'blocked-feature',
+          hasSpec: true,
+          stage: 'stalled',
+          flags: ['blocked', 'awaiting-human'],
+          counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+        },
+        {
+          name: 'done-feature',
+          hasSpec: true,
+          stage: 'done',
+          flags: [],
+          counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+        },
+        {
+          name: 'mixed-feature',
+          hasSpec: true,
+          stage: 'ready',
+          flags: ['blocked', 'awaiting-human'],
+          counts: { total: 2, done: 0, blocked: 1, ready: 1 },
+        },
+      ])
+      assert.equal(
+        option?.featureStates.some(candidate => candidate.degraded !== undefined),
+        false,
+        'a computed projection carries no degradation reason',
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('one unreadable feature degrades to empty without failing the whole options query', async () => {
+  await withHome('authority-ops-options-degraded', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'authority-options-degraded-workspace-'))
+    try {
+      for (const feature of ['broken-feature', 'healthy-feature']) {
+        await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+        await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+      }
+      const tasks: Pick<TaskOperations, 'list'> = {
+        async list(input) {
+          if (input.feature === 'broken-feature') {
+            throw new Error('EACCES: ticket 01 is unreadable')
+          }
+          return {
+            workspace: root,
+            feature: input.feature,
+            tasks: [optionTask('healthy-feature', '01', { execution: 'pending', ready: true })],
+          }
+        },
+      }
+      const operations = createPortfolioRunAuthorityOperations(contextWith([]), {
+        workspace: workspaceOperations(root),
+        store: new PortfolioRunAuthorityStore(),
+        tasks,
+      })
+      const options = await operations.options({ agent: AGENT })
+      const option = options.workspaces[0]
+      assert.deepEqual(option?.features, ['broken-feature', 'healthy-feature'])
+      assert.equal(option?.featureStates[0]?.name, 'broken-feature')
+      assert.equal(option?.featureStates[0]?.stage, 'empty')
+      assert.deepEqual(option?.featureStates[0]?.flags, [])
+      assert.deepEqual(option?.featureStates[0]?.counts, { total: 0, done: 0, blocked: 0, ready: 0 })
+      assert.match(option?.featureStates[0]?.degraded ?? '', /could not be computed.*EACCES/u)
+      assert.deepEqual(option?.featureStates[1], {
+        name: 'healthy-feature',
+        hasSpec: true,
+        stage: 'ready',
+        flags: [],
+        counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+      })
     } finally {
       await rm(root, { recursive: true, force: true })
     }
