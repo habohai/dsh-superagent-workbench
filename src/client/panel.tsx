@@ -963,6 +963,9 @@ export function WorkspacePanel({
                 onChange={event => setTitle(event.target.value)}
                 style={inputStyle}
               />
+              <span data-workspace-title-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                {t('workspace.titleHint')}
+              </span>
             </label>
             <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
               <button

@@ -204,6 +204,7 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
     case 'session-not-live':
       return 404
     case 'workspace-exists':
+    case 'workspace-title-duplicate':
       return 409
     case 'worker-not-eligible':
     case 'user-action-required':

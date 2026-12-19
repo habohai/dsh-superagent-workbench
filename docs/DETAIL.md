@@ -20,6 +20,7 @@
 ## 核心模型
 
 - **Workspace**：需求目录，持有仓库 Worktree、`AGENTS.md`、`WORKSPACE.md`、`docs/`、`.scratch/<feature>/` 和上下文记录。
+- **Workspace 标题唯一**：这是本插件自己的约束（DSH 本身允许重复 title）。创建、首次导入或发现（enter）新 Workspace 时，title 与 `workspaces.json` 里已有记录的 title 相同就以 `workspace-title-duplicate` 拒绝，错误要求改名（面板错误文案走 `src/client/messages.ts` 的 zh/en，面板标题框下方也有唯一性提示）；改名后可创建，不同名不受影响。只约束未来的写入：已有记录不回溯校验，历史重复标题仍可列出、进入、导入已登记的 root 与释放，对已登记 root 的 import / enter 不检查标题。导入的 title 取显式 `title` 或 `WORKSPACE.md` 的一级标题，创建取显式 `title` 或目录名；布局不合法或路径非空仍按原有错误拒绝。
 - **规划会话**：绑定 Workspace 的会话。负责初始化、任务拆分、验收标准和 Context 权威，并可读状态、报 bug、评审；它不产生 run 授权、不派 Worker、不做集成。run 授权只来自总控 Session，执行由编排者负责，该 feature 的整体 review 由 Host 硬检查（见 [运行编排](detail/runs.md) 的「整体 review 与收尾」）。
 - **Worker**：一次临时 subagent 执行。只拿 Task Packet 和分配的上下文，返回结构化 Report，没有长期身份或语义记忆。
 - **subagent label 与层级**：DSH 自带「子智能体」分栏不改。编排者的 `startActivation` label 是 `编排者 · <feature>` / `Orchestrator · <feature>`（跟随 Host 语言），Worker 是 `Worker · <taskId>`；spawn `name` 分别以 `orchestrator-` / `worker-` 开头，使 `path` 与悬停「来自：…」显示层级。

@@ -49,7 +49,7 @@ async function createBoundWorkspace(label) {
   const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
     action: 'create',
     path: workspacePath,
-    title: 'Brief Workspace',
+    title: `${label} Brief Workspace`,
   })
   assert.equal(created.isError, false, created.text)
   const root = await realpath(workspacePath)
@@ -142,7 +142,7 @@ test('creating a Workspace injects one logged brief into the bound planning Sess
   assert.equal(message.source.kind, BRIEF_SOURCE)
   assert.equal(message.source.workspaceRoot, root)
   const text = messageText(message)
-  assert.match(text, /Workspace: Brief Workspace/)
+  assert.match(text, /Workspace: brief-create Brief Workspace/)
   assert.ok(text.includes(root), 'brief names the Workspace path')
   assert.match(text, /Key docs: .*AGENTS\.md/u)
   assert.match(text, /Key docs: .*WORKSPACE\.md/u)

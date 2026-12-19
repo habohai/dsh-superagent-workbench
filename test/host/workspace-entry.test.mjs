@@ -408,3 +408,174 @@ test('the panel session command and Agent tool share the same Host operations an
     'entry-command-a',
   )
 })
+
+test('a duplicate Workspace title is refused on create, and a renamed title can be created', async () => {
+  const base = await freshDir('entry-title-create')
+  const first = join(base, 'feat-title-first')
+  const agent = await newAgent('entry-title-create-agent', base)
+
+  const created = await callTool(ctx, agent, TOOL, { action: 'create', path: first, title: 'Shared Create Title' })
+  assert.equal(created.isError, false, created.text)
+
+  const duplicatePath = join(base, 'feat-title-duplicate')
+  const refused = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: duplicatePath,
+    title: 'Shared Create Title',
+  })
+  assert.equal(refused.isError, true, refused.text)
+  assert.match(refused.text, /title/i)
+  assert.match(refused.text, /rename/i)
+  assert.match(refused.text, /Shared Create Title/)
+  assert.equal(await pathExists(duplicatePath), false, 'a refused duplicate leaves no empty Workspace directory')
+  assert.equal(
+    ctx.workspaceRegistry.list().some(project => project.path.endsWith('feat-title-duplicate')),
+    false,
+    'a refused duplicate is not registered as a DSH project',
+  )
+
+  const duplicatePanelPath = join(base, 'feat-title-duplicate-panel')
+  const panelRefused = await callPanel(ctx, agent, {
+    action: 'create',
+    path: duplicatePanelPath,
+    title: 'Shared Create Title',
+  })
+  assert.equal(panelRefused.ok, false, panelRefused.text)
+  const envelope = JSON.parse(panelRefused.text)
+  assert.equal(envelope.error.code, 'workspace-title-duplicate')
+  assert.match(envelope.error.message, /rename/i)
+  assert.equal(await pathExists(duplicatePanelPath), false)
+
+  const other = join(base, 'feat-title-other')
+  const createdOther = await callTool(ctx, agent, TOOL, { action: 'create', path: other, title: 'Another Create Title' })
+  assert.equal(createdOther.isError, false, createdOther.text)
+
+  const renamed = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: duplicatePath,
+    title: 'Renamed Create Title',
+  })
+  assert.equal(renamed.isError, false, renamed.text)
+  assert.equal(ctx.workingDirectory.get(agent.session), await realpath(duplicatePath))
+
+  const listed = await callPanel(ctx, agent, { action: 'list' })
+  assert.equal(listed.ok, true, listed.text)
+  const titles = listed.value.workspaces.map(row => row.title)
+  assert.ok(titles.includes('Shared Create Title'))
+  assert.ok(titles.includes('Another Create Title'))
+  assert.ok(titles.includes('Renamed Create Title'))
+})
+
+test('import and enter apply the duplicate title check, while historic duplicates are not re-validated', async () => {
+  const base = await freshDir('entry-title-import')
+  const first = join(base, 'feat-title-import-first')
+  await createWorkbenchWorkspace(first, { title: 'Shared Import Title' })
+  const agent = await newAgent('entry-title-import-agent', base)
+
+  const imported = await callTool(ctx, agent, TOOL, { action: 'import', path: first })
+  assert.equal(imported.isError, false, imported.text)
+
+  const second = join(base, 'feat-title-import-second')
+  await createWorkbenchWorkspace(second, { title: 'Shared Import Title' })
+  const secondCanonical = await realpath(second)
+  const secondBefore = await snapshotDirectory(second)
+  const refusedImport = await callTool(ctx, agent, TOOL, { action: 'import', path: second })
+  assert.equal(refusedImport.isError, true, refusedImport.text)
+  assert.match(refusedImport.text, /rename/i)
+  assert.deepEqual(await snapshotDirectory(second), secondBefore, 'a refused import does not modify the layout')
+  assert.equal(
+    ctx.workspaceRegistry.list().some(project => project.path === secondCanonical),
+    false,
+    'a refused import is not registered as a DSH project',
+  )
+
+  const third = join(base, 'feat-title-import-third')
+  await createWorkbenchWorkspace(third, { title: 'Different Layout Title' })
+  const thirdCanonical = await realpath(third)
+  const panelRefused = await callPanel(ctx, agent, {
+    action: 'import',
+    path: third,
+    title: 'Shared Import Title',
+  })
+  assert.equal(panelRefused.ok, false, panelRefused.text)
+  assert.equal(JSON.parse(panelRefused.text).error.code, 'workspace-title-duplicate')
+  assert.equal(ctx.workspaceRegistry.list().some(project => project.path === thirdCanonical), false)
+
+  const renamedImport = await callPanel(ctx, agent, {
+    action: 'import',
+    path: third,
+    title: 'Renamed Import Title',
+  })
+  assert.equal(renamedImport.ok, true, renamedImport.text)
+  assert.equal(renamedImport.value.workspace.title, 'Renamed Import Title')
+
+  const fourth = join(base, 'feat-title-enter')
+  await createWorkbenchWorkspace(fourth, { title: 'Shared Import Title' })
+  const fourthCanonical = await realpath(fourth)
+  const cwdBefore = ctx.workingDirectory.get(agent.session)
+  const refusedEnter = await callTool(ctx, agent, TOOL, { action: 'enter', path: fourth })
+  assert.equal(refusedEnter.isError, true, refusedEnter.text)
+  assert.match(refusedEnter.text, /rename/i)
+  assert.equal(ctx.workingDirectory.get(agent.session), cwdBefore, 'a refused enter leaves the Session cwd unchanged')
+  assert.equal(ctx.workspaceRegistry.list().some(project => project.path === fourthCanonical), false)
+
+  const layoutPath = join(fourth, 'WORKSPACE.md')
+  const layout = await readFile(layoutPath, 'utf8')
+  await writeFile(layoutPath, layout.replace('# Shared Import Title', '# Renamed Enter Title'), 'utf8')
+  const renamedEnter = await callTool(ctx, agent, TOOL, { action: 'enter', path: fourth })
+  assert.equal(renamedEnter.isError, false, renamedEnter.text)
+  assert.equal(ctx.workingDirectory.get(agent.session), fourthCanonical)
+
+  // Historic duplicates in the plugin store were valid before this change:
+  // reads and binding operations on them keep working and only NEW records are
+  // checked for a duplicate title.
+  const historicA = join(base, 'feat-title-historic-a')
+  const historicB = join(base, 'feat-title-historic-b')
+  await createWorkbenchWorkspace(historicA, { title: 'Historic Duplicate Title' })
+  await createWorkbenchWorkspace(historicB, { title: 'Historic Duplicate Title' })
+  const historicACanonical = await realpath(historicA)
+  const historicBCanonical = await realpath(historicB)
+  const statePath = join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')
+  const state = JSON.parse(await readFile(statePath, 'utf8'))
+  const now = new Date().toISOString()
+  state.workspaces[historicACanonical] = {
+    root: historicACanonical,
+    title: 'Historic Duplicate Title',
+    initEligible: false,
+    origin: 'discovered',
+    createdAt: now,
+    updatedAt: now,
+  }
+  state.workspaces[historicBCanonical] = {
+    root: historicBCanonical,
+    title: 'Historic Duplicate Title',
+    initEligible: false,
+    origin: 'discovered',
+    createdAt: now,
+    updatedAt: now,
+  }
+  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+
+  const listed = await callPanel(ctx, agent, { action: 'list' })
+  assert.equal(listed.ok, true, listed.text)
+  assert.equal(
+    listed.value.workspaces.filter(row => row.title === 'Historic Duplicate Title').length,
+    2,
+    'historic duplicate titles are still listed',
+  )
+
+  const historicAgent = await newAgent('entry-title-historic-agent', base)
+  const historicEnter = await callTool(ctx, historicAgent, TOOL, { action: 'enter', path: historicA })
+  assert.equal(historicEnter.isError, false, historicEnter.text)
+  const historicImport = await callTool(ctx, agent, TOOL, { action: 'import', path: historicB })
+  assert.equal(historicImport.isError, false, historicImport.text)
+
+  const newDuplicate = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: join(base, 'feat-title-historic-new'),
+    title: 'Historic Duplicate Title',
+  })
+  assert.equal(newDuplicate.isError, true, 'a new record with a historic duplicate title is still refused')
+  assert.match(newDuplicate.text, /rename/i)
+  assert.equal(await pathExists(join(base, 'feat-title-historic-new')), false)
+})
