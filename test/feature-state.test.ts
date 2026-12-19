@@ -592,7 +592,7 @@ test('feature() reads the real ticket views and derives the blocked + awaiting-h
   })
 })
 
-test('stage=ready and readiness().ready non-empty hold for the same feature', async () => {
+test('stage=ready implies readiness().ready non-empty; with no run the converse also holds', async () => {
   await withHome('feature-state-readiness', async (root) => {
     // ready: a pending ticket with no unfinished blocker.
     await writeFeature(root, 'ready-feature', [
@@ -611,10 +611,13 @@ test('stage=ready and readiness().ready non-empty hold for the same feature', as
     for (const feature of ['ready-feature', 'waiting-feature', 'done-feature']) {
       const readiness = await tasks.readiness({ agent, workspace: root, feature })
       const state = await reader.feature({ agent, workspace: root, feature })
+      // With no run in flight, stage=ready and a non-empty readiness.ready imply
+      // each other. The run-in-flight case below shows that this converse does
+      // not hold once a run is in flight.
       assert.equal(
         state.stage === 'ready',
         readiness.ready.length > 0,
-        `${feature}: stage ${state.stage} must agree with readiness.ready (${JSON.stringify(readiness.ready)})`,
+        `${feature}: without a run, stage ${state.stage} must agree with readiness.ready (${JSON.stringify(readiness.ready)})`,
       )
       assert.equal(state.counts.ready, readiness.ready.length)
     }
@@ -625,6 +628,50 @@ test('stage=ready and readiness().ready non-empty hold for the same feature', as
     assert.equal(waitingState.stage, 'stalled')
     const doneState = await reader.feature({ agent, workspace: root, feature: 'done-feature' })
     assert.equal(doneState.stage, 'unreviewed')
+  })
+})
+
+test('a run in flight with a ready pending ticket keeps readiness().ready non-empty while stage is running/waiting', async () => {
+  await withHome('feature-state-ready-run-in-flight', async (root) => {
+    const cases = [
+      { feature: 'running-feature', status: 'running', stage: 'running' },
+      { feature: 'waiting-feature', status: 'waiting-integration', stage: 'waiting' },
+    ] as const
+
+    for (const { feature, status, stage } of cases) {
+      // The run in flight does not remove the ready pending ticket from the
+      // readiness frontier; the run status simply outranks `ready` in the
+      // fixed stage order.
+      await writeFeature(root, feature, [
+        { number: '01', execution: 'pending' },
+        { number: '02', execution: 'blocked' },
+      ])
+      const store = new WorkspaceRunStore()
+      await store.run(async (state) => {
+        state.runs[workspaceRunStateKey(root, feature)] = {
+          workspace: root,
+          feature,
+          mainSessionId: 'planning-session',
+          status,
+          startedAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+          maxConcurrent: 1,
+          tasks: {},
+        }
+      })
+
+      const { agent, tasks, reader } = makeFixture(root)
+      const readiness = await tasks.readiness({ agent, workspace: root, feature })
+      const state = await reader.feature({ agent, workspace: root, feature })
+
+      assert.ok(
+        readiness.ready.length > 0,
+        `${feature}: ticket 01 is a ready pending ticket while the run is in flight`,
+      )
+      assert.equal(state.stage, stage, `${feature}: the in-flight run outranks ready in the stage order`)
+      assert.notEqual(state.stage, 'ready')
+      assert.equal(state.counts.ready, readiness.ready.length)
+    }
   })
 })
 
