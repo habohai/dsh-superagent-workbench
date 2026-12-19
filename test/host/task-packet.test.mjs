@@ -288,6 +288,44 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   )
 })
 
+test('old-template full pnpm check wording is resolved to the Host gate for the Worker', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-old-full-check')
+  const ticketText = '# 01: Old template verification\n\n**What to build:** Keep the widget change.\n\n'
+    + '**Blocked by:** None\n\n**Status:** ready-for-agent\n\n'
+    + '- [ ] The widget renders.\n- [ ] pnpm check 通过。\n'
+  const ticketPath = await writeTicket(workspace, 'demo', '01-old-template.md', ticketText)
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
+
+  const validated = await callPacket(agent, packetArgs({
+    task: 'demo/01',
+    acceptance: ['The widget renders.', 'pnpm check 通过。'],
+    repos: [{
+      repo: 'repo-a',
+      writablePaths: ['src/widget.ts'],
+      writableModules: ['widget'],
+      testEnvironment: 'mise exec -- pnpm check',
+      testEvidence: 'pnpm check passed before the change',
+    }],
+  }))
+  assert.equal(validated.isError, false, validated.text)
+  const value = validated.result.value
+  assert.deepEqual(value.packet.contract.acceptance, ['The widget renders.', 'pnpm check 通过。'],
+    'the old ticket acceptance wording is carried into the packet unchanged')
+  const rules = value.packet.delivery.report.rules
+  const override = rules.find(rule => /full-suite command/i.test(rule) && rule.includes('pnpm check'))
+  assert.ok(override, 'the delivery contract explicitly resolves old-template full-suite wording')
+  assert.match(override, /post-integration/i)
+  assert.match(override, /build\/typecheck/i)
+  assert.match(override, /not a command for you to run/i)
+  assert.match(value.markdown, /Test environment note:/)
+  assert.match(value.markdown, /post-integration verification/)
+  assert.match(value.markdown, /mise exec -- pnpm check/)
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore,
+    'resolving the old wording never edits the ticket acceptance text')
+  assert.equal((await readTask(agent, 'demo', 'demo/01')).execution, 'pending')
+})
+
 test('only confirmed human-origin context records can authorize Task Packet facts', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-facts')
   const ticketPath = await writeTicket(

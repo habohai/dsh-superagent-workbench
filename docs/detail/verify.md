@@ -13,6 +13,7 @@
 - Host 后台消费者每 Workspace 一个、一次只认领并执行一个请求：`queued -> running` 时 `attempts + 1`，执行完写 `result` 与终态。它不创建也不占用模型 Session：用内部 Workspace 解析 principal（不经主控/编排者绑定）调用同一套 Task / worktree / 集成操作。同一队列内请求严格 FIFO 串行，因此不会并发 merge。
 - 重启可接：插件加载（`queue.start()`）时把上次遗留的 `running` 请求重置为 `queued`（`attempts` 保留，下一次认领再加 1）并继续消化 `queued`；终态请求留在队列文件里。
 - 失败隔离：请求抛出异常记为 `failed`，`result.failure` 写可读的 `name` / `code` / `message` / `details`；`integrate` 返回 `blocked` 的请求记为 `blocked`。消费者写完终态继续下一条请求。`integrate` / `verify` 的 `failed` 请求会还原成原来的错误抛出；`blocked` 的 `TaskIntegrationResult` 原样返回，其票面 `## Executions`（`reference: integration:<task>`）写明可读失败原因并保留现场。`dirty-task-worktree` / `no-new-commits` 等合并前闸门仍按原语义让票停在 `review`。
+- Worker 层（单票）：Worker 只跑与本次改动相关的测试加 build/typecheck，并把实际命令与结果写进 Report 的 `verification`；不跑全量。票面 acceptance、委派 plan 或仓库 `testEnvironment` 仍写 `pnpm check` 的旧模板措辞不改变这一点：Task Packet 的 Delivery contract 明确那属于集成后 Host 验证闸门的要求，不是 Worker 要执行的命令；`testEnvironment` 只描述相关测试的环境或命令。全量命令来自插件 Config `verify`，集成后由 Host 在需求 worktree 运行。
 - 只集成执行状态为 `review`、最新 Worker Report 为 `done` 且有验证证据的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 仍存在且属于该 Task、所有变更路径仍在 Task Packet 分配范围内；任何检查失败不合并。
 - 合并前硬闸门（只读 Task 全部跳过，失败时保留任务 worktree、任务分支和现场，票停在 `review`）：

@@ -55,7 +55,12 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    the run with the scene preserved on failure, and after the next explicit
    authorization re-runs only verification without dispatching a Worker.
    Only a ticket body with `**Verify:** skip — <reason>` opts out of that
-   ticket's post-integration verification. The ticket convention is the same
+   ticket's post-integration verification. Ticket acceptance or a repository
+   `testEnvironment` that still names the old full-suite `pnpm check` is not
+   edited: `workspace-run` renders that acceptance item in the two-layer form
+   for the plan, and the Task Packet delivery contract tells the Worker to run
+   only change-relevant tests plus build/typecheck and leave the full check to
+   the Host gate. The ticket convention is the same
    one: every ticket carries a mandatory `**Docs domain:**` line over one or
    more of `runs`, `tasks`, `portfolio`, `verify`, `repos`, `client`, its
    documentation acceptance is

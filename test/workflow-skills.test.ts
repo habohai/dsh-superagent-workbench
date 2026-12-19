@@ -65,6 +65,26 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /workspace-implement-spec/)
 })
 
+test('ticket and spec guidance put the full pnpm check on the Host gate, not the Worker', () => {
+  assert.match(toTickets, /never\s+require a full-suite command such as `pnpm check`/i)
+  assert.match(toTickets, /old\s+template/i)
+  assert.match(toTickets, /post-integration verification gate/i)
+  const toSpecText = readSkillBody('assets/skills/workspace-to-spec.md')
+  assert.match(toSpecText, /two-layer verification/i)
+  assert.match(toSpecText, /full `pnpm check`/i)
+})
+
+test('run guidance renders old full-check acceptance in the two-layer form and keeps testEnvironment narrow', () => {
+  const runSkill = readSkillBody('assets/skills/workspace-run.md')
+  assert.match(runSkill, /old[- ]template/i)
+  assert.match(runSkill, /two-layer form/i)
+  assert.match(runSkill, /Never put the full-suite command in `testEnvironment`/i)
+  assert.match(runSkill, /pnpm check/)
+  const implementSpecText = readSkillBody('assets/skills/workspace-implement-spec.md')
+  assert.match(implementSpecText, /full-suite `pnpm check`/i)
+  assert.match(implementSpecText, /not\s+edited/i)
+})
+
 test('workspace-implement-spec is a thin alias of the shared workspace-run loop and authorization', () => {
   assert.match(implementSpec, /thin alias of `workspace-run`/)
   assert.match(implementSpec, /same Host\s+`superagent_run` loop/)
