@@ -22,6 +22,7 @@ const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
 const WAKE_MARKER = 'SUPERAGENT_REPAIR'
 const WAKE_ITEMS_PREFIX = 'SUPERAGENT_REPAIR_ITEMS '
+const WAKE_STATE_PREFIX = 'SUPERAGENT_REPAIR_STATE '
 
 let host
 let ctx
@@ -85,6 +86,11 @@ async function createBoundWorkspace(label) {
 function wakeItems(text) {
   const line = text.split('\n').find(row => row.startsWith(WAKE_ITEMS_PREFIX))
   return line === undefined ? undefined : JSON.parse(line.slice(WAKE_ITEMS_PREFIX.length))
+}
+
+function wakeState(text) {
+  const line = text.split('\n').find(row => row.startsWith(WAKE_STATE_PREFIX))
+  return line === undefined ? undefined : JSON.parse(line.slice(WAKE_STATE_PREFIX.length))
 }
 
 before(async () => {
@@ -181,4 +187,117 @@ test('a Task turning blocked wakes the planning Session once with that ticket', 
 
   // The ticket really is blocked on disk; the wake named the persisted state.
   assert.match(await readFile(ticketPath, 'utf8'), /\*\*Execution:\*\* blocked/u)
+})
+
+test('a wake carries the state read when the message is generated, with a comparable version', async () => {
+  const { workspace, agent } = await createBoundWorkspace('wake-fresh')
+  const feature = 'demo'
+  const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
+  await mkdir(join(workspace, '.scratch', feature, 'issues'), { recursive: true })
+  await writeFile(ticketPath, ticketBody('01', 'Build the widget'), 'utf8')
+
+  const running = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature,
+    task: '01',
+    state: 'running',
+    worker: 'wake-worker',
+  })
+  assert.equal(running.isError, false, running.text)
+
+  const before = wakes.length
+  const blocked = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature,
+    task: '01',
+    state: 'blocked',
+  })
+  assert.equal(blocked.isError, false, blocked.text)
+  // Change the ticket again inside the 250ms debounce window, before the flush
+  // reads the projection to build the message. This write fires no event at
+  // all: the only wake comes from the earlier blocked signal. The delivered
+  // message must carry the live "needs-decision" value, not the event's
+  // "blocked".
+  const blockedTicket = await readFile(ticketPath, 'utf8')
+  assert.match(blockedTicket, /\*\*Execution:\*\* blocked/u)
+  await writeFile(
+    ticketPath,
+    blockedTicket.replace('**Execution:** blocked', '**Execution:** needs-decision'),
+    'utf8',
+  )
+
+  await waitFor(() => wakes.length > before, 'the planning Session wake')
+  await new Promise(resolve => setTimeout(resolve, 700))
+  await waitIdle(agent)
+
+  const delivered = wakes.slice(before)
+  assert.equal(delivered.length, 1, 'exactly one wake for the changed state')
+  const text = delivered[0]
+  const items = wakeItems(text)
+  assert.ok(items, 'the machine-readable item line is present')
+  assert.deepEqual(items.map(item => item.task), ['demo/01'])
+  assert.deepEqual(items.map(item => item.execution), ['needs-decision'])
+  assert.deepEqual(items.map(item => item.waitsFor), ['answer'])
+  assert.match(text, /demo\/01 \(needs-decision, waiting for answer\)/u)
+
+  const state = wakeState(text)
+  assert.ok(state, 'the machine-readable state line is present')
+  const { planningWakeupStateVersion } = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'planning-wakeup.js')).href
+  )
+  assert.equal(state.version, planningWakeupStateVersion(items))
+  assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the state line names when the values were read')
+
+  // Re-reading the ticket confirms the message named the persisted, live state.
+  assert.match(await readFile(ticketPath, 'utf8'), /\*\*Execution:\*\* needs-decision/u)
+})
+
+test('the same wake inventory is not delivered twice after the state returns to it', async () => {
+  const { workspace, agent } = await createBoundWorkspace('wake-idempotent')
+  const feature = 'demo'
+  const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
+  await mkdir(join(workspace, '.scratch', feature, 'issues'), { recursive: true })
+  await writeFile(ticketPath, ticketBody('01', 'Build the widget'), 'utf8')
+
+  await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature,
+    task: '01',
+    state: 'running',
+    worker: 'wake-worker',
+  })
+  const before = wakes.length
+  const blocked = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature,
+    task: '01',
+    state: 'blocked',
+  })
+  assert.equal(blocked.isError, false, blocked.text)
+  await waitFor(() => wakes.length > before, 'the planning Session wake')
+  await new Promise(resolve => setTimeout(resolve, 700))
+  await waitIdle(agent)
+  assert.equal(wakes.length - before, 1)
+
+  // Move away and back to the exact same inventory: the second blocked signal
+  // is real, but the inventory did not change, so the same wake is not
+  // delivered again.
+  const running = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature,
+    task: '01',
+    state: 'running',
+    worker: 'wake-worker',
+  })
+  assert.equal(running.isError, false, running.text)
+  const blockedAgain = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature,
+    task: '01',
+    state: 'blocked',
+  })
+  assert.equal(blockedAgain.isError, false, blockedAgain.text)
+  await new Promise(resolve => setTimeout(resolve, 700))
+  await waitIdle(agent)
+  assert.equal(wakes.length - before, 1, 'the same unchanged wake is delivered exactly once')
 })

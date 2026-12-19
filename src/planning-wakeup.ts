@@ -25,6 +25,18 @@
  * counts. An unchanged inventory never produces a repeat wake, and an empty
  * inventory never produces a message at all.
  *
+ * Freshness and version: the event payload only names the Workspace. Every
+ * state value in the message (a ticket's `execution` / `waitsFor`, an open
+ * request's `status` / `risk`) is re-read from the live projection in the same
+ * reconcile pass that builds the message, so "event fires -> state changes ->
+ * message is delivered" carries the post-change value. The third line, the
+ * `SUPERAGENT_REPAIR_STATE ` line, carries the content version of exactly that
+ * inventory snapshot plus the time the values were read; a recipient can
+ * recompute the version from the current `need_you` inventory / open repair
+ * requests with `planningWakeupStateVersion` and tell whether the message is
+ * stale. Re-delivering the same unchanged inventory stays idempotent: the
+ * signature match suppresses a repeat wake and the version stays the same.
+ *
  * A busy planning Session (`agent.status !== 'idle'`) still receives the
  * message, but always in `mode: 'queue'`: the current turn is never interrupted
  * and the summary is not dropped.
@@ -34,7 +46,7 @@
  * deliver while it was down.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -49,6 +61,17 @@ export const PLANNING_WAKEUP_MARKER = 'SUPERAGENT_REPAIR'
 
 /** Prefix of the machine-readable item line in a planning-session wake message. */
 export const PLANNING_WAKEUP_ITEMS_PREFIX = 'SUPERAGENT_REPAIR_ITEMS '
+
+/**
+ * Prefix of the machine-readable state line in a planning-session wake message.
+ *
+ * The line carries the content version of the live inventory the message was
+ * generated from plus the time those state values were read. A recipient can
+ * re-read the current `need_you` inventory / open repair requests and compare
+ * that version with the one in the message: a different version means this
+ * message is stale.
+ */
+export const PLANNING_WAKEUP_STATE_PREFIX = 'SUPERAGENT_REPAIR_STATE '
 
 /**
  * Short debounce window for one batch of events. It is intentionally short: a
@@ -133,6 +156,18 @@ export interface PlanningWakeupDelivery {
   /** Whether the planning Session was mid-turn when the message was queued. */
   busy: boolean
   items: PlanningWakeupItem[]
+  /** Content version of `items`, the same value the delivered message carries. */
+  version: string
+  /** ISO 8601 time the live state values were read to generate the message. */
+  capturedAt: string
+}
+
+/** The machine-readable state line a wake message carries. */
+export interface PlanningWakeupState {
+  /** Content version of the live item snapshot the message carries. */
+  version: string
+  /** ISO 8601 time the state values were read from the current projection. */
+  capturedAt?: string
 }
 
 /** One workspace a scan could not deliver for, with a machine-readable reason. */
@@ -274,15 +309,63 @@ function inventorySignature(items: readonly PlanningWakeupItem[]): string {
   return items.map(itemKey).sort().join('\n')
 }
 
+function stateValueKey(item: PlanningWakeupItem): string {
+  if (item.kind === 'ticket') {
+    return JSON.stringify([
+      'ticket',
+      item.workspace,
+      item.feature,
+      item.task,
+      item.execution,
+      item.waitsFor ?? null,
+    ])
+  }
+  return JSON.stringify([
+    'request',
+    item.workspace,
+    item.feature,
+    item.task,
+    item.requestId,
+    item.requestKind,
+    item.risk,
+    item.status,
+  ])
+}
+
+/**
+ * Content version of one live wake inventory snapshot.
+ *
+ * Deterministic and order-independent: the same state values always produce
+ * the same version, and a change of any state value (a ticket `execution` /
+ * `waitsFor`, a request `status` / `risk`) produces a different one. It is the
+ * value carried on the wake message's `SUPERAGENT_REPAIR_STATE` line, so a
+ * recipient that re-reads the current `need_you` inventory and open repair
+ * requests can recompute it with this same function and tell whether the
+ * message is stale.
+ * @param items - the current wake inventory snapshot.
+ * @returns a SHA-256 hex digest of the state values.
+ */
+export function planningWakeupStateVersion(items: readonly PlanningWakeupItem[]): string {
+  const canonical = items.map(stateValueKey).sort().join('\n')
+  return createHash('sha256').update(canonical).digest('hex')
+}
+
 /**
  * Build the deterministic wake message for one Workspace inventory.
- * @param input - the workspace root and its non-empty inventory.
- * @returns the prompt text, with the marker first, the item JSON line second
- *   and a human-readable summary after it.
+ *
+ * The item JSON and the human-readable summary are built from the state values
+ * passed in (the live projection snapshot the caller just read), never from an
+ * event payload. The state line carries a comparable version of exactly those
+ * values so the recipient can tell whether the message is stale.
+ * @param input - the workspace root, its non-empty live inventory and the
+ *   optional time those state values were read.
+ * @returns the prompt text, with the marker first, the item JSON line second,
+ *   the state version line third and a human-readable summary after it.
  */
 export function buildPlanningWakeupPrompt(input: {
   workspace: string
   items: readonly PlanningWakeupItem[]
+  capturedAt?: string
 }): string {
   if (input.items.length === 0) {
     throw new Error('superagent-workbench: refusing to build an empty planning wake-up message')
@@ -291,9 +374,14 @@ export function buildPlanningWakeupPrompt(input: {
   const requests = input.items.filter((item): item is PlanningWakeupRepairItem => item.kind === 'request')
   const major = requests.filter(item => item.risk === 'major').length
   const routine = requests.length - major
+  const state: PlanningWakeupState = {
+    version: planningWakeupStateVersion(input.items),
+    ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
+  }
   const lines = [
     PLANNING_WAKEUP_MARKER,
     `${PLANNING_WAKEUP_ITEMS_PREFIX}${JSON.stringify(input.items)}`,
+    `${PLANNING_WAKEUP_STATE_PREFIX}${JSON.stringify(state)}`,
     `Planning wake-up for ${input.workspace}: ${tickets.length} need_you ticket(s) and `
       + `${requests.length} open repair request(s).`,
   ]
@@ -409,12 +497,21 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     }
     const live = deps.runtime.agent(mainSessionId)
     const busy = live !== undefined && live.status !== 'idle'
+    // The state values above were read from the projection in this reconcile
+    // pass, immediately before the message is built. The version and the
+    // capture time describe exactly that live snapshot, never the event that
+    // marked the Workspace pending.
+    const capturedAt = new Date().toISOString()
+    const version = planningWakeupStateVersion(items)
     try {
       await deps.runtime.prompt({
         requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
         sessionId: brandString<SessionPromptRequest['sessionId']>(mainSessionId),
         mode: 'queue',
-        content: [{ type: 'text', text: buildPlanningWakeupPrompt({ workspace, items }) }],
+        content: [{
+          type: 'text',
+          text: buildPlanningWakeupPrompt({ workspace, items, capturedAt }),
+        }],
       }, new AbortController().signal)
     } catch (error) {
       deps.runtime.warn(`superagent: waking the planning Session of ${workspace} failed`, error)
@@ -425,7 +522,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     // failed prompt is retried by the next event or startup scan instead of
     // being silently treated as delivered.
     snapshots.set(workspace, signature)
-    result.delivered.push({ workspace, mainSessionId, busy, items })
+    result.delivered.push({ workspace, mainSessionId, busy, items, version, capturedAt })
   }
 
   async function reconcileWorkspaces(
@@ -496,9 +593,15 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
 
   return {
     taskStateChanged(input) {
+      // Events only mark the Workspace pending. The `execution` / `task` /
+      // `feature` values the caller observed at event time are intentionally
+      // not remembered: the message re-reads every state value from the live
+      // projection when it is generated.
       markPending(input.workspace)
     },
     repairRequestRecorded(input) {
+      // Same as above: the recorded request is re-read from the ledger at
+      // message-generation time, not captured here.
       markPending(input.workspace)
     },
     flush,

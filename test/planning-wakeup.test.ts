@@ -9,9 +9,11 @@ import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controll
 import {
   PLANNING_WAKEUP_ITEMS_PREFIX,
   PLANNING_WAKEUP_MARKER,
+  PLANNING_WAKEUP_STATE_PREFIX,
   buildPlanningWakeupPrompt,
   createPlanningWakeup,
   planningWakeupScanAgent,
+  planningWakeupStateVersion,
   withPlanningWakeupScanBinding,
 } from '../src/planning-wakeup.js'
 import type {
@@ -48,6 +50,12 @@ function promptItems(request: SessionPromptRequest): PlanningWakeupItem[] {
   const line = promptText(request).split('\n').find(row => row.startsWith(PLANNING_WAKEUP_ITEMS_PREFIX))
   assert.ok(line, 'the wake carries the machine-readable item line')
   return JSON.parse(line.slice(PLANNING_WAKEUP_ITEMS_PREFIX.length)) as PlanningWakeupItem[]
+}
+
+function promptState(request: SessionPromptRequest): { version: string; capturedAt?: string } {
+  const line = promptText(request).split('\n').find(row => row.startsWith(PLANNING_WAKEUP_STATE_PREFIX))
+  assert.ok(line, 'the wake carries the machine-readable state line')
+  return JSON.parse(line.slice(PLANNING_WAKEUP_STATE_PREFIX.length)) as { version: string; capturedAt?: string }
 }
 
 function ticketRow(id: string, execution: string, extra: Partial<PlanningWakeupTaskRow> = {}): PlanningWakeupTaskRow {
@@ -329,6 +337,119 @@ test('several events inside the debounce window merge into exactly one summarise
   )
 })
 
+test('a wake reports the state read at message-generation time, not the state captured when the event fired', async () => {
+  const { wakeup, prompts, rows, requests } = harness({
+    rows: [ticketRow('demo/01', 'blocked')],
+    requests: [requestRecord()],
+    // Long enough that only the explicit flush() below delivers the batch.
+    debounceMs: 10_000,
+  })
+
+  // The events fire while the ticket is still blocked and the request is open.
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+
+  // Before the batch is flushed the ticket moves on and the request settles.
+  // The event payload ("blocked") and the earlier open request are both stale.
+  rows[0] = ticketRow('demo/01', 'needs-decision')
+  requests[0] = requestRecord({ status: 'accepted' })
+
+  const result = await wakeup.flush()
+  assert.equal(prompts.length, 1)
+  assert.equal(result.delivered.length, 1)
+
+  const items = promptItems(prompts[0]!)
+  assert.deepEqual(items, [{
+    kind: 'ticket',
+    workspace: WORKSPACE,
+    feature: 'demo',
+    task: 'demo/01',
+    execution: 'needs-decision',
+    waitsFor: 'answer',
+  }], 'the message carries the post-change value and the settled request is gone')
+  assert.match(promptText(prompts[0]!), /demo\/01 \(needs-decision, waiting for answer\)/u)
+  assert.match(promptText(prompts[0]!), /0 open repair request\(s\)/u)
+
+  // The message carries the content version of exactly this live snapshot, so
+  // it is comparable with a projection recomputed from the current state.
+  const state = promptState(prompts[0]!)
+  assert.equal(state.version, planningWakeupStateVersion(items))
+  assert.match(state.version, /^[0-9a-f]{64}$/u)
+  assert.equal(result.delivered[0]?.version, state.version)
+  assert.equal(result.delivered[0]?.capturedAt, state.capturedAt)
+  assert.equal(typeof state.capturedAt, 'string')
+  assert.ok(Number.isFinite(Date.parse(state.capturedAt!)), 'the state line says when the values were read')
+
+  // Re-delivering the same wake stays idempotent: a repeated event and an
+  // unchanged scan neither send another prompt nor change the version.
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  const repeated = await wakeup.flush()
+  assert.deepEqual(repeated.delivered, [])
+  assert.deepEqual((await wakeup.scan()).delivered, [])
+  assert.equal(prompts.length, 1, 'the same unchanged wake is never delivered twice')
+
+  // When the state moves again, the message's version no longer matches the
+  // current projection: a recipient can tell the earlier wake is stale.
+  rows[0] = ticketRow('demo/01', 'blocked')
+  const currentItems: PlanningWakeupItem[] = [{
+    kind: 'ticket',
+    workspace: WORKSPACE,
+    feature: 'demo',
+    task: 'demo/01',
+    execution: 'blocked',
+    waitsFor: 'blocked',
+  }]
+  assert.notEqual(planningWakeupStateVersion(currentItems), state.version)
+
+  // The next event again carries a stale payload (needs-decision); the new
+  // message still reports the live blocked state and a fresh version.
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'needs-decision' })
+  await wakeup.flush()
+  assert.equal(prompts.length, 2)
+  const next = promptState(prompts[1]!)
+  assert.equal(next.version, planningWakeupStateVersion(currentItems))
+  assert.notEqual(next.version, state.version)
+  assert.deepEqual(promptItems(prompts[1]!), currentItems)
+})
+
+test('the wake state version is a deterministic content fingerprint of the live state values', () => {
+  const items: PlanningWakeupItem[] = [
+    {
+      kind: 'ticket',
+      workspace: WORKSPACE,
+      feature: 'demo',
+      task: 'demo/01',
+      execution: 'blocked',
+      waitsFor: 'blocked',
+    },
+    {
+      kind: 'request',
+      workspace: WORKSPACE,
+      feature: 'demo',
+      task: 'demo/02',
+      requestId: 'request-2',
+      requestKind: 'ticket',
+      risk: 'routine',
+      status: 'open',
+    },
+  ]
+  const ticket = items[0] as Extract<PlanningWakeupItem, { kind: 'ticket' }>
+  const request = items[1] as Extract<PlanningWakeupItem, { kind: 'request' }>
+  const version = planningWakeupStateVersion(items)
+  assert.match(version, /^[0-9a-f]{64}$/u)
+  assert.equal(planningWakeupStateVersion([...items].reverse()), version, 'the version is order-independent')
+  assert.notEqual(
+    planningWakeupStateVersion([{ ...ticket, execution: 'needs-decision', waitsFor: 'answer' }, request]),
+    version,
+    'a changed ticket state value changes the version',
+  )
+  assert.notEqual(
+    planningWakeupStateVersion([ticket, { ...request, status: 'accepted' }]),
+    version,
+    'a changed request status changes the version',
+  )
+})
+
 test('an empty inventory never produces a wake even when an event fired', async () => {
   const { wakeup, prompts } = harness()
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
@@ -423,32 +544,39 @@ test('a workspace without a planning Session is skipped instead of prompting nob
 
 test('the prompt builder refuses an empty inventory and keeps the marker first', () => {
   assert.throws(() => buildPlanningWakeupPrompt({ workspace: WORKSPACE, items: [] }), /empty planning wake-up/u)
-  const text = buildPlanningWakeupPrompt({
-    workspace: WORKSPACE,
-    items: [
-      {
-        kind: 'ticket',
-        workspace: WORKSPACE,
-        feature: 'demo',
-        task: 'demo/01',
-        execution: 'blocked',
-        waitsFor: 'blocked',
-      },
-      {
-        kind: 'request',
-        workspace: WORKSPACE,
-        feature: 'demo',
-        task: 'demo/02',
-        requestId: 'request-2',
-        requestKind: 'ticket',
-        risk: 'routine',
-        status: 'open',
-      },
-    ],
-  })
+  const items: PlanningWakeupItem[] = [
+    {
+      kind: 'ticket',
+      workspace: WORKSPACE,
+      feature: 'demo',
+      task: 'demo/01',
+      execution: 'blocked',
+      waitsFor: 'blocked',
+    },
+    {
+      kind: 'request',
+      workspace: WORKSPACE,
+      feature: 'demo',
+      task: 'demo/02',
+      requestId: 'request-2',
+      requestKind: 'ticket',
+      risk: 'routine',
+      status: 'open',
+    },
+  ]
+  const text = buildPlanningWakeupPrompt({ workspace: WORKSPACE, items })
   assert.equal(text.split('\n')[0], PLANNING_WAKEUP_MARKER)
   assert.match(text, /demo\/01 \(blocked, waiting for blocked\)/u)
   assert.match(text, /1 need_you ticket\(s\) and 1 open repair request\(s\)/u)
+
+  const stateLine = text.split('\n')[2]
+  assert.ok(stateLine?.startsWith(PLANNING_WAKEUP_STATE_PREFIX), 'the state version line is the third line')
+  const state = JSON.parse(stateLine.slice(PLANNING_WAKEUP_STATE_PREFIX.length)) as {
+    version: string
+    capturedAt?: string
+  }
+  assert.equal(state.version, planningWakeupStateVersion(items))
+  assert.equal(state.capturedAt, undefined, 'no capture time is invented when the caller did not read one')
 })
 
 test('the scan binding accepts only the wake-up scan Agent for the matching main Session', async () => {
