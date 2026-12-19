@@ -3,10 +3,15 @@
  * chain: the orchestrator is created at `.scratch/<feature>/`, the Worker
  * keeps the task-root cwd, and both still resolve their Workspace through
  * the delegation root rather than through the cwd.
+ *
+ * Each Workspace lives under the OS temp root with no `.git` in any ancestor:
+ * the configured `WORKSPACE.md` project-root marker is what anchors the chain at
+ * the Workspace root so the workspace-level and feature-level instructions load.
  */
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { deferred, emitText, emitToolCall, runPlan } from './helpers/workspace-run-script.mjs'
@@ -18,6 +23,7 @@ import {
   followupUser,
   lastToolMessageText,
   nextProvider,
+  pathExists,
   registerAdapter,
   runModule,
   sameActivationRunDirector,
@@ -59,7 +65,29 @@ async function writeFeatureInstructions(workspace, feature, marker) {
   return join(workspace, '.scratch', feature)
 }
 
-test('the orchestrator starts in .scratch/<feature>/, loads both instruction levels, and still resolves the grant-root Workspace', async () => {
+/**
+ * A fresh base under the OS temp root, outside this repository and any other
+ * `.git` checkout: the default DSH project-root marker cannot anchor the
+ * instruction chain here.
+ */
+async function markerlessBase(label) {
+  return mkdtemp(join(tmpdir(), `dsh-${label}-`))
+}
+
+/** Whether `directory` or one of its ancestors contains a `.git` entry. */
+async function hasGitAmongAncestors(directory) {
+  let current = directory
+  for (;;) {
+    if (await pathExists(join(current, '.git'))) return true
+    const parent = dirname(current)
+    if (parent === current) return false
+    current = parent
+  }
+}
+
+test('the orchestrator starts in .scratch/<feature>/, loads both instruction levels, and still resolves the grant-root Workspace', async (t) => {
+  const base = await markerlessBase('orch-instructions')
+  t.after(() => rm(base, { recursive: true, force: true }))
   const provider = nextProvider('orch-instructions')
   const featureMarker = `FEATURE-INSTRUCTION-${Math.random().toString(36).slice(2)}`
   let orchestratorStep = 0
@@ -83,7 +111,8 @@ test('the orchestrator starts in .scratch/<feature>/, loads both instruction lev
       throw new Error('this test does not dispatch a Worker')
     },
   })
-  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions', ['repo-a'], provider)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions', ['repo-a'], provider, { base })
+  assert.equal(await hasGitAmongAncestors(workspace), false, 'the Workspace has no .git marker above it')
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   assert.ok(ticketPath.startsWith(join(workspace, '.scratch', 'demo')))
   const featureDir = await writeFeatureInstructions(workspace, 'demo', featureMarker)
@@ -124,12 +153,15 @@ test('the orchestrator starts in .scratch/<feature>/, loads both instruction lev
   }
 })
 
-test('the Worker cwd is unchanged at the task root and its instruction chain also loads the feature AGENTS.md', async () => {
+test('the Worker cwd is unchanged at the task root and its instruction chain also loads the feature AGENTS.md', async (t) => {
+  const base = await markerlessBase('orch-instructions-worker')
+  t.after(() => rm(base, { recursive: true, force: true }))
   const provider = nextProvider('orch-instructions-worker')
   const featureMarker = `FEATURE-INSTRUCTION-${Math.random().toString(36).slice(2)}`
   const finishGate = deferred()
   registerAdapter(provider, sameActivationRunDirector(finishGate))
-  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions-worker', ['repo-a'], provider)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions-worker', ['repo-a'], provider, { base })
+  assert.equal(await hasGitAmongAncestors(workspace), false, 'the Workspace has no .git marker above it')
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   const featureDir = await writeFeatureInstructions(workspace, 'demo', featureMarker)
 
@@ -174,7 +206,9 @@ test('the Worker cwd is unchanged at the task root and its instruction chain als
   }
 })
 
-test('delegate at the feature cwd still works when the feature has no AGENTS.md and keeps the workspace-level chain', async () => {
+test('delegate at the feature cwd still works when the feature has no AGENTS.md and keeps the workspace-level chain', async (t) => {
+  const base = await markerlessBase('orch-instructions-missing')
+  t.after(() => rm(base, { recursive: true, force: true }))
   const provider = nextProvider('orch-instructions-missing')
   let orchestratorCalls = 0
   let instructionsFromAdapter = ''
@@ -195,7 +229,8 @@ test('delegate at the feature cwd still works when the feature has no AGENTS.md 
       throw new Error('this test does not dispatch a Worker')
     },
   })
-  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions-missing', ['repo-a'], provider)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions-missing', ['repo-a'], provider, { base })
+  assert.equal(await hasGitAmongAncestors(workspace), false, 'the Workspace has no .git marker above it')
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   const featureDir = join(workspace, '.scratch', 'demo')
 
