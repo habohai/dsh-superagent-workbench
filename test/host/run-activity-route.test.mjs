@@ -1,0 +1,392 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool, snapshotDirectory } from './helpers/workspace-fixture.mjs'
+
+const TOOL = 'superagent_workspace'
+const STATE_DIR = 'dsh-superagent-workbench'
+const WEBSERVER_PATCH = `- insert:
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: 127.0.0.1
+        port: 0
+`
+
+let host
+let ctx
+let pluginModule
+const handles = []
+
+before(async () => {
+  host = await openRealHost({ extraPatch: WEBSERVER_PATCH })
+  ctx = host.ctx
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  await waitForRoute()
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+function readUrl(query, path = pluginModule.WORKSPACE_PANEL_READ_PATH) {
+  const url = new URL(`http://webserver${path}`)
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) url.searchParams.set(key, value)
+  }
+  return url.toString()
+}
+
+async function readRoute(query, options = {}) {
+  const response = await ctx.webServer.readResource(
+    new Request(readUrl(query, options.path ?? pluginModule.WORKSPACE_PANEL_READ_PATH), {
+      method: options.method ?? 'GET',
+    }),
+    ctx.connection.browserPeer,
+  )
+  const text = await response.text()
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch {
+    value = undefined
+  }
+  return { response, status: response.status, text, value }
+}
+
+async function waitForRoute() {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const result = await readRoute({ sessionId: 'route-ready-probe', action: 'overview' })
+    if (result.response.headers.get('content-type')?.includes('application/json') === true) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error('the Superagent Workbench read route was not registered')
+}
+
+function ticket(number, title, execution) {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the run activity projection.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** none
+**Reports:** none
+`
+}
+
+async function writeFeature(root, feature, tickets) {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  for (const item of tickets) {
+    await writeFile(
+      join(directory, `${item.number}-task.md`),
+      ticket(item.number, item.title, item.execution),
+      'utf8',
+    )
+  }
+}
+
+async function writeJsonState(name, value) {
+  const directory = join(host.home, 'data', STATE_DIR)
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, name), JSON.stringify(value, null, 2), 'utf8')
+}
+
+function progress(pending) {
+  return {
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    warnings: [],
+    tasks: {},
+    attempts: {},
+    launched: [],
+    closeoutRepos: [],
+    pending,
+    verificationTaskIds: [],
+    closeoutVerifiedRepos: [],
+    wokenRequestIds: [],
+  }
+}
+
+test('the activity read projects this Session\'s runs with the shared state projection, ticket rows, and the real suspension wait', async () => {
+  const base = await freshDir('run-activity-route')
+  const root = join(base, 'run-activity')
+  const agent = await newAgent('run-activity-agent', base)
+  const created = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Run Activity Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'demo', [
+    { number: '01', title: 'Ticket waiting on integration', execution: 'review' },
+    { number: '02', title: 'Ready pending ticket', execution: 'pending' },
+  ])
+  await writeFeature(root, 'reviewing', [
+    { number: '01', title: 'Every ticket done', execution: 'done' },
+  ])
+  await writeFeature(root, 'someone-else', [
+    { number: '01', title: 'Other session ticket', execution: 'pending' },
+  ])
+
+  const now = new Date().toISOString()
+  const queueStartedAt = new Date(Date.now() - 7_000).toISOString()
+  const records = {
+    // The bound main Session's delegated run: owner is the orchestrator Session.
+    [`${canonical}\u0000demo`]: {
+      workspace: canonical,
+      feature: 'demo',
+      mainSessionId: agent.id,
+      owner: 'orchestrator-activity-session',
+      grantId: 'grant-activity-1',
+      status: 'waiting-integration',
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+      updatedAt: now,
+      maxConcurrent: 1,
+      tasks: {},
+      progress: progress([
+        { requestId: 'request-integrate', purpose: 'integrate', taskId: '01' },
+        { requestId: 'request-queue-missing', purpose: 'verify', taskId: '02' },
+      ]),
+    },
+    // Waiting for the overall review: no queue request exists for this wait.
+    [`${canonical}\u0000reviewing`]: {
+      workspace: canonical,
+      feature: 'reviewing',
+      mainSessionId: agent.id,
+      owner: agent.id,
+      grantId: 'grant-activity-2',
+      status: 'waiting-review',
+      startedAt: new Date(Date.now() - 30_000).toISOString(),
+      updatedAt: now,
+      maxConcurrent: 1,
+      tasks: {},
+      progress: progress([]),
+    },
+    // Another Session's run in the same Workspace: never shown.
+    [`${canonical}\u0000someone-else`]: {
+      workspace: canonical,
+      feature: 'someone-else',
+      mainSessionId: 'someone-else-session',
+      owner: 'someone-else-session',
+      grantId: 'grant-activity-other',
+      status: 'running',
+      startedAt: now,
+      updatedAt: now,
+      maxConcurrent: 1,
+      tasks: {},
+      progress: progress([]),
+    },
+    // The same Session's feature name in another Workspace: never shown.
+    ['/elsewhere/run-activity\u0000demo']: {
+      workspace: '/elsewhere/run-activity',
+      feature: 'demo',
+      mainSessionId: agent.id,
+      owner: agent.id,
+      grantId: 'grant-activity-elsewhere',
+      status: 'running',
+      startedAt: now,
+      updatedAt: now,
+      maxConcurrent: 1,
+      tasks: {},
+      progress: progress([]),
+    },
+  }
+  await writeJsonState('runs.json', { version: 1, sessions: {}, runs: records, leases: {} })
+  await writeJsonState('integration-queue.json', {
+    version: 1,
+    workspaces: {
+      [canonical]: {
+        requests: [{
+          id: 'request-integrate',
+          kind: 'integrate',
+          workspace: canonical,
+          feature: 'demo',
+          task: '01',
+          submitter: agent.id,
+          status: 'running',
+          attempts: 1,
+          result: null,
+          createdAt: queueStartedAt,
+          updatedAt: now,
+          startedAt: queueStartedAt,
+        }],
+      },
+    },
+  })
+
+  const workspaceBefore = await snapshotDirectory(root)
+  const dataBefore = await snapshotDirectory(join(host.home, 'data', STATE_DIR))
+  const eventCountBefore = (await agent.session.readEvents()).length
+
+  const stateRoute = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(stateRoute.status, 200, stateRoute.text)
+  const projectionDemo = stateRoute.value.features.find(feature => feature.feature === 'demo')
+  const projectionReviewing = stateRoute.value.features.find(feature => feature.feature === 'reviewing')
+  assert.ok(projectionDemo)
+  assert.equal(projectionDemo.stage, 'waiting')
+  assert.equal(projectionReviewing.stage, 'unreviewed')
+
+  const route = await readRoute({ sessionId: agent.id, action: 'activity' })
+  assert.equal(route.status, 200, route.text)
+  assert.equal(route.value.workspace, canonical)
+  assert.equal(route.value.sessionId, agent.id)
+  assert.equal(route.value.runs.length, 2, 'only this Session\'s runs in the bound Workspace, one item per run')
+
+  const demo = route.value.runs.find(run => run.feature === 'demo')
+  assert.ok(demo)
+  assert.equal(demo.id, 'run:demo')
+  assert.equal(demo.orchestrator, 'orchestrator-activity-session')
+  assert.equal(demo.runStatus, 'waiting-integration')
+  assert.equal(demo.status, 'waiting', 'waiting-integration maps to waiting, never to done')
+  assert.notEqual(demo.status, 'done')
+  assert.deepEqual(demo.state, projectionDemo, 'stage, flags and counts are the shared feature-state projection unchanged')
+  assert.deepEqual(demo.waiting, {
+    reason: 'waiting-integration',
+    requests: [
+      {
+        requestId: 'request-integrate',
+        kind: 'integrate',
+        task: '01',
+        status: 'running',
+        startedAt: queueStartedAt,
+      },
+      // The queue record no longer exists: the pending entry is still the
+      // real wait object, with its own purpose and taskId and no invented time.
+      {
+        requestId: 'request-queue-missing',
+        kind: 'verify',
+        task: '02',
+      },
+    ],
+  })
+
+  assert.equal(demo.tickets.length, 2)
+  assert.deepEqual(demo.tickets, [
+    {
+      id: 'demo/01',
+      number: '01',
+      title: 'Ticket waiting on integration',
+      execution: 'review',
+      stage: 'working',
+      state: 'waiting',
+    },
+    {
+      id: 'demo/02',
+      number: '02',
+      title: 'Ready pending ticket',
+      execution: 'pending',
+      stage: 'idle',
+      state: 'inactive',
+    },
+  ])
+  assert.equal('worker' in demo.tickets[0], false, 'ticket rows never carry a Worker name')
+
+  const reviewing = route.value.runs.find(run => run.feature === 'reviewing')
+  assert.ok(reviewing)
+  assert.equal(reviewing.runStatus, 'waiting-review')
+  assert.equal(reviewing.status, 'waiting')
+  assert.deepEqual(reviewing.waiting, { reason: 'waiting-review', requests: [] })
+  assert.deepEqual(reviewing.state, projectionReviewing)
+  assert.deepEqual(reviewing.tickets, [{
+    id: 'reviewing/01',
+    number: '01',
+    title: 'Every ticket done',
+    execution: 'done',
+    stage: 'ended',
+    state: 'done',
+  }])
+
+  // A second read is stable and writes nothing: no file bytes, no Session event.
+  const again = await readRoute({ sessionId: agent.id, action: 'activity' })
+  assert.equal(again.status, 200, again.text)
+  assert.deepEqual(again.value, route.value)
+  assert.deepEqual(await snapshotDirectory(root), workspaceBefore, 'no Workspace file changed and none was added')
+  assert.deepEqual(
+    await snapshotDirectory(join(host.home, 'data', STATE_DIR)),
+    dataBefore,
+    'no run/queue/state file changed and none was added',
+  )
+  assert.equal((await agent.session.readEvents()).length, eventCountBefore, 'the activity read logs no events')
+  assert.equal(
+    (await agent.session.readEvents()).filter(event => event.type === 'command/run').length,
+    0,
+    'the activity read never logs a panel command',
+  )
+})
+
+test('the activity read keeps the read-route admission and rejects malformed queries and non-main Sessions', async () => {
+  const base = await freshDir('run-activity-validation')
+  const root = join(base, 'run-activity-validation')
+  await mkdir(root, { recursive: true })
+  const agent = await newAgent('run-activity-validation-agent', base)
+  const created = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Run Activity Validation Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  const missingSession = await readRoute({ action: 'activity' })
+  assert.equal(missingSession.status, 400)
+  assert.equal(missingSession.value.error.code, 'invalid-request')
+
+  const notLive = await readRoute({ sessionId: 'run-activity-missing-agent', action: 'activity' })
+  assert.equal(notLive.status, 404)
+  assert.equal(notLive.value.error.code, 'session-not-live')
+  assert.equal(ctx.agents.get('run-activity-missing-agent'), undefined, 'the read never creates an Agent')
+
+  const withPath = await readRoute({ sessionId: agent.id, action: 'activity', path: root })
+  assert.equal(withPath.status, 400)
+  assert.equal(withPath.value.error.code, 'invalid-request')
+  assert.match(withPath.value.error.message, /activity read accepts no path/)
+
+  const unknownField = await readRoute({ sessionId: agent.id, action: 'activity', feature: 'demo' })
+  assert.equal(unknownField.status, 400)
+  assert.match(unknownField.value.error.message, /Unsupported read query field/)
+
+  const unbound = await newAgent('run-activity-unbound-agent', base)
+  const unboundRoute = await readRoute({ sessionId: unbound.id, action: 'activity' })
+  assert.equal(unboundRoute.status, 404)
+  assert.equal(unboundRoute.value.error.code, 'workspace-not-found')
+
+  const outsider = await newAgent('run-activity-outsider-agent', canonical)
+  const outsiderRoute = await readRoute({ sessionId: outsider.id, action: 'activity' })
+  assert.equal(outsiderRoute.status, 403)
+  assert.equal(outsiderRoute.value.error.code, 'not-main-session')
+
+  // An empty activity read (a bound main Session with no run record) is a
+  // valid 200 with an empty run list, not an error.
+  const empty = await readRoute({ sessionId: agent.id, action: 'activity' })
+  assert.equal(empty.status, 200, empty.text)
+  assert.deepEqual(empty.value, { workspace: canonical, sessionId: agent.id, runs: [] })
+})

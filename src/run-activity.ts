@@ -1,0 +1,198 @@
+/**
+ * Read-only run activity projection for the Session panel section.
+ *
+ * One call answers "which runs belong to this Session and what do they look
+ * like right now?". It combines the shared `feature-state` projection with
+ * the durable run record, the serial integration queue and the Task tickets:
+ *
+ *  - the run set is the run records of the bound Workspace whose
+ *    `mainSessionId` or `owner` is this Session (never another Workspace's);
+ *  - one entry per run record, never one per Worker;
+ *  - `stage` / `flags` / `counts` are copied from the shared feature-state
+ *    reader unchanged (the same projection `superagent_status`, `state` and
+ *    the run-authority options list read);
+ *  - while a run is suspended, the wait object is the run record's own
+ *    `progress.pending` joined with the integration queue record for that
+ *    request id, so `kind`, `task` and `startedAt` are the queue's facts.
+ *
+ * Nothing here writes: every source is a read-only store or query, and no
+ * projection field is derived a second time.
+ */
+
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { WorkspaceFeatureState } from './feature-state.js'
+import type { FeatureStateReader } from './feature-state-tools.js'
+import { IntegrationQueueStore } from './integration-queue.js'
+import type { IntegrationQueueRequest, IntegrationQueueState } from './integration-queue.js'
+import {
+  runActivityStatusOf,
+  ticketActivityStatusOf,
+} from './run-activity-contract.js'
+import type {
+  RunActivityRun,
+  RunActivityTicket,
+  RunActivityWaiting,
+  RunActivityWaitingRequest,
+  WorkspaceRunActivityRead,
+} from './run-activity-contract.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import type { WorkspaceRunRecord } from './workspace-run.js'
+import type { TaskOperations } from './task-operations.js'
+
+/** Input of one run activity read. */
+export interface WorkspaceRunActivityReadInput {
+  /** Acting Session's Agent (the read-route admission already resolved it). */
+  agent: Agent
+  /** Session whose runs to project. */
+  sessionId: string
+  signal?: AbortSignal
+}
+
+/** Read-only entry point behind the panel route's `activity` action. */
+export interface WorkspaceRunActivityReader {
+  read(input: WorkspaceRunActivityReadInput): Promise<WorkspaceRunActivityRead>
+}
+
+/** Existing readers and stores the activity projection reuses. */
+export interface WorkspaceRunActivitySources {
+  /** Shared feature-state read (`createFeatureStateReader`). */
+  features: Pick<FeatureStateReader, 'read'>
+  /** Task listing (`TaskOperations.list`) for the nested ticket rows. */
+  tasks: Pick<TaskOperations, 'list'>
+  /** Run record store; defaults to the plugin-owned durable store. */
+  runs?: Pick<WorkspaceRunStore, 'read'>
+  /** Integration queue store; defaults to the plugin-owned durable store. */
+  queue?: Pick<IntegrationQueueStore, 'read'>
+}
+
+/**
+ * Create the run activity reader.
+ * @param sources - the shared read-only readers and stores.
+ * @returns the reader used by the read route's `activity` action.
+ */
+export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySources): WorkspaceRunActivityReader {
+  const runs = sources.runs ?? new WorkspaceRunStore()
+  const queue = sources.queue ?? new IntegrationQueueStore()
+
+  return {
+    async read(input) {
+      const featureState = await sources.features.read({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const workspaceState = featureState as WorkspaceFeatureState
+      const root = workspaceState.workspace
+      const [runState, queueState] = await Promise.all([runs.read(), queue.read()])
+      const projectionByFeature = new Map(workspaceState.features.map(feature => [feature.feature, feature]))
+      const queueRequests = indexQueueRequests(queueState)
+
+      const related = Object.values(runState.runs)
+        .filter(run => run.workspace === root)
+        .filter(run => run.mainSessionId === input.sessionId || run.owner === input.sessionId)
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.feature.localeCompare(right.feature))
+
+      const items: RunActivityRun[] = []
+      for (const run of related) {
+        const projection = projectionByFeature.get(run.feature)
+        const tickets = await readTickets(sources.tasks, input, run)
+        const waiting = waitingOf(run, queueRequests)
+        items.push({
+          id: `run:${run.feature}`,
+          feature: run.feature,
+          orchestrator: run.owner ?? run.mainSessionId,
+          ...(projection === undefined ? {} : { state: projection }),
+          status: runActivityStatusOf({
+            ...(projection === undefined ? {} : { stage: projection.stage, flags: projection.flags }),
+            runStatus: run.status,
+            ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
+          }),
+          runStatus: run.status,
+          ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
+          startedAt: run.startedAt,
+          updatedAt: run.updatedAt,
+          ...(run.stoppedAt === undefined ? {} : { stoppedAt: run.stoppedAt }),
+          ...(run.waitReason === undefined ? {} : { waitReason: run.waitReason }),
+          ...(run.stopMessage === undefined ? {} : { stopMessage: run.stopMessage }),
+          ...(waiting === undefined ? {} : { waiting }),
+          tickets,
+        })
+      }
+      return { workspace: root, sessionId: input.sessionId, runs: items }
+    },
+  }
+}
+
+/**
+ * Read the ticket rows of one run from the same Task list the feature-state
+ * projection reads. Tickets are display rows only: their list never changes
+ * the run count (one item per run) and their states never feed the run state.
+ * @param tasks - shared Task listing.
+ * @param input - acting Agent and read signal.
+ * @param run - the run whose feature owns the tickets.
+ * @returns the ticket rows, empty when the feature has no readable tickets.
+ */
+async function readTickets(
+  tasks: WorkspaceRunActivitySources['tasks'],
+  input: WorkspaceRunActivityReadInput,
+  run: WorkspaceRunRecord,
+): Promise<RunActivityTicket[]> {
+  try {
+    const listed = await tasks.list({
+      agent: input.agent,
+      feature: run.feature,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    return listed.tasks.map(task => ({
+      id: task.id,
+      number: task.number,
+      title: task.title,
+      execution: task.execution,
+      stage: task.stage,
+      state: ticketActivityStatusOf(task.execution),
+    }))
+  } catch (error) {
+    if (input.signal?.aborted === true) throw error
+    // A feature directory removed while its run record survives, or a ticket
+    // that no longer parses, must not hide the run row itself.
+    return []
+  }
+}
+
+/** Index every integration queue request by its id (ids are unique across a Workspace queue). */
+function indexQueueRequests(queueState: IntegrationQueueState): ReadonlyMap<string, IntegrationQueueRequest> {
+  const index = new Map<string, IntegrationQueueRequest>()
+  for (const workspace of Object.values(queueState.workspaces)) {
+    for (const request of workspace.requests ?? []) index.set(request.id, request)
+  }
+  return index
+}
+
+/**
+ * Build the real wait object of a suspended run from `run.progress.pending`
+ * joined with the queue records. No state is synthesized: for
+ * `waiting-review` there is no queue request and the requests stay empty.
+ * @param run - the run record.
+ * @param queueRequests - integration queue requests by id.
+ * @returns the wait object for a suspended run, or undefined otherwise.
+ */
+function waitingOf(
+  run: WorkspaceRunRecord,
+  queueRequests: ReadonlyMap<string, IntegrationQueueRequest>,
+): RunActivityWaiting | undefined {
+  if (run.status === 'waiting-review') {
+    return { reason: 'waiting-review', requests: [] }
+  }
+  if (run.status !== 'waiting-integration') return undefined
+  const pending = run.progress?.pending ?? []
+  const requests: RunActivityWaitingRequest[] = pending.map((entry) => {
+    const record = queueRequests.get(entry.requestId)
+    return {
+      requestId: entry.requestId,
+      kind: record?.kind ?? entry.purpose,
+      task: record?.task ?? entry.taskId,
+      ...(record?.status === undefined ? {} : { status: record.status }),
+      ...(record?.startedAt === undefined ? {} : { startedAt: record.startedAt }),
+    }
+  })
+  return { reason: 'waiting-integration', requests }
+}

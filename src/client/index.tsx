@@ -25,6 +25,8 @@ import {
   ENVIRONMENT_REPOSITORIES_ORDER,
   ENVIRONMENT_REPOSITORIES_ROW_ID,
 } from './environment-rows.js'
+import { createRunActivityRegistration } from './run-activity.js'
+import { RUN_ACTIVITY_ID, RUN_ACTIVITY_ORDER } from '../run-activity-contract.js'
 import { createBrowserWorkspaceReadTransport } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, ClientWorkspaceNavigation, Translator } from './types.js'
@@ -243,6 +245,77 @@ function registerEnvironmentRows(
 }
 
 /**
+ * Register the Session panel's run activity section and its expanded ticket
+ * body. The `sessionPanelActivities` service is an optional Client capability
+ * provided by the built-in Session panel plugin: wait for it through
+ * `ctx.inject` when the Cordis client exposes that hook, and skip silently
+ * when the host has no Session panel at all.
+ * @param ctx - client plugin context.
+ * @param transport - same-origin read transport for the `activity` action.
+ * @param stopRun - `superagent-run` command bridge reused for the stop action.
+ * @param t - locale-bound translator for this plugin's namespace.
+ * @returns disposer that removes the activity registration and the slot entry.
+ */
+function registerRunActivitySection(
+  ctx: ClientContext,
+  transport: WorkspaceReadTransport | undefined,
+  stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>,
+  t: Translator,
+): () => void {
+  const registration = createRunActivityRegistration({ transport, stopRun, t })
+  const disposers: Array<() => void> = []
+  let mounted = false
+  let disposed = false
+  const mount = (scope: ClientContext): void => {
+    if (disposed || mounted) return
+    const service = scope.sessionPanelActivities
+    if (service === undefined) return
+    mounted = true
+    try {
+      disposers.push(service.register({
+        id: RUN_ACTIVITY_ID,
+        title: () => t('activity.title'),
+        order: RUN_ACTIVITY_ORDER,
+        observe: sessionId => registration.observe(String(sessionId)),
+      }))
+    } catch (error) {
+      console.warn('[dsh-superagent-workbench] 活动分栏注册失败：', error)
+    }
+    try {
+      disposers.push(scope.slots.inject('conversation.session.panel.activity.item.content', () =>
+        scope.slots.register({
+          name: 'conversation.session.panel.activity.item.content',
+          key: RUN_ACTIVITY_ID,
+          locale: LOCALE_NAMESPACE,
+        }, registration.Content)))
+    } catch (error) {
+      console.warn('[dsh-superagent-workbench] 活动分栏展开内容槽位注册失败：', error)
+    }
+  }
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['sessionPanelActivities'], (scope) => { mount(scope) })
+    } else if (ctx.sessionPanelActivities !== undefined) {
+      mount(ctx)
+    }
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] 活动分栏服务不可用：', error)
+  }
+  return () => {
+    if (disposed) return
+    disposed = true
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The plugin is going away; a failing disposer must not mask the rest.
+      }
+    }
+    registration.dispose()
+  }
+}
+
+/**
  * Mount the client half for the plugin's lifetime.
  * @param ctx - client plugin context.
  */
@@ -293,7 +366,9 @@ export function apply(ctx: ClientContext): void {
     const disposeAutoOpen = registerAutoOpen(ctx, overview)
     const disposeCommandView = registerCommandView(ctx)
     const disposeEnvironmentRows = registerEnvironmentRows(ctx, readTransport)
+    const disposeRunActivity = registerRunActivitySection(ctx, readTransport, stopRun, t)
     return () => {
+      disposeRunActivity()
       disposeEnvironmentRows()
       disposeCommandView()
       disposeAutoOpen()

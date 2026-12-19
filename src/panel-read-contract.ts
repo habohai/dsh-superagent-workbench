@@ -11,13 +11,18 @@
  * `repositories` is the Environment rows' own read-only action: it returns
  * the Workspace repository table plus local Git state and has no command
  * fallback (it never reuses the `superagent-workspace` command protocol).
+ *
+ * `activity` is the run activity section's read-only action: it returns one
+ * entry per run related to the Session, carrying the shared `feature-state`
+ * projection plus the ticket rows and the real suspension waits. It has no
+ * command fallback either.
  */
 
 /** Prefix route the Host registers on the optional WebServer service. */
 export const WORKSPACE_PANEL_READ_PATH = '/superagent-workbench/api/read'
 
 /** Read actions the route accepts. */
-export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories'] as const
+export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories', 'activity'] as const
 
 /** One read the panel may make through the remote route. */
 export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[number]

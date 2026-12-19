@@ -1,0 +1,567 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import React, { act } from 'react'
+import { JSDOM } from 'jsdom'
+import type {
+  RunActivityRun,
+  RunActivityTicket,
+  WorkspaceRunActivityRead,
+} from '../src/run-activity-contract.js'
+
+const require = createRequire(import.meta.url)
+
+type Translate = (key: string, params?: Record<string, string | number>) => string
+
+interface SlotRegistration {
+  spec: { name: string; key?: string; id?: string; order?: number; locale?: string }
+  component: React.ComponentType<Record<string, unknown>>
+}
+
+interface ClientActivity {
+  id: string
+  title: () => string
+  order?: number
+  showOnIsland?: boolean
+  observe(sessionId: string): {
+    getSnapshot(): readonly ClientActivityItem[]
+    subscribe(listener: () => void): () => void
+  }
+}
+
+interface ClientActivityItem {
+  id: string
+  status: string
+  text: string
+  time?: number | string | null
+  action?: { kind: string }
+  details?: { title?: string | null; statusText?: string; description?: readonly string[] }
+  onStop?: () => Promise<boolean | void> | boolean | void
+}
+
+interface ClientModule {
+  name: string
+  inject: readonly string[]
+  apply(ctx: unknown): void
+  messages: { zh: Record<string, string>; en: Record<string, string> }
+}
+
+type FakeResponse = {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+interface FetchCall {
+  url: string
+  init?: RequestInit
+}
+
+interface Clock {
+  readonly Date: DateConstructor
+  readonly setInterval: (callback: () => void, ms: number) => number
+  readonly clearInterval: (id: number) => void
+  readonly now: () => number
+  readonly advance: (ms: number) => void
+  readonly pending: () => number
+}
+
+/** Deterministic clock: timers fire only when `advance` runs them. */
+function createClock(start = 1_800_000_000_000): Clock {
+  let current = start
+  let nextId = 1
+  const intervals = new Map<number, { callback: () => void; ms: number }>()
+  const RealDate = Date
+  class FakeDate extends RealDate {
+    constructor(...args: unknown[]) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if (args.length === 0) super(current)
+      else super(...(args as [string | number | Date]))
+    }
+    static override now(): number {
+      return current
+    }
+  }
+  return {
+    Date: FakeDate as unknown as DateConstructor,
+    setInterval(callback, ms) {
+      const id = nextId++
+      intervals.set(id, { callback, ms })
+      return id
+    },
+    clearInterval(id) {
+      intervals.delete(id)
+    },
+    now: () => current,
+    advance(ms) {
+      current += ms
+      for (const entry of [...intervals.values()]) entry.callback()
+    },
+    pending: () => intervals.size,
+  }
+}
+
+function iso(at: number): string {
+  return new Date(at).toISOString()
+}
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
+function loadClient(fetchImpl: FakeFetch, clock: Clock): ClientModule {
+  let factory: ((require: NodeRequire) => ClientModule) | undefined
+  let id: string | undefined
+  const window = {
+    __ModuleLoader__: {
+      load(entry: { id: string; factory: (require: NodeRequire) => ClientModule }) {
+        id = entry.id
+        factory = entry.factory
+      },
+    },
+    location: { origin: 'http://host.test' },
+  }
+  const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
+  runInNewContext(code, {
+    window,
+    console,
+    fetch: fetchImpl,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+    Date: clock.Date,
+  }, { filename: 'lib/client.js' })
+  assert.equal(id, 'dsh-superagent-workbench')
+  assert.ok(factory)
+  return factory(require)
+}
+
+function translator(dictionary: Record<string, string>): Translate {
+  return (key, params) => {
+    const template = dictionary[key] ?? key
+    if (params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name: string) => (
+      name in params ? String(params[name]) : match
+    ))
+  }
+}
+
+interface CommandCall {
+  agentId: string
+  line: string
+}
+
+interface Harness {
+  activities: ClientActivity[]
+  registrations: SlotRegistration[]
+  commandCalls: CommandCall[]
+  content: SlotRegistration
+  activity: ClientActivity
+}
+
+function createClientContext(mod: ClientModule, language: 'en' | 'zh' = 'en'): Harness {
+  const registrations: SlotRegistration[] = []
+  const activities: ClientActivity[] = []
+  const commandCalls: CommandCall[] = []
+  const t = translator(mod.messages[language])
+  const ctx: Record<string, unknown> = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: SlotRegistration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as SlotRegistration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: {
+      register() {
+        return () => {}
+      },
+    },
+    remote: {
+      commands: {
+        execute(agentId: string, line: string) {
+          commandCalls.push({ agentId, line })
+          return Promise.resolve({
+            ok: true,
+            value: {
+              commandId: 'command-1',
+              result: {
+                kind: 'success',
+                text: JSON.stringify({ stopRequested: true, message: 'Stop requested.' }),
+              },
+            },
+          })
+        },
+      },
+    },
+    locale: {
+      register() {
+        return () => {}
+      },
+      bind() {
+        return t
+      },
+    },
+    effect(callback: () => (() => void) | void) {
+      return callback()
+    },
+    inject(names: readonly string[], callback: (scope: unknown) => void) {
+      if (names.includes('sessionPanelActivities') && ctx.sessionPanelActivities !== undefined) callback(ctx)
+    },
+    sessionPanelActivities: {
+      register(activity: ClientActivity) {
+        activities.push(activity)
+        return () => {}
+      },
+    },
+  }
+  mod.apply(ctx)
+  const activity = activities.find(candidate => candidate.id === 'superagent.run')
+  assert.ok(activity, 'the run activity section is registered')
+  const content = registrations.find(
+    registration => registration.spec.name === 'conversation.session.panel.activity.item.content'
+      && registration.spec.key === 'superagent.run',
+  )
+  assert.ok(content, 'the expanded ticket body slot is registered')
+  return { activities, registrations, commandCalls, content, activity }
+}
+
+function installDom() {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  const globals = globalThis as unknown as Record<string, unknown>
+  const saved = {
+    window: globals.window,
+    document: globals.document,
+    HTMLElement: globals.HTMLElement,
+    Event: globals.Event,
+    Node: globals.Node,
+    IS_REACT_ACT_ENVIRONMENT: globals.IS_REACT_ACT_ENVIRONMENT,
+  }
+  globals.window = dom.window
+  globals.document = dom.window.document
+  globals.HTMLElement = dom.window.HTMLElement
+  globals.Event = dom.window.Event
+  globals.Node = dom.window.Node
+  globals.IS_REACT_ACT_ENVIRONMENT = true
+  return {
+    dom,
+    restore() {
+      for (const [key, value] of Object.entries(saved)) globals[key] = value
+      dom.window.close()
+    },
+  }
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+}
+
+async function renderContent(
+  harness: Harness,
+  props: Record<string, unknown>,
+  run: (container: HTMLElement) => void | Promise<void>,
+): Promise<void> {
+  const { restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = globalThis.document.createElement('div')
+  globalThis.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(harness.content.component, props))
+    })
+    await settle()
+    await run(container)
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+}
+
+function ticket(number: string, title: string, execution: string, state: RunActivityTicket['state']): RunActivityTicket {
+  return {
+    id: `demo/${number}`,
+    number,
+    title,
+    execution,
+    stage: execution === 'done' ? 'ended' : execution === 'pending' ? 'idle' : execution === 'blocked' ? 'person' : 'working',
+    state,
+  }
+}
+
+function runFixture(overrides: Partial<RunActivityRun> = {}): RunActivityRun {
+  return {
+    id: 'run:demo',
+    feature: 'demo',
+    orchestrator: 'orchestrator-session-1',
+    state: {
+      feature: 'demo',
+      hasSpec: true,
+      stage: 'running',
+      flags: [],
+      counts: { total: 3, done: 1, blocked: 0, ready: 1 },
+    },
+    status: 'running',
+    runStatus: 'running',
+    startedAt: iso(1_800_000_000_000 - 5_000),
+    updatedAt: iso(1_800_000_000_000 - 1_000),
+    tickets: [
+      ticket('01', 'Ready ticket with a deliberately very long title that must be ellipsized in the row', 'running', 'running'),
+      ticket('02', 'Blocked ticket', 'blocked', 'attention'),
+      ticket('03', 'Review ticket', 'review', 'waiting'),
+      ticket('04', 'Done ticket', 'done', 'done'),
+    ],
+    ...overrides,
+  }
+}
+
+function readFixture(runs: readonly RunActivityRun[], sessionId = 'session-1'): WorkspaceRunActivityRead {
+  return { workspace: '/workspace/demo', sessionId, runs: [...runs] }
+}
+
+function waitingRun(overrides: Partial<RunActivityRun> = {}): RunActivityRun {
+  return runFixture({
+    status: 'waiting',
+    runStatus: 'waiting-integration',
+    state: {
+      feature: 'demo',
+      hasSpec: true,
+      stage: 'waiting',
+      flags: [],
+      counts: { total: 2, done: 1, blocked: 0, ready: 0 },
+    },
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [
+        {
+          requestId: 'queue-1',
+          kind: 'integrate',
+          task: '02',
+          status: 'running',
+          startedAt: iso(1_800_000_000_000 - 7_000),
+        },
+      ],
+    },
+    tickets: [
+      ticket('01', 'Done ticket', 'done', 'done'),
+      ticket('02', 'Ticket waiting for integration', 'review', 'waiting'),
+    ],
+    ...overrides,
+  })
+}
+
+test('registers the run activity before subagents and reads lazily only while subscribed', async () => {
+  const clock = createClock()
+  const calls: FetchCall[] = []
+  const mod = loadClient(async (input, init) => {
+    calls.push({ url: input, ...(init === undefined ? {} : { init }) })
+    return jsonResponse(readFixture([runFixture()]))
+  }, clock)
+  const harness = createClientContext(mod)
+
+  assert.equal(harness.activity.id, 'superagent.run')
+  assert.equal(harness.activity.order, 190)
+  assert.equal(harness.activity.order! < 200, true, 'the section sorts before subagents (200)')
+  assert.equal(harness.activity.showOnIsland === false, false, 'the section stays on the Session island')
+  assert.equal(harness.activity.title(), 'Runs')
+
+  const snapshot = harness.activity.observe('session-1')
+  assert.equal(calls.length, 0, 'observe alone reads nothing; only a subscription starts the read')
+
+  let notifications = 0
+  const unsubscribe = snapshot.subscribe(() => { notifications += 1 })
+  await settle()
+
+  assert.equal(calls.length, 1)
+  const url = new URL(calls[0]!.url)
+  assert.equal(url.pathname, '/superagent-workbench/api/read')
+  assert.equal(url.searchParams.get('action'), 'activity')
+  assert.equal(url.searchParams.get('sessionId'), 'session-1')
+  assert.equal(calls[0]!.init?.method, 'GET')
+
+  const items = snapshot.getSnapshot()
+  assert.equal(items.length, 1, 'one item per run, regardless of how many tickets/Workers the run has')
+  assert.equal(items[0]!.id, 'run:demo')
+  assert.equal(items[0]!.status, 'running')
+  assert.match(items[0]!.text, /demo/)
+  assert.match(items[0]!.text, /Orchestrator orchestrator-session-1/)
+  assert.equal(items[0]!.action?.kind, 'expand')
+  assert.equal(typeof items[0]!.time, 'number')
+  assert.match(items[0]!.details?.description?.[0] ?? '', /1\/3 tickets done · 0 blocked · 1 ready/)
+  assert.equal(harness.commandCalls.length, 0, 'reading the section never sends a write command')
+  assert.equal(notifications, 1)
+
+  // The island counts running/attention items (the DSH island's own rule).
+  const islandCount = items.filter(item => item.status === 'running' || item.status === 'attention').length
+  assert.equal(islandCount, 1)
+
+  unsubscribe()
+  assert.equal(clock.pending(), 0, 'unsubscribe clears the refresh timer')
+  const afterUnsubscribe = calls.length
+  clock.advance(1_000)
+  clock.advance(1_000)
+  await settle()
+  assert.equal(calls.length, afterUnsubscribe, 'no read starts after unsubscribe')
+  assert.equal(notifications, 1)
+})
+
+test('waiting-integration shows the queue request kind/task/elapsed and never renders as done', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun()])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  let item = snapshot.getSnapshot()[0]!
+  assert.equal(item.status, 'waiting', 'the DSH state is waiting, not done')
+  assert.notEqual(item.status, 'done')
+  assert.equal(item.text.includes('· Done ticket'), false)
+  assert.match(item.text, /等 integrate 02 · 已运行 7s/, 'the acceptance copy names the real queue request and elapsed time')
+  assert.equal(item.time, 1_800_000_000_000 - 7_000, 'the trailing timestamp is the queue request startedAt')
+  unsubscribe()
+})
+
+test('elapsed time refreshes every second and is anchored to the queue request startedAt', async () => {
+  const clock = createClock()
+  const startedAt = iso(clock.now() - 7_000)
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{ requestId: 'queue-1', kind: 'integrate', task: '02', status: 'running', startedAt }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  let item = snapshot.getSnapshot()[0]!
+  assert.match(item.text, /等 integrate 02 · 已运行 7s/)
+  assert.equal(item.time, clock.now() - 7_000, 'the trailing timestamp is the queue request startedAt')
+
+  clock.advance(1_000)
+  assert.match(snapshot.getSnapshot()[0]!.text, /等 integrate 02 · 已运行 8s/, 'the elapsed label updates after a second')
+  await settle()
+  clock.advance(1_000)
+  assert.match(snapshot.getSnapshot()[0]!.text, /等 integrate 02 · 已运行 9s/)
+  await settle()
+
+  unsubscribe()
+})
+
+test('expands into ticket rows: number, ellipsized title, state icon, 28px height, no Worker name', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)
+  const harness = createClientContext(mod)
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+  const t = translator(mod.messages.en)
+
+  await renderContent(harness, { sessionId: 'session-1', itemId: item.id, t }, (container) => {
+    const rows = Array.from(container.querySelectorAll('[data-run-activity-ticket]'))
+    assert.equal(rows.length, 4)
+    assert.deepEqual(rows.map(row => row.getAttribute('data-run-activity-ticket')), [
+      'demo/01', 'demo/02', 'demo/03', 'demo/04',
+    ])
+    assert.deepEqual(rows.map(row => row.getAttribute('data-ticket-state')), [
+      'running', 'attention', 'waiting', 'done',
+    ])
+    assert.match(rows[0]!.textContent ?? '', /01/)
+    assert.match(rows[0]!.textContent ?? '', /Ready ticket with a deliberately very long title/)
+    for (const row of rows) {
+      assert.equal((row as HTMLElement).style.height, '28px', 'every ticket row keeps the 28px height')
+      assert.ok(row.querySelector('[data-run-activity-ticket-number]'))
+      assert.ok(row.querySelector('[data-run-activity-ticket-title]'))
+      const title = row.querySelector('[data-run-activity-ticket-title]') as HTMLElement
+      assert.equal(title.style.textOverflow, 'ellipsis')
+      assert.equal(title.style.whiteSpace, 'nowrap')
+      assert.equal(title.style.overflow, 'hidden')
+      const state = row.querySelector('[data-run-activity-ticket-state]')
+      assert.ok(state, 'each ticket row carries a state icon')
+      assert.ok(row.querySelector('[data-ticket-state-icon]'))
+      assert.ok((state!.getAttribute('aria-label') ?? '').length > 0)
+    }
+    const text = container.textContent ?? ''
+    assert.equal(/worker/i.test(text), false, 'no Worker name is rendered in the ticket rows')
+    assert.equal(text.includes('orchestrator-session-1'), false)
+  })
+  unsubscribe()
+})
+
+test('an inactive run has no built-in stop callback; a running run exposes the soft stop through superagent_run', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)
+  const harness = createClientContext(mod)
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  const item = snapshot.getSnapshot()[0]!
+  assert.equal(typeof item.onStop, 'function')
+  await item.onStop!()
+  assert.equal(harness.commandCalls.length, 1)
+  const call = harness.commandCalls[0]!
+  assert.equal(call.agentId, 'session-1')
+  assert.match(call.line, /^\/superagent-run /)
+  const request = JSON.parse(call.line.slice('/superagent-run '.length))
+  assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'soft' })
+  unsubscribe()
+})
+
+test('expanded stop control confirms twice, then sends the chosen soft or hard stop mode', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)
+  const harness = createClientContext(mod)
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  await renderContent(harness, { sessionId: 'session-1', itemId: item.id, t: translator(mod.messages.en) }, async (container) => {
+    const button = container.querySelector('[data-run-activity-stop]') as HTMLButtonElement
+    assert.ok(button, 'an active run offers a stop button in the expanded body')
+    assert.match(button.textContent ?? '', /Stop run/)
+
+    await act(async () => { button.click() })
+    assert.equal(harness.commandCalls.length, 0, 'the first press only arms the confirmation')
+    assert.equal(button.getAttribute('data-stop-state'), 'armed')
+    assert.match(button.textContent ?? '', /Press again to stop/)
+
+    await act(async () => { button.click() })
+    await settle()
+    assert.equal(harness.commandCalls.length, 1)
+    let request = JSON.parse(harness.commandCalls[0]!.line.slice('/superagent-run '.length))
+    assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'soft' })
+    assert.equal(button.getAttribute('data-stop-state'), 'requested')
+    assert.ok(container.querySelector('[data-run-activity-stop-notice]'))
+
+    const hard = container.querySelector('input[type="radio"][value="hard"]') as HTMLInputElement
+    await act(async () => { hard.click() })
+    await act(async () => { button.click() })
+    assert.equal(harness.commandCalls.length, 1, 'switching mode re-arms; the first press still does not send')
+    assert.equal(button.getAttribute('data-stop-state'), 'armed')
+    await act(async () => { button.click() })
+    await settle()
+    assert.equal(harness.commandCalls.length, 2)
+    request = JSON.parse(harness.commandCalls[1]!.line.slice('/superagent-run '.length))
+    assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'hard' })
+  })
+  unsubscribe()
+})
