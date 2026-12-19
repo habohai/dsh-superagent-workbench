@@ -210,6 +210,11 @@
 - `superagent_review`：仅当 feature 所有 Task `done` 且已集成时，做且只做一次整体 code review（该 feature 的编排者或主控自己做，或派只读辅助 subagent），按工作区约定落盘并在最后完成的 Task 中引用；findings 转新 Task 或报告给人，绝不伪装 pass。编排者可调用 `status` / `record`（findings 文本）/ `auxiliary`，但 `findingTasks` 与 `close_issues` 被拒；主控不再被要求做这个 feature 的整体 review，仍保留定义与 Context 权威，并可用 `findingTasks` 建票、在人显式授权后 `close_issues`（见「Bug 反馈」）。记录 review 时 Host 还会结算停在 `waiting-review` 的 run：`pass` → `completed`，`findings` → `needs-decision`，并把 grant 作废。
 - 收尾摘要：已完成 Task、未决问题、未修复 bug 票、可关闭外部 issue、保留的工作树/分支、人工下一步；不做 bug 数量统计，不加阻塞发布标记；最终 PR/合并与外部关单均由人决定。
 
+## 已知限制
+
+- **归档不能清理 subagent 列表**：`archiveSession` 对 subagent 只做 `installSubagentArchiveAdmission`（`dsh-subagent/src/archive-admission.ts`）登记的三件事：检查该会话下活跃的 subagent、归档时取消它们、阻止已归档祖先下的后续模型步骤；它不移除 `subagentCatalog` 条目（catalog 是父级拥有的投影，与归档集合是两套），所以归档清理不了子智能体列表。每个 subagent 是持久 session log，DSH 不会自动清理（`maxActiveSubagents` 默认 8 只限同时在线，不限累计历史）；这是已知边界，不是缺陷。列表长度靠本插件的「运行」活动分栏按 run 聚合（一条 run 一行，项数不随 Worker 数增长）和 DSH 自带的分栏折叠兜底：全部活动分栏合计超过 10 项时按被折叠项总权重从低到高折叠，每栏保留最多 4 条活跃项 + 展开 / 收起。本插件不实现归档 / 清理逻辑，也不改 `subagentCatalog`。
+- **「子智能体」栏的完成态不可改**：DSH「子智能体」栏的 activation `label` 是创建时固定的 durable creation label（`dsh-subagent/src/projection-types.ts`），结束态由 DSH 按 Session turn 是否结束推导；编排者挂起时 turn 必然已结束，所以那一栏必然显示「完成」。判断 run 的真实状态请看本插件的「运行」活动分栏（`waiting-integration` / `waiting-review` 会明确显示，挂起时绝不显示 done），不要看「子智能体」栏的完成态。
+
 ## Host 配置要求
 
 `/workspace-run` 的编排者是主控派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
