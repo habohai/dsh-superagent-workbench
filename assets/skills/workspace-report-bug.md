@@ -15,10 +15,10 @@ explicit human request may push that ticket to one Gitee, GitHub, or GitLab
 issue; ticket creation itself never calls an external tracker.
 
 The same skill also imports one existing external issue when the human asks for
-it: the Host fetches the issue read-only, the main Session judges it, and only
+it: the Host fetches the issue read-only, the planning Session judges it, and only
 an explicit human confirmation writes a local bug ticket or a wontfix record.
 
-You are the main Session bound to one Workspace. Workers never run this skill.
+You are the planning Session bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
    human explicitly invoked `/workspace-report-bug` in this Session and this
@@ -137,17 +137,16 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    missing, report exactly which credential and permission are missing and do
    not claim success.
 9. Report the written ticket path, any external issue link or wontfix record,
-   and the next step:
-   `/workspace-run` (or
-   `/workspace-implement-spec`) dispatches the fix Task through the existing
-   loop. The original done Task stays done. The human confirms the fix and
+   and the next step: ask the Portfolio Controller to delegate the fix Task
+   through the existing loop (a planning Session cannot authorize a run). The
+   original done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
    not dispatch a Worker, start a run, integrate, or close anything, and it
    never closes or changes the state of an external issue or a work item.
    After the fix, the `superagent_review` closeout lists the still-open external
    issues of locally fixed bug tickets; close them only when the human
    explicitly selects them or approves the whole closeable batch, through
-   `superagent_review` action `close_issues`. Only the main Session may call
+   `superagent_review` action `close_issues`. Only the planning Session may call
    `close_issues`; the orchestrator is refused. Without that authorization,
    nothing external changes.
 
@@ -183,7 +182,7 @@ the fix). The fix cannot reach `done` without both.
 
 - Only a human invocation creates a bug ticket. A Worker that finds a problem
   during its own Task cannot create a ticket; it records the problem in its
-  Report `unresolved` field and the main Session brings it to the human.
+  Report `unresolved` field and the planning Session brings it to the human.
 - Do not reopen, edit, or change the execution state of the original done Task.
   The fix Task references it through `Regression of`.
 - Do not write to `docs/bugs/` or keep a second bug record. The local

@@ -76,7 +76,7 @@ export interface RunActivityRun {
   /** Stable activity item id for this run (`run:<feature>`). */
   id: string
   feature: string
-  /** Orchestrator Session id, or the main Session for a legacy run record. */
+  /** Orchestrator Session id, or the planning Session for a legacy run record. */
   orchestrator: string
   /**
    * The feature-state projection exactly as the shared reader returned it.

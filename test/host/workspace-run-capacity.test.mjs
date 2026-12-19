@@ -101,6 +101,7 @@ test('obeys the DSH subagent capacity even when Config allows more Workers', asy
     },
   ])))
   registerAdapter(provider, scriptedMain({
+    ctx,
     mainRunArgs: {
       action: 'start',
       plan: ['01', '02', '03'].map(number => runPlan('demo', number)),

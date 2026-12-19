@@ -33,7 +33,7 @@ import {
 } from '../orchestrator.js'
 import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
 import { orchestratorActivationLabel } from '../subagent-labels.js'
-import { portfolioControllerScopes } from '../portfolio-controller.js'
+import { isPortfolioControllerSession } from '../portfolio-controller.js'
 import { WorkspaceRunError } from './contracts.js'
 import type {
   WorkspaceRunDelegateInput,
@@ -80,7 +80,7 @@ export function createOrchestratorOperations(
   lifecycle: RunLifecycle,
 ) {
   const { ctx, tasks, store, grants, batches, activeRuns, integration } = rt
-  const { boundRoot, orchestratorGrantRoot } = authority
+  const { boundRoot, orchestratorGrantRoot, requireControllerAuthorization } = authority
   const { runStart } = lifecycle
 
   /**
@@ -98,7 +98,7 @@ export function createOrchestratorOperations(
       workspace: record.workspace,
       feature: record.feature,
       grantId: record.grantId,
-      authorizedBy: record.mainSessionId,
+      authorizedBy: record.planningSessionId,
       name: orchestratorSessionName(record.feature, record.grantId),
       plan: record.plan ?? [],
       startedAt: record.startedAt,
@@ -114,7 +114,7 @@ export function createOrchestratorOperations(
    * and the run is persisted as `waiting-integration`, the Host sends that
    * Session a message telling it to call `superagent_run` start again under
    * the SAME grant. The message is sent through the subagent tree (from the
-   * live main Session, the tree root) so a settled, cold orchestrator Session
+   * live authorizing Session, the tree root) so a settled, cold orchestrator Session
    * is resumed as well.
    */
   async function wakeSuspendedRun(request: IntegrationQueueRequest): Promise<void> {
@@ -150,9 +150,9 @@ export function createOrchestratorOperations(
         current.updatedAt = new Date().toISOString()
       })
       ensureSuspendedOrchestratorScope(record, grant)
-      const mainAgent = ctx.agents.get(SessionId(record.mainSessionId))
+      const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
       if (mainAgent === undefined) {
-        ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing main Session is not live', record.owner)
+        ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing planning Session is not live', record.owner)
         return
       }
       await ctx.subagents.sendMessage(
@@ -187,6 +187,7 @@ export function createOrchestratorOperations(
   async function issueGrantInternal(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult> {
       input.signal?.throwIfAborted()
       const agent = input.agent
+      await requireControllerAuthorization(agent, 'issue')
       const root = await boundRoot(agent, input.signal)
       const sessionId = String(agent.id)
       const invocationSeq = await latestInvocationSeq(ctx, agent)
@@ -250,7 +251,7 @@ export function createOrchestratorOperations(
         issuedAt: grant.issuedAt,
         expiresAt: grant.expiresAt,
         status: grant.status,
-        message: `Issued run grant ${grant.id} for feature ${feature}, authorized by main Session ${sessionId}`
+        message: `Issued run grant ${grant.id} for feature ${feature}, authorized by Portfolio Controller Session ${sessionId}`
           + `${grant.orchestrator === undefined ? '' : ` for orchestrator Session ${grant.orchestrator}`}. `
           + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state. `
           + 'Pass this grantId to a start action for this Workspace feature.',
@@ -319,7 +320,7 @@ export function createOrchestratorOperations(
                 ...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
                 ...(record.stopTaskId === undefined ? {} : { stopTaskId: record.stopTaskId }),
                 ...(record.stopMessage === undefined ? {} : { stopMessage: record.stopMessage }),
-                mainSessionId: record.mainSessionId,
+                planningSessionId: record.planningSessionId,
                 maxConcurrent: record.maxConcurrent,
                 ...(record.waitReason === undefined ? {} : { waitReason: record.waitReason }),
               },
@@ -719,38 +720,28 @@ export function createOrchestratorOperations(
         'An orchestrator Session cannot delegate another orchestrator. Call superagent_run action start with its grantId instead.',
       )
     }
-    const controller = portfolioControllerScopes.has(sessionId)
-    let root: string
-    if (controller) {
-      const requested = typeof input.workspace === 'string' ? input.workspace.trim() : ''
-      if (requested === '') {
-        throw new WorkspaceRunError(
-          'invalid-request',
-          'The Portfolio Controller must name an explicit Workspace root for delegate; it is not bound to a Workspace and has no cwd to resolve from.',
-        )
-      }
-      root = await boundRoot(agent, input.signal, requested)
-    } else {
-      root = await boundRoot(agent, input.signal)
-      const invocationSeq = await latestInvocationSeq(ctx, agent)
-      if (invocationSeq === undefined) {
-        throw new WorkspaceRunError(
-          'explicit-invocation-required',
-          'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
-            + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
-        )
-      }
+    const controller = await isPortfolioControllerSession(sessionId)
+    if (!controller) {
+      await requireControllerAuthorization(agent, 'delegate')
     }
+    const requested = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+    if (requested === '') {
+      throw new WorkspaceRunError(
+        'invalid-request',
+        'The Portfolio Controller must name an explicit Workspace root for delegate; it is not bound to a Workspace and has no cwd to resolve from.',
+      )
+    }
+    const root = await boundRoot(agent, input.signal, requested)
     const feature = await resolveFeature(root, input.feature)
     const listed = await tasks.list({
       agent,
       feature,
-      ...(controller ? { workspace: root } : {}),
+      workspace: root,
       ...signalOption(input.signal),
     })
     const planEntries = resolvePlanEntries(input.plan ?? [], feature, listed.tasks)
 
-    // Depth budget: main Session (0) -> orchestrator (1) -> Worker (2).
+    // Depth budget: Portfolio Controller (0) -> orchestrator (1) -> Worker (2).
     // Refuse loudly when the Host budget is too small instead of spawning an
     // orchestrator whose every dispatch would fail later.
     const maxDepth = ctx.subagents.resolveMaxDepth()
@@ -777,19 +768,12 @@ export function createOrchestratorOperations(
     }
 
     const orchestratorId = String(SessionId(randomUUID()))
-    const issued = controller
-      ? await issueControllerGrant(agent, root, feature, orchestratorId)
-      : await issueGrantInternal({
-        agent,
-        ...(input.feature === undefined ? {} : { feature: input.feature }),
-        orchestrator: orchestratorId,
-        ...signalOption(input.signal),
-      })
+    const issued = await issueControllerGrant(agent, root, feature, orchestratorId)
     const name = orchestratorSessionName(feature, issued.grantId)
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
     // The Host delivers the orchestrator's final-answer report to the Session
     // recorded as the grant's authorizer (the Portfolio Controller for a batch
-    // run, the main Session for a direct delegate); the orchestrator prompt
+    // run, the Portfolio Controller); the orchestrator prompt
     // never names or addresses a recipient.
     orchestratorScopes.register({
       sessionId: orchestratorId,
@@ -842,7 +826,7 @@ export function createOrchestratorOperations(
         ctx.logger.warn('superagent: revoking grant after orchestrator launch failure failed: %o', revokeError)
       }
       const message = `The run orchestrator could not be launched: ${errorText(error)}. `
-        + `Run grant ${issued.grantId} was revoked; re-authorize the run with a new /workspace-run invocation.`
+        + `Run grant ${issued.grantId} was revoked; ask the Portfolio Controller to delegate the run again.`
       try {
         await recordOrchestratorFailure({
           workspace: root,
@@ -862,8 +846,8 @@ export function createOrchestratorOperations(
       })
     }
 
-    // Observe the orchestrator's terminal outcome without making the main
-    // Session wait for it. A model error, or an orchestrator that finishes
+    // Observe the orchestrator's terminal outcome without making the
+    // Portfolio Controller wait for it. A model error, or an orchestrator that finishes
     // without starting its granted run, becomes a derived need-you row.
     void activation.result.then(async (result) => {
       // The scope may be gone (the disposing Session released it before this

@@ -46,6 +46,7 @@ import {
 } from './portfolio-controller.js'
 import { workspaceRunStateKey } from './workspace-run.js'
 import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
+import { migratePlanningSessionKeys } from './planning-session-migration.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -87,6 +88,23 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       'superagent-workbench: Config run.heartbeatIntervalMs must be less than run.heartbeatTimeoutMs; '
         + `got ${effective.run.heartbeatIntervalMs}ms and ${effective.run.heartbeatTimeoutMs}ms.`,
     )
+  }
+
+  // One-off rewrite of the old planning-Session field name in the two plugin
+  // data files. Every read below uses only `planningSessionId`; this keeps the
+  // existing Workspace bindings valid without adding a compatibility branch.
+  try {
+    const migrated = await migratePlanningSessionKeys()
+    if (migrated.workspaces + migrated.runs > 0) {
+      ctx.logger.info(
+        'superagent: migrated planningSessionId on %d Workspace record(s) and %d run record(s)',
+        migrated.workspaces,
+        migrated.runs,
+      )
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: migrating the planning-Session field names failed: %o', error)
+    throw error
   }
 
   const shared = createRegisterShared(ctx, effective)

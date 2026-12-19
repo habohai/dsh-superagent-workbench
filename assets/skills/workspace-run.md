@@ -1,37 +1,44 @@
 ---
 name: workspace-run
-description: Run one feature's Superagent Task graph after the human explicitly invokes /workspace-run or /workspace-implement-spec; the Host schedules and integrates Workers.
+description: Reference for the Superagent run loop that only the Portfolio Controller may authorize; a planning Session never authorizes a run.
 disable-model-invocation: true
 user-invocable: true
 ---
 # Workspace run
 
-This is the `workspace-run` skill. It runs one feature's Task graph in the
-Workspace through the plugin's deterministic Host loop. You are the main
-Session: you prepare each Task Packet input, and the Host decides order,
-concurrency, retries, integration, and records. You never write implementation
-yourself. `workspace-implement-spec` is a thin alias for the same loop: both
-names use this same procedure, the same Host `superagent_run` state, and the
-same one-shot human authorization.
+> **Authorization boundary:** only the Portfolio Controller Session may authorize
+> a run and dispatch an orchestrator. A planning Session cannot issue a run
+> grant (`superagent_run` issue / delegate / start is refused with
+> `controller-authorization-required`) and cannot call `superagent_worker`
+> (`PLANNING_WORKER_FORBIDDEN`). Do not call `superagent_run` from a planning
+> Session; tell the human to hand the feature to the Portfolio Controller. The
+> Host loop below is the reference contract for the Portfolio Controller's
+> delegated orchestrator.
 
-1. Choose one feature. A human invocation of `/workspace-run` or its thin
-   alias `/workspace-implement-spec` authorizes one feature. Use the feature
-   named by the human. If the Workspace has exactly one
-   `.scratch/<feature>/issues` directory, that feature is the only choice;
-   with several features, ask the human which one to run and pass that exact
-   name. The run stops rather than crossing features. If the human has not
-   explicitly invoked `/workspace-run` or `/workspace-implement-spec`, stop.
+The `workspace-run` skill is the reference for one feature's Task graph in the
+Workspace through the plugin's deterministic Host loop. A planning Session
+never authorizes or runs this loop: it keeps definition authority (tickets,
+acceptance criteria, Context authority) and observation authority (read status,
+report bugs, review), and it never writes implementation itself. The Portfolio
+Controller is the only Session that authorizes a run; its delegated orchestrator
+runs the loop under the grant. `workspace-implement-spec` is a thin alias for
+the same loop: both names describe the same Host `superagent_run` state.
+
+1. The Portfolio Controller chooses exactly one feature inside its active run
+   authority or an authorized batch. A run stops rather than crossing features;
+   if the feature is ambiguous, the controller does not guess.
 2. Recover interrupted work first. If a Host restart or plugin reload left any
-   Task `running` with a Worker reference, call `superagent_recover` for this
-   feature before preparing a new plan. Recovery reads each Worker Session's
+   Task `running` with a Worker reference, the planning Session may call
+   `superagent_recover` for this feature before preparing a new plan. Recovery reads each Worker Session's
    final structured Report: a valid Report is recorded (`done` -> `review`),
    an invalid or missing one fails the Task, and the scene is preserved.
    Recovery never dispatches a Worker, merges, rolls back, cleans up, or
    changes triage Status; report every follow-up condition it returns to the
    human instead of continuing on its own.
-3. Prepare the plan. Read the feature's Task tickets with `superagent_task`
-   (`list`/`readiness`). For every pending Task that could become dispatchable,
-   build a Task Packet input from the ticket and the Workspace facts: `task`,
+3. The planning Session prepares the definition the run uses. Read the
+   feature's Task tickets with `superagent_task` (`list`/`readiness`). For every
+   pending Task that could become dispatchable, build a Task Packet input from
+   the ticket and the Workspace facts: `task`,
    `goal`, `acceptance` (non-empty), `nonGoals` (non-empty), `readOnly` when
    explicitly read-only, `repos` with writable paths/modules and test
    environment or evidence, optional confirmed `facts`, and `permissions`.
@@ -61,11 +68,12 @@ same one-shot human authorization.
    permissions, tools, repositories, read-only mode, or write boundaries; do
    not try to widen them through a repair. If the needed repair would require
    new authorization, leave `repair` out rather than inventing authority.
-4. Delegate the loop once. Call `superagent_run` with
-   `{"action": "delegate", "feature": "<feature>", "plan": [...]}` (omit
-   `feature` only when there is a single feature). The Host issues a durable run
-   grant, spawns one Run Orchestrator child Session bound to it, and returns
-   immediately with the orchestrator Session id, its name and the grant id. The
+4. The Portfolio Controller delegates the loop once through
+   `superagent_portfolio` action `delegate` (or `batch_open` for an authorized
+   batch item) with the explicit `workspace` root, `feature` and `plan`. That is
+   the only authorization path: the Host issues a durable run grant, spawns one
+   Run Orchestrator child Session bound to it, and returns immediately with the
+   orchestrator Session id, its name and the grant id. The
    orchestrator Session's cwd is `.scratch/<feature>/` (not the Workspace
    root): the DSH AGENTS.md chain then carries the feature-level
    `.scratch/<feature>/AGENTS.md` along with the Workspace-level `AGENTS.md`.
@@ -75,10 +83,11 @@ same one-shot human authorization.
    on a Chinese Host) and each Worker is labelled `Worker · <taskId>`; their
    spawn names keep the `orchestrator-` and `worker-` prefixes, so the path and
    hover origin card show the hierarchy.
-   Do not call action `start` for the orchestrator's grant yourself and do not call
-   `superagent_worker` directly, schedule, or confirm each Worker yourself. The
-   orchestrator runs the same `superagent_run` loop under the grant with the
-   Task Packet plan you delegated unchanged: the Host creates task worktrees,
+   The planning Session never calls action `start` for the orchestrator's
+   grant, never calls `superagent_worker` directly, never schedules, and never
+   confirms each Worker itself. The orchestrator runs the same `superagent_run`
+   loop under the grant with the Task Packet plan the Portfolio Controller
+   delegated unchanged: the Host creates task worktrees,
    validates Task Packets, dispatches Workers up to the configured per-run
    concurrency, the Host-wide `worker.globalMaxConcurrent` cap, and DSH
    capacity, collects Reports, integrates done Tasks, updates tickets
@@ -92,12 +101,13 @@ same one-shot human authorization.
    run is refused; different features of one Workspace can run in parallel.
    Dispatch over `worker.globalMaxConcurrent` queues with a readable wait reason
    instead of failing.
-   You have definition authority; the orchestrator has scheduling authority and
-   performs this feature's overall review, but cannot create tickets, change
+   The planning Session has definition authority; the orchestrator dispatches Workers, integrates
+   their results and performs this feature's overall review (scheduling belongs
+   to the Portfolio Controller), but cannot create tickets, change
    acceptance criteria or permissions, write Context authority, use review
    `findingTasks` to create tickets, or close external issues. Do not ask it to
    widen the plan; a changed scope, acceptance criterion, or permission boundary
-   needs a new explicit `/workspace-run` from the human.
+   needs a new grant from the Portfolio Controller.
 
    Verification has two layers. A Worker runs only the tests relevant to its
    change plus build/typecheck and writes the actual commands and results in
@@ -111,9 +121,9 @@ same one-shot human authorization.
    commits and scene are preserved without automatic rollback; the failure
    names the repository and command. Only an explicit ticket-body
    `**Verify:** skip — <reason>` skips that ticket's post-integration
-   verification (an unexplained skip still runs). After the next explicit
-   `/workspace-run`, the Host re-runs only verification for such a blocked
-   ticket: no Worker is dispatched again. Report the failure and preserved
+   verification (an unexplained skip still runs). After the next grant issued
+   by the Portfolio Controller, the Host re-runs only verification for such a
+   blocked ticket: no Worker is dispatched again. Report the failure and preserved
    scene to the human instead of rolling anything back.
 
    The done Report convention for a write Task: its `commits` field must list
@@ -171,34 +181,34 @@ same one-shot human authorization.
    row in `need_you` (no Task ticket is created automatically). A run that stops
    mid-way on a failed or blocked Task performs no review and goes straight to
    `stopped`, with the failed ticket's scene preserved in `need_you`.
-5. Stay free and report the handoff. After `delegate` returns, tell the human
-   the orchestrator Session (its name or id) and the grant id, and that the run
-   continues in that Session while this conversation stays free. The run result
-   is not returned to your turn. When you need the current state, call
+5. The Portfolio Controller stays free and reports the handoff. After
+   `delegate` returns, the controller tells the human the orchestrator Session
+   (its name or id) and the grant id, and that the run continues in that
+   Session while the conversation stays free. The run result is not returned to
+   that turn. To read the current state, call
    `superagent_task` action `need_you` (each person-stage item is there,
    including an `orchestrator-failure:<feature>` row that says to re-authorize
    or retry) or `superagent_run` action `status`. When the run has stopped,
    name the stop reason, the Task, and the preserved scene
    (worktrees/branches/reports), then wait for the human. Do not start another
-   run without a new explicit `/workspace-run` or
-   `/workspace-implement-spec` invocation. Never claim a Task is done unless
-   the Host integrated and recorded it as done.
+   run without a new grant from the Portfolio Controller. Never claim a Task is
+   done unless the Host integrated and recorded it as done.
 
-   If the human asks to stop a live run, call `superagent_run` with
-   `{"action": "stop", "feature": "<feature>"}` (soft is the default when
-   `mode` is omitted: no new Task is dispatched and running Workers finish) or
-   explicitly with `"mode": "hard"` when the human asks to cancel the running
-   Workers. A hard stop cancels their activations through ancestor authority
-   and moves the running Tickets to `blocked` with the task-branch commits and
-   scene preserved; it never records `failed`. Stopping never auto-resumes the
-   run: after it ends, wait for a new explicit invocation. The human can also
-   use the panel's stop block, which offers the same two modes (soft default).
+   If the human asks to stop a live run, use the panel's stop block (the same
+   `superagent_run` action `stop` the run owner, or an allowed ancestor on its
+   creation chain, can issue). Soft is the default when `mode` is omitted: no
+   new Task is dispatched and running Workers finish; use `"mode": "hard"` when
+   the human asks to cancel the running Workers. A hard stop cancels their
+   activations through ancestor authority and moves the running Tickets to
+   `blocked` with the task-branch commits and scene preserved; it never records
+   `failed`. Stopping never auto-resumes the run: after it ends, wait for a new
+   grant.
 6. Close out the run once the delegated run has finished. The Host hard-checks
    this feature's overall review: the orchestrator performs it (only that can
    turn a `waiting-review` run into `completed`), and a missing `pass` review
    means the run is not complete. The orchestrator calls `superagent_review`
    `status`, then `record` (verdict pass, or findings with findings text) or
-   `auxiliary` for the official read-only auxiliary reviewer. The main Session
+   `auxiliary` for the official read-only auxiliary reviewer. The planning Session
    is no longer required to perform or record that review. A `findings` verdict
    is reported as `need-human`; it is not a pass and does not create tickets.
    When you need the closeout, call `superagent_review` with
@@ -208,7 +218,7 @@ same one-shot human authorization.
    attached to locally fixed bug tickets that are closeable, preserved
    worktrees/branches, and the next actions that need a human. Do not repeat the
    bug list ticket by ticket. Closing an external issue always needs explicit
-   human authorization and only the main Session may call `close_issues` (an
+   human authorization and only the planning Session may call `close_issues` (an
    orchestrator call is refused with `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN`):
    call `superagent_review` with
    `{"action": "close_issues", "feature": "<feature>",
@@ -222,9 +232,9 @@ same one-shot human authorization.
    `{"action": "record", "feature": "<feature>", "verdict": "pass" | "findings",
    "summary": "...", "findings": [...]}` (findings text only; the orchestrator
    cannot pass `findingTasks`) or with
-   `{"action": "auxiliary", "feature": "<feature>"}`. The main Session may still
+   `{"action": "auxiliary", "feature": "<feature>"}`. The planning Session may still
    perform the review itself and then use `record` (with `findingTasks` to
-   create new Task tickets for findings, which only the main Session may do) or
+   create new Task tickets for findings, which only the planning Session may do) or
    `auxiliary`. Every ticket created from `findingTasks` carries the same
    mandatory `**Docs domain:**` line and the domain-detail documentation
    acceptance as any other ticket. Never claim a pass while findings exist,
@@ -237,8 +247,8 @@ same one-shot human authorization.
    pass, `SUPERAGENT_REPORT need-human` when a ticket waits for a person
    (other features keep running), and `SUPERAGENT_REPORT failed` when the run
    stopped or failed. The Host parses that line and delivers the report to the
-   Session that authorized the run (the Portfolio Controller for a batch run,
-   the main Session for a direct delegate); no messaging tool is needed and the
+   Session that authorized the run (always the Portfolio Controller Session);
+   no messaging tool is needed and the
    orchestrator never chooses a recipient. Those reports are notifications, not
    a new authorization. A duplicate report is harmless. If the final answer has
    no valid report line after a terminal run, the Host records an

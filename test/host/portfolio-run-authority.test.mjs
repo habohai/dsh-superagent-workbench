@@ -495,30 +495,30 @@ test('revoking the run authority only stops new starts while the running run fin
   await waitForRun(target.workspace, 'revoke-run', 'completed', 'the already-started run to complete')
 })
 
-test('the main Session run authorization path is unchanged by an active run authority', async () => {
+test('an active run authority authorizes only the controller; the planning Session stays refused', async () => {
   const target = await createBoundWorkspace('authority-main')
   await seedReadyFeature(target.workspace, 'manual')
   await grantAuthority({ kind: 'all' })
 
-  // The reusable authority belongs to the controller only: the main Session
-  // still needs its own explicit /workspace-run or /workspace-implement-spec.
+  // The reusable authority belongs to the controller only: the planning Session
+  // cannot produce a run grant at all any more.
   const refused = await callTool(ctx, target.agent, RUN_TOOL, {
     action: 'delegate',
     feature: 'manual',
     plan: [runPlan('manual', '01')],
   })
   assert.equal(refused.isError, true)
-  assert.equal(errorCode(refused), 'explicit-invocation-required')
+  assert.equal(errorCode(refused), 'controller-authorization-required')
   const { RunGrantStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
   assert.equal(
     Object.values((await new RunGrantStore().read()).grants)
       .some(grant => grant.workspace === target.workspace && grant.feature === 'manual'),
     false,
-    'the authority never issues a grant for the main Session',
+    'the authority never issues a grant for the planning Session',
   )
 
-  // After the ordinary explicit invocation the existing main-Session path
-  // issues its own grant exactly as before.
+  // Even a human /workspace-implement-spec invocation in the planning Session
+  // no longer authorizes anything: run authorization converged on the controller.
   target.agent.followup({
     id: 'workspace-implement-spec-main',
     role: 'user',
@@ -532,14 +532,19 @@ test('the main Session run authorization path is unchanged by an active run auth
       && event.data.source?.name === 'workspace-implement-spec'),
     'the real Host injected the human /workspace-implement-spec invocation',
   )
-  const delegated = await callTool(ctx, target.agent, RUN_TOOL, {
+  const again = await callTool(ctx, target.agent, RUN_TOOL, {
     action: 'delegate',
     feature: 'manual',
     plan: [runPlan('manual', '01')],
   })
-  assert.equal(delegated.isError, false, delegated.text)
-  assert.equal(delegated.result.value.authorizedBy, String(target.agent.id))
-  await waitForRun(target.workspace, 'manual', 'completed', 'the ordinary main-Session run to complete')
+  assert.equal(again.isError, true)
+  assert.equal(errorCode(again), 'controller-authorization-required')
+  assert.equal(
+    Object.values((await new RunGrantStore().read()).grants)
+      .some(grant => grant.workspace === target.workspace && grant.feature === 'manual'),
+    false,
+    'an invocation in the planning Session issues no grant either',
+  )
 })
 
 test('the run authority survives a real Host restart and is read back on the next controller call', async () => {

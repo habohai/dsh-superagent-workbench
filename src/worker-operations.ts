@@ -134,7 +134,7 @@ function failureReason(result: {
  * Create the Worker dispatch operation surface.
  * @param ctx - real Host context carrying the official subagent service.
  * @param deps - shared Task, Task Packet, and Worker policy operations.
- * @returns Worker dispatch operations for the bound main Session.
+ * @returns Worker dispatch operations for the bound planning Session.
  */
 export function createWorkerOperations(
   ctx: Context,

@@ -220,7 +220,7 @@ export async function chatUser(agent, text) {
   })
   await agent.whenIdle()
   const after = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message')
-  assert.ok(after.length > before, 'the main Session produced another assistant message')
+  assert.ok(after.length > before, 'the planning Session produced another assistant message')
 }
 
 export async function waitUntil(predicate, label, timeoutMs = 20000) {

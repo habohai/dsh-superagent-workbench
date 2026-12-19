@@ -303,7 +303,7 @@ test('sessions: orchestrators and active Workers are listed once, sorted by feat
       {
         feature: 'zeta',
         tasks: [taskView({ id: 'zeta/01', feature: 'zeta', number: '01', execution: 'running', worker: 'worker-z' })],
-        run: { owner: 'orchestrator-z', mainSessionId: 'planning-session' },
+        run: { owner: 'orchestrator-z', planningSessionId: 'planning-session' },
       },
       {
         feature: 'alpha',
@@ -315,12 +315,12 @@ test('sessions: orchestrators and active Workers are listed once, sorted by feat
             id: 'alpha/04', feature: 'alpha', number: '04', execution: 'running', worker: 'none', stage: 'working',
           }),
         ],
-        run: { owner: 'orchestrator-a', mainSessionId: 'planning-session' },
+        run: { owner: 'orchestrator-a', planningSessionId: 'planning-session' },
       },
       {
         feature: 'legacy',
         tasks: [],
-        run: { mainSessionId: 'main-session' },
+        run: { planningSessionId: 'main-session' },
       },
       { feature: 'no-run', tasks: [] },
     ],
@@ -512,7 +512,7 @@ test('the Workspace aggregate lists every feature sorted, with the Workspace ses
             title: 'demo',
             initEligible: false,
             origin: 'imported',
-            mainSessionId: 'planning-session',
+            planningSessionId: 'planning-session',
             createdAt: '2026-12-18T00:00:00.000Z',
             updatedAt: '2026-12-18T00:00:00.000Z',
           },
@@ -530,7 +530,7 @@ test('the Workspace aggregate lists every feature sorted, with the Workspace ses
           [workspaceRunStateKey(root, 'zeta')]: {
             workspace: root,
             feature: 'zeta',
-            mainSessionId: 'planning-session',
+            planningSessionId: 'planning-session',
             owner: 'orchestrator-session',
             status: 'stopped',
             startedAt: '2026-12-18T00:00:00.000Z',
@@ -651,7 +651,7 @@ test('a run in flight with a ready pending ticket keeps readiness().ready non-em
         state.runs[workspaceRunStateKey(root, feature)] = {
           workspace: root,
           feature,
-          mainSessionId: 'planning-session',
+          planningSessionId: 'planning-session',
           status,
           startedAt: '2026-12-18T00:00:00.000Z',
           updatedAt: '2026-12-18T00:00:00.000Z',
@@ -691,7 +691,7 @@ test('the projection is read-only: ticket, run, review and repair bytes stay unc
         [workspaceRunStateKey(root, 'demo')]: {
           workspace: root,
           feature: 'demo',
-          mainSessionId: 'planning-session',
+          planningSessionId: 'planning-session',
           status: 'running',
           startedAt: '2026-12-18T00:00:00.000Z',
           updatedAt: '2026-12-18T00:00:00.000Z',
@@ -748,7 +748,7 @@ test('the projection is read-only: ticket, run, review and repair bytes stay unc
           title: 'demo',
           initEligible: false,
           origin: 'imported',
-          mainSessionId: 'planning-session',
+          planningSessionId: 'planning-session',
           createdAt: '2026-12-18T00:00:00.000Z',
           updatedAt: '2026-12-18T00:00:00.000Z',
         },
@@ -845,7 +845,7 @@ test('the run reader maps waiting-review to unreviewed and reads run state via W
     const record: WorkspaceRunRecord = {
       workspace: root,
       feature: 'demo',
-      mainSessionId: 'planning-session',
+      planningSessionId: 'planning-session',
       status: 'waiting-review',
       startedAt: '2026-12-18T00:00:00.000Z',
       updatedAt: '2026-12-18T00:00:00.000Z',

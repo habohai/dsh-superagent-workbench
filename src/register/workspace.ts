@@ -91,12 +91,12 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
   const store = shared.store
   // The planning wake-up scans need_you for every Workspace, including one
   // whose planning Session is cold. Only its private scan Agents bypass the
-  // normal main-Session binding, and the wrapper re-checks the record.
+  // normal planning-Session binding, and the wrapper re-checks the record.
   const scanAwareOperations = withPlanningWakeupScanBinding(createWorkspaceOperations(ctx, store, shared.git))
   // The Portfolio Controller is a normal Session that is never bound to a
   // Workspace: its reads and delegation name the explicit Workspace root.
   const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(scanAwareOperations)
-  // A live run orchestrator is a subagent-origin Session, never a bound main
+  // A live run orchestrator is a subagent-origin Session, never a bound planning
   // Session; its Workspace check resolves through the grant root registered
   // at delegation time. Every other Agent keeps the normal main binding.
   const workspaceOperations = withOrchestratorWorkspaceBinding(controllerAwareOperations)

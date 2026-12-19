@@ -73,7 +73,7 @@ function settleDeps(
         return {
           workspace: {
             root: WORKSPACE,
-            mainSessionId: PLANNING_SESSION,
+            planningSessionId: PLANNING_SESSION,
           },
         }
       },

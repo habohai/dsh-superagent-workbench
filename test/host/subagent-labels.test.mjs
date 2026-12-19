@@ -7,11 +7,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import { deferred, runPlan } from './helpers/workspace-run-script.mjs'
 import {
   RUN_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   followupUser,
   nextProvider,
   registerAdapter,
@@ -26,11 +28,13 @@ test('after a run the subagent catalog distinguishes Orchestrator and Worker lab
   const finishGate = deferred()
   registerAdapter(provider, sameActivationRunDirector(finishGate))
   const { workspace, agent } = await createBoundWorkspaceWithRepos('subagent-labels', ['repo-a'], provider)
+  await writeTestSpec(workspace, 'demo')
   await writeTicket(workspace, 'demo', '01-build-widget.md')
-  await followupUser(agent, '/workspace-run')
+  const controller = await ensureTestController(ctx, host, provider)
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan: [runPlan('demo', '01')],
   })
@@ -46,11 +50,11 @@ test('after a run the subagent catalog distinguishes Orchestrator and Worker lab
   try {
     // The same recursive catalog the Host's subagent column reads: labels are
     // flat rows, paths come from the spawn names along the parent chain.
-    const entries = await ctx.subagents.listDescendants(agent.id)
+    const entries = await ctx.subagents.listDescendants(controller.id)
     const rows = entries.filter(entry => entry.kind === 'child')
 
     const orchestrator = rows.find(row => row.id === value.orchestrator)
-    assert.ok(orchestrator, 'the main Session catalog lists the orchestrator')
+    assert.ok(orchestrator, 'the controller Session catalog lists the orchestrator')
     assert.equal(orchestrator.label, 'Orchestrator · demo')
     assert.match(value.orchestratorName, /^orchestrator-demo-[a-z0-9]{8}$/u)
     assert.equal(orchestrator.name, value.orchestratorName)

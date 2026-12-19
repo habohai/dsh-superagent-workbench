@@ -4,7 +4,7 @@
  * Range 1-3 execution (tickets 06-08) must append one initialization record
  * through this helper so every writer uses the fixed `workspace-init` author
  * and statement convention that the initialization state reconciliation reads.
- * The write goes through the T03 ContextOperations surface, so main-Session
+ * The write goes through the T03 ContextOperations surface, so planning-Session
  * authority, validation, serialization, atomic writes, and supersession rules
  * stay in one place.
  */
@@ -18,7 +18,7 @@ import type { InitRange } from './init-contract.js'
 
 /** Input for appending one completed initialization context record. */
 export interface InitializationRecordInput {
-  /** Bound main Session that performed/authorized the initialization. */
+  /** Bound planning Session that performed/authorized the initialization. */
   agent: Agent
   /** Stable record id, unused in the ledger. */
   id: string

@@ -476,7 +476,7 @@ test('the panel-selected range 1 path reaches the same fixed interview flow', as
     promptTexts(agent).some(text => (
       text.includes('Selected initialization range: 1') && text.includes('workspace-init')
     )),
-    'the panel path sends the fixed initialization prompt to the main Session',
+    'the panel path sends the fixed initialization prompt to the planning Session',
   )
 
   const questions = []

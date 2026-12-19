@@ -13,21 +13,21 @@
 | 新需求从零搭工作区、补 AGENTS/PRD/design | 固定四类初始化范围，面板/工具/skill 共用同一 Host 操作 |
 | 决定散落在聊天里，交接时丢上下文 | `docs/notes/context.md` 耐久账本 + ≤500 token 的 context brief |
 | 需求拆成任务后缺执行状态和调度依据 | Task 票执行状态、`Blocked by` 就绪 frontier、并发上限 |
-| 大需求一次性做完风险高 | 每个 Task 一个临时 Worker，独立任务工作树，结构化 Report 后主控验收 |
-| 执行过程需要人盯 | 显式 `/workspace-run` 后确定性循环；只在失败/需决策/需授权时停下 |
+| 大需求一次性做完风险高 | 每个 Task 一个临时 Worker，独立任务工作树，结构化 Report 后由编排者验收并集成 |
+| 执行过程需要人盯 | 总控授权后确定性循环；只在失败/需决策/需授权时停下 |
 | 结束后没人做整体把关 | 所有 Task 完成后只做一次整体 review；Host 硬检查：没有当前 pass review 时 run 不算完成并主动催编排者，findings 转 needs-decision 进 need_you，中途失败不做 review；收尾摘要交给人 |
 
 ## 核心模型
 
 - **Workspace**：需求目录，持有仓库 Worktree、`AGENTS.md`、`WORKSPACE.md`、`docs/`、`.scratch/<feature>/` 和上下文记录。
-- **主控**：绑定 Workspace 的主会话。负责初始化、任务拆分、资源分配、Task Packet、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做，并由 Host 硬检查（见 [运行编排](detail/runs.md) 的「整体 review 与收尾」）。
+- **规划会话**：绑定 Workspace 的会话。负责初始化、任务拆分、验收标准和 Context 权威，并可读状态、报 bug、评审；它不产生 run 授权、不派 Worker、不做集成。run 授权只来自总控 Session，执行由编排者负责，该 feature 的整体 review 由 Host 硬检查（见 [运行编排](detail/runs.md) 的「整体 review 与收尾」）。
 - **Worker**：一次临时 subagent 执行。只拿 Task Packet 和分配的上下文，返回结构化 Report，没有长期身份或语义记忆。
 - **subagent label 与层级**：DSH 自带「子智能体」分栏不改。编排者的 `startActivation` label 是 `编排者 · <feature>` / `Orchestrator · <feature>`（跟随 Host 语言），Worker 是 `Worker · <taskId>`；spawn `name` 分别以 `orchestrator-` / `worker-` 开头，使 `path` 与悬停「来自：…」显示层级。
-- **仓库接入**：绑定 Workspace 的主会话可在面板的批量表单或 `superagent_workspace` 的 `add-repositories` action 一次提交多行（类型 `dev` / `contract` / `reference`、URL 或本地路径、分支、slot）；Host 把每个来源 `git clone` 到 Workspace 根目录下的 `<slot>` 并追加 `WORKSPACE.md` 仓库表，`真实仓库` 记来源、`分支` 记检出分支、`目录` 等于 slot。slot 省略取仓库名（重名追加 `-2`），分支省略用来源默认分支。任一行拉取失败整体回滚：不写表，本次已克隆的目录全部删除；成功后才原子写表。凭据沿用本机 git，插件不存 token。详见 [仓库与主干](detail/repos.md)。
+- **仓库接入**：绑定 Workspace 的规划会话可在面板的批量表单或 `superagent_workspace` 的 `add-repositories` action 一次提交多行（类型 `dev` / `contract` / `reference`、URL 或本地路径、分支、slot）；Host 把每个来源 `git clone` 到 Workspace 根目录下的 `<slot>` 并追加 `WORKSPACE.md` 仓库表，`真实仓库` 记来源、`分支` 记检出分支、`目录` 等于 slot。slot 省略取仓库名（重名追加 `-2`），分支省略用来源默认分支。任一行拉取失败整体回滚：不写表，本次已克隆的目录全部删除；成功后才原子写表。凭据沿用本机 git，插件不存 token。详见 [仓库与主干](detail/repos.md)。
 - **环境仓库行**：DSH 会话面板的「环境」分栏由本插件注册 `conversation.session.panel.environment.row` 三组行：开发仓库（各自分支与干净/脏）、契约仓库（`WORKSPACE.md` 仓库表记录的契约 tag 与其 commit）、参考仓库（只列名字）；仓库表 v2 以 `<!-- workbench-repo-table: v2 -->` 标记并新增 `类型` / `契约 tag` 列，类型列缺失或空单元格按 `dev`，非法类型值报清晰错误，旧四列无标记表按 `dev` 兼容读（无需迁移）；扩展表缺标记 / 标记不符时仍可读但写入会警告并停止，不静默丢列；无仓库表 / 未知 Workspace 返回空且不渲染行；不修改 forge 的检出 / 本地变更 / 连接行。契约 tag 只显示最新 tag 与对应 commit，不 fetch，也不比较是否落后主干；详见 [客户端与面板](detail/client.md)。
 - **契约 tag 校验 + need_you**：仓库表 `type: contract` 的每个行各自记一个 `契约 tag`，一个需求的 Task Packet 可引用其中若干（被引用资源带 `contractTag`，markdown 写 `Contract tag: <tag>`，`contracts.md` 列出）；`superagent_contract_tag`（`list` / `set` / `tag`）：`list` 只读列出契约仓已记录的 tag、是否存在及其已有本地 tag 列表（不 fetch）；`set` 把人工填写或从列表选出的 tag 写进该行的 `契约 tag` 单元格（写前校验该本地 tag 存在，缺失则拒绝且不改表；守卫拒绝被外部改过的表；`set` 不创建 tag）；`tag` 在人工审核并合并契约 PR 后按 06 主干判定（remote HEAD 记录 + `main` / `master` 保留字）校验该行 `分支` 的合并结果已进入主干（默认先 `git fetch` 刷新 remote-tracking ref），在主干提交上创建人给名（或从已有 tag 选名）的 annotated tag 并把 tag 写进该行 `契约 tag`——只新增 tag 引用，不合并主干、不 push 分支、不改主干提交内容、绝不移动已有 tag；未合并 / 非主干 / 名字非法 / 已指向别处均以可读错误拒绝且不建 tag。`superagent_task_packet` 校验与 `superagent_run` 的 `start` 预检（在取租约 / 写 run record 前）以 `refs/tags/<tag>^{commit}` 校验引用的契约 tag；缺失或不存在时以 `contract-tag-missing` 拒绝（不启动 run、不写无效的 Task Packet 引用、不派发 Worker），并派生 `contract-tag-missing:<feature>` 的 need_you 行（`stage: person`、`waitsFor: blocked`、`execution: failed`），逐条写明哪个契约仓缺哪个 tag；补齐或换成存在 tag 后同一张 grant 可再 `start`，成功 start 清除该行。详见 [仓库与主干](detail/repos.md)。
 - **运行活动分栏**：DSH 会话面板的 `superagent.run` 活动（`ctx.sessionPanelActivities.register`，order 190，位于「子智能体」200 之前，挂在会话岛上并显示运行中 run 数）按 run 聚合：一条 run 一行（feature、编排者、DSH 七态、相对时间），展开是该 run 的票（票号 + 过长省略的标题 + 状态图标，28px 行高，不显示 Worker 名）。状态映射和票计数只消费共享 feature-state 投影（`stage` / `flags` / `counts`，同一份也供 `superagent_status`、`action=state` 与选项列表使用），不另数票；`waiting-integration` 显示 `progress.pending` 对上的队列请求 kind、task 与自 `startedAt` 起的「已运行 Ns」（每秒刷新），`waiting-review` 显示等整体验收，挂起时绝不显示为 done；run 失败停住是 `failed`，人停是 `canceled`。`observe` 只在被订阅时经只读 `activity` action 读取、取消订阅即停止、不写状态；只列本会话在绑定 Workspace 的 run。停止复用 `superagent-run` 的 stop（软停 / 硬停，二次确认）。详见 [客户端与面板](detail/client.md)。
-- **人**：决定最终 PR 与合并；显式触发 `/workspace-run`；需要接管 Workspace 或改变授权时由人操作。
+- **人**：决定最终 PR 与合并；授予或撤销总控 run 权限、授权批次；需要接管 Workspace 或改变授权时由人操作。
 
 ## 设计原则
 
@@ -52,28 +52,28 @@
 | --- | --- |
 | `superagent_workspace` | 列出、检查、创建、导入、进入、释放 Workspace；`add-repositories` 批量接入仓库（类型 / URL 或本地路径 / 分支 / slot，整体回滚） |
 | `superagent_init` | 初始化状态查询、范围选择后的执行（`execute`）、范围 3 侦察（`recon`） |
-| `superagent_context` | 主会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
+| `superagent_context` | 规划会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
 | `superagent_context_brief` | 只读，按需获取同一规则生成的 context brief（Worker 禁用） |
 | `superagent_task` | 读取 Task、就绪 frontier、待你处理（`need_you`，只读返回全部 person 阶段票）、列相近 bug 票并建本地 bug 票、改执行状态、追加 Report（可带结构化 `needs`）、预览/导入外部 issue（`import_issue_preview` / `import_issue_apply`）、推送 bug 票到外部 issue（`push_issue`）、集成（`integrate`） |
 | `superagent_task_packet` | 校验并生成五块 Task Packet（不启动 Worker） |
-| `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report |
-| `superagent_run` | 启动、委派（`delegate`）、签发 grant（`issue`）、停止（`stop`，柔和/硬）或查询一次确定性的 `/workspace-run` 循环 |
+| `superagent_worker` | 按 Task Packet 启动临时 Worker，接收并回写 Report；仅绑定 grant 的编排者可调用 |
+| `superagent_run` | 启动、委派（`delegate`）、签发 grant（`issue`）、停止（`stop`，柔和/硬）或查询一次确定性的 `/workspace-run` 循环；main 路径（issue / delegate / 非编排者 start）只接受总控 Session |
 | `superagent_portfolio` | 仅常驻总控会话可用的跨 Workspace 调度：`workspaces`、`need_you`、`status`、`authority_status`（读持久 run 权限）、`delegate`（带显式 `workspace` root 与 `(workspace, feature)`；依据为 run 权限 ∪ 批次授权），以及批次 `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance` |
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
 | `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
 | `superagent_repository` | 移除一个仓库 worktree：开发仓 / 契约仓 / 参考仓同一套护栏——有 running / review 的 Task 引用它，或 worktree 有未提交改动，就拒绝并保留现场；允许时删除 worktree 并只移除 `WORKSPACE.md` 对应表行；与面板 `superagent-workspace` 的 `remove-repository` action 共用同一 Host 操作 |
 | `superagent_git` | 主干边界内的 push / PR / merge：`status` 只读返回各仓库槽位的主干（remote HEAD 记录 + `main`/`master` 保留字）与已分配分支；`push` push 已分配分支；`create_pr` 创建 PR（目标可为任意分支，包括 `main`）；`merge` 把中间分支合进自己的 feat 分支。任何推进主干的动作都以 `trunk-advance-forbidden` 拒绝 |
-| `superagent_contract_tag` | 契约仓 tag：`list` 只读列出类型 `contract` 的仓库、已记录 tag 与已有本地 tag 列表（不 fetch）；`set` 把人工填写或从列表选出的 tag 写进 `WORKSPACE.md` 的 `契约 tag` 单元格，写前校验该 tag 在契约仓本地存在，缺失则拒绝且不改表；`tag` 在人工合并契约 PR 后按 06 主干边界校验合并结果，在主干提交上创建人给名或从已有 tag 选名的 tag 并记录进仓库表——只新建 tag 引用，不合并主干、不 push 分支、不改主干提交、不移动已有 tag；仅绑定 Workspace 的主会话可调用 |
+| `superagent_contract_tag` | 契约仓 tag：`list` 只读列出类型 `contract` 的仓库、已记录 tag 与已有本地 tag 列表（不 fetch）；`set` 把人工填写或从列表选出的 tag 写进 `WORKSPACE.md` 的 `契约 tag` 单元格，写前校验该 tag 在契约仓本地存在，缺失则拒绝且不改表；`tag` 在人工合并契约 PR 后按 06 主干边界校验合并结果，在主干提交上创建人给名或从已有 tag 选名的 tag 并记录进仓库表——只新建 tag 引用，不合并主干、不 push 分支、不改主干提交、不移动已有 tag；仅绑定 Workspace 的规划会话可调用 |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
 | `workspace-grill-with-docs` skill | spec 前的可选需求 Grill；仅人可调用 |
-| `workspace-run` skill | 编排循环；仅人可调用 |
-| `workspace-implement-spec` skill | `workspace-run` 的薄别名，共用同一 `superagent_run` 循环与授权；仅人可调用 |
+| `workspace-run` skill | 编排循环参考；仅人可调用，run 授权只来自总控 |
+| `workspace-implement-spec` skill | `workspace-run` 的薄别名，共用同一 `superagent_run` 循环、状态、租约与 review；仅人可调用，run 授权只来自总控 |
 | `workspace-to-spec` skill | 从现有对话/文档/grill 结论整理一个 feature 的 spec；仅人可调用 |
 | `workspace-to-tickets` skill | 先给方案再写本地 `.scratch` Task 票；仅人可调用 |
 | `workspace-report-bug` skill | 把人类报告的 bug 写成带 `Kind: bug` / `Regression of` 的本地 fix Task 票；人显式要求时用 `import_issue_preview` / `import_issue_apply` 只读预览并在人确认后导入外部 issue 或记录 wontfix，或用 `push_issue` 推送并回写 `External`；仅人可调用 |
 | `workspace-batch` skill | 总控会话里的人工批次命令：授权一批 `(workspace, feature)`（或 `all ready`）、开工、查看、推进、撤销；Host 写 `batches.json`；仅人可调用 |
 
-所有工具带 `superagent_` 前缀，主会话可用；唯一的总控会话只拿到 `superagent_portfolio` 与只读工具（`read`/`glob`/`grep`），不绑定 Workspace；绑定 grant 的编排者子 Agent 会话只拿到白名单工具（`superagent_run`/`superagent_task`/`superagent_task_packet`/`superagent_worker`/`superagent_review` 与只读），可做调度动作和该 feature 整体 review 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary`，其余定义权动作被显式拒绝；它没有发消息工具，终态上报写在 final answer。Worker 被显式拒绝或从工具列表中移除。
+所有工具带 `superagent_` 前缀。规划会话可用的插件工具保留定义与观察权：建票、改验收标准、写 Context 权威、读状态、报 bug 与评审；`superagent_run` 的 issue / delegate / 非编排者 start 被拒为 `controller-authorization-required`，`superagent_worker` 被拒为 `PLANNING_WORKER_FORBIDDEN`。唯一的总控会话只拿到 `superagent_portfolio` 与只读工具（`read`/`glob`/`grep`），不绑定 Workspace；绑定 grant 的编排者子 Agent 会话只拿到白名单工具（`superagent_run`/`superagent_task`/`superagent_task_packet`/`superagent_worker`/`superagent_review` 与只读），可派 Worker、集成并做该 feature 整体 review 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary`（调度属于总控），其余定义权动作被显式拒绝；它没有发消息工具，终态上报写在 final answer。Worker 被显式拒绝或从工具列表中移除。
 
 ## 数据与状态
 
@@ -83,8 +83,8 @@
 
 ## 权限与安全边界
 
-- 主会话绑定是所有权变更：进入已绑定 Workspace 需要人类在面板显式接管，Agent 工具只能返回 `user-action-required`。
-- Worker 继承主控的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
+- 规划会话绑定是所有权变更：进入已绑定 Workspace 需要人类在面板显式接管，Agent 工具只能返回 `user-action-required`。
+- Worker 继承规划会话的 DSH 权限/审批策略，不能提权；插件不宣称在 `danger-full-access` 下存在 OS 级隔离。
 - Worker 工具/skill 由 Task Packet 限制；`structured_output` 必须保留；Worker 不能写票或 Context。
 - 编排者权限是角色白名单（run/task/task_packet/worker/review + 只读；不含发消息工具）：可用 `superagent_review` 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary` 做该 feature 的整体 review；不能建票、改验收、写 Context 权威、关闭外部 issue 或改权限边界；越权调用有稳定错误码；编排者的 Workspace 校验走 grant 的根路径而不是它自己的绑定。
 - 总控权限是更窄的角色白名单（`superagent_portfolio` + 只读）：可跨 Workspace 读 `need_you` / run 状态，读持久 run 权限（`authority_status`），并以显式 `workspace` root 为 `(workspace, feature)` delegate。开工依据是**持久 run 权限范围 ∪ 已授权批次仍 `pending` 的条目**：范围内无需批次，范围外仍须批次，两者都不命中以 `batch-item-not-authorized` 拒绝；run 权限不过期、可撤销，撤销只挡新开工、在跑的 run 继续。它不能授予 / 扩大 / 撤销 run 权限，不能建票、改验收/权限边界、写 Context 权威，越权调用返回 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED` / `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`；它不绑定任何 Workspace，显式 root 查插件自己的 Workspace 记录，不读 cwd。
@@ -120,13 +120,13 @@ verify:
 
 ## 已知限制
 
-- 重派与集成都经集成队列异步进行：没有 in-flight Worker 时 run 挂起为 `waiting-integration`，由 Host 唤醒编排者 Session 继续；主控直连 `start` 的路径在挂起处等待结果（不唤醒另一个会话）。并发上限、重复与重试次数仍被约束。
+- 重派与集成都经集成队列异步进行：没有 in-flight Worker 时 run 挂起为 `waiting-integration`，由 Host 唤醒编排者 Session 继续；规划会话没有直连 `start` 的路径，所有 start 都来自绑定 grant 的编排者。并发上限、重复与重试次数仍被约束。
 - DSH subagent 容量在启动时采样一次，之后由 Host 准入控制。
 - Task Packet 在 run 与 Worker 派发两处各校验一次。
-- 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由主控或编排者自己 review。
+- 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由规划会话或编排者自己 review。
 - 预 PR 的 review 文件不自动迁移到 PR 目录，由人在建 PR 后迁移。
 - 活动租约的持有者活跃判定用本 Host 的 `ctx.agents` 注册表；跨进程同时运行两个 Host 不在本插件的并发模型内（持久租约与心跳会记录 stale 原因，但不提供跨进程的分布式锁）。
-- 集成本身只做本地 merge；push / PR / 合并到自己的 feat 分支是主控显式调用的独立 `superagent_git` 能力，主干推进一律被拒，主干合并与最终 PR 审核始终由人决定。
+- 集成本身只做本地 merge；push / PR / 合并到自己的 feat 分支是规划会话显式调用的独立 `superagent_git` 能力，主干推进一律被拒，主干合并与最终 PR 审核始终由人决定。
 - 需求 Grill 在全局 `grilling` / `domain-modeling` 任一不可用时，缺失部分使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
 - 需求 Grill 的提问卡片依赖当前 Session 中可用的 DSH `ask_user_question` 工具；不可用时会回退到原有文字提问协议，不另建问题 UI。
 - 可衡量的 token 有效比指标尚未实现，当前只靠设计约束（文档只读一次、输入只带必要信息、不保存问答等）。

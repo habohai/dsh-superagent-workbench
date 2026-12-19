@@ -56,7 +56,7 @@ test('the official profile bundle patch loads the plugin and its validated confi
   assert.equal(runSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-run')
   assert.equal(runSkill.invocation.userInvocable, true, 'the human can invoke /workspace-run')
   const runSkillDetail = await host.ctx.skills.get('workspace-run')
-  assert.match(runSkillDetail.content, /superagent_review/, 'the run skill tells the main Session to close out with the overall review')
+  assert.match(runSkillDetail.content, /superagent_review/, 'the run skill tells the planning Session to close out with the overall review')
 
   const batchSkill = skills.find(skill => skill.name === 'workspace-batch')
   assert.ok(batchSkill, 'the plugin registers the workspace-batch skill')

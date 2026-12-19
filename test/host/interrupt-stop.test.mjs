@@ -20,6 +20,8 @@ import {
   createWorkbenchWorkspace,
   runGit,
 } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   RUN_TOOL,
   deferred,
@@ -293,9 +295,8 @@ function directMainDirector(worker) {
 }
 
 async function issueGrant(agent, feature) {
-  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature })
-  assert.equal(issued.isError, false, issued.text)
-  return issued.result.value.grantId
+  const provisioned = await provisionTestOrchestrator(agent, feature)
+  return provisioned.grantId
 }
 
 async function runRecord(workspace, feature) {
@@ -519,10 +520,12 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspace('stop-delegated', provider)
   const ticket01 = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
-  await followupUser(agent, '/workspace-run')
+  await writeTestSpec(workspace, 'demo')
+  const controller = await ensureTestController(ctx, host, provider)
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan: [runPlan('demo', '01')],
   })
@@ -546,19 +549,27 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   assert.match(refused.text, /stop-not-authorized/)
   assert.match(refused.text, /ancestor/i)
   assert.equal(aborts.length, 0, 'the refused stop did not cancel the Worker')
-  // Restore the original bound main Session for the remainder of the run.
+  // Restore the original bound planning Session for the remainder of the run.
   const restored = await callPanel(ctx, agent, { action: 'enter', path: workspace, takeover: true })
   assert.equal(restored.ok, true, restored.text)
 
-  // The authorizing main Session is an ancestor of the orchestrator that owns
-  // the loop, so its hard stop is accepted.
-  const stopped = await callTool(ctx, agent, RUN_TOOL, { action: 'stop', feature: 'demo', mode: 'hard' })
+  // Run authorization converged on the Portfolio Controller, so the Workspace
+  // planning Session is no longer the orchestrator's ancestor: its hard stop
+  // is refused. The orchestrator that owns the loop may still stop its own run.
+  const refusedByPlanning = await callTool(ctx, agent, RUN_TOOL, { action: 'stop', feature: 'demo', mode: 'hard' })
+  assert.equal(refusedByPlanning.isError, true, 'a stop outside the ancestor chain is refused')
+  assert.match(refusedByPlanning.text, /stop-not-authorized/)
+  assert.equal(aborts.length, 0, 'the refused stop did not cancel the Worker')
+
+  const orchestratorAgent = ctx.agents.get(orchestratorId)
+  assert.ok(orchestratorAgent, 'the orchestrator Session is still live')
+  const stopped = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'stop', feature: 'demo', mode: 'hard' })
   assert.equal(stopped.isError, false, stopped.text)
   assert.equal(stopped.result.value.stopRequested, true)
   assert.equal(stopped.result.value.stopMode, 'hard')
 
   await waitUntil(async () => (await runRecord(workspace, 'demo'))?.status === 'stopped',
-    'the delegated run to stop after the ancestor hard stop')
+    'the delegated run to stop after the owner hard stop')
   const record = await runRecord(workspace, 'demo')
   assert.equal(record?.stopReason, 'hard-stop')
   assert.equal(record?.owner, orchestratorId)

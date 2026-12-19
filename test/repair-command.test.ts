@@ -281,7 +281,7 @@ function planningAgent(sessionId = PLANNING_SESSION): Agent {
 
 function workspaceSettleDeps(
   state: RepairRequestState,
-  options: { root?: string; mainSessionId?: string; refuse?: string } = {},
+  options: { root?: string; planningSessionId?: string; refuse?: string } = {},
 ): WorkspaceRepairDeps {
   return {
     tasks: {
@@ -295,7 +295,7 @@ function workspaceSettleDeps(
         return {
           workspace: {
             root: options.root ?? WORKSPACE,
-            mainSessionId: options.mainSessionId ?? PLANNING_SESSION,
+            planningSessionId: options.planningSessionId ?? PLANNING_SESSION,
           },
         }
       },
@@ -388,7 +388,7 @@ test('terminal requests never reopen or convert, and a repeated settle is explic
   assert.equal(state.requests['open-1']?.resolution, 'First settle.', 'the refused repeat keeps the first note')
 })
 
-test('the controller role and a non-main Session cannot settle', async () => {
+test('the controller role and a non-planning Session cannot settle', async () => {
   const state = ledger(request({ id: 'open-1' }))
 
   // The pure write path refuses the Portfolio Controller role itself.
@@ -403,8 +403,8 @@ test('the controller role and a non-main Session cannot settle', async () => {
   )
 
   // The tool path resolves the Workspace binding first and refuses a caller
-  // that is not the bound main Session.
-  const deps = workspaceSettleDeps(state, { refuse: 'not-main-session: only the bound Workspace main Session may settle.' })
+  // that is not the bound planning Session.
+  const deps = workspaceSettleDeps(state, { refuse: 'not-main-session: only the bound Workspace planning Session may settle.' })
   await assert.rejects(
     settleWorkspaceRepairRequest(deps, {
       agent: planningAgent('someone-else'),

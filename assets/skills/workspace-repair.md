@@ -63,5 +63,5 @@ Call `superagent_repair` and answer with the same three blocks; the command is
 only the explicit entry, never the only entry. Do not re-derive the report from
 files by hand, and do not duplicate its layout in your own words.
 
-If the tool reports that the Session is not the bound Workspace main Session,
+If the tool reports that the Session is not the bound Workspace planning Session,
 stop and tell the human to run the command in the Workspace planning Session.

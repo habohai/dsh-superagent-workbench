@@ -5,7 +5,7 @@
  * contract after a human merged its pull request: verify the merge result on
  * the trunk and create the tag there.
  *
- * Only a main Session bound to the Workspace may call it. Workers, the
+ * Only a planning Session bound to the Workspace may call it. Workers, the
  * orchestrator and the Portfolio Controller are denied; a missing or
  * non-existent tag is refused and the table is left unchanged. The `tag`
  * action never merges the trunk and never moves an existing tag.
@@ -21,7 +21,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const CONTRACT_TAG_TOOL_NAME = 'superagent_contract_tag'
 
 /** Chinese text for the `superagent_contract_tag` tool description. */
-export const CONTRACT_TAG_TOOL_DESCRIPTION_ZH = "读取、填写并定稿契约仓的契约 tag。`list` 只读列出仓库表中每个契约仓（类型为 contract）当前记录的契约 tag、该 tag 是否存在于本地，以及该契约仓已有的本地 tag 列表（不 fetch，供人从中选择）；`set` 把一个 tag 写进该契约仓在 WORKSPACE.md 仓库表里的 `契约 tag` 单元格（可人工填写任意 tag，也可从 list 给出的已有 tag 中选择）。写入前校验该 tag 在契约仓的本地 tag 中真实存在；缺失或不存在的 tag 一律拒绝且不改仓库表。`tag` 是人工审核并合并契约 PR 后的定稿：先用 06 的主干判定（remote HEAD 记录 + main/master 保留字）校验契约仓 `分支` 的合并结果确已进入主干，再在该主干提交上创建由人给名（或从已有 tag 选名）的新 tag，并把该 tag 写进仓库表的 `契约 tag` 单元格。它只新建 tag 引用，不合并主干、不推送分支去合并、不改主干提交内容，也绝不移动已有 tag；非主干分支、未合并或其他校验失败一律拒绝且不产出错误 tag。只有绑定 Workspace 的主会话可以调用；Worker、编排者与总控不可用。"
+export const CONTRACT_TAG_TOOL_DESCRIPTION_ZH = "读取、填写并定稿契约仓的契约 tag。`list` 只读列出仓库表中每个契约仓（类型为 contract）当前记录的契约 tag、该 tag 是否存在于本地，以及该契约仓已有的本地 tag 列表（不 fetch，供人从中选择）；`set` 把一个 tag 写进该契约仓在 WORKSPACE.md 仓库表里的 `契约 tag` 单元格（可人工填写任意 tag，也可从 list 给出的已有 tag 中选择）。写入前校验该 tag 在契约仓的本地 tag 中真实存在；缺失或不存在的 tag 一律拒绝且不改仓库表。`tag` 是人工审核并合并契约 PR 后的定稿：先用 06 的主干判定（remote HEAD 记录 + main/master 保留字）校验契约仓 `分支` 的合并结果确已进入主干，再在该主干提交上创建由人给名（或从已有 tag 选名）的新 tag，并把该 tag 写进仓库表的 `契约 tag` 单元格。它只新建 tag 引用，不合并主干、不推送分支去合并、不改主干提交内容，也绝不移动已有 tag；非主干分支、未合并或其他校验失败一律拒绝且不产出错误 tag。只有绑定 Workspace 的规划会话可以调用；Worker、编排者与总控不可用。"
 
 const CONTRACT_TAG_REPOSITORY_SCHEMA = {
   type: 'object',
@@ -66,7 +66,7 @@ export function registerContractTagTools(ctx: Context, operations: ContractTagOp
     name: CONTRACT_TAG_TOOL_NAME,
     description: localizeHostText(
       ctx,
-      'Read, record and sign a contract repository\'s contract tag. `list` is read-only: it returns every contract repository (type contract) in the Workspace repository table with the tag currently recorded, whether that tag exists locally, and the contract repository\'s existing local tag list (no fetch) to choose from. `set` writes one tag into that row\'s 契约 tag cell in WORKSPACE.md — any tag typed by hand, or one chosen from the list — after checking the tag really exists as a local tag of the contract repository; a missing or non-existent tag is refused and the table is left unchanged. `tag` is the signing step after a human reviewed and merged the contract PR: it verifies with the shared 06 trunk boundary (the recorded remote HEAD branch plus the reserved main/master names) that the merge result of the contract repository\'s 分支 branch really reached the trunk, then creates the new tag the human named (or chose from the existing tag names) on that trunk commit and records it in the table. It only creates a tag ref: it never merges the trunk, never pushes a branch, changes no trunk commit content, and never moves an existing tag. A non-trunk or unverified merge, or a tag that already points elsewhere, is refused without producing a wrong tag. Only the main Session bound to the Workspace may call this tool; Workers, the orchestrator and the Portfolio Controller are denied.',
+      'Read, record and sign a contract repository\'s contract tag. `list` is read-only: it returns every contract repository (type contract) in the Workspace repository table with the tag currently recorded, whether that tag exists locally, and the contract repository\'s existing local tag list (no fetch) to choose from. `set` writes one tag into that row\'s 契约 tag cell in WORKSPACE.md — any tag typed by hand, or one chosen from the list — after checking the tag really exists as a local tag of the contract repository; a missing or non-existent tag is refused and the table is left unchanged. `tag` is the signing step after a human reviewed and merged the contract PR: it verifies with the shared 06 trunk boundary (the recorded remote HEAD branch plus the reserved main/master names) that the merge result of the contract repository\'s 分支 branch really reached the trunk, then creates the new tag the human named (or chose from the existing tag names) on that trunk commit and records it in the table. It only creates a tag ref: it never merges the trunk, never pushes a branch, changes no trunk commit content, and never moves an existing tag. A non-trunk or unverified merge, or a tag that already points elsewhere, is refused without producing a wrong tag. Only the planning Session bound to the Workspace may call this tool; Workers, the orchestrator and the Portfolio Controller are denied.',
       CONTRACT_TAG_TOOL_DESCRIPTION_ZH,
     ),
     isConcurrencySafe: args => args.action === 'list',
@@ -120,7 +120,7 @@ export function registerContractTagTools(ctx: Context, operations: ContractTagOp
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
-        throw new Error(`${CONTRACT_TAG_TOOL_NAME} requires a calling Agent (the bound Workspace main Session).`)
+        throw new Error(`${CONTRACT_TAG_TOOL_NAME} requires a calling Agent (the bound Workspace planning Session).`)
       }
       const agent = exec.agent
       if (args.action === 'list') {
@@ -196,7 +196,7 @@ export function registerContractTagTools(ctx: Context, operations: ContractTagOp
 
   guardToolFromWorkers(ctx, {
     toolName: CONTRACT_TAG_TOOL_NAME,
-    denialReason: 'Superagent plugin tool "superagent_contract_tag" is unavailable to Worker subagent Sessions; the contract tag in the Workspace repository table is maintained by the bound Workspace main Session only.',
+    denialReason: 'Superagent plugin tool "superagent_contract_tag" is unavailable to Worker subagent Sessions; the contract tag in the Workspace repository table is maintained by the bound Workspace planning Session only.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_CONTRACT_TAG_FORBIDDEN' },
   })
 }

@@ -153,7 +153,7 @@ test('a reference repository cannot be assigned to create_worktree or a write Ta
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
     },
   })
   assert.equal(validated.isError, true)

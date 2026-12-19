@@ -251,7 +251,7 @@ export function WorkspacePanel({
       const value = await overview.load(sessionId, force)
       setWorkspaces(value.workspaces)
       setError(undefined)
-      const active = value.workspaces.find(workspace => workspace.mainSessionId === sessionId)
+      const active = value.workspaces.find(workspace => workspace.planningSessionId === sessionId)
       if (active === undefined) {
         setNeedYou(undefined)
         setNeedYouError(undefined)
@@ -593,7 +593,7 @@ export function WorkspacePanel({
       : source
   )
 
-  const boundWorkspace = workspaces.find(workspace => workspace.mainSessionId === sessionId)
+  const boundWorkspace = workspaces.find(workspace => workspace.planningSessionId === sessionId)
   const authorityRecord = authorityStatus?.authority
   const authorityScopeText = (scope: PortfolioAuthorityScope): string => {
     if (scope.kind === 'all') return t('authority.scopeAll')
@@ -839,9 +839,9 @@ export function WorkspacePanel({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {needYou.tasks.map((task) => {
                     const kind = needYouKind(task)
-                    const mainSessionId = workspaces.find(
+                    const planningSessionId = workspaces.find(
                       workspace => workspace.root === needYou.workspace,
-                    )?.mainSessionId
+                    )?.planningSessionId
                     return (
                       <div
                         key={`${task.feature}/${task.id}`}
@@ -859,12 +859,12 @@ export function WorkspacePanel({
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
                           <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
                           <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
-                          {openSession !== undefined && mainSessionId !== undefined
+                          {openSession !== undefined && planningSessionId !== undefined
                             ? (
                               <button
                                 type="button"
                                 aria-label={t('needYou.aria.open', { title: task.title })}
-                                onClick={() => openSession(mainSessionId)}
+                                onClick={() => openSession(planningSessionId)}
                                 style={quietButton}
                               >
                                 {t('needYou.action.open')}
@@ -1296,8 +1296,8 @@ export function WorkspacePanel({
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {workspaces.map((workspace) => {
-          const currentMain = sessionId !== undefined && workspace.mainSessionId === sessionId
-          const otherMain = workspace.mainSessionId !== undefined && !currentMain
+          const currentMain = sessionId !== undefined && workspace.planningSessionId === sessionId
+          const otherMain = workspace.planningSessionId !== undefined && !currentMain
           const targetInitialized = initWorkspace?.root === workspace.root && initialized
           return (
             <div
@@ -1310,11 +1310,11 @@ export function WorkspacePanel({
               <div style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
                 {workspace.initEligible ? t('workspace.newEligible') : t('workspace.existing')}
                 {' · '}
-                {workspace.mainSessionId === undefined
-                  ? t('workspace.noMainSession')
+                {workspace.planningSessionId === undefined
+                  ? t('workspace.noPlanningSession')
                   : currentMain
-                    ? t('workspace.mainSessionCurrent')
-                    : t('workspace.mainSession', { sessionId: workspace.mainSessionId })}
+                    ? t('workspace.planningSessionCurrent')
+                    : t('workspace.planningSession', { sessionId: workspace.planningSessionId })}
               </div>
               <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                 {otherMain

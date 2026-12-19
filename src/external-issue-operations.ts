@@ -1,7 +1,7 @@
 /**
  * Explicit local-bug-ticket -> external issue push.
  *
- * This operation runs only when the main Session calls it after an explicit
+ * This operation runs only when the planning Session calls it after an explicit
  * human request. It resolves the target repository from the Workspace, reads
  * that repository's Git remote, detects Gitee/GitHub/GitLab, reuses an
  * existing `External` entry as the idempotency key, creates or updates exactly

@@ -123,7 +123,7 @@ function packetArgs(overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
     },
     ...overrides,
   }
@@ -230,7 +230,7 @@ test('validates and builds a transient Task Packet with all five blocks from rea
   assert.deepEqual(permissions.skills, [])
   assert.deepEqual(permissions.readBoundary, ['Read the assigned task worktree and Workspace docs.'])
   assert.deepEqual(permissions.writeBoundary, ['Write only the listed paths in the assigned task worktree.'])
-  assert.deepEqual(permissions.whenToReportOrAsk, ['Ask the main Session before widening the scope.'])
+  assert.deepEqual(permissions.whenToReportOrAsk, ['Ask the planning Session before widening the scope.'])
   assert.deepEqual(permissions.modelRoute, { provider: 'deepseek-official', model: 'deepseek-flash' })
   assert.equal(delivery.report.tool, 'structured_output')
   assert.deepEqual(delivery.report.fields, ['status', 'artifacts', 'verification', 'unresolved', 'continuation', 'commits', 'needs'])
@@ -723,7 +723,7 @@ test('rejects invalid contract, task id, permission, model route, and tool list 
   assert.match(partialRoute.text, /provider and model|missing required property "permissions\.modelRoute\.model"/i)
 })
 
-test('only the bound main Session can validate a Task Packet; Workers and other Sessions are rejected', async () => {
+test('only the bound planning Session can validate a Task Packet; Workers and other Sessions are rejected', async () => {
   const { workspace, agent: mainAgent } = await createBoundWorkspaceWithRepos('packet-auth')
   const ticketPath = await writeTicket(
     workspace,
@@ -739,7 +739,7 @@ test('only the bound main Session can validate a Task Packet; Workers and other 
   for (const actor of [worker, other]) {
     const rejected = await callPacket(actor, packetArgs())
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|main Session/i)
+    assert.match(rejected.text, /Worker|subagent|planning Session/i)
   }
   assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore)
   assert.equal((await readTask(mainAgent, 'demo', 'demo/01')).execution, 'pending')

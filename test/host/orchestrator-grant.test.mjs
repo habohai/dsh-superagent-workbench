@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   deferred,
   emitText,
@@ -25,6 +26,7 @@ import {
   WORKSPACE_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   errorCode,
   followupUser,
   grantModule,
@@ -54,11 +56,14 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-whitelist', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
+  const controller = await ensureTestController(ctx, host, provider)
 
   const plan = [runPlan('demo', '01')]
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan,
   })
@@ -82,7 +87,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   })
   assert.equal(created.isError, true)
   assert.equal(errorCode(created), 'ORCHESTRATOR_DEFINITION_FORBIDDEN')
-  assert.match(created.text, /definition authority|main Session/i)
+  assert.match(created.text, /definition authority|planning Session/i)
   assert.equal((await ticketBefore).length, 1, 'no ticket file was created')
 
   // Confirmed Context authority is never available to the orchestrator.
@@ -97,7 +102,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   })
   assert.equal(context.isError, true)
   assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
-  assert.match(context.text, /orchestrator whitelist|Context authority|main Session/i)
+  assert.match(context.text, /orchestrator whitelist|Context authority|planning Session/i)
 
   // The orchestrator may inspect the overall review state, but it cannot close
   // external issues or turn findings into tickets through the review.
@@ -138,7 +143,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   const issue = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(issue.isError, true)
   assert.equal(errorCode(issue), 'ORCHESTRATOR_RUN_ACTION_FORBIDDEN')
-  assert.match(issue.text, /issue|authorize itself|main Session/i)
+  assert.match(issue.text, /issue|authorize itself|planning Session/i)
 
   // A changed acceptance criterion in a delegated packet is refused.
   const changed = await callTool(ctx, orchestratorAgent, WORKER_TOOL, {
@@ -161,7 +166,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   assert.equal(errorCode(changedStart), 'invalid-plan')
   assert.match(changedStart.text, /cannot change|delegated|acceptance/i)
 
-  // The orchestrator still has read-only + scheduling authority.
+  // The orchestrator still has read-only tools plus dispatch and review authority.
   const status = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'status', feature: 'demo' })
   assert.equal(status.isError, false, status.text)
   const listed = await callTool(ctx, orchestratorAgent, TASK_TOOL, { action: 'list', feature: 'demo' })
@@ -229,9 +234,12 @@ test('a restored orchestrator Session keeps its whitelist from the durable grant
       const entered = await callTool(firstCtx, main, WORKSPACE_TOOL, { action: 'enter', path: workspace })
       assert.equal(entered.isError, false, entered.text)
       await writeTicket(workspace, 'demo', '01-build-widget.md')
+      await writeTestSpec(workspace, 'demo')
       await followupUser(main, '/workspace-run')
-      const delegated = await callTool(firstCtx, main, RUN_TOOL, {
+      const controller = await ensureTestController(firstCtx, firstHost, provider)
+      const delegated = await callTool(firstCtx, controller, 'superagent_portfolio', {
         action: 'delegate',
+        workspace,
         feature: 'demo',
         plan: [runPlan('demo', '01')],
       })
@@ -318,7 +326,7 @@ test('a restored orchestrator Session keeps its whitelist from the durable grant
       assert.equal(context.isError, true)
       assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
 
-      // The restored role still has its scheduling authority: status is allowed
+      // The restored role still has its dispatch and review authority: status is allowed
       // and resolves the Workspace root through the durable grant.
       const status = await callTool(secondCtx, resumed.agent, RUN_TOOL, { action: 'status', feature: 'demo' })
       assert.equal(status.isError, false, status.text)

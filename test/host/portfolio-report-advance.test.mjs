@@ -170,6 +170,15 @@ async function ensureController() {
   return ctx.agents.get(controllerSessionId)
 }
 
+async function grantAllRunAuthority() {
+  const { PortfolioRunAuthorityStore, grantPortfolioRunAuthority } = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'portfolio-run-authority.js')).href
+  )
+  await new PortfolioRunAuthorityStore().run(async (state) => {
+    grantPortfolioRunAuthority(state, { scope: { kind: 'all' }, grantedBy: 'human:test' })
+  })
+}
+
 async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
   agent.followup({
     id: `workspace-batch-${Math.random().toString(36).slice(2)}`,
@@ -769,14 +778,16 @@ test('a feature waiting for a human does not stop the others; the controller agg
     'the finished feature is not a person-stage need_you row')
 })
 
-test('a directly delegated run delivers its final-answer report to the main Session, not the controller', async () => {
+test('a controller-delegated run delivers its final-answer report to the Portfolio Controller', async () => {
   const bound = await createBoundWorkspace('report-main-recipient')
   await seedReadyFeature(bound.workspace, 'direct')
   orchestratorHandlers.set('direct', completingOrchestrator('direct', bound.workspace))
 
-  await invokeWorkspaceRun(bound.agent)
-  const delegated = await callTool(ctx, bound.agent, RUN_TOOL, {
+  const controller = await ensureController()
+  await grantAllRunAuthority()
+  const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
     action: 'delegate',
+    workspace: bound.workspace,
     feature: 'direct',
     plan: [runPlan('direct', '01')],
   })
@@ -784,11 +795,11 @@ test('a directly delegated run delivers its final-answer report to the main Sess
   const grantId = delegated.result.value.grantId
 
   await waitUntil(
-    () => hostReportsOf(bound.agent).some(report => report.text.includes('SUPERAGENT_REPORT completed')),
-    'the Host to deliver the orchestrator report to the main Session',
+    () => hostReportsOf(controller).some(report => report.source.grantId === grantId && report.text.includes('SUPERAGENT_REPORT completed')),
+    'the Host to deliver the orchestrator report to the Portfolio Controller',
   )
-  const reports = hostReportsOf(bound.agent)
-  assert.equal(reports.length, 1, 'the main Session receives the one report of its direct delegate')
+  const reports = hostReportsOf(controller).filter(report => report.source.grantId === grantId)
+  assert.equal(reports.length, 1, 'the controller receives the one report of its delegate')
   const text = reports[0].text
   assert.match(text, /^SUPERAGENT_REPORT completed\n/u)
   assert.match(text, new RegExp(`workspace: ${escapeRegExp(bound.workspace)}`, 'u'))
@@ -805,9 +816,11 @@ test('a final answer without a report line records the orchestrator-report-missi
   await seedReadyFeature(bound.workspace, 'silent')
   orchestratorHandlers.set('silent', completingOrchestrator('silent', bound.workspace, { missingReport: true }))
 
-  await invokeWorkspaceRun(bound.agent)
-  const delegated = await callTool(ctx, bound.agent, RUN_TOOL, {
+  const controller = await ensureController()
+  await grantAllRunAuthority()
+  const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
     action: 'delegate',
+    workspace: bound.workspace,
     feature: 'silent',
     plan: [runPlan('silent', '01')],
   })
@@ -837,13 +850,13 @@ test('a final answer without a report line records the orchestrator-report-missi
   assert.match(needYou.text, /orchestrator-report-missing:silent/u)
 
   assert.equal(
-    hostReportsOf(bound.agent).some(report => report.text.includes('SUPERAGENT_REPORT')),
+    hostReportsOf(controller).some(report => report.source.grantId === grantId && report.text.includes('SUPERAGENT_REPORT')),
     false,
-    'a missing report dispatches nothing to the main Session',
+    'a missing report dispatches nothing to the Portfolio Controller',
   )
 })
 
-test('a failed orchestrator report is parsed and delivered to the main Session as well', async () => {
+test('a failed orchestrator report is parsed and delivered to the Portfolio Controller as well', async () => {
   const bound = await createBoundWorkspace('report-failed')
   await seedReadyFeature(bound.workspace, 'failing')
   workerBehaviors['failing/01'] = {
@@ -857,9 +870,11 @@ test('a failed orchestrator report is parsed and delivered to the main Session a
   }
   orchestratorHandlers.set('failing', failingOrchestrator('failing', bound.workspace))
 
-  await invokeWorkspaceRun(bound.agent)
-  const delegated = await callTool(ctx, bound.agent, RUN_TOOL, {
+  const controller = await ensureController()
+  await grantAllRunAuthority()
+  const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
     action: 'delegate',
+    workspace: bound.workspace,
     feature: 'failing',
     plan: [runPlan('failing', '01')],
   })
@@ -867,10 +882,10 @@ test('a failed orchestrator report is parsed and delivered to the main Session a
   const grantId = delegated.result.value.grantId
 
   await waitUntil(
-    () => hostReportsOf(bound.agent).some(report => report.source.state === 'failed'),
-    'the Host to deliver the failed report to the main Session',
+    () => hostReportsOf(controller).some(report => report.source.grantId === grantId && report.source.state === 'failed'),
+    'the Host to deliver the failed report to the Portfolio Controller',
   )
-  const delivered = hostReportsOf(bound.agent).find(candidate => candidate.source.state === 'failed')
+  const delivered = hostReportsOf(controller).find(candidate => candidate.source.grantId === grantId && candidate.source.state === 'failed')
   assert.ok(delivered)
   assert.match(delivered.text, /^SUPERAGENT_REPORT failed\n/u)
   assert.match(delivered.text, /feature: failing/u)

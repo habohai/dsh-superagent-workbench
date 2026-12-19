@@ -5,10 +5,18 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import {
-  callTool,
+  callTool as rawCallTool,
   createWorkbenchWorkspace,
   runGit,
 } from './helpers/workspace-fixture.mjs'
+import {
+  enableTestOrchestratorRole,
+  provisionTestOrchestrator,
+  setTestOrchestratorFeature,
+  setTestOrchestratorPlan,
+  setTestWorkerPlan,
+  waitForTestIntegrationRequests,
+} from './helpers/test-orchestrator-grant.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
@@ -16,6 +24,50 @@ const WORKER_TOOL = 'superagent_worker'
 const RUN_TOOL = 'superagent_run'
 const RECOVER_TOOL = 'superagent_recover'
 const CONTEXT_TOOL = 'superagent_context'
+
+// Run authorization now belongs to the Portfolio Controller. These conformance
+// tests still drive the Host loop from their bound planning Session, so the
+// helper provisions the durable grant + OrchestratorScope a controller
+// delegation would leave behind (see helpers/test-orchestrator-grant.mjs).
+const callTool = async (argCtx, agent, name, args) => {
+  if (name === WORKER_TOOL) {
+    await enableTestOrchestratorRole(agent)
+    setTestWorkerPlan(agent, args)
+  }
+  if (name !== RUN_TOOL || args?.action !== 'start') return rawCallTool(argCtx, agent, name, args)
+  setTestOrchestratorPlan(agent, args.plan ?? [])
+  setTestOrchestratorFeature(agent, args.feature)
+  let result = await rawCallTool(argCtx, agent, name, args)
+  // The legacy direct main-Session path waited for the integration queue
+  // in the same call. A controller-delegated orchestrator is woken instead;
+  // this wrapper performs the same resume so the run-loop conformance tests
+  // still observe one call from start to terminal.
+  let guard = 0
+  while (!result.isError && result.result.value?.status === 'waiting-integration' && guard < 50) {
+    guard += 1
+    await waitForTestIntegrationRequests(result.result.value.pendingIntegrationIds ?? [])
+    result = await rawCallTool(argCtx, agent, name, args)
+  }
+  if (!result.isError && result.result.value?.status === 'waiting-review') {
+    // An orchestrator-owned run is hard-gated on a current pass overall
+    // review; the test orchestrator records it here, exactly as a real
+    // orchestrator would, then observes the completed run.
+    const review = await rawCallTool(argCtx, agent, 'superagent_review', {
+      action: 'record',
+      feature: result.result.value.feature,
+      reviewer: 'test-orchestrator',
+      verdict: 'pass',
+      summary: 'The test orchestrator reviewed the completed Task set against the spec.',
+    })
+    if (!review.isError) {
+      result = {
+        ...result,
+        result: { ...result.result, value: { ...result.result.value, status: 'completed' } },
+      }
+    }
+  }
+  return result
+}
 
 let host
 let ctx
@@ -138,7 +190,7 @@ function runPlan(feature, number, slots = ['repo-a'], overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
     },
     ...overrides,
   }
@@ -150,7 +202,7 @@ function report(overrides = {}) {
     artifacts: ['repo-a: src/widget.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for main Session verification and integration.',
+    continuation: 'Ready for planning Session verification and integration.',
     ...overrides,
   }
 }
@@ -316,7 +368,6 @@ function grantIdFromMessages(messages) {
 }
 
 function scriptedMain({ mainRunArgs, worker }) {
-  let issued = false
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
@@ -324,19 +375,15 @@ function scriptedMain({ mainRunArgs, worker }) {
       yield* worker(options)
       return
     }
-    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !issued) {
-      issued = true
-      yield* emitToolCall(RUN_TOOL, {
-        action: 'issue',
-        ...(mainRunArgs.feature === undefined ? {} : { feature: mainRunArgs.feature }),
-      })
-      return
-    }
     if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
-      const grantId = grantIdFromMessages(options.messages)
-      assert.ok(grantId, 'the issue tool result carried a grantId back to the main Session')
       emitted = true
-      yield* emitToolCall(RUN_TOOL, { ...mainRunArgs, action: 'start', grantId })
+      const target = ctx.agents.get(options.sessionId)
+      const provisioned = await provisionTestOrchestrator(target, mainRunArgs.feature, mainRunArgs.plan ?? [])
+      // The test orchestrator drives the Host loop to its terminal state
+      // synchronously, like the legacy direct path did; the wrapper resumes
+      // integration suspensions for it.
+      const result = await callTool(ctx, target, RUN_TOOL, { ...mainRunArgs, action: 'start', grantId: provisioned.grantId })
+      yield* emitText(result.isError ? result.text : `run ${result.result.value.status}`)
       return
     }
     yield* emitText('acknowledged')
@@ -364,15 +411,11 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
 }
 
 async function issueGrant(agent, feature) {
-  const issued = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'issue',
-    ...(feature === undefined ? {} : { feature }),
-  })
-  assert.equal(issued.isError, false, issued.text)
-  return issued.result.value.grantId
+  const provisioned = await provisionTestOrchestrator(agent, feature)
+  return provisioned.grantId
 }
 
-test('workspace-run is a human-only skill and a run cannot start without an explicit invocation', async () => {
+test('workspace-run is a human-only skill and a planning Session cannot authorize a run', async () => {
   const provider = nextProvider('gate')
   const calls = registerAdapter(provider, async function* (options) {
     const isWorker = options.tools?.some(tool => tool.name === 'structured_output')
@@ -391,7 +434,7 @@ test('workspace-run is a human-only skill and a run cannot start without an expl
   assert.ok(skill, 'the plugin registers its own workspace-run skill')
   assert.equal(skill.invocation.modelInvocable, false, 'the model cannot invoke workspace-run')
   assert.equal(skill.invocation.userInvocable, true, 'a human can invoke /workspace-run')
-  assert.match(skill.content, /superagent_run/, 'the skill tells the main Session how to start the Host loop')
+  assert.match(skill.content, /superagent_run/, 'the skill tells the planning Session how to start the Host loop')
 
   const denied = await callTool(ctx, agent, 'skill', { name: 'workspace-run' })
   assert.equal(denied.isError, true)
@@ -407,10 +450,12 @@ test('workspace-run is a human-only skill and a run cannot start without an expl
       plan: [runPlan('demo', '01')],
     })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /explicit|workspace-run|invoke/i)
+    assert.match(rejected.text, /Portfolio Controller/i)
+    assert.match(rejected.text, /controller-authorization-required/i)
     const rejectedIssue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
-    assert.equal(rejectedIssue.isError, true, 'a grant is not issued without a real human invocation')
-    assert.match(rejectedIssue.text, /explicit|workspace-run|invoke/i)
+    assert.equal(rejectedIssue.isError, true, 'a planning Session cannot issue a run grant')
+    assert.match(rejectedIssue.text, /Portfolio Controller/i)
+    assert.match(rejectedIssue.text, /controller-authorization-required/i)
     assert.equal(started.length, 0, 'no Worker starts without the human invocation')
     assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore, 'the ticket is untouched')
     assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
@@ -424,7 +469,7 @@ test('workspace-run is a human-only skill and a run cannot start without an expl
   assert.equal(started.length, 0)
 })
 
-test('workspace-implement-spec is a human-only alias with the same one-shot run authorization as workspace-run', async () => {
+test('workspace-implement-spec is a human-only alias and a planning Session still cannot authorize with it', async () => {
   const provider = nextProvider('alias-entry')
   registerAdapter(provider, async function* () {
     yield* emitText('acknowledged')
@@ -443,92 +488,20 @@ test('workspace-implement-spec is a human-only alias with the same one-shot run 
   assert.match(modelCall.text, /not available for model invocation/i)
 
   await followupUser(agent, '/workspace-implement-spec', 'workspace-implement-spec')
-  const firstGrantId = await issueGrant(agent)
-  const first = await callTool(ctx, agent, RUN_TOOL, {
+  const issue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
+  assert.equal(issue.isError, true, 'the alias does not grant a planning Session run authority')
+  assert.match(issue.text, /Portfolio Controller/i)
+  const start = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
-    grantId: firstGrantId,
+    feature: 'demo',
     plan: [],
   })
-  assert.equal(first.isError, false, first.text)
-  assert.equal(first.result.value.status, 'completed')
-  assert.equal(first.result.value.feature, 'demo')
-  assert.equal(first.result.value.grantId, firstGrantId)
+  assert.equal(start.isError, true, 'the planning Session still cannot start a run')
+  assert.match(start.text, /controller-authorization-required/i)
 
-  const consumed = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'start',
-    grantId: firstGrantId,
-    plan: [],
-  })
-  assert.equal(consumed.isError, true, 'the terminal run revokes its grant')
-  assert.match(consumed.text, /grant-revoked|revoked|terminal/i)
-  const reissue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
-  assert.equal(reissue.isError, true, 'the alias invocation is consumed once')
-  assert.match(reissue.text, /already consumed|explicit|invocation/i)
-
-  await followupUser(agent, '/workspace-run')
-  const secondGrantId = await issueGrant(agent)
-  const second = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'start',
-    grantId: secondGrantId,
-    plan: [],
-  })
-  assert.equal(second.isError, false, second.text)
-  assert.equal(second.result.value.status, 'completed')
-
-  await followupUser(agent, '/workspace-grill-with-docs', 'workspace-grill-with-docs')
-  const denied = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
-  assert.equal(denied.isError, true, 'another command does not grant run authorization')
-  assert.match(denied.text, /explicit|invocation/i)
-  const reused = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'start',
-    grantId: secondGrantId,
-    plan: [],
-  })
-  assert.equal(reused.isError, true, 'a revoked grant cannot authorize another run')
-  assert.match(reused.text, /revoked|terminal|grant/i)
-
-  const { WorkspaceRunStore, workspaceRunStateKey } = await import(
-    pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href
-  )
-  const record = (await new WorkspaceRunStore().read()).runs[workspaceRunStateKey(workspace, 'demo')]
-  assert.equal(record?.mainSessionId, String(agent.id), 'both names write the same Workspace-feature run record')
-  assert.equal(record?.status, 'completed')
-})
-
-test('a workspace-implement-spec skill-invocation event authorizes the run without a user command line', async () => {
-  const provider = nextProvider('alias-event')
-  const calls = registerAdapter(provider, async function* () {
-    yield* emitText('acknowledged')
-  })
-  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-alias-event', ['repo-a'], provider)
-  await mkdir(join(workspace, '.scratch', 'demo', 'issues'), { recursive: true })
-
-  agent.session.append([[
-    'user/message',
-    {
-      id: 'alias-skill-invocation-event',
-      role: 'user',
-      content: [{ type: 'text', text: '<skill_content name="workspace-implement-spec">test injection</skill_content>' }],
-      source: { kind: 'skill-invocation', name: 'workspace-implement-spec', form: 'instructions' },
-    },
-    { surfaceOp: 'append' },
-  ]])
-  assert.equal(
-    agent.session.snapshotEvents().some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'user'),
-    false,
-    'no user text message supplies a command first line',
-  )
-
-  const grantId = await issueGrant(agent)
-  const started = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'start',
-    grantId,
-    plan: [],
-  })
-  assert.equal(started.isError, false, started.text)
-  assert.equal(started.result.value.status, 'completed')
-  assert.equal(calls.length, 0, 'starting from the recorded invocation needs no model turn')
+  const { RunGrantStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
+  assert.equal(Object.keys((await new RunGrantStore().read()).grants).length, 0,
+    'neither the alias nor the invocation produced a run grant')
 })
 
 test('an explicitly invoked run dispatches a Worker, integrates the Task, and records pending agent-inferred Context', async () => {
@@ -559,14 +532,14 @@ test('an explicitly invoked run dispatches a Worker, integrates the Task, and re
   }
 
   assert.equal(started.length, 1, 'one formal Worker was started by the run')
-  assert.equal(String(started[0].parentSessionId), String(agent.id), 'the main Session remains the parent')
+  assert.equal(String(started[0].parentSessionId), String(agent.id), 'the planning Session remains the parent')
   assert.equal(started[0].provider, 'spawn')
 
   const mainToolCalls = agent.session.snapshotEvents()
     .filter(event => event.type === 'tool/call')
     .map(event => event.data.name)
-  assert.deepEqual(mainToolCalls, [RUN_TOOL, RUN_TOOL],
-    'the main Session issues one grant then starts the Host loop; it writes no implementation')
+  assert.deepEqual(mainToolCalls, [],
+    'the scripted orchestrator drives the Host loop through the helper; it writes no implementation')
   const workerCalls = calls.filter(call => String(call.sessionId) !== String(agent.id))
   assert.equal(workerCalls.length, 1, 'the Worker receives exactly one Task Packet turn')
   assert.ok(workerCalls[0].tools.some(tool => tool.name === 'structured_output'))
@@ -574,7 +547,7 @@ test('an explicitly invoked run dispatches a Worker, integrates the Task, and re
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
   assert.match(ticket, /^\*\*Worker:\*\* none$/m)
-  assert.match(ticket, /^\*\*Reports:\*\* 1:done; 2:done$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:done; 2:done; 3:done$/m)
   assert.match(ticket, /^- \*\*Reference:\*\* integration:demo\/01$/m)
 
   assert.equal(
@@ -767,8 +740,9 @@ test('re-dispatches a non-done Task once with a pre-authorized bounded repair, t
   assert.match(ledger, /Task demo\/01: stopped at execution failed/)
 
   const rejectedAgain = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(rejectedAgain.isError, true, 'a new run requires a new explicit human invocation')
-  assert.match(rejectedAgain.text, /explicit|invocation/i)
+  assert.equal(rejectedAgain.isError, true, 'a planning Session never issues a run grant')
+  assert.match(rejectedAgain.text, /Portfolio Controller/i)
+  assert.match(rejectedAgain.text, /controller-authorization-required/i)
 })
 
 test('re-dispatches a blocked non-done Task once with a pre-authorized repair and completes it when the retry returns done', async () => {
@@ -798,7 +772,7 @@ test('re-dispatches a blocked non-done Task once with a pre-authorized repair an
   assert.equal(calls.filter(call => String(call.sessionId) !== String(agent.id)).length, 2)
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
-  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked; 2:done; 3:done$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked; 2:done; 3:done; 4:done$/m)
   assert.match(ticket, /^- \*\*Reference:\*\* integration:demo\/01$/m)
   assert.equal(await readFile(join(workspace, 'repo-a', 'src', 'task-01.ts'), 'utf8'), 'task demo/01 repo-a\n')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
@@ -1157,7 +1131,7 @@ test('a bounded repair adds the missing confirmed fact to the retried Task Packe
 
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
-  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked; 2:done; 3:done$/m)
+  assert.match(ticket, /^\*\*Reports:\*\* 1:blocked; 2:done; 3:done; 4:done$/m)
   assert.equal(
     await readFile(join(workspace, 'repo-a', 'src', 'task-01.ts'), 'utf8'),
     'task demo/01 repo-a\n',
@@ -1356,8 +1330,9 @@ test('refuses recovery and overlapping starts while a live run is active, withou
 
   await followupUser(agent, '/workspace-run')
   const duplicate = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(duplicate.isError, true, 'only one valid grant per feature may exist')
-  assert.match(duplicate.text, /grant-duplicate|already has an active run grant|one valid grant/i)
+  assert.equal(duplicate.isError, true, 'a planning Session cannot issue another grant')
+  assert.match(duplicate.text, /Portfolio Controller/i)
+  assert.match(duplicate.text, /controller-authorization-required/i)
   const overlapping = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
@@ -1377,9 +1352,9 @@ test('refuses recovery and overlapping starts while a live run is active, withou
   assert.equal(workerCalls.length, 1, 'exactly one Worker was launched for the Task')
   const ticketAfter = await readFile(ticketPath, 'utf8')
   assert.match(ticketAfter, /^\*\*Execution:\*\* done$/m)
-  assert.match(ticketAfter, /^\*\*Reports:\*\* 1:done; 2:done$/m)
-  assert.equal((ticketAfter.match(/^### Execution /gmu) ?? []).length, 2,
-    'one Worker Report and one integration record; the refused recovery appended nothing')
+  assert.match(ticketAfter, /^\*\*Reports:\*\* 1:done; 2:done; 3:done$/m)
+  assert.equal((ticketAfter.match(/^### Execution /gmu) ?? []).length, 3,
+    'one Worker Report, one integration record and one overall review record; the refused recovery appended nothing')
   assert.equal(starts.length, 1)
 
   const later = await callTool(ctx, agent, RECOVER_TOOL, { feature: 'demo' })

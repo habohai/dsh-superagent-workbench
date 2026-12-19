@@ -250,7 +250,7 @@ test('only the owning planning Session may settle, and only forward from open', 
     }),
     /Only the owning Workspace planning Session may settle/u,
   )
-  // A planning Session that is not the Workspace's recorded main Session cannot settle.
+  // A planning Session that is not the Workspace's recorded planning Session cannot settle.
   assert.throws(
     () => settleRepairRequest(state, {
       id: created.id,
@@ -261,7 +261,7 @@ test('only the owning planning Session may settle, and only forward from open', 
     }),
     /not other-planning/u,
   )
-  // A Workspace with no recorded main Session has no planning Session to settle.
+  // A Workspace with no recorded planning Session has no planning Session to settle.
   assert.throws(
     () => settleRepairRequest(state, {
       id: created.id,
@@ -360,7 +360,7 @@ test('a major request produces a need_you approval row without entering any exec
               title: 'Alpha',
               initEligible: false,
               origin: 'discovered' as const,
-              mainSessionId: 'planning-session',
+              planningSessionId: 'planning-session',
               registered: true,
             }],
           }
@@ -465,7 +465,7 @@ test('requestRepair refuses unknown input with a readable reason', async () => {
               title: 'Alpha',
               initEligible: false,
               origin: 'discovered' as const,
-              mainSessionId: 'planning-session',
+              planningSessionId: 'planning-session',
               registered: true,
             }],
           }

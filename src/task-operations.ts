@@ -1,10 +1,10 @@
 /**
- * Task ticket operations for the bound main Session.
+ * Task ticket operations for the bound planning Session.
  *
  * Reads `.scratch/<feature>/issues/*.md`, derives the execution/readiness
  * view, and mutates only the plugin-owned execution fields and the
  * `## Executions` section. Ticket access is serialized per Workspace and
- * written atomically; the Workspace main-Session binding is always resolved
+ * written atomically; the Workspace planning-Session binding is always resolved
  * through T02's Workspace operations, never reimplemented here.
  */
 
@@ -158,7 +158,7 @@ export interface TaskQueryInput {
   /**
    * Explicit Workspace root for a Portfolio Controller call: the controller is
    * never bound to a Workspace and never resolves a root from its cwd. A bound
-   * main Session omits it and keeps the cwd binding.
+   * planning Session omits it and keeps the cwd binding.
    */
   workspace?: string
 }
@@ -384,7 +384,7 @@ export interface TaskOperations {
    * Read-only and explicit: it reads tickets only and never writes. This is
    * the ticket read of the cross-Workspace feature-state projection (the
    * human run-authority options list spans every known Workspace); every
-   * model-facing Task operation keeps resolving the bound main Session
+   * model-facing Task operation keeps resolving the bound planning Session
    * through `list` / `readiness` / `read`.
    */
   listForProjection(input: TaskProjectionListInput): Promise<TaskListResult>
@@ -1093,7 +1093,7 @@ async function writeAtomic(path: string, content: string): Promise<void> {
  * @param workspaceOperations - T02's shared Workspace operations and binding store.
  * @param planningSignal - optional signal fired after a write moved a ticket to
  *   a person state; the Host wires this to the planning-session wake-up.
- * @returns serialized Task operations for the bound main Session.
+ * @returns serialized Task operations for the bound planning Session.
  */
 export function createTaskOperations(
   ctx: Context,

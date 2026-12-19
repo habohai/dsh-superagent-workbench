@@ -477,7 +477,7 @@ Existing comment stays.
 })
 
 
-test('only the bound main Session can use Task tools; Worker and non-main Sessions are rejected', async () => {
+test('only the bound planning Session can use Task tools; Worker and non-planning Sessions are rejected', async () => {
   const { workspace, agent: mainAgent } = await createBoundWorkspace('authorization')
   const ticketPath = await writeTicket(workspace, 'demo', '01-owned.md', '# 01: Owned\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n')
   const before = await readFile(ticketPath, 'utf8')
@@ -496,12 +496,12 @@ test('only the bound main Session can use Task tools; Worker and non-main Sessio
   const other = await newAgent('auth-other', workspace)
   const otherList = await callTask(other, { action: 'list', feature: 'demo' })
   assert.equal(otherList.isError, true)
-  assert.match(otherList.text, /not-main-session|main Session/i)
+  assert.match(otherList.text, /not-main-session|planning Session/i)
   const otherSet = await callTask(other, {
     action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-1',
   })
   assert.equal(otherSet.isError, true)
-  assert.match(otherSet.text, /not-main-session|main Session/i)
+  assert.match(otherSet.text, /not-main-session|planning Session/i)
   assert.equal(await readFile(ticketPath, 'utf8'), before)
 
   const listed = await callTask(mainAgent, { action: 'list', feature: 'demo' })

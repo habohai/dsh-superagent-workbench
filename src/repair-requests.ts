@@ -13,7 +13,7 @@
  * Write authority is split by role:
  * - only a Portfolio Controller Session may create / refresh an `open` request;
  * - only the owning Workspace planning Session (the Workspace record's
- *   `mainSessionId`) may move one to `accepted`, `rejected` or `stale`.
+ *   `planningSessionId`) may move one to `accepted`, `rejected` or `stale`.
  *
  * A `major` request never enters an execution queue. It additionally surfaces
  * as a need_you row marked as needing approval; only a human approval lets the
@@ -319,7 +319,7 @@ export interface SettleRepairRequestInput {
   status: string
   /** The acting Workspace planning Session. */
   actor: RepairRequestActor
-  /** The owning Workspace record's `mainSessionId`, read by the caller. */
+  /** The owning Workspace record's `planningSessionId`, read by the caller. */
   workspaceMainSessionId: string | undefined
   /** Resolution or rejection reason. */
   resolution?: string
@@ -332,7 +332,7 @@ export interface SettleRepairRequestInput {
  * Settle one open repair request as accepted / rejected / stale. Only the
  * owning Workspace planning Session may call this: the actor must be a
  * planning-Session role whose exact Session id is the Workspace record's
- * `mainSessionId`. Terminal requests are never reopened.
+ * `planningSessionId`. Terminal requests are never reopened.
  * @param state - ledger state mutated in place.
  * @param input - the request id, target status and acting planning Session.
  * @returns the settled request.
@@ -353,15 +353,15 @@ export function settleRepairRequest(
     )
   }
   const sessionId = requireText(input.actor.sessionId, 'settledBy')
-  const mainSessionId = typeof input.workspaceMainSessionId === 'string'
+  const planningSessionId = typeof input.workspaceMainSessionId === 'string'
     ? input.workspaceMainSessionId.trim()
     : ''
-  if (mainSessionId === '' || mainSessionId !== sessionId) {
+  if (planningSessionId === '' || planningSessionId !== sessionId) {
     throw new RepairRequestError(
       'wrong-workspace-planning-session',
-      `Workspace ${request.workspace} is planned by Session ${mainSessionId === '' ? 'none' : mainSessionId}, `
+      `Workspace ${request.workspace} is planned by Session ${planningSessionId === '' ? 'none' : planningSessionId}, `
         + `not ${sessionId}; only the owning Workspace planning Session may settle its repair requests.`,
-      { workspace: request.workspace, mainSessionId },
+      { workspace: request.workspace, planningSessionId },
     )
   }
   const status = normalizeSettledStatus(input.status)

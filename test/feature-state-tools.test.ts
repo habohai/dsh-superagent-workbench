@@ -113,7 +113,7 @@ interface Fixture {
 
 /**
  * Build the minimal real pieces of the Host seam the tool needs: a bound
- * main Session record, the real WorkspaceOperations / TaskOperations and the
+ * planning Session record, the real WorkspaceOperations / TaskOperations and the
  * real feature-state reader. Only the Host service container is a lightweight
  * fake; every read path under test is the production one.
  */
@@ -129,7 +129,7 @@ async function fixture(root: string): Promise<Fixture> {
         title: 'feature state tools test',
         initEligible: false,
         origin: 'imported',
-        mainSessionId: 'main-session',
+        planningSessionId: 'main-session',
         createdAt: '2026-12-18T00:00:00.000Z',
         updatedAt: '2026-12-18T00:00:00.000Z',
       },

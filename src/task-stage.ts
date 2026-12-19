@@ -63,7 +63,7 @@ export function executionStateForReportStatus(status: ReportStatus): ExecutionSt
 
 /**
  * Whether one `## Executions` entry is a Worker Report rather than a
- * main-Session/integration report. Only Worker Reports contribute the Report
+ * planning-Session/integration report. Only Worker Reports contribute the Report
  * status and structured needs used for stage derivation.
  * @param entry - one execution entry.
  * @returns true for a Worker Report entry.

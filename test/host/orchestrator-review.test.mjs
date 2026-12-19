@@ -3,6 +3,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   deferred,
   emitStructured,
@@ -18,6 +19,7 @@ import {
   TASK_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   followupUser,
   grantModule,
   lastMessageText,
@@ -122,13 +124,16 @@ test('the orchestrator performs the overall review after the run, refusing findi
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const orchestratorId = delegated.result.value.orchestrator
 
@@ -220,13 +225,16 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-aux', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const orchestratorId = delegated.result.value.orchestrator
 
@@ -330,13 +338,16 @@ test('the Host refuses completion without a pass overall review and wakes an orc
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-wake', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const grantId = delegated.result.value.grantId
 
@@ -434,13 +445,16 @@ test('a findings overall review marks the run needs-decision and surfaces it in 
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-findings-run', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const grantId = delegated.result.value.grantId
 
@@ -527,13 +541,16 @@ test('a run that stops on a failed Task triggers no overall review and surfaces 
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-failed-no-review', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
 
   await waitUntil(async () => {

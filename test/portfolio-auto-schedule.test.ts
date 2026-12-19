@@ -200,7 +200,7 @@ test('an all scope scans every known Workspace feature and skips active runs and
       [`${one}\u0000running`]: {
         workspace: one,
         feature: 'running',
-        mainSessionId: 'main',
+        planningSessionId: 'main',
         status: 'running',
         startedAt: new Date(NOW).toISOString(),
         updatedAt: new Date(NOW).toISOString(),
@@ -210,7 +210,7 @@ test('an all scope scans every known Workspace feature and skips active runs and
       [`${two}\u0000done`]: {
         workspace: two,
         feature: 'done',
-        mainSessionId: 'main',
+        planningSessionId: 'main',
         status: 'completed',
         startedAt: new Date(NOW - 5000).toISOString(),
         updatedAt: new Date(NOW).toISOString(),
@@ -660,7 +660,7 @@ test('the idle backoff skips duplicate scans yet still rescans when scheduling s
       '/ws/one\u0000alpha': {
         workspace: '/ws/one',
         feature: 'alpha',
-        mainSessionId: 'main',
+        planningSessionId: 'main',
         status: 'running',
         startedAt: new Date(NOW).toISOString(),
         updatedAt: new Date(NOW).toISOString(),

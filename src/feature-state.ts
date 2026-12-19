@@ -239,14 +239,14 @@ export interface WorkspaceSessionsView {
 export interface FeatureSessionsInput {
   feature: string
   tasks: readonly Pick<TaskView, 'id' | 'execution' | 'worker'>[]
-  run?: Pick<WorkspaceRunRecord, 'owner' | 'mainSessionId'>
+  run?: Pick<WorkspaceRunRecord, 'owner' | 'planningSessionId'>
 }
 
 /** Input for deriving the Workspace-level `sessions` section. */
 export interface WorkspaceSessionsInput {
   /** Controller Session id from `portfolio-controller.json`, when recorded. */
   controllerSessionId?: string
-  /** Planning Session id from the Workspace record's `mainSessionId`, when recorded. */
+  /** Planning Session id from the Workspace record's `planningSessionId`, when recorded. */
   planningSessionId?: string
   features: readonly FeatureSessionsInput[]
   /**
@@ -272,9 +272,9 @@ function sessionView(
  * Session status. This is a pure function: the caller supplies the lookup.
  *
  * - controller: from `portfolio-controller.json` (idle / busy / cold / unrecorded)
- * - planning: from the Workspace record's `mainSessionId`
+ * - planning: from the Workspace record's `planningSessionId`
  * - orchestrators: one per feature whose run record names `owner` (or, for a
- *   legacy record, the main Session), ordered by feature name
+ *   legacy record, the planning Session), ordered by feature name
  * - workers: the live Worker of every ticket whose execution is `running`,
  *   ordered by feature name then ticket id
  * @param input - Session ids and the live-status lookup.
@@ -288,7 +288,7 @@ export function deriveWorkspaceSessions(input: WorkspaceSessionsInput): Workspac
   for (const feature of features) {
     const owner = typeof feature.run?.owner === 'string' && feature.run.owner.trim() !== ''
       ? feature.run.owner
-      : feature.run?.mainSessionId
+      : feature.run?.planningSessionId
     const orchestratorId = owner
     if (orchestratorId !== undefined && orchestratorId.trim() !== '') {
       orchestrators.push({
@@ -335,7 +335,7 @@ export interface FeatureStateQuery {
   /**
    * Read the explicit `workspace` root as a cross-Workspace read-only
    * projection through `TaskOperations.listForProjection`, without requiring
-   * the calling Session's bound main-Session admission.
+   * the calling Session's bound planning-Session admission.
    *
    * Only the human run-authority `options` list, which spans every known
    * Workspace, sets this. Omitted or false keeps the bound Workspace path
@@ -475,7 +475,7 @@ export function createFeatureStateOperations(
       if (crossWorkspace) {
         // The cross-Workspace read-only projection path: an explicit Workspace
         // root with no binding admission. This is the same ticket read
-        // `TaskOperations.list` performs for a bound main Session, so the
+        // `TaskOperations.list` performs for a bound planning Session, so the
         // derived projection cannot diverge; it never writes.
         if (deps.tasks.listForProjection === undefined) {
           throw new TaskOperationError(
@@ -598,7 +598,7 @@ export function createFeatureStateOperations(
         ...(controllerState.controller?.sessionId === undefined
           ? {}
           : { controllerSessionId: controllerState.controller.sessionId }),
-        ...(record?.mainSessionId === undefined ? {} : { planningSessionId: record.mainSessionId }),
+        ...(record?.planningSessionId === undefined ? {} : { planningSessionId: record.planningSessionId }),
         features: sessionFacts,
         sessionStatus: sessionId => ctx.agents.get(sessionId as Agent['id'])?.status,
       })

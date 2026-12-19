@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator, setTestAutoReviewPass } from './helpers/test-orchestrator-grant.mjs'
 import {
   emitStructured,
   emitText,
@@ -157,18 +158,19 @@ async function followupUser(agent, text) {
   await agent.whenIdle()
 }
 
+setTestAutoReviewPass(false)
+
 async function runFeature(agent, feature, numbers) {
   await followupUser(agent, '/workspace-run')
-  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature })
-  assert.equal(issued.isError, false, issued.text)
+  const issued = await provisionTestOrchestrator(agent, feature)
   const started = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature,
-    grantId: issued.result.value.grantId,
+    grantId: issued.grantId,
     plan: numbers.map(number => runPlan(feature, number)),
   })
   assert.equal(started.isError, false, started.text)
-  assert.equal(started.result.value.status, 'completed', started.result.value.message)
+  assert.equal(started.result.value.status, 'waiting-review', started.result.value.message)
   return started.result.value
 }
 

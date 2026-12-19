@@ -38,7 +38,7 @@ const plan = [{
     skills: [],
     readBoundary: ['Read the assigned task worktree and Workspace docs.'],
     writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-    whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+    whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
   },
 }] as unknown as WorkspaceRunTaskPlan[]
 
@@ -100,7 +100,8 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
   assert.match(prompt, /grant-1/u)
   assert.match(prompt, /"action": "start"/u)
   assert.match(prompt, /Do not call action "issue"/u)
-  assert.match(prompt, /scheduling authority plus this feature's overall review/u)
+  assert.match(prompt, /dispatch Workers, integrate their results and own this feature's overall review/u)
+  assert.match(prompt, /Scheduling belongs to the Portfolio Controller/u)
   assert.match(prompt, /Session working directory is the feature directory/u)
   assert.match(prompt, /\/workspace\/\.scratch\/demo/u)
   assert.match(prompt, /cannot create tickets, change acceptance criteria/u)
@@ -168,7 +169,7 @@ test('the orchestrator tool whitelist is read-only tools plus the scheduling and
   assert.equal(ORCHESTRATOR_MIN_SUBAGENT_DEPTH, 2)
 })
 
-test('a registered orchestrator may use scheduling authority but no definition authority', () => {
+test('a registered orchestrator may dispatch, integrate and review but has no definition authority', () => {
   const sessionId = 'orchestrator-unit'
   registerScope(sessionId)
   try {
@@ -309,7 +310,7 @@ test('a durable orchestrator grant rebuilds the role scope without any in-memory
   const record = {
     workspace: '/workspace',
     feature: 'demo',
-    mainSessionId: 'main-1',
+    planningSessionId: 'main-1',
     owner: 'orchestrator-1',
     grantId: 'grant-1',
     status: 'stopped',

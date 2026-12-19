@@ -6,7 +6,7 @@
  * the durable run record, the serial integration queue and the Task tickets:
  *
  *  - the run set is the run records of the bound Workspace whose
- *    `mainSessionId` or `owner` is this Session (never another Workspace's);
+ *    `planningSessionId` or `owner` is this Session (never another Workspace's);
  *  - one entry per run record, never one per Worker;
  *  - `stage` / `flags` / `counts` are copied from the shared feature-state
  *    reader unchanged (the same projection `superagent_status`, `state` and
@@ -88,7 +88,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
 
       const related = Object.values(runState.runs)
         .filter(run => run.workspace === root)
-        .filter(run => run.mainSessionId === input.sessionId || run.owner === input.sessionId)
+        .filter(run => run.planningSessionId === input.sessionId || run.owner === input.sessionId)
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.feature.localeCompare(right.feature))
 
       const items: RunActivityRun[] = []
@@ -99,7 +99,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
         items.push({
           id: `run:${run.feature}`,
           feature: run.feature,
-          orchestrator: run.owner ?? run.mainSessionId,
+          orchestrator: run.owner ?? run.planningSessionId,
           ...(projection === undefined ? {} : { state: projection }),
           status: runActivityStatusOf({
             ...(projection === undefined ? {} : { stage: projection.stage, flags: projection.flags }),

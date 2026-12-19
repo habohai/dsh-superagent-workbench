@@ -88,7 +88,7 @@ function requestRecord(overrides: Partial<RepairRequest> = {}): RepairRequest {
 }
 
 interface HarnessOptions {
-  records?: { root: string; mainSessionId?: string }[]
+  records?: { root: string; planningSessionId?: string }[]
   rows?: PlanningWakeupTaskRow[]
   requests?: RepairRequest[]
   busy?: boolean
@@ -109,7 +109,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const warnings: string[] = []
   const rows = options.rows ?? []
   const requests = options.requests ?? []
-  const records = options.records ?? [{ root: WORKSPACE, mainSessionId: SESSION }]
+  const records = options.records ?? [{ root: WORKSPACE, planningSessionId: SESSION }]
   const agent = { id: SESSION, status: options.busy === true ? 'running' : 'idle' } as unknown as Agent
   const deps: PlanningWakeupDeps = {
     workspaces: {
@@ -119,8 +119,8 @@ function harness(options: HarnessOptions = {}): Harness {
     },
     tasks: {
       async needYou(input) {
-        // The scan Agent must always name the Workspace's own main Session.
-        assert.equal(String(input.agent.id), records[0]?.mainSessionId)
+        // The scan Agent must always name the Workspace's own planning Session.
+        assert.equal(String(input.agent.id), records[0]?.planningSessionId)
         assert.equal(input.workspace, records[0]?.root)
         return { tasks: rows }
       },
@@ -289,7 +289,7 @@ test('a change in the computed need_you set is delivered once and an unchanged s
   const second = await wakeup.scan()
   assert.equal(prompts.length, 1)
   assert.equal(second.delivered.length, 1)
-  assert.equal(second.delivered[0]?.mainSessionId, SESSION)
+  assert.equal(second.delivered[0]?.planningSessionId, SESSION)
 
   const text = promptText(prompts[0]!)
   assert.equal(text.split('\n')[0], PLANNING_WAKEUP_MARKER)
@@ -579,12 +579,12 @@ test('the prompt builder refuses an empty inventory and keeps the marker first',
   assert.equal(state.capturedAt, undefined, 'no capture time is invented when the caller did not read one')
 })
 
-test('the scan binding accepts only the wake-up scan Agent for the matching main Session', async () => {
+test('the scan binding accepts only the wake-up scan Agent for the matching planning Session', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'planning-wakeup-binding-')))
   const workspace = {
     async list() {
       return {
-        workspaces: [{ root, title: 'bound', initEligible: false, origin: 'imported', registered: true, mainSessionId: 'main-1' }],
+        workspaces: [{ root, title: 'bound', initEligible: false, origin: 'imported', registered: true, planningSessionId: 'main-1' }],
       }
     },
     async requireBoundMain() {

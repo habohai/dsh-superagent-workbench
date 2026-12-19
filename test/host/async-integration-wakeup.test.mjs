@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   emitText,
   emitToolCall,
@@ -288,16 +289,17 @@ test('a delegated run enqueues, keeps dispatching, suspends, wakes and resumes u
   const { workspace, agent } = await createBoundWorkspaceWithRepos('async-wake', ['repo-a'], provider)
   const ticketOne = await writeTicket(workspace, 'demo', '01-first.md', ticketBody('01', 'First widget'))
   const ticketTwo = await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
+  await writeTestSpec(workspace, 'demo')
   const requirement = join(workspace, 'repo-a')
-  await followupUser(agent, '/workspace-run')
-
+  const controller = await ensureTestController(ctx, host, provider)
   const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
   const readRecord = async () => (await new runModule.WorkspaceRunStore().read()).runs[runKey]
   const readGrant = async grantId => (await new grantModule.RunGrantStore().read()).grants[grantId]
   const readQueue = async () => (await new queueModule.IntegrationQueueStore().read()).workspaces[workspace]?.requests ?? []
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan: [runPlan('demo', '01'), runPlan('demo', '02')],
   })
@@ -347,7 +349,7 @@ test('a delegated run enqueues, keeps dispatching, suspends, wakes and resumes u
     `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(value.grantId)}} to continue under that same grant.`,
   ].join('\n')
   await ctx.subagents.sendMessage(
-    agent,
+    controller,
     value.orchestrator,
     [{ type: 'text', text: wakeText }],
     { signal: new AbortController().signal },

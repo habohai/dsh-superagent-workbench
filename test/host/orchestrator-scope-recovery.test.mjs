@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import { deferred, runPlan } from './helpers/workspace-run-script.mjs'
 import {
   RUN_TOOL,
   TASK_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   followupUser,
   nextProvider,
   orchestratorModule,
@@ -24,10 +26,13 @@ test('a completed delegated run is not recorded as run-start-failed after its or
   registerAdapter(provider, sameActivationRunDirector(finishGate))
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-scope-race', ['repo-a'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
+  const controller = await ensureTestController(ctx, host, provider)
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan: [runPlan('demo', '01')],
   })

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   deferred,
   emitText,
@@ -24,6 +25,7 @@ import {
   chatUser,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   followupUser,
   grantModule,
   lastToolMessageText,
@@ -36,9 +38,9 @@ import {
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
 
-test('delegate returns immediately with the orchestrator and grant identity; the main Session keeps chatting while the orchestrator runs the same loop and integrates', async () => {
+test('delegate returns immediately with the orchestrator and grant identity; the planning Session keeps chatting while the orchestrator runs the same loop and integrates', async () => {
   const provider = nextProvider('lifecycle')
-  // The Worker's gate keeps the run in flight while the main Session chats.
+  // The Worker's gate keeps the run in flight while the planning Session chats.
   const workerGate = deferred()
   const gatedWorker = scriptedWorker({ 'demo/01': { gates: [workerGate.promise] } })
   let orchestratorStep = 0
@@ -88,15 +90,18 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const { mainCalls, orchestratorCalls } = registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-e2e', ['repo-a'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   const requirement = join(workspace, 'repo-a')
 
   await followupUser(agent, '/workspace-run')
   assert.equal(mainCalls.length, 1)
+  const controller = await ensureTestController(ctx, host, provider)
 
   const plan = [runPlan('demo', '01')]
   const delegateStarted = Date.now()
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan,
   })
@@ -107,16 +112,16 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(value.status, 'delegated')
   assert.equal(value.workspace, workspace)
   assert.equal(value.feature, 'demo')
-  assert.equal(value.authorizedBy, String(agent.id))
+  assert.equal(value.authorizedBy, String(controller.id))
   assert.ok(value.orchestrator, 'the delegate result names the orchestrator Session')
-  assert.notEqual(value.orchestrator, String(agent.id), 'the orchestrator is a separate Session')
+  assert.notEqual(value.orchestrator, String(controller.id), 'the orchestrator is a separate Session')
   assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.grantId))
   assert.ok(value.grantId, 'the delegate result names the grant')
   assert.ok(delegateElapsed < 3000, `delegate returns before the run finishes (${delegateElapsed}ms)`)
 
   const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
   assert.equal(grant?.orchestrator, value.orchestrator, 'the grant is bound to the orchestrator Session')
-  assert.equal(grant?.authorizedBy, String(agent.id))
+  assert.equal(grant?.authorizedBy, String(controller.id))
 
   // Every plugin tool plus the read-only tools is reachable through the same
   // Host adapter except that the worker is gated: the run cannot be finished.
@@ -143,16 +148,16 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const ticketDuringRun = await readFile(ticketPath, 'utf8')
   assert.equal(ticketDuringRun.includes('**Execution:** done'), false)
 
-  // The main Session is free: it can hold another human conversation while the
+  // The planning Session is free: it can hold another human conversation while the
   // orchestrator's run is still waiting on its gated Worker.
   await chatUser(agent, 'what is the orchestrator doing?')
-  assert.ok(mainCalls.length >= 2, 'the main Session answered while the run was still in flight')
+  assert.ok(mainCalls.length >= 2, 'the planning Session answered while the run was still in flight')
   assert.equal(
     agent.session.snapshotEvents()
       .some(event => event.type === 'assistant/message'
         && JSON.stringify(event.data).includes('main acknowledged')),
     true,
-    'the main Session kept chatting with the human',
+    'the planning Session kept chatting with the human',
   )
 
   workerGate.resolve()
@@ -174,7 +179,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const record = (await new runModule.WorkspaceRunStore().read())
     .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
   assert.equal(record?.grantId, value.grantId)
-  assert.equal(record?.mainSessionId, String(agent.id), 'the run still belongs to the authorizing main Session')
+  assert.equal(record?.planningSessionId, String(controller.id), 'the run records the authorizing controller Session')
   assert.equal(record?.owner, value.orchestrator, 'the run state records the orchestrator as owner')
   assert.equal(record?.status, 'completed')
   // The run record is written just before finalize revokes the grant; wait
@@ -187,15 +192,15 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(revoked?.status, 'revoked', 'the terminal run revokes the orchestrator grant')
 
   assert.equal(orchestratorAgent.session.header.origin, 'subagent')
-  assert.equal(orchestratorAgent.session.header.parentSession, agent.id)
+  assert.equal(orchestratorAgent.session.header.parentSession, controller.id)
   assert.equal(orchestratorAgent.session.header.delegationDepth, 1)
   assert.equal(
     orchestratorAgent.session.header.agentPreset,
     agent.session.header.agentPreset,
-    'the orchestrator joins the main Session preset generation',
+    'the orchestrator joins the planning Session preset generation',
   )
   assert.equal(orchestratorCalls.length >= 1, true)
-  assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the main Session model route')
+  assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the planning Session model route')
   assert.equal(orchestratorCalls[0].model, 'fake-model')
 
   // A successful run clears any orchestrator failure row for the feature.

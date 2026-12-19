@@ -1,7 +1,7 @@
 /**
  * Context-record operations. Writes always resolve the Workspace from the
  * acting Session's current working directory and require that Session to be
- * the Workspace's bound main Session.
+ * the Workspace's bound planning Session.
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'

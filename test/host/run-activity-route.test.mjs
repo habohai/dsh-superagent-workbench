@@ -160,11 +160,11 @@ test('the activity read projects this Session\'s runs with the shared state proj
   const now = new Date().toISOString()
   const queueStartedAt = new Date(Date.now() - 7_000).toISOString()
   const records = {
-    // The bound main Session's delegated run: owner is the orchestrator Session.
+    // The bound planning Session's delegated run: owner is the orchestrator Session.
     [`${canonical}\u0000demo`]: {
       workspace: canonical,
       feature: 'demo',
-      mainSessionId: agent.id,
+      planningSessionId: agent.id,
       owner: 'orchestrator-activity-session',
       grantId: 'grant-activity-1',
       status: 'waiting-integration',
@@ -181,7 +181,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
     [`${canonical}\u0000reviewing`]: {
       workspace: canonical,
       feature: 'reviewing',
-      mainSessionId: agent.id,
+      planningSessionId: agent.id,
       owner: agent.id,
       grantId: 'grant-activity-2',
       status: 'waiting-review',
@@ -195,7 +195,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
     [`${canonical}\u0000someone-else`]: {
       workspace: canonical,
       feature: 'someone-else',
-      mainSessionId: 'someone-else-session',
+      planningSessionId: 'someone-else-session',
       owner: 'someone-else-session',
       grantId: 'grant-activity-other',
       status: 'running',
@@ -209,7 +209,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
     ['/elsewhere/run-activity\u0000demo']: {
       workspace: '/elsewhere/run-activity',
       feature: 'demo',
-      mainSessionId: agent.id,
+      planningSessionId: agent.id,
       owner: agent.id,
       grantId: 'grant-activity-elsewhere',
       status: 'running',
@@ -343,7 +343,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
   )
 })
 
-test('the activity read keeps the read-route admission and rejects malformed queries and non-main Sessions', async () => {
+test('the activity read keeps the read-route admission and rejects malformed queries and non-planning Sessions', async () => {
   const base = await freshDir('run-activity-validation')
   const root = join(base, 'run-activity-validation')
   await mkdir(root, { recursive: true })
@@ -384,7 +384,7 @@ test('the activity read keeps the read-route admission and rejects malformed que
   assert.equal(outsiderRoute.status, 403)
   assert.equal(outsiderRoute.value.error.code, 'not-main-session')
 
-  // An empty activity read (a bound main Session with no run record) is a
+  // An empty activity read (a bound planning Session with no run record) is a
   // valid 200 with an empty run list, not an error.
   const empty = await readRoute({ sessionId: agent.id, action: 'activity' })
   assert.equal(empty.status, 200, empty.text)

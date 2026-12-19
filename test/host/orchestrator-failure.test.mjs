@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
   deferred,
   emitText,
@@ -15,6 +16,7 @@ import {
   TASK_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   followupUser,
   grantModule,
   messageText,
@@ -62,14 +64,17 @@ test('an orchestrator model error becomes a need-you row asking to re-authorize 
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-model-error', ['repo-a'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const value = delegated.result.value
 
@@ -103,10 +108,11 @@ test('an orchestrator model error becomes a need-you row asking to re-authorize 
   assert.equal(grant?.revokedReason, 'orchestrator-failed')
 
   // Because the unused grant was revoked, the human can re-authorize with a
-  // fresh explicit invocation and the main Session can delegate again.
+  // fresh explicit invocation and the planning Session can delegate again.
   await followupUser(agent, '/workspace-run')
-  const again = await callTool(ctx, agent, RUN_TOOL, {
+  const again = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
+    workspace,
     feature: 'demo',
     plan: [runPlan('demo', '01')],
   })
@@ -136,14 +142,17 @@ test('a failed orchestrator Workspace check refuses the start and never begins t
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-workspace-check', ['repo-a'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await followupUser(agent, '/workspace-run')
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const value = delegated.result.value
 
@@ -186,6 +195,7 @@ test('a successful run start and a successful run completion clear the feature o
   registerAdapter(provider, director)
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-failure-clear', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   await followupUser(agent, '/workspace-run')
 
   const recordStaleFailure = async (message) => {
@@ -202,11 +212,13 @@ test('a successful run start and a successful run completion clear the feature o
   await recordStaleFailure('An earlier attempt never started.')
   assert.equal((await orchestratorModule.readOrchestratorFailures(workspace)).length, 1)
 
-  const delegated = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'delegate',
-    feature: 'demo',
-    plan: [runPlan('demo', '01')],
-  })
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
   assert.equal(delegated.isError, false, delegated.text)
   const value = delegated.result.value
 

@@ -10,6 +10,7 @@ import {
   runGit,
   workspaceIndexV2,
 } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
@@ -149,7 +150,7 @@ function runPlan(feature, number, slots) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
     },
   }
 }
@@ -169,7 +170,7 @@ function packetArgs(repos) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
     },
   }
 }
@@ -302,12 +303,8 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
 }
 
 async function issueGrant(agent, feature) {
-  const issued = await callTool(ctx, agent, RUN_TOOL, {
-    action: 'issue',
-    feature,
-  })
-  assert.equal(issued.isError, false, issued.text)
-  return issued.result.value.grantId
+  const provisioned = await provisionTestOrchestrator(agent, feature)
+  return provisioned.grantId
 }
 
 test('two contract repositories keep their own tags and the Task Packet references both of them', async () => {

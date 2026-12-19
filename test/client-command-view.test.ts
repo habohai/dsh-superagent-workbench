@@ -498,7 +498,7 @@ test('the row expands and collapses with an accessible button and pretty JSON', 
     assert.equal(detail.hidden, false)
     assert.equal(detail.style.display, 'flex')
     const text = container.textContent ?? ''
-    assert.match(text, /Binds the current Session as the main Session of an existing Workspace\./)
+    assert.match(text, /Binds the current Session as the planning Session of an existing Workspace\./)
     assert.match(text, /Request JSON/)
     assert.match(text, /Result JSON/)
     assert.match(text, /Collapse details/)

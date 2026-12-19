@@ -28,7 +28,7 @@ interface WorkspaceRecord {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -52,7 +52,7 @@ interface InitWorkspace {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -130,7 +130,7 @@ function initWorkspace(workspace: WorkspaceRecord): InitWorkspace {
     title: workspace.title,
     initEligible: workspace.initEligible,
     origin: workspace.origin,
-    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
     ...(workspace.projectId === undefined ? {} : { projectId: workspace.projectId }),
     registered: workspace.registered,
   }
@@ -149,7 +149,7 @@ function createInitHarness(
   }
   const find = (root: string | undefined, agentId: string): WorkspaceRecord | undefined => {
     if (root !== undefined) return workspaces.find(workspace => workspace.root === root)
-    return workspaces.find(workspace => workspace.mainSessionId === agentId)
+    return workspaces.find(workspace => workspace.planningSessionId === agentId)
   }
   const statusFor = (root: string): InitStatus => {
     const status = statuses[root]
@@ -256,7 +256,7 @@ function createInitHarness(
         ...(status.requirementSource === undefined ? {} : { requirementSource: status.requirementSource }),
         selectedAt,
         prompted: range !== 4,
-        ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+        ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
         instruction: 'fixed initialization prompt',
         message: 'selected',
       })
@@ -405,7 +405,7 @@ function newWorkspace(overrides: Partial<WorkspaceRecord> = {}): WorkspaceRecord
     title: 'New Workbench',
     initEligible: true,
     origin: 'created',
-    mainSessionId: 'session-1',
+    planningSessionId: 'session-1',
     projectId: 'project-1',
     registered: true,
     ...overrides,
@@ -572,7 +572,7 @@ test('an uninitialized imported Workspace has a manual init entry and never auto
     title: 'Old Workbench',
     initEligible: false,
     origin: 'imported',
-    mainSessionId: undefined,
+    planningSessionId: undefined,
   })
   const harness = createInitHarness([workspace], {
     '/w/old': initialStatus({ eligible: false, autoPrompt: false }),
@@ -587,8 +587,8 @@ test('an uninitialized imported Workspace has a manual init entry and never auto
 })
 
 test('the Client auto-opens the plugin tab when the mounted Session needs the initialization prompt', async () => {
-  const needing = newWorkspace({ root: '/w/needing', title: 'Needing', mainSessionId: 'session-1' })
-  const quiet = newWorkspace({ root: '/w/quiet', title: 'Quiet', mainSessionId: 'session-2' })
+  const needing = newWorkspace({ root: '/w/needing', title: 'Needing', planningSessionId: 'session-1' })
+  const quiet = newWorkspace({ root: '/w/quiet', title: 'Quiet', planningSessionId: 'session-2' })
   const harness = createInitHarness([needing, quiet], {
     '/w/needing': initialStatus({ promptShown: false, autoPrompt: true }),
     '/w/quiet': initialStatus({ promptShown: true, autoPrompt: false, range: 1, rangeLabel: 'AGENTS basic info only', selectedAt: '2026-12-15', source: 'state' }),

@@ -26,7 +26,7 @@ const WORKSPACE_SUMMARY_SCHEMA = {
     title: { type: 'string', required: true },
     initEligible: { type: 'boolean', required: true },
     origin: { type: 'string', required: true },
-    mainSessionId: { type: 'string' },
+    planningSessionId: { type: 'string' },
     projectId: { type: 'string' },
     registered: { type: 'boolean', required: true },
   },
@@ -142,7 +142,7 @@ export function registerWorkspaceTools(
           : `${result.workspaces.length} Workspace(s) known to Superagent Workbench:\n`
             + result.workspaces.map(workspace => (
               `- ${workspace.title} (${workspace.root}) — ${workspace.initEligible ? 'new, initialization eligible' : 'existing'}`
-              + (workspace.mainSessionId === undefined ? '' : `, main Session ${workspace.mainSessionId}`)
+              + (workspace.planningSessionId === undefined ? '' : `, planning Session ${workspace.planningSessionId}`)
             )).join('\n')
         return {
           action,
@@ -276,7 +276,7 @@ export function registerWorkspaceTools(
 
   guardToolFromWorkers(ctx, {
     toolName: WORKSPACE_TOOL_NAME,
-    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the main Session.',
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the planning Session.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_WORKSPACE_FORBIDDEN' },
   })
 }
