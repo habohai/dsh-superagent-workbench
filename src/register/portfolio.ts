@@ -91,8 +91,10 @@ export {
   PORTFOLIO_AUTO_SCHEDULE_MARKER,
   PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS,
   PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX,
+  PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX,
   buildPortfolioAutoSchedulePrompt,
   createPortfolioAutoScheduler,
+  portfolioAutoScheduleStateVersion,
   scanPortfolioAutoSchedule,
 } from '../portfolio-auto-schedule.js'
 export type {
@@ -107,6 +109,7 @@ export type {
   PortfolioAutoSchedulerDeps,
   PortfolioAutoSchedulerOptions,
   PortfolioAutoScheduleRuntime,
+  PortfolioAutoScheduleWakeState,
 } from '../portfolio-auto-schedule.js'
 export { WORKSPACE_BATCH_SKILL_NAME } from '../skills.js'
 

@@ -31,6 +31,7 @@ const MAX_DEPTH_PATCH = `- id: subagent
 
 const STATE_DIR = 'dsh-superagent-workbench'
 const AUTO_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
+const AUTO_STATE_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_STATE '
 
 let host
 let ctx
@@ -44,6 +45,7 @@ const autoState = {
   activeWorkers: 0,
   maxActiveWorkers: 0,
   prompts: 0,
+  wakeStates: [],
 }
 const workerBehaviors = {}
 
@@ -201,6 +203,11 @@ function autoPairsFrom(text) {
   return line === undefined ? undefined : JSON.parse(line.slice(AUTO_PAIRS_PREFIX.length))
 }
 
+function autoStateFrom(text) {
+  const line = text.split('\n').reverse().find(row => row.startsWith(AUTO_STATE_PREFIX))
+  return line === undefined ? undefined : JSON.parse(line.slice(AUTO_STATE_PREFIX.length))
+}
+
 const reviewedGrants = new Set()
 
 function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
@@ -264,6 +271,7 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
         const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
         if (pairs !== undefined) {
           state.prompts += 1
+          state.wakeStates?.push({ pairs, state: autoStateFrom(text) })
           const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`)
             && !(state.suppressAutoDelegation?.has(`${pair.workspace}\u0000${pair.feature}`) ?? false))
           if (pending !== undefined) {
@@ -348,6 +356,50 @@ test('granting the run authority automatically starts an in-scope ready feature 
   // The controller was woken by the Host, not by a human /workspace-implement-spec.
   assert.ok(autoState.prompts > 0)
   assert.ok(controller)
+})
+
+test('the auto-schedule wake carries a comparable state version and the time the values were read', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-state')
+  const feature = 'auto-state'
+  await seedReadyFeature(target.workspace, feature)
+  const key = `${target.workspace}\u0000${feature}`
+  autoState.suppressAutoDelegation.add(key)
+  const baseline = autoState.wakeStates.length
+  try {
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: target.workspace, feature }] },
+    })
+    assert.equal(granted.ok, true, granted.text)
+    const namesFeature = entry => entry.pairs.some(
+      pair => pair.workspace === target.workspace && pair.feature === feature,
+    )
+    await waitUntil(
+      () => autoState.wakeStates.slice(baseline).some(namesFeature),
+      'the auto-schedule wake with its state line',
+    )
+    const entry = autoState.wakeStates.slice(baseline).find(namesFeature)
+    assert.ok(entry, 'the Host wake for the granted feature was observed')
+    assert.deepEqual(entry.pairs, [
+      { workspace: target.workspace, feature, ready: [`${feature}/01`] },
+    ])
+    const state = entry.state
+    assert.ok(state, 'the auto-schedule wake carries a machine-readable state line')
+    const { portfolioAutoScheduleStateVersion } = await import(
+      pathToFileURL(join(host.workspace, 'lib', 'portfolio-auto-schedule.js')).href
+    )
+    assert.match(state.version, /^[0-9a-f]{64}$/u)
+    assert.equal(
+      state.version,
+      portfolioAutoScheduleStateVersion(entry.pairs),
+      'the version recomputes from the pairs snapshot the message names',
+    )
+    assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the state line names when the values were read')
+  } finally {
+    await callAuthority(target.agent, { action: 'revoke' })
+    autoState.suppressAutoDelegation.delete(key)
+  }
 })
 
 test('a feature whose run is already active is never started a second time', async () => {
@@ -532,6 +584,7 @@ test('the authority and automatic scheduling resume after a Host restart without
       activeWorkers: 0,
       maxActiveWorkers: 0,
       prompts: 0,
+      wakeStates: [],
     }
     const firstAdapter = await installScriptedAdapter(firstCtx, firstHost, firstState, {})
     try {
@@ -616,6 +669,7 @@ test('the authority and automatic scheduling resume after a Host restart without
       activeWorkers: 0,
       maxActiveWorkers: 0,
       prompts: 0,
+      wakeStates: [],
     }
     await installScriptedAdapter(secondCtx, secondHost, secondState, {})
 

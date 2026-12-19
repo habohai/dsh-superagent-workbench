@@ -10,6 +10,11 @@
  * `superagent_portfolio` `delegate` action, building the same Task Packet plan
  * it would build for a manually authorized run.
  *
+ * Each wake message also carries `SUPERAGENT_AUTO_SCHEDULE_STATE `, the
+ * content version of the exact candidate snapshot the message names plus the
+ * time those state values were read, so a recipient can recompute the version
+ * and tell whether the message is stale.
+ *
  * The Host never starts a run itself and never invents a plan: authorization is
  * the run authority, the plan stays the controller's read-only-derived work,
  * and every existing constraint still applies unchanged —
@@ -56,12 +61,24 @@ import { activeRunGrant, expireRunGrants } from './run-grant.js'
 import type { RunGrantState, RunGrantStore } from './run-grant.js'
 import { workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunState, WorkspaceRunStore } from './workspace-run.js'
+import { wakeupStateVersion } from './wakeup-state-version.js'
 
 /** First line marker of the Host wake message that asks the controller to schedule. */
 export const PORTFOLIO_AUTO_SCHEDULE_MARKER = 'SUPERAGENT_AUTO_SCHEDULE'
 
 /** Prefix of the machine-readable candidate line in the wake message. */
 export const PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
+
+/**
+ * Prefix of the machine-readable state line in the wake message.
+ *
+ * The line carries the content version of the live candidate snapshot the
+ * message was generated from plus the time those state values were read. A
+ * recipient can re-read the current authorized-scope candidates and compare
+ * their version with the one in the message: a different version means this
+ * message is stale.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_STATE '
 
 /**
  * Default sweep cadence. A short interval keeps "granting starts scheduling"
@@ -112,6 +129,14 @@ export interface PortfolioAutoScheduleCandidate {
   feature: string
   /** Ready Task ids of that feature, in ticket order. */
   ready: string[]
+}
+
+/** The machine-readable state line an auto-schedule wake message carries. */
+export interface PortfolioAutoScheduleWakeState {
+  /** Content version of the live candidate snapshot the message carries. */
+  version: string
+  /** ISO 8601 time the state values were read from the current candidate scan. */
+  capturedAt?: string
 }
 
 /** One in-scope pair the sweep did not schedule, with a machine-readable reason. */
@@ -360,6 +385,29 @@ export async function scanPortfolioAutoSchedule(
   }
 }
 
+function autoScheduleStateValue(candidate: PortfolioAutoScheduleCandidate): unknown[] {
+  // The ready Task ids are a set: reordering them does not change the state.
+  return ['candidate', candidate.workspace, candidate.feature, [...candidate.ready].sort()]
+}
+
+/**
+ * Content version of one live auto-schedule candidate snapshot.
+ *
+ * Deterministic and order-independent: the same state values always produce
+ * the same version, and a change of any candidate's workspace / feature / ready
+ * Task ids produces a different one. It is the value carried on the wake
+ * message's `SUPERAGENT_AUTO_SCHEDULE_STATE` line, so a recipient that re-reads
+ * the current authorized-scope candidates can recompute it with this same
+ * function and tell whether the message is stale.
+ * @param candidates - the current auto-schedule candidate snapshot.
+ * @returns a SHA-256 hex digest of the state values.
+ */
+export function portfolioAutoScheduleStateVersion(
+  candidates: readonly PortfolioAutoScheduleCandidate[],
+): string {
+  return wakeupStateVersion(candidates.map(autoScheduleStateValue))
+}
+
 /**
  * Build the deterministic Host wake message for one sweep.
  *
@@ -367,13 +415,17 @@ export async function scanPortfolioAutoSchedule(
  * to start them through `delegate` with the ordinary Task Packet plan rules,
  * and restates the constraints it must not cross. The machine-readable pairs
  * line lets a scripted Session (and the tests) read the same list without
- * parsing prose.
- * @param input - the active authority and the scanned candidates.
+ * parsing prose; the state line carries the content version of exactly that
+ * candidate snapshot plus the time those state values were read, so the
+ * recipient can tell whether this message is stale.
+ * @param input - the active authority, the scanned candidates and the optional
+ *   time those state values were read.
  * @returns the complete wake message text.
  */
 export function buildPortfolioAutoSchedulePrompt(input: {
   authority: PortfolioRunAuthorityRecord
   candidates: readonly PortfolioAutoScheduleCandidate[]
+  capturedAt?: string
 }): string {
   const { authority, candidates } = input
   const pairs = candidates.map(candidate => ({
@@ -381,6 +433,10 @@ export function buildPortfolioAutoSchedulePrompt(input: {
     feature: candidate.feature,
     ready: [...candidate.ready],
   }))
+  const state: PortfolioAutoScheduleWakeState = {
+    version: portfolioAutoScheduleStateVersion(candidates),
+    ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
+  }
   return [
     PORTFOLIO_AUTO_SCHEDULE_MARKER,
     `The Portfolio Controller run authority ${authority.id} is active, covering `
@@ -401,6 +457,7 @@ export function buildPortfolioAutoSchedulePrompt(input: {
       + 'a start, report the refusal and do not retry it.',
     'After scheduling, reply with one short report naming what started and what was refused.',
     `${PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX}${JSON.stringify(pairs)}`,
+    `${PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX}${JSON.stringify(state)}`,
   ].join('\n')
 }
 
@@ -752,7 +809,16 @@ export function createPortfolioAutoScheduler(
         'The previous wake for this exact candidate set could not be delivered; retrying later.',
       )
     }
-    const text = buildPortfolioAutoSchedulePrompt({ authority, candidates: scan.candidates })
+    // The state line describes exactly the live candidate snapshot the scan in
+    // this tick read, captured when the message is generated (never a value
+    // remembered from an earlier tick or event). The scheduler's clock is
+    // Date.now by default.
+    const capturedAt = new Date(now()).toISOString()
+    const text = buildPortfolioAutoSchedulePrompt({
+      authority,
+      candidates: scan.candidates,
+      capturedAt,
+    })
     try {
       await deps.runtime.prompt({
         requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
