@@ -32,6 +32,7 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { SkillRegistration } from '@deepseek-ai/dsh-skill'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
@@ -46,6 +47,8 @@ import type {
   RepairRequestSettledStatus,
   RepairRequestState,
 } from './repair-requests.js'
+import { PortfolioControllerStore } from './portfolio-controller.js'
+import { createRepairSettlementNotifier } from './planning-wakeup.js'
 import { stripSkillFrontmatter } from './skills.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -176,6 +179,15 @@ export interface WorkspaceRepairDeps extends RepairReportDeps {
     read(): Promise<RepairRequestState>
     run<T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T>
   }
+  /**
+   * Reverse notification called after a settle has been written. It must not
+   * throw; even when it does, the settle still succeeds and only a readable
+   * warning is logged. When omitted, `registerWorkspaceRepairTools` wires the
+   * Host notifier (controller Session prompt + durable notification journal).
+   */
+  notifySettled?: (request: RepairRequest) => Promise<unknown>
+  /** Readable logger for a notification failure that escaped the notifier. */
+  warn?: (message: string, detail?: unknown) => void
 }
 
 /** Input for one settle write through the `superagent_repair` tool. */
@@ -381,7 +393,7 @@ export async function settleWorkspaceRepairRequest(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   const sessionId = String(input.agent.id)
-  return deps.repairRequests.run(async (state) => {
+  const settled = await deps.repairRequests.run(async (state) => {
     const existing = state.requests[id]
     if (existing !== undefined && existing.workspace !== bound.workspace.root) {
       throw new RepairRequestError(
@@ -401,6 +413,21 @@ export async function settleWorkspaceRepairRequest(
       ...(input.now === undefined ? {} : { now: input.now }),
     })
   })
+  // The terminal ledger write above is the settle. The reverse notification is
+  // best effort: a failed or missing controller never turns the settled write
+  // into a failed tool call, and the notifier records a readable failure for
+  // its own retry instead of dropping it.
+  if (deps.notifySettled !== undefined) {
+    try {
+      await deps.notifySettled(settled)
+    } catch (error) {
+      deps.warn?.(
+        `superagent: notifying the Portfolio Controller after settling repair request ${settled.id} failed`,
+        error,
+      )
+    }
+  }
+  return settled
 }
 
 function settledLine(example: RepairReportSettledExample | undefined): string {
@@ -560,6 +587,29 @@ const REPAIR_TOOL_RESULT_SCHEMA = {
  * @param deps - the Workspace binding, the `need_you` scan and the ledger.
  */
 export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): void {
+  // The settle path gets the Host reverse notifier by default: the settle is
+  // already written, so every notification failure is caught and logged in the
+  // durable journal. Tests may inject their own `notifySettled` seam.
+  let notifySettled = deps.notifySettled
+  let warn = deps.warn
+  if (notifySettled === undefined) {
+    const notifier = createRepairSettlementNotifier({
+      controller: new PortfolioControllerStore(),
+      prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    })
+    notifySettled = request => notifier.notifySettled(request)
+    warn = warn ?? ((message, detail) => ctx.logger.warn(message, detail))
+    ctx.effect(() => {
+      void notifier.retryPending()
+      return () => notifier.stop()
+    }, 'superagent: repair settlement notifications')
+  }
+  const settleDeps: WorkspaceRepairDeps = {
+    ...deps,
+    ...(notifySettled === undefined ? {} : { notifySettled }),
+    ...(warn === undefined ? {} : { warn }),
+  }
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_REPAIR_TOOL_NAME,
     description: localizeHostText(ctx, REPAIR_TOOL_DESCRIPTION, REPAIR_TOOL_DESCRIPTION_ZH),
@@ -598,7 +648,7 @@ export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepair
       }
       const action = args.action ?? 'read'
       if (action === 'settle') {
-        const request = await settleWorkspaceRepairRequest(deps, {
+        const request = await settleWorkspaceRepairRequest(settleDeps, {
           agent: exec.agent,
           requestId: args.requestId ?? '',
           status: args.status ?? '',
