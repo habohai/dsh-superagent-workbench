@@ -80,7 +80,7 @@
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立，不 fetch/rebase/push。
 - 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；不建持久化文件，Worker Session log 是实际输入记录。
-- Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。
+- Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。Worker 的 cwd 不变：任务根目录位于 feature 目录之下，DSH 的 AGENTS.md 链（项目根到 cwd 之间）也会带上 `.scratch/<feature>/AGENTS.md`；编排者自己的 cwd 是 `.scratch/<feature>/`（见 runs 域文档）。
 - Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用，`structured_output` 保留；Worker 不能写票或 Context。
 - Report：`done` 必须有非空验证证据；非 `done` 必须说明原因与已完成部分；写 Task 的 `done` Report 还必须在 `commits` 中列出至少一个 commit SHA，供集成校验；无效或缺失 Report 记为 failed，不伪造成功。
 - Worker 指引写在每个 Task Packet 的 Delivery contract 规则（全局生效）：Worker 只跑与本次改动相关的测试加 build/typecheck，不再要求全量；Report 的 `verification` 必须写实际执行的命令与结果。Host 不解析、也不重跑 Worker 的命令。票面 acceptance、委派 plan 或仓库 `testEnvironment` 仍写 `pnpm check` 之类全量命令的旧模板措辞不改变这一点：Delivery contract 明确那属于集成后 Host 验证闸门的要求、不是 Worker 要跑的命令；`testEnvironment` 只描述相关测试的环境或命令。

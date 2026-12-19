@@ -27,7 +27,7 @@ import type { WorkspaceOperations, WorkspaceResult } from './workspace-operation
 import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
 import { WorkspaceRunStore } from './workspace-run.js'
@@ -414,6 +414,22 @@ export function orchestratorSessionName(feature: string, grantId: string): strin
 }
 
 /**
+ * The working directory of one orchestrator Session: the delegated feature's
+ * directory under the Workspace root. DSH's agent-instructions chain follows
+ * the Session cwd, so starting the orchestrator here lets it load the
+ * feature-level `.scratch/<feature>/AGENTS.md` next to the Workspace-level
+ * instructions. This is only the Session cwd: the orchestrator still resolves
+ * its Workspace from the grant's scope root (withOrchestratorWorkspaceBinding)
+ * and the Worker cwd is unchanged.
+ * @param workspace - the Workspace root recorded on the run grant.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the absolute feature directory.
+ */
+export function orchestratorWorkingDirectory(workspace: string, feature: string): string {
+  return join(workspace, '.scratch', feature)
+}
+
+/**
  * The initial prompt of one orchestrator Session. It names the grant and the
  * one loop action to call; the plan stays Host-side so the orchestrator can
  * never rewrite acceptance criteria or permissions.
@@ -430,6 +446,8 @@ export function orchestratorPrompt(input: {
     `# ${ORCHESTRATOR_PROMPT_MARKER}`,
     '',
     `You are the run orchestrator for Superagent feature ${JSON.stringify(input.feature)} in the Workspace at ${input.workspace}.`,
+    `Your Session working directory is the feature directory ${JSON.stringify(orchestratorWorkingDirectory(input.workspace, input.feature))}: `
+      + `DSH's AGENTS.md chain loads the feature-level instructions from here. Your Workspace tools still resolve the Workspace from the grant root, not from this cwd.`,
     `The main Session authorized one run under run grant ${input.grantId} after a real human /workspace-run invocation.`,
     `The main Session delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
     '',

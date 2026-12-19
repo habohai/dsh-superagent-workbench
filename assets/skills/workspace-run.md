@@ -65,7 +65,12 @@ same one-shot human authorization.
    `{"action": "delegate", "feature": "<feature>", "plan": [...]}` (omit
    `feature` only when there is a single feature). The Host issues a durable run
    grant, spawns one Run Orchestrator child Session bound to it, and returns
-   immediately with the orchestrator Session id, its name and the grant id. Do
+   immediately with the orchestrator Session id, its name and the grant id. The
+   orchestrator Session's cwd is `.scratch/<feature>/` (not the Workspace
+   root): the DSH AGENTS.md chain then carries the feature-level
+   `.scratch/<feature>/AGENTS.md` along with the Workspace-level `AGENTS.md`.
+   Its Workspace resolution still uses the grant root, not this cwd, and the
+   Worker cwd is unchanged (the task worktree). Do
    not call action `start` for the orchestrator's grant yourself and do not call
    `superagent_worker` directly, schedule, or confirm each Worker yourself. The
    orchestrator runs the same `superagent_run` loop under the grant with the
