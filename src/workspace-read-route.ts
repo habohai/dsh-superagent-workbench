@@ -15,6 +15,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createGitRunner } from './git-runner.js'
+import type { GitRunner } from './git-runner.js'
 import type { InitOperations } from './init-operations.js'
 import {
   WORKSPACE_PANEL_READ_PATH,
@@ -27,6 +29,15 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import { createFeatureStateReader } from './feature-state-tools.js'
 import type { FeatureStateReader } from './feature-state-tools.js'
+import { createWorkspaceRepositoriesReader } from './repository-state.js'
+import type { WorkspaceRepositoriesReader } from './repository-state.js'
+
+/**
+ * Conservative Git limits for the direct `handleWorkspaceReadRequest` default.
+ * The plugin registration passes the shared runner configured by `Config.git`,
+ * so this default only applies to callers that invoke the handler without it.
+ */
+const DEFAULT_READ_GIT_LIMITS = { timeoutMs: 30_000, concurrency: 2 } as const
 
 /**
  * The read actions this route accepts. They are the shared panel contract
@@ -110,6 +121,9 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   if (action === 'need-you' && path !== null) {
     throw invalidRequest('The need-you read accepts no path.')
   }
+  if (action === 'repositories' && path !== null) {
+    throw invalidRequest('The repositories read accepts no path.')
+  }
   if (action === 'state' && path !== null) {
     throw invalidRequest('The state read accepts no path.')
   }
@@ -126,6 +140,7 @@ async function executeRead(
   initOperations: InitOperations,
   taskOperations: TaskOperations,
   featureStates: FeatureStateReader,
+  repositories: WorkspaceRepositoriesReader,
   query: WorkspaceReadRouteQuery,
   signal: AbortSignal,
 ): Promise<unknown> {
@@ -152,6 +167,13 @@ async function executeRead(
     // WorkspaceOperations.requireBoundMain. The value is exactly the
     // WorkspaceFeatureState the superagent_status tool returns without feature.
     return await featureStates.read({ agent, signal })
+  }
+  if (query.action === 'repositories') {
+    // The Environment rows' read-only remote: the Workspace repository table
+    // plus local Git state. Unlike the overview/init reads it has no
+    // superagent-workspace command fallback; an unbound/unknown Workspace is
+    // the empty result, which the Client renders as no rows.
+    return await repositories.read({ agent, signal })
   }
   return await initOperations.status({
     agent,
@@ -185,6 +207,8 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
  * @param request - admitted Fetch request from WebServer.
  * @param featureStates - shared reader for the `state` action; defaults to the
  *   same reader the tool registration uses.
+ * @param repositories - reader for the `repositories` action; defaults to a
+ *   reader over the configured operations with a conservative local Git runner.
  * @returns JSON success or a stable typed error envelope.
  */
 export async function handleWorkspaceReadRequest(
@@ -197,10 +221,16 @@ export async function handleWorkspaceReadRequest(
     workspace: operations,
     tasks: taskOperations,
   }),
+  repositories: WorkspaceRepositoriesReader = createWorkspaceRepositoriesReader(
+    operations,
+    createGitRunner(DEFAULT_READ_GIT_LIMITS),
+  ),
 ): Promise<Response> {
   try {
     const query = parseQuery(new URL(request.url))
-    const value = await executeRead(ctx, operations, initOperations, taskOperations, featureStates, query, request.signal)
+    const value = await executeRead(
+      ctx, operations, initOperations, taskOperations, featureStates, repositories, query, request.signal,
+    )
     return successResponse(value)
   } catch (error) {
     if (error instanceof WorkspaceOperationError) {
@@ -220,12 +250,15 @@ export async function handleWorkspaceReadRequest(
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param git - shared local Git runner; defaults to a conservative runner when
+ *   the registration is called directly without the plugin's configured one.
  */
 export function registerWorkspaceReadRoute(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  git: GitRunner = createGitRunner(DEFAULT_READ_GIT_LIMITS),
 ): void {
   if (typeof ctx.inject !== 'function') return
   // A child fiber waits for the optional service; a base-only Host leaves it
@@ -233,6 +266,7 @@ export function registerWorkspaceReadRoute(
   // One reader per route registration: the `state` action reads the same
   // feature-state.ts derivation the tool registration uses.
   const featureStates = createFeatureStateReader(ctx, { workspace: operations, tasks: taskOperations })
+  const repositories = createWorkspaceRepositoriesReader(operations, git)
   ctx.inject(['webServer'], (scope) => {
     const webServer = (scope as unknown as { webServer?: WorkspaceReadWebServer }).webServer
     if (webServer === undefined) return
@@ -246,6 +280,7 @@ export function registerWorkspaceReadRoute(
         taskOperations,
         request,
         featureStates,
+        repositories,
       ),
     }
     if (typeof scope.effect === 'function') {

@@ -13,6 +13,7 @@
 | `dsh-superagent-workbench` | `.git-store` | `dev` | `dsh-superagent-workbench` |
 
 - 同一真实仓库可以有多个 slot，分支与仓库名保持不变；文档统一放在工作区根的 `docs/`。
+- 仓库表可选地带 `类型`（`dev` / `contract` / `reference`）与 `契约 tag` 列；类型缺失或无法识别按 `dev`，契约 tag 只表示该契约仓当前的 tag，不比较是否落后主干（见 [客户端与面板](client.md) 的「环境仓库行」）。
 - 插件按仓库槽位集成与验证：`verify.repos[<slot>]` 按槽位映射命令与超时，见索引页「Host 配置要求」。
 - Task 可在每个仓库建一棵任务工作树（见 [任务与工作流](tasks.md)）；集成与清理见 [验证与集成](verify.md)。
 

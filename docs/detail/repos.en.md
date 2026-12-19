@@ -13,6 +13,7 @@ The current Workspace `feat-superagent-v2` repository worktrees (from the worksp
 | `dsh-superagent-workbench` | `.git-store` | `dev` | `dsh-superagent-workbench` |
 
 - One real repository can have several slots; branch and repository names stay unchanged, and documents live in the workspace-root `docs/`.
+- The repository table may also carry `类型` (type: `dev` / `contract` / `reference`) and `契约 tag` (contract tag) columns; a missing or unrecognized type is `dev`, and the contract tag is the repository's current tag only — whether it is behind the trunk is never compared (see "Environment repository rows" in [Client and panel](client.en.md)).
 - The plugin integrates and verifies per repository slot: `verify.repos[<slot>]` maps a slot to a command and timeout; see "Host configuration requirements" on the index page.
 - A Task can create one task worktree per repository (see [Tasks and workflow](tasks.en.md)); integration and cleanup are in [Verification and integration](verify.en.md).
 

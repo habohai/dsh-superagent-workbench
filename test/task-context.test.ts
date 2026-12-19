@@ -100,7 +100,8 @@ test('the repository table contract column is parsed with an explicit empty-cell
   ].join('\n')
   const legacyParsed = parseRepositoryContractTable(legacy)
   assert.equal(legacyParsed.hasContractColumn, false)
-  assert.deepEqual(legacyParsed.rows, [{ repo: 'repo-a' }])
+  assert.equal(legacyParsed.hasTypeColumn, false)
+  assert.deepEqual(legacyParsed.rows, [{ repo: 'repo-a', type: 'dev', branch: 'dev' }])
 
   const extended = [
     '## 仓库工作树',
@@ -113,9 +114,42 @@ test('the repository table contract column is parsed with an explicit empty-cell
   ].join('\n')
   const extendedParsed = parseRepositoryContractTable(extended)
   assert.equal(extendedParsed.hasContractColumn, true)
+  assert.equal(extendedParsed.hasTypeColumn, true)
   assert.deepEqual(extendedParsed.rows, [
-    { repo: 'repo-a', contract: 'v1.3.0' },
-    { repo: 'repo-b' },
+    { repo: 'repo-a', type: 'dev', branch: 'dev', contract: 'v1.3.0' },
+    { repo: 'repo-b', type: 'contract', branch: 'dev' },
+  ])
+
+  // A contract column without a type column still defaults every row to dev.
+  const oldWithContract = [
+    '| Worktree | 真实仓库 | 分支 | 目录 | 契约 tag |',
+    '| --- | --- | --- | --- | --- |',
+    '| `repo-a` | `.git/repo-a` | `feat/x` | `repo-a` | `v2.0.0` |',
+    '| `repo-b` | `.git/repo-b` | `dev` | `repo-b` | - |',
+    '',
+  ].join('\n')
+  const oldWithContractParsed = parseRepositoryContractTable(oldWithContract)
+  assert.equal(oldWithContractParsed.hasTypeColumn, false)
+  assert.deepEqual(oldWithContractParsed.rows, [
+    { repo: 'repo-a', type: 'dev', branch: 'feat/x', contract: 'v2.0.0' },
+    { repo: 'repo-b', type: 'dev', branch: 'dev' },
+  ])
+
+  // Recognized kinds are kept; blank, placeholder, or unknown kinds fall back to dev.
+  const kinds = [
+    '| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| `a` | contract | `.git/a` | `dev` | `v1.0.0` | `a` |',
+    '| `b` | reference | `.git/b` | `main` | - | `b` |',
+    '| `c` |  | `.git/c` | `dev` | - | `c` |',
+    '| `d` | unknown-kind | `.git/d` | `dev` | - | `d` |',
+    '',
+  ].join('\n')
+  assert.deepEqual(parseRepositoryContractTable(kinds).rows, [
+    { repo: 'a', type: 'contract', branch: 'dev', contract: 'v1.0.0' },
+    { repo: 'b', type: 'reference', branch: 'main' },
+    { repo: 'c', type: 'dev', branch: 'dev' },
+    { repo: 'd', type: 'dev', branch: 'dev' },
   ])
 })
 

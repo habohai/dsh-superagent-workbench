@@ -20,7 +20,13 @@ import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
+import {
+  createEnvironmentRepositoriesRow,
+  ENVIRONMENT_REPOSITORIES_ORDER,
+  ENVIRONMENT_REPOSITORIES_ROW_ID,
+} from './environment-rows.js'
 import { createBrowserWorkspaceReadTransport } from './remote-read.js'
+import type { WorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, ClientWorkspaceNavigation, Translator } from './types.js'
 
 export { LOCALE_NAMESPACE, messages } from './messages.js'
@@ -207,6 +213,36 @@ function registerCommandView(ctx: ClientContext): () => void {
 }
 
 /**
+ * Register the Session panel Environment rows: the three grouped repository
+ * rows (dev / contract / reference) read from the Workspace repository table
+ * through the read-only route. The forge rows keep their own slots and are
+ * neither replaced nor hidden.
+ * @param ctx - client plugin context.
+ * @param transport - same-origin read transport, when the page origin supports it.
+ * @returns disposer that removes the Environment row entry.
+ */
+function registerEnvironmentRows(
+  ctx: ClientContext,
+  transport: WorkspaceReadTransport | undefined,
+): () => void {
+  const disposers: Array<() => void> = []
+  try {
+    disposers.push(ctx.slots.inject('conversation.session.panel.environment.row', () =>
+      ctx.slots.register({
+        name: 'conversation.session.panel.environment.row',
+        id: ENVIRONMENT_REPOSITORIES_ROW_ID,
+        order: ENVIRONMENT_REPOSITORIES_ORDER,
+        locale: LOCALE_NAMESPACE,
+      }, createEnvironmentRepositoriesRow(transport))))
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] 环境仓库行槽位注册失败：', error)
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) dispose()
+  }
+}
+
+/**
  * Mount the client half for the plugin's lifetime.
  * @param ctx - client plugin context.
  */
@@ -256,7 +292,9 @@ export function apply(ctx: ClientContext): void {
     const disposePanel = registerPanel(ctx, PanelBody, t)
     const disposeAutoOpen = registerAutoOpen(ctx, overview)
     const disposeCommandView = registerCommandView(ctx)
+    const disposeEnvironmentRows = registerEnvironmentRows(ctx, readTransport)
     return () => {
+      disposeEnvironmentRows()
       disposeCommandView()
       disposeAutoOpen()
       disposePanel()
