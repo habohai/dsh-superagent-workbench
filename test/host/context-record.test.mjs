@@ -54,7 +54,7 @@ async function createBoundWorkspace(label) {
   const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
     action: 'create',
     path: workspacePath,
-    title: 'Context Workspace',
+    title: `${label} Context Workspace`,
   })
   assert.equal(created.isError, false, created.text)
   return { agent, root: await realpath(workspacePath), base }

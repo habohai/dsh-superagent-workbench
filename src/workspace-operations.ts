@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js'
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
 import { WorkspaceStore } from './workspace-store.js'
-import type { WorkspaceOrigin, WorkspaceRecord } from './workspace-store.js'
+import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { GitRunner } from './git-runner.js'
 import { addWorkspaceRepositories } from './repository-add.js'
@@ -212,6 +212,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     return basename(root)
   }
 
+  /**
+   * Refuse a title that is already used by another known Workspace. This is a
+   * write-time constraint only: existing records are never re-validated, so
+   * historic duplicates keep working.
+   */
+  function assertUniqueWorkspaceTitle(state: WorkspaceState, title: string, ownRoot?: string): void {
+    const clash = Object.values(state.workspaces)
+      .find(record => record.root !== ownRoot && record.title === title)
+    if (clash === undefined) return
+    throw new WorkspaceOperationError(
+      'workspace-title-duplicate',
+      `Workspace titles must be unique: "${title}" is already used by ${clash.root}. Rename this Workspace and try again.`,
+      { title, root: clash.root },
+    )
+  }
+
   const requireBoundMainImpl = async (
     input: { agent: Agent; signal?: AbortSignal; workspace?: string },
   ): Promise<WorkspaceResult> => {
@@ -301,6 +317,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       return await store.run(async (state) => {
         const existing = state.workspaces[root]
         const title = existing?.title ?? titleOf(input.title, layout, root)
+        if (existing === undefined) assertUniqueWorkspaceTitle(state, title)
         await ctx.workspaceRegistry.create(root, title)
         const now = new Date().toISOString()
         if (existing === undefined) {
@@ -321,6 +338,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       const agent = input.agent
       assertNormalSession(agent)
       const target = requestPath(input)
+      let existingRoot: string | undefined
       try {
         const info = await stat(target)
         if (!info.isDirectory()) {
@@ -333,20 +351,28 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
             `Workspace path already exists and is not empty: ${target}. Import or enter the existing Workspace instead.`,
           )
         }
+        existingRoot = await realpath(target)
       } catch (error) {
         if (error instanceof WorkspaceOperationError) throw error
         if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-          await mkdir(target, { recursive: true })
+          // The directory is created inside the serialized store run, after
+          // the title check, so a refused duplicate leaves no empty folder.
         } else {
           throw error
         }
       }
-      const root = await realpath(target)
       const result = await store.run(async (state) => {
+        let root = existingRoot
+        if (root === undefined) {
+          assertUniqueWorkspaceTitle(state, titleOf(input.title, undefined, target))
+          await mkdir(target, { recursive: true })
+          root = await realpath(target)
+        }
         if (state.workspaces[root] !== undefined) {
           throw new WorkspaceOperationError('workspace-exists', `Workspace is already known to this plugin: ${root}`)
         }
         const title = titleOf(input.title, undefined, root)
+        assertUniqueWorkspaceTitle(state, title, root)
         await scaffoldWorkspace(root, title)
         await ctx.workspaceRegistry.create(root, title)
         await ctx.workingDirectory.set(agent, root, input.signal)
@@ -391,6 +417,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           )
         }
         const title = existing?.title ?? titleOf(undefined, layout, root)
+        if (existing === undefined) assertUniqueWorkspaceTitle(state, title)
         await ctx.workspaceRegistry.create(root, title)
         await ctx.workingDirectory.set(agent, root, input.signal)
         const now = new Date().toISOString()

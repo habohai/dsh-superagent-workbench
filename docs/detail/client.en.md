@@ -7,6 +7,7 @@ Back to the [DETAIL index](../DETAIL.en.md). This file covers only Workspace ent
 ### Workspace entry and panel
 
 - Detects and validates an existing Workbench layout; explicit import is a read-only check and does not modify existing repositories or documents.
+- Unique Workspace titles: when creating, importing, or entering a new Workspace whose title already belongs to a known Workspace, the Host refuses with `workspace-title-duplicate`, and the panel / command error shows a readable prompt asking for a rename (`error.host.workspace-title-duplicate`: en shows the Host text, zh the Chinese explanation); the title field also shows a standing uniqueness hint (`workspace.titleHint`). After the rename it can be created, and different titles are unaffected; existing data is not re-validated, so historic duplicate titles can still be listed, entered, imported at a known root, and released.
 - Creates a minimal Workspace layout and registers it as a DSH project; supports docs-only.
 - Planning Session binding and explicit takeover: a Workspace has only one planning Session at a time; a Session can own multiple Workspaces.
 - A Worker (a subagent-origin Session) can never become the planning Session; Agent tools cannot take over on behalf of a human and can only prompt the user to act in the panel.

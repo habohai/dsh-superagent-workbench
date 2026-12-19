@@ -122,7 +122,7 @@ export function registerWorkspaceTools(
       },
       title: {
         type: 'string',
-        description: localizeHostText(ctx, 'Display title used when creating a new Workspace.', "创建新 Workspace 时使用的显示标题。"),
+        description: localizeHostText(ctx, 'Display title used when creating or importing a new Workspace. It must be unique among known Workspaces; a duplicate is refused and asks for a rename.', "创建或导入新 Workspace 时使用的显示标题。须在已有 Workspace 中唯一；重复时拒绝并要求改名。"),
       },
       repositories: {
         type: 'array',

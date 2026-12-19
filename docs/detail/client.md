@@ -7,6 +7,7 @@
 ### Workspace 入口与面板
 
 - 识别并校验现有 Workbench 布局；显式导入是只读检查，不修改现有仓库或文档。
+- Workspace 标题唯一：创建、导入或进入一个新的 Workspace 时，若标题与已有 Workspace 重复，Host 以 `workspace-title-duplicate` 拒绝，面板和命令错误显示可读提示并要求改名（`error.host.workspace-title-duplicate`，en 显示 Host 原文、zh 显示中文说明）；标题输入框下方常驻唯一性提示（`workspace.titleHint`）。改名后可以创建，不同名不受影响；已有数据不回溯校验，历史重复标题仍可列表、进入、导入已登记 root 与释放。
 - 创建最小 Workspace 布局并注册为 DSH 项目；支持 docs-only。
 - 规划会话绑定与显式接管：一个 Workspace 同一时刻只有一个规划会话，一个 Session 可以拥有多个 Workspace。
 - Worker（subagent-origin Session）永远不能成为规划会话；Agent 工具不能替人接管，只能提示用户到面板操作。

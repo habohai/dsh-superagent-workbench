@@ -10,6 +10,7 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'invalid-path',
   'workspace-not-found',
   'workspace-exists',
+  'workspace-title-duplicate',
   'layout-invalid',
   'session-required',
   'session-not-live',

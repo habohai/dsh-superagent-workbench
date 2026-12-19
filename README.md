@@ -23,6 +23,7 @@
 ### Workspace 入口与面板
 
 - 识别并校验现有 Workbench 布局，只读导入，或创建最小布局并注册为 DSH 项目。
+- Workspace 标题在插件内唯一：创建、首次导入或发现（enter）一个新 Workspace 时，若 title 与已有 Workspace 相同就拒绝并给出可读错误、要求改名（`workspace-title-duplicate`）；改名后可再创建，不同名不受影响。已有数据不回溯校验：历史重复标题仍可列出、进入、导入已有 root 与释放，只在本次会新增记录时检查。
 - 规划会话绑定与显式接管：一个 Workspace 只有一个规划会话，一个 Session 可拥有多个 Workspace，Worker 永不成为规划会话。
 - 独立右侧栏页签：创建、导入、进入 Workspace，显示初始化状态并提供重新初始化入口。
 - 「接入仓库」批量表单：绑定 Workspace 的卡片里有「接入仓库」入口，可加多行（类型 `dev` / `contract` / `reference`、URL 或本地路径、分支、slot），一次提交走 `superagent-workspace` 的 `add-repositories` action；Host 把每个来源 `git clone` 到 Workspace 根目录下的 `<slot>` 并追加 `WORKSPACE.md` 仓库表，`真实仓库` 记来源。slot 省略时取仓库名、与表或本批重名依次追加 `-2` / `-3`；分支省略时用来源默认分支。任一行失败整体回滚：`WORKSPACE.md` 不写，本次已克隆的目录全部删除；全部成功才原子写表。凭据沿用本机 git（SSH key / 已配置的 https），插件不保存 token。`superagent_workspace` 工具同一 action 接受同样的 `repositories` 数组。
