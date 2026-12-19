@@ -19,6 +19,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { BatchStore } from './batch-authorization.js'
 import type { VerificationTiming } from './config.js'
 import type { ContextOperations } from './context-operations.js'
+import type { GitRunner } from './git-runner.js'
 import type { FinalReviewStore } from './final-review.js'
 import type { RunGrantStore } from './run-grant.js'
 import type { TaskIntegrationOperations } from './task-integration-operations.js'
@@ -78,6 +79,8 @@ export function createWorkspaceRunOperations(
     reviews?: FinalReviewStore
     /** Shared batch store, annotated with each Host-parsed orchestrator report. */
     batches?: BatchStore
+    /** Shared local Git runner used for contract-tag existence checks before a run starts. */
+    git?: GitRunner
   },
 ): WorkspaceRunOperations {
   return createWorkspaceRunOperationsImpl(ctx, deps)

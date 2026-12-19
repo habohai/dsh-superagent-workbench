@@ -39,6 +39,16 @@
 - 允许时：链接 worktree 用 `git worktree remove` 删除，独立 clone 删除目录；然后只移除 `WORKSPACE.md` 仓库表里该槽位的那一行，其它仓库、其它表行和表外文本保持不变（旧四列表按仓库表写入规则升级为 v2）。worktree 目录已经缺失时只同步表行并说明。
 - 槽位不在仓库表、仓库表写守卫冲突、worktree 不是 Git worktree 或读不到 Git 状态时同样拒绝并保留现场；被拒绝的移除不会改动任何文件或表行。
 - 移除成功后，面板重新读取 `repositories` 并派发 `window` 事件，让「环境」分栏的仓库行同步刷新；面板的仓库列表只在点开「管理仓库」时读取只读 `repositories` action（没有命令回退，不写会话时间线）。
+### 契约 tag 校验 + need_you
+
+- 一个需求可登记多个契约仓：`WORKSPACE.md` 仓库表的每个 `contract` 行各自在 `契约 tag` 单元格记自己的 tag（一个契约仓一个 tag）；Task Packet 的 `repos` 可引用其中若干。被引用的契约仓资源在 Task Packet 里带已校验的 `contractTag`，Task Packet markdown 的资源块写 `Contract tag: <tag>`，`contracts.md` 也列出引用到的仓库与 tag。
+- tag 可人工填写，或从契约仓已有 tag 列表选择：`superagent_contract_tag` 工具的 `list` 只读列出每个 `contract` 行已记录的 tag（以及它是否存在于本地）和该契约仓本地已有的 tag 列表（`git tag --list`，不 fetch）；`set` 把选定/填写的 tag 写进该行的 `契约 tag` 单元格。写入走仓库表守卫（标记缺失/不符或表头被改时拒绝，不丢列），并在写前用 `git rev-parse --verify refs/tags/<tag>^{commit}` 校验它在契约仓本地真实存在；没有该 tag 时拒绝且不改表，错误里给出可用本地 tag。只有绑定 Workspace 的主会话可调用；Worker、编排者与总控不可用。它不创建、移动或删除 tag（自动打 tag 是后续票）。
+- 校验只针对 `type: contract` 且被 Task Packet / run plan 引用的仓库：`dev` / `reference` 行没有契约 tag 承诺，旧四列（全 `dev`）表无需迁移。
+- 两道闸门，都 fail closed（Git 读不到或 tag 不存在都按缺失处理，绝不默默当成可用）：
+  - `superagent_task_packet` 校验：任何被引用的契约仓缺 tag 或记录的 tag 不存在时以 `contract-tag-missing` 拒绝，details 列出每个仓库；失败时不物化 `contracts.md`，因此不会把无效引用写进 Task Packet。
+  - `superagent_run` 的 `start` 预检：在取租约、标记 grant 开始、写 run record 之前，校验本次 plan 引用到的全部契约仓；失败以 `contract-tag-missing` 拒绝，不启动 run、不派发 Worker，也不动 run record / grant。同一张 grant 在补 tag 后可直接再 `start`，不需要重新 `/workspace-run`。
+- tag 缺失时的 need_you 行：`need_you` 派生 `contract-tag-missing:<feature>`（`stage: person`、`waitsFor: blocked`、`execution: failed`），标题与 `errors` 逐条写明哪个契约仓缺哪个 tag（未记录 tag：`contract repository "<slot>" has no contract tag recorded …`；记录的 tag 不存在：`… records contract tag "<tag>", but that tag does not exist …`），并提示补齐后重试。记录写在 `orchestrator-failures.json`（`kind: contract-tag-missing`），不写票；下一次成功的 `start` 会清掉它。
+- 与上方「环境仓库行」一致：只读本地 tag，不 fetch、不比较 tag 是否落后主干。
 
 ### 主干边界
 

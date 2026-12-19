@@ -34,7 +34,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
   const host = await openRealHost({ bundle: true, extraPatch: ZH_LOCALE_PATCH })
   try {
     const tools = superagentTools(host.ctx)
-    assert.equal(tools.length, 15, 'the plugin registers fourteen existing tools plus superagent_git')
+    assert.equal(tools.length, 16, 'the plugin registers fourteen existing tools plus superagent_git, superagent_repository and superagent_contract_tag')
     for (const tool of tools) {
       assert.match(tool.description, CJK, `${tool.name} description is Chinese`)
       const parameters = descriptions(tool.parameters)

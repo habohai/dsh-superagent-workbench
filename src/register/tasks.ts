@@ -484,6 +484,7 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     workspace: workspaceOperations,
     tasks: taskOperations,
     worktrees: worktreeOperations,
+    git,
   })
   registerTaskPacketTools(ctx, taskPacketOperations)
 

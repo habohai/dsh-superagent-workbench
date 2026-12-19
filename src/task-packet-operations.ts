@@ -19,6 +19,8 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { readFile } from 'node:fs/promises'
+import { createGitRunner } from './git-runner.js'
+import type { GitRunner } from './git-runner.js'
 import { isAbsolute, join } from 'node:path'
 import {
   CONTEXT_RECORD_ID_PATTERN,
@@ -37,6 +39,7 @@ import {
   materializeTaskContext,
   readRepositoryContractTable,
 } from './task-context.js'
+import { checkContractTags } from './contract-tags.js'
 import type { RepositoryContractRow, TaskContextFiles } from './task-context.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
@@ -153,6 +156,7 @@ export type TaskPacketErrorCode =
   | 'context-missing'
   | 'context-write-failed'
   | 'workspace-changed'
+  | 'contract-tag-missing'
 
 /** Typed Task Packet validation failure. */
 export class TaskPacketError extends Error {
@@ -237,6 +241,12 @@ export interface TaskPacketRepoResource {
   taskWorktree?: string
   branch?: string
   baseline?: string
+  /**
+   * Validated contract tag of a contract repository (type contract), when the
+   * repository table records one. The tag is checked to exist before the
+   * Task Packet is built; ordinary dev / reference repositories carry none.
+   */
+  contractTag?: string
   writablePaths: string[]
   writableModules: string[]
   testEnvironment?: string
@@ -764,6 +774,7 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
     if (repo.taskWorktree !== undefined) lines.push(`  - Task worktree: ${repo.taskWorktree}`)
     if (repo.branch !== undefined) lines.push(`  - Branch: ${repo.branch}`)
     if (repo.baseline !== undefined) lines.push(`  - Baseline: ${repo.baseline}`)
+    if (repo.contractTag !== undefined) lines.push(`  - Contract tag: ${repo.contractTag}`)
     if (repo.writablePaths.length === 0) {
       lines.push('  - Writable paths: (none)')
     } else {
@@ -900,6 +911,7 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       ...(current.taskWorktree === undefined ? {} : { taskWorktree: current.taskWorktree }),
       ...(current.branch === undefined ? {} : { branch: current.branch }),
       ...(current.baseline === undefined ? {} : { baseline: current.baseline }),
+      ...(current.contractTag === undefined ? {} : { contractTag: current.contractTag }),
       writablePaths: current.writablePaths,
       writableModules: current.writableModules,
       ...(current.testEnvironment === undefined ? {} : { testEnvironment: current.testEnvironment }),
@@ -970,6 +982,7 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       else if (name === 'Task worktree') current.taskWorktree = rawValue
       else if (name === 'Branch') current.branch = rawValue
       else if (name === 'Baseline') current.baseline = rawValue
+      else if (name === 'Contract tag') current.contractTag = rawValue
       else if (name === 'Test environment') current.testEnvironment = rawValue
       else if (name === 'Test evidence') current.testEvidence = rawValue
       else if (name === 'Writable paths') {
@@ -1073,8 +1086,11 @@ export function createTaskPacketOperations(deps: {
   workspace: WorkspaceOperations
   tasks: TaskOperations
   worktrees: TaskWorktreeOperations
+  /** Shared local Git runner used for contract-tag existence checks. */
+  git?: GitRunner
 }): TaskPacketOperations {
   const { workspace, tasks, worktrees } = deps
+  const git = deps.git ?? createGitRunner({ timeoutMs: 120_000, concurrency: 4 })
 
   return {
     async validate(input) {
@@ -1206,14 +1222,21 @@ export function createTaskPacketOperations(deps: {
 
       let cwd = root
       const resolvedRepos: TaskPacketRepoResource[] = []
+      /** The validated contract tag of a contract row; dev / reference rows carry none. */
+      const contractTagOf = (slot: string): string | undefined => {
+        const row = rowsBySlot.get(slot)
+        return row?.type === 'contract' ? row.contract : undefined
+      }
       if (readOnly) {
         for (const resource of resources) {
           const repo = layout.repos.find(
             candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
           )
+          const contractTag = contractTagOf(resource.repo)
           resolvedRepos.push({
             repo: resource.repo,
             requirementWorktree: repo?.path ?? '',
+            ...(contractTag === undefined ? {} : { contractTag }),
             writablePaths: [],
             writableModules: [],
             ...(resource.testEnvironment === undefined ? {} : { testEnvironment: resource.testEnvironment }),
@@ -1253,18 +1276,42 @@ export function createTaskPacketOperations(deps: {
               { repo: resource.repo },
             )
           }
+          const contractTag = contractTagOf(resource.repo)
           resolvedRepos.push({
             repo: resource.repo,
             requirementWorktree: repoState.requirementPath,
             taskWorktree: repoState.worktreePath,
             branch: repoState.branch,
             baseline: repoState.baseline,
+            ...(contractTag === undefined ? {} : { contractTag }),
             writablePaths: resource.writablePaths,
             writableModules: resource.writableModules,
             ...(resource.testEnvironment === undefined ? {} : { testEnvironment: resource.testEnvironment }),
             ...(resource.testEvidence === undefined ? {} : { testEvidence: resource.testEvidence }),
           })
         }
+      }
+
+      // A Task Packet may reference several contract repositories, each with
+      // its own contract tag recorded in the repository table. Before the
+      // Packet (and its contracts.md context) is built, every referenced
+      // contract tag must exist in its contract repository; a missing or
+      // non-existent tag fails the whole validation and materializes nothing.
+      const contractTagCheck = await checkContractTags({
+        workspaceRoot: root,
+        repos: resolvedRepos.map(repo => repo.repo),
+        rows: [...rowsBySlot.values()],
+        git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (!contractTagCheck.ok) {
+        fail('contract-tag-missing', contractTagCheck.message, {
+          problems: contractTagCheck.problems.map(problem => ({
+            repo: problem.repo,
+            ...(problem.tag === undefined ? {} : { tag: problem.tag }),
+            reason: problem.reason,
+          })),
+        })
       }
 
       const facts: TaskPacketFact[] = []

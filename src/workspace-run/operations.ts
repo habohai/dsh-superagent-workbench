@@ -9,6 +9,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { FinalReviewStore } from '../final-review.js'
+import { createGitRunner } from '../git-runner.js'
 import { RunGrantStore } from '../run-grant.js'
 import {
   DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
@@ -40,6 +41,7 @@ export function createWorkspaceRunOperationsImpl(
   const { workspace, tasks, taskPackets, workers, integration, context } = deps
   const batches = deps.batches
   const verifyTiming = deps.verifyTiming ?? 'each'
+  const git = deps.git ?? createGitRunner({ timeoutMs: 120_000, concurrency: 4 })
   const store = deps.store ?? new WorkspaceRunStore()
   const reviews = deps.reviews ?? new FinalReviewStore()
   const grants = deps.grants ?? new RunGrantStore()
@@ -68,6 +70,7 @@ export function createWorkspaceRunOperationsImpl(
     verifyTiming,
     reviews,
     batches,
+    git,
     activeRuns,
   }
   const authority = createGrantAuthority(rt)

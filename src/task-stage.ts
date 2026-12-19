@@ -264,6 +264,51 @@ export const ORCHESTRATOR_FAILURE_ROW_PREFIX = 'orchestrator-failure:'
  */
 export const ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX = 'orchestrator-report-missing:'
 
+/** Id prefix of the derived contract-tag-missing row in `need-you`. */
+export const CONTRACT_TAG_MISSING_ROW_PREFIX = 'contract-tag-missing:'
+
+/** Input for the pure contract-tag-missing need-you row derivation. */
+export interface ContractTagMissingNeedYouInput {
+  /** Feature whose run start was refused. */
+  feature: string
+  /** Readable refusal naming the contract repository and the missing tag. */
+  message: string
+}
+
+/** One derived `need-you` row for a run start refused over a contract tag. */
+export interface ContractTagMissingNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+}
+
+/**
+ * Derive the contract-tag-missing row of `need-you`: a run start was refused
+ * because the Workspace repository table records no existing contract tag for
+ * a contract repository the plan references. The row is synthetic — its id
+ * uses the derived prefix instead of a ticket number and no ticket file is
+ * written. It disappears only when the tag is supplied or changed and a later
+ * run starts successfully.
+ * @param input - feature and the readable refusal message.
+ * @returns the row text and the `blocked` wait reason (human handling).
+ */
+export function contractTagMissingNeedYouRow(
+  input: ContractTagMissingNeedYouInput,
+): ContractTagMissingNeedYouRow {
+  const message = input.message.trim() === ''
+    ? `Run for feature ${input.feature} did not start: a referenced contract repository has no usable contract tag.`
+    : input.message
+  return {
+    id: `${CONTRACT_TAG_MISSING_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+  }
+}
+
 /** Input for the pure orchestrator-failure need-you row derivation. */
 export interface OrchestratorFailureNeedYouInput {
   /** Feature the orchestrator was trying to run. */
@@ -295,6 +340,9 @@ export interface OrchestratorFailureNeedYouRow {
 export function orchestratorFailureNeedYouRow(
   input: OrchestratorFailureNeedYouInput,
 ): OrchestratorFailureNeedYouRow {
+  if (input.kind === 'contract-tag-missing') {
+    return contractTagMissingNeedYouRow({ feature: input.feature, message: input.message })
+  }
   if (input.kind === 'report-missing') {
     const message = `Orchestrator report missing for feature ${input.feature}: ${input.message} `
       + 'The orchestrator finished without a valid SUPERAGENT_REPORT line. Re-authorize or retry the run.'

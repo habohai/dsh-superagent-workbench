@@ -137,6 +137,7 @@ const RESOURCE_OUTPUT_SCHEMA = {
     taskWorktree: { type: 'string' },
     branch: { type: 'string' },
     baseline: { type: 'string' },
+    contractTag: { type: 'string' },
     writablePaths: { type: 'array', required: true, items: { type: 'string' } },
     writableModules: { type: 'array', required: true, items: { type: 'string' } },
     testEnvironment: { type: 'string' },
