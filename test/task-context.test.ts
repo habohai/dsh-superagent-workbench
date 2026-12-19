@@ -13,6 +13,7 @@ import {
   taskContextFilePaths,
 } from '../src/task-context.js'
 import { parseTaskPacketMarkdown } from '../src/task-packet-operations.js'
+import { RepositoryTableError } from '../src/repository-table.js'
 
 function widgetTicket(): string {
   return [
@@ -106,6 +107,7 @@ test('the repository table contract column is parsed with an explicit empty-cell
   const extended = [
     '## 仓库工作树',
     '',
+    '<!-- workbench-repo-table: v2 -->',
     '| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |',
     '| --- | --- | --- | --- | --- | --- |',
     '| `repo-a` | dev | `.git/repo-a` | `dev` | `v1.3.0` | `repo-a` |',
@@ -135,22 +137,33 @@ test('the repository table contract column is parsed with an explicit empty-cell
     { repo: 'repo-b', type: 'dev', branch: 'dev' },
   ])
 
-  // Recognized kinds are kept; blank, placeholder, or unknown kinds fall back to dev.
+  // Recognized kinds are kept and a blank type cell is dev; an invalid non-empty kind is a clear error.
   const kinds = [
+    '<!-- workbench-repo-table: v2 -->',
     '| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |',
     '| --- | --- | --- | --- | --- | --- |',
     '| `a` | contract | `.git/a` | `dev` | `v1.0.0` | `a` |',
     '| `b` | reference | `.git/b` | `main` | - | `b` |',
     '| `c` |  | `.git/c` | `dev` | - | `c` |',
-    '| `d` | unknown-kind | `.git/d` | `dev` | - | `d` |',
     '',
   ].join('\n')
   assert.deepEqual(parseRepositoryContractTable(kinds).rows, [
     { repo: 'a', type: 'contract', branch: 'dev', contract: 'v1.0.0' },
     { repo: 'b', type: 'reference', branch: 'main' },
     { repo: 'c', type: 'dev', branch: 'dev' },
-    { repo: 'd', type: 'dev', branch: 'dev' },
   ])
+  const invalidType = [
+    '| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| `d` | unknown-kind | `.git/d` | `dev` | - | `d` |',
+    '',
+  ].join('\n')
+  assert.throws(
+    () => parseRepositoryContractTable(invalidType),
+    (error: unknown) => error instanceof RepositoryTableError
+      && error.code === 'invalid-repository-type'
+      && /invalid type "unknown-kind"/.test(error.message),
+  )
 })
 
 test('materializing the context subset is complete, idempotent, and remembers missing references', async () => {

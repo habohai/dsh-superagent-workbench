@@ -74,6 +74,34 @@ ${body}
 `
 }
 
+/** Render a `WORKSPACE.md` carrying the v2 marked repository table. */
+export function workspaceIndexV2(title, rows = []) {
+  const body = rows.length === 0
+    ? '| — | — | — | — | — | — |'
+    : rows.map((row) => {
+      const type = row.type ?? 'dev'
+      const contract = row.contract === undefined ? '-' : `\`${row.contract}\``
+      return `| \`${row.slot}\` | ${type} | \`${row.repository}\` | \`${row.branch}\` | ${contract} | \`${row.slot}\` |`
+    }).join('\n')
+  return `# ${title}
+
+## 仓库工作树
+
+<!-- workbench-repo-table: v2 -->
+| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |
+| --- | --- | --- | --- | --- | --- |
+${body}
+
+## 文档
+
+- （尚未写入文档）
+
+## 目录约定
+
+- 文档位于 \`docs/\`。
+`
+}
+
 /**
  * Materialize a minimal existing Workbench layout.
  * @param root - workspace directory to create.

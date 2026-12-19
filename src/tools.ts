@@ -39,6 +39,8 @@ const REPO_WORKTREE_SCHEMA = {
     branch: { type: 'string' },
     listed: { type: 'boolean', required: true },
     isWorktree: { type: 'boolean', required: true },
+    type: { type: 'string' },
+    contract: { type: 'string' },
   },
 } as const
 
@@ -51,6 +53,8 @@ const WORKSPACE_LAYOUT_SCHEMA = {
     valid: { type: 'boolean', required: true },
     missing: { type: 'array', required: true, items: { type: 'string' } },
     repos: { type: 'array', required: true, items: REPO_WORKTREE_SCHEMA },
+    repositoryTableVersion: { type: 'number' },
+    warnings: { type: 'array', required: true, items: { type: 'string' } },
   },
 } as const
 
@@ -132,11 +136,12 @@ export function registerWorkspaceTools(
           : layout.repos
             .map(repo => `${repo.slot}@${repo.branch ?? 'unknown'}${repo.listed ? '' : ' (unlisted)'}`)
             .join(', ')
+        const warnings = layout.warnings.length === 0 ? '' : ` Warning: ${layout.warnings.join(' ')}`
         return {
           action,
-          message: layout.valid
+          message: (layout.valid
             ? `Workspace layout valid at ${layout.root}: ${repos}.`
-            : `Workspace layout at ${layout.root} is incomplete: missing ${layout.missing.join(', ')}.`,
+            : `Workspace layout at ${layout.root} is incomplete: missing ${layout.missing.join(', ')}.`) + warnings,
           layout,
         }
       }

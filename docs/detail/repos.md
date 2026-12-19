@@ -6,14 +6,19 @@
 
 ### 仓库表
 
-当前 Workspace `feat-superagent-v2` 的仓库工作树（来源：工作区 `WORKSPACE.md` 的「仓库工作树」表）：
+当前 Workspace `feat-superagent-v2` 的仓库工作树（来源：工作区 `WORKSPACE.md` 的「仓库工作树」表，v2 形状）：
 
-| Worktree | 真实仓库 | 分支 | 目录 |
-| --- | --- | --- | --- |
-| `dsh-superagent-workbench` | `.git-store` | `dev` | `dsh-superagent-workbench` |
+<!-- workbench-repo-table: v2 -->
+| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |
+| --- | --- | --- | --- | --- | --- |
+| `dsh-superagent-workbench` | dev | `.git-store` | `dev` | - | `dsh-superagent-workbench` |
 
 - 同一真实仓库可以有多个 slot，分支与仓库名保持不变；文档统一放在工作区根的 `docs/`。
-- 仓库表可选地带 `类型`（`dev` / `contract` / `reference`）与 `契约 tag` 列；类型缺失或无法识别按 `dev`，契约 tag 只表示该契约仓当前的 tag，不比较是否落后主干（见 [客户端与面板](client.md) 的「环境仓库行」）。
+- 仓库表 v2 的列固定为 `| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |`，表头前的 `<!-- workbench-repo-table: v2 -->` 是版本标记；新建 Workspace 的 `WORKSPACE.md` 模板直接写入这张 v2 空表（占位行）。
+- `类型` 是 `dev`（可写开发仓）、`contract`（可写契约仓，产物为 PR + tag）或 `reference`（只读参考仓）。类型列缺失或空单元格按 `dev`（与旧表一致），非法类型值报清晰错误；旧四列无标记表按全 `dev` 兼容读，不需要迁移。
+- 参考仓（`reference`）只读：不能分配给写 Task，也不能进入 `create_worktree` 的可写分配。
+- 写入仓库表前先校验版本标记：扩展表缺少 `<!-- workbench-repo-table: v2 -->`、标记版本不符或表头被外部改动时，先警告并停止写入，不静默丢列；旧四列表第一次被写入时升级为 v2。
+- 契约 tag 只表示该契约仓当前的 tag，不比较是否落后主干（见 [客户端与面板](client.md) 的「环境仓库行」）。
 - 插件按仓库槽位集成与验证：`verify.repos[<slot>]` 按槽位映射命令与超时，见索引页「Host 配置要求」。
 - Task 可在每个仓库建一棵任务工作树（见 [任务与工作流](tasks.md)）；集成与清理见 [验证与集成](verify.md)。
 

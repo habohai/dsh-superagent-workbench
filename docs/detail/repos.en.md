@@ -6,14 +6,19 @@ Back to the [DETAIL index](../DETAIL.en.md). This file covers only the repositor
 
 ### Repository table
 
-The current Workspace `feat-superagent-v2` repository worktrees (from the workspace `WORKSPACE.md` "repository worktrees" table):
+The current Workspace `feat-superagent-v2` repository worktrees (from the workspace `WORKSPACE.md` "repository worktrees" table, v2 shape):
 
-| Worktree | Real repository | Branch | Directory |
-| --- | --- | --- | --- |
-| `dsh-superagent-workbench` | `.git-store` | `dev` | `dsh-superagent-workbench` |
+<!-- workbench-repo-table: v2 -->
+| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |
+| --- | --- | --- | --- | --- | --- |
+| `dsh-superagent-workbench` | dev | `.git-store` | `dev` | - | `dsh-superagent-workbench` |
 
 - One real repository can have several slots; branch and repository names stay unchanged, and documents live in the workspace-root `docs/`.
-- The repository table may also carry `类型` (type: `dev` / `contract` / `reference`) and `契约 tag` (contract tag) columns; a missing or unrecognized type is `dev`, and the contract tag is the repository's current tag only — whether it is behind the trunk is never compared (see "Environment repository rows" in [Client and panel](client.en.md)).
+- The v2 repository table columns are fixed as `| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |`; the `<!-- workbench-repo-table: v2 -->` marker above the header is the version marker, and the `WORKSPACE.md` template of a new Workspace writes this empty v2 table (placeholder row).
+- `类型` is `dev` (writable development), `contract` (writable contract, delivered as PR + tag), or `reference` (read-only reference). A missing type column or an empty type cell means `dev` (same as legacy), an invalid type value is a clear error, and a legacy four-column table without the marker is read as all `dev` with no migration.
+- Reference (`reference`) repositories are read-only: they cannot be assigned to a write Task and cannot enter the writable `create_worktree` allocation.
+- Before writing the repository table the version marker is checked: an extended table with a missing `<!-- workbench-repo-table: v2 -->`, a mismatching marker version, or an externally changed header warns and the write is stopped instead of silently dropping columns; a legacy four-column table is upgraded to v2 on its first write.
+- The contract tag is the repository's current tag only — whether it is behind the trunk is never compared (see "Environment repository rows" in [Client and panel](client.en.md)).
 - The plugin integrates and verifies per repository slot: `verify.repos[<slot>]` maps a slot to a command and timeout; see "Host configuration requirements" on the index page.
 - A Task can create one task worktree per repository (see [Tasks and workflow](tasks.en.md)); integration and cleanup are in [Verification and integration](verify.en.md).
 

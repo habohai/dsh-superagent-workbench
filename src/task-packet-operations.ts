@@ -37,7 +37,7 @@ import {
   materializeTaskContext,
   readRepositoryContractTable,
 } from './task-context.js'
-import type { TaskContextFiles } from './task-context.js'
+import type { RepositoryContractRow, TaskContextFiles } from './task-context.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const TASK_PACKET_REPORT_FIELDS = [
@@ -1167,7 +1167,11 @@ export function createTaskPacketOperations(deps: {
 
       const layout = await inspectWorkspaceLayout(root)
       const listed = new Set(layout.repos.filter(candidate => candidate.listed).map(candidate => candidate.slot))
-      for (const row of (await readRepositoryContractTable(root)).rows) listed.add(row.repo)
+      const rowsBySlot = new Map<string, RepositoryContractRow>()
+      for (const row of (await readRepositoryContractTable(root)).rows) {
+        listed.add(row.repo)
+        rowsBySlot.set(row.repo, row)
+      }
       for (const resource of resources) {
         const repo = layout.repos.find(
           candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
@@ -1184,6 +1188,15 @@ export function createTaskPacketOperations(deps: {
             'resource-missing',
             `Requirement worktree for repository ${JSON.stringify(resource.repo)} is missing or is not a Git worktree at ${repo.path}.`,
             { repo: resource.repo, path: repo.path },
+          )
+        }
+        const type = repo.type ?? rowsBySlot.get(resource.repo)?.type ?? 'dev'
+        if (!readOnly && type === 'reference') {
+          fail(
+            'invalid-resources',
+            `Repository ${JSON.stringify(resource.repo)} is a reference repository (type reference) and is read-only; `
+              + 'it cannot be assigned to a write Task. Reference repositories are for reading only.',
+            { repo: resource.repo, type },
           )
         }
       }

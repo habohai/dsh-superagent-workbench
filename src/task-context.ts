@@ -19,6 +19,7 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { contextLedgerPath } from './context-record.js'
+import { parseRepositoryTable } from './repository-table.js'
 import type { RepositoryKind } from './repository-state-contract.js'
 import { parseTicketContent } from './task-tickets.js'
 
@@ -479,43 +480,6 @@ function renderFactsMarkdown(
   return `${lines.join('\n').trimEnd()}\n`
 }
 
-function tableCells(line: string): string[] | undefined {
-  const trimmed = line.trim()
-  if (!trimmed.startsWith('|')) return undefined
-  const inner = trimmed.replace(/^\|/u, '').replace(/\|$/u, '')
-  const cells: string[] = []
-  let current = ''
-  for (let index = 0; index < inner.length; index += 1) {
-    const character = inner[index] ?? ''
-    if (character === '\\' && index + 1 < inner.length) {
-      current += inner[index + 1] ?? ''
-      index += 1
-      continue
-    }
-    if (character === '|') {
-      cells.push(current)
-      current = ''
-      continue
-    }
-    current += character
-  }
-  cells.push(current)
-  return cells.map(cell => cell.trim())
-}
-
-function unquoteCell(cell: string): string {
-  return cell.trim().replace(/^`+/u, '').replace(/`+$/u, '').replace(/^\*\*|\*\*$/gu, '').trim()
-}
-
-function isSeparatorRow(cells: readonly string[]): boolean {
-  return cells.length > 0 && cells.every(cell => /^:?-{2,}:?$/u.test(cell.trim()))
-}
-
-function placeholderContract(value: string): boolean {
-  return value === ''
-    || /^(?:[-–—]+|n\/?a|none|\(none\)|null|无|暂无|\(无\))$/iu.test(value)
-}
-
 /** Parsed repository table information without file-system facts. */
 export interface ParsedRepositoryContractTable {
   hasContractColumn: boolean
@@ -524,64 +488,27 @@ export interface ParsedRepositoryContractTable {
   rows: RepositoryContractRow[]
 }
 
-function repositoryKindCell(value: string): RepositoryKind {
-  const normalized = unquoteCell(value).toLocaleLowerCase()
-  if (normalized.includes('契约') || normalized.startsWith('contract')) return 'contract'
-  if (normalized.includes('参考') || normalized.startsWith('reference') || normalized === 'ref') return 'reference'
-  // A missing or unrecognized type falls back to the writable development kind.
-  return 'dev'
-}
-
 /**
  * Parse the Workspace repository table for its optional type, contract, and
- * branch columns. Both the legacy four-column table and a table with appended
- * or extended columns (for example `类型`, `契约 tag`, `Contract`) are
- * accepted; a missing or unrecognized type is `dev`, and a missing contract
- * or branch cell stays absent.
+ * branch columns. Both the legacy four-column table and the v2 six-column
+ * table (version marker + 类型 / 契约 tag) are accepted; a missing type column
+ * or empty type cell is `dev`, a missing contract or branch cell stays absent,
+ * and an invalid non-empty type raises a clear RepositoryTableError.
  * @param content - WORKSPACE.md content.
  * @returns parsed rows, plus whether contract and type columns exist.
  */
 export function parseRepositoryContractTable(content: string): ParsedRepositoryContractTable {
-  const lines = content.replace(/\r\n?/gu, '\n').split('\n')
-  for (let index = 0; index < lines.length; index += 1) {
-    const header = tableCells(lines[index] ?? '')
-    if (header === undefined) continue
-    const headerNames = header.map(cell => unquoteCell(cell).toLocaleLowerCase())
-    const slotIndex = headerNames.findIndex(name => name.includes('worktree') || name === 'slot')
-    if (slotIndex === -1) continue
-    const separator = tableCells(lines[index + 1] ?? '')
-    if (separator === undefined || !isSeparatorRow(separator)) continue
-    const contractIndex = headerNames.findIndex(
-      name => name.includes('契约') || name.includes('contract'),
-    )
-    const typeIndex = headerNames.findIndex(name => name === 'type' || name.includes('类型'))
-    const branchIndex = headerNames.findIndex(name => name === 'branch' || name.includes('分支'))
-    const rows: RepositoryContractRow[] = []
-    for (let rowIndex = index + 2; rowIndex < lines.length; rowIndex += 1) {
-      const cells = tableCells(lines[rowIndex] ?? '')
-      if (cells === undefined) break
-      if (isSeparatorRow(cells)) continue
-      const repo = unquoteCell(cells[slotIndex] ?? '')
-      if (repo === '' || repo === '—' || repo === '-') continue
-      const row: RepositoryContractRow = {
-        repo,
-        type: typeIndex === -1 ? 'dev' : repositoryKindCell(cells[typeIndex] ?? ''),
-      }
-      const branch = branchIndex === -1 ? '' : unquoteCell(cells[branchIndex] ?? '')
-      if (branch !== '' && !placeholderContract(branch)) row.branch = branch
-      if (contractIndex !== -1) {
-        const rawContract = unquoteCell(cells[contractIndex] ?? '')
-        if (!placeholderContract(rawContract)) row.contract = rawContract
-      }
-      rows.push(row)
-    }
-    return {
-      hasContractColumn: contractIndex !== -1,
-      hasTypeColumn: typeIndex !== -1,
-      rows,
-    }
+  const parsed = parseRepositoryTable(content)
+  return {
+    hasContractColumn: parsed.hasContractColumn,
+    hasTypeColumn: parsed.hasTypeColumn,
+    rows: parsed.rows.map(row => ({
+      repo: row.slot,
+      type: row.type,
+      ...(row.branch === '' ? {} : { branch: row.branch }),
+      ...(row.contract === undefined ? {} : { contract: row.contract }),
+    })),
   }
-  return { hasContractColumn: false, hasTypeColumn: false, rows: [] }
 }
 
 /**
