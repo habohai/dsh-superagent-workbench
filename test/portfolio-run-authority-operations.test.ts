@@ -20,6 +20,7 @@ import {
   runAuthorityCovers,
 } from '../src/portfolio-run-authority.js'
 import type { TaskOperations, TaskView } from '../src/task-operations.js'
+import { WorkspaceOperationError } from '../src/workspace-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 const AGENT = { id: 'authority-session' } as unknown as Agent
@@ -387,10 +388,19 @@ test('option feature projections carry stage, flags and counts from feature-stat
           }),
         ],
       }
-      const tasks: Pick<TaskOperations, 'list'> = {
+      const tasks: Pick<TaskOperations, 'list' | 'listForProjection'> = {
         async list(input) {
           return {
             workspace: root,
+            feature: input.feature,
+            tasks: views[input.feature] ?? [],
+          }
+        },
+        // The same ticket views through the read-only cross-Workspace path
+        // the authority options list uses for every Workspace.
+        async listForProjection(input) {
+          return {
+            workspace: input.workspace,
             feature: input.feature,
             tasks: views[input.feature] ?? [],
           }
@@ -468,6 +478,132 @@ test('option feature projections carry stage, flags and counts from feature-stat
   })
 })
 
+test('options projects a non-bound Workspace through the read-only cross-Workspace path', async () => {
+  await withHome('authority-ops-options-cross-workspace', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'authority-options-cross-'))
+    const rootA = join(base, 'bound-workspace')
+    const rootB = join(base, 'other-workspace')
+    try {
+      for (const root of [rootA, rootB]) {
+        for (const feature of ['bound-feature', 'other-feature']) {
+          await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+          await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+        }
+      }
+      const boundViews = [optionTask('bound-feature', '01', { execution: 'pending', ready: true })]
+      const otherViews = [
+        optionTask('other-feature', '01', {
+          execution: 'blocked',
+          ready: false,
+          eligibility: 'not-pending',
+          stage: 'person',
+        }),
+      ]
+      const calls: Array<{ via: 'list' | 'projection'; workspace: string | undefined; feature: string }> = []
+      const tasks: Pick<TaskOperations, 'list' | 'listForProjection'> = {
+        async list(input) {
+          calls.push({ via: 'list', workspace: input.workspace, feature: input.feature })
+          if (input.workspace === rootB) {
+            // The bound path refuses a Workspace this Session is not bound
+            // to; this is the refusal that used to be swallowed as `empty`.
+            throw new WorkspaceOperationError(
+              'not-main-session',
+              `not-main-session: The explicitly named Workspace ${rootB} is not the bound Workspace of this Session (${rootA}).`,
+            )
+          }
+          return {
+            workspace: rootA,
+            feature: input.feature,
+            tasks: input.feature === 'bound-feature' ? boundViews : [],
+          }
+        },
+        async listForProjection(input) {
+          calls.push({ via: 'projection', workspace: input.workspace, feature: input.feature })
+          return {
+            workspace: input.workspace,
+            feature: input.feature,
+            tasks: input.workspace === rootB
+              ? (input.feature === 'other-feature' ? otherViews : [])
+              : (input.feature === 'bound-feature' ? boundViews : []),
+          }
+        },
+      }
+      const operations = createPortfolioRunAuthorityOperations(contextWith([]), {
+        workspace: {
+          async list() {
+            return {
+              workspaces: [rootA, rootB].map((root, index) => ({
+                root,
+                title: index === 0 ? 'Bound Workspace' : 'Other Workspace',
+                initEligible: false,
+                origin: 'discovered' as const,
+                registered: true,
+              })),
+            }
+          },
+        },
+        store: new PortfolioRunAuthorityStore(),
+        tasks,
+      })
+
+      const options = await operations.options({ agent: AGENT })
+      const bound = options.workspaces.find(workspace => workspace.root === rootA)
+      const other = options.workspaces.find(workspace => workspace.root === rootB)
+      assert.ok(bound, 'the bound Workspace is listed')
+      assert.ok(other, 'the non-bound Workspace is listed')
+
+      // The bound Workspace keeps the projection the bound path returned before.
+      assert.deepEqual(bound.featureStates, [
+        {
+          name: 'bound-feature',
+          hasSpec: true,
+          stage: 'ready',
+          flags: [],
+          counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+        },
+        {
+          name: 'other-feature',
+          hasSpec: true,
+          stage: 'empty',
+          flags: [],
+          counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+        },
+      ])
+
+      // The non-bound Workspace gets the real projection, not a misleading
+      // empty with a swallowed `not-main-session` reason.
+      assert.deepEqual(other.featureStates, [
+        {
+          name: 'bound-feature',
+          hasSpec: true,
+          stage: 'empty',
+          flags: [],
+          counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+        },
+        {
+          name: 'other-feature',
+          hasSpec: true,
+          stage: 'stalled',
+          flags: ['blocked', 'awaiting-human'],
+          counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+        },
+      ])
+      assert.equal(
+        other.featureStates.some(feature => feature.degraded !== undefined),
+        false,
+        'a computed cross-Workspace projection carries no degradation reason',
+      )
+      // Every feature of both Workspaces went through the read-only explicit
+      // projection path, never through a bound `list` that would refuse it.
+      assert.equal(calls.length, 4)
+      assert.equal(calls.every(call => call.via === 'projection'), true)
+      assert.deepEqual(new Set(calls.map(call => call.workspace)), new Set([rootA, rootB]))
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+})
+
 test('one unreadable feature degrades to empty without failing the whole options query', async () => {
   await withHome('authority-ops-options-degraded', async () => {
     const root = await mkdtemp(join(tmpdir(), 'authority-options-degraded-workspace-'))
@@ -476,13 +612,23 @@ test('one unreadable feature degrades to empty without failing the whole options
         await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
         await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
       }
-      const tasks: Pick<TaskOperations, 'list'> = {
+      const tasks: Pick<TaskOperations, 'list' | 'listForProjection'> = {
         async list(input) {
           if (input.feature === 'broken-feature') {
             throw new Error('EACCES: ticket 01 is unreadable')
           }
           return {
             workspace: root,
+            feature: input.feature,
+            tasks: [optionTask('healthy-feature', '01', { execution: 'pending', ready: true })],
+          }
+        },
+        async listForProjection(input) {
+          if (input.feature === 'broken-feature') {
+            throw new Error('EACCES: ticket 01 is unreadable')
+          }
+          return {
+            workspace: input.workspace,
             feature: input.feature,
             tasks: [optionTask('healthy-feature', '01', { execution: 'pending', ready: true })],
           }

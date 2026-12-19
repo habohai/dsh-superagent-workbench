@@ -108,10 +108,15 @@ export interface PortfolioAuthorityStatusResult {
  *
  * The five projected fields are copied from `FeatureState` exactly as
  * `feature-state.ts` derives them; nothing is recomputed from tickets here.
- * `degraded` is only present when that feature's projection could not be
- * computed at all (the feature directory vanished, a ticket was unreadable,
- * or no calling Agent was available). Such an option keeps the readable
- * fallback `stage: 'empty'` so one broken feature never fails the whole list.
+ * Every known Workspace is projected through the same read-only derivation,
+ * including Workspaces this Session is not bound to (`crossWorkspace`), so a
+ * non-bound Workspace never falls back to a misleading `empty` just because
+ * of the calling Session's binding.
+ *
+ * `degraded` is only present when that feature's projection really could not
+ * be computed (the feature directory vanished, a ticket was unreadable, or no
+ * calling Agent was available). Such an option keeps the readable fallback
+ * `stage: 'empty'` so one broken feature never fails the whole list.
  */
 export interface PortfolioAuthorityFeatureOption {
   /** Feature directory name under `.scratch/`. */
@@ -171,9 +176,12 @@ export interface PortfolioRunAuthorityOperations {
   /**
    * List the Workspaces and feature options the panel may offer.
    *
-   * `agent` is the calling Session: the projection needs it to read the same
-   * ticket views `superagent_status` reads. Without one every feature degrades
-   * to `stage: 'empty'` with a readable `degraded` reason.
+   * `agent` is the calling Session: with one, every known Workspace is
+   * projected through the read-only cross-Workspace path, so a Workspace this
+   * Session is not bound to still gets its real projection (the same
+   * derivation `superagent_status` returns there) rather than a misleading
+   * `empty`. Without one every feature degrades to `stage: 'empty'` with a
+   * readable `degraded` reason.
    */
   options(input?: { signal?: AbortSignal; agent?: Agent }): Promise<PortfolioAuthorityOptionsResult>
   /** Grant or replace the one record after a human command. */
@@ -325,10 +333,14 @@ function degradedAuthorityFeatureOption(name: string, reason: string): Portfolio
  * Project one feature option from the shared `feature-state.ts` projection.
  *
  * The projection entry point is the same one `superagent_status` calls, so
- * `stage` (and `hasSpec` / `flags` / `counts`) cannot diverge. A failure for
- * this one feature is caught and becomes the readable `stage: 'empty'`
- * degradation; it never fails the whole `options` call. Cancellation is not
- * a degradation and is rethrown.
+ * `stage` (and `hasSpec` / `flags` / `counts`) cannot diverge. `options`
+ * spans every known Workspace, so the read is explicit and cross-Workspace:
+ * `crossWorkspace: true` makes feature-state read the tickets through the
+ * read-only `TaskOperations.listForProjection` path instead of requiring
+ * this Session to be bound to the named Workspace. It is still the same
+ * derivation, and it never writes. A failure for this one feature is caught
+ * and becomes the readable `stage: 'empty'` degradation; it never fails the
+ * whole `options` call. Cancellation is not a degradation and is rethrown.
  * @param states - the shared feature-state operations.
  * @param agent - the Session calling the options query.
  * @param workspace - canonical Workspace root.
@@ -348,6 +360,7 @@ async function projectAuthorityFeature(
       agent,
       workspace,
       feature,
+      crossWorkspace: true,
       ...(signal === undefined ? {} : { signal }),
     })
     // All five fields come from the projection; `name` is its `feature` field.
@@ -509,9 +522,10 @@ export function createPortfolioRunAuthorityOperations(
     /**
      * Ticket reader for the default projection. Defaults to this plugin's
      * TaskOperations over the shared Workspace operations (the same reader
-     * `superagent_status` calls through).
+     * `superagent_status` calls through). `listForProjection` is the
+     * read-only cross-Workspace ticket read `options` uses.
      */
-    tasks?: Pick<TaskOperations, 'list'>
+    tasks?: Pick<TaskOperations, 'list'> & Partial<Pick<TaskOperations, 'listForProjection'>>
   },
 ): PortfolioRunAuthorityOperations {
   const store = deps.store ?? new PortfolioRunAuthorityStore()
@@ -552,8 +566,10 @@ export function createPortfolioRunAuthorityOperations(
       for (const summary of listing.workspaces) {
         input.signal?.throwIfAborted()
         const features = await listAuthorityFeatureDirectories(summary.root)
-        // Only build the projection when there is a calling Agent to read the
-        // ticket views; otherwise every feature keeps the readable fallback.
+        // Only build the projection when there is a calling Agent (the
+        // command always passes one); otherwise every feature keeps the
+        // readable fallback. With one, every Workspace is projected through
+        // the read-only cross-Workspace path, not only the bound one.
         const states = input.agent === undefined ? undefined : featureStateOperations()
         const featureStates: PortfolioAuthorityFeatureOption[] = []
         for (const feature of features) {

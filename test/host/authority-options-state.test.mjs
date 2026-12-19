@@ -234,3 +234,113 @@ test('the authority options stage is the same feature-state projection superagen
     assert.equal(one.result.value.hasSpec, option.hasSpec)
   }
 })
+
+test('the authority options project a non-bound Workspace through the read-only cross-Workspace path', async () => {
+  const baseA = await freshDir('authority-options-cross-a')
+  const baseB = await freshDir('authority-options-cross-b')
+  const rootA = join(baseA, 'workspace')
+  const rootB = join(baseB, 'workspace')
+  const agentA = await newAgent('authority-options-cross-agent-a', baseA)
+  const agentB = await newAgent('authority-options-cross-agent-b', baseB)
+
+  const createdA = await callTool(ctx, agentA, WORKSPACE_TOOL, {
+    action: 'create',
+    path: rootA,
+    title: 'Authority Options Cross Workspace A',
+  })
+  assert.equal(createdA.isError, false, createdA.text)
+  const createdB = await callTool(ctx, agentB, WORKSPACE_TOOL, {
+    action: 'create',
+    path: rootB,
+    title: 'Authority Options Cross Workspace B',
+  })
+  assert.equal(createdB.isError, false, createdB.text)
+  const canonicalA = await realpath(rootA)
+  const canonicalB = await realpath(rootB)
+  assert.notEqual(canonicalA, canonicalB, 'two distinct Workspaces are bound to two main Sessions')
+
+  // The bound Workspace projects `ready`, the other Workspace `stalled`;
+  // neither is a spec-less or ticket-less misleading `empty`.
+  await writeFeature(rootA, 'bound-feature', [
+    { number: '01', title: 'Ready task', execution: 'pending' },
+  ])
+  await writeFeature(rootB, 'other-feature', [
+    { number: '01', title: 'Blocked task', execution: 'blocked' },
+  ])
+
+  // agentA is bound to Workspace A only. The human options command still has
+  // to project every known Workspace, including the non-bound B.
+  const options = await callAuthority(agentA, { action: 'options' })
+  assert.equal(options.ok, true, options.text)
+  const rowA = options.value.workspaces.find(workspace => workspace.root === canonicalA)
+  const rowB = options.value.workspaces.find(workspace => workspace.root === canonicalB)
+  assert.ok(rowA, 'the bound Workspace is listed')
+  assert.ok(rowB, 'the non-bound Workspace is listed')
+
+  // Behaviour for the bound Workspace is unchanged: the same projection
+  // superagent_status returns to its own bound main Session.
+  const boundStatus = await callTool(ctx, agentA, STATUS_TOOL, {})
+  assert.equal(boundStatus.isError, false, boundStatus.text)
+  assert.equal(boundStatus.result.value.workspace, canonicalA)
+  assert.deepEqual(
+    rowA.featureStates.map(option => ({
+      name: option.name,
+      hasSpec: option.hasSpec,
+      stage: option.stage,
+      flags: option.flags,
+      counts: option.counts,
+    })),
+    boundStatus.result.value.features.map(feature => ({
+      name: feature.feature,
+      hasSpec: feature.hasSpec,
+      stage: feature.stage,
+      flags: feature.flags,
+      counts: feature.counts,
+    })),
+  )
+  assert.equal(
+    rowA.featureStates.some(feature => feature.degraded !== undefined),
+    false,
+    'the bound Workspace projection carries no degradation reason',
+  )
+
+  // The non-bound Workspace is a real projection, not a degraded `empty`.
+  assert.deepEqual(rowB.features, ['other-feature'])
+  assert.deepEqual(rowB.featureStates, [
+    {
+      name: 'other-feature',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: ['blocked', 'awaiting-human'],
+      counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+    },
+  ])
+  assert.equal(
+    rowB.featureStates.some(feature => feature.degraded !== undefined),
+    false,
+    'the non-bound Workspace projection is computed, not degraded',
+  )
+  assert.notEqual(rowB.featureStates[0].stage, 'empty')
+
+  // It agrees with what the projection returns for B to the Session bound to
+  // B: one derivation, whichever Session or Workspace asks for it.
+  const projected = await callTool(ctx, agentB, STATUS_TOOL, {})
+  assert.equal(projected.isError, false, projected.text)
+  assert.equal(projected.result.value.workspace, canonicalB)
+  assert.deepEqual(
+    rowB.featureStates.map(option => ({
+      name: option.name,
+      hasSpec: option.hasSpec,
+      stage: option.stage,
+      flags: option.flags,
+      counts: option.counts,
+    })),
+    projected.result.value.features.map(feature => ({
+      name: feature.feature,
+      hasSpec: feature.hasSpec,
+      stage: feature.stage,
+      flags: feature.flags,
+      counts: feature.counts,
+    })),
+  )
+})
