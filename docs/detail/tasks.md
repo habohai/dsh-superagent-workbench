@@ -90,6 +90,27 @@
 - `blocked` 也有一个显式人工出口：`superagent_task` 的 `resolve` action 要求 `disposition`（`done` / `needs-decision`）、非空 `resolution`（处置说明）与非空 `evidence`（merge commit、验证输出等）。它把处置追加为新的 `### Execution N`（`Status` 为目标状态、`Worker: none`、`Summary` 为处置说明、`Verification` 为证据），再把票头直接写到目标状态，不经过虚假的 `running` 中间态；`done` 记录的 `Reference` 为 `integration:<task>`，集成完整性门禁（`isIntegrated`）由此识别这张人工集成票。`set_execution` 仍禁止 `blocked -> done`（也禁止 `blocked -> needs-decision`）并提示改用 `resolve`；`done` 票永不重开，其他执行状态不接受 `resolve`；bug 票仍必须先有带回归证据的 done Worker Report。历史只追加，绝不记录从未存在的 Worker。
 - `need-you` 没有第二份存储：`src/task-stage.ts` 的纯函数从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序（`done` → ended；`pending` / `running` 先行排除出 person；再 `answer` → `blocked`）推导 `person / working / idle / ended`。`review`（Worker done 后待 Host 自动集成的中间态）不是 `person`，派生为 `working`：`done` Report 状态或 `needs: review` 都不再产生「等人验收」的 person 行；`need_you` 只列 `blocked` / `failed` / `needs-decision` 与编排者失败。run 因其他原因停下时，finalize 把仍处 `review` 的票转 `blocked`（`Execution` 改写，Report 与现场保留），这些票随后进入 `need_you`。`superagent_task` 的 `need_you` action 只读遍历当前 Workspace 所有 feature，返回 `stage === 'person'` 的票（`id`、`title`、`feature`、`waitsFor`，以及 `execution`）且不改变任何状态。同一个查询也经只读 HTTP route 的 `need-you` action 和 `superagent-workspace` 会话命令的 `need-you` action 暴露给工作台页签，结果同为 `{ workspace, tasks }`；这些读取入口没有写路径。
 
+### Feature 状态投影（`feature-state`）
+
+- `src/feature-state.ts` 是 feature 状态的唯一投影：纯派生、每次调用现算、不落盘、不缓存跨调用；`src/index.ts` 只再导出该模块。输入全部复用既有读取器——`TaskOperations.list` 的票视图、`WorkspaceRunStore.read()` 的 run 记录、`FinalReviewStore.read()` 的当前整体 review、`RepairRequestStore.read()` 的修复请求、`ctx.agents.get()` 的会话状态，以及 `.scratch/<feature>/spec.md` 是否存在；不新增持久字段或状态文件。
+- 每个 feature 的投影是 `{ feature, hasSpec, stage, flags, counts }`，`counts = { total, done, blocked, ready }`。`done` 只数 `Execution: done`，`blocked` 只数 `Execution: blocked`，`ready` 复用 `TaskView.ready`（与 `TaskOperations.readiness().ready` 同一谓词，`counts.ready` 即其条数，不等于 `stage === 'ready'`）。
+- 8 个 stage 固定按下面的顺序判定，第一个命中即返回：`empty` → `done` → `unreviewed` → `running` → `waiting` → `ready` → `stalled` → `stopped`。
+
+| 顺序 | stage | 判据 |
+| --- | --- | --- |
+| 1 | `empty` | 没有 `.scratch/<feature>/spec.md`，或有 spec 但没有任何票 |
+| 2 | `done` | 票全部 `Execution: done`，且有覆盖当前全部票的 `pass` 整体 review |
+| 3 | `unreviewed` | 票全部 `Execution: done`，但没有当前的 `pass` 整体 review（含 run 停在 `waiting-review`） |
+| 4 | `running` | run 记录状态为 `running` |
+| 5 | `waiting` | run 记录状态为 `waiting-integration` |
+| 6 | `ready` | 存在 `execution=pending` 且 `Blocked by` 全部 done 的票（`TaskView.ready`） |
+| 7 | `stalled` | 没有可推进的票、没有 run 在跑，且 run 不是以 `stopped` / `failed` 结束（典型：票全部 blocked） |
+| 8 | `stopped` | run 以 `stopped` / `failed` 结束，且之后没有新的 ready 票（顺序 6 会先命中） |
+
+- 3 个 flag 独立判定、可与任意 stage 并存，固定按 `blocked` → `awaiting-human` → `repair-request` 输出：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（该 feature 有 `status=open` 的修复请求）。
+- 与既有判据的关系：stage 的 `ready` 与 `TaskOperations.readiness().ready` 非空必须同时成立（同一 `TaskView.ready`，测试钉住）；`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 是同一判据的两种表达；`done` 与 run 完成门禁共用「当前 review」——`reviewedTaskIds` 等于当前票 id 集合且 verdict 为 `pass`。`readiness` / `need_you` / 自动调度暂不改，仍各自计算。
+- Workspace 级聚合入口 `createFeatureStateOperations(ctx, { tasks, ...stores })` 的 `workspace()` 一次返回按 feature 名排序的全部投影，以及 Workspace 级（不按 feature 重复）的 `sessions` 段：`controller`（总控，id 来自 `portfolio-controller.json`）、`planning`（规划会话，id 来自 Workspace 记录的 `mainSessionId`）、`orchestrators`（run record 的 `owner`，旧记录缺 `owner` 时退回 `mainSessionId`）、`workers`（`execution=running` 票上非 `none` 的 Worker）。状态由 `ctx.agents.get(sessionId)` 现查：live 且 `status === 'idle'` 为 `idle`，live 且非 idle 为 `busy`，id 已记录但查不到为 `cold`，id 未记录为 `unrecorded`。feature 按 `.scratch/` 下非隐藏目录枚举（有 spec 但没有 `issues/` 目录也是 `empty`）。单测在 `test/feature-state.test.ts`。
+
 ### 按域注册（`src/register/`）
 
 - **入口**：`src/index.ts` 的 `apply()` 只保留组合：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次调用 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成需要后置域 operations 的延迟注册 → 集中安装角色策略（orchestrator / 总控身份恢复监听）与 `portfolioAutoScheduler`。角色策略的 `agent/created` 监听必须先于各域的 Worker 可见性监听注册（`agent/created` 串行派发，冷恢复的编排者要先回到角色），所以它排在四个 register 之前。
