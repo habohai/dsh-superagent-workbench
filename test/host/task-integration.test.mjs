@@ -168,7 +168,7 @@ function packetArgs(slots, overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }
@@ -180,7 +180,7 @@ function report(overrides = {}) {
     artifacts: ['repo-a: src/widget.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for planning Session verification and integration.',
+    continuation: 'Ready for Domain Lead verification and integration.',
     ...overrides,
   }
 }
@@ -844,7 +844,7 @@ test('refuses integration when the registered task worktree or branch is no long
   assert.equal(value.task.execution, 'blocked')
 })
 
-test('only the bound planning Session can integrate a Task', async () => {
+test('only the bound Domain Lead can integrate a Task', async () => {
   const { workspace, agent: main, taskRoot, taskBranch } = await setupWorkerTask({ label: 'integrate-auth' })
   const requirement = requirePath(workspace, 'repo-a')
   const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
@@ -854,7 +854,7 @@ test('only the bound planning Session can integrate a Task', async () => {
   for (const actor of [worker, other]) {
     const rejected = await callTask(actor, { action: 'integrate', feature: 'demo', task: 'demo/01' })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|planning Session|bound/i)
+    assert.match(rejected.text, /Worker|subagent|Domain Lead|bound/i)
   }
   assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead)
   assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)

@@ -19,7 +19,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const BRANCH_TOOL_NAME = 'superagent_git'
 
 /** Chinese text for the `superagent_git` tool description. */
-export const BRANCH_TOOL_DESCRIPTION_ZH = "仓库分支能力（带严格主干边界）。`status` 只读返回每个仓库槽位的主干分支（仓库 remote HEAD 记录的分支加上 main / master 保留字）、已分配分支与需求分支；`push` 把已分配分支推到远端；`create_pr` 为已分配分支创建 PR，目标可以是任意分支（包括 main / master）；`merge` 只把中间分支合进该槽位自己的 feat 分支（WORKSPACE.md 记录的分支）。任何会让主干前进的动作（merge / rebase / cherry-pick / push 到主干）都会被拒绝并返回 trunk-advance-forbidden；在主干上打 tag 不算推进内容。主干合并、最终 PR 审核始终由人决定。只有绑定 Workspace 的规划会话可以调用；Worker 与总控被禁用，编排者也不在白名单内。"
+export const BRANCH_TOOL_DESCRIPTION_ZH = "仓库分支能力（带严格主干边界）。`status` 只读返回每个仓库槽位的主干分支（仓库 remote HEAD 记录的分支加上 main / master 保留字）、已分配分支与需求分支；`push` 把已分配分支推到远端；`create_pr` 为已分配分支创建 PR，目标可以是任意分支（包括 main / master）；`merge` 只把中间分支合进该槽位自己的 feat 分支（WORKSPACE.md 记录的分支）。任何会让主干前进的动作（merge / rebase / cherry-pick / push 到主干）都会被拒绝并返回 trunk-advance-forbidden；在主干上打 tag 不算推进内容。主干合并、最终 PR 审核始终由人决定。只有绑定 Workspace 的领域主责可以调用；Worker 与总控被禁用，编排者也不在白名单内。"
 
 const BRANCH_REPOSITORY_STATUS_SCHEMA = {
   type: 'object',
@@ -71,7 +71,7 @@ export function registerBranchTools(ctx: Context, operations: BranchOperations):
     name: BRANCH_TOOL_NAME,
     description: localizeHostText(
       ctx,
-      'Repository branch capability with a strict trunk boundary. `status` is read-only and reports each repository slot\'s trunk branches (the repository\'s recorded remote HEAD branch plus the reserved main/master names), assigned branches, and requirement branch. `push` pushes an assigned branch. `create_pr` opens a pull request for an assigned branch; its target may be any branch including main/master. `merge` merges an intermediate branch into the slot\'s own feature branch (the branch recorded in WORKSPACE.md). Any action that would advance the trunk (merge, rebase, cherry-pick or push to a trunk branch) is refused with trunk-advance-forbidden and a clear message; tagging on the trunk does not advance content. Trunk merges and the final pull request review are always left to a human. Only a planning Session bound to the Workspace may call this tool; Workers, the Portfolio Controller, and orchestrators are not in its allowlist.',
+      'Repository branch capability with a strict trunk boundary. `status` is read-only and reports each repository slot\'s trunk branches (the repository\'s recorded remote HEAD branch plus the reserved main/master names), assigned branches, and requirement branch. `push` pushes an assigned branch. `create_pr` opens a pull request for an assigned branch; its target may be any branch including main/master. `merge` merges an intermediate branch into the slot\'s own feature branch (the branch recorded in WORKSPACE.md). Any action that would advance the trunk (merge, rebase, cherry-pick or push to a trunk branch) is refused with trunk-advance-forbidden and a clear message; tagging on the trunk does not advance content. Trunk merges and the final pull request review are always left to a human. Only a Domain Lead bound to the Workspace may call this tool; Workers, the Portfolio Controller, and orchestrators are not in its allowlist.',
       BRANCH_TOOL_DESCRIPTION_ZH,
     ),
     isConcurrencySafe: args => args.action === 'status',
@@ -117,7 +117,7 @@ export function registerBranchTools(ctx: Context, operations: BranchOperations):
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
-        throw new Error(`${BRANCH_TOOL_NAME} requires a calling Agent (the bound Workspace planning Session).`)
+        throw new Error(`${BRANCH_TOOL_NAME} requires a calling Agent (the bound Workspace Domain Lead).`)
       }
       const common = {
         agent: exec.agent,
@@ -192,7 +192,7 @@ export function registerBranchTools(ctx: Context, operations: BranchOperations):
 
   guardToolFromWorkers(ctx, {
     toolName: BRANCH_TOOL_NAME,
-    denialReason: 'Superagent plugin tool "superagent_git" is unavailable to Worker subagent Sessions; only the bound Workspace planning Session can push branches, create pull requests, or merge into the own feature branch.',
+    denialReason: 'Superagent plugin tool "superagent_git" is unavailable to Worker subagent Sessions; only the bound Workspace Domain Lead can push branches, create pull requests, or merge into the own feature branch.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_BRANCH_OPERATION_FORBIDDEN' },
   })
 }

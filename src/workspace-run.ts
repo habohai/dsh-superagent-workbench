@@ -123,7 +123,7 @@ export interface WorkspaceRunRecord {
   planningSessionId: string
   /**
    * Session that owns the run loop: the orchestrator Session for a delegated
-   * run, otherwise the planning Session that started it. Absent only in legacy
+   * run, otherwise the Domain Lead that started it. Absent only in legacy
    * records written before ownership was recorded.
    */
   owner?: string
@@ -155,7 +155,7 @@ export interface WorkspaceRunRecord {
 }
 
 /**
- * Consumed explicit-invocation event sequence for one planning Session. Grant
+ * Consumed explicit-invocation event sequence for one Domain Lead. Grant
  * issuance (never run start) advances this counter; a new grant therefore
  * always needs a new human invocation.
  */
@@ -178,7 +178,7 @@ export interface WorkspaceRunLeaseRecord {
   id: string
   /** Which orchestration activity holds the lease. */
   kind: 'run' | 'recovery'
-  /** Session id of the holder: the run owner or the recovering planning Session. */
+  /** Session id of the holder: the run owner or the recovering Domain Lead. */
   holder: string
   acquiredAt: string
   heartbeatAt: string

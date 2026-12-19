@@ -1,5 +1,5 @@
 /**
- * Task Packet validation and build operations for the bound planning Session.
+ * Task Packet validation and build operations for the bound Domain Lead.
  *
  * A Task Packet is the validated dispatch input. Validation also materializes
  * (or refreshes) the ticket's persistent context subset under
@@ -14,7 +14,7 @@
  *
  * T03 owns the context ledger format and parser, T09 owns Task identity and
  * execution state, T10 owns Task worktree creation/ownership, and T02 owns
- * Workspace layout and planning-Session binding. All of those are reused here.
+ * Workspace layout and Domain Lead binding. All of those are reused here.
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -691,7 +691,7 @@ function normalizePermissions(raw: unknown): TaskPacketPermissions {
     if (tool.startsWith('superagent_')) {
       fail(
         'invalid-tools',
-        `Worker cannot be assigned plugin tool ${JSON.stringify(tool)}: Superagent Task/Context/Workspace/init/orchestration tools stay with the planning Session.`,
+        `Worker cannot be assigned plugin tool ${JSON.stringify(tool)}: Superagent Task/Context/Workspace/init/orchestration tools stay with the Domain Lead.`,
         { tool },
       )
     }
@@ -825,7 +825,7 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
   lines.push('- When to report or ask:')
   for (const entry of packet.permissions.whenToReportOrAsk) lines.push(`  - ${entry}`)
   if (packet.permissions.modelRoute === undefined) {
-    lines.push('- Model route: inherit the planning Session model')
+    lines.push('- Model route: inherit the Domain Lead model')
   } else {
     const effort = packet.permissions.modelRoute.reasoningEffort
     lines.push(
@@ -1080,7 +1080,7 @@ function deliveryContract(bug: boolean): TaskPacketDelivery {
 /**
  * Create the Task Packet validation/build operation surface.
  * @param deps - shared Workspace, Task, and Task worktree operations.
- * @returns Task Packet operations for the bound planning Session.
+ * @returns Task Packet operations for the bound Domain Lead.
  */
 export function createTaskPacketOperations(deps: {
   workspace: WorkspaceOperations

@@ -16,12 +16,12 @@
  * one reusable function (`readRepairReport`) plus one pure builder
  * (`buildRepairReport`) and one renderer (`renderRepairReport`); the
  * `/workspace-repair` skill and the `superagent_repair` read action both go
- * through it, so a planning Session can read the ledger and the pending list
+ * through it, so a Domain Lead can read the ledger and the pending list
  * when a human simply asks, not only through the command. The command is the
  * explicit entry, never the only one.
  *
  * The same `superagent_repair` tool also owns the one settle write path: the
- * bound Workspace planning Session may move one `open` request to `accepted`,
+ * bound Workspace Domain Lead may move one `open` request to `accepted`,
  * `rejected` or `stale`. That action modifies only the repair-request ledger
  * (plus the settle note and the current Session identity); it changes no
  * ticket, run or batch state, and the Portfolio Controller cannot call it.
@@ -80,10 +80,10 @@ const REPAIR_SKILL_DESCRIPTION = 'Human command that prints the read-only repair
 /** Chinese text for the `workspace-repair` skill description. */
 export const REPAIR_SKILL_DESCRIPTION_ZH = "人类命令：在人类显式调用 /workspace-repair 后，打印已绑定 Workspace 的只读修复报告：按 Workspace、feature 与票分组的 open 修复请求、待办清单（blocked 或 needs-decision 的票，以及每一行等待人的 need_you 行），以及最近结算的 accepted、rejected 与 stale 请求示例。它绝不创建或修改任何票、修复请求或 run 状态。"
 
-const REPAIR_TOOL_DESCRIPTION = 'Read the repair report for the bound Workspace, or settle one open Portfolio Controller repair request. Action "read" (the default) returns the open repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and the most recently settled accepted, rejected and stale requests as examples. Action "settle" moves one open request to accepted, rejected or stale with a required non-empty resolution note and an optional evidence reference; it records settledAt and settledBy from the calling Session and refuses an unknown request, a request owned by another Workspace and any terminal request, because accepted, rejected and stale never reopen or convert to each other. Only the bound Workspace planning Session (the owning planning Session) may call this tool; Worker and subagent Sessions never receive it, and the Portfolio Controller cannot call it. The read action changes no ticket, request or run state, though it may clean up derived state such as stale orchestrator-failure rows on the need_you read path; the settle action modifies the repair-request ledger and changes no ticket, run or batch state.'
+const REPAIR_TOOL_DESCRIPTION = 'Read the repair report for the bound Workspace, or settle one open Portfolio Controller repair request. Action "read" (the default) returns the open repair requests grouped by workspace, feature and ticket, the pending list (blocked or needs-decision tickets plus every need_you row that waits for a person), and the most recently settled accepted, rejected and stale requests as examples. Action "settle" moves one open request to accepted, rejected or stale with a required non-empty resolution note and an optional evidence reference; it records settledAt and settledBy from the calling Session and refuses an unknown request, a request owned by another Workspace and any terminal request, because accepted, rejected and stale never reopen or convert to each other. Only the bound Workspace Domain Lead (the owning Domain Lead) may call this tool; Worker and subagent Sessions never receive it, and the Portfolio Controller cannot call it. The read action changes no ticket, request or run state, though it may clean up derived state such as stale orchestrator-failure rows on the need_you read path; the settle action modifies the repair-request ledger and changes no ticket, run or batch state.'
 
 /** Chinese text for the `superagent_repair` tool description. */
-export const REPAIR_TOOL_DESCRIPTION_ZH = "读取已绑定 Workspace 的修复报告，或结算一条 open 的总控修复请求。action \"read\"（默认）返回按 Workspace、feature 与票分组的 open 修复请求、待办清单（blocked 或 needs-decision 的票，以及每一行等待人的 need_you 行），以及最近结算的 accepted、rejected 与 stale 请求示例。action \"settle\" 把一条 open 请求结算为 accepted、rejected 或 stale，必须带非空的 resolution 结算说明，可选 reference 证据引用；它用当前 Session 身份写入 settledAt 与 settledBy，并拒绝不存在的请求、属于其它 Workspace 的请求以及任何终态请求（accepted、rejected、stale 绝不重开，也不互相转换）。只有已绑定的 Workspace 规划会话（所属规划会话）可以调用本工具；Worker 与 subagent Session 永远不会获得它，总控也不能调用。read 动作不改票、不改请求、不改 run 状态，但可能清理派生状态（如 need_you 读路径清理过期的 orchestrator-failure 行）；settle 动作会修改修复请求台账，但不改任何票、run 或批次状态。"
+export const REPAIR_TOOL_DESCRIPTION_ZH = "读取已绑定 Workspace 的修复报告，或结算一条 open 的总控修复请求。action \"read\"（默认）返回按 Workspace、feature 与票分组的 open 修复请求、待办清单（blocked 或 needs-decision 的票，以及每一行等待人的 need_you 行），以及最近结算的 accepted、rejected 与 stale 请求示例。action \"settle\" 把一条 open 请求结算为 accepted、rejected 或 stale，必须带非空的 resolution 结算说明，可选 reference 证据引用；它用当前 Session 身份写入 settledAt 与 settledBy，并拒绝不存在的请求、属于其它 Workspace 的请求以及任何终态请求（accepted、rejected、stale 绝不重开，也不互相转换）。只有已绑定的 Workspace 领域主责（所属领域主责）可以调用本工具；Worker 与 subagent Session 永远不会获得它，总控也不能调用。read 动作不改票、不改请求、不改 run 状态，但可能清理派生状态（如 need_you 读路径清理过期的 orchestrator-failure 行）；settle 动作会修改修复请求台账，但不改任何票、run 或批次状态。"
 
 /** One open repair request, reduced to the fields the report prints. */
 export interface RepairReportOpenRequest {
@@ -172,7 +172,7 @@ export interface RepairReportDeps {
 
 /** Runtime seams the `superagent_repair` tool needs for both actions. */
 export interface WorkspaceRepairDeps extends RepairReportDeps {
-  /** The Workspace binding; only the bound planning Session may settle. */
+  /** The Workspace binding; only the bound Domain Lead may settle. */
   workspace: Pick<WorkspaceOperations, 'requireBoundMain'>
   /** The repair-request ledger; `run` is the settle write seam. */
   repairRequests: {
@@ -192,7 +192,7 @@ export interface WorkspaceRepairDeps extends RepairReportDeps {
 
 /** Input for one settle write through the `superagent_repair` tool. */
 export interface SettleWorkspaceRepairRequestInput {
-  /** The calling Agent; it must be the bound Workspace planning Session. */
+  /** The calling Agent; it must be the bound Workspace Domain Lead. */
   agent: Agent
   /** Id of the open request to settle. */
   requestId: string
@@ -363,10 +363,10 @@ export async function readRepairReport(
 /**
  * Settle one open repair request through the one write path the tool exposes.
  *
- * The caller must be the bound Workspace planning Session: `requireBoundMain`
+ * The caller must be the bound Workspace Domain Lead: `requireBoundMain`
  * resolves the Workspace from the Session's working directory and verifies the
  * record's `planningSessionId`. A request that belongs to a different Workspace is
- * refused even when the same Session id is the planning Session elsewhere. The
+ * refused even when the same Session id is the Domain Lead elsewhere. The
  * ledger read-modify-write is serialized by `RepairRequestStore.run`, so a
  * refusal leaves the file untouched.
  * @param deps - the Workspace binding and the repair-request ledger.
@@ -385,7 +385,7 @@ export async function settleWorkspaceRepairRequest(
   if (resolution === '') {
     throw new RepairRequestError(
       'invalid-request',
-      'resolution must be a non-empty settle note; the planning Session records why the request was accepted, rejected or marked stale.',
+      'resolution must be a non-empty settle note; the Domain Lead records why the request was accepted, rejected or marked stale.',
     )
   }
   const bound = await deps.workspace.requireBoundMain({
@@ -399,7 +399,7 @@ export async function settleWorkspaceRepairRequest(
       throw new RepairRequestError(
         'wrong-workspace-planning-session',
         `Repair request ${id} belongs to Workspace ${existing.workspace}, not ${bound.workspace.root}; `
-          + 'only the owning Workspace planning Session may settle it.',
+          + 'only the owning Workspace Domain Lead may settle it.',
         { workspace: existing.workspace, boundWorkspace: bound.workspace.root },
       )
     }
@@ -578,8 +578,8 @@ const REPAIR_TOOL_RESULT_SCHEMA = {
 } as const
 
 /**
- * Register the `superagent_repair` tool for the bound Workspace planning Session.
- * The read action is the shared read path: a planning Session can read the
+ * Register the `superagent_repair` tool for the bound Workspace Domain Lead.
+ * The read action is the shared read path: a Domain Lead can read the
  * ledger and pending list when a human simply asks, without the explicit
  * command. The settle action is the one write path: it moves an open request to
  * accepted / rejected / stale and is refused for every other role.
@@ -644,7 +644,7 @@ export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepair
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
-        throw new Error('superagent_repair requires the bound Workspace planning Session as its caller.')
+        throw new Error('superagent_repair requires the bound Workspace Domain Lead as its caller.')
       }
       const action = args.action ?? 'read'
       if (action === 'settle') {
@@ -677,7 +677,7 @@ export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepair
 
   guardToolFromWorkers(ctx, {
     toolName: WORKSPACE_REPAIR_TOOL_NAME,
-    denialReason: 'Worker and subagent Sessions never receive the repair report or the settle action; only the bound Workspace planning Session can read and settle repair requests.',
+    denialReason: 'Worker and subagent Sessions never receive the repair report or the settle action; only the bound Workspace Domain Lead can read and settle repair requests.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_REPAIR_FORBIDDEN' },
   })
 }

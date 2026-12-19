@@ -1,7 +1,7 @@
 /**
  * Workspace entry operations shared by the Agent tool and the panel's session
  * command. One implementation owns layout checks, DSH project registration,
- * and plugin-owned planning-Session bindings. The Host-resolved Agent is always
+ * and plugin-owned Domain Lead bindings. The Host-resolved Agent is always
  * the acting Session; callers never supply a target Session for binding.
  */
 
@@ -28,7 +28,7 @@ export class WorkspaceOperationError extends Error {
   /**
    * @param code - stable machine code.
    * @param message - human-readable reason.
-   * @param details - optional structured facts, such as the current planning Session.
+   * @param details - optional structured facts, such as the current Domain Lead.
    */
   constructor(
     readonly code: WorkspaceOperationErrorCode,
@@ -114,10 +114,10 @@ export interface WorkspaceOperations {
   enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
   release(input: WorkspacePathInput): Promise<WorkspaceResult>
   /**
-   * Require the acting Session to be the bound planning Session of the Workspace
+   * Require the acting Session to be the bound Domain Lead of the Workspace
    * whose root is its current working directory. Workers are always rejected.
    * A controller-style caller may name the explicit `workspace` root; a normal
-   * planning Session may repeat its own bound root but never another Workspace's.
+   * Domain Lead may repeat its own bound root but never another Workspace's.
    */
   requireBoundMain(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<WorkspaceResult>
   /**
@@ -133,7 +133,7 @@ export interface WorkspaceOperations {
    */
   onBound(listener: (agent: Agent) => void | Promise<void>): () => void
   /**
-   * Notify binding listeners for a planning Session that another plugin path just
+   * Notify binding listeners for a Domain Lead that another plugin path just
    * bound to a Workspace (for example the panel's initialization selection).
    */
   notifyBound(agent: Agent): Promise<void>
@@ -175,7 +175,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     if (agent.session.header.origin === 'subagent') {
       throw new WorkspaceOperationError(
         'worker-not-eligible',
-        'Worker (subagent-origin) Sessions can never be bound as a Workspace planning Session.',
+        'Worker (subagent-origin) Sessions can never be bound as a Workspace Domain Lead.',
       )
     }
   }
@@ -264,7 +264,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     if (record.planningSessionId !== sessionId) {
       throw new WorkspaceOperationError(
         'not-main-session',
-        `not-main-session: Workspace ${root} is bound to planning Session ${record.planningSessionId ?? 'none'}, not ${sessionId}.`,
+        `not-main-session: Workspace ${root} is bound to Domain Lead ${record.planningSessionId ?? 'none'}, not ${sessionId}.`,
         { planningSessionId: record.planningSessionId },
       )
     }
@@ -411,7 +411,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         if (currentMain !== undefined && currentMain !== sessionId && input.takeover !== true) {
           throw new WorkspaceOperationError(
             'user-action-required',
-            `user-action-required: Workspace ${root} is bound to planning Session ${currentMain}. `
+            `user-action-required: Workspace ${root} is bound to Domain Lead ${currentMain}. `
               + 'Ask the user to use the Superagent Workbench panel\'s Take over control.',
             { planningSessionId: currentMain },
           )
@@ -456,7 +456,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         if (record.planningSessionId !== sessionId) {
           throw new WorkspaceOperationError(
             'not-main-session',
-            `Workspace ${root} is bound to planning Session ${record.planningSessionId}, not ${sessionId}.`,
+            `Workspace ${root} is bound to Domain Lead ${record.planningSessionId}, not ${sessionId}.`,
             { planningSessionId: record.planningSessionId },
           )
         }

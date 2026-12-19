@@ -152,9 +152,9 @@ export async function callTool(ctx, agent, name, args) {
     const grant = await import('./test-orchestrator-grant.mjs')
     if (name === 'superagent_worker') {
       // The conformance fixtures still build review-ready tickets by calling
-      // superagent_worker from their bound planning Session. Run authorization
+      // superagent_worker from their bound Domain Lead. Run authorization
       // now belongs to the controller, so the helper gives that Session the
-      // test-orchestrator role (a production planning Session is refused).
+      // test-orchestrator role (a production Domain Lead is refused).
       await grant.enableTestOrchestratorRole(agent)
       grant.setTestWorkerPlan(agent, args)
     }

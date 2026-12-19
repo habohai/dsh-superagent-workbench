@@ -275,13 +275,13 @@ test('the panel entry ensures one persistent Portfolio Controller Session that i
   const matches = listed.items.filter(row => String(row.sessionId) === sessionId)
   assert.equal(matches.length, 1, 'exactly one persisted controller Session')
 
-  // The controller is a normal Session, not a Workspace planning Session and not a subagent.
+  // The controller is a normal Session, not a Workspace Domain Lead and not a subagent.
   const controllerSession = await ctx.sessionQuery.readSession(sessionId)
   assert.notEqual(controllerSession.session.origin, 'subagent')
   assert.equal(controllerModule.portfolioControllerScopes.has(sessionId), true)
 
-  // Without a Workspace it is not a bound planning Session: its cwd is the plugin data directory.
-  // A normal planning Session cannot use the controller tool.
+  // Without a Workspace it is not a bound Domain Lead: its cwd is the plugin data directory.
+  // A normal Domain Lead cannot use the controller tool.
   const denied = await callTool(ctx, anchor, PORTFOLIO_TOOL, { action: 'workspaces' })
   assert.equal(denied.isError, true)
   assert.match(denied.text, /Portfolio Controller/i)
@@ -479,7 +479,7 @@ test('the controller schedules only: ticket, acceptance, Context, and permission
   })
   assert.equal(noSpec.isError, true)
   assert.match(noSpec.text, /spec/i)
-  assert.equal(missing.agent === controller, false, 'the controller never became the Workspace planning Session')
+  assert.equal(missing.agent === controller, false, 'the controller never became the Workspace Domain Lead')
 })
 
 test('a needs-decision-only feature is refused as having no ready Task until the answer reopens it', async () => {
@@ -506,7 +506,7 @@ test('a needs-decision-only feature is refused as having no ready Task until the
   assert.equal(refused.isError, true)
   assert.match(refused.text, /has no ready Task to schedule/)
 
-  // The Workspace planning Session records the human answer and reopens the Task.
+  // The Workspace Domain Lead records the human answer and reopens the Task.
   const answered = await callTool(ctx, workspaceMain, TASK_TOOL, {
     action: 'answer',
     feature: 'demo',

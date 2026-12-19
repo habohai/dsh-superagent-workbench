@@ -30,7 +30,7 @@ export async function acquireRunLease(
   sessionId: string,
 ): Promise<WorkspaceRunActivityLease> {
   // Ownership starts with the feature lease: the orchestrator Session (or,
-  // on the legacy direct path, the planning Session) is the holder. A stale
+  // on the legacy direct path, the Domain Lead) is the holder. A stale
   // lease left by a dead holder or an expired heartbeat is reclaimed with
   // its reason. A legacy {root} record is still read: a valid one blocks
   // every feature, a stale one is reclaimed.

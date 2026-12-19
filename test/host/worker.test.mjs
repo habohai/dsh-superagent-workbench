@@ -157,7 +157,7 @@ function packetArgs(overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }
@@ -169,7 +169,7 @@ function report(overrides = {}) {
     artifacts: ['repo-a: src/widget.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for planning Session verification and integration.',
+    continuation: 'Ready for Domain Lead verification and integration.',
     ...overrides,
   }
 }
@@ -421,7 +421,7 @@ Existing comment stays.
   assert.match(afterTicket, /^  - pnpm test passes$/m)
   assert.match(afterTicket, /^- \*\*Unresolved:\*\*$/m)
   assert.match(afterTicket, /^  - No open questions remain\.$/m)
-  assert.match(afterTicket, /^- \*\*Continuation:\*\* Ready for planning Session verification and integration\.$/m)
+  assert.match(afterTicket, /^- \*\*Continuation:\*\* Ready for Domain Lead verification and integration\.$/m)
   assert.ok(afterTicket.indexOf('<!-- Execution reports append below this line. -->') < afterTicket.indexOf('### Execution 1'))
   for (const line of ticketBefore.trimEnd().split('\n')) {
     assert.ok(afterTicket.includes(line), `original ticket line preserved: ${line}`)
@@ -475,7 +475,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
       skills: ['worker-style'],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
   })
 
@@ -862,7 +862,7 @@ test('a fresh Worker never receives the parent context brief or parent conversat
   assert.ok(
     main2Log.events.some(event => event.type === 'agent/inbox/spliced'
       && event.data.inserted.some(message => message.source?.kind === 'superagent-context-brief')),
-    'the new planning Session received its context brief',
+    'the new Domain Lead received its context brief',
   )
   assert.ok(JSON.stringify(main2Log.events).includes('BRIEF-ONLY-SECRET-STATEMENT'))
 
@@ -941,7 +941,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
       skills: ['worker-style'],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
   })
   const watcher = watchAllSubagents()

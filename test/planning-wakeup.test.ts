@@ -119,7 +119,7 @@ function harness(options: HarnessOptions = {}): Harness {
     },
     tasks: {
       async needYou(input) {
-        // The scan Agent must always name the Workspace's own planning Session.
+        // The scan Agent must always name the Workspace's own Domain Lead.
         assert.equal(String(input.agent.id), records[0]?.planningSessionId)
         assert.equal(input.workspace, records[0]?.root)
         return { tasks: rows }
@@ -459,7 +459,7 @@ test('an empty inventory never produces a wake even when an event fired', async 
   assert.deepEqual(prompts, [])
 })
 
-test('a busy planning Session still receives the message in queue mode', async () => {
+test('a busy Domain Lead still receives the message in queue mode', async () => {
   const { wakeup, prompts } = harness({
     rows: [ticketRow('demo/01', 'blocked')],
     busy: true,
@@ -472,7 +472,7 @@ test('a busy planning Session still receives the message in queue mode', async (
   assert.equal(prompts[0]?.mode, 'queue', 'a busy turn is never interrupted and the wake is not dropped')
 })
 
-test('an open repair request wakes the planning Session and a changed request count wakes it again', async () => {
+test('an open repair request wakes the Domain Lead and a changed request count wakes it again', async () => {
   const { wakeup, prompts, requests } = harness()
   wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
   await wakeup.flush()
@@ -521,7 +521,7 @@ test('the startup scan re-delivers a Task that turned blocked while the Host was
   assert.equal(prompts.length, 1)
 })
 
-test('a cold planning Session is still prompted so the Host resumes it', async () => {
+test('a cold Domain Lead is still prompted so the Host resumes it', async () => {
   const { wakeup, prompts } = harness({ rows: [ticketRow('demo/01', 'blocked')], cold: true })
   wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
   const result = await wakeup.flush()
@@ -531,7 +531,7 @@ test('a cold planning Session is still prompted so the Host resumes it', async (
   assert.equal(result.delivered[0]?.busy, false)
 })
 
-test('a workspace without a planning Session is skipped instead of prompting nobody', async () => {
+test('a workspace without a Domain Lead is skipped instead of prompting nobody', async () => {
   const { wakeup, prompts } = harness({
     records: [{ root: WORKSPACE }],
     rows: [ticketRow('demo/01', 'blocked')],
@@ -579,7 +579,7 @@ test('the prompt builder refuses an empty inventory and keeps the marker first',
   assert.equal(state.capturedAt, undefined, 'no capture time is invented when the caller did not read one')
 })
 
-test('the scan binding accepts only the wake-up scan Agent for the matching planning Session', async () => {
+test('the scan binding accepts only the wake-up scan Agent for the matching Domain Lead', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'planning-wakeup-binding-')))
   const workspace = {
     async list() {

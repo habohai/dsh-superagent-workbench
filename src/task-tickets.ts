@@ -322,7 +322,7 @@ export interface BugTicketDraft {
   discoverySource?: string
   /** External issue this ticket was imported from, recorded in the head. */
   external?: TicketExternalReference
-  /** The planning Session's verdict recorded for an imported bug issue. */
+  /** The Domain Lead's verdict recorded for an imported bug issue. */
   verdict?: ImportedBugVerdict
 }
 

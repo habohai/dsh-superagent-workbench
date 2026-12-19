@@ -51,7 +51,7 @@ export interface WorkspaceRunStartInput {
   agent: Agent
   /** Feature directory; omittable only when the Workspace has exactly one feature. */
   feature?: string
-  /** Run grant id issued by the planning Session after the human invocation. */
+  /** Run grant id issued by the Domain Lead after the human invocation. */
   grantId?: string
   /** Task Packet input for every pending Task that may become dispatchable. */
   plan: WorkspaceRunTaskPlan[]
@@ -84,18 +84,18 @@ export interface WorkspaceRunGrantIssueResult {
 export interface WorkspaceRunDelegateInput {
   agent: Agent
   feature?: string
-  /** The Task Packet plan chosen by the planning Session; the Host fixes it for the run. */
+  /** The Task Packet plan chosen by the Domain Lead; the Host fixes it for the run. */
   plan: WorkspaceRunTaskPlan[]
   /**
    * Explicit Workspace root for the Portfolio Controller's delegate. The
    * controller is never bound to a Workspace, so it always names the root;
-   * a bound planning Session omits it.
+   * a bound Domain Lead omits it.
    */
   workspace?: string
   signal?: AbortSignal
 }
 
-/** Result of delegating a run: the planning Session gets the orchestrator and grant identity immediately. */
+/** Result of delegating a run: the Domain Lead gets the orchestrator and grant identity immediately. */
 export interface WorkspaceRunDelegateResult {
   workspace: string
   feature: string

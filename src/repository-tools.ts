@@ -18,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const REPOSITORY_TOOL_NAME = 'superagent_repository'
 
 /** Chinese text for the `superagent_repository` tool description. */
-export const REPOSITORY_TOOL_DESCRIPTION_ZH = "移除绑定 Workspace 仓库表里的一个仓库 worktree。开发仓、契约仓、参考仓用同一套护栏：有 running / review 的 Task 引用它，或 worktree 有未提交改动，就以清晰错误拒绝并完整保留现场；两者都通过时删除 worktree 并只移除 WORKSPACE.md 里该仓库的表行，其它仓库与表行不受影响。面板与 Agent 工具共用同一 Host 操作。只有绑定 Workspace 的规划会话可以调用；Worker、总控与编排者被禁用。"
+export const REPOSITORY_TOOL_DESCRIPTION_ZH = "移除绑定 Workspace 仓库表里的一个仓库 worktree。开发仓、契约仓、参考仓用同一套护栏：有 running / review 的 Task 引用它，或 worktree 有未提交改动，就以清晰错误拒绝并完整保留现场；两者都通过时删除 worktree 并只移除 WORKSPACE.md 里该仓库的表行，其它仓库与表行不受影响。面板与 Agent 工具共用同一 Host 操作。只有绑定 Workspace 的领域主责可以调用；Worker、总控与编排者被禁用。"
 
 const REPOSITORY_RESULT_SCHEMA = {
   type: 'object',
@@ -48,7 +48,7 @@ export function registerRepositoryTools(
     name: REPOSITORY_TOOL_NAME,
     description: localizeHostText(
       ctx,
-      'Remove one repository worktree from the bound Workspace repository table. Development, contract, and reference repositories all use the same guard: refuse with a clear explanation when a running or review Task still references the repository or when its worktree has uncommitted changes, preserving the worktree, its changes, and the table row; otherwise delete the worktree and remove only its WORKSPACE.md table row without touching other repositories or rows. The panel and this tool share the same Host operation. Only the planning Session bound to the Workspace may call this tool; Workers, the Portfolio Controller, and orchestrators are denied.',
+      'Remove one repository worktree from the bound Workspace repository table. Development, contract, and reference repositories all use the same guard: refuse with a clear explanation when a running or review Task still references the repository or when its worktree has uncommitted changes, preserving the worktree, its changes, and the table row; otherwise delete the worktree and remove only its WORKSPACE.md table row without touching other repositories or rows. The panel and this tool share the same Host operation. Only the Domain Lead bound to the Workspace may call this tool; Workers, the Portfolio Controller, and orchestrators are denied.',
       REPOSITORY_TOOL_DESCRIPTION_ZH,
     ),
     parameters: {
@@ -70,7 +70,7 @@ export function registerRepositoryTools(
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
-        throw new Error(`${REPOSITORY_TOOL_NAME} requires a calling Agent (the bound Workspace planning Session).`)
+        throw new Error(`${REPOSITORY_TOOL_NAME} requires a calling Agent (the bound Workspace Domain Lead).`)
       }
       if (args.action !== 'remove') {
         throw new Error(`Unknown ${REPOSITORY_TOOL_NAME} action: ${String(args.action)}`)
@@ -95,7 +95,7 @@ export function registerRepositoryTools(
 
   guardToolFromWorkers(ctx, {
     toolName: REPOSITORY_TOOL_NAME,
-    denialReason: 'Superagent plugin tool "superagent_repository" is unavailable to Worker subagent Sessions; only the bound Workspace planning Session can remove a repository.',
+    denialReason: 'Superagent plugin tool "superagent_repository" is unavailable to Worker subagent Sessions; only the bound Workspace Domain Lead can remove a repository.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_REPOSITORY_OPERATION_FORBIDDEN' },
   })
 }

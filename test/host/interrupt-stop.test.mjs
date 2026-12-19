@@ -542,12 +542,12 @@ test('a grant-bound orchestrator run accepts a stop only from its ancestor chain
   assert.match(refused.text, /stop-not-authorized/)
   assert.match(refused.text, /ancestor/i)
   assert.equal(aborts.length, 0, 'the refused stop did not cancel the Worker')
-  // Restore the original bound planning Session for the remainder of the run.
+  // Restore the original bound Domain Lead for the remainder of the run.
   const restored = await callPanel(ctx, agent, { action: 'enter', path: workspace, takeover: true })
   assert.equal(restored.ok, true, restored.text)
 
   // Run authorization converged on the Portfolio Controller, so the Workspace
-  // planning Session is no longer the orchestrator's ancestor: its hard stop
+  // Domain Lead is no longer the orchestrator's ancestor: its hard stop
   // is refused. The orchestrator that owns the loop may still stop its own run.
   const refusedByPlanning = await callTool(ctx, agent, RUN_TOOL, { action: 'stop', feature: 'demo', mode: 'hard' })
   assert.equal(refusedByPlanning.isError, true, 'a stop outside the ancestor chain is refused')

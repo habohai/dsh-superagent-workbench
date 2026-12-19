@@ -1,6 +1,6 @@
 /**
- * Model-facing Task Packet validation tool. Only the bound planning Session may
- * validate a Task Packet; Worker/subagent-origin and non-planning Sessions are
+ * Model-facing Task Packet validation tool. Only the bound Domain Lead may
+ * validate a Task Packet; Worker/subagent-origin and non-Domain Leads are
  * rejected through the shared Host operations.
  */
 
@@ -14,7 +14,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const TASK_PACKET_TOOL_NAME = 'superagent_task_packet'
 
 /** Chinese text for the `superagent_task_packet` tool description. */
-export const TASK_PACKET_TOOL_DESCRIPTION_ZH = "校验并为 Superagent Task 构建一个临时的 Task Packet。五个固定块是任务契约、按仓库划分的资源、已确认的人工来源上下文事实、权限/工具，以及 Report 交付契约。只有绑定到 Workspace 的规划会话可以调用本工具；Worker/subagent 和非规划会话会被拒绝。Task Packet 不会被持久化：Worker Session 日志才是实际的输入记录。本工具绝不创建任务 worktree、展开资源、更改任务状态或启动 Worker。"
+export const TASK_PACKET_TOOL_DESCRIPTION_ZH = "校验并为 Superagent Task 构建一个临时的 Task Packet。五个固定块是任务契约、按仓库划分的资源、已确认的人工来源上下文事实、权限/工具，以及 Report 交付契约。只有绑定到 Workspace 的领域主责可以调用本工具；Worker/subagent 和非领域主责会被拒绝。Task Packet 不会被持久化：Worker Session 日志才是实际的输入记录。本工具绝不创建任务 worktree、展开资源、更改任务状态或启动 Worker。"
 
 function resourceInputSchema(ctx: Context) {
   return {
@@ -333,7 +333,7 @@ export function taskPacketInputParameters(ctx: Context) {
 export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOperations): void {
   registerHostTool(ctx, defineTool({
     name: TASK_PACKET_TOOL_NAME,
-    description: localizeHostText(ctx, 'Validate and build a transient Task Packet for a Superagent Task. The five fixed blocks are task contract, per-repository resources, confirmed human-origin context facts, permissions/tools, and the Report delivery contract. Only the planning Session bound to the Workspace may call this tool; Worker/subagent and non-planning Sessions are rejected. A Task Packet is not persisted: the Worker Session log is the actual input record. This tool never creates task worktrees, expands resources, changes task state, or starts a Worker.', TASK_PACKET_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Validate and build a transient Task Packet for a Superagent Task. The five fixed blocks are task contract, per-repository resources, confirmed human-origin context facts, permissions/tools, and the Report delivery contract. Only the Domain Lead bound to the Workspace may call this tool; Worker/subagent and non-Domain Leads are rejected. A Task Packet is not persisted: the Worker Session log is the actual input record. This tool never creates task worktrees, expands resources, changes task state, or starts a Worker.', TASK_PACKET_TOOL_DESCRIPTION_ZH),
     parameters: taskPacketInputParameters(ctx),
     output: {
       schema: TASK_PACKET_RESULT_SCHEMA,
@@ -341,7 +341,7 @@ export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOper
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
-        throw new Error('superagent_task_packet requires a calling Agent (the Workspace planning Session).')
+        throw new Error('superagent_task_packet requires a calling Agent (the Workspace Domain Lead).')
       }
       const result = await operations.validate({
         agent: exec.agent,
@@ -366,7 +366,7 @@ export function registerTaskPacketTools(ctx: Context, operations: TaskPacketOper
 
   guardToolFromWorkers(ctx, {
     toolName: TASK_PACKET_TOOL_NAME,
-    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_task_packet; Task Packets are validated and dispatched by the planning Session.',
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_task_packet; Task Packets are validated and dispatched by the Domain Lead.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_TASK_PACKET_FORBIDDEN' },
   })
 }

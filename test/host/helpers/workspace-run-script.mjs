@@ -50,7 +50,7 @@ export function report(overrides = {}) {
     artifacts: ['repo-a: src/task-01.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for planning Session verification and integration.',
+    continuation: 'Ready for Domain Lead verification and integration.',
     ...overrides,
   }
 }
@@ -75,7 +75,7 @@ export function runPlan(feature, number, slots = ['repo-a'], overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }

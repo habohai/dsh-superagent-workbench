@@ -311,7 +311,7 @@ function workspaceSettleDeps(
   } as unknown as WorkspaceRepairDeps
 }
 
-test('a bound planning Session settles one open request and the ledger records who and when', async () => {
+test('a bound Domain Lead settles one open request and the ledger records who and when', async () => {
   const state = ledger(request({ id: 'open-1' }))
   const deps = workspaceSettleDeps(state)
   const now = Date.parse('2026-12-18T14:00:00.000Z')
@@ -388,7 +388,7 @@ test('terminal requests never reopen or convert, and a repeated settle is explic
   assert.equal(state.requests['open-1']?.resolution, 'First settle.', 'the refused repeat keeps the first note')
 })
 
-test('the controller role and a non-planning Session cannot settle', async () => {
+test('the controller role and a non-Domain Lead cannot settle', async () => {
   const state = ledger(request({ id: 'open-1' }))
 
   // The pure write path refuses the Portfolio Controller role itself.
@@ -399,12 +399,12 @@ test('the controller role and a non-planning Session cannot settle', async () =>
       actor: controllerActor,
       workspaceMainSessionId: PLANNING_SESSION,
     }),
-    /Only the owning Workspace planning Session may settle/u,
+    /Only the owning Workspace Domain Lead may settle/u,
   )
 
   // The tool path resolves the Workspace binding first and refuses a caller
-  // that is not the bound planning Session.
-  const deps = workspaceSettleDeps(state, { refuse: 'not-main-session: only the bound Workspace planning Session may settle.' })
+  // that is not the bound Domain Lead.
+  const deps = workspaceSettleDeps(state, { refuse: 'not-main-session: only the bound Workspace Domain Lead may settle.' })
   await assert.rejects(
     settleWorkspaceRepairRequest(deps, {
       agent: planningAgent('someone-else'),

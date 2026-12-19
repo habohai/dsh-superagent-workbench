@@ -3,7 +3,7 @@
  *
  * The review is allowed only after every Task ticket in the feature is `done`
  * and carries T13's integration record. It runs at most once per completed
- * Task set: the planning Session or the feature's run orchestrator may perform it
+ * Task set: the Domain Lead or the feature's run orchestrator may perform it
  * directly and record the result, or dispatch a read-only auxiliary subagent
  * through the official subagent runtime with read-only tool restrictions. The
  * auxiliary reviewer is never a formal Worker and gets no Task ticket. Findings
@@ -86,7 +86,7 @@ export interface FinalReviewFindingTaskInput {
   whatToBuild?: string
 }
 
-/** Input for recording a review performed by the planning Session or the run orchestrator. */
+/** Input for recording a review performed by the Domain Lead or the run orchestrator. */
 export interface FinalReviewRecordInput {
   agent: Agent
   feature: string
@@ -820,7 +820,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
       nextActions.push('New Tasks exist since the last overall review; complete them and record a new review cycle.')
     }
   } else if (review === undefined) {
-    nextActions.push('Perform the single overall code review (planning Session, run orchestrator, or read-only auxiliary reviewer) and record it with superagent_review.')
+    nextActions.push('Perform the single overall code review (Domain Lead, run orchestrator, or read-only auxiliary reviewer) and record it with superagent_review.')
   } else if (reviewStale) {
     nextActions.push('Complete the new Tasks and record the next overall review cycle.')
   } else if (review.verdict === 'findings') {
@@ -909,7 +909,7 @@ function validateAuxiliaryOutput(value: unknown, defaultReviewer: string): {
  * Create the overall-review operations bound to the real Host.
  * @param ctx - real Host context providing the official subagent runtime.
  * @param deps - shared Workspace/Task operations, Git runner, Worker policy registry.
- * @returns review and closeout operations for the bound planning Session.
+ * @returns review and closeout operations for the bound Domain Lead.
  */
 export function createFinalReviewOperations(
   ctx: Context,
@@ -1407,7 +1407,7 @@ export function createFinalReviewOperations(
             createdTaskIds: [],
             outcome: 'invalid-report' as const,
             reviewerSessionId,
-            message: `The read-only auxiliary reviewer returned an invalid structured review (${validated.reason}). Nothing was recorded; the planning Session or run orchestrator must review or re-dispatch.\n\n${status.closeout.message}`,
+            message: `The read-only auxiliary reviewer returned an invalid structured review (${validated.reason}). Nothing was recorded; the Domain Lead or run orchestrator must review or re-dispatch.\n\n${status.closeout.message}`,
           }
         }
         const recorded = await recordInternal(root, input.agent, feature, validated.review, {

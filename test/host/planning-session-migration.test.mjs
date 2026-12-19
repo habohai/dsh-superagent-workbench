@@ -98,7 +98,7 @@ test('the one-off migration renames the old field in workspaces.json and runs.js
     handles.push(handle)
     const status = await callTool(ctx, handle.agent, STATE_TOOL, {})
     assert.equal(status.isError, false, status.text)
-    assert.equal(status.result.value.workspace, root, 'the migrated planning Session is still bound to its Workspace')
+    assert.equal(status.result.value.workspace, root, 'the migrated Domain Lead is still bound to its Workspace')
   }
 
   const listed = await callTool(ctx, handles[0].agent, WORKSPACE_TOOL, { action: 'list' })

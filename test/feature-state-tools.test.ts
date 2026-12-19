@@ -113,7 +113,7 @@ interface Fixture {
 
 /**
  * Build the minimal real pieces of the Host seam the tool needs: a bound
- * planning Session record, the real WorkspaceOperations / TaskOperations and the
+ * Domain Lead record, the real WorkspaceOperations / TaskOperations and the
  * real feature-state reader. Only the Host service container is a lightweight
  * fake; every read path under test is the production one.
  */

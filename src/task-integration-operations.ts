@@ -1,5 +1,5 @@
 /**
- * Host-bound Task integration for the bound planning Session.
+ * Host-bound Task integration for the bound Domain Lead.
  *
  * Only a Task whose execution state is `review` and whose latest Worker Report
  * is `done` with verification evidence enters integration. The Task Packet
@@ -340,7 +340,7 @@ function repoArtifact(result: TaskIntegrationRepoResult): string {
  * Create Task integration operations bound to the real Host and plugin config.
  * @param ctx - real Host context providing the official session query service.
  * @param deps - shared Workspace, Task, Task worktree operations and Git runner.
- * @returns serialized Task integration operations for the bound planning Session.
+ * @returns serialized Task integration operations for the bound Domain Lead.
  */
 export function createTaskIntegrationOperations(
   ctx: Context,

@@ -142,7 +142,7 @@ export function registerWorkspaceTools(
           : `${result.workspaces.length} Workspace(s) known to Superagent Workbench:\n`
             + result.workspaces.map(workspace => (
               `- ${workspace.title} (${workspace.root}) — ${workspace.initEligible ? 'new, initialization eligible' : 'existing'}`
-              + (workspace.planningSessionId === undefined ? '' : `, planning Session ${workspace.planningSessionId}`)
+              + (workspace.planningSessionId === undefined ? '' : `, Domain Lead ${workspace.planningSessionId}`)
             )).join('\n')
         return {
           action,
@@ -276,7 +276,7 @@ export function registerWorkspaceTools(
 
   guardToolFromWorkers(ctx, {
     toolName: WORKSPACE_TOOL_NAME,
-    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the planning Session.',
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the Domain Lead.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_WORKSPACE_FORBIDDEN' },
   })
 }

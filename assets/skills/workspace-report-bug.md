@@ -15,10 +15,10 @@ explicit human request may push that ticket to one Gitee, GitHub, or GitLab
 issue; ticket creation itself never calls an external tracker.
 
 The same skill also imports one existing external issue when the human asks for
-it: the Host fetches the issue read-only, the planning Session judges it, and only
+it: the Host fetches the issue read-only, the Domain Lead judges it, and only
 an explicit human confirmation writes a local bug ticket or a wontfix record.
 
-You are the planning Session bound to one Workspace. Workers never run this skill.
+You are the Domain Lead bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
    human explicitly invoked `/workspace-report-bug` in this Session and this
@@ -68,7 +68,7 @@ You are the planning Session bound to one Workspace. Workers never run this skil
    field, so add the one header line to the returned ticket and change nothing
    else in it. Its documentation acceptance is
    「只更新 docs/detail/<domain>.md 与其 .en.md」, never a README / DETAIL sweep:
-   `README.md` / `README.en.md` are updated once by the planning Session at
+   `README.md` / `README.en.md` are updated once by the Domain Lead at
    feature closeout. Do not write the ticket body by hand and do not
    write `docs/bugs/`: the Task ticket is the single source of truth for this
    bug.
@@ -138,7 +138,7 @@ You are the planning Session bound to one Workspace. Workers never run this skil
    not claim success.
 9. Report the written ticket path, any external issue link or wontfix record,
    and the next step: ask the Portfolio Controller to delegate the fix Task
-   through the existing loop (a planning Session cannot authorize a run). The
+   through the existing loop (a Domain Lead cannot authorize a run). The
    original done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
    not dispatch a Worker, start a run, integrate, or close anything, and it
@@ -146,7 +146,7 @@ You are the planning Session bound to one Workspace. Workers never run this skil
    After the fix, the `superagent_review` closeout lists the still-open external
    issues of locally fixed bug tickets; close them only when the human
    explicitly selects them or approves the whole closeable batch, through
-   `superagent_review` action `close_issues`. Only the planning Session may call
+   `superagent_review` action `close_issues`. Only the Domain Lead may call
    `close_issues`; the orchestrator is refused. Without that authorization,
    nothing external changes.
 
@@ -182,7 +182,7 @@ the fix). The fix cannot reach `done` without both.
 
 - Only a human invocation creates a bug ticket. A Worker that finds a problem
   during its own Task cannot create a ticket; it records the problem in its
-  Report `unresolved` field and the planning Session brings it to the human.
+  Report `unresolved` field and the Domain Lead brings it to the human.
 - Do not reopen, edit, or change the execution state of the original done Task.
   The fix Task references it through `Regression of`.
 - Do not write to `docs/bugs/` or keep a second bug record. The local

@@ -151,7 +151,7 @@ export function createOrchestratorOperations(
       ensureSuspendedOrchestratorScope(record, grant)
       const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
       if (mainAgent === undefined) {
-        ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing planning Session is not live', record.owner)
+        ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing Domain Lead is not live', record.owner)
         return
       }
       await ctx.subagents.sendMessage(

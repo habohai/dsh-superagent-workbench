@@ -74,7 +74,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       const orchestratorScope = orchestratorScopes.get(sessionId)
       if (orchestratorScope === undefined) {
         // The direct "main" path is the Portfolio Controller's alone now. A
-        // planning Session cannot authorize a run, even with an old grant.
+        // Domain Lead cannot authorize a run, even with an old grant.
         await requireControllerAuthorization(agent, 'start')
       }
       const root = orchestratorScope === undefined
@@ -413,8 +413,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
          * Whether this run is owned by a delegated Run Orchestrator (the
          * product path). Only a real orchestrator scope returns to a separate
          * Session that must perform the feature's overall review; a legacy
-         * planning-Session-owned start (even one that names itself as the grant
-         * orchestrator) finishes in the same call and the planning Session records
+         * Domain Lead-owned start (even one that names itself as the grant
+         * orchestrator) finishes in the same call and the Domain Lead records
          * the review through the same review tool, so the Host completion gate
          * does not apply to it.
          */
@@ -488,7 +488,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               // The run record is already persisted; a later start retries.
             }
             ctx.logger.warn(
-              'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing planning Session is not live',
+              'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing Domain Lead is not live',
               record.owner,
             )
             return false

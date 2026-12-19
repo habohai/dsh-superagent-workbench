@@ -26,7 +26,7 @@ const RECOVER_TOOL = 'superagent_recover'
 const CONTEXT_TOOL = 'superagent_context'
 
 // Run authorization now belongs to the Portfolio Controller. These conformance
-// tests still drive the Host loop from their bound planning Session, so the
+// tests still drive the Host loop from their bound Domain Lead, so the
 // helper provisions the durable grant + OrchestratorScope a controller
 // delegation would leave behind (see helpers/test-orchestrator-grant.mjs).
 const callTool = async (argCtx, agent, name, args) => {
@@ -190,7 +190,7 @@ function runPlan(feature, number, slots = ['repo-a'], overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }
@@ -202,7 +202,7 @@ function report(overrides = {}) {
     artifacts: ['repo-a: src/widget.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for planning Session verification and integration.',
+    continuation: 'Ready for Domain Lead verification and integration.',
     ...overrides,
   }
 }
@@ -406,7 +406,7 @@ async function issueGrant(agent, feature) {
   return provisioned.grantId
 }
 
-test('the removed run commands are gone, workspace-dispatch is human-only, and a planning Session cannot authorize a run', async () => {
+test('the removed run commands are gone, workspace-dispatch is human-only, and a Domain Lead cannot authorize a run', async () => {
   const provider = nextProvider('gate')
   const calls = registerAdapter(provider, async function* (options) {
     const isWorker = options.tools?.some(tool => tool.name === 'structured_output')
@@ -450,7 +450,7 @@ test('the removed run commands are gone, workspace-dispatch is human-only, and a
     assert.match(rejected.text, /Portfolio Controller/i)
     assert.match(rejected.text, /controller-authorization-required/i)
     const rejectedIssue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue' })
-    assert.equal(rejectedIssue.isError, true, 'a planning Session cannot issue a run grant')
+    assert.equal(rejectedIssue.isError, true, 'a Domain Lead cannot issue a run grant')
     assert.match(rejectedIssue.text, /Portfolio Controller/i)
     assert.match(rejectedIssue.text, /controller-authorization-required/i)
     assert.equal(started.length, 0, 'no Worker starts without the human invocation')
@@ -466,7 +466,7 @@ test('the removed run commands are gone, workspace-dispatch is human-only, and a
   assert.equal(started.length, 0)
 })
 
-test('a human /workspace-dispatch invocation in a planning Session still cannot authorize a run', async () => {
+test('a human /workspace-dispatch invocation in a Domain Lead still cannot authorize a run', async () => {
   const provider = nextProvider('dispatch-entry')
   registerAdapter(provider, async function* () {
     yield* emitText('acknowledged')
@@ -485,21 +485,21 @@ test('a human /workspace-dispatch invocation in a planning Session still cannot 
     agent.session.snapshotEvents().some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
       && event.data.source?.name === 'workspace-dispatch'),
-    'the real Host injected the workspace-dispatch skill in the planning Session',
+    'the real Host injected the workspace-dispatch skill in the Domain Lead',
   )
 
   const issue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(issue.isError, true, 'the dispatch skill in a planning Session does not grant run authority')
+  assert.equal(issue.isError, true, 'the dispatch skill in a Domain Lead does not grant run authority')
   assert.match(issue.text, /Portfolio Controller/i)
   const start = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',
     plan: [],
   })
-  assert.equal(start.isError, true, 'the planning Session still cannot start a run')
+  assert.equal(start.isError, true, 'the Domain Lead still cannot start a run')
   assert.match(start.text, /controller-authorization-required/i)
 
-  // The controller-only portfolio tool also refuses the planning Session, and
+  // The controller-only portfolio tool also refuses the Domain Lead, and
   // no batch record appears: the command is effective only in the controller.
   const authorize = await callTool(ctx, agent, 'superagent_portfolio', {
     action: 'batch_authorize',
@@ -513,7 +513,7 @@ test('a human /workspace-dispatch invocation in a planning Session still cannot 
     'neither the dispatch invocation nor the refusal produced a run grant')
   const { BatchStore } = await import(pathToFileURL(join(host.workspace, 'lib', 'batch-authorization.js')).href)
   assert.deepEqual(Object.keys((await new BatchStore().read()).batches), [],
-    'a planning Session invocation writes no batch record')
+    'a Domain Lead invocation writes no batch record')
 })
 
 test('an explicitly invoked run dispatches a Worker, integrates the Task, and records pending agent-inferred Context', async () => {
@@ -544,7 +544,7 @@ test('an explicitly invoked run dispatches a Worker, integrates the Task, and re
   }
 
   assert.equal(started.length, 1, 'one formal Worker was started by the run')
-  assert.equal(String(started[0].parentSessionId), String(agent.id), 'the planning Session remains the parent')
+  assert.equal(String(started[0].parentSessionId), String(agent.id), 'the Domain Lead remains the parent')
   assert.equal(started[0].provider, 'spawn')
 
   const mainToolCalls = agent.session.snapshotEvents()
@@ -752,7 +752,7 @@ test('re-dispatches a non-done Task once with a pre-authorized bounded repair, t
   assert.match(ledger, /Task demo\/01: stopped at execution failed/)
 
   const rejectedAgain = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(rejectedAgain.isError, true, 'a planning Session never issues a run grant')
+  assert.equal(rejectedAgain.isError, true, 'a Domain Lead never issues a run grant')
   assert.match(rejectedAgain.text, /Portfolio Controller/i)
   assert.match(rejectedAgain.text, /controller-authorization-required/i)
 })
@@ -1342,7 +1342,7 @@ test('refuses recovery and overlapping starts while a live run is active, withou
 
   await followupUser(agent, 'run this feature')
   const duplicate = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(duplicate.isError, true, 'a planning Session cannot issue another grant')
+  assert.equal(duplicate.isError, true, 'a Domain Lead cannot issue another grant')
   assert.match(duplicate.text, /Portfolio Controller/i)
   assert.match(duplicate.text, /controller-authorization-required/i)
   const overlapping = await callTool(ctx, agent, RUN_TOOL, {
@@ -1384,7 +1384,7 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   const ticketBefore = await readFile(ticketPath, 'utf8')
   const requirement = join(workspace, 'repo-a')
-  await writeFile(join(requirement, 'README.md'), 'edited by the planning Session\n', 'utf8')
+  await writeFile(join(requirement, 'README.md'), 'edited by the Domain Lead\n', 'utf8')
   await writeFile(join(requirement, 'notes.txt'), 'untracked work\n', 'utf8')
 
   await followupUser(agent, 'run this feature')
@@ -1405,7 +1405,7 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   assert.match(stopMessage, /notes\.txt/)
   assert.match(stopMessage, /uncommitted modifications/i)
   assert.match(stopMessage, /untracked files/i)
-  assert.match(stopMessage, /planning Session/i)
+  assert.match(stopMessage, /Domain Lead/i)
   assert.match(result.result.value.message, /README\.md/)
 
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees')), false,
@@ -1415,7 +1415,7 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   assert.equal(calls.filter(call => String(call.sessionId) !== String(agent.id)).length, 0,
     'no Worker is dispatched for the refused worktree')
   assert.match(runGit(['status', '--porcelain'], requirement), /README\.md/)
-  assert.equal(await readFile(join(requirement, 'README.md'), 'utf8'), 'edited by the planning Session\n',
+  assert.equal(await readFile(join(requirement, 'README.md'), 'utf8'), 'edited by the Domain Lead\n',
     'the dirty file is left untouched; nothing is committed or reset')
 
   const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })

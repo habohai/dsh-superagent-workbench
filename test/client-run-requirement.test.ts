@@ -365,7 +365,7 @@ test('clicking Run this requirement hands it to the Host controller and shows th
     const runRequests = parsedRequests().filter(request => request.payload.action === 'run-requirement')
     assert.equal(runRequests.length, 1)
     assert.deepEqual(runRequests[0]!.payload, { action: 'run-requirement', feature: 'alpha' })
-    assert.equal(runRequests[0]!.agentId, 'session-1', 'the planning Session is the acting Session')
+    assert.equal(runRequests[0]!.agentId, 'session-1', 'the Domain Lead is the acting Session')
 
     const alpha = rows(container)[0]!
     assert.match(alpha.textContent ?? '', /已交给总控/)
@@ -464,7 +464,7 @@ test('when no requirement is runnable every button is disabled with a reason', a
   })
 })
 
-test('the requirement section is hidden for a Session that is not the Workspace planning Session', async () => {
+test('the requirement section is hidden for a Session that is not the Workspace Domain Lead', async () => {
   await withPanel({
     workspace: { ...WORKSPACE, planningSessionId: 'some-other-session' },
     requirements: TWO_REQUIREMENTS,
@@ -476,10 +476,10 @@ test('the requirement section is hidden for a Session that is not the Workspace 
 
 test('a requirement list failure is shown instead of a silent empty list', async () => {
   await withPanel({
-    requirementsError: { code: 'not-main-session', message: 'Only the planning Session may list its requirements.' },
+    requirementsError: { code: 'not-main-session', message: 'Only the Domain Lead may list its requirements.' },
   }, async ({ container }) => {
     const alert = container.querySelector<HTMLElement>('[data-run-requirement-list-error]')
     assert.ok(alert)
-    assert.match(alert.textContent ?? '', /Only the planning Session may list its requirements/)
+    assert.match(alert.textContent ?? '', /Only the Domain Lead may list its requirements/)
   })
 })

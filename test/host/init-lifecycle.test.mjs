@@ -211,7 +211,7 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
   })
   assert.equal(unboundSelected.ok, true, unboundSelected.text)
   assert.equal(unboundSelected.value.prompted, false)
-  assert.equal(unboundSelected.value.planningSessionId, undefined, 'range 4 creates no planning Session')
+  assert.equal(unboundSelected.value.planningSessionId, undefined, 'range 4 creates no Domain Lead')
   const unboundStatus = await callPanel(ctx, unboundAgent, { action: 'init-status', path: unboundRoot })
   assert.equal(unboundStatus.value.workspace.planningSessionId, undefined)
   assert.equal(unboundStatus.value.init.range, 4)
@@ -389,7 +389,7 @@ test('Agent-tool skip and timeout mark the prompt shown without selecting a rang
   }
 })
 
-test('panel initialization creates or reuses the bound planning Session and sends the prompt', async () => {
+test('panel initialization creates or reuses the bound Domain Lead and sends the prompt', async () => {
   const base = await freshDir('init-main-session')
   const oldPath = join(base, 'imported-workspace')
   await createWorkbenchWorkspace(oldPath, { title: 'Imported For Init' })
@@ -413,10 +413,10 @@ test('panel initialization creates or reuses the bound planning Session and send
     assert.equal(first.ok, true, first.text)
     assert.equal(first.value.prompted, true)
     assert.ok(first.value.planningSessionId)
-    assert.notEqual(first.value.planningSessionId, 'init-panel-session', 'a new planning Session is created when none is bound')
+    assert.notEqual(first.value.planningSessionId, 'init-panel-session', 'a new Domain Lead is created when none is bound')
     const mainAgent = ctx.agents.get(first.value.planningSessionId)
-    assert.ok(mainAgent, 'the created planning Session is live')
-    assert.equal(ctx.workingDirectory.get(mainAgent.session), root, 'the created planning Session starts in the Workspace')
+    assert.ok(mainAgent, 'the created Domain Lead is live')
+    assert.equal(ctx.workingDirectory.get(mainAgent.session), root, 'the created Domain Lead starts in the Workspace')
     const briefInjected = mainAgent.session.snapshotEvents().some(event => (
       event.type === 'agent/inbox/spliced'
       && event.data.inserted.some(message => (
@@ -424,11 +424,11 @@ test('panel initialization creates or reuses the bound planning Session and send
         && message.source.workspaceRoot === root
       ))
     ))
-    assert.equal(briefInjected, true, 'the newly bound planning Session receives the T04 context brief')
+    assert.equal(briefInjected, true, 'the newly bound Domain Lead receives the T04 context brief')
     await waitIdle(mainAgent)
     assert.ok(
       promptTexts(mainAgent).some(text => text.includes('Selected initialization range: 1')),
-      'the created planning Session received the fixed initialization prompt',
+      'the created Domain Lead received the fixed initialization prompt',
     )
     assert.equal(questions.length, 0, 'the panel path never asks Agent questions')
 
@@ -442,11 +442,11 @@ test('panel initialization creates or reuses the bound planning Session and send
       requirementSource: 'panel source',
     })
     assert.equal(second.ok, true, second.text)
-    assert.equal(second.value.planningSessionId, first.value.planningSessionId, 'the bound planning Session is reused')
+    assert.equal(second.value.planningSessionId, first.value.planningSessionId, 'the bound Domain Lead is reused')
     await waitIdle(mainAgent)
     assert.ok(
       promptTexts(mainAgent).some(text => text.includes('Requirement source: panel source')),
-      'the reused planning Session received the fixed initialization prompt',
+      'the reused Domain Lead received the fixed initialization prompt',
     )
     assert.equal(questions.length, 0)
   } finally {
@@ -556,7 +556,7 @@ test('re-initialization executes the latest user selection while status keeps fi
         scope: [{ kind: 'doc', value: 'AGENTS.md' }],
       }),
       /not-main-session/i,
-      'the shared writer preserves T03 planning-Session authority',
+      'the shared writer preserves T03 Domain Lead authority',
     )
     await assert.rejects(
       async () => await pluginModule.appendInitializationRecord(contextOperations, {

@@ -1,7 +1,7 @@
 /**
- * One-off data migration from the old planning-Session field name.
+ * One-off data migration from the old Domain Lead field name.
  *
- * The planning Session is the Session bound to a Workspace. Its binding was
+ * The Domain Lead is the Session bound to a Workspace. Its binding was
  * stored under `mainSessionId` in both `workspaces.json` (the Workspace record)
  * and `runs.json` (the run record). The field is now `planningSessionId`;
  * ordinary reads use only the new name. This module rewrites the two existing
@@ -95,7 +95,7 @@ async function migrateStateFile(path: string, mapKey: 'workspaces' | 'runs'): Pr
 }
 
 /**
- * Rewrite the old planning-Session field name in `workspaces.json` and
+ * Rewrite the old Domain Lead field name in `workspaces.json` and
  * `runs.json` to the new one. Running it again on migrated files is a no-op.
  * @returns how many Workspace and run records were renamed.
  */

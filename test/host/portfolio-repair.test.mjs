@@ -273,7 +273,7 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
   )
 
   // Only the Portfolio Controller may create an open request. The bound
-  // Workspace planning Session (the planning Session) is refused here; settling is
+  // Workspace Domain Lead (the Domain Lead) is refused here; settling is
   // the only write it may perform, through the ledger API covered by unit tests.
   const mainAgent = ctx.agents.get('repair-main')
   assert.ok(mainAgent)

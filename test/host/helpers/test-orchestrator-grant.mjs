@@ -3,7 +3,7 @@
  *
  * Run authorization now belongs to the Portfolio Controller alone. The old
  * workspace-run / run-grant / worker host tests still exercise the Host loop
- * through their bound planning Session; this helper provisions the exact
+ * through their bound Domain Lead; this helper provisions the exact
  * durable state a real controller delegation would leave behind (a grant
  * bound to that Session as orchestrator, plus its in-memory OrchestratorScope)
  * so the same loop runs unchanged. The production authorization boundary is
@@ -34,9 +34,9 @@ async function featureOfDefault(workspace) {
 }
 
 /**
- * Give a bound planning Session the durable state of a controller-delegated
+ * Give a bound Domain Lead the durable state of a controller-delegated
  * orchestrator: an issued grant bound to it plus its OrchestratorScope.
- * @param agent - the bound planning Session acting as the test orchestrator.
+ * @param agent - the bound Domain Lead acting as the test orchestrator.
  * @param feature - feature name, optional only for a single-feature Workspace.
  * @param plan - the delegated Task Packet plan the `start` call will present.
  * @returns the provisioned grant identity.
@@ -100,7 +100,7 @@ export function setTestOrchestratorFeature(agent, feature) {
 /**
  * Provision a test orchestrator scope without a grant for the worker-dispatch
  * conformance tests; their `superagent_worker` calls need the orchestrator
- * role (a planning Session is refused), and each call sets its matching plan.
+ * role (a Domain Lead is refused), and each call sets its matching plan.
  * @param agent - the bound Session that will act as the orchestrator.
  */
 export async function enableTestOrchestratorRole(agent) {

@@ -1,7 +1,7 @@
 /**
- * Event-driven wake-up of one Workspace's planning Session.
+ * Event-driven wake-up of one Workspace's Domain Lead.
  *
- * The planning Session is the Workspace record's `planningSessionId`
+ * The Domain Lead is the Workspace record's `planningSessionId`
  * (`workspace-store.ts`), never a new transport: a wake is an ordinary
  * `sessionController.prompt` in the same shape the Portfolio Controller
  * auto-scheduler uses (`portfolio-auto-schedule.ts`), so a cold Session resumes
@@ -37,7 +37,7 @@
  * stale. Re-delivering the same unchanged inventory stays idempotent: the
  * signature match suppresses a repeat wake and the version stays the same.
  *
- * A busy planning Session (`agent.status !== 'idle'`) still receives the
+ * A busy Domain Lead (`agent.status !== 'idle'`) still receives the
  * message, but always in `mode: 'queue'`: the current turn is never interrupted
  * and the summary is not dropped.
  *
@@ -57,14 +57,14 @@ import { wakeupStateVersion } from './wakeup-state-version.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 
-/** First line marker of a planning-session wake message. */
+/** First line marker of a Domain Lead wake message. */
 export const PLANNING_WAKEUP_MARKER = 'SUPERAGENT_REPAIR'
 
-/** Prefix of the machine-readable item line in a planning-session wake message. */
+/** Prefix of the machine-readable item line in a Domain Lead wake message. */
 export const PLANNING_WAKEUP_ITEMS_PREFIX = 'SUPERAGENT_REPAIR_ITEMS '
 
 /**
- * Prefix of the machine-readable state line in a planning-session wake message.
+ * Prefix of the machine-readable state line in a Domain Lead wake message.
  *
  * The line carries the content version of the live inventory the message was
  * generated from plus the time those state values were read. A recipient can
@@ -81,7 +81,7 @@ export const PLANNING_WAKEUP_STATE_PREFIX = 'SUPERAGENT_REPAIR_STATE '
  */
 export const PLANNING_WAKEUP_DEBOUNCE_MS = 250
 
-/** One `need_you` ticket the planning Session should look at. */
+/** One `need_you` ticket the Domain Lead should look at. */
 export interface PlanningWakeupTicketItem {
   kind: 'ticket'
   workspace: string
@@ -94,7 +94,7 @@ export interface PlanningWakeupTicketItem {
   waitsFor?: string
 }
 
-/** One open controller repair request the planning Session should look at. */
+/** One open controller repair request the Domain Lead should look at. */
 export interface PlanningWakeupRepairItem {
   kind: 'request'
   workspace: string
@@ -140,7 +140,7 @@ export interface PlanningWakeupRuntime {
   warn(message: string, detail?: unknown): void
 }
 
-/** Dependencies of the planning-session wake-up service. */
+/** Dependencies of the Domain Lead wake-up service. */
 export interface PlanningWakeupDeps {
   workspaces: PlanningWakeupWorkspaces
   tasks: PlanningWakeupTasks
@@ -154,7 +154,7 @@ export interface PlanningWakeupDeps {
 export interface PlanningWakeupDelivery {
   workspace: string
   planningSessionId: string
-  /** Whether the planning Session was mid-turn when the message was queued. */
+  /** Whether the Domain Lead was mid-turn when the message was queued. */
   busy: boolean
   items: PlanningWakeupItem[]
   /** Content version of `items`, the same value the delivered message carries. */
@@ -193,7 +193,7 @@ export interface TaskPlanningSignal {
   }): void
 }
 
-/** A repair-request write the Host must wake the owning planning Session for. */
+/** A repair-request write the Host must wake the owning Domain Lead for. */
 export interface RepairRequestPlanningSignal {
   repairRequestRecorded(input: { workspace: string; requestId: string }): void
 }
@@ -222,8 +222,8 @@ const scanAgents = new WeakSet<object>()
 /**
  * Build the scan-only Agent the wake-up passes to `TaskOperations.needYou`.
  *
- * `needYou` normally resolves a bound planning Session. The wake-up runs without an
- * Agent of its own and must scan even when the planning Session is cold, so the
+ * `needYou` normally resolves a bound Domain Lead. The wake-up runs without an
+ * Agent of its own and must scan even when the Domain Lead is cold, so the
  * Host mounts `withPlanningWakeupScanBinding` and only Agents created here are
  * accepted by it. The wrapper still verifies the Workspace record's
  * `planningSessionId`, so one scan Agent can never read another Workspace.
@@ -284,7 +284,7 @@ export function withPlanningWakeupScanBinding(workspace: WorkspaceOperations): W
       if (record.planningSessionId !== String(input.agent.id)) {
         throw new WorkspaceOperationError(
           'not-main-session',
-          `not-main-session: Workspace ${root} is bound to planning Session ${record.planningSessionId ?? 'none'}, `
+          `not-main-session: Workspace ${root} is bound to Domain Lead ${record.planningSessionId ?? 'none'}, `
             + `not ${String(input.agent.id)}.`,
           { planningSessionId: record.planningSessionId },
         )
@@ -400,14 +400,14 @@ export function buildPlanningWakeupPrompt(input: {
     )
   }
   lines.push(
-    'This is a summary of what needs a person or this planning Session; review it and act, '
+    'This is a summary of what needs a person or this Domain Lead; review it and act, '
       + 'or settle the repair requests. It is not an execution instruction.',
   )
   return `${lines.join('\n')}\n`
 }
 
 /**
- * Create the Host's planning-session wake-up service.
+ * Create the Host's Domain Lead wake-up service.
  * @param deps - workspace listing, computed need_you scan, repair ledger and runtime.
  * @returns event marking, a testable flush, the one-shot startup scan, and stop.
  */
@@ -492,7 +492,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     }
     const signature = inventorySignature(items)
     if (snapshots.get(workspace) === signature) {
-      // The list did not change; never call the planning Session again for it.
+      // The list did not change; never call the Domain Lead again for it.
       return
     }
     const live = deps.runtime.agent(planningSessionId)
@@ -514,7 +514,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
         }],
       }, new AbortController().signal)
     } catch (error) {
-      deps.runtime.warn(`superagent: waking the planning Session of ${workspace} failed`, error)
+      deps.runtime.warn(`superagent: waking the Domain Lead of ${workspace} failed`, error)
       result.skipped.push({ workspace, reason: 'prompt-failed' })
       return
     }
@@ -618,7 +618,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
 }
 
 /**
- * Reverse notification: after the owning Workspace planning Session settles a
+ * Reverse notification: after the owning Workspace Domain Lead settles a
  * repair request, the Host tells the Portfolio Controller Session instead of
  * letting it wait for a person to point at the ledger.
  *
@@ -810,7 +810,7 @@ export function buildRepairSettleNotificationPrompt(
     REPAIR_SETTLE_NOTIFICATION_MARKER,
     `${REPAIR_SETTLE_NOTIFICATION_REQUEST_PREFIX}${JSON.stringify(payload)}`,
     `Repair request ${record.requestId} for ${record.feature} / ${record.task} was settled as ${record.status} `
-      + 'by the Workspace planning Session.',
+      + 'by the Workspace Domain Lead.',
     `Resolution: ${resolution}`,
   ]
   if (record.reference !== undefined && oneNotificationLine(record.reference) !== '') {

@@ -3,7 +3,7 @@
  *
  * The panel session command and the Agent tool share this one Host operation:
  * it persists the fixed selection state, owns the fixed user-questions asks,
- * creates or reuses the bound planning Session, and sends the fixed initialization
+ * creates or reuses the bound Domain Lead, and sends the fixed initialization
  * prompt. The Client never reads Workspace files or asks Agent questions.
  */
 
@@ -384,7 +384,7 @@ function assertNormalSession(agent: Agent): void {
  * Create the shared initialization operation surface.
  * @param ctx - real DSH Host context with userQuestions, sessionController, and workspaceRegistry.
  * @param store - plugin-owned Workspace state store.
- * @param workspaces - shared Workspace entry operations and planning-Session bindings.
+ * @param workspaces - shared Workspace entry operations and Domain Lead bindings.
  * @returns initialization operations.
  */
 export function createInitOperations(
@@ -654,7 +654,7 @@ export function createInitOperations(
       const message = range === 4
         ? `Initialization range 4 (No initialization) selected for ${title}; no Workspace files or context record were changed.`
         : `Initialization range ${range} (${initRangeDefinition(range).label}) selected for ${title}; `
-          + `sent the fixed initialization prompt to planning Session ${planningSessionId ?? 'none'}.`
+          + `sent the fixed initialization prompt to Domain Lead ${planningSessionId ?? 'none'}.`
       return {
         status: 'selected',
         workspace: await summaryFor(root),

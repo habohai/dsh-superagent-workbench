@@ -81,7 +81,7 @@ test('recovery refuses a fresh lease of a live holder, then reclaims an expired 
         heartbeatCount: 3,
       },
     })
-    assert.ok(secondHost.ctx.agents.get(scenario.planningSessionId), 'the recovered planning Session is live')
+    assert.ok(secondHost.ctx.agents.get(scenario.planningSessionId), 'the recovered Domain Lead is live')
 
     const started = []
     const release = secondHost.ctx.on('subagent/start', info => { started.push(info) }, { global: true })
@@ -263,7 +263,7 @@ test('a live gated run writes owner and advancing heartbeats and stops them when
     console.error('STATE ' + JSON.stringify({ status: running?.status, owner: running?.owner, agent: String(bound.agent.id), leaseHolder: lease?.holder, leaseKind: lease?.kind, hb: running?.heartbeatAt, hbCount: running?.heartbeatCount, leaseHbc: lease?.heartbeatCount }))
     assert.equal(running?.status, 'running')
     assert.equal(running?.owner, String(bound.agent.id),
-      'a planning-Session-started run records its owner Session')
+      'a Domain Lead-started run records its owner Session')
     assert.ok(Number.isFinite(Date.parse(running?.heartbeatAt ?? '')), 'the run record carries a heartbeat timestamp')
     const firstCount = running?.heartbeatCount ?? 0
     assert.equal(lease?.kind, 'run')

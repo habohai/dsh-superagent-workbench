@@ -38,9 +38,9 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
   /**
    * Resolve the Workspace root of one orchestrator start THROUGH the grant it
    * presents: the grant's `workspace` must still be a Superagent Workspace
-   * bound to the authorizing planning Session, and its layout must still be valid.
+   * bound to the authorizing Domain Lead, and its layout must still be valid.
    * The orchestrator is a subagent-origin Session and is never itself bound as
-   * a planning Session. A failed check throws before the lease or any write, so it
+   * a Domain Lead. A failed check throws before the lease or any write, so it
    * can never start a run.
    */
   async function orchestratorGrantRoot(
@@ -89,7 +89,7 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
       throw new WorkspaceRunError(
         'workspace-changed',
         `Run grant ${grant.id} was authorized by Session ${grant.authorizedBy}, but Workspace ${grant.workspace} `
-          + `is now bound to planning Session ${record.planningSessionId ?? 'none'}. The orchestrator Workspace check failed `
+          + `is now bound to Domain Lead ${record.planningSessionId ?? 'none'}. The orchestrator Workspace check failed `
           + 'and the run was not started; re-authorize from the Portfolio Controller.',
         { grantId: grant.id, authorizedBy: grant.authorizedBy, planningSessionId: record.planningSessionId },
       )
@@ -118,7 +118,7 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
 
   /**
    * Refuse a run-authorizing main-path call that does not come from the one
-   * Portfolio Controller Session. A planning Session keeps its definition and
+   * Portfolio Controller Session. A Domain Lead keeps its definition and
    * observation authority, but it never issues a grant, delegates a run or
    * dispatches Workers.
    * @param agent - the calling Agent.
@@ -129,7 +129,7 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
     throw new WorkspaceRunError(
       'controller-authorization-required',
       `superagent_run action ${JSON.stringify(action)} can authorize a run only from the Portfolio Controller Session. `
-        + 'This is a planning Session: it still owns ticket definition, acceptance criteria and Context authority, '
+        + 'This is a Domain Lead: it still owns ticket definition, acceptance criteria and Context authority, '
         + 'but it cannot issue a run grant, delegate a run or dispatch Workers. '
         + 'Hand the feature to the Portfolio Controller and let it delegate the run; do not retry here.',
       { sessionId: String(agent.id), action },

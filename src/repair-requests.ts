@@ -2,7 +2,7 @@
  * Durable repair-request ledger for the Portfolio Controller.
  *
  * The controller never edits tickets, files or code. When it finds something a
- * Workspace planning Session should look at, it leaves one structured request
+ * Workspace Domain Lead should look at, it leaves one structured request
  * here instead: what it observed, the evidence, a suggested action and a risk
  * tier. The request is a suggestion, not a command.
  *
@@ -12,12 +12,12 @@
  *
  * Write authority is split by role:
  * - only a Portfolio Controller Session may create / refresh an `open` request;
- * - only the owning Workspace planning Session (the Workspace record's
+ * - only the owning Workspace Domain Lead (the Workspace record's
  *   `planningSessionId`) may move one to `accepted`, `rejected` or `stale`.
  *
  * A `major` request never enters an execution queue. It additionally surfaces
  * as a need_you row marked as needing approval; only a human approval lets the
- * planning Session settle it and act on it.
+ * Domain Lead settle it and act on it.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -35,7 +35,7 @@ export type RepairRequestRisk = (typeof REPAIR_REQUEST_RISKS)[number]
 /**
  * Supported repair-request kinds. The list is intentionally small and stable:
  * the controller names what kind of repair it believes is needed, and the
- * planning Session decides whether that is right.
+ * Domain Lead decides whether that is right.
  */
 export const REPAIR_REQUEST_KINDS = [
   'ticket',
@@ -57,10 +57,10 @@ export const REPAIR_REQUEST_STATUSES = ['open', 'accepted', 'rejected', 'stale']
 /** Lifecycle state of one repair request. */
 export type RepairRequestStatus = (typeof REPAIR_REQUEST_STATUSES)[number]
 
-/** Every status a Workspace planning Session may settle an `open` request to. */
+/** Every status a Workspace Domain Lead may settle an `open` request to. */
 export const REPAIR_REQUEST_SETTLED_STATUSES = ['accepted', 'rejected', 'stale'] as const
 
-/** A status a Workspace planning Session may settle an `open` request to. */
+/** A status a Workspace Domain Lead may settle an `open` request to. */
 export type RepairRequestSettledStatus = (typeof REPAIR_REQUEST_SETTLED_STATUSES)[number]
 
 /** The role that may create / refresh an `open` request. */
@@ -92,19 +92,19 @@ export interface RepairRequest {
   status: RepairRequestStatus
   /** What the controller observed, in its own words. */
   phenomenon: string
-  /** Evidence the planning Session can check (paths, logs, ticket entries). */
+  /** Evidence the Domain Lead can check (paths, logs, ticket entries). */
   evidence: string
-  /** Suggested action; the planning Session decides whether to follow it. */
+  /** Suggested action; the Domain Lead decides whether to follow it. */
   suggestion: string
   /** When this request was first created or last refreshed by the controller. */
   createdAt: string
   /** Exact Session id of the Portfolio Controller that requested it. */
   requestedBy: string
-  /** When the owning planning Session settled it. */
+  /** When the owning Domain Lead settled it. */
   settledAt?: string
-  /** Exact Session id of the owning planning Session that settled it. */
+  /** Exact Session id of the owning Domain Lead that settled it. */
   settledBy?: string
-  /** Resolution or rejection reason written by the planning Session. */
+  /** Resolution or rejection reason written by the Domain Lead. */
   resolution?: string
   /** Optional evidence reference (path, commit or link) recorded with the settlement. */
   reference?: string
@@ -212,7 +212,7 @@ function normalizeSettledStatus(value: unknown): RepairRequestSettledStatus {
   if (!(REPAIR_REQUEST_SETTLED_STATUSES as readonly string[]).includes(status)) {
     throw new RepairRequestError(
       'invalid-request',
-      `A planning Session may settle a repair request only as ${REPAIR_REQUEST_SETTLED_STATUSES.join(', ')}; `
+      `A Domain Lead may settle a repair request only as ${REPAIR_REQUEST_SETTLED_STATUSES.join(', ')}; `
         + `got ${JSON.stringify(status)}. The controller creates only open requests.`,
       { statuses: [...REPAIR_REQUEST_SETTLED_STATUSES] },
     )
@@ -246,7 +246,7 @@ function assertOpenWriter(actor: RepairRequestActor): void {
     throw new RepairRequestError(
       'not-controller',
       'Only the Portfolio Controller Session may create or refresh an open repair request. '
-        + 'A Workspace planning Session may only settle one as accepted, rejected or stale.',
+        + 'A Workspace Domain Lead may only settle one as accepted, rejected or stale.',
     )
   }
   requireText(actor.sessionId, 'requestedBy')
@@ -317,7 +317,7 @@ export interface SettleRepairRequestInput {
   id: string
   /** accepted / rejected / stale. */
   status: string
-  /** The acting Workspace planning Session. */
+  /** The acting Workspace Domain Lead. */
   actor: RepairRequestActor
   /** The owning Workspace record's `planningSessionId`, read by the caller. */
   workspaceMainSessionId: string | undefined
@@ -330,11 +330,11 @@ export interface SettleRepairRequestInput {
 
 /**
  * Settle one open repair request as accepted / rejected / stale. Only the
- * owning Workspace planning Session may call this: the actor must be a
- * planning-Session role whose exact Session id is the Workspace record's
+ * owning Workspace Domain Lead may call this: the actor must be a
+ * Domain Lead role whose exact Session id is the Workspace record's
  * `planningSessionId`. Terminal requests are never reopened.
  * @param state - ledger state mutated in place.
- * @param input - the request id, target status and acting planning Session.
+ * @param input - the request id, target status and acting Domain Lead.
  * @returns the settled request.
  */
 export function settleRepairRequest(
@@ -348,7 +348,7 @@ export function settleRepairRequest(
   if (input.actor.role !== REPAIR_REQUEST_SETTLE_ROLE) {
     throw new RepairRequestError(
       'not-planning-session',
-      'Only the owning Workspace planning Session may settle a repair request. '
+      'Only the owning Workspace Domain Lead may settle a repair request. '
         + 'The Portfolio Controller creates open requests only.',
     )
   }
@@ -360,7 +360,7 @@ export function settleRepairRequest(
     throw new RepairRequestError(
       'wrong-workspace-planning-session',
       `Workspace ${request.workspace} is planned by Session ${planningSessionId === '' ? 'none' : planningSessionId}, `
-        + `not ${sessionId}; only the owning Workspace planning Session may settle its repair requests.`,
+        + `not ${sessionId}; only the owning Workspace Domain Lead may settle its repair requests.`,
       { workspace: request.workspace, planningSessionId },
     )
   }
