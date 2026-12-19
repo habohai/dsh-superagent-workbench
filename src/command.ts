@@ -26,7 +26,7 @@ import { RepositoryAddError } from './repository-add.js'
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，或批量接入仓库"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，或把一条可运行需求交给总控"
 
 type WorkspaceAction =
   | 'list'
@@ -43,6 +43,7 @@ type WorkspaceAction =
   | 'controller-session'
   | 'add-repositories'
   | 'remove-repository'
+  | 'run-requirement'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -59,6 +60,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'controller-session',
   'add-repositories',
   'remove-repository',
+  'run-requirement',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -73,6 +75,8 @@ interface WorkspaceCommandRequest {
   /** Bulk rows for the add-repositories action. */
   repositories?: RepositoryAddRequest[]
   repo?: string
+  /** Requirement directory name for run-requirement. */
+  feature?: string
 }
 
 function requestError(message: string): WorkspaceOperationError {
@@ -138,7 +142,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError('Workspace command input must be a JSON object.')
   }
   const record = parsed as Record<string, unknown>
-  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'repo'])
+  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'repo', 'feature'])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
   }
@@ -174,11 +178,16 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (repo !== undefined && (typeof repo !== 'string' || repo.trim() === '' || repo.length > 200)) {
     throw requestError('repo must be a non-empty string of at most 200 characters.')
   }
+  const feature = record.feature
+  if (feature !== undefined && (typeof feature !== 'string' || feature.trim() === '' || feature.length > 200)) {
+    throw requestError('feature must be a non-empty string of at most 200 characters.')
+  }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || takeover !== undefined
-      || range !== undefined || requirementSource !== undefined || repositories !== undefined || repo !== undefined) {
-      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, repositories, or repo.`)
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined || repo !== undefined
+      || feature !== undefined) {
+      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, repositories, repo, or feature.`)
     }
   } else if (typedAction === 'add-repositories') {
     if (repositories === undefined) throw requestError('repositories is required for add-repositories.')
@@ -197,11 +206,17 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   } else if (typedAction === 'remove-repository') {
     if (path !== undefined) throw requestError('path is not supported for remove-repository.')
     if (repo === undefined) throw requestError('repo is required for remove-repository.')
+  } else if (typedAction === 'run-requirement') {
+    if (path !== undefined) throw requestError('path is not supported for run-requirement: it runs a requirement of the bound Workspace.')
+    if (feature === undefined) throw requestError('feature is required for run-requirement.')
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
   }
   if (repo !== undefined && typedAction !== 'remove-repository') {
     throw requestError(`repo is only supported for remove-repository, not ${typedAction}.`)
+  }
+  if (feature !== undefined && typedAction !== 'run-requirement') {
+    throw requestError(`feature is only supported for run-requirement, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import') {
     throw requestError(`title is only supported for create or import, not ${typedAction}.`)
@@ -227,6 +242,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(requirementSource === undefined ? {} : { requirementSource }),
     ...(repositories === undefined ? {} : { repositories }),
     ...(repo === undefined ? {} : { repo }),
+    ...(feature === undefined ? {} : { feature }),
   }
 }
 
@@ -308,6 +324,8 @@ async function executeRequest(
       })
     case 'remove-repository':
       return await repositoryRemovals.remove({ agent, repo: request.repo ?? '', signal })
+    case 'run-requirement':
+      return await controller.runRequirement({ agent, feature: request.feature ?? '', signal })
   }
 }
 

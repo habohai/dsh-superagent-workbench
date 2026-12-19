@@ -37,6 +37,7 @@ const WORKSPACE_ACTIONS = [
   'controller-session',
   'add-repositories',
   'remove-repository',
+  'run-requirement',
 ] as const
 
 type WorkspaceAction = typeof WORKSPACE_ACTIONS[number]
@@ -48,6 +49,7 @@ interface ParsedWorkspaceRequest {
   readonly takeover?: boolean
   readonly range?: InitRange
   readonly repo?: string
+  readonly feature?: string
 }
 
 type JsonText =
@@ -106,6 +108,7 @@ function readArgs(parsed: JsonText): ArgsView {
   const takeover = typeof record.takeover === 'boolean' ? record.takeover : undefined
   const range = isInitRange(record.range) ? record.range : undefined
   const repo = nonEmptyString(record.repo)
+  const feature = nonEmptyString(record.feature)
   return {
     kind: 'ok',
     request: {
@@ -115,6 +118,7 @@ function readArgs(parsed: JsonText): ArgsView {
       ...(takeover === undefined ? {} : { takeover }),
       ...(range === undefined ? {} : { range }),
       ...(repo === undefined ? {} : { repo }),
+      ...(feature === undefined ? {} : { feature }),
     },
   }
 }
@@ -219,6 +223,8 @@ function actionSummary(
       return t('command.summary.addRepositories', { workspace })
     case 'remove-repository':
       return t('command.summary.removeRepository', { repo: request.repo ?? '?' })
+    case 'run-requirement':
+      return t('command.summary.runRequirement', { feature: request.feature ?? '?' })
     default:
       return t('command.summary.fallback')
   }
@@ -276,6 +282,8 @@ function explanationOf(args: ArgsView, t: Translator): string {
       return t('command.detail.addRepositories')
     case 'remove-repository':
       return t('command.detail.removeRepository')
+    case 'run-requirement':
+      return t('command.detail.runRequirement')
     default:
       return t('command.detail.fallback')
   }

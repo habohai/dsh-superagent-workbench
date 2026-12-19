@@ -183,6 +183,30 @@ export interface ControllerSessionResult {
   message: string
 }
 
+/** One requirement row the planning Session panel lists for its Workspace. */
+export interface PlanningRequirementRow {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether the requirement has a spec and at least one ready Task. */
+  ready: boolean
+  /** Whether the requirement has a spec file (older Hosts may omit it). */
+  hasSpec?: boolean
+  /** Ready Task ids, when returned. */
+  readyTasks?: string[]
+  /** Readable reason when the requirement could not be evaluated. */
+  degraded?: string
+}
+
+/** Result of handing one requirement to the Portfolio Controller from the panel. */
+export interface PlanningRequirementRunResult {
+  status: 'handed-to-controller'
+  workspace: string
+  workspaceTitle?: string
+  feature: string
+  controllerSessionId: string
+  message: string
+}
+
 /** The four person-stage row kinds the panel distinguishes. */
 export type NeedYouKind = 'review' | 'blocked' | 'failed' | 'needs-decision'
 
@@ -245,6 +269,28 @@ export function readControllerSession(value: unknown): ControllerSessionResult {
   )
 }
 
+/**
+ * Read the requirement-handoff shape from one command result. Success means
+ * only that the Host handed the request to the controller Session, never that
+ * the planning Session issued a grant.
+ * @param value - parsed command result.
+ * @returns the handoff result.
+ */
+export function readPlanningRequirementRun(value: unknown): PlanningRequirementRunResult {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    if (record.status === 'handed-to-controller'
+      && typeof record.feature === 'string' && record.feature !== ''
+      && typeof record.controllerSessionId === 'string' && record.controllerSessionId !== '') {
+      return value as unknown as PlanningRequirementRunResult
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run-requirement operation.',
+    'unexpectedRequirementRun',
+  )
+}
+
 export interface WorkspaceRequest {
   action:
     | 'list'
@@ -261,6 +307,7 @@ export interface WorkspaceRequest {
     | 'controller-session'
     | 'add-repositories'
     | 'remove-repository'
+    | 'run-requirement'
   path?: string
   title?: string
   takeover?: boolean
@@ -270,6 +317,8 @@ export interface WorkspaceRequest {
   repositories?: RepositoryAddRequest[]
   /** Repository slot for remove-repository. */
   repo?: string
+  /** Requirement directory name for run-requirement. */
+  feature?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
@@ -289,6 +338,7 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedAuthorityGrant'
   | 'unexpectedAuthorityRevoke'
   | 'unexpectedAddRepositories'
+  | 'unexpectedRequirementRun'
 
 export class WorkspaceClientError extends Error {
   constructor(

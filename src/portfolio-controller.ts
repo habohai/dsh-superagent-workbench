@@ -728,6 +728,30 @@ export interface PortfolioControllerDispatchOptionsResult {
   message: string
 }
 
+/** One requirement (feature directory) of the bound planning Workspace. */
+export interface PlanningRequirementRow {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether the requirement has a spec file. */
+  hasSpec: boolean
+  /** Whether the requirement has a spec and at least one ready Task. */
+  ready: boolean
+  /** Ready Task ids (the same predicate `dispatch_options` uses). */
+  readyTasks: string[]
+  /** Readable reason when this requirement could not be evaluated. */
+  degraded?: string
+}
+
+/** Result of handing one requirement to the Portfolio Controller from the panel. */
+export interface PlanningRequirementRunResult {
+  status: 'handed-to-controller'
+  workspace: string
+  workspaceTitle: string
+  feature: string
+  controllerSessionId: string
+  message: string
+}
+
 /** Operations the controller Session and the panel entry share. */
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
@@ -746,6 +770,17 @@ export interface PortfolioControllerOperations {
     shortIds?: string[]
     signal?: AbortSignal
   }): Promise<PortfolioControllerDispatchOptionsResult>
+  /**
+   * Hand one ready requirement to the Portfolio Controller after the human
+   * pressed "Run this requirement" in the planning Session panel. The Host
+   * relays a `/workspace-dispatch` user message to the controller Session; the
+   * planning Session itself issues no run grant.
+   */
+  runRequirement(input: {
+    agent: Agent
+    feature: string
+    signal?: AbortSignal
+  }): Promise<PlanningRequirementRunResult>
   /** Aggregate person-stage tickets across Workspaces (read-only). */
   needYou(input: {
     agent: Agent
@@ -1004,6 +1039,54 @@ export function createPortfolioControllerOperations(
   const repairRequests = deps.repairRequests ?? repairRequestStore
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
+
+  /**
+   * The Workspace bound to this planning Session, from the plugin's stored
+   * planningSessionId (never from a cwd guess). Undefined for every other
+   * Session, including the unbound Portfolio Controller.
+   */
+  async function boundPlanningWorkspace(agent: Agent): Promise<WorkspaceSummary | undefined> {
+    const sessionId = String(agent.session.header.id)
+    const listing = await workspace.list()
+    return listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+  }
+
+  /**
+   * The requirements under one Workspace root, with the same ready predicate
+   * `/workspace-dispatch` uses: a spec file and at least one ready Task. A
+   * feature whose readiness cannot be read is still listed, marked degraded.
+   */
+  async function planningRequirementRows(
+    root: string,
+    agent: Agent,
+    signal: AbortSignal | undefined,
+  ): Promise<PlanningRequirementRow[]> {
+    const features = await listFeatureDirectories(root)
+    const rows: PlanningRequirementRow[] = []
+    for (const feature of features) {
+      signal?.throwIfAborted()
+      const row: PlanningRequirementRow = { feature, hasSpec: false, ready: false, readyTasks: [] }
+      try {
+        const spec = await stat(join(root, '.scratch', feature, 'spec.md'))
+        row.hasSpec = spec.isFile()
+        if (row.hasSpec) {
+          const readiness = await tasks.readiness({
+            agent,
+            feature,
+            workspace: root,
+            ...signalOption(signal),
+          })
+          row.readyTasks = [...readiness.ready]
+          row.ready = row.readyTasks.length > 0
+        }
+      } catch (error) {
+        row.degraded = errorText(error)
+      }
+      rows.push(row)
+    }
+    rows.sort((left, right) => left.feature.localeCompare(right.feature))
+    return rows
+  }
 
   async function controllerPayload(record: PortfolioControllerRecord): Promise<PortfolioControllerSessionResult> {
     return {
@@ -1505,7 +1588,7 @@ export function createPortfolioControllerOperations(
     })
   }
 
-  return {
+  const operations: PortfolioControllerOperations = {
     async ensure(input) {
       input.signal?.throwIfAborted()
       const existing = await store.read()
@@ -1685,6 +1768,94 @@ export function createPortfolioControllerOperations(
       }
       if (warnings.length > 0) lines.push(`Warnings: ${warnings.join('; ')}.`)
       return { options, resolved, ambiguous, unresolved, warnings, message: lines.join(' ') }
+    },
+
+    async runRequirement(input) {
+      input.signal?.throwIfAborted()
+      const bound = await boundPlanningWorkspace(input.agent)
+      if (bound === undefined) {
+        throw new WorkspaceOperationError(
+          'not-main-session',
+          'not-main-session: Only the planning Session bound to a Workspace can run one of its requirements from the panel.',
+        )
+      }
+      const requested = typeof input.feature === 'string' ? input.feature : ''
+      let feature: string
+      try {
+        feature = normalizeTaskFeature(requested)
+      } catch {
+        throw new WorkspaceOperationError(
+          'requirement-not-found',
+          `Requirement ${JSON.stringify(requested)} is not a feature directory name under .scratch/ of Workspace ${JSON.stringify(bound.title)}.`,
+        )
+      }
+      const requirements = await planningRequirementRows(bound.root, input.agent, input.signal)
+      const row = requirements.find(candidate => candidate.feature === feature)
+      if (row === undefined) {
+        throw new WorkspaceOperationError(
+          'requirement-not-found',
+          `Requirement ${JSON.stringify(feature)} is not under .scratch/ of Workspace ${JSON.stringify(bound.title)} (${bound.root}).`,
+        )
+      }
+      if (!row.ready) {
+        throw new WorkspaceOperationError(
+          'requirement-not-runnable',
+          row.degraded !== undefined
+            ? `Requirement ${JSON.stringify(feature)} cannot be run because its readiness could not be read: ${row.degraded}`
+            : row.hasSpec
+              ? `Requirement ${JSON.stringify(feature)} cannot be run: it has no ready Task (a spec and at least one ready ticket are required).`
+              : `Requirement ${JSON.stringify(feature)} cannot be run: it has no spec at .scratch/${feature}/spec.md.`,
+        )
+      }
+      let controller: PortfolioControllerSessionResult
+      try {
+        controller = await operations.ensure({ agent: input.agent, signal: input.signal })
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'requirement-handoff-failed',
+          `Could not prepare the Portfolio Controller Session to hand over requirement ${JSON.stringify(feature)}: ${errorText(error)}`,
+        )
+      }
+      // The first line is the human /workspace-dispatch command the Host is
+      // relaying on the human's click. The controller Session reads it as user
+      // input (and DSH injects the workspace-dispatch skill for it), consumes
+      // its sequence when authorizing the batch, and alone issues the grant.
+      const text = [
+        `/workspace-dispatch ${bound.title}.${feature}`,
+        '',
+        `SUPERAGENT_PANEL_RUN_REQUIREMENT ${JSON.stringify({
+          workspace: bound.root,
+          workspaceTitle: bound.title,
+          feature,
+        })}`,
+        '',
+        'The human clicked "Run this requirement" in the planning Session panel for this one requirement. '
+          + 'The Host relayed the click as their human /workspace-dispatch instruction. '
+          + 'Authorize exactly this (workspace, feature) and continue with the normal /workspace-dispatch batch flow; '
+          + 'the planning Session itself issued no grant.',
+      ].join('\n')
+      try {
+        await ctx.sessionController.prompt({
+          requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+          sessionId: brandString<SessionPromptRequest['sessionId']>(controller.sessionId),
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        }, input.signal ?? new AbortController().signal)
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'requirement-handoff-failed',
+          `Could not hand requirement ${JSON.stringify(feature)} to the Portfolio Controller Session ${controller.sessionId}: ${errorText(error)}`,
+        )
+      }
+      return {
+        status: 'handed-to-controller' as const,
+        workspace: bound.root,
+        workspaceTitle: bound.title,
+        feature,
+        controllerSessionId: controller.sessionId,
+        message: `Handed requirement ${JSON.stringify(feature)} of Workspace ${JSON.stringify(bound.title)} to the Portfolio Controller Session ${controller.sessionId}. `
+          + 'The planning Session issued no run grant; the controller authorizes and opens the requirement from its own Session.',
+      }
     },
 
     async needYou(input) {
@@ -2334,4 +2505,6 @@ export function createPortfolioControllerOperations(
       }
     }
   }
+
+  return operations
 }
