@@ -14,6 +14,7 @@ import type { VerificationTiming } from '../config.js'
 import type { BatchStore } from '../batch-authorization.js'
 import type { ContextOperations } from '../context-operations.js'
 import type { FinalReviewStore } from '../final-review.js'
+import type { GitRunner } from '../git-runner.js'
 import type { RunGrantStatus, RunGrantStore } from '../run-grant.js'
 import type { TaskIntegrationOperations } from '../task-integration-operations.js'
 import type { TaskOperations } from '../task-operations.js'
@@ -165,6 +166,7 @@ export type WorkspaceRunErrorCode =
   | 'workspace-busy'
   | 'plan-required'
   | 'invalid-plan'
+  | 'contract-tag-missing'
   | 'subagent-depth-insufficient'
   | 'orchestrator-launch-failed'
   | 'invalid-stop-mode'
@@ -334,6 +336,8 @@ export interface WorkspaceRunDeps {
   reviews?: FinalReviewStore
   /** Shared batch store, annotated with each Host-parsed orchestrator report. */
   batches?: BatchStore
+  /** Shared local Git runner used for contract-tag existence checks before a run starts. */
+  git?: GitRunner
 }
 
 /**
@@ -358,6 +362,8 @@ export interface WorkspaceRunRuntime {
   verifyTiming: VerificationTiming
   reviews: FinalReviewStore
   batches?: BatchStore
+  /** Shared local Git runner used for contract-tag existence checks before a run starts. */
+  git: GitRunner
   /** One control block per Workspace feature while its run loop is active. */
   activeRuns: Map<string, ActiveRunControl>
 }

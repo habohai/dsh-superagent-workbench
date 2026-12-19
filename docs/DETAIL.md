@@ -24,6 +24,7 @@
 - **Worker**：一次临时 subagent 执行。只拿 Task Packet 和分配的上下文，返回结构化 Report，没有长期身份或语义记忆。
 - **subagent label 与层级**：DSH 自带「子智能体」分栏不改。编排者的 `startActivation` label 是 `编排者 · <feature>` / `Orchestrator · <feature>`（跟随 Host 语言），Worker 是 `Worker · <taskId>`；spawn `name` 分别以 `orchestrator-` / `worker-` 开头，使 `path` 与悬停「来自：…」显示层级。
 - **环境仓库行**：DSH 会话面板的「环境」分栏由本插件注册 `conversation.session.panel.environment.row` 三组行：开发仓库（各自分支与干净/脏）、契约仓库（`WORKSPACE.md` 仓库表记录的契约 tag 与其 commit）、参考仓库（只列名字）；仓库表 v2 以 `<!-- workbench-repo-table: v2 -->` 标记并新增 `类型` / `契约 tag` 列，类型列缺失或空单元格按 `dev`，非法类型值报清晰错误，旧四列无标记表按 `dev` 兼容读（无需迁移）；扩展表缺标记 / 标记不符时仍可读但写入会警告并停止，不静默丢列；无仓库表 / 未知 Workspace 返回空且不渲染行；不修改 forge 的检出 / 本地变更 / 连接行。契约 tag 只显示最新 tag 与对应 commit，不 fetch，也不比较是否落后主干；详见 [客户端与面板](detail/client.md)。
+- **契约 tag 校验 + need_you**：仓库表 `type: contract` 的每个行各自记一个 `契约 tag`，一个需求的 Task Packet 可引用其中若干（被引用资源带 `contractTag`，markdown 写 `Contract tag: <tag>`，`contracts.md` 列出）；`superagent_contract_tag`（`list` / `set`）只读列出契约仓已记录的 tag、是否存在及其已有本地 tag 列表（不 fetch），并把人工填写或从列表选出的 tag 写进该行的 `契约 tag` 单元格（写前校验该本地 tag 存在，缺失则拒绝且不改表，绝不创建 tag；守卫拒绝被外部改过的表）。`superagent_task_packet` 校验与 `superagent_run` 的 `start` 预检（在取租约 / 写 run record 前）以 `refs/tags/<tag>^{commit}` 校验引用的契约 tag；缺失或不存在时以 `contract-tag-missing` 拒绝（不启动 run、不写无效的 Task Packet 引用、不派发 Worker），并派生 `contract-tag-missing:<feature>` 的 need_you 行（`stage: person`、`waitsFor: blocked`、`execution: failed`），逐条写明哪个契约仓缺哪个 tag；补齐或换成存在 tag 后同一张 grant 可再 `start`，成功 start 清除该行。详见 [仓库与主干](detail/repos.md)。
 - **运行活动分栏**：DSH 会话面板的 `superagent.run` 活动（`ctx.sessionPanelActivities.register`，order 190，位于「子智能体」200 之前，挂在会话岛上并显示运行中 run 数）按 run 聚合：一条 run 一行（feature、编排者、DSH 七态、相对时间），展开是该 run 的票（票号 + 过长省略的标题 + 状态图标，28px 行高，不显示 Worker 名）。状态映射和票计数只消费共享 feature-state 投影（`stage` / `flags` / `counts`，同一份也供 `superagent_status`、`action=state` 与选项列表使用），不另数票；`waiting-integration` 显示 `progress.pending` 对上的队列请求 kind、task 与自 `startedAt` 起的「已运行 Ns」（每秒刷新），`waiting-review` 显示等整体验收，挂起时绝不显示为 done；run 失败停住是 `failed`，人停是 `canceled`。`observe` 只在被订阅时经只读 `activity` action 读取、取消订阅即停止、不写状态；只列本会话在绑定 Workspace 的 run。停止复用 `superagent-run` 的 stop（软停 / 硬停，二次确认）。详见 [客户端与面板](detail/client.md)。
 - **人**：决定最终 PR 与合并；显式触发 `/workspace-run`；需要接管 Workspace 或改变授权时由人操作。
 
@@ -60,6 +61,7 @@
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
 | `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
 | `superagent_git` | 主干边界内的 push / PR / merge：`status` 只读返回各仓库槽位的主干（remote HEAD 记录 + `main`/`master` 保留字）与已分配分支；`push` push 已分配分支；`create_pr` 创建 PR（目标可为任意分支，包括 `main`）；`merge` 把中间分支合进自己的 feat 分支。任何推进主干的动作都以 `trunk-advance-forbidden` 拒绝 |
+| `superagent_contract_tag` | 契约仓 tag：`list` 只读列出类型 `contract` 的仓库、已记录 tag 与已有本地 tag 列表（不 fetch）；`set` 把人工填写或从列表选出的 tag 写进 `WORKSPACE.md` 的 `契约 tag` 单元格，写前校验该 tag 在契约仓本地存在，缺失则拒绝且不改表；仅绑定 Workspace 的主会话可调用，不创建 tag |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
 | `workspace-grill-with-docs` skill | spec 前的可选需求 Grill；仅人可调用 |
 | `workspace-run` skill | 编排循环；仅人可调用 |

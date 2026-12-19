@@ -218,6 +218,7 @@ export function registerRuns(ctx: Context, shared: RegisterShared): void {
     verifyTiming: shared.config.verify.timing,
     reviews: shared.finalReviewStore,
     batches: shared.batchStore,
+    git,
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
 

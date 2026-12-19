@@ -338,7 +338,11 @@ export function createOrchestratorOperations(
     try {
       return await runStart(input)
     } catch (error) {
-      if (scope !== undefined) {
+      // A contract-tag refusal already recorded its own `contract-tag-missing`
+      // need_you row inside runStart; do not overwrite it with a generic
+      // run-start-failed row that no longer says which repository lacks which tag.
+      const contractTagRefusal = error instanceof WorkspaceRunError && error.code === 'contract-tag-missing'
+      if (scope !== undefined && !contractTagRefusal) {
         try {
           await recordOrchestratorFailure({
             workspace: scope.workspace,
@@ -888,7 +892,9 @@ export function createOrchestratorOperations(
           // example the Workspace check refusal) for this same orchestrator.
           // Never replace that actionable message with this generic one.
           const existing = (await readOrchestratorFailures(root)).find(row => (
-            row.feature === feature && row.orchestrator === orchestratorId && row.kind === 'run-start-failed'
+            row.feature === feature
+            && row.orchestrator === orchestratorId
+            && (row.kind === 'run-start-failed' || row.kind === 'contract-tag-missing')
           ))
           if (existing === undefined) {
             await recordOrchestratorFailure({

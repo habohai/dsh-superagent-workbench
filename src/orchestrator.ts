@@ -639,8 +639,13 @@ export function orchestratorToolDenial(
   return undefined
 }
 
-/** A failure of the orchestrator itself that a person must clear. */
-export type OrchestratorFailureKind = 'launch-failed' | 'run-start-failed' | 'model-error' | 'report-missing'
+/**
+ * A failure of a delegated run that a person must clear. `contract-tag-missing`
+ * is recorded when a run start is refused because a referenced contract
+ * repository has no existing contract tag; the other kinds are orchestrator
+ * failures. All of them surface through the derived need_you query.
+ */
+export type OrchestratorFailureKind = 'launch-failed' | 'run-start-failed' | 'model-error' | 'report-missing' | 'contract-tag-missing'
 
 /** One durable orchestrator failure shown by the derived `need-you` query. */
 export interface OrchestratorFailureRecord {

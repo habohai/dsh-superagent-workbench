@@ -14,6 +14,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { finalReviewStateKey } from '../final-review.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunActivityLease } from '../workspace-run-activity.js'
+import { checkContractTags } from '../contract-tags.js'
 import {
   expireRunGrants,
   revokeRunGrant,
@@ -31,6 +32,7 @@ import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   clearOrchestratorFailures,
   orchestratorScopes,
+  recordOrchestratorFailure,
 } from '../orchestrator.js'
 import type { WorkspaceRunStartInput, WorkspaceRunResult, WorkspaceRunTaskResult, WorkspaceRunRuntime, ActiveRunControl, StopState, SettledDispatch } from './contracts.js'
 import { WorkspaceRunError } from './contracts.js'
@@ -133,6 +135,87 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         }
       }
 
+      // Plan resolution is read-only and happens before the lease: the
+      // contract-tag preflight below must refuse to start without touching
+      // any run state.
+      const key = workspaceRunStateKey(root, feature)
+      const priorRecord = (await store.read()).runs[key]
+      const requestedGrantId = typeof input.grantId === 'string' ? input.grantId.trim() : ''
+      const resuming = priorRecord !== undefined
+        && priorRecord.grantId === requestedGrantId
+        && priorRecord.owner === sessionId
+        && (priorRecord.status === 'waiting-integration' || priorRecord.status === 'waiting-review')
+      // A resumed run uses the plan it was started with when the caller does
+      // not repeat it (the Orchestrator omits the plan by contract).
+      const effectivePlan = resuming && requestedPlan.length === 0
+        ? (priorRecord.plan ?? [])
+        : requestedPlan
+      const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+      const runningTasks = listed.tasks.filter(task => task.execution === 'running')
+      const planEntries = resolvePlanEntries(effectivePlan, feature, listed.tasks)
+
+      if (runningTasks.length === 0) {
+        const missing = listed.tasks
+          .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible' && !planEntries.has(task.id))
+          .map(task => task.id)
+        if (missing.length > 0) {
+          throw new WorkspaceRunError(
+            'plan-required',
+            `Provide Task Packet inputs for every pending Task before starting the run: ${missing.join(', ')}.`,
+            { missing },
+          )
+        }
+      }
+
+      // Contract-tag preflight: every contract repository referenced by the
+      // delegated plan must record a tag that exists in that repository.
+      // A missing tag refuses the start before the lease, the grant start and
+      // any run record write, and leaves one need_you row naming the
+      // repository (and the missing tag) for a person to fix.
+      const contractTagRepos = new Set<string>()
+      for (const entry of planEntries.values()) {
+        if (!Array.isArray(entry.repos)) continue
+        for (const resource of entry.repos) {
+          if (resource === null || typeof resource !== 'object') continue
+          const repo = typeof resource.repo === 'string' ? resource.repo.trim() : ''
+          if (repo !== '') contractTagRepos.add(repo)
+        }
+      }
+      if (contractTagRepos.size > 0) {
+        const contractTagCheck = await checkContractTags({
+          workspaceRoot: root,
+          repos: [...contractTagRepos],
+          git: rt.git,
+          ...signalOption(input.signal),
+        })
+        if (!contractTagCheck.ok) {
+          const message = `The run for feature ${feature} did not start. ${contractTagCheck.message}`
+          try {
+            await recordOrchestratorFailure({
+              workspace: root,
+              feature,
+              kind: 'contract-tag-missing',
+              message,
+              ...(orchestratorScope === undefined
+                ? {}
+                : { grantId: orchestratorScope.grantId, orchestrator: orchestratorScope.sessionId }),
+              at: new Date().toISOString(),
+            })
+          } catch (error) {
+            ctx.logger.warn('superagent: recording the contract-tag need_you row failed: %o', error)
+          }
+          throw new WorkspaceRunError('contract-tag-missing', message, {
+            feature,
+            problems: contractTagCheck.problems.map(problem => ({
+              repo: problem.repo,
+              ...(problem.tag === undefined ? {} : { tag: problem.tag }),
+              reason: problem.reason,
+            })),
+          })
+        }
+      }
+
+      const maxConcurrent = resolveRunCapacity(ctx, rt.maxConcurrent, agent)
 
       const lease: WorkspaceRunActivityLease = await acquireRunLease(activity, root, feature, sessionId)
       let startedGrantId: string | undefined
@@ -140,37 +223,6 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       let activeControl: ActiveRunControl | undefined
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined
       try {
-        const key = workspaceRunStateKey(root, feature)
-        const priorRecord = (await store.read()).runs[key]
-        const requestedGrantId = typeof input.grantId === 'string' ? input.grantId.trim() : ''
-        const resuming = priorRecord !== undefined
-          && priorRecord.grantId === requestedGrantId
-          && priorRecord.owner === sessionId
-          && (priorRecord.status === 'waiting-integration' || priorRecord.status === 'waiting-review')
-        // A resumed run uses the plan it was started with when the caller does
-        // not repeat it (the Orchestrator omits the plan by contract).
-        const effectivePlan = resuming && requestedPlan.length === 0
-          ? (priorRecord.plan ?? [])
-          : requestedPlan
-        const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
-        const runningTasks = listed.tasks.filter(task => task.execution === 'running')
-        const planEntries = resolvePlanEntries(effectivePlan, feature, listed.tasks)
-
-        if (runningTasks.length === 0) {
-          const missing = listed.tasks
-            .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible' && !planEntries.has(task.id))
-            .map(task => task.id)
-          if (missing.length > 0) {
-            throw new WorkspaceRunError(
-              'plan-required',
-              `Provide Task Packet inputs for every pending Task before starting the run: ${missing.join(', ')}.`,
-              { missing },
-            )
-          }
-        }
-
-        const maxConcurrent = resolveRunCapacity(ctx, rt.maxConcurrent, agent)
-
         const startedAt = new Date().toISOString()
         const grantOutcome = await grants.run(async (grantState) => {
           expireRunGrants(grantState, Date.now())

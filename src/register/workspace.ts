@@ -23,6 +23,8 @@ import { createInitOperations } from '../init-operations.js'
 import type { InitOperations } from '../init-operations.js'
 import { registerInitTools } from '../init-tools.js'
 import { registerContextTools } from '../context-tools.js'
+import { createContractTagOperations } from '../contract-tag-operations.js'
+import { registerContractTagTools } from '../contract-tag-tools.js'
 import {
   createContextBriefOperations,
   registerContextBriefInjection,
@@ -48,6 +50,11 @@ export { WORKSPACE_PANEL_READ_PATH } from '../panel-read-contract.js'
 export { CONTEXT_BRIEF_TOOL_NAME } from '../context-brief-tools.js'
 export { CONTEXT_TOOL_NAME } from '../context-tools.js'
 export { WORKSPACE_TOOL_NAME } from '../tools.js'
+export { CONTRACT_TAG_TOOL_NAME } from '../contract-tag-tools.js'
+export {
+  ContractTagOperationError,
+  createContractTagOperations,
+} from '../contract-tag-operations.js'
 export { INIT_TOOL_NAME } from '../init-tools.js'
 export {
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
@@ -98,6 +105,11 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
   const initOperations = createInitOperations(ctx, store, workspaceOperations, contextOperations)
   registerWorkspaceTools(ctx, workspaceOperations, initOperations)
   registerInitTools(ctx, initOperations)
+  const contractTagOperations = createContractTagOperations(ctx, {
+    workspace: workspaceOperations,
+    git: shared.git,
+  })
+  registerContractTagTools(ctx, contractTagOperations)
 
   registerWorkspaceInitSkill(ctx)
   registerWorkspaceGrillWithDocsSkill(ctx)
