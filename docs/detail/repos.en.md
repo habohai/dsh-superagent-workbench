@@ -22,6 +22,15 @@ The current Workspace `feat-superagent-v2` repository worktrees (from the worksp
 - The plugin integrates and verifies per repository slot: `verify.repos[<slot>]` maps a slot to a command and timeout; see "Host configuration requirements" on the index page.
 - A Task can create one task worktree per repository (see [Tasks and workflow](tasks.en.md)); integration and cleanup are in [Verification and integration](verify.en.md).
 
+### Adding repositories (bulk)
+
+- Entry points: a main Session bound to a Workspace opens "Add repositories" on the Workspace card in the panel; the form lets you add rows of `type` (`dev` / `contract` / `reference`), `URL or local path`, `branch`, and `slot` in one submit. The `superagent_workspace` Agent tool takes the same `repositories` array through its `add-repositories` action; the panel uses the `add-repositories` action of the `superagent-workspace` command.
+- Each source is cloned as a `<slot>` directory under the Workspace root (`git clone`, with a `.git` directory inside) and appended to the `WORKSPACE.md` repository table: `真实仓库` records the source (the URL as given or the local path), `分支` records the checked-out branch, and `目录` equals the slot. All three repository types land the same way.
+- When `branch` is omitted the source's default branch is used; when `slot` is omitted it is derived from the repository name (the last URL/path segment without a trailing `.git`) and collisions with the table or an earlier row in the same batch get `-2`, `-3`, … appended. A manually given slot must be a safe path segment and must not already exist (a conflict is an error, never a silent rename).
+- A source is a URL or a local path: local paths resolve from the Workspace root (absolute paths work too) and are cloned directly; URLs go to `git clone` unchanged. Credentials stay with the local git (SSH key / configured https); the plugin neither reads nor stores a token.
+- All-or-nothing rollback: every row is validated first (type, slot, branch name, path), then clones run in submission order. If any row fails, every directory cloned by this submit is removed and `WORKSPACE.md` stays exactly as it was. The table is written atomically (temporary file + rename) only after all clones succeed; if `WORKSPACE.md` changed externally before that write, the submit is cancelled and rolled back. Failure codes are `repository-add-invalid` (bad request), `repository-add-conflict` (slot or table conflict), and `repository-add-failed` (fetch/write failure).
+- A legacy four-column unmarked table is still read as all `dev`; the first bulk add rewrites it as the v2 table (marker plus type and contract-tag columns). Extended tables whose marker is missing or changed externally are still refused by the write guard.
+
 ### Trunk boundary
 
 - The trunk is determined by each repository's recorded remote HEAD (`refs/remotes/<remote>/HEAD`); the reserved names `main` / `master` are always the trunk.

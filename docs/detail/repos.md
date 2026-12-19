@@ -22,6 +22,15 @@
 - 插件按仓库槽位集成与验证：`verify.repos[<slot>]` 按槽位映射命令与超时，见索引页「Host 配置要求」。
 - Task 可在每个仓库建一棵任务工作树（见 [任务与工作流](tasks.md)）；集成与清理见 [验证与集成](verify.md)。
 
+### 接入仓库（批量）
+
+- 入口：绑定 Workspace 的主会话在面板 Workspace 卡片里点「接入仓库」；表单可加多行，每行填 `类型`（`dev` / `contract` / `reference`）、`URL 或本地路径`、`分支`、`slot`，一次提交。Agent 工具 `superagent_workspace` 的 `add-repositories` action 接受同样的 `repositories` 数组；面板走 `superagent-workspace` 命令的 `add-repositories` action。
+- 每个来源被克隆为 Workspace 根目录下的 `<slot>` 目录（`git clone`，目录里是 `.git`），并追加一行到 `WORKSPACE.md` 的仓库表：`真实仓库` 记来源（URL 原样或本地路径），`分支` 记检出分支，`目录` 等于 slot；三类仓库统一如此。
+- `分支` 省略时使用来源的默认分支；`slot` 省略时取仓库名（URL 或路径最后一段、去掉尾部 `.git`），与表内或本次批量已有 slot 重名时依次追加 `-2`、`-3`…；手填 slot 必须是一个安全路径段且不能已存在（冲突直接报错，不自动改名）。
+- 来源是 URL 或本地路径：本地路径相对 Workspace 根解析（也可写绝对路径），直接用 `git clone` 建目录；URL 原样交给 `git clone`。凭据沿用本机 git（SSH key / 已配置的 https），插件不读也不存 token。
+- 整体回滚：先校验所有行（类型、slot、分支名、路径）再开始克隆；克隆按提交顺序执行；任一行失败时，本次已克隆出的目录全部删除，`WORKSPACE.md` 保持原样不写。只有全部克隆成功才原子写入仓库表（临时文件 + rename）；写入前发现 `WORKSPACE.md` 被外部改动则取消并回滚。失败使用 `repository-add-invalid`（请求无效）、`repository-add-conflict`（slot 或表冲突）或 `repository-add-failed`（拉取/写入失败）错误码。
+- 旧四列无标记表照常读为全 `dev`，第一次批量接入会按 v2 表重写（加标记与类型 / 契约 tag 列）；外部改过或缺标记的扩展表仍由写保护拒绝。
+
 ### 主干边界
 
 - 主干按仓库 remote HEAD 记录判定（`refs/remotes/<remote>/HEAD` 指向的分支）；保留字 `main` / `master` 永远是主干。

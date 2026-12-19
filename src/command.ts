@@ -15,12 +15,16 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
+import { isRepositoryKind } from './repository-state-contract.js'
+import { REPOSITORY_ADD_MAX_BATCH } from './repository-add-contract.js'
+import type { RepositoryAddRequest } from './repository-add-contract.js'
+import { RepositoryAddError } from './repository-add.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入或释放 Superagent Workspace"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，或批量接入仓库"
 
 type WorkspaceAction =
   | 'list'
@@ -35,6 +39,7 @@ type WorkspaceAction =
   | 'init-select'
   | 'need-you'
   | 'controller-session'
+  | 'add-repositories'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -49,6 +54,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-select',
   'need-you',
   'controller-session',
+  'add-repositories',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -60,10 +66,53 @@ interface WorkspaceCommandRequest {
   takeover?: boolean
   range?: 1 | 2 | 3 | 4
   requirementSource?: string
+  /** Bulk rows for the add-repositories action. */
+  repositories?: RepositoryAddRequest[]
 }
 
 function requestError(message: string): WorkspaceOperationError {
   return new WorkspaceOperationError('invalid-request', message)
+}
+
+function parseRepositoryAddRows(value: unknown): RepositoryAddRequest[] {
+  if (!Array.isArray(value)) throw requestError('repositories must be an array of repository rows.')
+  if (value.length === 0) throw requestError('repositories must contain at least one row.')
+  if (value.length > REPOSITORY_ADD_MAX_BATCH) {
+    throw requestError(`repositories accepts at most ${REPOSITORY_ADD_MAX_BATCH} rows in one submit.`)
+  }
+  return value.map((item, index) => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw requestError(`repositories[${index}] must be an object.`)
+    }
+    const row = item as Record<string, unknown>
+    const allowedRow = new Set(['type', 'source', 'branch', 'slot'])
+    for (const key of Object.keys(row)) {
+      if (!allowedRow.has(key)) {
+        throw requestError(`Unsupported repositories[${index}] field ${JSON.stringify(key)}.`)
+      }
+    }
+    if (!isRepositoryKind(row.type)) {
+      throw requestError(`repositories[${index}].type must be dev, contract, or reference.`)
+    }
+    if (typeof row.source !== 'string' || row.source.trim() === ''
+      || row.source.length > 4096 || row.source.includes('\0')) {
+      throw requestError(`repositories[${index}].source must be a non-empty URL or local path of at most 4096 characters.`)
+    }
+    if (row.branch !== undefined && (typeof row.branch !== 'string' || row.branch.length > 255)) {
+      throw requestError(`repositories[${index}].branch must be a string of at most 255 characters.`)
+    }
+    if (row.slot !== undefined && (typeof row.slot !== 'string' || row.slot.length > 200)) {
+      throw requestError(`repositories[${index}].slot must be a string of at most 200 characters.`)
+    }
+    const branch = typeof row.branch === 'string' ? row.branch.trim() : ''
+    const slot = typeof row.slot === 'string' ? row.slot.trim() : ''
+    return {
+      type: row.type,
+      source: row.source.trim(),
+      ...(branch === '' ? {} : { branch }),
+      ...(slot === '' ? {} : { slot }),
+    }
+  })
 }
 
 /**
@@ -84,7 +133,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError('Workspace command input must be a JSON object.')
   }
   const record = parsed as Record<string, unknown>
-  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource'])
+  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories'])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
   }
@@ -115,11 +164,17 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('requirementSource must be a string of at most 2000 characters.')
     }
   }
+  const repositories = record.repositories === undefined ? undefined : parseRepositoryAddRows(record.repositories)
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || takeover !== undefined
-      || range !== undefined || requirementSource !== undefined) {
-      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, or requirementSource.`)
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined) {
+      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, or repositories.`)
+    }
+  } else if (typedAction === 'add-repositories') {
+    if (repositories === undefined) throw requestError('repositories is required for add-repositories.')
+    if (title !== undefined || takeover !== undefined || range !== undefined || requirementSource !== undefined) {
+      throw requestError('add-repositories accepts only path and repositories.')
     }
   } else if (INIT_ACTIONS.has(typedAction)) {
     if (typedAction === 'init-select') {
@@ -145,6 +200,9 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (requirementSource !== undefined && typedAction !== 'init-select') {
     throw requestError(`requirementSource is only supported for init-select, not ${typedAction}.`)
   }
+  if (repositories !== undefined && typedAction !== 'add-repositories') {
+    throw requestError(`repositories is only supported for add-repositories, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
@@ -152,6 +210,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(takeover === undefined ? {} : { takeover }),
     ...(range === undefined ? {} : { range }),
     ...(requirementSource === undefined ? {} : { requirementSource }),
+    ...(repositories === undefined ? {} : { repositories }),
   }
 }
 
@@ -223,6 +282,13 @@ async function executeRequest(
       return await taskOperations.needYou({ agent, signal })
     case 'controller-session':
       return await controller.ensure({ agent, signal })
+    case 'add-repositories':
+      return await operations.addRepositories({
+        agent,
+        ...(request.path === undefined ? {} : { path: request.path }),
+        repositories: request.repositories ?? [],
+        signal,
+      })
   }
 }
 
@@ -243,7 +309,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, or release Superagent Workspaces', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {
@@ -261,7 +327,7 @@ export function registerWorkspaceCommand(
       } catch (error) {
         return {
           kind: 'error',
-          text: error instanceof WorkspaceOperationError
+          text: error instanceof WorkspaceOperationError || error instanceof RepositoryAddError
             ? encodeWorkspaceCommandError(error.code, error.message)
             : error instanceof Error ? error.message : String(error),
         }

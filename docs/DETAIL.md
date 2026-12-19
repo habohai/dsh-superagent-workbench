@@ -23,6 +23,7 @@
 - **主控**：绑定 Workspace 的主会话。负责初始化、任务拆分、资源分配、Task Packet、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做，并由 Host 硬检查（见 [运行编排](detail/runs.md) 的「整体 review 与收尾」）。
 - **Worker**：一次临时 subagent 执行。只拿 Task Packet 和分配的上下文，返回结构化 Report，没有长期身份或语义记忆。
 - **subagent label 与层级**：DSH 自带「子智能体」分栏不改。编排者的 `startActivation` label 是 `编排者 · <feature>` / `Orchestrator · <feature>`（跟随 Host 语言），Worker 是 `Worker · <taskId>`；spawn `name` 分别以 `orchestrator-` / `worker-` 开头，使 `path` 与悬停「来自：…」显示层级。
+- **仓库接入**：绑定 Workspace 的主会话可在面板的批量表单或 `superagent_workspace` 的 `add-repositories` action 一次提交多行（类型 `dev` / `contract` / `reference`、URL 或本地路径、分支、slot）；Host 把每个来源 `git clone` 到 Workspace 根目录下的 `<slot>` 并追加 `WORKSPACE.md` 仓库表，`真实仓库` 记来源、`分支` 记检出分支、`目录` 等于 slot。slot 省略取仓库名（重名追加 `-2`），分支省略用来源默认分支。任一行拉取失败整体回滚：不写表，本次已克隆的目录全部删除；成功后才原子写表。凭据沿用本机 git，插件不存 token。详见 [仓库与主干](detail/repos.md)。
 - **环境仓库行**：DSH 会话面板的「环境」分栏由本插件注册 `conversation.session.panel.environment.row` 三组行：开发仓库（各自分支与干净/脏）、契约仓库（`WORKSPACE.md` 仓库表记录的契约 tag 与其 commit）、参考仓库（只列名字）；仓库表 v2 以 `<!-- workbench-repo-table: v2 -->` 标记并新增 `类型` / `契约 tag` 列，类型列缺失或空单元格按 `dev`，非法类型值报清晰错误，旧四列无标记表按 `dev` 兼容读（无需迁移）；扩展表缺标记 / 标记不符时仍可读但写入会警告并停止，不静默丢列；无仓库表 / 未知 Workspace 返回空且不渲染行；不修改 forge 的检出 / 本地变更 / 连接行。契约 tag 只显示最新 tag 与对应 commit，不 fetch，也不比较是否落后主干；详见 [客户端与面板](detail/client.md)。
 - **运行活动分栏**：DSH 会话面板的 `superagent.run` 活动（`ctx.sessionPanelActivities.register`，order 190，位于「子智能体」200 之前，挂在会话岛上并显示运行中 run 数）按 run 聚合：一条 run 一行（feature、编排者、DSH 七态、相对时间），展开是该 run 的票（票号 + 过长省略的标题 + 状态图标，28px 行高，不显示 Worker 名）。状态映射和票计数只消费共享 feature-state 投影（`stage` / `flags` / `counts`，同一份也供 `superagent_status`、`action=state` 与选项列表使用），不另数票；`waiting-integration` 显示 `progress.pending` 对上的队列请求 kind、task 与自 `startedAt` 起的「已运行 Ns」（每秒刷新），`waiting-review` 显示等整体验收，挂起时绝不显示为 done；run 失败停住是 `failed`，人停是 `canceled`。`observe` 只在被订阅时经只读 `activity` action 读取、取消订阅即停止、不写状态；只列本会话在绑定 Workspace 的 run。停止复用 `superagent-run` 的 stop（软停 / 硬停，二次确认）。详见 [客户端与面板](detail/client.md)。
 - **人**：决定最终 PR 与合并；显式触发 `/workspace-run`；需要接管 Workspace 或改变授权时由人操作。
@@ -48,7 +49,7 @@
 
 | 名称 | 作用 |
 | --- | --- |
-| `superagent_workspace` | 列出、检查、创建、导入、进入、释放 Workspace |
+| `superagent_workspace` | 列出、检查、创建、导入、进入、释放 Workspace；`add-repositories` 批量接入仓库（类型 / URL 或本地路径 / 分支 / slot，整体回滚） |
 | `superagent_init` | 初始化状态查询、范围选择后的执行（`execute`）、范围 3 侦察（`recon`） |
 | `superagent_context` | 主会话向 `docs/notes/context.md` 追加记录并标记取代（Worker 禁用） |
 | `superagent_context_brief` | 只读，按需获取同一规则生成的 context brief（Worker 禁用） |
