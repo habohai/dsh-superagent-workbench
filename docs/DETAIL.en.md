@@ -108,7 +108,7 @@ verify:
       timeoutMs: 600000
 ```
 
-Unconfigured slots do not run; an explicitly configured empty `command` or non-positive `timeoutMs` yields a readable error at verification time. `verify` is never inferred from the Task Packet's free-text `testEnvironment`.
+Unconfigured slots do not run; an explicitly configured empty `command` or non-positive `timeoutMs` yields a readable error at verification time. `verify` is never inferred from the Task Packet's free-text `testEnvironment`. `testEnvironment` describes only the environment or command for the change-relevant tests, not a full verification command; when an old ticket or plan still says `pnpm check` passes, the Task Packet Delivery contract resolves it to the Host post-integration gate requirement and the Worker runs only change-relevant tests plus build/typecheck.
 
 ## Known limitations
 

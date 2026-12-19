@@ -77,6 +77,16 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    「本票不要求改测试，测试改动由 <票号> 负责」. Never require tests to pass while
    the write scope excludes the test files: the Worker can then only stop at
    `needs-decision`, and the integrated full verification fails.
+
+   Verification is two layers: a Worker runs only the tests relevant to its
+   change plus build/typecheck, and the Host runs the configured full
+   verification after integration. A ticket's acceptance must therefore never
+   require a full-suite command such as `pnpm check`: state the verification as
+   the affected test files (or the narrow test command) plus build/typecheck.
+   Self-check the acceptance before writing the file: if it still asks for
+   「pnpm check 通过」 or the full suite, it came from the old template — rewrite
+   it to the two-layer form. The full check belongs to the Host's
+   post-integration verification gate (`verify` Config).
 7. Report the written ticket paths and the next step:
    `/workspace-implement-spec`. This skill does not create Task worktrees,
    dispatch Workers, or start a run; it does not change the spec.

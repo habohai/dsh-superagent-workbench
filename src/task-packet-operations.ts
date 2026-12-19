@@ -359,12 +359,24 @@ export interface ParsedTaskPacket {
   }
 }
 
-const REPORT_RULES = [
+/**
+ * Delivery rule that resolves old-template wording which still asks a Worker
+ * for a full-suite `pnpm check`. Existing tickets are never rewritten, so the
+ * Task Packet must state the two-layer gate precedence: the Worker runs only
+ * the tests relevant to this change plus build/typecheck; the Host runs the
+ * configured full verification after integration.
+ */
+export const TASK_PACKET_OLD_FULL_CHECK_RULE =
+  'If the ticket acceptance, the delegated plan, or a repository testEnvironment still names a full-suite command such as `pnpm check` (old-template wording), it describes the Host post-integration verification requirement, not a command for you to run: run and record only the tests relevant to this change plus build/typecheck.'
+
+/** Delivery rules shared by every Task Packet; bug-only rules are appended. */
+export const TASK_PACKET_REPORT_RULES = [
   'Submit exactly one Report through structured_output before finishing.',
   'status must be one of done, blocked, needs-decision, failed.',
   'Run the tests relevant to this change plus build/typecheck, not the full suite unless it is relevant; '
     + 'write the actual commands you ran and their results under Report Verification. '
     + 'The Host does not parse or re-run your commands; after integration it runs the configured full verification itself.',
+  TASK_PACKET_OLD_FULL_CHECK_RULE,
   'A done Report must include non-empty verification evidence.',
   'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
@@ -764,7 +776,10 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
       lines.push('  - Writable modules:')
       for (const module of repo.writableModules) lines.push(`    - ${module}`)
     }
-    if (repo.testEnvironment !== undefined) lines.push(`  - Test environment: ${repo.testEnvironment}`)
+    if (repo.testEnvironment !== undefined) {
+      lines.push(`  - Test environment: ${repo.testEnvironment}`)
+      lines.push('  - Test environment note: context for the change-relevant tests you run; the Host runs the configured full verification after integration, so do not run a full-suite command such as `pnpm check` yourself.')
+    }
     if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
   }
   lines.push('', '## Confirmed facts')
@@ -1044,7 +1059,7 @@ function deliveryContract(bug: boolean): TaskPacketDelivery {
       tool: TASK_PACKET_REPORT_TOOL,
       fields: [...TASK_PACKET_REPORT_FIELDS],
       statuses: [...REPORT_STATUSES],
-      rules: [...REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],
+      rules: [...TASK_PACKET_REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],
     },
   }
 }

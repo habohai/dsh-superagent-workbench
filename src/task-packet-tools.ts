@@ -38,11 +38,11 @@ function resourceInputSchema(ctx: Context) {
     },
     testEnvironment: {
       type: 'string',
-      description: localizeHostText(ctx, 'Test environment or command for this repository.', "该仓库的测试环境或命令。"),
+      description: localizeHostText(ctx, 'Test environment for this repository: runtime, toolchain, or a command for the change-relevant tests only. Do not put a full-suite verification command such as `pnpm check` here; the Host runs the configured full verification after integration.', "该仓库的测试环境：运行时、工具链，或只跑本次改动相关测试的命令。不要把 `pnpm check` 之类的全量验证命令放在这里；集成后由 Host 运行配置的全量验证。"),
     },
     testEvidence: {
       type: 'string',
-      description: localizeHostText(ctx, 'Existing evidence or baseline verification for this repository.', "该仓库已有的证据或基线验证。"),
+      description: localizeHostText(ctx, 'Existing evidence or baseline result for the change-relevant tests of this repository (not a full-suite verification command).', "该仓库与本次改动相关测试已有的证据或基线结果（不是全量验证命令）。"),
     },
   },
 } as const

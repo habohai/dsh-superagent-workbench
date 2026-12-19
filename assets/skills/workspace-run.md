@@ -107,6 +107,18 @@ same one-shot human authorization.
    ticket: no Worker is dispatched again. Report the failure and preserved
    scene to the human instead of rolling anything back.
 
+   Tickets written from the old template may still carry acceptance wording
+   that demands the full suite (`pnpm check 通过`) and a repository
+   `testEnvironment` such as `mise exec -- pnpm check`. Do not edit the ticket
+   and do not pass that wording on as a full-suite Worker command: in the plan
+   acceptance render the item in the two-layer form (the Worker runs the
+   change-relevant tests plus build/typecheck; the full check is what the Host
+   post-integration verification gate runs from `verify` Config), and set
+   `testEnvironment` to the environment or command for those change-relevant
+   tests only. Never put the full-suite command in `testEnvironment`. A ticket
+   newly written from the ticket template already states the two-layer form
+   and never asks for a full `pnpm check` (see `workspace-to-tickets`).
+
    The run needs two subagent levels: the orchestrator is a child Session at
    delegation depth 1 and it dispatches Workers at depth 2. The Host profile's
    `subagent.maxDepth` must therefore be at least 2 (DSH defaults to 1). The

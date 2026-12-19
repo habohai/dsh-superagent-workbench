@@ -108,7 +108,7 @@ verify:
       timeoutMs: 600000
 ```
 
-未配置的槽位不运行；显式配置但 `command` 为空或 `timeoutMs` 非正数会在验证时报可读错误。`verify` 不从 Task Packet 的自由文本 `testEnvironment` 推断。
+未配置的槽位不运行；显式配置但 `command` 为空或 `timeoutMs` 非正数会在验证时报可读错误。`verify` 不从 Task Packet 的自由文本 `testEnvironment` 推断。`testEnvironment` 只描述相关测试的环境或命令，不是全量验证命令；旧票面或 plan 里仍写 `pnpm check` 通过时，Task Packet 的 Delivery contract 明确那属于集成后 Host 闸门的要求，Worker 只跑相关测试 + build/typecheck。
 
 ## 已知限制
 

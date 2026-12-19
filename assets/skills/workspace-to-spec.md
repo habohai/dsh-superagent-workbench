@@ -42,6 +42,11 @@ You are the main Session bound to one Workspace. Workers never run this skill.
      conversation, Workspace documents, or grill decisions, write `待补` (or
      record the open point under `## 未决问题`) instead of inventing a decision.
      A recommendation that has not been confirmed is not a decision.
+   - In `Testing Decisions`, state the two-layer verification: a Worker runs
+     the tests relevant to a change plus build/typecheck, and the Host runs
+     the configured full verification after integration. Do not write only
+     `pnpm check` 通过, and never make a full `pnpm check` a Worker acceptance
+     item.
    - Do not ask additional requirement questions, do not run the grill again,
      and do not use `ask_user_question` for anything except feature selection.
      Do not write an interview or a `grill.md`; the Q&A stays in conversation.
