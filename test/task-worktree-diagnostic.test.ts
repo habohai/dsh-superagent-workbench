@@ -39,7 +39,7 @@ test('the requirement worktree message names the repo, the paths, and the common
   assert.match(message, /notes\.txt/)
   assert.match(message, /uncommitted modifications/i)
   assert.match(message, /untracked files/i)
-  assert.match(message, /planning Session/i)
+  assert.match(message, /Domain Lead/i)
   assert.match(message, /stashed, committed, reset, or overwritten/i)
 })
 

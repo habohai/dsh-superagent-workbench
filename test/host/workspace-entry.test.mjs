@@ -222,7 +222,7 @@ test('create refuses an existing non-empty directory without touching it', async
   )
 })
 
-test('a Worker Session can never create a workspace as its planning Session', async () => {
+test('a Worker Session can never create a workspace as its Domain Lead', async () => {
   const base = await freshDir('entry-create-worker')
   const workspace = join(base, 'feat-worker-created')
   const worker = await newAgent('entry-worker-create', base, { origin: 'subagent' })
@@ -237,7 +237,7 @@ test('a Worker Session can never create a workspace as its planning Session', as
   )
 })
 
-test('enter binds an unowned existing Workspace, requires human takeover, keeps one planning Session, and allows one Session to own several Workspaces', async () => {
+test('enter binds an unowned existing Workspace, requires human takeover, keeps one Domain Lead, and allows one Session to own several Workspaces', async () => {
   const base = await freshDir('entry-enter')
   const one = join(base, 'feat-enter-one')
   await createWorkbenchWorkspace(one, { title: 'Enter One' })

@@ -4,7 +4,7 @@
  *
  * The controller is a normal (never subagent-origin) Session whose one durable
  * identity lives in plugin data (`portfolio-controller.json`). It is never a
- * Workspace planning Session and never resolves a Workspace from its working
+ * Workspace Domain Lead and never resolves a Workspace from its working
  * directory: every cross-Workspace read or delegate names the Workspace root
  * explicitly. It may read need_you / run status across Workspaces and delegate
  * any (workspace, feature) to a fresh Run Orchestrator under its own grant,
@@ -130,7 +130,7 @@ export function portfolioControllerPrompt(): string {
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
     '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
-    '- action "requestRepair": leave one structured repair request for a Workspace planning Session instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace planning Session may settle accepted / rejected / stale.',
+    '- action "requestRepair": leave one structured repair request for a Workspace Domain Lead instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace Domain Lead may settle accepted / rejected / stale.',
     '- action "batch_authorize": after the human explicitly invokes `/workspace-dispatch` in this Session, authorize the (workspace, feature) pairs they chose (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
@@ -144,7 +144,7 @@ export function portfolioControllerPrompt(): string {
     '',
     'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
     '',
-    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace planning Session, and over-privileged calls are refused by the Host.',
+    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace Domain Lead, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
     '',
     'Run Orchestrators report through their final answer; the Host parses the report and delivers it to you as a Host message that wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
@@ -182,7 +182,7 @@ export function portfolioControllerToolDenial(
       reason: `Tool ${JSON.stringify(toolName)} is not in the Portfolio Controller whitelist `
         + '(superagent_portfolio and read-only tools). The Portfolio Controller schedules only: creating tickets, '
         + 'changing acceptance criteria, writing Context authority and changing permission boundaries belong to '
-        + 'each Workspace planning Session.',
+        + 'each Workspace Domain Lead.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED' },
     }
   }
@@ -772,9 +772,9 @@ export interface PortfolioControllerOperations {
   }): Promise<PortfolioControllerDispatchOptionsResult>
   /**
    * Hand one ready requirement to the Portfolio Controller after the human
-   * pressed "Run this requirement" in the planning Session panel. The Host
+   * pressed "Run this requirement" in the Domain Lead panel. The Host
    * relays a `/workspace-dispatch` user message to the controller Session; the
-   * planning Session itself issues no run grant.
+   * Domain Lead itself issues no run grant.
    */
   runRequirement(input: {
     agent: Agent
@@ -991,7 +991,7 @@ function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspace
 /**
  * Project one open major repair request into the existing need_you shape. The
  * row is derived, never a ticket: it carries `needs-approval` so no scheduler
- * or planning Session can mistake it for executable work.
+ * or Domain Lead can mistake it for executable work.
  */
 function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNeedYouRow {
   return {
@@ -1041,7 +1041,7 @@ export function createPortfolioControllerOperations(
   let priming: Promise<boolean> | undefined
 
   /**
-   * The Workspace bound to this planning Session, from the plugin's stored
+   * The Workspace bound to this Domain Lead, from the plugin's stored
    * planningSessionId (never from a cwd guess). Undefined for every other
    * Session, including the unbound Portfolio Controller.
    */
@@ -1776,7 +1776,7 @@ export function createPortfolioControllerOperations(
       if (bound === undefined) {
         throw new WorkspaceOperationError(
           'not-main-session',
-          'not-main-session: Only the planning Session bound to a Workspace can run one of its requirements from the panel.',
+          'not-main-session: Only the Domain Lead bound to a Workspace can run one of its requirements from the panel.',
         )
       }
       const requested = typeof input.feature === 'string' ? input.feature : ''
@@ -1829,10 +1829,10 @@ export function createPortfolioControllerOperations(
           feature,
         })}`,
         '',
-        'The human clicked "Run this requirement" in the planning Session panel for this one requirement. '
+        'The human clicked "Run this requirement" in the Domain Lead panel for this one requirement. '
           + 'The Host relayed the click as their human /workspace-dispatch instruction. '
           + 'Authorize exactly this (workspace, feature) and continue with the normal /workspace-dispatch batch flow; '
-          + 'the planning Session itself issued no grant.',
+          + 'the Domain Lead itself issued no grant.',
       ].join('\n')
       try {
         await ctx.sessionController.prompt({
@@ -1854,7 +1854,7 @@ export function createPortfolioControllerOperations(
         feature,
         controllerSessionId: controller.sessionId,
         message: `Handed requirement ${JSON.stringify(feature)} of Workspace ${JSON.stringify(bound.title)} to the Portfolio Controller Session ${controller.sessionId}. `
-          + 'The planning Session issued no run grant; the controller authorizes and opens the requirement from its own Session.',
+          + 'The Domain Lead issued no run grant; the controller authorizes and opens the requirement from its own Session.',
       }
     },
 
@@ -1988,7 +1988,7 @@ export function createPortfolioControllerOperations(
       const lines = [
         `${action} repair request ${outcome.request.id} for ${workspaceRoot} ${feature} ${task} `
           + `(${outcome.request.kind}, ${outcome.request.risk}, ${outcome.request.status}).`,
-        'It is a suggestion for the owning Workspace planning Session, never an execution instruction.',
+        'It is a suggestion for the owning Workspace Domain Lead, never an execution instruction.',
       ]
       if (approvalRequired) {
         lines.push(

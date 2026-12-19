@@ -12,7 +12,7 @@ record the confirmed decisions. The human starts it by explicitly invoking
 `/workspace-grill-with-docs`; the model never starts it on its own. It is not a
 gate, so it never blocks `/workspace-dispatch`.
 
-You are the planning Session bound to one Workspace. Workers never run this skill.
+You are the Domain Lead bound to one Workspace. Workers never run this skill.
 
 ## Ask with DSH question cards
 

@@ -1,10 +1,10 @@
 /**
- * Task ticket operations for the bound planning Session.
+ * Task ticket operations for the bound Domain Lead.
  *
  * Reads `.scratch/<feature>/issues/*.md`, derives the execution/readiness
  * view, and mutates only the plugin-owned execution fields and the
  * `## Executions` section. Ticket access is serialized per Workspace and
- * written atomically; the Workspace planning-Session binding is always resolved
+ * written atomically; the Workspace Domain Lead binding is always resolved
  * through T02's Workspace operations, never reimplemented here.
  */
 
@@ -158,7 +158,7 @@ export interface TaskQueryInput {
   /**
    * Explicit Workspace root for a Portfolio Controller call: the controller is
    * never bound to a Workspace and never resolves a root from its cwd. A bound
-   * planning Session omits it and keeps the cwd binding.
+   * Domain Lead omits it and keeps the cwd binding.
    */
   workspace?: string
 }
@@ -362,7 +362,7 @@ export interface TaskBugReportResult extends TaskMutationResult {
  *
  * The signal fires after the ticket file was written and re-read, so the wake-up
  * never summarises a state the write did not actually persist. A signal is only
- * a hint that something may need a person or the planning Session; the wake-up
+ * a hint that something may need a person or the Domain Lead; the wake-up
  * re-scans the computed `need_you` inventory before deciding to deliver.
  */
 export interface TaskPlanningSignal {
@@ -384,7 +384,7 @@ export interface TaskOperations {
    * Read-only and explicit: it reads tickets only and never writes. This is
    * the ticket read of the cross-Workspace feature-state projection (the
    * human run-authority options list spans every known Workspace); every
-   * model-facing Task operation keeps resolving the bound planning Session
+   * model-facing Task operation keeps resolving the bound Domain Lead
    * through `list` / `readiness` / `read`.
    */
   listForProjection(input: TaskProjectionListInput): Promise<TaskListResult>
@@ -1092,8 +1092,8 @@ async function writeAtomic(path: string, content: string): Promise<void> {
  * @param ctx - real Host context.
  * @param workspaceOperations - T02's shared Workspace operations and binding store.
  * @param planningSignal - optional signal fired after a write moved a ticket to
- *   a person state; the Host wires this to the planning-session wake-up.
- * @returns serialized Task operations for the bound planning Session.
+ *   a person state; the Host wires this to the Domain Lead wake-up.
+ * @returns serialized Task operations for the bound Domain Lead.
  */
 export function createTaskOperations(
   ctx: Context,
@@ -1137,7 +1137,7 @@ export function createTaskOperations(
 
   /**
    * Tell the Host's planning wake-up that a write moved a ticket into a state a
-   * person or the planning Session must look at. A failing signal must never
+   * person or the Domain Lead must look at. A failing signal must never
    * turn a successful ticket write into a failed operation.
    */
   function signalPersonState(
@@ -1384,7 +1384,7 @@ export function createTaskOperations(
         }
         // Judge the new state after the write and re-read, never from the
         // requested input: only a real transition into a person state wakes
-        // the Workspace planning Session.
+        // the Workspace Domain Lead.
         const nextExecution = updated.parsed.execution ?? 'pending'
         if (changed
           && nextExecution !== current

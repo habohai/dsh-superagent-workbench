@@ -246,7 +246,7 @@ export interface FeatureSessionsInput {
 export interface WorkspaceSessionsInput {
   /** Controller Session id from `portfolio-controller.json`, when recorded. */
   controllerSessionId?: string
-  /** Planning Session id from the Workspace record's `planningSessionId`, when recorded. */
+  /** Domain Lead id from the Workspace record's `planningSessionId`, when recorded. */
   planningSessionId?: string
   features: readonly FeatureSessionsInput[]
   /**
@@ -274,7 +274,7 @@ function sessionView(
  * - controller: from `portfolio-controller.json` (idle / busy / cold / unrecorded)
  * - planning: from the Workspace record's `planningSessionId`
  * - orchestrators: one per feature whose run record names `owner` (or, for a
- *   legacy record, the planning Session), ordered by feature name
+ *   legacy record, the Domain Lead), ordered by feature name
  * - workers: the live Worker of every ticket whose execution is `running`,
  *   ordered by feature name then ticket id
  * @param input - Session ids and the live-status lookup.
@@ -335,7 +335,7 @@ export interface FeatureStateQuery {
   /**
    * Read the explicit `workspace` root as a cross-Workspace read-only
    * projection through `TaskOperations.listForProjection`, without requiring
-   * the calling Session's bound planning-Session admission.
+   * the calling Session's bound Domain Lead admission.
    *
    * Only the human run-authority `options` list, which spans every known
    * Workspace, sets this. Omitted or false keeps the bound Workspace path
@@ -475,7 +475,7 @@ export function createFeatureStateOperations(
       if (crossWorkspace) {
         // The cross-Workspace read-only projection path: an explicit Workspace
         // root with no binding admission. This is the same ticket read
-        // `TaskOperations.list` performs for a bound planning Session, so the
+        // `TaskOperations.list` performs for a bound Domain Lead, so the
         // derived projection cannot diverge; it never writes.
         if (deps.tasks.listForProjection === undefined) {
           throw new TaskOperationError(

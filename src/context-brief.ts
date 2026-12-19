@@ -1,5 +1,5 @@
 /**
- * The bounded context brief for a bound Workspace planning Session.
+ * The bounded context brief for a bound Workspace Domain Lead.
  *
  * A brief has four fixed parts: Workspace identity/path, repositories and
  * their current branches, key documents plus a complete index pointer, and at

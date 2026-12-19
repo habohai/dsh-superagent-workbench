@@ -157,7 +157,7 @@ function describeEvidenceProblem(error: unknown): string {
  * Create the Host-bound recovery operations.
  * @param ctx - real Host context providing the official session query service.
  * @param deps - shared Workspace, Task, Git, and T14 run-state dependencies.
- * @returns recovery operations for the bound planning Session.
+ * @returns recovery operations for the bound Domain Lead.
  */
 export function createRunRecoveryOperations(
   ctx: Context,
@@ -422,7 +422,7 @@ export function createRunRecoveryOperations(
     }
     if (nextState === 'review') {
       followUp.push(
-        `Task ${task.id} is in review with a recovered valid done Report; the planning Session/human must review and integrate it explicitly (a new /workspace-dispatch authorization from the Portfolio Controller). Recovery did not merge, mark the Task done, or clean up; the task worktrees and branch ${preservedBranch} at ${preservedTaskRoot} are preserved.`,
+        `Task ${task.id} is in review with a recovered valid done Report; the Domain Lead/human must review and integrate it explicitly (a new /workspace-dispatch authorization from the Portfolio Controller). Recovery did not merge, mark the Task done, or clean up; the task worktrees and branch ${preservedBranch} at ${preservedTaskRoot} are preserved.`,
       )
     } else {
       followUp.push(

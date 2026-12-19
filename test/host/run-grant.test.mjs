@@ -200,7 +200,7 @@ test('a human invocation issues one durable grant and the run terminal state rev
   assert.match(reused.text, /revoked|terminal/i)
 
   const reissue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(reissue.isError, true, 'a planning Session never issues a run grant')
+  assert.equal(reissue.isError, true, 'a Domain Lead never issues a run grant')
   assert.equal(errorCode(reissue), 'controller-authorization-required')
   assert.match(reissue.text, /Portfolio Controller/i)
 })
@@ -269,7 +269,7 @@ test('an unstarted grant expires after 24 hours and requires a new human invocat
   assert.equal((await grantStore.read()).grants[issued.grantId]?.status, 'expired')
 
   const reissue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(reissue.isError, true, 'a planning Session never issues a run grant')
+  assert.equal(reissue.isError, true, 'a Domain Lead never issues a run grant')
   assert.equal(errorCode(reissue), 'controller-authorization-required')
 
   await followupUser(agent)

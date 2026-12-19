@@ -3,7 +3,7 @@
  *
  * The preview is read-only and returns the fetched issue plus a content-bound
  * approval token. The apply writes nothing unless the human confirmed the
- * planning Session's verdict and the token still matches the issue content: a
+ * Domain Lead's verdict and the token still matches the issue content: a
  * `yes` verdict creates one local bug ticket with `Kind: bug` and an
  * `External` reference, a `no` verdict records a local wontfix decision, and
  * `needs-more-info` writes nothing.

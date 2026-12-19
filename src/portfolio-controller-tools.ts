@@ -343,24 +343,24 @@ const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
   + 'Action "repair_requests" reads the repair-request ledger (read-only) across Workspaces, optionally filtered '
   + 'by an explicit workspace root and requestStatus (open / accepted / rejected / stale); it returns the records '
   + 'so the controller can see a settled request without reading the file, and it never writes or settles anything. '
-  + 'Action "requestRepair" leaves one structured repair request for the owning Workspace planning Session: '
+  + 'Action "requestRepair" leaves one structured repair request for the owning Workspace Domain Lead: '
   + 'workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), '
   + 'risk (routine or major), phenomenon, evidence and suggestion. It dedupes on (workspace, feature, task, kind) '
   + 'and refreshes the existing open request instead of adding a row. A routine request only records open; a major '
   + 'request also produces a need_you row marked as needing approval and never enters any execution queue until a '
   + 'human explicitly approves it. The controller may create open only; accepted / rejected / stale belong to the '
-  + 'owning Workspace planning Session. It writes repair-requests.json and never edits a ticket, file or code.'
+  + 'owning Workspace Domain Lead. It writes repair-requests.json and never edits a ticket, file or code.'
 
 /** Chinese tail documenting the repair-request action. */
 const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
   + 'action "repair_requests" 只读读取跨 Workspace 的修复请求台账，可用显式 workspace 根路径与 requestStatus'
   + '（open / accepted / rejected / stale）过滤；它返回记录，让总控不必读文件也能看到已结算的请求，绝不写或结算任何东西。'
-  + 'action "requestRepair" 为所属 Workspace 的规划会话留下一条结构化修复请求：'
+  + 'action "requestRepair" 为所属 Workspace 的领域主责留下一条结构化修复请求：'
   + 'workspace、feature、task、kind（ticket / spec / docs / conflict / config / authorization / refactor / branch）、'
   + 'risk（routine 或 major）、phenomenon、evidence 与 suggestion。它按 (workspace, feature, task, kind) 去重，'
   + '同键再来会刷新现有 open 请求而不是新增条目。routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，'
   + '且在人类明确批准前绝不进入任何执行队列。总控只能创建 open；accepted / rejected / stale 只能由所属 Workspace '
-  + '的规划会话写。它写 repair-requests.json，绝不改票、改文件或改代码。'
+  + '的领域主责写。它写 repair-requests.json，绝不改票、改文件或改代码。'
 
 /** English description of the Portfolio Controller scheduling tool (base text). */
 const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
@@ -376,12 +376,12 @@ const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persi
       + 'Action "batch_revoke" is called after a human /workspace-dispatch revoke and revokes only still-pending items; started runs continue. '
       + 'Action "batch_advance" is called after an orchestration report says a feature passed its overall review: it records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Open the next item with batch_open and its Task Packet plan; a repeated advance never opens an item twice. '
       + 'Action "delegate" schedules one (workspace, feature): the controller may start it when the active run authority covers it or an authorized batch names it (the union of both sources; a pair outside both is refused with a readable reason). The Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
-      + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace planning Session and over-privileged calls are refused. '
+      + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace Domain Lead and over-privileged calls are refused. '
       + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
-      + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary planning Sessions are refused.'
+      + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary Domain Leads are refused.'
 
 /** Chinese text for the Portfolio Controller scheduling tool description. */
-export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的规划会话，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且有 ready 的票。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通规划会话都会被拒绝。"
+export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的领域主责，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且有 ready 的票。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通领域主责都会被拒绝。"
 
 /**
  * Register the Portfolio Controller scheduling tool.
@@ -470,15 +470,15 @@ export function registerPortfolioControllerTools(
       evidence: {
         type: 'string',
         description: localizeHostText(ctx,
-          'Evidence the Workspace planning Session can check: paths, logs, ticket entries or commands.',
-          '所属 Workspace 规划会话可核查的证据：路径、日志、票内记录或命令。',
+          'Evidence the Workspace Domain Lead can check: paths, logs, ticket entries or commands.',
+          '所属 Workspace 领域主责可核查的证据：路径、日志、票内记录或命令。',
         ),
       },
       suggestion: {
         type: 'string',
         description: localizeHostText(ctx,
-          'Suggested repair action. It is a suggestion; the Workspace planning Session decides whether to follow it.',
-          '建议的修复动作。它只是建议；是否采纳由所属 Workspace 的规划会话决定。',
+          'Suggested repair action. It is a suggestion; the Workspace Domain Lead decides whether to follow it.',
+          '建议的修复动作。它只是建议；是否采纳由所属 Workspace 的领域主责决定。',
         ),
       },
       plan: {
@@ -641,7 +641,7 @@ export function registerPortfolioControllerTools(
           signal: exec.signal,
         })
         // The ledger was written above. Tell the Host to wake the owning
-        // planning Session with the summarised inventory; a signal failure
+        // Domain Lead with the summarised inventory; a signal failure
         // must never turn a recorded request into a failed tool call.
         if (planningWakeup !== undefined) {
           try {

@@ -12,7 +12,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const CONTEXT_TOOL_NAME = 'superagent_context'
 
 /** Chinese text for the `superagent_context` tool description. */
-export const CONTEXT_TOOL_DESCRIPTION_ZH = "向已绑定 Workspace 的上下文台账（docs/notes/context.md）追加持久的上下文记录。只有已绑定的规划会话可以写入。使用 supersedes 可在同一次写入中原子地将较早记录标记为已取代；历史记录永不删除。Agent 推断的记录不能被确认，也不能取代已确认的记录。"
+export const CONTEXT_TOOL_DESCRIPTION_ZH = "向已绑定 Workspace 的上下文台账（docs/notes/context.md）追加持久的上下文记录。只有已绑定的领域主责可以写入。使用 supersedes 可在同一次写入中原子地将较早记录标记为已取代；历史记录永不删除。Agent 推断的记录不能被确认，也不能取代已确认的记录。"
 
 function scopeSchema(ctx: Context) {
   return {
@@ -54,7 +54,7 @@ const CONTEXT_RESULT_SCHEMA = {
 export function registerContextTools(ctx: Context, operations: ContextOperations): void {
   registerHostTool(ctx, defineTool({
     name: CONTEXT_TOOL_NAME,
-    description: localizeHostText(ctx, 'Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Only the bound planning Session may write. Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed and cannot supersede a confirmed record.', CONTEXT_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Append a durable context record to the bound Workspace ledger (docs/notes/context.md). Only the bound Domain Lead may write. Use supersedes to atomically mark older records superseded; history is never deleted. Agent-inferred records cannot be confirmed and cannot supersede a confirmed record.', CONTEXT_TOOL_DESCRIPTION_ZH),
     isConcurrencySafe: () => true,
     parameters: {
       id: {
@@ -150,7 +150,7 @@ export function registerContextTools(ctx: Context, operations: ContextOperations
 
   guardToolFromWorkers(ctx, {
     toolName: CONTEXT_TOOL_NAME,
-    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_context; only the bound planning Session can write context records.',
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_context; only the bound Domain Lead can write context records.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_CONTEXT_FORBIDDEN' },
   })
 }

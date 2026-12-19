@@ -448,7 +448,7 @@ export function createIntegrationQueue(
    * A delegated-orchestrator run returns to its Session: the Host sends
    * that Session a wake message when a request finishes, and it calls
    * `superagent_run` start again under the same grant. A run owned by
-   * the planning Session (the legacy direct path) waits here for the queue
+   * the Domain Lead (the legacy direct path) waits here for the queue
    * result inside the same call so no other Session has to be woken; the
    * persisted suspended state is the same.
    */
@@ -480,7 +480,7 @@ export function createIntegrationQueue(
     // A stopping run does not return to its Session: it waits for the
     // integration it already started, then finalizes as stopped.
     if (run.stop === undefined && orchestratorOwned) return 'suspended'
-    // Legacy direct planning-Session start: wait for one in-process terminal
+    // Legacy direct Domain Lead start: wait for one in-process terminal
     // notification, then resume the same loop with the same grant.
     await Promise.race(pendingOps.map(op => integration.waitQueueRequest(
       op.requestId,

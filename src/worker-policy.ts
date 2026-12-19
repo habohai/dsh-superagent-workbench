@@ -240,7 +240,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     let policy = reviewer ?? pendingRoots.get(agentId)
     if (controller) {
       // The one Portfolio Controller is a normal Session, never a Worker or a
-      // Workspace planning Session. Its whitelist is its cross-Workspace scheduling/read tool plus
+      // Workspace Domain Lead. Its whitelist is its cross-Workspace scheduling/read tool plus
       // read-only tools; it has no definition authority, so every ticket,
       // acceptance, Context and permission tool is hidden and guarded.
       policy = {

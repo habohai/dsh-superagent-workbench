@@ -224,7 +224,7 @@ test('the same (workspace, feature, task, kind) refreshes the existing open requ
   assert.equal(downgraded.request.risk, 'major', 'a routine repeat never downgrades a major request')
 })
 
-test('only the owning planning Session may settle, and only forward from open', () => {
+test('only the owning Domain Lead may settle, and only forward from open', () => {
   const state = emptyState()
   const created = requestRepair(state, {
     workspace: '/ws/one',
@@ -248,9 +248,9 @@ test('only the owning planning Session may settle, and only forward from open', 
       workspaceMainSessionId: 'controller-session',
       now: NOW,
     }),
-    /Only the owning Workspace planning Session may settle/u,
+    /Only the owning Workspace Domain Lead may settle/u,
   )
-  // A planning Session that is not the Workspace's recorded planning Session cannot settle.
+  // A Domain Lead that is not the Workspace's recorded Domain Lead cannot settle.
   assert.throws(
     () => settleRepairRequest(state, {
       id: created.id,
@@ -261,7 +261,7 @@ test('only the owning planning Session may settle, and only forward from open', 
     }),
     /not other-planning/u,
   )
-  // A Workspace with no recorded planning Session has no planning Session to settle.
+  // A Workspace with no recorded Domain Lead has no Domain Lead to settle.
   assert.throws(
     () => settleRepairRequest(state, {
       id: created.id,

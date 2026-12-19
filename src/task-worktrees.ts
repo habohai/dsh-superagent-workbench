@@ -422,7 +422,7 @@ export function describeDirtyWorktreeChanges(
  * Build the pre-worktree cleanliness failure message. It names the concrete
  * dirty paths of every unclean requirement worktree, distinguishes uncommitted
  * modifications from untracked files, and hints at the common cause of a
- * planning Session editing repository files directly.
+ * Domain Lead editing repository files directly.
  * @param dirty - every unclean repository with its porcelain lines.
  * @returns the complete error message.
  */
@@ -435,7 +435,7 @@ export function describeDirtyRequirementWorktrees(
   )).join('; ')
   return `Requirement worktree(s) are not clean: ${facts}. `
     + 'Refusing to create task worktrees; nothing was stashed, committed, reset, or overwritten. '
-    + 'A common cause is the planning Session editing tracked repository files directly; '
+    + 'A common cause is the Domain Lead editing tracked repository files directly; '
     + 'commit or clean these paths and retry the run.'
 }
 

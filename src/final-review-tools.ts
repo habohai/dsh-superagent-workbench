@@ -1,5 +1,5 @@
 /**
- * Model-facing overall code review and closeout tool. The bound planning Session
+ * Model-facing overall code review and closeout tool. The bound Domain Lead
  * and the feature's run orchestrator may use it; Workers, auxiliary reviewers,
  * and other Sessions are rejected. An orchestrator may only use status,
  * record (without findingTasks) and auxiliary: findingTasks and close_issues
@@ -18,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const FINAL_REVIEW_TOOL_NAME = 'superagent_review'
 
 /** Chinese text for the `superagent_review` tool description. */
-export const FINAL_REVIEW_TOOL_DESCRIPTION_ZH = "在每个 Task 完成并集成后，检查、执行并记录该 Superagent feature 的唯一一次总体代码评审，并且仅在人类显式授权后才关闭外部 issue。使用 action status 获取全部完成门禁、评审状态以及人类可读的收尾摘要（已完成的 Task、未决事项、带 Regression of 目标的未修复 bug 票、挂在本地已修复 bug 票上的可关闭外部 issue、保留的 worktree/分支、后续动作）。使用 action record 记录规划会话或该 feature 的 run 编排者自己执行的评审，verdict 为 pass 或 findings 并提供 findings 文本；findings 可通过 findingTasks 创建新的 Task 票（仅规划会话可用），且绝不伪造 pass。使用 action auxiliary 派发官方的只读辅助评审者：它没有 Task 票，不是正式 Worker，仅限使用只读工具加 structured_output，且不能写入票或 Context 记录。仅规划会话可在人类显式勾选 issue 或同意可关闭批次后使用 action close_issues：它关闭所选的外部 Gitee/GitHub/GitLab issue，把关闭结果或失败原因回写到本地票，并且绝不重复关闭。没有该显式授权时不会改动任何外部状态。每个已完成的 Task 集合最多记录一次评审；新增 Task 会重新打开评审，并绝不允许将该 feature 报告为全部完成。已绑定的规划会话与该 feature 的 run 编排者可以调用本工具；编排者只能使用 action status、不带 findingTasks 的 record 以及 auxiliary，findingTasks 与 close_issues 会被拒绝。它绝不编辑实现、打开 PR、推送、合并主干分支或创建 Review Task。"
+export const FINAL_REVIEW_TOOL_DESCRIPTION_ZH = "在每个 Task 完成并集成后，检查、执行并记录该 Superagent feature 的唯一一次总体代码评审，并且仅在人类显式授权后才关闭外部 issue。使用 action status 获取全部完成门禁、评审状态以及人类可读的收尾摘要（已完成的 Task、未决事项、带 Regression of 目标的未修复 bug 票、挂在本地已修复 bug 票上的可关闭外部 issue、保留的 worktree/分支、后续动作）。使用 action record 记录领域主责或该 feature 的 run 编排者自己执行的评审，verdict 为 pass 或 findings 并提供 findings 文本；findings 可通过 findingTasks 创建新的 Task 票（仅领域主责可用），且绝不伪造 pass。使用 action auxiliary 派发官方的只读辅助评审者：它没有 Task 票，不是正式 Worker，仅限使用只读工具加 structured_output，且不能写入票或 Context 记录。仅领域主责可在人类显式勾选 issue 或同意可关闭批次后使用 action close_issues：它关闭所选的外部 Gitee/GitHub/GitLab issue，把关闭结果或失败原因回写到本地票，并且绝不重复关闭。没有该显式授权时不会改动任何外部状态。每个已完成的 Task 集合最多记录一次评审；新增 Task 会重新打开评审，并绝不允许将该 feature 报告为全部完成。已绑定的领域主责与该 feature 的 run 编排者可以调用本工具；编排者只能使用 action status、不带 findingTasks 的 record 以及 auxiliary，findingTasks 与 close_issues 会被拒绝。它绝不编辑实现、打开 PR、推送、合并主干分支或创建 Review Task。"
 
 const REVIEW_TASK_SCHEMA = {
   type: 'object',
@@ -171,17 +171,17 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
     name: FINAL_REVIEW_TOOL_NAME,
     description: localizeHostText(ctx, 'Inspect, perform, and record the single overall code review for a Superagent feature after every Task is done and integrated, and close external issues only after explicit human authorization. '
       + 'Use action status for the all-done gate, review state, and the human-readable closeout summary (completed Tasks, unresolved items, unrepaired bug tickets with their Regression of target, external issues attached to locally fixed bug tickets that are closeable, preserved worktrees/branches, next actions). '
-      + 'Use action record to record a review the planning Session or the feature\'s run orchestrator performed itself with verdict pass or findings and findings text; findings can create new Task tickets from findingTasks (planning Session only) and never fake a pass. '
+      + 'Use action record to record a review the Domain Lead or the feature\'s run orchestrator performed itself with verdict pass or findings and findings text; findings can create new Task tickets from findingTasks (Domain Lead only) and never fake a pass. '
       + 'Use action auxiliary to dispatch the official read-only auxiliary reviewer: it has no Task ticket, is not a formal Worker, is restricted to read-only tools plus structured_output, and cannot write tickets or Context records. '
-      + 'Use action close_issues (planning Session only) only after the human explicitly selects issues or approves the closeable batch: it closes those external Gitee/GitHub/GitLab issues, writes the close result or failure reason back onto the local ticket, and never closes an issue twice. Without that explicit authorization nothing external changes. '
+      + 'Use action close_issues (Domain Lead only) only after the human explicitly selects issues or approves the closeable batch: it closes those external Gitee/GitHub/GitLab issues, writes the close result or failure reason back onto the local ticket, and never closes an issue twice. Without that explicit authorization nothing external changes. '
       + 'The review is recorded at most once per completed Task set; a new Task reopens it and never lets the feature be reported all-done. '
-      + 'The bound planning Session and the feature\'s run orchestrator may call this tool. An orchestrator may use only action status, record without findingTasks, and auxiliary; findingTasks and close_issues are refused for an orchestrator. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.', FINAL_REVIEW_TOOL_DESCRIPTION_ZH),
+      + 'The bound Domain Lead and the feature\'s run orchestrator may call this tool. An orchestrator may use only action status, record without findingTasks, and auxiliary; findingTasks and close_issues are refused for an orchestrator. It never edits implementation, opens a PR, pushes, merges a trunk branch, or creates a Review Task.', FINAL_REVIEW_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: ['status', 'record', 'auxiliary', 'close_issues'],
         required: true,
-        description: localizeHostText(ctx, 'Read the gate/closeout, record a review by the planning Session or the run orchestrator, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.', "读取门禁/收尾信息，记录规划会话或 run 编排者的评审，派发只读辅助评审者，或关闭已获显式授权的外部 issue。"),
+        description: localizeHostText(ctx, 'Read the gate/closeout, record a review by the Domain Lead or the run orchestrator, dispatch a read-only auxiliary reviewer, or close explicitly authorized external issues.', "读取门禁/收尾信息，记录领域主责或 run 编排者的评审，派发只读辅助评审者，或关闭已获显式授权的外部 issue。"),
       },
       feature: {
         type: 'string',
@@ -216,7 +216,7 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
             whatToBuild: { type: 'string' },
           },
         },
-        description: localizeHostText(ctx, 'Record: optional new Task ticket drafts that turn findings into follow-up Tasks (planning Session only; refused for an orchestrator).', "Record：可选的新 Task 票草稿，将发现转化为后续 Task（仅规划会话可用；对编排者拒绝）。"),
+        description: localizeHostText(ctx, 'Record: optional new Task ticket drafts that turn findings into follow-up Tasks (Domain Lead only; refused for an orchestrator).', "Record：可选的新 Task 票草稿，将发现转化为后续 Task（仅领域主责可用；对编排者拒绝）。"),
       },
       pr: {
         type: 'string',
@@ -243,7 +243,7 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
-        throw new Error('superagent_review requires a calling Agent (the Workspace planning Session).')
+        throw new Error('superagent_review requires a calling Agent (the Workspace Domain Lead).')
       }
       const agent = exec.agent
       const { action, feature } = args
@@ -302,7 +302,7 @@ export function registerFinalReviewTools(ctx: Context, operations: FinalReviewOp
 
   guardToolFromWorkers(ctx, {
     toolName: FINAL_REVIEW_TOOL_NAME,
-    denialReason: 'Worker and auxiliary Sessions cannot use superagent_review; only the bound planning Session or the feature\'s run orchestrator records the overall code review.',
+    denialReason: 'Worker and auxiliary Sessions cannot use superagent_review; only the bound Domain Lead or the feature\'s run orchestrator records the overall code review.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_REVIEW_FORBIDDEN' },
   })
 }

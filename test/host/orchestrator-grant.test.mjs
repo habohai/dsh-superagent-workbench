@@ -87,7 +87,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   })
   assert.equal(created.isError, true)
   assert.equal(errorCode(created), 'ORCHESTRATOR_DEFINITION_FORBIDDEN')
-  assert.match(created.text, /definition authority|planning Session/i)
+  assert.match(created.text, /definition authority|Domain Lead/i)
   assert.equal((await ticketBefore).length, 1, 'no ticket file was created')
 
   // Confirmed Context authority is never available to the orchestrator.
@@ -102,7 +102,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   })
   assert.equal(context.isError, true)
   assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
-  assert.match(context.text, /orchestrator whitelist|Context authority|planning Session/i)
+  assert.match(context.text, /orchestrator whitelist|Context authority|Domain Lead/i)
 
   // The orchestrator may inspect the overall review state, but it cannot close
   // external issues or turn findings into tickets through the review.
@@ -143,7 +143,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   const issue = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'issue', feature: 'demo' })
   assert.equal(issue.isError, true)
   assert.equal(errorCode(issue), 'ORCHESTRATOR_RUN_ACTION_FORBIDDEN')
-  assert.match(issue.text, /issue|authorize itself|planning Session/i)
+  assert.match(issue.text, /issue|authorize itself|Domain Lead/i)
 
   // A changed acceptance criterion in a delegated packet is refused.
   const changed = await callTool(ctx, orchestratorAgent, WORKER_TOOL, {

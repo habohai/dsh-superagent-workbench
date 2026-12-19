@@ -12,7 +12,7 @@ and earlier grill decisions. The human starts it by explicitly invoking
 `/workspace-to-spec`; the model never starts it on its own. This is the
 plugin's own local workflow, not an external issue-tracker flow.
 
-You are the planning Session bound to one Workspace. Workers never run this skill.
+You are the Domain Lead bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
    human explicitly invoked `/workspace-to-spec` in this Session and this

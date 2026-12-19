@@ -495,12 +495,12 @@ test('revoking the run authority only stops new starts while the running run fin
   await waitForRun(target.workspace, 'revoke-run', 'completed', 'the already-started run to complete')
 })
 
-test('an active run authority authorizes only the controller; the planning Session stays refused', async () => {
+test('an active run authority authorizes only the controller; the Domain Lead stays refused', async () => {
   const target = await createBoundWorkspace('authority-main')
   await seedReadyFeature(target.workspace, 'manual')
   await grantAuthority({ kind: 'all' })
 
-  // The reusable authority belongs to the controller only: the planning Session
+  // The reusable authority belongs to the controller only: the Domain Lead
   // cannot produce a run grant at all any more.
   const refused = await callTool(ctx, target.agent, RUN_TOOL, {
     action: 'delegate',
@@ -514,10 +514,10 @@ test('an active run authority authorizes only the controller; the planning Sessi
     Object.values((await new RunGrantStore().read()).grants)
       .some(grant => grant.workspace === target.workspace && grant.feature === 'manual'),
     false,
-    'the authority never issues a grant for the planning Session',
+    'the authority never issues a grant for the Domain Lead',
   )
 
-  // Even a human /workspace-dispatch invocation in the planning Session
+  // Even a human /workspace-dispatch invocation in the Domain Lead
   // no longer authorizes anything: run authorization converged on the controller.
   target.agent.followup({
     id: 'workspace-dispatch-main',
@@ -543,7 +543,7 @@ test('an active run authority authorizes only the controller; the planning Sessi
     Object.values((await new RunGrantStore().read()).grants)
       .some(grant => grant.workspace === target.workspace && grant.feature === 'manual'),
     false,
-    'an invocation in the planning Session issues no grant either',
+    'an invocation in the Domain Lead issues no grant either',
   )
 })
 

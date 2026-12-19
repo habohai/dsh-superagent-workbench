@@ -4,7 +4,7 @@
  * The Portfolio Controller authorizes one run and delegates it to a fresh
  * child Agent Session (the orchestrator). The
  * orchestrator calls the SAME `superagent_run` Host loop under the grant; the
- * planning Session returns immediately and can keep talking to the human.
+ * Domain Lead returns immediately and can keep talking to the human.
  *
  * A run orchestrator dispatches Workers, integrates their results and owns this
  * feature's overall review — scheduling belongs to the Portfolio Controller.
@@ -218,8 +218,8 @@ const ORCHESTRATOR_RUN_ACTIONS = new Set(['start', 'status', 'stop'])
 /**
  * `superagent_review` actions an orchestrator may call for the feature's
  * overall review. `close_issues` changes external issue state and stays with
- * the planning Session after explicit human authorization; a `record` call that
- * carries `findingTasks` creates tickets and keeps the planning Session's
+ * the Domain Lead after explicit human authorization; a `record` call that
+ * carries `findingTasks` creates tickets and keeps the Domain Lead's
  * definition authority.
  */
 const ORCHESTRATOR_REVIEW_ACTIONS = new Set(['status', 'record', 'auxiliary'])
@@ -235,7 +235,7 @@ export interface OrchestratorScope {
   workspace: string
   feature: string
   grantId: string
-  /** Planning Session that issued the grant after the human invocation. */
+  /** Domain Lead that issued the grant after the human invocation. */
   authorizedBy: string
   name: string
   /** The exact Task Packet plan delegated by the Portfolio Controller. */
@@ -460,7 +460,7 @@ export function orchestratorPrompt(input: {
     'You dispatch Workers, integrate their results and own this feature\'s overall review. Scheduling belongs to the Portfolio Controller.',
     'You may call superagent_run, superagent_task,',
     'superagent_task_packet, superagent_worker, superagent_review and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
-    'those belong to the planning Session.',
+    'those belong to the Domain Lead.',
     '',
     'The Host enforces the overall review; stating this requirement here is not what makes it happen. A run does',
     'not count as complete while the feature has no current pass overall review. When superagent_run start returns',
@@ -472,7 +472,7 @@ export function orchestratorPrompt(input: {
     '"record" (verdict pass, or findings with findings text) or action "auxiliary" for the official read-only auxiliary',
     'reviewer. A pass verdict completes the run; a findings verdict marks the run needs-decision and leaves the',
     'decision to the human, so report it as need-human. You cannot pass findingTasks to record and cannot call',
-    'close_issues; report findings and closeable external issues to the planning Session or the human instead.',
+    'close_issues; report findings and closeable external issues to the Domain Lead or the human instead.',
     '',
     '',
     'When one of these three states is reached, say so in your final answer with this exact marker line',
@@ -569,7 +569,7 @@ export function orchestratorToolDenial(
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
         + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and read-only tools). '
         + 'A run orchestrator has dispatch, integration and review authority only; defining tickets, acceptance, Context '
-        + 'authority and permission boundaries belongs to the planning Session.',
+        + 'authority and permission boundaries belongs to the Domain Lead.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },
     }
   }
@@ -593,7 +593,7 @@ export function orchestratorToolDenial(
     if (!ORCHESTRATOR_TASK_ACTIONS.has(action)) {
       return {
         reason: `Run orchestrator Sessions cannot call superagent_task action ${JSON.stringify(action)}: creating tickets, `
-          + 'importing issues, and pushing issues are definition authority and belong to the planning Session.',
+          + 'importing issues, and pushing issues are definition authority and belong to the Domain Lead.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }
@@ -613,8 +613,8 @@ export function orchestratorToolDenial(
     if (action === 'record' && record.findingTasks !== undefined) {
       return {
         reason: 'Run orchestrator Sessions cannot call superagent_review record with findingTasks: creating Task '
-          + 'tickets is definition authority and belongs to the planning Session. Record the findings text and report '
-          + 'it to the planning Session or the human instead.',
+          + 'tickets is definition authority and belongs to the Domain Lead. Record the findings text and report '
+          + 'it to the Domain Lead or the human instead.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }
@@ -770,7 +770,7 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
 /**
  * Make Workspace operations accept a live orchestrator Session through the
  * grant's Workspace root. The orchestrator itself is a subagent-origin Session
- * and is never bound as a planning Session; every operation it performs (Task
+ * and is never bound as a Domain Lead; every operation it performs (Task
  * reads, Task Packet validation, Worker dispatch, integration, Context
  * appends) resolves its root from the orchestrator scope registered at
  * delegation time — the same root the grant carries.

@@ -1,6 +1,6 @@
 /**
  * Real Host acceptance for planning-repair-channel/02: a Task turning blocked
- * wakes the Workspace planning Session exactly once with a message naming that
+ * wakes the Workspace Domain Lead exactly once with a message naming that
  * ticket.
  *
  * The wake goes through the real `sessionController.prompt` path (the same one
@@ -136,7 +136,7 @@ after(async () => {
   await host?.close()
 })
 
-test('a Task turning blocked wakes the planning Session once with that ticket', async () => {
+test('a Task turning blocked wakes the Domain Lead once with that ticket', async () => {
   const { workspace, agent } = await createBoundWorkspace('wake')
   const feature = 'demo'
   const ticketPath = join(workspace, '.scratch', feature, 'issues', '01-build-widget.md')
@@ -144,7 +144,7 @@ test('a Task turning blocked wakes the planning Session once with that ticket', 
   await writeFile(ticketPath, ticketBody('01', 'Build the widget'), 'utf8')
 
   // The real Workbench state: the Workspace record's planningSessionId is this
-  // Session, so it is the planning Session the Host must wake.
+  // Session, so it is the Domain Lead the Host must wake.
   const state = JSON.parse(
     await readFile(join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json'), 'utf8'),
   )
@@ -169,7 +169,7 @@ test('a Task turning blocked wakes the planning Session once with that ticket', 
   })
   assert.equal(blocked.isError, false, blocked.text)
 
-  await waitFor(() => wakes.length > 0, 'the planning Session wake')
+  await waitFor(() => wakes.length > 0, 'the Domain Lead wake')
   // Give the debounce window and any duplicate delivery a chance to show up.
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
@@ -226,7 +226,7 @@ test('a wake carries the state read when the message is generated, with a compar
     'utf8',
   )
 
-  await waitFor(() => wakes.length > before, 'the planning Session wake')
+  await waitFor(() => wakes.length > before, 'the Domain Lead wake')
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
 
@@ -274,7 +274,7 @@ test('the same wake inventory is not delivered twice after the state returns to 
     state: 'blocked',
   })
   assert.equal(blocked.isError, false, blocked.text)
-  await waitFor(() => wakes.length > before, 'the planning Session wake')
+  await waitFor(() => wakes.length > before, 'the Domain Lead wake')
   await new Promise(resolve => setTimeout(resolve, 700))
   await waitIdle(agent)
   assert.equal(wakes.length - before, 1)

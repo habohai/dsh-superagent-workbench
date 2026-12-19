@@ -255,7 +255,7 @@ test('an empty ledger and an empty pending list still print all three blocks', a
   assert.deepEqual(await snapshotDirectory(workspace), workspaceBefore, 'the empty Workspace stays untouched')
 })
 
-test('the bound planning Session settles a request and reads it back; the controller settle is refused', async () => {
+test('the bound Domain Lead settles a request and reads it back; the controller settle is refused', async () => {
   const { workspace, agent } = await createBoundWorkspace('repair-settle')
   const other = await createBoundWorkspace('repair-settle-other')
   const ledgerFile = await writeRepairLedger({
@@ -263,7 +263,7 @@ test('the bound planning Session settles a request and reads it back; the contro
     'open-other': repairRequest({ id: 'open-other', workspace: other.workspace, task: 'other/01' }),
   })
 
-  // The bound planning Session settles an open request, writing settledAt and
+  // The bound Domain Lead settles an open request, writing settledAt and
   // settledBy from its own identity plus the resolution and evidence reference.
   const settled = await callTool(ctx, agent, REPAIR_TOOL, {
     action: 'settle',

@@ -90,7 +90,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     )
   }
 
-  // One-off rewrite of the old planning-Session field name in the two plugin
+  // One-off rewrite of the old Domain Lead field name in the two plugin
   // data files. Every read below uses only `planningSessionId`; this keeps the
   // existing Workspace bindings valid without adding a compatibility branch.
   try {
@@ -103,7 +103,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       )
     }
   } catch (error) {
-    ctx.logger.warn('superagent: migrating the planning-Session field names failed: %o', error)
+    ctx.logger.warn('superagent: migrating the Domain Lead field names failed: %o', error)
     throw error
   }
 

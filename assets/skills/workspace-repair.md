@@ -43,13 +43,13 @@ ticket, repair request or run state; the only write it may perform is cleaning
 up derived state, such as a stale `orchestrator-failure` row on the `need_you`
 read path. The tool's separate `settle` action is the one ledger write — it
 moves an `open` request to `accepted`, `rejected` or `stale` — and only the
-owning Workspace's planning Session may call it. Printing this report never
+owning Workspace's Domain Lead may call it. Printing this report never
 settles anything:
 
 - Do not create or edit a ticket, an acceptance criterion, a Context record or
   a run grant.
 - Do not move a repair request to `accepted`, `rejected` or `stale`. Settling a
-  request is the planning Session's separate, recorded decision, not part of
+  request is the Domain Lead's separate, recorded decision, not part of
   printing this report.
 - Do not start, stop or retry a run, and do not change any `runs.json`,
   `run-grants.json` or batch record.
@@ -63,5 +63,5 @@ Call `superagent_repair` and answer with the same three blocks; the command is
 only the explicit entry, never the only entry. Do not re-derive the report from
 files by hand, and do not duplicate its layout in your own words.
 
-If the tool reports that the Session is not the bound Workspace planning Session,
-stop and tell the human to run the command in the Workspace planning Session.
+If the tool reports that the Session is not the bound Workspace Domain Lead,
+stop and tell the human to run the command in the Workspace Domain Lead.

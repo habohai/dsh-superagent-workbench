@@ -382,14 +382,14 @@ test('the click hands the requirement to the controller, which dispatches the or
   assert.equal(
     grants.some(grant => grant.authorizedBy === String(target.agent.id)),
     false,
-    'the planning Session produced no grant',
+    'the Domain Lead produced no grant',
   )
 
-  // The planning Session never called the run tool; its only new record is the
+  // The Domain Lead never called the run tool; its only new record is the
   // panel command that the human click issued.
   const toolCalls = target.agent.session.snapshotEvents().filter(event => event.type === 'tool/call'
     && JSON.stringify(event.data ?? '').includes('superagent_run'))
-  assert.deepEqual(toolCalls, [], 'the planning Session did not issue any run authorization')
+  assert.deepEqual(toolCalls, [], 'the Domain Lead did not issue any run authorization')
 
   // The batch the controller wrote is the one the controller authorized.
   assert.equal(opened.authorizedBy, controllerSessionId)

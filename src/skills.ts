@@ -69,10 +69,10 @@ const REPORT_BUG_DESCRIPTION = 'Plugin-local bug feedback intake: after the huma
   + 'The ticket body records the phenomenon, reproduction steps, expected vs actual behavior, and the originating Task, and embeds the plugin\'s compact diagnosis protocol (reproduce -> locate layer -> root-cause hypothesis -> minimal verification -> fix scope). '
   + 'A new ticket is written with Status: ready-for-agent and an empty Blocked by so it enters the dispatchable frontier; nothing is written to docs/bugs. '
   + 'Creating a ticket never pushes anywhere; only when the human explicitly asks does push_issue create or update one Gitee/GitHub/GitLab issue from the local ticket and write External back into its head. '
-  + 'It also imports one existing Gitee/GitHub/GitLab issue when the human asks: import_issue_preview reads only the first post by default and returns a content-bound approval token without writing, the planning Session judges yes/no/needs-more-info with reasoning and concrete code or document references, and only an explicitly confirmed import_issue_apply creates a local Kind: bug ticket with External or records a wontfix decision; the same platform + owner/repo + number is never imported twice and the external issue is never modified.'
+  + 'It also imports one existing Gitee/GitHub/GitLab issue when the human asks: import_issue_preview reads only the first post by default and returns a content-bound approval token without writing, the Domain Lead judges yes/no/needs-more-info with reasoning and concrete code or document references, and only an explicitly confirmed import_issue_apply creates a local Kind: bug ticket with External or records a wontfix decision; the same platform + owner/repo + number is never imported twice and the external issue is never modified.'
 
 /** Chinese text for workspace-report-bug skill description. */
-export const WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH = "插件本地的 bug 反馈入口：在人类显式调用 /workspace-report-bug 后，把一个已报告的 bug 变成 .scratch/<feature>/issues/ 下的本地 Task 票，票头带 Kind: bug 与 Regression of: <feature>/<NN>。校验原 Task 存在且执行状态为 done，或仅在记录发现来源时接受显式的 无；列出相近票但不阻断建票。票内记录现象、复现步骤、期望与实际行为以及原 Task，并内置插件自己的精简诊断协议（复现 -> 定位层级 -> 根因假设 -> 最小验证 -> 定修复范围）。新票以 Status: ready-for-agent 和空 Blocked by 写入，直接进入可派发前沿；不写 docs/bugs。建票绝不推送；仅当人类显式要求时，push_issue 才从本地票创建或更新一个 Gitee/GitHub/GitLab issue，并把 External 回写票头。 人类要求时也可导入一个已有的 Gitee/GitHub/GitLab issue：import_issue_preview 默认只读首帖并返回内容绑定的 approval token，不写任何文件；规划会话给出 yes/no/needs-more-info 预判及理由与具体代码/文档位置；只有人显式确认后的 import_issue_apply 才创建带 External 的本地 Kind: bug 票或记录 wontfix；同一 platform + owner/repo + number 不重复导入，外部 issue 永不被修改。"
+export const WORKSPACE_REPORT_BUG_SKILL_DESCRIPTION_ZH = "插件本地的 bug 反馈入口：在人类显式调用 /workspace-report-bug 后，把一个已报告的 bug 变成 .scratch/<feature>/issues/ 下的本地 Task 票，票头带 Kind: bug 与 Regression of: <feature>/<NN>。校验原 Task 存在且执行状态为 done，或仅在记录发现来源时接受显式的 无；列出相近票但不阻断建票。票内记录现象、复现步骤、期望与实际行为以及原 Task，并内置插件自己的精简诊断协议（复现 -> 定位层级 -> 根因假设 -> 最小验证 -> 定修复范围）。新票以 Status: ready-for-agent 和空 Blocked by 写入，直接进入可派发前沿；不写 docs/bugs。建票绝不推送；仅当人类显式要求时，push_issue 才从本地票创建或更新一个 Gitee/GitHub/GitLab issue，并把 External 回写票头。 人类要求时也可导入一个已有的 Gitee/GitHub/GitLab issue：import_issue_preview 默认只读首帖并返回内容绑定的 approval token，不写任何文件；领域主责给出 yes/no/needs-more-info 预判及理由与具体代码/文档位置；只有人显式确认后的 import_issue_apply 才创建带 External 的本地 Kind: bug 票或记录 wontfix；同一 platform + owner/repo + number 不重复导入，外部 issue 永不被修改。"
 
 const DISPATCH_DESCRIPTION = 'The one human command that authorizes one or several (workspace, feature) items for the one persistent Portfolio Controller Session. '
   + 'With no arguments, list the known Workspaces and requirements read-only, then show them on one multi-select ask_user_question card: one chosen item is a one-item batch, several are a multi-item batch. '
@@ -215,7 +215,7 @@ export function registerWorkspaceReportBugSkill(ctx: Context): void {
 
 /**
  * Register the packaged `workspace-dispatch` skill. It is human-invocable only:
- * the model, a Worker or a planning Session must never schedule a run on its
+ * the model, a Worker or a Domain Lead must never schedule a run on its
  * own. It is the one command that authorizes a one-item or a multi-item batch
  * for the Portfolio Controller.
  * @param ctx - real DSH Host context carrying the skill registry.

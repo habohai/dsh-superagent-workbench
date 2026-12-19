@@ -32,7 +32,7 @@ import { createOrchestratorOperations } from './orchestrator.js'
  * Create the Host-bound run operation surface.
  * @param ctx - real Host context with session query and subagent capacity.
  * @param deps - shared Workspace, Task, Worker, integration, and Context operations.
- * @returns run operations for the bound planning Session.
+ * @returns run operations for the bound Domain Lead.
  */
 export function createWorkspaceRunOperationsImpl(
   ctx: Context,

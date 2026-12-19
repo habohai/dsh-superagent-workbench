@@ -183,7 +183,7 @@ export interface ControllerSessionResult {
   message: string
 }
 
-/** One requirement row the planning Session panel lists for its Workspace. */
+/** One requirement row the Domain Lead panel lists for its Workspace. */
 export interface PlanningRequirementRow {
   /** Feature directory name under `.scratch/`. */
   feature: string
@@ -272,7 +272,7 @@ export function readControllerSession(value: unknown): ControllerSessionResult {
 /**
  * Read the requirement-handoff shape from one command result. Success means
  * only that the Host handed the request to the controller Session, never that
- * the planning Session issued a grant.
+ * the Domain Lead issued a grant.
  * @param value - parsed command result.
  * @returns the handoff result.
  */

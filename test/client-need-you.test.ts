@@ -318,7 +318,7 @@ test('the need-you block renders the four row kinds and what each waits for', as
     const buttons = Array.from(rendered[0]!.querySelectorAll('button'))
     assert.equal(buttons.length, 1)
     await click(buttons[0]!)
-    assert.deepEqual(opened, ['session-1'], 'the row action opens the bound planning Session')
+    assert.deepEqual(opened, ['session-1'], 'the row action opens the bound Domain Lead')
 
     const failedButtons = Array.from(rendered[2]!.querySelectorAll('button'))
     assert.equal(failedButtons.length, 1)
@@ -336,7 +336,7 @@ test('the need-you block follows the Client locale dictionary in both zh and en'
     assert.match(container.textContent ?? '', /等待验收/)
     assert.match(container.textContent ?? '', /等待处置/)
     assert.match(container.textContent ?? '', /等待回答/)
-    assert.match(container.textContent ?? '', /打开规划会话/)
+    assert.match(container.textContent ?? '', /打开领域主责/)
     assert.equal(container.querySelector('[data-need-you-count]')?.textContent?.trim(), '4')
 
     await rerender(en)
@@ -344,7 +344,7 @@ test('the need-you block follows the Client locale dictionary in both zh and en'
     assert.match(container.textContent ?? '', /Waiting for review/)
     assert.match(container.textContent ?? '', /Waiting for handling/)
     assert.match(container.textContent ?? '', /Waiting for an answer/)
-    assert.match(container.textContent ?? '', /Open planning Session/)
+    assert.match(container.textContent ?? '', /Open Domain Lead/)
     assert.equal(container.textContent?.includes('待你处理'), false, 'the zh copy is gone after switching')
     assert.deepEqual(
       Array.from(container.querySelectorAll('[data-need-you-kind]'))
@@ -363,7 +363,7 @@ test('without Workspace navigation every need-you row shows a non-clickable hint
       assert.equal(row.querySelectorAll('button').length, 0, 'no dead action button is rendered')
       assert.equal(
         row.querySelector('[data-need-you-navigation-unavailable]')?.textContent?.trim(),
-        'Planning Session navigation is unavailable',
+        'Domain Lead navigation is unavailable',
       )
     }
   })

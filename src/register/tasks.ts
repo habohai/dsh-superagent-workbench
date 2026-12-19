@@ -414,10 +414,10 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
   const taskOperations = createTaskOperations(ctx, workspaceOperations, planningWakeup)
   taskOperationsRef.current = taskOperations
 
-  // The repair report is the planning Session's own read path: a human asking
+  // The repair report is the Domain Lead's own read path: a human asking
   // in prose reads the same ledger and pending list as the human-only
   // /workspace-repair command, through one shared read function. The same tool
-  // exposes the only settle write path, bound to the Workspace planning Session.
+  // exposes the only settle write path, bound to the Workspace Domain Lead.
   registerWorkspaceRepairTools(ctx, {
     tasks: taskOperations,
     repairRequests: repairRequestStore,
@@ -430,7 +430,7 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
       ctx.logger.warn('superagent: the planning wake-up startup inventory failed: %o', error)
     })
     return () => planningWakeup.stop()
-  }, 'superagent: planning session wake-up')
+  }, 'superagent: Domain Lead wake-up')
   registerWorkspaceRepairSkill(ctx)
 
   const git = shared.git

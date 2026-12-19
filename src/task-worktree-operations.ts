@@ -1,9 +1,9 @@
 /**
- * Host-bound Task worktree operations for the bound planning Session.
+ * Host-bound Task worktree operations for the bound Domain Lead.
  *
  * Repository names are resolved through T02's Workspace layout/repository
  * table, Task identity and execution state come from T09's Task operations,
- * and planning-Session binding is always resolved through T02's Workspace
+ * and Domain Lead binding is always resolved through T02's Workspace
  * operations. Git work runs through the plugin's configured Git runner.
  */
 
@@ -195,7 +195,7 @@ async function resolveRepos(root: string, requested: string[]): Promise<Resolved
 /**
  * Create Task worktree operations bound to the real Host and plugin config.
  * @param deps - shared Workspace/Task operations plus the configured Git runner.
- * @returns Task worktree operations for the bound planning Session.
+ * @returns Task worktree operations for the bound Domain Lead.
  */
 export function createTaskWorktreeOperations(deps: {
   workspace: WorkspaceOperations

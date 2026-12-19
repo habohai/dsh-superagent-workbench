@@ -38,7 +38,7 @@ const plan = [{
     skills: [],
     readBoundary: ['Read the assigned task worktree and Workspace docs.'],
     writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-    whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
+    whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
   },
 }] as unknown as WorkspaceRunTaskPlan[]
 

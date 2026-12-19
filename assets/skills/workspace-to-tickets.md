@@ -13,7 +13,7 @@ plugin's own local workflow: it reads and writes only Workspace files and never
 calls Gitee APIs, creates Gitee work items or PRs, or uses an external issue
 tracker.
 
-You are the planning Session bound to one Workspace. Workers never run this skill.
+You are the Domain Lead bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
    human explicitly invoked `/workspace-to-tickets` in this Session and this
@@ -65,8 +65,8 @@ You are the planning Session bound to one Workspace. Workers never run this skil
    The documentation part of a ticket's acceptance is
    「只更新 docs/detail/<domain>.md 与其 .en.md」 for every listed domain, never
    a README / DETAIL sweep. A ticket does not touch `README.md`,
-   `README.en.md`, `docs/DETAIL.md`, or `docs/DETAIL.en.md`: the planning
-   Session updates the README pair once at feature closeout, not ticket by
+   `README.en.md`, `docs/DETAIL.md`, or `docs/DETAIL.en.md`: the Domain Lead
+   updates the README pair once at feature closeout, not ticket by
    ticket. Self-check the acceptance before writing the file; if it still asks
    for a README / DETAIL sweep, it came from the old template — rewrite it to
    the domain-detail form.

@@ -158,7 +158,7 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
       if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
       if (workspace.planningSessionId !== undefined && workspace.planningSessionId !== agentId && request.takeover !== true) {
         return commandFailure(
-          `Workspace ${workspace.root} is bound to planning Session ${workspace.planningSessionId}; set takeover: true to take it over explicitly.`,
+          `Workspace ${workspace.root} is bound to Domain Lead ${workspace.planningSessionId}; set takeover: true to take it over explicitly.`,
         )
       }
       workspace.planningSessionId = agentId

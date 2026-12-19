@@ -38,9 +38,9 @@ import {
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
 
-test('delegate returns immediately with the orchestrator and grant identity; the planning Session keeps chatting while the orchestrator runs the same loop and integrates', async () => {
+test('delegate returns immediately with the orchestrator and grant identity; the Domain Lead keeps chatting while the orchestrator runs the same loop and integrates', async () => {
   const provider = nextProvider('lifecycle')
-  // The Worker's gate keeps the run in flight while the planning Session chats.
+  // The Worker's gate keeps the run in flight while the Domain Lead chats.
   const workerGate = deferred()
   const gatedWorker = scriptedWorker({ 'demo/01': { gates: [workerGate.promise] } })
   let orchestratorStep = 0
@@ -148,16 +148,16 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const ticketDuringRun = await readFile(ticketPath, 'utf8')
   assert.equal(ticketDuringRun.includes('**Execution:** done'), false)
 
-  // The planning Session is free: it can hold another human conversation while the
+  // The Domain Lead is free: it can hold another human conversation while the
   // orchestrator's run is still waiting on its gated Worker.
   await chatUser(agent, 'what is the orchestrator doing?')
-  assert.ok(mainCalls.length >= 2, 'the planning Session answered while the run was still in flight')
+  assert.ok(mainCalls.length >= 2, 'the Domain Lead answered while the run was still in flight')
   assert.equal(
     agent.session.snapshotEvents()
       .some(event => event.type === 'assistant/message'
         && JSON.stringify(event.data).includes('main acknowledged')),
     true,
-    'the planning Session kept chatting with the human',
+    'the Domain Lead kept chatting with the human',
   )
 
   workerGate.resolve()
@@ -197,10 +197,10 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(
     orchestratorAgent.session.header.agentPreset,
     agent.session.header.agentPreset,
-    'the orchestrator joins the planning Session preset generation',
+    'the orchestrator joins the Domain Lead preset generation',
   )
   assert.equal(orchestratorCalls.length >= 1, true)
-  assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the planning Session model route')
+  assert.equal(orchestratorCalls[0].provider, provider, 'the orchestrator inherits the Domain Lead model route')
   assert.equal(orchestratorCalls[0].model, 'fake-model')
 
   // A successful run clears any orchestrator failure row for the feature.

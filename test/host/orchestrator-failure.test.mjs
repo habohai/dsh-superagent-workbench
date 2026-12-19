@@ -108,7 +108,7 @@ const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
   assert.equal(grant?.revokedReason, 'orchestrator-failed')
 
   // Because the unused grant was revoked, the human can re-authorize with a
-  // fresh explicit invocation and the planning Session can delegate again.
+  // fresh explicit invocation and the Domain Lead can delegate again.
   await followupUser(agent, 'run this feature')
   const again = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',

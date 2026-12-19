@@ -253,7 +253,7 @@ async function remoteNames(git: GitRunner, path: string, signal?: AbortSignal): 
  * Create the contract-tag operation surface.
  * @param _ctx - real Host context (kept for symmetry with the other domains).
  * @param deps - the shared Workspace operations and local Git runner.
- * @returns contract-tag list/set/sign operations for the bound planning Session.
+ * @returns contract-tag list/set/sign operations for the bound Domain Lead.
  */
 export function createContractTagOperations(
   _ctx: Context,

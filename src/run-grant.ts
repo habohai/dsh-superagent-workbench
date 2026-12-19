@@ -28,7 +28,7 @@ export interface RunGrantRecord {
   workspace: string
   /** Feature directory name the grant is bound to. */
   feature: string
-  /** Planning Session that issued the grant after the human invocation. */
+  /** Domain Lead that issued the grant after the human invocation. */
   authorizedBy: string
   /** Optional orchestrator Session the grant is bound to. */
   orchestrator?: string

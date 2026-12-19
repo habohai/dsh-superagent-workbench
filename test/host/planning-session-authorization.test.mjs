@@ -80,7 +80,7 @@ async function seedReadyFeature(workspace, feature) {
   await writeTicket(workspace, feature, '01-build-widget.md', ticketBody('01', 'Build widget'))
 }
 
-test('a planning Session cannot authorize a run or dispatch Workers, while its definition and observation tools still work', async () => {
+test('a Domain Lead cannot authorize a run or dispatch Workers, while its definition and observation tools still work', async () => {
   installDirector()
   const { workspace, agent } = await createBoundWorkspaceWithRepos('planning-auth', ['repo-a'], 'harness-fake')
   await seedReadyFeature(workspace, 'demo')
@@ -90,13 +90,13 @@ test('a planning Session cannot authorize a run or dispatch Workers, while its d
     feature: 'demo',
     plan: [runPlan('demo', '01')],
   })
-  assert.equal(delegate.isError, true, 'a planning Session cannot delegate a run')
+  assert.equal(delegate.isError, true, 'a Domain Lead cannot delegate a run')
   assert.equal(errorCode(delegate), 'controller-authorization-required')
   assert.match(delegate.text, /Portfolio Controller/i, 'the refusal points at the Portfolio Controller')
-  assert.match(delegate.text, /planning Session/i)
+  assert.match(delegate.text, /Domain Lead/i)
 
   const issue = await rawCallTool(agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(issue.isError, true, 'a planning Session cannot issue a run grant')
+  assert.equal(issue.isError, true, 'a Domain Lead cannot issue a run grant')
   assert.equal(errorCode(issue), 'controller-authorization-required')
   assert.match(issue.text, /Portfolio Controller/i)
 
@@ -106,16 +106,16 @@ test('a planning Session cannot authorize a run or dispatch Workers, while its d
     grantId: 'not-a-grant',
     plan: [],
   })
-  assert.equal(start.isError, true, 'a planning Session cannot start a run, even with a grant id')
+  assert.equal(start.isError, true, 'a Domain Lead cannot start a run, even with a grant id')
   assert.equal(errorCode(start), 'controller-authorization-required')
 
   const dispatched = await rawCallTool(agent, WORKER_TOOL, {
     ...runPlan('demo', '01'),
     feature: 'demo',
   })
-  assert.equal(dispatched.isError, true, 'a planning Session cannot call superagent_worker')
+  assert.equal(dispatched.isError, true, 'a Domain Lead cannot call superagent_worker')
   assert.equal(errorCode(dispatched), 'PLANNING_WORKER_FORBIDDEN')
-  assert.match(dispatched.text, /planning Session/i)
+  assert.match(dispatched.text, /Domain Lead/i)
 
   const grants = await new grantModule.RunGrantStore().read()
   assert.equal(Object.keys(grants.grants).length, 0, 'the refused calls produced no run grant')
@@ -128,7 +128,7 @@ test('a planning Session cannot authorize a run or dispatch Workers, while its d
     origin: 'human-confirmed',
     status: 'confirmed',
     scope: [{ kind: 'repo', value: 'repo-a' }],
-    statement: 'The planning Session still owns Context authority.',
+    statement: 'The Domain Lead still owns Context authority.',
   })
   assert.equal(context.isError, false, context.text)
 
@@ -148,7 +148,7 @@ test('a planning Session cannot authorize a run or dispatch Workers, while its d
   assert.equal(
     listed.result.value.workspaces.some(row => row.planningSessionId === String(agent.id)),
     true,
-    'the Workspace record still names the planning Session under the new field',
+    'the Workspace record still names the Domain Lead under the new field',
   )
 })
 

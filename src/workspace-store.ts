@@ -1,5 +1,5 @@
 /**
- * Plugin-owned Workspace records: planning-Session bindings and initialization
+ * Plugin-owned Workspace records: Domain Lead bindings and initialization
  * eligibility. The file lives under this plugin's own DSH data directory and
  * never reads the old `dsh-feature-workbench` data.
  */
@@ -36,7 +36,7 @@ export interface WorkspaceRecord {
   initEligible: boolean
   /** How the Workspace entered the plugin's records. */
   origin: WorkspaceOrigin
-  /** The one planning Session bound to this Workspace, when any. */
+  /** The one Domain Lead bound to this Workspace, when any. */
   planningSessionId?: string
   /** Initialization prompt lifecycle and latest selection state. */
   init?: WorkspaceInitState

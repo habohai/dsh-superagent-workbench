@@ -260,7 +260,7 @@ export interface InitSelectResult {
   range: InitRange
   requirementSource?: string
   selectedAt: string
-  /** Whether a fixed initialization prompt was sent to the planning Session. */
+  /** Whether a fixed initialization prompt was sent to the Domain Lead. */
   prompted: boolean
   planningSessionId?: string
   instruction?: string

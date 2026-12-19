@@ -12,7 +12,7 @@ own the range, requirement source, and requirements interview answers; you
 never invent them.
 
 1. Call the `superagent_init` tool with `{"action": "prepare"}`. It resolves the
-   Workspace bound to the current planning Session.
+   Workspace bound to the current Domain Lead.
    - When no range is selected yet, the tool shows the fixed range question
      itself. Do not ask the range through any other tool or in prose. If the
      answer is skipped or times out, stop: nothing is initialized.

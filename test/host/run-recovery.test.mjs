@@ -375,7 +375,7 @@ test('repeated recovery is idempotent, skips done Tasks, and rejects Workers', a
       await workerHandle.dispose()
     }
 
-    // A normal Session that is not the bound planning Session is rejected by authority.
+    // A normal Session that is not the bound Domain Lead is rejected by authority.
     const outsider = await secondHost.ctx.agents.create({
       sessionId: 'recovery-outsider',
       meta: { cwd: scenario.base },
@@ -384,7 +384,7 @@ test('repeated recovery is idempotent, skips done Tasks, and rejects Workers', a
     try {
       const rejected = await callTool(secondHost.ctx, outsider.agent, RECOVER_TOOL, { feature: scenario.feature })
       assert.equal(rejected.isError, true)
-      assert.match(rejected.text, /planning Session|bound|Workspace/i)
+      assert.match(rejected.text, /Domain Lead|bound|Workspace/i)
     } finally {
       await outsider.dispose()
     }
