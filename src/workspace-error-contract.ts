@@ -26,6 +26,9 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'repository-worktree-invalid',
   'repository-table-conflict',
   'repository-remove-failed',
+  'requirement-not-found',
+  'requirement-not-runnable',
+  'requirement-handoff-failed',
 ] as const
 
 /** Stable failure code carried by a Workspace operation failure. */
