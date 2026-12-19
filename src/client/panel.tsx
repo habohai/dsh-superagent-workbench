@@ -36,6 +36,7 @@ import type {
   WorkspaceSummary,
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
+import { RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { Translator } from './types.js'
 
@@ -1169,6 +1170,17 @@ export function WorkspacePanel({
                   {targetInitialized ? t('action.reinitialize') : t('action.initialize')}
                 </button>
               </div>
+              {currentMain && sessionId !== undefined
+                ? (
+                  <RepositoryAddForm
+                    sessionId={sessionId}
+                    workspaceRoot={workspace.root}
+                    run={run}
+                    t={t}
+                    onAdded={() => { void refresh(true) }}
+                  />
+                )
+                : null}
             </div>
           )
         })}

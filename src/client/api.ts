@@ -20,6 +20,8 @@ import type {
 } from '../init-contract.js'
 import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
 import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js'
+import { isAddedRepository } from '../repository-add-contract.js'
+import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -257,11 +259,14 @@ export interface WorkspaceRequest {
     | 'init-select'
     | 'need-you'
     | 'controller-session'
+    | 'add-repositories'
   path?: string
   title?: string
   takeover?: boolean
   range?: InitRange
   requirementSource?: string
+  /** Bulk rows for the add-repositories action. */
+  repositories?: RepositoryAddRequest[]
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
@@ -280,6 +285,7 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedAuthorityOptions'
   | 'unexpectedAuthorityGrant'
   | 'unexpectedAuthorityRevoke'
+  | 'unexpectedAddRepositories'
 
 export class WorkspaceClientError extends Error {
   constructor(
@@ -628,5 +634,24 @@ export function readPortfolioAuthorityRevoke(value: unknown): PortfolioAuthority
   throw new WorkspaceClientError(
     'Unexpected response from the run authority revoke operation.',
     'unexpectedAuthorityRevoke',
+  )
+}
+
+
+/**
+ * Read the added repositories from one add-repositories command result.
+ * @param value - parsed command result.
+ * @returns the rows the Host appended to the repository table.
+ */
+export function readAddedRepositories(value: unknown): AddedRepository[] {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as { repositories?: unknown }
+    if (Array.isArray(record.repositories) && record.repositories.every(isAddedRepository)) {
+      return record.repositories
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the add-repositories operation.',
+    'unexpectedAddRepositories',
   )
 }

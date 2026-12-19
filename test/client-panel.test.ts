@@ -176,6 +176,23 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
         ? { workspace: '', tasks: [] }
         : { workspace: workspace.root, tasks: [] })
     }
+    if (request.action === 'add-repositories') {
+      const workspace = workspaces.find(row => row.root === request.path)
+      if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
+      if ((request.repositories ?? []).some((row: { source?: string }) => row.source === '/fail')) {
+        return commandFailure(JSON.stringify({
+          error: { code: 'repository-add-failed', message: 'fetch failed; rolled back' },
+        }))
+      }
+      const repositories = (request.repositories ?? []).map((row: { slot?: string; type?: string; source?: string; branch?: string }, index: number) => ({
+        slot: row.slot ?? `slot-${index + 1}`,
+        type: row.type,
+        repository: row.source,
+        branch: row.branch ?? 'main',
+        directory: row.slot ?? `slot-${index + 1}`,
+      }))
+      return commandSuccess({ action: 'add-repositories', workspace, repositories, rows: [] })
+    }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
   return { execute, requests }
@@ -431,6 +448,115 @@ test('the panel stop entry offers soft and hard explicitly and defaults to soft'
     await click(buttonByLabel(container, 'Stop the active run'))
     assert.deepEqual(runRequests().at(-1), { action: 'stop', mode: 'hard' })
     assert.match(container.querySelector('[data-run-stop-notice]')?.textContent ?? '', /Hard stop requested/)
+
+    for (const request of harness.requests) {
+      assert.equal(request.agentId, 'session-1')
+    }
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})
+
+
+test('the panel bulk repository form submits multiple rows in one add-repositories command and shows a rollback error', async () => {
+  const mod = loadClient()
+  const harness = createPanelHarness([{
+    root: '/w/active',
+    title: 'Active',
+    initEligible: false,
+    origin: 'created',
+    mainSessionId: 'session-1',
+    registered: true,
+  }])
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    assert.ok(container.querySelector('[data-repo-add]'), 'the bound Workspace card carries the add form')
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-open]') as HTMLButtonElement)
+    assert.equal(container.querySelectorAll('[data-repo-add-row]').length, 1)
+
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-add-row]') as HTMLButtonElement)
+    assert.equal(container.querySelectorAll('[data-repo-add-row]').length, 2)
+
+    const rows = () => Array.from(container.querySelectorAll('[data-repo-add-row]'))
+    const rowInputs = (index: number) => {
+      const row = rows()[index] as HTMLElement
+      return {
+        type: row.querySelector<HTMLSelectElement>('[data-repo-add-type]') as HTMLSelectElement,
+        source: row.querySelector<HTMLInputElement>('[data-repo-add-source]') as HTMLInputElement,
+        branch: row.querySelector<HTMLInputElement>('[data-repo-add-branch]') as HTMLInputElement,
+        slot: row.querySelector<HTMLInputElement>('[data-repo-add-slot]') as HTMLInputElement,
+      }
+    }
+
+    const first = rowInputs(0)
+    await typeInto(first.source, '/src/one')
+    await typeInto(first.branch, 'feature/one')
+    const second = rowInputs(1)
+    await act(async () => {
+      second.type.value = 'contract'
+      second.type.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+    })
+    await settle()
+    await typeInto(second.source, '/src/two')
+    await typeInto(second.slot, 'custom')
+
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-submit]') as HTMLButtonElement)
+
+    const addRequests = () => harness.requests
+      .map(request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)))
+      .filter(request => request.action === 'add-repositories')
+    assert.equal(addRequests().length, 1, 'one submit carries the whole batch')
+    assert.deepEqual(addRequests()[0], {
+      action: 'add-repositories',
+      path: '/w/active',
+      repositories: [
+        { type: 'dev', source: '/src/one', branch: 'feature/one' },
+        { type: 'contract', source: '/src/two', slot: 'custom' },
+      ],
+    })
+    assert.match(container.querySelector('[data-repo-add-notice]')?.textContent ?? '', /Added 2 repositories/)
+    assert.equal(container.querySelector('[data-repo-add-form]'), null)
+
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-open]') as HTMLButtonElement)
+    const failing = rowInputs(0)
+    await typeInto(failing.source, '/fail')
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-submit]') as HTMLButtonElement)
+    assert.match(container.querySelector('[data-repo-add-error]')?.textContent ?? '', /fetch failed; rolled back/)
+    assert.notEqual(container.querySelector('[data-repo-add-form]'), null, 'a failed submit keeps the form open')
 
     for (const request of harness.requests) {
       assert.equal(request.agentId, 'session-1')

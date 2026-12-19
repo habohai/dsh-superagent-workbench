@@ -85,7 +85,7 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
   // The planning wake-up scans need_you for every Workspace, including one
   // whose planning Session is cold. Only its private scan Agents bypass the
   // normal main-Session binding, and the wrapper re-checks the record.
-  const scanAwareOperations = withPlanningWakeupScanBinding(createWorkspaceOperations(ctx, store))
+  const scanAwareOperations = withPlanningWakeupScanBinding(createWorkspaceOperations(ctx, store, shared.git))
   // The Portfolio Controller is a normal Session that is never bound to a
   // Workspace: its reads and delegation name the explicit Workspace root.
   const controllerAwareOperations = withPortfolioControllerWorkspaceBinding(scanAwareOperations)

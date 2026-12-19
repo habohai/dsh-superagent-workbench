@@ -35,6 +35,7 @@ const WORKSPACE_ACTIONS = [
   'init-select',
   'need-you',
   'controller-session',
+  'add-repositories',
 ] as const
 
 type WorkspaceAction = typeof WORKSPACE_ACTIONS[number]
@@ -210,6 +211,8 @@ function actionSummary(
       return t('command.summary.needYou')
     case 'controller-session':
       return t('command.summary.controllerSession')
+    case 'add-repositories':
+      return t('command.summary.addRepositories', { workspace })
     default:
       return t('command.summary.fallback')
   }
@@ -263,6 +266,8 @@ function explanationOf(args: ArgsView, t: Translator): string {
       return t('command.detail.needYou')
     case 'controller-session':
       return t('command.detail.controllerSession')
+    case 'add-repositories':
+      return t('command.detail.addRepositories')
     default:
       return t('command.detail.fallback')
   }
