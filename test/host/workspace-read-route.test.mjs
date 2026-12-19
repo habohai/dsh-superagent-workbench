@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import {
+  addWorktree,
   callPanel,
   callTool,
+  createGitRepo,
+  runGit,
   snapshotDirectory,
 } from './helpers/workspace-fixture.mjs'
 
@@ -349,4 +352,132 @@ test('a base-only Host without WebServer still loads and keeps the command path'
     for (const handle of baseHandles.reverse()) await handle.dispose()
     await baseHost.close()
   }
+})
+
+
+function repositoriesTable(rows) {
+  return [
+    '# Read Repositories',
+    '',
+    '## 仓库工作树',
+    '',
+    '| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    ...rows,
+    '',
+  ].join('\n')
+}
+
+test('the repositories action returns the repository table with local Git state and never writes', async () => {
+  const base = await freshDir('read-repositories')
+  const root = join(base, 'feat-repositories')
+  const agent = await newAgent('route-repositories-agent', base)
+  const created = await callTool(ctx, agent, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Read Repositories',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  const sources = join(base, 'repository-sources')
+  addWorktree(await createGitRepo(join(sources, 'dev')), join(root, 'api'), 'feat/x')
+  addWorktree(await createGitRepo(join(sources, 'contract')), join(root, 'contract'), 'contract-main')
+  runGit(['tag', 'v1.3.0'], join(root, 'contract'))
+  addWorktree(await createGitRepo(join(sources, 'reference')), join(root, 'upstream'), 'reference-main')
+  const contractCommit = runGit(['rev-parse', 'v1.3.0^{commit}'], join(root, 'contract')).trim()
+
+  await writeFile(join(root, 'WORKSPACE.md'), repositoriesTable([
+    '| `api` | dev | `.git/api` | `feat/x` | - | `api` |',
+    '| `contract` | contract | `.git/contract` | `contract-main` | `v1.3.0` | `contract` |',
+    '| `upstream` | reference | `.git/upstream` | `reference-main` | - | `upstream` |',
+  ]), 'utf8')
+
+  const clean = await readRoute({ sessionId: agent.id, action: 'repositories' })
+  assert.equal(clean.status, 200, clean.text)
+  assert.equal(clean.value.workspace, canonical)
+  assert.deepEqual(clean.value.repositories, [
+    { repo: 'api', type: 'dev', branch: 'feat/x', clean: true },
+    {
+      repo: 'contract',
+      type: 'contract',
+      contract: 'v1.3.0',
+      commit: contractCommit,
+      shortCommit: contractCommit.slice(0, 7),
+    },
+    { repo: 'upstream', type: 'reference' },
+  ])
+  assert.deepEqual(
+    Object.keys(clean.value.repositories[1]).sort(),
+    ['commit', 'contract', 'repo', 'shortCommit', 'type'],
+    'a contract row shows only its tag and that tag commit, never a trunk comparison',
+  )
+
+  await writeFile(join(root, 'api', 'untracked.txt'), 'dirty\n', 'utf8')
+  const dirty = await readRoute({ sessionId: agent.id, action: 'repositories' })
+  assert.equal(dirty.status, 200, dirty.text)
+  assert.equal(dirty.value.repositories[0].clean, false)
+  assert.equal(dirty.value.repositories[0].branch, 'feat/x')
+
+  const eventsAfterReads = await agent.session.readEvents()
+  assert.equal(
+    eventsAfterReads.filter(event => event.type === 'command/run').length,
+    0,
+    'the repositories read leaves no command in the Session timeline',
+  )
+  const before = await snapshotDirectory(join(root, 'api'))
+  await readRoute({ sessionId: agent.id, action: 'repositories' })
+  assert.deepEqual(await snapshotDirectory(join(root, 'api')), before, 'the read changes no worktree file')
+
+  // No type column: the legacy table still reads every row as dev.
+  await writeFile(join(root, 'WORKSPACE.md'), [
+    '# Legacy',
+    '',
+    '## 仓库工作树',
+    '',
+    '| Worktree | 真实仓库 | 分支 | 目录 |',
+    '| --- | --- | --- | --- |',
+    '| `api` | `.git/api` | `feat/x` | `api` |',
+    '',
+  ].join('\n'), 'utf8')
+  const legacy = await readRoute({ sessionId: agent.id, action: 'repositories' })
+  assert.equal(legacy.status, 200, legacy.text)
+  assert.deepEqual(legacy.value.repositories, [
+    { repo: 'api', type: 'dev', branch: 'feat/x', clean: false },
+  ])
+
+  // A placeholder-only repository table is empty, never an error.
+  await writeFile(join(root, 'WORKSPACE.md'), [
+    '# Empty',
+    '',
+    '## 仓库工作树',
+    '',
+    '| Worktree | 真实仓库 | 分支 | 目录 |',
+    '| --- | --- | --- | --- |',
+    '| — | — | — | — |',
+    '',
+  ].join('\n'), 'utf8')
+  const empty = await readRoute({ sessionId: agent.id, action: 'repositories' })
+  assert.equal(empty.status, 200, empty.text)
+  assert.deepEqual(empty.value, { workspace: canonical, repositories: [] })
+
+  await rm(join(root, 'WORKSPACE.md'))
+  const missing = await readRoute({ sessionId: agent.id, action: 'repositories' })
+  assert.equal(missing.status, 200, missing.text)
+  assert.deepEqual(missing.value, { workspace: canonical, repositories: [] })
+
+  // A Session with no bound/known Workspace is the empty result, not an error.
+  const unbound = await newAgent('route-repositories-unbound', base)
+  const unknown = await readRoute({ sessionId: unbound.id, action: 'repositories' })
+  assert.equal(unknown.status, 200, unknown.text)
+  assert.deepEqual(unknown.value, { workspace: null, repositories: [] })
+
+  const withPath = await readRoute({ sessionId: agent.id, action: 'repositories', path: canonical })
+  assert.equal(withPath.status, 400)
+  assert.equal(withPath.value.error.code, 'invalid-request')
+  assert.match(withPath.value.error.message, /repositories read accepts no path/)
+
+  const notLive = await readRoute({ sessionId: 'route-repositories-missing', action: 'repositories' })
+  assert.equal(notLive.status, 404)
+  assert.equal(notLive.value.error.code, 'session-not-live')
 })

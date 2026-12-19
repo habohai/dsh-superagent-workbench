@@ -19,6 +19,7 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { contextLedgerPath } from './context-record.js'
+import type { RepositoryKind } from './repository-state-contract.js'
 import { parseTicketContent } from './task-tickets.js'
 
 /** Name of the directory that holds all per-ticket context subsets. */
@@ -71,9 +72,13 @@ export interface TaskContextFact {
   author: string
 }
 
-/** One repository-table row and its optional contract tag. */
+/** One repository-table row, its declared kind, and its optional contract tag. */
 export interface RepositoryContractRow {
   repo: string
+  /** Declared repository kind; a table without a type column defaults to `dev`. */
+  type: RepositoryKind
+  /** Branch declared by the table, when its branch column names one. */
+  branch?: string
   contract?: string
 }
 
@@ -85,6 +90,8 @@ export interface RepositoryContractTable {
   present: boolean
   /** Whether the table carries a contract column at all. */
   hasContractColumn: boolean
+  /** Whether the table carries a type column at all. */
+  hasTypeColumn: boolean
   rows: RepositoryContractRow[]
 }
 
@@ -509,18 +516,30 @@ function placeholderContract(value: string): boolean {
     || /^(?:[-–—]+|n\/?a|none|\(none\)|null|无|暂无|\(无\))$/iu.test(value)
 }
 
-/** Parsed repository table contract information without file-system facts. */
+/** Parsed repository table information without file-system facts. */
 export interface ParsedRepositoryContractTable {
   hasContractColumn: boolean
+  /** Whether the table has a `类型` / `Type` column; absent means every row is `dev`. */
+  hasTypeColumn: boolean
   rows: RepositoryContractRow[]
 }
 
+function repositoryKindCell(value: string): RepositoryKind {
+  const normalized = unquoteCell(value).toLocaleLowerCase()
+  if (normalized.includes('契约') || normalized.startsWith('contract')) return 'contract'
+  if (normalized.includes('参考') || normalized.startsWith('reference') || normalized === 'ref') return 'reference'
+  // A missing or unrecognized type falls back to the writable development kind.
+  return 'dev'
+}
+
 /**
- * Parse the Workspace repository table for its optional contract column.
- * Both the legacy four-column table and a table with an appended/extended
- * contract column (for example `契约 tag` or `Contract`) are accepted.
+ * Parse the Workspace repository table for its optional type, contract, and
+ * branch columns. Both the legacy four-column table and a table with appended
+ * or extended columns (for example `类型`, `契约 tag`, `Contract`) are
+ * accepted; a missing or unrecognized type is `dev`, and a missing contract
+ * or branch cell stays absent.
  * @param content - WORKSPACE.md content.
- * @returns parsed rows and whether a contract column exists.
+ * @returns parsed rows, plus whether contract and type columns exist.
  */
 export function parseRepositoryContractTable(content: string): ParsedRepositoryContractTable {
   const lines = content.replace(/\r\n?/gu, '\n').split('\n')
@@ -535,6 +554,8 @@ export function parseRepositoryContractTable(content: string): ParsedRepositoryC
     const contractIndex = headerNames.findIndex(
       name => name.includes('契约') || name.includes('contract'),
     )
+    const typeIndex = headerNames.findIndex(name => name === 'type' || name.includes('类型'))
+    const branchIndex = headerNames.findIndex(name => name === 'branch' || name.includes('分支'))
     const rows: RepositoryContractRow[] = []
     for (let rowIndex = index + 2; rowIndex < lines.length; rowIndex += 1) {
       const cells = tableCells(lines[rowIndex] ?? '')
@@ -542,20 +563,25 @@ export function parseRepositoryContractTable(content: string): ParsedRepositoryC
       if (isSeparatorRow(cells)) continue
       const repo = unquoteCell(cells[slotIndex] ?? '')
       if (repo === '' || repo === '—' || repo === '-') continue
-      if (contractIndex === -1) {
-        rows.push({ repo })
-        continue
+      const row: RepositoryContractRow = {
+        repo,
+        type: typeIndex === -1 ? 'dev' : repositoryKindCell(cells[typeIndex] ?? ''),
       }
-      const rawContract = unquoteCell(cells[contractIndex] ?? '')
-      if (placeholderContract(rawContract)) {
-        rows.push({ repo })
-      } else {
-        rows.push({ repo, contract: rawContract })
+      const branch = branchIndex === -1 ? '' : unquoteCell(cells[branchIndex] ?? '')
+      if (branch !== '' && !placeholderContract(branch)) row.branch = branch
+      if (contractIndex !== -1) {
+        const rawContract = unquoteCell(cells[contractIndex] ?? '')
+        if (!placeholderContract(rawContract)) row.contract = rawContract
       }
+      rows.push(row)
     }
-    return { hasContractColumn: contractIndex !== -1, rows }
+    return {
+      hasContractColumn: contractIndex !== -1,
+      hasTypeColumn: typeIndex !== -1,
+      rows,
+    }
   }
-  return { hasContractColumn: false, rows: [] }
+  return { hasContractColumn: false, hasTypeColumn: false, rows: [] }
 }
 
 /**
@@ -567,7 +593,7 @@ export async function readRepositoryContractTable(workspaceRoot: string): Promis
   const path = join(workspaceRoot, 'WORKSPACE.md')
   const content = await optionalText(path)
   if (content === undefined) {
-    return { path, present: false, hasContractColumn: false, rows: [] }
+    return { path, present: false, hasContractColumn: false, hasTypeColumn: false, rows: [] }
   }
   const parsed = parseRepositoryContractTable(content)
   return { path, present: true, ...parsed }
@@ -594,7 +620,14 @@ function renderContractsMarkdown(
     ? [...table.rows]
     : assignedRepos.map((repo) => {
       const row = table.rows.find(candidate => candidate.repo === repo)
-      return row === undefined ? { repo } : { repo: row.repo, ...(row.contract === undefined ? {} : { contract: row.contract }) }
+      return row === undefined
+        ? { repo, type: 'dev' }
+        : {
+          repo: row.repo,
+          type: row.type,
+          ...(row.branch === undefined ? {} : { branch: row.branch }),
+          ...(row.contract === undefined ? {} : { contract: row.contract }),
+        }
     })
   if (rows.length === 0) {
     lines.push('The Workspace repository table has no rows; no contract tag is recorded for this Task.')
