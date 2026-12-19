@@ -513,3 +513,427 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     },
   }
 }
+
+/**
+ * Reverse notification: after the owning Workspace planning Session settles a
+ * repair request, the Host tells the Portfolio Controller Session instead of
+ * letting it wait for a person to point at the ledger.
+ *
+ * The notification is a plain `sessionController.prompt` (`mode: 'queue'`) in
+ * the same shape the planning wake-up and auto-scheduler already use. Delivery
+ * is deduplicated per `(requestId, terminal status)` by a small durable journal
+ * next to the repair-request ledger. A failed prompt never fails the settle:
+ * the entry stays undelivered with its readable `lastError`, a readable warning
+ * is logged, and the next settle or the Host startup retries it.
+ */
+
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import type { RepairRequest } from './repair-requests.js'
+
+/** First line of the reverse settlement notification sent to the controller. */
+export const REPAIR_SETTLE_NOTIFICATION_MARKER = 'SUPERAGENT_REPAIR_SETTLED'
+
+/** Prefix of the machine-readable JSON line in that notification. */
+export const REPAIR_SETTLE_NOTIFICATION_REQUEST_PREFIX = 'SUPERAGENT_REPAIR_SETTLED_REQUEST '
+
+/** Absolute path of the durable settlement-notification journal. */
+export function repairSettleNotificationStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'repair-settle-notifications.json')
+}
+
+/**
+ * The one key a settlement notification is deduplicated on: the same request
+ * in the same terminal state is notified at most once.
+ * @param requestId - the repair-request id.
+ * @param status - the terminal status (accepted, rejected or stale).
+ * @returns the stable journal key.
+ */
+export function repairSettleNotificationKey(requestId: string, status: string): string {
+  return `${requestId}:${status}`
+}
+
+/** One durable reverse-notification entry. */
+export interface RepairSettleNotificationRecord {
+  requestId: string
+  status: string
+  workspace: string
+  feature: string
+  task: string
+  resolution: string
+  reference?: string
+  settledAt?: string
+  settledBy?: string
+  /** Number of delivery attempts so far. */
+  attempts: number
+  /** ISO instant of the most recent delivery attempt. */
+  lastAttemptAt?: string
+  /** ISO instant the Host accepted the prompt; its presence means delivered. */
+  notifiedAt?: string
+  /** Readable error of the most recent failed attempt. */
+  lastError?: string
+}
+
+/** The plugin-owned settlement-notification journal. */
+export interface RepairSettleNotificationState {
+  version: 1
+  notifications: Record<string, RepairSettleNotificationRecord>
+}
+
+function emptyNotificationState(): RepairSettleNotificationState {
+  return { version: 1, notifications: {} }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function assertNotificationRecord(key: string, value: unknown, target: string): void {
+  if (!isPlainRecord(value)
+    || typeof value.requestId !== 'string'
+    || typeof value.status !== 'string'
+    || typeof value.workspace !== 'string'
+    || typeof value.feature !== 'string'
+    || typeof value.task !== 'string'
+    || typeof value.resolution !== 'string'
+    || typeof value.attempts !== 'number'
+    || (value.reference !== undefined && typeof value.reference !== 'string')
+    || (value.settledAt !== undefined && typeof value.settledAt !== 'string')
+    || (value.settledBy !== undefined && typeof value.settledBy !== 'string')
+    || (value.lastAttemptAt !== undefined && typeof value.lastAttemptAt !== 'string')
+    || (value.notifiedAt !== undefined && typeof value.notifiedAt !== 'string')
+    || (value.lastError !== undefined && typeof value.lastError !== 'string')) {
+    throw new Error(
+      `superagent-workbench: repair-settle notification state at ${target} has an unsupported shape at ${key}`,
+    )
+  }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to the settlement-notification
+ * journal, in the same convention as the repair-request ledger.
+ */
+export class RepairSettleNotificationStore {
+  private tail = Promise.resolve()
+
+  /** Read the journal without creating the file. */
+  async read(): Promise<RepairSettleNotificationState> {
+    const target = repairSettleNotificationStatePath()
+    let raw
+    try {
+      raw = await readFile(target, 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyNotificationState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as Partial<RepairSettleNotificationState> | null
+    } catch {
+      throw new Error(`superagent-workbench: repair-settle notification state at ${target} is not valid JSON`)
+    }
+    if (!isPlainRecord(parsed)
+      || parsed.version !== 1
+      || !isPlainRecord(parsed.notifications)) {
+      throw new Error(`superagent-workbench: repair-settle notification state at ${target} has an unsupported shape`)
+    }
+    for (const [key, record] of Object.entries(parsed.notifications)) {
+      assertNotificationRecord(key, record, target)
+    }
+    return {
+      version: 1,
+      notifications: { ...parsed.notifications } as Record<string, RepairSettleNotificationRecord>,
+    }
+  }
+
+  /** Run one state mutation exclusively and persist it when the callback settles. */
+  run<T>(mutate: (state: RepairSettleNotificationState) => Promise<T>): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async write(state: RepairSettleNotificationState): Promise<void> {
+    const target = repairSettleNotificationStatePath()
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+function oneNotificationLine(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * Build the exact controller message for one settled repair request. The first
+ * line is the marker, the second the machine-readable JSON request line, then
+ * the short human summary with requestId, feature/task, settled status, the
+ * resolution and (when present) the reference.
+ * @param record - the settled request's notification facts.
+ * @returns the prompt text, newline-terminated.
+ */
+export function buildRepairSettleNotificationPrompt(
+  record: Pick<
+    RepairSettleNotificationRecord,
+    'requestId' | 'workspace' | 'feature' | 'task' | 'status' | 'resolution'
+    | 'reference' | 'settledAt'
+  >,
+): string {
+  const resolution = oneNotificationLine(record.resolution) === ''
+    ? '(no resolution note)'
+    : oneNotificationLine(record.resolution)
+  const payload = {
+    requestId: record.requestId,
+    workspace: record.workspace,
+    feature: record.feature,
+    task: record.task,
+    status: record.status,
+    resolution: record.resolution,
+    ...(record.reference === undefined ? {} : { reference: record.reference }),
+    ...(record.settledAt === undefined ? {} : { settledAt: record.settledAt }),
+  }
+  const lines = [
+    REPAIR_SETTLE_NOTIFICATION_MARKER,
+    `${REPAIR_SETTLE_NOTIFICATION_REQUEST_PREFIX}${JSON.stringify(payload)}`,
+    `Repair request ${record.requestId} for ${record.feature} / ${record.task} was settled as ${record.status} `
+      + 'by the Workspace planning Session.',
+    `Resolution: ${resolution}`,
+  ]
+  if (record.reference !== undefined && oneNotificationLine(record.reference) !== '') {
+    lines.push(`Reference: ${oneNotificationLine(record.reference)}`)
+  }
+  lines.push('This is the Host reverse notification for this terminal state; the request is already settled.')
+  return `${lines.join('\n')}\n`
+}
+
+/** Runtime seams the reverse notification needs. */
+export interface RepairSettleNotificationRuntime {
+  /** Read the recorded Portfolio Controller identity. */
+  controller: { read(): Promise<{ controller?: { sessionId?: string } }> }
+  /** Deliver one prompt through the Host session controller. */
+  prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<unknown>
+  /** Host logger for a readable notification failure. */
+  warn(message: string, detail?: unknown): void
+}
+
+/** Dependencies of the reverse settlement notifier. */
+export interface RepairSettleNotificationDeps extends RepairSettleNotificationRuntime {
+  /** Override the durable journal (tests). */
+  store?: RepairSettleNotificationStore
+  /** Override the clock (tests). */
+  now?: () => number
+}
+
+/** Outcome of one reverse-notification attempt; it never throws. */
+export interface RepairSettleNotificationOutcome {
+  kind: 'notified' | 'duplicate' | 'failed'
+  requestId: string
+  status: string
+  /** The controller Session the message went to, when delivered now. */
+  controllerSessionId?: string
+  /** Readable failure reason when kind is failed. */
+  error?: string
+}
+
+/** The reverse-notification service used by the settle path. */
+export interface RepairSettlementNotifier {
+  /** Notify the controller of one settled request exactly once. Never throws. */
+  notifySettled(request: RepairRequest): Promise<RepairSettleNotificationOutcome>
+  /** Retry every recorded but undelivered notification once. Never throws. */
+  retryPending(): Promise<RepairSettleNotificationOutcome[]>
+  /** Stop accepting new work (plugin unload). */
+  stop(): void
+}
+
+/**
+ * Create the Host's repair-settle reverse notifier.
+ *
+ * Delivery is serialized and deduplicated in the durable journal: an already
+ * delivered `(requestId, status)` key is never prompted again, and an attempt
+ * records `attempts` / `lastAttemptAt` before prompting so a concurrent caller
+ * cannot deliver the same key twice. A prompt failure is recorded in the
+ * journal (`lastError`) and logged through `warn`; the caller's settle already
+ * succeeded and is not affected. `retryPending` (also called on Host startup
+ * and before a later settle's own notification) retries undelivered entries.
+ * @param deps - controller identity reader, prompt seam, warn logger and journal.
+ * @returns the notifier.
+ */
+export function createRepairSettlementNotifier(
+  deps: RepairSettleNotificationDeps,
+): RepairSettlementNotifier {
+  const store = deps.store ?? new RepairSettleNotificationStore()
+  const clock = deps.now ?? (() => Date.now())
+  const stamp = (): string => new Date(clock()).toISOString()
+  let stopped = false
+  let tail: Promise<unknown> = Promise.resolve()
+
+  function serialize<T>(task: () => Promise<T>): Promise<T> {
+    const next = tail.then(task, task)
+    tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  function errorText(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
+  }
+
+  async function deliverLocked(key: string): Promise<RepairSettleNotificationOutcome> {
+    const before = await store.read()
+    const record = before.notifications[key]
+    if (record === undefined) {
+      return {
+        kind: 'failed',
+        requestId: key,
+        status: '',
+        error: `no repair-settle notification record is stored for ${key}`,
+      }
+    }
+    if (record.notifiedAt !== undefined) {
+      return { kind: 'duplicate', requestId: record.requestId, status: record.status }
+    }
+    const attempts = record.attempts + 1
+    const attemptedAt = stamp()
+    await store.run(async (state) => {
+      const entry = state.notifications[key]
+      if (entry === undefined || entry.notifiedAt !== undefined) return
+      entry.attempts = attempts
+      entry.lastAttemptAt = attemptedAt
+      delete entry.lastError
+    })
+    let controllerSessionId: string
+    try {
+      const controller = await deps.controller.read()
+      const sessionId = controller.controller?.sessionId
+      if (sessionId === undefined || sessionId.trim() === '') {
+        throw new Error('no Portfolio Controller Session is recorded yet')
+      }
+      controllerSessionId = sessionId
+      await deps.prompt({
+        requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+        sessionId: brandString<SessionPromptRequest['sessionId']>(sessionId),
+        mode: 'queue',
+        content: [{ type: 'text', text: buildRepairSettleNotificationPrompt(record) }],
+      }, new AbortController().signal)
+    } catch (error) {
+      const message = errorText(error)
+      await store.run(async (state) => {
+        const entry = state.notifications[key]
+        if (entry === undefined) return
+        entry.lastError = message
+      }).catch((journalError: unknown) => {
+        deps.warn(
+          `superagent: recording the failed Portfolio Controller notification for repair request `
+            + `${record.requestId} failed`,
+          journalError,
+        )
+      })
+      deps.warn(
+        `superagent: notifying the Portfolio Controller that repair request ${record.requestId} was settled as `
+          + `${record.status} failed: ${message}`,
+        error,
+      )
+      return { kind: 'failed', requestId: record.requestId, status: record.status, error: message }
+    }
+    const notifiedAt = stamp()
+    await store.run(async (state) => {
+      const entry = state.notifications[key]
+      if (entry === undefined) return
+      entry.notifiedAt = notifiedAt
+      delete entry.lastError
+    })
+    return {
+      kind: 'notified',
+      requestId: record.requestId,
+      status: record.status,
+      controllerSessionId,
+    }
+  }
+
+  async function drainLocked(): Promise<RepairSettleNotificationOutcome[]> {
+    const state = await store.read()
+    const keys = Object.entries(state.notifications)
+      .filter(([, record]) => record.notifiedAt === undefined)
+      .map(([key]) => key)
+      .sort()
+    const outcomes: RepairSettleNotificationOutcome[] = []
+    for (const key of keys) outcomes.push(await deliverLocked(key))
+    return outcomes
+  }
+
+  async function notifySettledLocked(request: RepairRequest): Promise<RepairSettleNotificationOutcome> {
+    const key = repairSettleNotificationKey(request.id, request.status)
+    const state = await store.read()
+    if (state.notifications[key]?.notifiedAt !== undefined) {
+      return { kind: 'duplicate', requestId: request.id, status: request.status }
+    }
+    await store.run(async (current) => {
+      const prior = current.notifications[key]
+      if (prior?.notifiedAt !== undefined) return
+      current.notifications[key] = {
+        requestId: request.id,
+        status: request.status,
+        workspace: request.workspace,
+        feature: request.feature,
+        task: request.task,
+        resolution: request.resolution ?? '',
+        ...(request.reference === undefined ? {} : { reference: request.reference }),
+        ...(request.settledAt === undefined ? {} : { settledAt: request.settledAt }),
+        ...(request.settledBy === undefined ? {} : { settledBy: request.settledBy }),
+        attempts: prior?.attempts ?? 0,
+        ...(prior?.lastAttemptAt === undefined ? {} : { lastAttemptAt: prior.lastAttemptAt }),
+        ...(prior?.lastError === undefined ? {} : { lastError: prior.lastError }),
+      }
+    })
+    // Drain every undelivered entry, including earlier failures and this one.
+    const outcomes = await drainLocked()
+    return outcomes.find(outcome => outcome.requestId === request.id && outcome.status === request.status)
+      ?? { kind: 'duplicate', requestId: request.id, status: request.status }
+  }
+
+  return {
+    async notifySettled(request) {
+      if (stopped) {
+        return {
+          kind: 'failed',
+          requestId: request.id,
+          status: request.status,
+          error: 'the repair-settle notifier is stopped',
+        }
+      }
+      try {
+        return await serialize(() => notifySettledLocked(request))
+      } catch (error) {
+        const message = errorText(error)
+        deps.warn(
+          `superagent: notifying the Portfolio Controller that repair request ${request.id} was settled as `
+            + `${request.status} failed: ${message}`,
+          error,
+        )
+        return { kind: 'failed', requestId: request.id, status: request.status, error: message }
+      }
+    },
+    async retryPending() {
+      if (stopped) return []
+      try {
+        return await serialize(drainLocked)
+      } catch (error) {
+        deps.warn('superagent: retrying pending Portfolio Controller repair-settle notifications failed', error)
+        return []
+      }
+    },
+    stop() {
+      stopped = true
+    },
+  }
+}

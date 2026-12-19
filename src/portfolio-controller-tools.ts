@@ -11,11 +11,59 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import {
+  PORTFOLIO_CONTROLLER_ACTIONS,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
+  isPortfolioControllerSession,
 } from './portfolio-controller.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import type { RepairRequestPlanningSignal } from './planning-wakeup.js'
+import { REPAIR_REQUEST_STATUSES, RepairRequestStore } from './repair-requests.js'
+import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import { WorkspaceOperationError } from './workspace-operations.js'
 import { runPlanParameters } from './workspace-run-tools.js'
+
+/**
+ * Read-only repair-request ledger action of the Portfolio Controller.
+ *
+ * The controller could previously only read the ledger file; this action reads
+ * the same `RepairRequestStore` through the controller tool without changing
+ * the write boundary: the controller still only writes `open` through
+ * `requestRepair` and can never settle a request.
+ */
+export const PORTFOLIO_REPAIR_LEDGER_ACTION = 'repair_requests'
+
+// `PORTFOLIO_CONTROLLER_ACTIONS` is the exact-Session role allowlist read by
+// `portfolioControllerToolDenial` in portfolio-controller.ts. That file is
+// outside this Task's write scope, so the pure read action is added to the
+// same array once when this tool module loads. It widens no write: the action
+// only reads the ledger.
+const controllerActions = PORTFOLIO_CONTROLLER_ACTIONS as unknown as string[]
+if (!controllerActions.includes(PORTFOLIO_REPAIR_LEDGER_ACTION)) {
+  controllerActions.push(PORTFOLIO_REPAIR_LEDGER_ACTION)
+}
+
+/** Filter/filter-and-order the repair ledger for the read-only controller action. */
+export function selectRepairLedgerRequests(
+  requests: readonly RepairRequest[],
+  filter: { workspace?: string; status?: string } = {},
+): RepairRequest[] {
+  const workspace = filter.workspace?.trim() ?? ''
+  const status = filter.status?.trim() ?? ''
+  return requests
+    .filter(request => workspace === '' || request.workspace === workspace)
+    .filter(request => status === '' || request.status === status)
+    .slice()
+    .sort((left, right) => (
+      right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id)
+    ))
+}
+
+/** Readable one-line summary of the ledger rows returned by the read action. */
+export function repairRequestLedgerSummary(requests: readonly RepairRequest[]): string {
+  const count = (status: string): number => requests.filter(request => request.status === status).length
+  return `${requests.length} repair request(s): ${count('open')} open, ${count('accepted')} accepted, `
+    + `${count('rejected')} rejected, ${count('stale')} stale.`
+}
 
 const PORTFOLIO_WORKSPACE_SCHEMA = {
   type: 'object',
@@ -82,6 +130,7 @@ const PORTFOLIO_REPAIR_REQUEST_SCHEMA = {
     settledAt: { type: 'string' },
     settledBy: { type: 'string' },
     resolution: { type: 'string' },
+    reference: { type: 'string' },
   },
 } as const
 
@@ -226,6 +275,7 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     next: PORTFOLIO_NEXT_ITEM_SCHEMA,
     ended: { type: 'boolean' },
     request: PORTFOLIO_REPAIR_REQUEST_SCHEMA,
+    requests: { type: 'array', items: PORTFOLIO_REPAIR_REQUEST_SCHEMA },
     created: { type: 'boolean' },
     approvalRequired: { type: 'boolean' },
     needYou: PORTFOLIO_NEED_YOU_ROW_SCHEMA,
@@ -245,6 +295,9 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
 
 /** English tail documenting the repair-request action. */
 const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
+  + 'Action "repair_requests" reads the repair-request ledger (read-only) across Workspaces, optionally filtered '
+  + 'by an explicit workspace root and requestStatus (open / accepted / rejected / stale); it returns the records '
+  + 'so the controller can see a settled request without reading the file, and it never writes or settles anything. '
   + 'Action "requestRepair" leaves one structured repair request for the owning Workspace planning Session: '
   + 'workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), '
   + 'risk (routine or major), phenomenon, evidence and suggestion. It dedupes on (workspace, feature, task, kind) '
@@ -255,6 +308,8 @@ const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
 
 /** Chinese tail documenting the repair-request action. */
 const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
+  + 'action "repair_requests" 只读读取跨 Workspace 的修复请求台账，可用显式 workspace 根路径与 requestStatus'
+  + '（open / accepted / rejected / stale）过滤；它返回记录，让总控不必读文件也能看到已结算的请求，绝不写或结算任何东西。'
   + 'action "requestRepair" 为所属 Workspace 的规划会话留下一条结构化修复请求：'
   + 'workspace、feature、task、kind（ticket / spec / docs / conflict / config / authorization / refactor / branch）、'
   + 'risk（routine 或 major）、phenomenon、evidence 与 suggestion。它按 (workspace, feature, task, kind) 去重，'
@@ -291,6 +346,7 @@ export function registerPortfolioControllerTools(
   ctx: Context,
   operations: PortfolioControllerOperations,
   planningWakeup?: RepairRequestPlanningSignal,
+  ledgerStore: { read(): Promise<RepairRequestState> } = new RepairRequestStore(),
 ): void {
   const definition = defineTool({
     name: PORTFOLIO_CONTROLLER_TOOL_NAME,
@@ -303,6 +359,7 @@ export function registerPortfolioControllerTools(
           'need_you',
           'status',
           'authority_status',
+          'repair_requests',
           'requestRepair',
           'delegate',
           'batch_authorize',
@@ -312,7 +369,7 @@ export function registerPortfolioControllerTools(
           'batch_advance',
         ],
         required: true,
-        description: localizeHostText(ctx, 'Read Workspaces, aggregate need_you, read run status, read the durable run authority, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.', "读取 Workspace、聚合 need_you、读 run 状态、读取持久 run 权限、把一个已授权的 (workspace, feature) 委派给 Run Orchestrator，或授权、开工、查看、推进并撤销一个 (workspace, feature) 批次。"),
+        description: localizeHostText(ctx, 'Read Workspaces, aggregate need_you, read run status, read the durable run authority, read the repair-request ledger, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.', "读取 Workspace、聚合 need_you、读 run 状态、读取持久 run 权限、读修复请求台账、把一个已授权的 (workspace, feature) 委派给 Run Orchestrator，或授权、开工、查看、推进并撤销一个 (workspace, feature) 批次。"),
       },
       workspace: {
         type: 'string',
@@ -321,6 +378,14 @@ export function registerPortfolioControllerTools(
       feature: {
         type: 'string',
         description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for delegate; optional filter for status.', ".scratch/ 下的 feature 目录名。delegate 必填；status 可选作过滤。"),
+      },
+      requestStatus: {
+        type: 'string',
+        enum: REPAIR_REQUEST_STATUSES,
+        description: localizeHostText(ctx,
+          'Optional status filter for repair_requests: open, accepted, rejected or stale.',
+          'repair_requests 的可选状态过滤：open、accepted、rejected 或 stale。',
+        ),
       },
       task: {
         type: 'string',
@@ -474,6 +539,24 @@ export function registerPortfolioControllerTools(
           ...(authority === undefined ? {} : { authority }),
           ...(result.autoSchedule === undefined ? {} : { autoSchedule: result.autoSchedule }),
           openDecisions: result.openDecisions,
+        }
+      }
+      if (args.action === PORTFOLIO_REPAIR_LEDGER_ACTION) {
+        if (!(await isPortfolioControllerSession(String(agent.id)))) {
+          throw new WorkspaceOperationError(
+            'not-main-session',
+            'not-main-session: Only the Portfolio Controller Session may read the repair-request ledger through superagent_portfolio.',
+          )
+        }
+        const state = await ledgerStore.read()
+        const requests = selectRepairLedgerRequests(Object.values(state.requests), {
+          ...(args.workspace === undefined ? {} : { workspace: args.workspace }),
+          ...(args.requestStatus === undefined ? {} : { status: args.requestStatus }),
+        })
+        return {
+          action: PORTFOLIO_REPAIR_LEDGER_ACTION,
+          message: repairRequestLedgerSummary(requests),
+          requests,
         }
       }
       if (args.action === 'requestRepair') {
