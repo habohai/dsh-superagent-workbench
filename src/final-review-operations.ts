@@ -969,19 +969,44 @@ export function createFinalReviewOperations(
    * verdict completes the run; `findings` makes it `needs-decision` and leaves
    * the decision to the human. The run grant is revoked only here, at this real
    * terminal state. A run that is still `running` (or `waiting-integration`) is
-   * left to its own loop, and terminal runs are never reopened.
+   * left to its own loop; a completed or stopped run is never reopened.
+   *
+   * A run that an earlier `findings` verdict left in `needs-decision`
+   * (`stopReason: review-findings`) is also settled by a later overall review
+   * that passes and covers every current Task: it becomes `completed`, so no
+   * `run-needs-decision:<feature>` row is derived from the stale run record.
+   * An uncovered pass review, or another findings verdict, leaves it alone.
    */
   async function settleRunAfterReview(
     root: string,
     feature: string,
     record: FinalReviewRecord,
+    currentTaskIds: readonly string[],
   ): Promise<void> {
     const settled: { grantId?: string } = {}
     try {
       await runStore.run(async (state) => {
         const run = state.runs[workspaceRunStateKey(root, feature)]
-        if (run === undefined || run.status !== 'waiting-review') return
+        if (run === undefined) return
         const at = new Date().toISOString()
+        if (run.status === 'needs-decision') {
+          // The overall review recorded findings earlier and the run stopped
+          // for a human decision. A new overall review pass that covers every
+          // current Task supersedes that verdict; the stale needs-decision
+          // record must not keep deriving a need_you row.
+          if (run.stopReason !== 'review-findings') return
+          if (record.verdict !== 'pass') return
+          if (!sameIdSet(record.reviewedTaskIds, currentTaskIds)) return
+          run.status = 'completed'
+          run.updatedAt = at
+          delete run.stoppedAt
+          delete run.stopReason
+          delete run.stopTaskId
+          delete run.stopMessage
+          if (run.grantId !== undefined) settled.grantId = run.grantId
+          return
+        }
+        if (run.status !== 'waiting-review') return
         run.updatedAt = at
         if (record.verdict === 'pass') {
           run.status = 'completed'
@@ -999,7 +1024,7 @@ export function createFinalReviewOperations(
         if (run.grantId !== undefined) settled.grantId = run.grantId
       })
     } catch (error) {
-      ctx.logger.warn('superagent: closing the waiting-review run after a recorded review failed: %o', error)
+      ctx.logger.warn('superagent: settling the run after a recorded review failed: %o', error)
       return
     }
     if (settled.grantId === undefined) return
@@ -1095,7 +1120,7 @@ export function createFinalReviewOperations(
       if (idempotent) {
         // A retried record can arrive after a crash between writing the review
         // and closing the owning waiting-review run: settle it here too.
-        await settleRunAfterReview(root, feature, existing)
+        await settleRunAfterReview(root, feature, existing, taskIds)
         const status = await statusFor(root, feature, tasksNow, existing, options.signal)
         return {
           ...status,
@@ -1176,7 +1201,7 @@ export function createFinalReviewOperations(
     await store.run(async (current) => {
       current.reviews[key] = record
     })
-    await settleRunAfterReview(root, feature, record)
+    await settleRunAfterReview(root, feature, record, taskIds)
     const refreshed = await tasks.list({
       agent,
       feature,

@@ -1,0 +1,475 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  createFinalReviewOperations,
+} from '../src/final-review-operations.js'
+import type { FinalReviewRecord, FinalReviewState, FinalReviewStore } from '../src/final-review.js'
+import { finalReviewStateKey } from '../src/final-review.js'
+import type { ExternalIssueCloseOperations } from '../src/external-issue-operations.js'
+import type { GitRunner } from '../src/git-runner.js'
+import type { RunGrantRecord, RunGrantState, RunGrantStore } from '../src/run-grant.js'
+import type {
+  TaskAppendReportInput,
+  TaskMutationResult,
+  TaskOperations,
+  TaskView,
+} from '../src/task-operations.js'
+import type { ExecutionEntry } from '../src/task-tickets.js'
+import type { WorkerPolicyRegistry } from '../src/worker-policy.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
+import type { WorkspaceRunRecord, WorkspaceRunState, WorkspaceRunStore } from '../src/workspace-run.js'
+import { workspaceRunStateKey } from '../src/workspace-run.js'
+
+const PASS_SUMMARY = 'The completed Tasks match the spec and the repository standards; no findings.'
+
+function task(overrides: Partial<TaskView> = {}): TaskView {
+  const number = overrides.number ?? '01'
+  return {
+    id: `demo/${number}`,
+    feature: 'demo',
+    number,
+    title: `Task ${number}`,
+    file: `.scratch/demo/issues/${number}-task.md`,
+    execution: 'done',
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: 'None (can start immediately)',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [],
+    errors: [],
+    stage: 'idle',
+    ...overrides,
+  }
+}
+
+function doneTask(number: string): TaskView {
+  return task({
+    number,
+    execution: 'done',
+    executionEntries: [{
+      execution: 1,
+      status: 'done',
+      worker: 'none',
+      reference: `integration:demo/${number}`,
+    }],
+  })
+}
+
+function cloneTask(entry: TaskView): TaskView {
+  return {
+    ...entry,
+    blockers: [...entry.blockers],
+    unresolvedBlockers: [...entry.unresolvedBlockers],
+    executionEntries: [...entry.executionEntries],
+    externals: [...entry.externals],
+    reasons: [...entry.reasons],
+    errors: [...entry.errors],
+    ...(entry.needs === undefined ? {} : { needs: [...entry.needs] }),
+  }
+}
+
+interface FakeTasks {
+  operations: Pick<TaskOperations, 'list' | 'appendReport'>
+  current: TaskView[]
+}
+
+function fakeTasks(initial: TaskView[], root: string): FakeTasks {
+  const current = initial.map(cloneTask)
+  const operations: Pick<TaskOperations, 'list' | 'appendReport'> = {
+    async list() {
+      return {
+        workspace: root,
+        feature: 'demo',
+        tasks: current.map(cloneTask),
+      }
+    },
+    async appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult> {
+      const target = current.find(entry => entry.id === input.task)
+      if (target === undefined) throw new Error(`ticket ${input.task} not found`)
+      const existing = target.executionEntries.find(entry => (
+        entry.status === input.status
+        && entry.worker === (input.worker ?? 'none')
+        && (entry.summary ?? '') === (input.summary ?? '')
+        && (entry.reference ?? '') === (input.reference ?? '')
+      ))
+      if (existing !== undefined) {
+        return {
+          workspace: root,
+          feature: 'demo',
+          task: target,
+          changed: false,
+          execution: existing.execution,
+        }
+      }
+      const execution = target.executionEntries.reduce((max, entry) => Math.max(max, entry.execution), 0) + 1
+      const entry: ExecutionEntry = {
+        execution,
+        status: input.status,
+        worker: input.worker ?? 'none',
+        ...(input.summary === undefined ? {} : { summary: input.summary }),
+        ...(input.reference === undefined ? {} : { reference: input.reference }),
+        ...(input.artifacts === undefined ? {} : { artifacts: input.artifacts }),
+      }
+      target.executionEntries = [...target.executionEntries, entry]
+      return {
+        workspace: root,
+        feature: 'demo',
+        task: target,
+        changed: true,
+        execution,
+      }
+    },
+  }
+  return { operations, current }
+}
+
+interface Harness {
+  operations: ReturnType<typeof createFinalReviewOperations>
+  tasks: FakeTasks
+  root: string
+  runState: WorkspaceRunState
+  reviewState: FinalReviewState
+  grantState: RunGrantState
+}
+
+async function harness(options: {
+  tasks: TaskView[]
+  run?: Partial<WorkspaceRunRecord>
+  review?: FinalReviewRecord
+  grant?: Partial<RunGrantRecord>
+}): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), 'superagent-final-review-'))
+  const tasks = fakeTasks(options.tasks, root)
+  const key = finalReviewStateKey(root, 'demo')
+  const reviewState: FinalReviewState = { version: 1, reviews: {} }
+  if (options.review !== undefined) {
+    reviewState.reviews[key] = { ...options.review, workspace: root }
+  }
+  const runState: WorkspaceRunState = { version: 1, sessions: {}, leases: {}, runs: {} }
+  runState.runs[workspaceRunStateKey(root, 'demo')] = {
+    workspace: root,
+    feature: 'demo',
+    planningSessionId: 'main',
+    owner: 'main',
+    grantId: 'grant-1',
+    status: 'waiting-review',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    maxConcurrent: 1,
+    tasks: {},
+    ...options.run,
+  }
+  const grantState: RunGrantState = {
+    version: 1,
+    grants: {
+      'grant-1': {
+        id: 'grant-1',
+        workspace: root,
+        feature: 'demo',
+        authorizedBy: 'main',
+        orchestrator: 'main',
+        issuedAt: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        status: 'started',
+        ...options.grant,
+      },
+    },
+  }
+  const store = {
+    async read() {
+      return { version: 1 as const, reviews: { ...reviewState.reviews } }
+    },
+    async run<T>(mutate: (state: FinalReviewState) => Promise<T>): Promise<T> {
+      return await mutate(reviewState)
+    },
+  } as unknown as FinalReviewStore
+  const runStore = {
+    async read() {
+      return runState
+    },
+    async run<T>(mutate: (state: WorkspaceRunState) => Promise<T>): Promise<T> {
+      return await mutate(runState)
+    },
+  } as unknown as WorkspaceRunStore
+  const grants = {
+    async run<T>(mutate: (state: RunGrantState) => Promise<T>): Promise<T> {
+      return await mutate(grantState)
+    },
+  } as unknown as RunGrantStore
+  const operations = createFinalReviewOperations(
+    { get: () => undefined, logger: { warn() {} } } as unknown as Context,
+    {
+      workspace: {
+        async requireBoundMain() {
+          return { workspace: { root } } as never
+        },
+      } as unknown as WorkspaceOperations,
+      tasks: tasks.operations as unknown as TaskOperations,
+      git: { async run() { return { stdout: '', stderr: '' } } } as unknown as GitRunner,
+      policies: {} as WorkerPolicyRegistry,
+      store,
+      runStore,
+      grants,
+      externalIssues: {
+        async close() {
+          throw new Error('the review settlement tests never close external issues')
+        },
+      } as unknown as Pick<ExternalIssueCloseOperations, 'close'>,
+    },
+  )
+  return { operations, tasks, root, runState, reviewState, grantState }
+}
+
+function agent(): Agent {
+  return { sessionId: 'test-main' } as unknown as Agent
+}
+
+function runOf(h: Harness): WorkspaceRunRecord {
+  const run = h.runState.runs[workspaceRunStateKey(h.root, 'demo')]
+  assert.ok(run, 'the test seeded a run record')
+  return run
+}
+
+function earlierFindingsReview(
+  reviewed: string[],
+  findingTaskNumbers: string[],
+): FinalReviewRecord {
+  return {
+    workspace: '',
+    feature: 'demo',
+    reviewer: 'code-review',
+    reviewerKind: 'main-controller',
+    verdict: 'findings',
+    summary: 'The first overall review cycle recorded findings.',
+    findings: ['The first overall review cycle recorded a finding.'],
+    findingTaskIds: findingTaskNumbers.map(number => `demo/${number}`),
+    reviewedTaskIds: reviewed.map(number => `demo/${number}`),
+    cycle: 1,
+    recordedAt: '2026-01-02T00:00:00.000Z',
+    file: '.scratch/demo/reviews/code-review.md',
+    referenceTaskId: `demo/${reviewed.at(-1) ?? '01'}`,
+    requestFingerprint: 'earlier-findings-review',
+  }
+}
+
+test('a pass review covering every current ticket settles a run left in needs-decision by findings', async () => {
+  const h = await harness({
+    tasks: [doneTask('01'), doneTask('02')],
+    run: {
+      status: 'needs-decision',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'review-findings',
+      stopTaskId: 'demo/01',
+      stopMessage: 'The earlier findings review left the run needs-decision.',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    },
+    review: earlierFindingsReview(['01'], ['02']),
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'review-findings' },
+  })
+  try {
+    assert.equal(runOf(h).status, 'needs-decision')
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.alreadyRecorded, false)
+    assert.equal(result.review?.verdict, 'pass')
+    assert.equal(result.review?.cycle, 2)
+    assert.deepEqual([...result.review!.reviewedTaskIds].sort(), ['demo/01', 'demo/02'])
+
+    const run = runOf(h)
+    assert.equal(run.status, 'completed', 'the stale needs-decision run record is advanced')
+    assert.equal(run.stopReason, undefined)
+    assert.equal(run.stopTaskId, undefined)
+    assert.equal(run.stopMessage, undefined)
+    assert.equal(run.stoppedAt, undefined)
+    assert.equal(run.grantId, 'grant-1')
+    assert.notEqual(run.updatedAt, '2026-01-02T00:00:00.000Z')
+    // The grant was already revoked at the earlier terminal needs-decision state.
+    assert.equal(h.grantState.grants['grant-1']?.status, 'revoked')
+    assert.equal(h.grantState.grants['grant-1']?.revokedReason, 'review-findings')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('an idempotent retry of the pass record settles a needs-decision run that was left behind', async () => {
+  const h = await harness({ tasks: [doneTask('01')] })
+  try {
+    const first = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(first.review?.cycle, 1)
+    assert.equal(runOf(h).status, 'completed')
+
+    // Simulate a crash between writing the pass review and settling the run:
+    // the pass record covers the current tickets, but the run is still
+    // needs-decision from an earlier findings verdict.
+    const run = runOf(h)
+    run.status = 'needs-decision'
+    run.stoppedAt = '2026-01-03T00:00:00.000Z'
+    run.stopReason = 'review-findings'
+    run.stopMessage = 'The earlier findings review left the run needs-decision.'
+
+    const retry = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(retry.alreadyRecorded, true)
+    assert.equal(retry.changed, false)
+    assert.equal(runOf(h).status, 'completed', 'the retry settles the stale run record')
+    assert.equal(runOf(h).stopReason, undefined)
+    assert.equal(runOf(h).stopMessage, undefined)
+    assert.equal(runOf(h).stoppedAt, undefined)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a pass review that does not cover every current ticket leaves a needs-decision run alone', async () => {
+  const h = await harness({ tasks: [doneTask('01')] })
+  try {
+    const first = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(first.review?.cycle, 1)
+    assert.equal(runOf(h).status, 'completed')
+
+    // Simulate a later, still-pending Task plus a stale pass record that only
+    // covers the previous ticket set, with the run put back in needs-decision.
+    h.tasks.current.push(task({ number: '02', execution: 'pending' }))
+    const existing = h.reviewState.reviews[finalReviewStateKey(h.root, 'demo')]
+    assert.ok(existing, 'the first pass review was recorded')
+    existing.findingTaskIds = ['demo/02']
+    const run = runOf(h)
+    run.status = 'needs-decision'
+    run.stoppedAt = '2026-01-03T00:00:00.000Z'
+    run.stopReason = 'review-findings'
+    run.stopMessage = 'A later review put the run back in needs-decision.'
+
+    const repeat = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(repeat.alreadyRecorded, true, 'the old pass record is the idempotent answer')
+    assert.equal(repeat.changed, false)
+    assert.equal(runOf(h).status, 'needs-decision', 'an uncovered pass never settles the run')
+    assert.equal(runOf(h).stopReason, 'review-findings')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a findings review on a needs-decision run keeps needs-decision and its old stop message', async () => {
+  const h = await harness({
+    tasks: [doneTask('01'), doneTask('02')],
+    run: {
+      status: 'needs-decision',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'review-findings',
+      stopMessage: 'The earlier findings review left the run needs-decision.',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    },
+    review: earlierFindingsReview(['01'], ['02']),
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'review-findings' },
+  })
+  try {
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'A later review still finds a problem.',
+      findings: ['Another concrete finding.'],
+      findingTasks: [{ title: 'Resolve the next finding' }],
+    })
+    assert.equal(result.review?.verdict, 'findings')
+    assert.equal(result.review?.cycle, 2)
+    assert.equal(result.createdTaskIds.length, 1, 'the findings review creates one follow-up Task')
+
+    const run = runOf(h)
+    assert.equal(run.status, 'needs-decision')
+    assert.equal(run.stopReason, 'review-findings')
+    assert.equal(run.stopMessage, 'The earlier findings review left the run needs-decision.')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('the waiting-review path is unchanged: pass completes the run and revokes the grant', async () => {
+  const h = await harness({ tasks: [doneTask('01')] })
+  try {
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.review?.verdict, 'pass')
+    const run = runOf(h)
+    assert.equal(run.status, 'completed')
+    assert.equal(run.stopReason, undefined)
+    assert.equal(h.grantState.grants['grant-1']?.status, 'revoked')
+    assert.equal(h.grantState.grants['grant-1']?.revokedReason, 'completed')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('the waiting-review path is unchanged: findings marks needs-decision and revokes the grant', async () => {
+  const h = await harness({ tasks: [doneTask('01')] })
+  try {
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'The overall review recorded findings.',
+      findings: ['The header test is missing.'],
+      findingTasks: [{ title: 'Add the header test' }],
+    })
+    assert.equal(result.review?.verdict, 'findings')
+    const run = runOf(h)
+    assert.equal(run.status, 'needs-decision')
+    assert.equal(run.stopReason, 'review-findings')
+    assert.ok(run.stopMessage?.includes(result.review!.file))
+    assert.equal(h.grantState.grants['grant-1']?.status, 'revoked')
+    assert.equal(h.grantState.grants['grant-1']?.revokedReason, 'review-findings')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
