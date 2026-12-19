@@ -468,7 +468,7 @@ export function WorkspacePanel({
   }
 
   return (
-    <div style={{ padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
+    <div style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
       <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
       <div style={{ color: labelSecondary, marginBottom: 12 }}>
         {t('panel.subtitle')}
