@@ -1,0 +1,615 @@
+/**
+ * Session panel run activity section: one row per run, expanding into the
+ * run's tickets.
+ *
+ * `observe(sessionId)` returns an observable snapshot for the DSH
+ * `sessionPanelActivities` service. It starts reading the Host's read-only
+ * `activity` action only when the snapshot is subscribed, refreshes while that
+ * subscription lives, and stops the timer and every further read on
+ * unsubscribe. It never writes any state: the Host read is a GET and the only
+ * command this module can send is the explicit human stop action.
+ *
+ * Elapsed time comes from the real records: the run record's `startedAt`
+ * while executing, and the integration queue request's `startedAt` while the
+ * run waits in `waiting-integration`.
+ */
+
+import {
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
+import type { WorkspaceRunStopRequest } from './api.js'
+import { fallbackTranslator } from './messages.js'
+import type {
+  ClientObservableSnapshot,
+  ClientSessionPanelActivityItem,
+  Translator,
+} from './types.js'
+import { readWorkspacePanel } from './remote-read.js'
+import type { WorkspaceReadTransport } from './remote-read.js'
+import {
+  isWorkspaceRunActivityRead,
+  runActivityStatusOf,
+  ticketActivityStatusOf,
+} from '../run-activity-contract.js'
+import type {
+  RunActivityRun,
+  RunActivityStatus,
+  RunActivityTicket,
+  RunActivityWaitingRequest,
+  WorkspaceRunActivityRead,
+} from '../run-activity-contract.js'
+
+/** Empty list handed out before the first read; one stable reference per center. */
+const EMPTY_ITEMS: readonly ClientSessionPanelActivityItem[] = []
+
+/** How often the snapshot re-evaluates elapsed labels and refreshes its read. */
+const TICK_MS = 1_000
+
+/** Run record statuses whose run can still be stopped through `superagent_run`. */
+const STOPPABLE_RUN_STATUSES = new Set(['running', 'waiting-integration', 'waiting-review'])
+
+/** Options of one client activation's run activity registration. */
+export interface RunActivityRegistrationDeps {
+  /** Same-origin read transport, when the page origin supports it. */
+  readonly transport: WorkspaceReadTransport | undefined
+  /** Host `superagent-run` command bridge (the stop action's only writer). */
+  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  /** Locale-bound translator for this plugin's namespace. */
+  readonly t: Translator
+}
+
+/** Props of the expanded run body slot entry. */
+export interface RunActivityContentProps {
+  /** Owning Session of the activity item. */
+  readonly sessionId?: string
+  /** Activity item id (`run:<feature>`) whose tickets are shown. */
+  readonly itemId?: string
+  /** Locale-bound translator for this plugin's namespace. */
+  readonly t?: Translator
+}
+
+/** The run activity section and expanded body, created for one Client activation. */
+export interface RunActivityRegistration {
+  /** The `observe` callback registered with `sessionPanelActivities`. */
+  readonly observe: (sessionId: string) => ClientObservableSnapshot<readonly ClientSessionPanelActivityItem[]>
+  /** Expanded body component for `conversation.session.panel.activity.item.content`. */
+  readonly Content: (props: RunActivityContentProps) => ReactNode
+  /** Stop timers and drop subscriptions. */
+  readonly dispose: () => void
+}
+
+interface SessionState {
+  readonly sessionId: string
+  read: WorkspaceRunActivityRead | undefined
+  items: readonly ClientSessionPanelActivityItem[]
+  signature: string
+  revision: number
+  readonly listeners: Set<() => void>
+  timer: ReturnType<typeof setInterval> | undefined
+  generation: number
+  refreshing: boolean
+  readonly stopFunctions: Map<string, () => Promise<boolean>>
+  snapshot: ClientObservableSnapshot<readonly ClientSessionPanelActivityItem[]> | undefined
+}
+
+/**
+ * Create the run activity registration for one Client activation.
+ * @param deps - read transport, stop command bridge, and locale translator.
+ * @returns the `observe` snapshot factory, the expanded content component and a disposer.
+ */
+export function createRunActivityRegistration(deps: RunActivityRegistrationDeps): RunActivityRegistration {
+  const sessions = new Map<string, SessionState>()
+
+  function stateOf(sessionId: string): SessionState {
+    let state = sessions.get(sessionId)
+    if (state === undefined) {
+      state = {
+        sessionId,
+        read: undefined,
+        items: EMPTY_ITEMS,
+        signature: '',
+        revision: 0,
+        listeners: new Set(),
+        timer: undefined,
+        generation: 0,
+        refreshing: false,
+        stopFunctions: new Map(),
+        snapshot: undefined,
+      }
+      sessions.set(sessionId, state)
+    }
+    return state
+  }
+
+  function notify(state: SessionState): void {
+    for (const listener of [...state.listeners]) listener()
+  }
+
+  function publish(state: SessionState): void {
+    const next = state.read === undefined ? EMPTY_ITEMS : buildItems(state, state.read, Date.now())
+    const signature = itemsSignature(next)
+    if (signature === state.signature) return
+    state.signature = signature
+    state.items = next
+    state.revision += 1
+    notify(state)
+  }
+
+  async function refresh(state: SessionState): Promise<void> {
+    if (deps.transport === undefined || state.refreshing) return
+    const generation = state.generation
+    state.refreshing = true
+    try {
+      const result = await readWorkspacePanel(deps.transport, state.sessionId, { action: 'activity' })
+      if (generation !== state.generation) return
+      state.read = result.kind === 'value' && isWorkspaceRunActivityRead(result.value) ? result.value : undefined
+      publish(state)
+    } catch {
+      if (generation !== state.generation) return
+      // A failed read is "no readable activity", never an invented state.
+      state.read = undefined
+      publish(state)
+    } finally {
+      if (generation === state.generation) state.refreshing = false
+    }
+  }
+
+  function start(state: SessionState): void {
+    state.generation += 1
+    state.refreshing = false
+    const generation = state.generation
+    void refresh(state)
+    state.timer = setInterval(() => {
+      if (generation !== state.generation) return
+      // Re-evaluate elapsed labels from the last read first, so the row
+      // updates every second even before the next read returns.
+      publish(state)
+      void refresh(state)
+    }, TICK_MS)
+  }
+
+  function stop(state: SessionState): void {
+    state.generation += 1
+    state.refreshing = false
+    if (state.timer !== undefined) {
+      clearInterval(state.timer)
+      state.timer = undefined
+    }
+  }
+
+  function subscribe(sessionId: string, listener: () => void): () => void {
+    const state = stateOf(sessionId)
+    state.listeners.add(listener)
+    if (state.listeners.size === 1) start(state)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      state.listeners.delete(listener)
+      if (state.listeners.size === 0) stop(state)
+    }
+  }
+
+  function observe(sessionId: string): ClientObservableSnapshot<readonly ClientSessionPanelActivityItem[]> {
+    const state = stateOf(sessionId)
+    if (state.snapshot === undefined) {
+      state.snapshot = {
+        getSnapshot: () => state.items,
+        subscribe: listener => subscribe(sessionId, listener),
+      }
+    }
+    return state.snapshot
+  }
+
+  /**
+   * Soft stop callback for the panel's built-in two-press stop control. The
+   * built-in control owns the confirmation; hard stop is offered explicitly
+   * in the expanded body through the same `superagent_run` stop action.
+   */
+  function stopFunctionOf(state: SessionState, feature: string): () => Promise<boolean> {
+    let stopFunction = state.stopFunctions.get(feature)
+    if (stopFunction === undefined) {
+      stopFunction = async (): Promise<boolean> => {
+        try {
+          return stopAccepted(await deps.stopRun(state.sessionId, { action: 'stop', feature, mode: 'soft' }))
+        } catch {
+          return false
+        }
+      }
+      state.stopFunctions.set(feature, stopFunction)
+    }
+    return stopFunction
+  }
+
+  function buildItems(
+    state: SessionState,
+    read: WorkspaceRunActivityRead,
+    now: number,
+  ): readonly ClientSessionPanelActivityItem[] {
+    return read.runs.map((run): ClientSessionPanelActivityItem => {
+      const time = runTimeOf(run)
+      return {
+        id: run.id,
+        status: run.status,
+        text: runTextOf(run, now, deps.t),
+        ...(time === undefined ? {} : { time }),
+        action: { kind: 'expand' },
+        details: { description: runDescriptionOf(run, deps.t) },
+        ...(STOPPABLE_RUN_STATUSES.has(run.runStatus)
+          ? { onStop: stopFunctionOf(state, run.feature) }
+          : {}),
+      }
+    })
+  }
+
+  function Content(props: RunActivityContentProps): ReactNode {
+    const sessionId = props.sessionId
+    const itemId = props.itemId
+    const subscribeForContent = useCallback((listener: () => void) => (
+      sessionId === undefined || sessionId === '' ? () => {} : subscribe(sessionId, listener)
+    ), [sessionId])
+    const getRevision = useCallback(() => (
+      sessionId === undefined || sessionId === '' ? 0 : stateOf(sessionId).revision
+    ), [sessionId])
+    useSyncExternalStore(subscribeForContent, getRevision, getRevision)
+
+    if (sessionId === undefined || sessionId === '' || itemId === undefined || itemId === '') return null
+    const run = stateOf(sessionId).read?.runs.find(candidate => candidate.id === itemId)
+    if (run === undefined) return null
+    return (
+      <RunActivityBody
+        run={run}
+        sessionId={sessionId}
+        stopRun={deps.stopRun}
+        t={props.t ?? deps.t ?? fallbackTranslator}
+      />
+    )
+  }
+
+  return {
+    observe,
+    Content,
+    dispose() {
+      for (const state of sessions.values()) stop(state)
+      sessions.clear()
+    },
+  }
+}
+
+/**
+ * A stable textual signature of the item list. `onStop` identities change per
+ * refresh only when the run stops being stoppable, so its presence is enough.
+ */
+function itemsSignature(items: readonly ClientSessionPanelActivityItem[]): string {
+  return items.map((item) => {
+    const details = item.details
+    return [
+      item.id,
+      item.status,
+      item.text,
+      String(item.time),
+      details?.title ?? '',
+      details?.statusText ?? '',
+      (details?.description ?? []).join('\u0001'),
+      item.onStop === undefined ? '' : 'stop',
+    ].join('\u0002')
+  }).join('\u0003')
+}
+
+function isoMs(value: string | undefined): number | undefined {
+  if (typeof value !== 'string' || value === '') return undefined
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function secondsSince(value: string | undefined, now: number): number | undefined {
+  const at = isoMs(value)
+  if (at === undefined) return undefined
+  return Math.max(0, Math.floor((now - at) / 1000))
+}
+
+/** Prefer the queue request actually running; otherwise the first pending one. */
+function pickWaitRequest(run: RunActivityRun): RunActivityWaitingRequest | undefined {
+  const requests = run.waiting?.requests ?? []
+  return requests.find(request => request.status === 'running')
+    ?? requests.find(request => request.status === 'queued' || request.status === undefined)
+    ?? requests[0]
+}
+
+/**
+ * Trailing timestamp the DSH panel uses for ordering and its own built-in
+ * elapsed/relative rendering. Suspended runs use the waited queue request's
+ * `startedAt`, which is also the origin of the "已运行 Ns" label in the text.
+ */
+function runTimeOf(run: RunActivityRun): number | undefined {
+  if (run.waiting?.reason === 'waiting-integration') {
+    const request = pickWaitRequest(run)
+    return isoMs(request?.startedAt) ?? isoMs(run.updatedAt) ?? isoMs(run.startedAt)
+  }
+  if (run.waiting?.reason === 'waiting-review') return isoMs(run.updatedAt) ?? isoMs(run.startedAt)
+  if (run.runStatus === 'running') return isoMs(run.startedAt)
+  if (run.runStatus === 'stopped' || run.runStatus === 'completed' || run.runStatus === 'needs-decision') {
+    return isoMs(run.stoppedAt) ?? isoMs(run.updatedAt)
+  }
+  return isoMs(run.updatedAt) ?? isoMs(run.startedAt)
+}
+
+function runTextOf(run: RunActivityRun, now: number, t: Translator): string {
+  const head = `${run.feature} · ${t('activity.orchestrator', { orchestrator: run.orchestrator })}`
+  if (run.waiting?.reason === 'waiting-integration') {
+    const request = pickWaitRequest(run)
+    if (request === undefined) return `${head} · ${t('activity.wait.queue')}`
+    const seconds = secondsSince(request.startedAt, now)
+    if (seconds === undefined) {
+      return `${head} · ${t('activity.wait.integrateQueued', { kind: request.kind, task: request.task })}`
+    }
+    return `${head} · ${t('activity.wait.integrate', { kind: request.kind, task: request.task, seconds })}`
+  }
+  if (run.waiting?.reason === 'waiting-review') {
+    const seconds = secondsSince(run.updatedAt, now) ?? 0
+    return `${head} · ${t('activity.wait.review', { seconds })}`
+  }
+  return head
+}
+
+function runDescriptionOf(run: RunActivityRun, t: Translator): readonly string[] {
+  const lines: string[] = []
+  if (run.state !== undefined) {
+    lines.push(t('activity.counts', {
+      done: run.state.counts.done,
+      total: run.state.counts.total,
+      blocked: run.state.counts.blocked,
+      ready: run.state.counts.ready,
+    }))
+    if (run.state.flags.length > 0) {
+      lines.push(t('activity.flags', { flags: run.state.flags.map(flag => flagLabel(flag, t)).join(', ') }))
+    }
+  }
+  if (run.waiting?.reason === 'waiting-review') lines.push(t('activity.waitReview.reason'))
+  if (run.waitReason !== undefined && run.waitReason !== '') lines.push(run.waitReason)
+  if (run.stopMessage !== undefined && run.stopMessage !== '') lines.push(run.stopMessage)
+  return lines
+}
+
+function flagLabel(flag: string, t: Translator): string {
+  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
+    return t(`activity.flag.${flag}`)
+  }
+  return flag
+}
+
+function stopAccepted(value: unknown): boolean {
+  if (value !== null && typeof value === 'object') {
+    const stopRequested = (value as { stopRequested?: unknown }).stopRequested
+    if (stopRequested === false) return false
+  }
+  return true
+}
+
+function stopMessageOf(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const message = (value as { message?: unknown }).message
+  return typeof message === 'string' && message.trim() !== '' ? message : undefined
+}
+
+interface RunActivityBodyProps {
+  readonly run: RunActivityRun
+  readonly sessionId: string
+  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  readonly t: Translator
+}
+
+function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): ReactNode {
+  return (
+    <div data-run-activity-content={run.id}>
+      {run.tickets.length === 0
+        ? <div data-run-activity-tickets-empty="">{t('activity.tickets.empty')}</div>
+        : (
+          <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+            {run.tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
+          </ul>
+        )}
+      <RunStopControl run={run} sessionId={sessionId} stopRun={stopRun} t={t} />
+    </div>
+  )
+}
+
+/** One 28px ticket row: number, ellipsized title, state icon. Never a Worker name. */
+function TicketRow({ ticket, t }: { readonly ticket: RunActivityTicket; readonly t: Translator }): ReactNode {
+  return (
+    <li
+      data-run-activity-ticket={ticket.id}
+      data-ticket-state={ticket.state}
+      title={`${ticket.number} ${ticket.title}`}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        height: 28,
+        minHeight: 28,
+        maxHeight: 28,
+        overflow: 'hidden',
+        lineHeight: '20px',
+        fontSize: 12,
+      }}
+    >
+      <span data-run-activity-ticket-number="" style={{ flex: 'none', fontVariantNumeric: 'tabular-nums' }}>
+        {ticket.number}
+      </span>
+      <span
+        data-run-activity-ticket-title=""
+        style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+      >
+        {ticket.title}
+      </span>
+      <span
+        role="img"
+        data-run-activity-ticket-state={ticket.state}
+        aria-label={t(`activity.ticket.state.${ticket.state}`)}
+        style={{ flex: 'none', display: 'inline-flex', alignItems: 'center' }}
+      >
+        <TicketStateIcon state={ticket.state} />
+      </span>
+    </li>
+  )
+}
+
+function TicketStateIcon({ state }: { readonly state: RunActivityStatus }): ReactNode {
+  let inner: ReactNode
+  switch (state) {
+    case 'running':
+      inner = <circle cx="8" cy="8" r="3" fill="currentColor" />
+      break
+    case 'attention':
+      inner = (
+        <>
+          <path d="M8 4.75V8.6" stroke="currentColor" strokeWidth="1.33" strokeLinecap="round" />
+          <circle cx="8" cy="10.9" r="0.85" fill="currentColor" />
+        </>
+      )
+      break
+    case 'waiting':
+      inner = <path d="M8 4.75V8.15L10.35 9.55" stroke="currentColor" strokeWidth="1.33" strokeLinecap="round" strokeLinejoin="round" />
+      break
+    case 'done':
+      inner = <path d="M5.25 8.15L7.1 10L10.95 6.15" stroke="currentColor" strokeWidth="1.33" strokeLinecap="round" strokeLinejoin="round" />
+      break
+    case 'failed':
+      inner = <path d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25" stroke="currentColor" strokeWidth="1.33" strokeLinecap="round" />
+      break
+    case 'canceled':
+      inner = <path d="M5.4 5.4L10.6 10.6" stroke="currentColor" strokeWidth="1.33" strokeLinecap="round" />
+      break
+    case 'inactive':
+    default:
+      inner = <path d="M5.35 8H10.65" stroke="currentColor" strokeWidth="1.33" strokeLinecap="round" />
+      break
+  }
+  return (
+    <svg
+      width={14}
+      height={14}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      data-ticket-state-icon={state}
+      style={{ display: 'block', flex: 'none' }}
+    >
+      <circle cx="8" cy="8" r="6.333" stroke="currentColor" strokeWidth="1.333" />
+      {inner}
+    </svg>
+  )
+}
+
+type StopPhase = 'idle' | 'armed' | 'stopping' | 'requested' | 'failed'
+
+interface RunStopControlProps {
+  readonly run: RunActivityRun
+  readonly sessionId: string
+  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  readonly t: Translator
+}
+
+/**
+ * Explicit stop control of the expanded run body. Two presses are required
+ * (the first arms, the second sends); the mode radios reuse `superagent_run`'s
+ * soft / hard stop semantics. The panel's own row stop button is the soft
+ * stop through the same command.
+ */
+function RunStopControl({ run, sessionId, stopRun, t }: RunStopControlProps): ReactNode {
+  const [mode, setMode] = useState<'soft' | 'hard'>('soft')
+  const [phase, setPhase] = useState<StopPhase>('idle')
+  const [notice, setNotice] = useState<string | undefined>(undefined)
+
+  useEffect(() => {
+    setPhase('idle')
+    setNotice(undefined)
+  }, [run.id])
+
+  if (!STOPPABLE_RUN_STATUSES.has(run.runStatus)) return null
+
+  const press = (): void => {
+    if (phase === 'stopping') return
+    if (phase !== 'armed') {
+      setPhase('armed')
+      setNotice(undefined)
+      return
+    }
+    setPhase('stopping')
+    void (async () => {
+      try {
+        const value = await stopRun(sessionId, { action: 'stop', feature: run.feature, mode })
+        if (stopAccepted(value)) {
+          setPhase('requested')
+          setNotice(stopMessageOf(value) ?? t('activity.stop.requested'))
+        } else {
+          setPhase('failed')
+          setNotice(t('activity.stop.failed'))
+        }
+      } catch (error) {
+        setPhase('failed')
+        setNotice(error instanceof Error && error.message !== '' ? error.message : t('activity.stop.failed'))
+      }
+    })()
+  }
+
+  return (
+    <div
+      data-run-activity-stop-control={run.id}
+      style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)', fontSize: 12 }}
+    >
+      <fieldset style={{ border: 'none', padding: 0, margin: '0 0 6px', display: 'flex', gap: 10, alignItems: 'center' }}>
+        <legend style={{ padding: 0, marginRight: 6 }}>{t('activity.stop.mode')}</legend>
+        <label style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+          <input
+            type="radio"
+            name={`run-activity-stop-mode-${run.id}`}
+            value="soft"
+            checked={mode === 'soft'}
+            disabled={phase === 'stopping'}
+            onChange={() => { setMode('soft'); setPhase('idle') }}
+          />
+          <span>{t('activity.stop.soft')}</span>
+        </label>
+        <label style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+          <input
+            type="radio"
+            name={`run-activity-stop-mode-${run.id}`}
+            value="hard"
+            checked={mode === 'hard'}
+            disabled={phase === 'stopping'}
+            onChange={() => { setMode('hard'); setPhase('idle') }}
+          />
+          <span>{t('activity.stop.hard')}</span>
+        </label>
+      </fieldset>
+      <button
+        type="button"
+        data-run-activity-stop=""
+        data-stop-state={phase}
+        aria-label={t('activity.stop.aria', { feature: run.feature })}
+        disabled={phase === 'stopping'}
+        onClick={press}
+      >
+        {phase === 'armed'
+          ? t('activity.stop.confirm')
+          : phase === 'stopping'
+            ? t('activity.stop.stopping')
+            : t('activity.stop.button')}
+      </button>
+      {notice === undefined
+        ? null
+        : <div data-run-activity-stop-notice="" style={{ marginTop: 4 }}>{notice}</div>}
+    </div>
+  )
+}
+
+/**
+ * Re-export the pure status helpers used by this module so tests and the
+ * generated declaration keep the same names as the shared contract.
+ */
+export { runActivityStatusOf, ticketActivityStatusOf }

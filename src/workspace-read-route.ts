@@ -3,14 +3,19 @@
  *
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
- * read-only `overview`, `init-status`, `need-you` and `state` reads, resolves
- * the live Agent from the request's current Session id, and calls the same
- * Workspace/Init/Task operations the panel session command uses. `state` is
- * the same feature-state projection the `superagent_status` tool returns; both
- * call `createFeatureStateReader` (which wraps the one `feature-state.ts`
- * derivation) and neither entry writes. The route never creates an Agent,
- * mutates Workspace state, or exposes a write action. When WebServer is absent
- * the plugin still loads and the Client keeps its session-command fallback.
+ * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`
+ * and `state` reads, resolves the live Agent from the request's current Session
+ * id, and calls the same Workspace/Init/Task operations the panel session
+ * command uses. `state` is the same feature-state projection the
+ * `superagent_status` tool returns; both call `createFeatureStateReader`
+ * (which wraps the one `feature-state.ts` derivation) and neither entry
+ * writes. `activity` is the Session panel's run activity read: it copies that
+ * same feature-state projection and adds the run's tickets and its real
+ * suspension wait from the run and integration queue records. The route never
+ * creates an Agent, mutates Workspace state, or exposes a write action. When
+ * WebServer is absent the plugin still loads and the Client keeps its
+ * session-command fallback (the `repositories` and `activity` reads have no
+ * command fallback).
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -31,6 +36,8 @@ import { createFeatureStateReader } from './feature-state-tools.js'
 import type { FeatureStateReader } from './feature-state-tools.js'
 import { createWorkspaceRepositoriesReader } from './repository-state.js'
 import type { WorkspaceRepositoriesReader } from './repository-state.js'
+import { createWorkspaceRunActivityReader } from './run-activity.js'
+import type { WorkspaceRunActivityReader } from './run-activity.js'
 
 /**
  * Conservative Git limits for the direct `handleWorkspaceReadRequest` default.
@@ -41,9 +48,8 @@ const DEFAULT_READ_GIT_LIMITS = { timeoutMs: 30_000, concurrency: 2 } as const
 
 /**
  * The read actions this route accepts. They are the shared panel contract
- * actions plus `state`, which this route adds for the feature-state read.
- * `panel-read-contract.ts` (outside this Task's write scope) still names only
- * the Client-visible actions, so the extra action is admitted here.
+ * actions (including `activity`) plus `state`, which this route adds for the
+ * feature-state read and which the Client itself does not request directly.
  */
 type WorkspaceReadRouteAction = WorkspacePanelReadQuery['action'] | 'state'
 
@@ -127,6 +133,9 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   if (action === 'state' && path !== null) {
     throw invalidRequest('The state read accepts no path.')
   }
+  if (action === 'activity' && path !== null) {
+    throw invalidRequest('The activity read accepts no path.')
+  }
   return {
     sessionId,
     action,
@@ -141,6 +150,7 @@ async function executeRead(
   taskOperations: TaskOperations,
   featureStates: FeatureStateReader,
   repositories: WorkspaceRepositoriesReader,
+  runActivity: WorkspaceRunActivityReader,
   query: WorkspaceReadRouteQuery,
   signal: AbortSignal,
 ): Promise<unknown> {
@@ -174,6 +184,12 @@ async function executeRead(
     // superagent-workspace command fallback; an unbound/unknown Workspace is
     // the empty result, which the Client renders as no rows.
     return await repositories.read({ agent, signal })
+  }
+  if (query.action === 'activity') {
+    // The Session panel's run activity section: one row per run related to
+    // this Session, carrying the shared feature-state projection (the same
+    // one `state` returns) with its tickets and the real suspension wait.
+    return await runActivity.read({ agent, sessionId: query.sessionId, signal })
   }
   return await initOperations.status({
     agent,
@@ -209,6 +225,8 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
  *   same reader the tool registration uses.
  * @param repositories - reader for the `repositories` action; defaults to a
  *   reader over the configured operations with a conservative local Git runner.
+ * @param runActivity - reader for the `activity` action; defaults to the shared
+ *   feature-state read plus the plugin's run and integration queue stores.
  * @returns JSON success or a stable typed error envelope.
  */
 export async function handleWorkspaceReadRequest(
@@ -225,11 +243,15 @@ export async function handleWorkspaceReadRequest(
     operations,
     createGitRunner(DEFAULT_READ_GIT_LIMITS),
   ),
+  runActivity: WorkspaceRunActivityReader = createWorkspaceRunActivityReader({
+    features: featureStates,
+    tasks: taskOperations,
+  }),
 ): Promise<Response> {
   try {
     const query = parseQuery(new URL(request.url))
     const value = await executeRead(
-      ctx, operations, initOperations, taskOperations, featureStates, repositories, query, request.signal,
+      ctx, operations, initOperations, taskOperations, featureStates, repositories, runActivity, query, request.signal,
     )
     return successResponse(value)
   } catch (error) {
@@ -267,6 +289,7 @@ export function registerWorkspaceReadRoute(
   // feature-state.ts derivation the tool registration uses.
   const featureStates = createFeatureStateReader(ctx, { workspace: operations, tasks: taskOperations })
   const repositories = createWorkspaceRepositoriesReader(operations, git)
+  const runActivity = createWorkspaceRunActivityReader({ features: featureStates, tasks: taskOperations })
   ctx.inject(['webServer'], (scope) => {
     const webServer = (scope as unknown as { webServer?: WorkspaceReadWebServer }).webServer
     if (webServer === undefined) return
@@ -281,6 +304,7 @@ export function registerWorkspaceReadRoute(
         request,
         featureStates,
         repositories,
+        runActivity,
       ),
     }
     if (typeof scope.effect === 'function') {

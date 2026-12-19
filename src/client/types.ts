@@ -7,6 +7,7 @@
  */
 
 import type { ReactNode } from 'react'
+import type { RunActivityStatus } from '../run-activity-contract.js'
 
 /** Translator handed to a slot component through the DSH locale seat. */
 export type Translator = (key: string, params?: Record<string, string | number>) => string
@@ -122,6 +123,38 @@ export interface ClientCommandViewProps {
   readonly t?: Translator
 }
 
+/** Optional hover-card details of one Session panel activity item. */
+export interface ClientSessionPanelActivityDetails {
+  title?: string | null
+  statusText?: string
+  description?: readonly string[]
+}
+
+/** One Session panel activity item (the structural subset this bundle reports). */
+export interface ClientSessionPanelActivityItem {
+  readonly id: string
+  readonly status: RunActivityStatus
+  readonly text: string
+  readonly time?: number | string | null
+  readonly action?: { readonly kind: 'expand' } | { readonly kind: 'goto'; readonly onClick: () => void }
+  readonly details?: ClientSessionPanelActivityDetails
+  readonly onStop?: () => Promise<boolean | void> | boolean | void
+}
+
+/** One activity registered in the DSH Session panel's activities service. */
+export interface ClientSessionPanelActivity {
+  readonly id: string
+  readonly title: () => string
+  readonly order?: number
+  readonly showOnIsland?: boolean
+  readonly observe: (sessionId: string) => ClientObservableSnapshot<readonly ClientSessionPanelActivityItem[]>
+}
+
+/** The DSH Session panel's `sessionPanelActivities` service (optional client capability). */
+export interface ClientSessionPanelActivities {
+  register(activity: ClientSessionPanelActivity): () => void
+}
+
 /** Client plugin context: services declared in the client `inject` list. */
 export interface ClientContext {
   readonly slots: ClientSlots
@@ -130,6 +163,13 @@ export interface ClientContext {
   readonly uiWorkspace?: ClientWorkspaceNavigation
   readonly remote?: { readonly commands?: ClientCommandsRemote }
   readonly locale?: ClientLocale
+  readonly sessionPanelActivities?: ClientSessionPanelActivities
   effect?(callback: () => (() => void) | void, label?: string): void
   get?(name: string): unknown
+  /**
+   * Cordis client scope injection: runs the callback with a child context once
+   * the named optional services are available. The callback returns nothing
+   * or a disposer; the bundle uses it only to wait for `sessionPanelActivities`.
+   */
+  inject?(names: readonly string[], callback: (scope: ClientContext) => void | (() => void)): unknown
 }
