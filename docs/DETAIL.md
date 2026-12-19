@@ -59,6 +59,7 @@
 | `superagent_portfolio` | 仅常驻总控会话可用的跨 Workspace 调度：`workspaces`、`need_you`、`status`、`authority_status`（读持久 run 权限）、`delegate`（带显式 `workspace` root 与 `(workspace, feature)`；依据为 run 权限 ∪ 批次授权），以及批次 `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance` |
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
 | `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
+| `superagent_git` | 主干边界内的 push / PR / merge：`status` 只读返回各仓库槽位的主干（remote HEAD 记录 + `main`/`master` 保留字）与已分配分支；`push` push 已分配分支；`create_pr` 创建 PR（目标可为任意分支，包括 `main`）；`merge` 把中间分支合进自己的 feat 分支。任何推进主干的动作都以 `trunk-advance-forbidden` 拒绝 |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
 | `workspace-grill-with-docs` skill | spec 前的可选需求 Grill；仅人可调用 |
 | `workspace-run` skill | 编排循环；仅人可调用 |
@@ -84,7 +85,7 @@
 - 编排者权限是角色白名单（run/task/task_packet/worker/review + 只读；不含发消息工具）：可用 `superagent_review` 的 `status` / `record`（不含 `findingTasks`）/ `auxiliary` 做该 feature 的整体 review；不能建票、改验收、写 Context 权威、关闭外部 issue 或改权限边界；越权调用有稳定错误码；编排者的 Workspace 校验走 grant 的根路径而不是它自己的绑定。
 - 总控权限是更窄的角色白名单（`superagent_portfolio` + 只读）：可跨 Workspace 读 `need_you` / run 状态，读持久 run 权限（`authority_status`），并以显式 `workspace` root 为 `(workspace, feature)` delegate。开工依据是**持久 run 权限范围 ∪ 已授权批次仍 `pending` 的条目**：范围内无需批次，范围外仍须批次，两者都不命中以 `batch-item-not-authorized` 拒绝；run 权限不过期、可撤销，撤销只挡新开工、在跑的 run 继续。它不能授予 / 扩大 / 撤销 run 权限，不能建票、改验收/权限边界、写 Context 权威，越权调用返回 `PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED` / `PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN`；它不绑定任何 Workspace，显式 root 查插件自己的 Workspace 记录，不读 cwd。
 - 集成前按实际变更路径校验 Task Packet 分配范围；范围外提交不得集成。
-- 所有代码外部动作（PR、git push、主干合并、发布）都不由插件执行；唯一的外部 issue 写入是上文人显式触发的 bug 票推送；导入只 GET 读取外部 issue，绝不改标签/评论/指派/状态。
+- 代码外部动作按主干边界执行：`superagent_git` 可 push 已分配分支、创建 PR（目标可为任意分支，包括 `main` / `master`），可把中间分支合进自己的 feat 分支；任何会让主干前进的动作（merge / rebase / cherry-pick 到主干，或直接 push 到主干）都以 `trunk-advance-forbidden` 拒绝。主干 = 仓库 remote HEAD 记录的分支 + 保留字 `main` / `master`；在主干上打 tag 不算推进内容。主干合并、最终 PR 审核与发布始终由人决定。外部 issue 写入仍只有人显式触发的 bug 票推送；导入只 GET 读取外部 issue，绝不改标签/评论/指派/状态。
 
 ## Host 配置要求
 
@@ -121,7 +122,7 @@ verify:
 - 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由主控或编排者自己 review。
 - 预 PR 的 review 文件不自动迁移到 PR 目录，由人在建 PR 后迁移。
 - 活动租约的持有者活跃判定用本 Host 的 `ctx.agents` 注册表；跨进程同时运行两个 Host 不在本插件的并发模型内（持久租约与心跳会记录 stale 原因，但不提供跨进程的分布式锁）。
-- 集成只做本地 merge；PR、git 推送与主干合并始终由人决定。
+- 集成本身只做本地 merge；push / PR / 合并到自己的 feat 分支是主控显式调用的独立 `superagent_git` 能力，主干推进一律被拒，主干合并与最终 PR 审核始终由人决定。
 - 需求 Grill 在全局 `grilling` / `domain-modeling` 任一不可用时，缺失部分使用插件内嵌的精简 fallback；fallback 与全局 skill 的同步更新留待后续。
 - 需求 Grill 的提问卡片依赖当前 Session 中可用的 DSH `ask_user_question` 工具；不可用时会回退到原有文字提问协议，不另建问题 UI。
 - 可衡量的 token 有效比指标尚未实现，当前只靠设计约束（文档只读一次、输入只带必要信息、不保存问答等）。

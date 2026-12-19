@@ -99,7 +99,7 @@
 - 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区，以及人显式推送或导入时写入的 `External`。
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 分开。
 - 按 `Blocked by` 与执行状态计算就绪 frontier；未解析的阻塞项使任务不适格并报告。
-- Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立，不 fetch/rebase/push。
+- Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立；已分配分支可 fetch / push、可创建 PR，但不 rebase 到需求分支（集成仍是非快进 merge，见「主干边界」）。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；缺资源拒绝，不自动扩范围。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录；工具/skill 由 Task Packet 限制，插件编排工具对 Worker 禁用，`structured_output` 保留。
 - Report 校验：`done` 必须有验证证据，非 `done` 必须说明原因/已完成部分；写 Task 的 `done` Report 还必须在可选 `commits` 字段列出至少一个 commit SHA；`done` 回写为 `review`。
@@ -127,7 +127,7 @@
 - 验证失败 blocked 后，下一次显式 `/workspace-run`（新授权）只重跑验证、不重派 Worker；通过则票 `done` 并清理任务 worktree/分支。验证运行不得改动 git 现场，脏了报告失败、不算通过。
 - 集成成功后清理干净的任务工作树/分支；脏现场或 `blocked`/`needs-decision`/`failed` 一律保留。
 - 合并前闸门失败保留任务 worktree、任务分支和现场，票停在 `review`。
-- 不 push、不创建 PR、不合并主干。
+- 主干边界：`superagent_git` 可 push 已分配分支（仓库表记录的需求分支，或本 Workspace 内 worktree 检出的任务分支）、创建 PR（目标可为任意分支，包括 `main` / `master`）、把中间分支合进自己的 feat 分支（仓库表记录的分支）。任何会让主干前进的动作——merge / rebase / cherry-pick 到主干，或直接 push 到主干——都以 `trunk-advance-forbidden` 拒绝并给出清晰错误；主干按仓库 remote HEAD 记录判定，`main` / `master` 永远是主干；在主干上打 tag 不算推进内容。主干合并与最终 PR 审核始终由人决定。
 
 ### `/workspace-run` 编排
 

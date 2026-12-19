@@ -25,6 +25,8 @@ import { createExternalIssueImportOperations } from '../external-issue-import-op
 import { createTaskPacketOperations } from '../task-packet-operations.js'
 import type { TaskPacketOperations } from '../task-packet-operations.js'
 import { registerTaskTools } from '../task-tools.js'
+import { createBranchOperations } from '../branch-operations.js'
+import { registerBranchTools } from '../branch-tools.js'
 import { registerTaskPacketTools } from '../task-packet-tools.js'
 import { createWorkerPolicyRegistry } from '../worker-policy.js'
 import type { WorkerPolicyRegistry } from '../worker-policy.js'
@@ -34,6 +36,49 @@ import type { WorkerOperations } from '../worker-operations.js'
 import { registerWorkerTools } from '../worker-tools.js'
 
 export { TASK_TOOL_NAME } from '../task-tools.js'
+export { BRANCH_TOOL_NAME } from '../branch-tools.js'
+export {
+  BranchOperationError,
+  createBranchOperations,
+  readAssignedBranches,
+} from '../branch-operations.js'
+export type {
+  BranchOperationErrorCode,
+  BranchOperations,
+  BranchOperationsDependencies,
+  BranchQueryInput,
+  BranchRepositoryInput,
+  BranchRepositoryStatus,
+  BranchStatusResult,
+  CreatePullRequestInput,
+  CreatePullRequestResult,
+  MergeBranchInput,
+  MergeBranchResult,
+  PushBranchInput,
+  PushBranchResult,
+} from '../branch-operations.js'
+export {
+  TRUNK_ADVANCING_OPERATIONS,
+  TRUNK_ADVANCE_FORBIDDEN,
+  TRUNK_RESERVED_BRANCHES,
+  TrunkAdvanceError,
+  assertBranchMayAdvance,
+  isTrunkBranch,
+  readTrunkBoundary,
+  trunkAdvanceMessage,
+  trunkBranchSource,
+} from '../trunk-guard.js'
+export type {
+  TrunkAdvancingOperation,
+  TrunkBoundary,
+  TrunkBranchSource,
+} from '../trunk-guard.js'
+export {
+  parsePullRequestResponse,
+  pullRequestCreateRequest,
+  pullRequestFailureMessage,
+} from '../pull-request.js'
+export type { PullRequestDraft, PullRequestRef } from '../pull-request.js'
 export {
   ExternalIssueError,
   createExternalIssueOperations,
@@ -397,6 +442,13 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     externalIssueOperations,
     externalIssueImportOperations,
   )
+  // Push / pull request / merge-into-own-feature-branch capability. The trunk
+  // boundary is enforced inside the operations (trunk-guard.ts), not here.
+  const branchOperations = createBranchOperations(ctx, {
+    workspace: workspaceOperations,
+    git,
+  })
+  registerBranchTools(ctx, branchOperations)
   const taskPacketOperations = createTaskPacketOperations({
     workspace: workspaceOperations,
     tasks: taskOperations,

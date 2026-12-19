@@ -99,7 +99,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - Reuses tickets in `.scratch/<feature>/issues`; the triage `Status` remains unchanged; `Execution` / `Worker` / `Reports`, an `## Executions` section, and the `External` links written by an explicit human push or import are added.
 - Execution states: `pending / running / review / done / blocked / needs-decision / failed`; `review` and `done` are kept distinct.
 - Computes the ready frontier from `Blocked by` and execution state; unresolved blockers make a Task ineligible and are reported.
-- Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD; no fetch/rebase/push.
+- Task worktree: `<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`, branch `task/<feature>/<NN>-<slug>`, created from the requirement HEAD; assigned branches may be fetched and pushed and may open pull requests, but a task branch is never rebased onto the requirement branch (integration stays a non-fast-forward merge; see "Trunk boundary").
 - Task Packet five-block validation: task contract, per-repo resources, human-confirmed facts only, permissions and tools, delivery contract; missing resources cause refusal, and scope is not expanded automatically.
 - Workers are spawned through the official subagent `spawn` as non-inherited, with cwd at the task root; tools/skills are restricted by the Task Packet, plugin orchestration tools are disabled for Workers, and `structured_output` is preserved.
 - Report validation: `done` must have verification evidence, non-`done` must state the reason/completed portion; a write Task's `done` Report must also list at least one commit SHA in the optional `commits` field; `done` is written back as `review`.
@@ -127,7 +127,7 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 - After a verification-blocked Ticket, the next explicit `/workspace-run` (new authorization) re-runs only the verification without re-dispatching the Worker; a pass marks the Ticket `done` and cleans up its clean task worktree/branch. The verification run must leave the git scene unchanged; a dirty worktree is reported as a failure, not a pass.
 - After successful integration, clean up clean task worktrees/branches; dirty worktrees or states `blocked`/`needs-decision`/`failed` are always preserved.
 - A failed pre-merge gate preserves the task worktree, task branch, and scene, and leaves the ticket in `review`.
-- No push, no PR creation, no merge to trunk.
+- Trunk boundary: `superagent_git` may push an assigned branch (the requirement branch recorded in the repository table, or a task branch checked out by a worktree inside this Workspace), open a pull request for an assigned branch (the target may be any branch, including `main` / `master`), and merge an intermediate branch into the own feature branch (the branch recorded in the repository table). Any action that would advance the trunk — merge / rebase / cherry-pick into the trunk, or a direct push to it — is refused with `trunk-advance-forbidden` and a clear message. The trunk is the repository's recorded remote HEAD branch plus the reserved names `main` / `master`; tagging on the trunk does not advance content. Trunk merges and the final PR review always stay with a human.
 
 ### `/workspace-run` orchestration
 
