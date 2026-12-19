@@ -34,6 +34,7 @@
 - 柔和停（默认）：不再派发新 Task；在跑的 Worker 不被打断、照常跑完并收 Report/集成，然后 run 以 `stopReason: "soft-stop"` 结束。
 - 硬停（显式）：对在跑的 Worker 用调用方 live Agent 的 `{ kind: "ancestor" }` 权限调用 `ctx.subagents.interrupt` 取消其 activation；每张在跑的票 `running -> blocked`，追加一条 blocked 执行记录，worktree、任务分支提交与现场保留，**不写 `failed`**。run 以 `stopReason: "hard-stop"` 结束。尚未发布的派发看到 hardStop signal 也记 `blocked`。
 - run 因其他原因停下（`stopped`：柔和停 / 硬停、另一张票 blocked / failed / needs-decision、容量耗尽、无就绪任务、集成失败等）时，finalize 把 feature 中仍处 `review` 的票转 `blocked`（Worker Report 与现场保留），在结果 `warnings` 里逐票写明；这些票随后进入 `need_you`，由人决定继续还是结束。
+- run 以 `dispatch-failed` 停下（例如创建 task worktree 前发现需求 worktree 不干净）时，没有票进入 person 阶段；`need_you` 另派生一行 `run-dispatch-failed:<feature>`（`stage=person`、`waitsFor=blocked`、`execution=failed`），标题与 `errors` 就是 run 的 `stopMessage`，因此失败原因（含具体脏文件路径）不用再进仓库查。该行只由 run record 派生，不改任何票；下一次 run 会把状态覆盖回非 stopped。
 - 权限：只有 run 的拥有者（发起 `start` 的会话或编排者）或其创建祖先链上的 live Agent 可以 stop（主控是编排者的父，经祖先链授权；面板以命令接收 Session 为 actor）。越权调用抛 `stop-not-authorized`，不取消任何 Worker；Worker 仍不能调用 `superagent_run`。
 - stop 不自动续跑：run 终态后其 grant 照旧作废；下一次 run 需要新的显式 `/workspace-run` 授权。硬停留下的 `blocked` 票与任务分支提交保留，供后续 run 续跑。
 

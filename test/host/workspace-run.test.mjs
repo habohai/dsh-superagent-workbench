@@ -1389,3 +1389,55 @@ test('refuses recovery and overlapping starts while a live run is active, withou
   assert.ok(later.result.value.skipped.some(entry => entry.taskId === 'demo/01' && entry.execution === 'done'))
   assert.equal(await readFile(ticketPath, 'utf8'), ticketAfter)
 })
+
+test('a dirty requirement worktree names the dirty paths in the run stopMessage and the need_you row', async () => {
+  const provider = nextProvider('dirty-dispatch')
+  const calls = registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-dirty-dispatch', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const ticketBefore = await readFile(ticketPath, 'utf8')
+  const requirement = join(workspace, 'repo-a')
+  await writeFile(join(requirement, 'README.md'), 'edited by the planning Session\n', 'utf8')
+  await writeFile(join(requirement, 'notes.txt'), 'untracked work\n', 'utf8')
+
+  await followupUser(agent, '/workspace-run')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [runPlan('demo', '01')],
+  })
+
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'dispatch-failed')
+  const stopMessage = result.result.value.stopMessage
+  assert.match(stopMessage, /not clean/i)
+  assert.match(stopMessage, /README\.md/)
+  assert.match(stopMessage, /notes\.txt/)
+  assert.match(stopMessage, /uncommitted modifications/i)
+  assert.match(stopMessage, /untracked files/i)
+  assert.match(stopMessage, /planning Session/i)
+  assert.match(result.result.value.message, /README\.md/)
+
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees')), false,
+    'no task worktree is created from a dirty requirement worktree')
+  assert.equal(await readFile(ticketPath, 'utf8'), ticketBefore,
+    'the refused dispatch does not change the ticket')
+  assert.equal(calls.filter(call => String(call.sessionId) !== String(agent.id)).length, 0,
+    'no Worker is dispatched for the refused worktree')
+  assert.match(runGit(['status', '--porcelain'], requirement), /README\.md/)
+  assert.equal(await readFile(join(requirement, 'README.md'), 'utf8'), 'edited by the planning Session\n',
+    'the dirty file is left untouched; nothing is committed or reset')
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const row = needYou.result.value.tasks.find(task => task.id === 'run-dispatch-failed:demo')
+  assert.ok(row, `need_you carries the dispatch failure: ${needYou.text}`)
+  assert.equal(row.stage, 'person')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.equal(row.execution, 'failed')
+  assert.match(row.title, /README\.md/)
+  assert.match(needYou.text, /notes\.txt/)
+})

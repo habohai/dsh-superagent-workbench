@@ -198,6 +198,50 @@ export function runNeedsDecisionNeedYouRow(
   }
 }
 
+/** Id prefix of the derived run-dispatch-failed row in `need-you`. */
+export const RUN_DISPATCH_FAILED_ROW_PREFIX = 'run-dispatch-failed:'
+
+/** One derived `need-you` row for a run that stopped before dispatch. */
+export interface RunDispatchFailedNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+}
+
+/** Input for the pure run-dispatch-failed need-you row derivation. */
+export interface RunDispatchFailedNeedYouInput {
+  /** Feature whose run stopped because a Task could not be prepared. */
+  feature: string
+  /** The run's stopMessage, naming what the person must clear. */
+  message: string
+}
+
+/**
+ * Derive the run-dispatch-failed row of `need-you`: the run stopped before a
+ * Worker was dispatched (for example because a requirement worktree is not
+ * clean), so no ticket entered a person stage. The row carries the run's
+ * stopMessage so a person can see what to commit or clean without reading
+ * git status by hand. The row is synthetic and never creates a Task ticket.
+ * @param input - feature and the run's stopMessage.
+ * @returns the row text and the `blocked` wait reason.
+ */
+export function runDispatchFailedNeedYouRow(
+  input: RunDispatchFailedNeedYouInput,
+): RunDispatchFailedNeedYouRow {
+  const message = input.message.trim() === ''
+    ? `Run for feature ${input.feature} stopped before dispatch and could not prepare a Task.`
+    : input.message
+  return {
+    id: `${RUN_DISPATCH_FAILED_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+  }
+}
+
 /** Input for validating a structured `needs` value against the ticket. */
 export interface ReportNeedsConflictInput {
   needs?: readonly ReportNeed[]
