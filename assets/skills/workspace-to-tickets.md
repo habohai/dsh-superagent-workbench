@@ -87,6 +87,18 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    「pnpm check 通过」 or the full suite, it came from the old template — rewrite
    it to the two-layer form. The full check belongs to the Host's
    post-integration verification gate (`verify` Config).
+
+   Every write ticket's acceptance also carries the done Report reminder: the
+   Worker's done Report must list at least one commit SHA in its `commits`
+   field, and every listed SHA must be a real commit within
+   `baseline..taskBranch` of an assigned repository. A SHA written only in
+   the Artifacts or Verification prose does not count; the integrator reads
+   only the `commits` field and refuses the Report with `the done Report
+   lists no commits in commits`. Include a checkable acceptance item such as
+   「写任务的 done Report 必须在 `commits` 字段列出至少一个
+   `baseline..taskBranch` 内的 commit SHA；只写在 Artifacts 或 Verification
+   叙述里不算」 so every Worker sees the requirement without a per-ticket
+   patch-up.
 7. Report the written ticket paths and the next step:
    `/workspace-implement-spec`. This skill does not create Task worktrees,
    dispatch Workers, or start a run; it does not change the spec.
