@@ -99,6 +99,7 @@ test('honours the configured worker.maxConcurrent below the default', async () =
     },
   ])))
   registerAdapter(provider, scriptedMain({
+    ctx,
     mainRunArgs: {
       action: 'start',
       plan: ['01', '02', '03'].map(number => runPlan('demo', number)),

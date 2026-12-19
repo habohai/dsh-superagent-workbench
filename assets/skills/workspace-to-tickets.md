@@ -13,7 +13,7 @@ plugin's own local workflow: it reads and writes only Workspace files and never
 calls Gitee APIs, creates Gitee work items or PRs, or uses an external issue
 tracker.
 
-You are the main Session bound to one Workspace. Workers never run this skill.
+You are the planning Session bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
    human explicitly invoked `/workspace-to-tickets` in this Session and this

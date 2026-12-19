@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import { emitText, runPlan, ticketBody } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
@@ -104,15 +105,18 @@ test('delegating with the default subagent.maxDepth 1 yields a readable depth er
   await mkdir(issues, { recursive: true })
   const ticketPath = join(issues, '01-build-widget.md')
   await writeFile(ticketPath, ticketBody('01', 'Build widget'), 'utf8')
+  await writeTestSpec(await realpath(workspace), 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await followupUser(agent, '/workspace-run')
 
+  const controller = await ensureTestController(ctx, host, provider)
   const started = []
   const release = ctx.on('subagent/start', info => { started.push(info) }, { global: true })
   let denied
   try {
-    denied = await callTool(ctx, agent, RUN_TOOL, {
+    denied = await callTool(ctx, controller, 'superagent_portfolio', {
       action: 'delegate',
+      workspace: await realpath(workspace),
       feature: 'demo',
       plan: [runPlan('demo', '01')],
     })

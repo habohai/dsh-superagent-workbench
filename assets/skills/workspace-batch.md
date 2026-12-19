@@ -202,7 +202,7 @@ permissions) and call `batch_open` yourself.
 
 The controller still only schedules. It never creates or edits tickets,
 acceptance criteria, goals, non-goals, Context authority or permission
-boundaries; those stay with each Workspace main Session and over-privileged
+boundaries; those stay with each Workspace planning Session and over-privileged
 calls are refused.
 
 Instead of only reporting to the human, the controller may also leave one

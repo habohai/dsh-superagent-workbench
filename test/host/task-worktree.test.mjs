@@ -842,7 +842,7 @@ test('rejects a task root that contains repositories not assigned to this Task',
   assert.equal(await readFile(join(taskRoot, 'repo-a', 'work.txt'), 'utf8'), 'assigned work\n')
 })
 
-test('only the bound main Session can create or clean Task worktrees', async () => {
+test('only the bound planning Session can create or clean Task worktrees', async () => {
   const { workspace, agent: mainAgent } = await createBoundWorkspaceWithRepos('worktree-auth', ['repo-a'])
   await writeTicket(workspace, 'demo', '10-build-widget.md')
   const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '10-build-widget')
@@ -859,7 +859,7 @@ test('only the bound main Session can create or clean Task worktrees', async () 
       repos: ['repo-a'],
     })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|main Session/i)
+    assert.match(rejected.text, /Worker|subagent|planning Session/i)
   }
   assert.equal(await pathExists(taskRoot), false)
   assert.equal(branchExists(requirement, taskBranch), false)
@@ -888,7 +888,7 @@ test('only the bound main Session can create or clean Task worktrees', async () 
       task: 'demo/10',
     })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|main Session/i)
+    assert.match(rejected.text, /Worker|subagent|planning Session/i)
   }
   assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
   assert.equal(branchExists(requirement, taskBranch), true)

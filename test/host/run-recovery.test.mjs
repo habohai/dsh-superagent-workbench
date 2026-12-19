@@ -17,7 +17,7 @@ import {
 test('no Report after a Host restart fails the running Task and preserves the scene', async () => {
   const scenario = await prepareNoReportRunningTask('no-report', { uncommitted: true })
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const started = []
     const release = secondHost.ctx.on('subagent/start', info => {
@@ -110,7 +110,7 @@ test('valid final Reports after a Host restart are recorded and mapped without m
     { taskId: 'demo/02', report: blockedReport, commit: false },
   ])
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const release = secondHost.ctx.on('subagent/start', () => {
       throw new Error('recovery must never launch a Worker')
@@ -203,7 +203,7 @@ test('partial integration is never rolled back or extended by recovery', async (
   ])
   const scenarioWithSlots = scenario
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const release = secondHost.ctx.on('subagent/start', () => {
       throw new Error('recovery must never launch a Worker')
@@ -305,7 +305,7 @@ test('repeated recovery is idempotent, skips done Tasks, and rejects Workers', a
     extraTickets: [{ fileName: '02-already-done.md', content: doneTicket }],
   })
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const started = []
     const release = secondHost.ctx.on('subagent/start', info => { started.push(info) }, { global: true })
@@ -375,7 +375,7 @@ test('repeated recovery is idempotent, skips done Tasks, and rejects Workers', a
       await workerHandle.dispose()
     }
 
-    // A normal Session that is not the bound main Session is rejected by authority.
+    // A normal Session that is not the bound planning Session is rejected by authority.
     const outsider = await secondHost.ctx.agents.create({
       sessionId: 'recovery-outsider',
       meta: { cwd: scenario.base },
@@ -384,7 +384,7 @@ test('repeated recovery is idempotent, skips done Tasks, and rejects Workers', a
     try {
       const rejected = await callTool(secondHost.ctx, outsider.agent, RECOVER_TOOL, { feature: scenario.feature })
       assert.equal(rejected.isError, true)
-      assert.match(rejected.text, /main Session|bound|Workspace/i)
+      assert.match(rejected.text, /planning Session|bound|Workspace/i)
     } finally {
       await outsider.dispose()
     }

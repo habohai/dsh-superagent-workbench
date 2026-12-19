@@ -27,7 +27,7 @@ interface WorkspaceRecord {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -127,7 +127,7 @@ function initWorkspace(workspace: WorkspaceRecord) {
     title: workspace.title,
     initEligible: workspace.initEligible,
     origin: workspace.origin,
-    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
     ...(workspace.projectId === undefined ? {} : { projectId: workspace.projectId }),
     registered: workspace.registered,
   }
@@ -145,7 +145,7 @@ function createHarness(
   }
   const find = (root: string | undefined, agentId: string): WorkspaceRecord | undefined => {
     if (root !== undefined) return workspaces.find(workspace => workspace.root === root)
-    return workspaces.find(workspace => workspace.mainSessionId === agentId)
+    return workspaces.find(workspace => workspace.planningSessionId === agentId)
   }
   const statusFor = (root: string): InitStatus => {
     const status = statuses[root]
@@ -232,7 +232,7 @@ function createHarness(
         range: request.range,
         selectedAt: status.selectedAt,
         prompted: request.range !== 4,
-        ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+        ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
         instruction: 'fixed initialization prompt',
         message: 'selected',
       })
@@ -243,7 +243,7 @@ function createHarness(
         title: request.title ?? request.path.split('/').pop(),
         initEligible: true,
         origin: 'created',
-        mainSessionId: agentId,
+        planningSessionId: agentId,
         projectId: `project-${workspaces.length + 1}`,
         registered: true,
       }
@@ -405,7 +405,7 @@ function newWorkspace(overrides: Partial<WorkspaceRecord> = {}): WorkspaceRecord
     title: 'Remote Workbench',
     initEligible: true,
     origin: 'created',
-    mainSessionId: 'session-1',
+    planningSessionId: 'session-1',
     projectId: 'project-1',
     registered: true,
     ...overrides,

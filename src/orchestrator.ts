@@ -1,13 +1,14 @@
 /**
  * Run Orchestrator Sessions: one child Agent Session per run grant.
  *
- * After one real human `/workspace-run` invocation the bound main Session
- * delegates the run to a fresh child Agent Session (the orchestrator). The
+ * The Portfolio Controller authorizes one run and delegates it to a fresh
+ * child Agent Session (the orchestrator). The
  * orchestrator calls the SAME `superagent_run` Host loop under the grant; the
- * main Session returns immediately and can keep talking to the human.
+ * planning Session returns immediately and can keep talking to the human.
  *
- * A run orchestrator holds scheduling authority and this feature's overall
- * review: run / task packet / Worker / review tools and read-only tools. It
+ * A run orchestrator dispatches Workers, integrates their results and owns this
+ * feature's overall review — scheduling belongs to the Portfolio Controller.
+ * It holds run / task packet / Worker / review tools and read-only tools. It
  * may use `superagent_review` only for status, record (findings text, never
  * findingTasks) and auxiliary; it never creates tickets, changes acceptance
  * criteria, writes confirmed Context authority, closes external issues, or
@@ -34,7 +35,7 @@ import { WorkspaceRunStore } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
 
 /**
- * The Host subagent recursion budget an orchestrator needs: main Session
+ * The Host subagent recursion budget an orchestrator needs: Portfolio Controller
  * (depth 0) -> orchestrator (depth 1) -> Worker (depth 2).
  */
 export const ORCHESTRATOR_MIN_SUBAGENT_DEPTH = 2
@@ -195,7 +196,7 @@ export function createOrchestratorReportMessage(
   })
 }
 
-/** `superagent_task` actions that keep scheduling authority but not definition authority. */
+/** `superagent_task` actions that keep dispatch, integration and review authority but not definition authority. */
 const ORCHESTRATOR_TASK_ACTIONS = new Set([
   'list',
   'need_you',
@@ -217,8 +218,8 @@ const ORCHESTRATOR_RUN_ACTIONS = new Set(['start', 'status', 'stop'])
 /**
  * `superagent_review` actions an orchestrator may call for the feature's
  * overall review. `close_issues` changes external issue state and stays with
- * the main Session after explicit human authorization; a `record` call that
- * carries `findingTasks` creates tickets and keeps the main Session's
+ * the planning Session after explicit human authorization; a `record` call that
+ * carries `findingTasks` creates tickets and keeps the planning Session's
  * definition authority.
  */
 const ORCHESTRATOR_REVIEW_ACTIONS = new Set(['status', 'record', 'auxiliary'])
@@ -234,10 +235,10 @@ export interface OrchestratorScope {
   workspace: string
   feature: string
   grantId: string
-  /** Main Session that issued the grant after the human invocation. */
+  /** Planning Session that issued the grant after the human invocation. */
   authorizedBy: string
   name: string
-  /** The exact Task Packet plan delegated by the main Session. */
+  /** The exact Task Packet plan delegated by the Portfolio Controller. */
   plan: WorkspaceRunTaskPlan[]
   startedAt: string
   /** Whether the orchestrator has actually started its granted run. */
@@ -448,17 +449,18 @@ export function orchestratorPrompt(input: {
     `You are the run orchestrator for Superagent feature ${JSON.stringify(input.feature)} in the Workspace at ${input.workspace}.`,
     `Your Session working directory is the feature directory ${JSON.stringify(orchestratorWorkingDirectory(input.workspace, input.feature))}: `
       + `DSH's AGENTS.md chain loads the feature-level instructions from here. Your Workspace tools still resolve the Workspace from the grant root, not from this cwd.`,
-    `The main Session authorized one run under run grant ${input.grantId} after a real human /workspace-run invocation.`,
-    `The main Session delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
+    `The Portfolio Controller authorized one run under run grant ${input.grantId}.`,
+    `The Portfolio Controller delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
     '',
     `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(input.grantId)}}.`,
-    'Do not pass a plan: the Host already holds the plan delegated by the main Session. Do not call action "issue".',
-    'The call runs the same deterministic Host loop the main Session used to run: it schedules the ready frontier,',
+    'Do not pass a plan: the Host already holds the plan delegated by the Portfolio Controller. Do not call action "issue".',
+    'The call runs the same deterministic Host loop: it computes the ready frontier,',
     'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
     '',
-    'You have scheduling authority plus this feature\'s overall review. You may call superagent_run, superagent_task,',
+    'You dispatch Workers, integrate their results and own this feature\'s overall review. Scheduling belongs to the Portfolio Controller.',
+    'You may call superagent_run, superagent_task,',
     'superagent_task_packet, superagent_worker, superagent_review and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
-    'those belong to the main Session.',
+    'those belong to the planning Session.',
     '',
     'The Host enforces the overall review; stating this requirement here is not what makes it happen. A run does',
     'not count as complete while the feature has no current pass overall review. When superagent_run start returns',
@@ -470,7 +472,7 @@ export function orchestratorPrompt(input: {
     '"record" (verdict pass, or findings with findings text) or action "auxiliary" for the official read-only auxiliary',
     'reviewer. A pass verdict completes the run; a findings verdict marks the run needs-decision and leaves the',
     'decision to the human, so report it as need-human. You cannot pass findingTasks to record and cannot call',
-    'close_issues; report findings and closeable external issues to the main Session or the human instead.',
+    'close_issues; report findings and closeable external issues to the planning Session or the human instead.',
     '',
     '',
     'When one of these three states is reached, say so in your final answer with this exact marker line',
@@ -528,7 +530,7 @@ function numericTaskKey(value: string): string {
 }
 
 /**
- * Whether a Task Packet argument still matches the plan the main Session
+ * Whether a Task Packet argument still matches the plan the Portfolio Controller
  * delegated. The orchestrator may repeat or validate the delegated packet but
  * may never change its goal, acceptance, non-goals, permissions, repositories,
  * facts, read-only mode, or write boundaries.
@@ -566,8 +568,8 @@ export function orchestratorToolDenial(
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
         + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and read-only tools). '
-        + 'A run orchestrator has scheduling and review authority only; defining tickets, acceptance, Context '
-        + 'authority and permission boundaries belongs to the main Session.',
+        + 'A run orchestrator has dispatch, integration and review authority only; defining tickets, acceptance, Context '
+        + 'authority and permission boundaries belongs to the planning Session.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },
     }
   }
@@ -580,7 +582,7 @@ export function orchestratorToolDenial(
     if (!ORCHESTRATOR_RUN_ACTIONS.has(action)) {
       return {
         reason: `Run orchestrator Sessions may only call superagent_run actions "start", "status" and "stop"; action ${JSON.stringify(action)} is not allowed. `
-          + 'Only the main Session issues a run grant after a human /workspace-run invocation. An orchestrator cannot authorize itself.',
+          + 'Only the Portfolio Controller issues a run grant. An orchestrator cannot authorize itself.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_RUN_ACTION_FORBIDDEN' },
       }
     }
@@ -591,7 +593,7 @@ export function orchestratorToolDenial(
     if (!ORCHESTRATOR_TASK_ACTIONS.has(action)) {
       return {
         reason: `Run orchestrator Sessions cannot call superagent_task action ${JSON.stringify(action)}: creating tickets, `
-          + 'importing issues, and pushing issues are definition authority and belong to the main Session.',
+          + 'importing issues, and pushing issues are definition authority and belong to the planning Session.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }
@@ -611,8 +613,8 @@ export function orchestratorToolDenial(
     if (action === 'record' && record.findingTasks !== undefined) {
       return {
         reason: 'Run orchestrator Sessions cannot call superagent_review record with findingTasks: creating Task '
-          + 'tickets is definition authority and belongs to the main Session. Record the findings text and report '
-          + 'it to the main Session or the human instead.',
+          + 'tickets is definition authority and belongs to the planning Session. Record the findings text and report '
+          + 'it to the planning Session or the human instead.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }
@@ -622,7 +624,7 @@ export function orchestratorToolDenial(
     const result = matchesDelegatedPlan(scope, record)
     if (!result.taskHit) {
       return {
-        reason: `Task ${JSON.stringify(record.task ?? '')} is not in the Task Packet plan the main Session delegated. `
+        reason: `Task ${JSON.stringify(record.task ?? '')} is not in the Task Packet plan the Portfolio Controller delegated. `
           + 'The orchestrator cannot add, widen, or re-scope work outside that plan.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
@@ -630,7 +632,7 @@ export function orchestratorToolDenial(
     if (!result.matched) {
       return {
         reason: 'The orchestrator cannot change the Task Packet definition (goal, acceptance criteria, non-goals, '
-          + 'permissions, repositories, facts, read-only mode, or write boundaries). The main Session owns the delegated '
+          + 'permissions, repositories, facts, read-only mode, or write boundaries). The Portfolio Controller owns the delegated '
           + 'plan; call superagent_run action start to let the Host dispatch it unchanged.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
@@ -768,7 +770,7 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
 /**
  * Make Workspace operations accept a live orchestrator Session through the
  * grant's Workspace root. The orchestrator itself is a subagent-origin Session
- * and is never bound as a main Session; every operation it performs (Task
+ * and is never bound as a planning Session; every operation it performs (Task
  * reads, Task Packet validation, Worker dispatch, integration, Context
  * appends) resolves its root from the orchestrator scope registered at
  * delegation time — the same root the grant carries.
@@ -787,7 +789,7 @@ export function withOrchestratorWorkspaceBinding(workspace: WorkspaceOperations)
           title: scope.feature,
           initEligible: false,
           origin: 'imported',
-          mainSessionId: scope.authorizedBy,
+          planningSessionId: scope.authorizedBy,
           registered: true,
         },
       }

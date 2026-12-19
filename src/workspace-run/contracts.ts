@@ -51,7 +51,7 @@ export interface WorkspaceRunStartInput {
   agent: Agent
   /** Feature directory; omittable only when the Workspace has exactly one feature. */
   feature?: string
-  /** Run grant id issued by the main Session after the human invocation. */
+  /** Run grant id issued by the planning Session after the human invocation. */
   grantId?: string
   /** Task Packet input for every pending Task that may become dispatchable. */
   plan: WorkspaceRunTaskPlan[]
@@ -84,18 +84,18 @@ export interface WorkspaceRunGrantIssueResult {
 export interface WorkspaceRunDelegateInput {
   agent: Agent
   feature?: string
-  /** The Task Packet plan chosen by the main Session; the Host fixes it for the run. */
+  /** The Task Packet plan chosen by the planning Session; the Host fixes it for the run. */
   plan: WorkspaceRunTaskPlan[]
   /**
    * Explicit Workspace root for the Portfolio Controller's delegate. The
    * controller is never bound to a Workspace, so it always names the root;
-   * a bound main Session omits it.
+   * a bound planning Session omits it.
    */
   workspace?: string
   signal?: AbortSignal
 }
 
-/** Result of delegating a run: the main Session gets the orchestrator and grant identity immediately. */
+/** Result of delegating a run: the planning Session gets the orchestrator and grant identity immediately. */
 export interface WorkspaceRunDelegateResult {
   workspace: string
   feature: string
@@ -156,6 +156,7 @@ export type WorkspaceRunErrorCode =
   | 'feature-required'
   | 'feature-not-found'
   | 'explicit-invocation-required'
+  | 'controller-authorization-required'
   | 'grant-missing'
   | 'grant-expired'
   | 'grant-mismatch'
@@ -252,7 +253,7 @@ export interface WorkspaceRunStatusResult {
     stopReason?: string
     stopTaskId?: string
     stopMessage?: string
-    mainSessionId: string
+    planningSessionId: string
     maxConcurrent: number
     /** Readable reason while a dispatch is queued behind the global Worker cap. */
     waitReason?: string

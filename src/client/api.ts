@@ -137,7 +137,7 @@ export interface WorkspaceSummary {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }

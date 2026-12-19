@@ -1,7 +1,7 @@
 /**
  * Durable per-run grants for `/workspace-run`.
  *
- * A grant is issued by the bound main Session after one real human
+ * A grant is issued by the bound planning Session after one real human
  * `/workspace-run` (or `/workspace-implement-spec`) invocation and is presented
  * by the run that it authorizes. It is stored in its own plugin data file using
  * the same serialized read-modify-write + temporary-file + rename convention as
@@ -28,7 +28,7 @@ export interface RunGrantRecord {
   workspace: string
   /** Feature directory name the grant is bound to. */
   feature: string
-  /** Main Session that issued the grant after the human invocation. */
+  /** Planning Session that issued the grant after the human invocation. */
   authorizedBy: string
   /** Optional orchestrator Session the grant is bound to. */
   orchestrator?: string
@@ -207,7 +207,7 @@ export function validateRunGrantStart(
   if (grantId === '') {
     return failure(
       'grant-missing',
-      'Run start requires the id of a run grant issued by the main Session after an explicit '
+      'Run start requires the id of a run grant issued by the planning Session after an explicit '
         + '/workspace-run or /workspace-implement-spec invocation. If the human has just invoked it, '
         + 'call superagent_run with action "issue" for this feature to obtain a grant, then call action '
         + '"start" with its grantId. The model cannot start a run without a grant.',

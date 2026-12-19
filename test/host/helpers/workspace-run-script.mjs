@@ -50,7 +50,7 @@ export function report(overrides = {}) {
     artifacts: ['repo-a: src/task-01.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for main Session verification and integration.',
+    continuation: 'Ready for planning Session verification and integration.',
     ...overrides,
   }
 }
@@ -75,7 +75,7 @@ export function runPlan(feature, number, slots = ['repo-a'], overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the planning Session before widening the scope.'],
     },
     ...overrides,
   }
@@ -210,8 +210,7 @@ function grantIdFromMessages(messages) {
   return matches.at(-1)?.[1]
 }
 
-export function scriptedMain({ mainRunArgs, worker }) {
-  let issued = false
+export function scriptedMain({ mainRunArgs, worker, ctx }) {
   let emitted = false
   return async function* main(options) {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
@@ -219,19 +218,26 @@ export function scriptedMain({ mainRunArgs, worker }) {
       yield* worker(options)
       return
     }
-    if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !issued) {
-      issued = true
-      yield* emitToolCall(RUN_TOOL, {
-        action: 'issue',
-        ...(mainRunArgs.feature === undefined ? {} : { feature: mainRunArgs.feature }),
-      })
-      return
-    }
     if (mainRunArgs !== undefined && toolNames.includes(RUN_TOOL) && !emitted) {
-      const grantId = grantIdFromMessages(options.messages)
-      if (grantId === undefined) throw new Error('the issue tool result carried no grantId')
       emitted = true
-      yield* emitToolCall(RUN_TOOL, { ...mainRunArgs, action: 'start', grantId })
+      if (ctx === undefined) {
+        // No Host context was supplied: keep the legacy two-turn helper for
+        // callers that do not drive a run from the model turn.
+        yield* emitToolCall(RUN_TOOL, {
+          action: 'issue',
+          ...(mainRunArgs.feature === undefined ? {} : { feature: mainRunArgs.feature }),
+        })
+        return
+      }
+      const grant = await import('./test-orchestrator-grant.mjs')
+      const agent = ctx.agents.get(options.sessionId)
+      const provisioned = await grant.provisionTestOrchestrator(agent, mainRunArgs.feature, mainRunArgs.plan ?? [])
+      const result = await grant.invokeTestRunStart(ctx, agent, {
+        ...mainRunArgs,
+        action: 'start',
+        grantId: provisioned.grantId,
+      })
+      yield* emitText(result.isError ? result.text : `run ${result.result.value.status}`)
       return
     }
     yield* emitText('acknowledged')

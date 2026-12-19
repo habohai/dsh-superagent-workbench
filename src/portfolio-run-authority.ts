@@ -13,7 +13,7 @@
  *
  * Revoking only changes this record. A run that was already started keeps the
  * ordinary per-run grant the controller issued, so it continues to completion
- * exactly like a run started from a batch. The main Session's existing run
+ * exactly like a run started from a batch. The planning Session's existing run
  * authorization path (`/workspace-run` and `/workspace-implement-spec` through
  * `consumedInvocationSeq`) is untouched and never consults this record.
  *

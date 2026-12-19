@@ -417,7 +417,7 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
   // The repair report is the planning Session's own read path: a human asking
   // in prose reads the same ledger and pending list as the human-only
   // /workspace-repair command, through one shared read function. The same tool
-  // exposes the only settle write path, bound to the Workspace main Session.
+  // exposes the only settle write path, bound to the Workspace planning Session.
   registerWorkspaceRepairTools(ctx, {
     tasks: taskOperations,
     repairRequests: repairRequestStore,

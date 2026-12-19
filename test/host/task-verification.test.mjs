@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
   executionEntries,
   runPlan,
@@ -162,9 +163,8 @@ async function followupUser(agent, text) {
 }
 
 async function issueGrant(agent, feature) {
-  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature })
-  assert.equal(issued.isError, false, issued.text)
-  return issued.result.value.grantId
+  const provisioned = await provisionTestOrchestrator(agent, feature)
+  return provisioned.grantId
 }
 
 async function startRun(agent, grantId, plan) {
@@ -494,8 +494,8 @@ test('after the next authorization verification re-runs without re-dispatching t
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
   assert.match(ticket, /Post-integration verification passed/)
   const afterRetry = executionEntries(ticket)
-  assert.equal(afterRetry.length, 4,
-    'the passing re-run appends the verification entry and then the integration evidence entry')
+  assert.equal(afterRetry.length, 5,
+    'the passing re-run appends the verification entry, the integration evidence entry and the overall review entry')
   assert.deepEqual(afterRetry.slice(0, beforeRetry.length), beforeRetry,
     'the worker-session entry and every verification entry stay untouched and in order')
   assert.equal(afterRetry[2].status, 'done')

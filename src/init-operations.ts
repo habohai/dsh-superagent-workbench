@@ -3,7 +3,7 @@
  *
  * The panel session command and the Agent tool share this one Host operation:
  * it persists the fixed selection state, owns the fixed user-questions asks,
- * creates or reuses the bound main Session, and sends the fixed initialization
+ * creates or reuses the bound planning Session, and sends the fixed initialization
  * prompt. The Client never reads Workspace files or asks Agent questions.
  */
 
@@ -384,7 +384,7 @@ function assertNormalSession(agent: Agent): void {
  * Create the shared initialization operation surface.
  * @param ctx - real DSH Host context with userQuestions, sessionController, and workspaceRegistry.
  * @param store - plugin-owned Workspace state store.
- * @param workspaces - shared Workspace entry operations and main-Session bindings.
+ * @param workspaces - shared Workspace entry operations and planning-Session bindings.
  * @returns initialization operations.
  */
 export function createInitOperations(
@@ -404,7 +404,7 @@ export function createInitOperations(
       title: found.title,
       initEligible: found.initEligible,
       origin: found.origin,
-      ...(found.mainSessionId === undefined ? {} : { mainSessionId: found.mainSessionId }),
+      ...(found.planningSessionId === undefined ? {} : { planningSessionId: found.planningSessionId }),
       ...(found.projectId === undefined ? {} : { projectId: found.projectId }),
       registered: found.registered,
     }
@@ -603,7 +603,7 @@ export function createInitOperations(
         )
       }
       const now = new Date().toISOString()
-      let mainSessionId: string | undefined
+      let planningSessionId: string | undefined
       let newlyBoundAgent: Agent | undefined
       let title = ''
       await store.run(async (state) => {
@@ -614,7 +614,7 @@ export function createInitOperations(
         title = record.title
         record.init = selectionState(record.init, range, requirementSource, now)
         record.updatedAt = now
-        let main = record.mainSessionId
+        let main = record.planningSessionId
         if (range !== 4 && main === undefined) {
           const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === root)
           if (project === undefined) {
@@ -625,10 +625,10 @@ export function createInitOperations(
           }
           const created = await ctx.sessionController.create({ workspaceId: project.id })
           main = String(created.sessionId)
-          record.mainSessionId = main
+          record.planningSessionId = main
           newlyBoundAgent = ctx.agents.get(created.sessionId)
         }
-        mainSessionId = main
+        planningSessionId = main
       })
       if (newlyBoundAgent !== undefined) {
         await workspaces.notifyBound(newlyBoundAgent)
@@ -640,11 +640,11 @@ export function createInitOperations(
         ...(range === 2 && requirementSource !== undefined ? { requirementSource } : {}),
       })
       let prompted = false
-      if (range !== 4 && mainSessionId !== undefined) {
+      if (range !== 4 && planningSessionId !== undefined) {
         const signal = input.signal ?? new AbortController().signal
         const request: SessionPromptRequest = {
           requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
-          sessionId: brandString<SessionPromptRequest['sessionId']>(mainSessionId),
+          sessionId: brandString<SessionPromptRequest['sessionId']>(planningSessionId),
           mode: 'queue',
           content: [{ type: 'text', text: instruction }],
         }
@@ -654,7 +654,7 @@ export function createInitOperations(
       const message = range === 4
         ? `Initialization range 4 (No initialization) selected for ${title}; no Workspace files or context record were changed.`
         : `Initialization range ${range} (${initRangeDefinition(range).label}) selected for ${title}; `
-          + `sent the fixed initialization prompt to main Session ${mainSessionId ?? 'none'}.`
+          + `sent the fixed initialization prompt to planning Session ${planningSessionId ?? 'none'}.`
       return {
         status: 'selected',
         workspace: await summaryFor(root),
@@ -663,7 +663,7 @@ export function createInitOperations(
         ...(requirementSource === undefined ? {} : { requirementSource }),
         selectedAt: now,
         prompted,
-        ...(mainSessionId === undefined ? {} : { mainSessionId }),
+        ...(planningSessionId === undefined ? {} : { planningSessionId }),
         instruction,
         message,
       }

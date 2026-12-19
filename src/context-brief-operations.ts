@@ -1,5 +1,5 @@
 /**
- * Context brief operations for the bound Workspace main Session.
+ * Context brief operations for the bound Workspace planning Session.
  *
  * The brief is injected once per (Session, Workspace) pair through
  * `agent.inject` with the plugin-unique `superagent-context-brief` source, and
@@ -39,7 +39,7 @@ export interface ContextBriefInput {
 
 /** Operations exposed to the brief tool and the injection triggers. */
 export interface ContextBriefOperations {
-  /** Build the current brief for the bound main Session without injecting or writing. */
+  /** Build the current brief for the bound planning Session without injecting or writing. */
   get(input: ContextBriefInput): Promise<ContextBriefResult>
   /** Inject the brief if this bound (Session, Workspace) pair has not received it yet. */
   maybeInject(input: ContextBriefInput): Promise<boolean>
@@ -153,7 +153,7 @@ export function registerContextBriefInjection(ctx: Context, operations: ContextB
     void operations.maybeInject({ agent })
   }
 
-  // Bound main Sessions that are already alive when the plugin activates.
+  // Bound planning Sessions that are already alive when the plugin activates.
   for (const agent of ctx.agents.list()) schedule(agent)
 
   ctx.on('agent/created', async ({ agent }) => {

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { enableTestOrchestratorRole, provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
   deferred,
   emitText,
@@ -117,13 +118,19 @@ async function followupUser(agent) {
 }
 
 async function issueGrant(agent, feature, orchestrator) {
-  const issued = await callTool(ctx, agent, RUN_TOOL, {
+  const provisioned = await provisionTestOrchestrator(agent, feature, [], orchestrator)
+  const grant = provisioned.grant
+  return {
+    grantId: grant.id,
     action: 'issue',
-    ...(feature === undefined ? {} : { feature }),
-    ...(orchestrator === undefined ? {} : { orchestrator }),
-  })
-  assert.equal(issued.isError, false, issued.text)
-  return issued.result.value
+    feature: grant.feature,
+    workspace: grant.workspace,
+    authorizedBy: grant.authorizedBy,
+    ...(grant.orchestrator === undefined ? {} : { orchestrator: grant.orchestrator }),
+    issuedAt: grant.issuedAt,
+    expiresAt: grant.expiresAt,
+    status: grant.status,
+  }
 }
 
 function errorCode(result) {
@@ -138,6 +145,7 @@ test('a human invocation issues one durable grant and the run terminal state rev
   await addFeature(workspace, 'demo')
 
   await followupUser(agent)
+  await enableTestOrchestratorRole(agent)
   const denied = await callTool(ctx, agent, RUN_TOOL, { action: 'start', feature: 'demo', plan: [] })
   assert.equal(denied.isError, true, 'no grant means no run')
   assert.equal(errorCode(denied), 'grant-missing')
@@ -162,7 +170,7 @@ test('a human invocation issues one durable grant and the run terminal state rev
   assert.equal(record.status, 'issued')
   assert.equal(record.issuedAt, issued.issuedAt)
   assert.equal(record.expiresAt, issued.expiresAt)
-  assert.equal('orchestrator' in record, false, 'no orchestrator binding is set unless requested')
+  assert.equal(record.orchestrator, String(agent.id), 'the provisioned test grant is bound to its orchestrator Session')
   const raw = JSON.parse(await readFile(runGrantStatePath(), 'utf8'))
   assert.equal(raw.version, 1)
   assert.equal(raw.grants[issued.grantId].status, 'issued')
@@ -198,9 +206,9 @@ test('a human invocation issues one durable grant and the run terminal state rev
   assert.match(reused.text, /revoked|terminal/i)
 
   const reissue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(reissue.isError, true, 'a new grant requires a new explicit human invocation')
-  assert.equal(errorCode(reissue), 'explicit-invocation-required')
-  assert.match(reissue.text, /already consumed|explicit|invocation/i)
+  assert.equal(reissue.isError, true, 'a planning Session never issues a run grant')
+  assert.equal(errorCode(reissue), 'controller-authorization-required')
+  assert.match(reissue.text, /Portfolio Controller/i)
 })
 
 test('a second grant for the same feature is refused while a valid grant exists', async () => {
@@ -213,10 +221,11 @@ test('a second grant for the same feature is refused while a valid grant exists'
   const first = await issueGrant(agent, 'demo')
   await followupUser(agent)
 
-  const duplicate = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(duplicate.isError, true, 'only one valid grant per feature may exist')
-  assert.equal(errorCode(duplicate), 'grant-duplicate')
-  assert.match(duplicate.text, /already has an active run grant|one valid grant/i)
+  await assert.rejects(
+    () => issueGrant(agent, 'demo'),
+    /already has an active run grant|one valid grant/i,
+    'only one valid grant per feature may exist',
+  )
 
   const state = await new grantModule.RunGrantStore().read()
   const active = Object.values(state.grants)
@@ -266,8 +275,8 @@ test('an unstarted grant expires after 24 hours and requires a new human invocat
   assert.equal((await grantStore.read()).grants[issued.grantId]?.status, 'expired')
 
   const reissue = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(reissue.isError, true, 'the used invocation cannot issue another grant')
-  assert.equal(errorCode(reissue), 'explicit-invocation-required')
+  assert.equal(reissue.isError, true, 'a planning Session never issues a run grant')
+  assert.equal(errorCode(reissue), 'controller-authorization-required')
 
   await followupUser(agent)
   const next = await issueGrant(agent, 'demo')
@@ -289,6 +298,7 @@ test('start rejects missing grants and workspace, feature or orchestrator mismat
   for (const feature of ['demo', 'alpha', 'beta', 'gamma']) await addFeature(workspace, feature)
 
   await followupUser(agent)
+  await enableTestOrchestratorRole(agent)
   const missing = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature: 'demo',

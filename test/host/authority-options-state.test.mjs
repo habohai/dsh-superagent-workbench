@@ -257,7 +257,7 @@ test('the authority options project a non-bound Workspace through the read-only 
   assert.equal(createdB.isError, false, createdB.text)
   const canonicalA = await realpath(rootA)
   const canonicalB = await realpath(rootB)
-  assert.notEqual(canonicalA, canonicalB, 'two distinct Workspaces are bound to two main Sessions')
+  assert.notEqual(canonicalA, canonicalB, 'two distinct Workspaces are bound to two planning Sessions')
 
   // The bound Workspace projects `ready`, the other Workspace `stalled`;
   // neither is a spec-less or ticket-less misleading `empty`.
@@ -278,7 +278,7 @@ test('the authority options project a non-bound Workspace through the read-only 
   assert.ok(rowB, 'the non-bound Workspace is listed')
 
   // Behaviour for the bound Workspace is unchanged: the same projection
-  // superagent_status returns to its own bound main Session.
+  // superagent_status returns to its own bound planning Session.
   const boundStatus = await callTool(ctx, agentA, STATUS_TOOL, {})
   assert.equal(boundStatus.isError, false, boundStatus.text)
   assert.equal(boundStatus.result.value.workspace, canonicalA)

@@ -102,7 +102,7 @@ test('recovery does not duplicate an already recorded failed Report and fails a 
     }],
   })
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const release = secondHost.ctx.on('subagent/start', () => {
       throw new Error('recovery must never launch a Worker')

@@ -14,12 +14,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import { deferred, emitText, emitToolCall, runPlan } from './helpers/workspace-run-script.mjs'
 import {
   RUN_TOOL,
   TASK_TOOL,
   createBoundWorkspaceWithRepos,
   ctx,
+  host,
   followupUser,
   lastToolMessageText,
   nextProvider,
@@ -114,17 +116,20 @@ test('the orchestrator starts in .scratch/<feature>/, loads both instruction lev
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions', ['repo-a'], provider, { base })
   assert.equal(await hasGitAmongAncestors(workspace), false, 'the Workspace has no .git marker above it')
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   assert.ok(ticketPath.startsWith(join(workspace, '.scratch', 'demo')))
   const featureDir = await writeFeatureInstructions(workspace, 'demo', featureMarker)
 
   const { created, dispose } = watchCreatedAgents()
   try {
     await followupUser(agent, '/workspace-run')
-    const delegated = await callTool(ctx, agent, RUN_TOOL, {
-      action: 'delegate',
-      feature: 'demo',
-      plan: [runPlan('demo', '01')],
-    })
+    const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
     assert.equal(delegated.isError, false, delegated.text)
     const value = delegated.result.value
 
@@ -163,16 +168,19 @@ test('the Worker cwd is unchanged at the task root and its instruction chain als
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions-worker', ['repo-a'], provider, { base })
   assert.equal(await hasGitAmongAncestors(workspace), false, 'the Workspace has no .git marker above it')
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   const featureDir = await writeFeatureInstructions(workspace, 'demo', featureMarker)
 
   const { created, dispose } = watchCreatedAgents()
   try {
     await followupUser(agent, '/workspace-run')
-    const delegated = await callTool(ctx, agent, RUN_TOOL, {
-      action: 'delegate',
-      feature: 'demo',
-      plan: [runPlan('demo', '01')],
-    })
+    const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
     assert.equal(delegated.isError, false, delegated.text)
     const value = delegated.result.value
 
@@ -232,16 +240,19 @@ test('delegate at the feature cwd still works when the feature has no AGENTS.md 
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-instructions-missing', ['repo-a'], provider, { base })
   assert.equal(await hasGitAmongAncestors(workspace), false, 'the Workspace has no .git marker above it')
   await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
   const featureDir = join(workspace, '.scratch', 'demo')
 
   const { created, dispose } = watchCreatedAgents()
   try {
     await followupUser(agent, '/workspace-run')
-    const delegated = await callTool(ctx, agent, RUN_TOOL, {
-      action: 'delegate',
-      feature: 'demo',
-      plan: [runPlan('demo', '01')],
-    })
+    const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
     assert.equal(delegated.isError, false, `delegate works without a feature AGENTS.md: ${delegated.text}`)
     const value = delegated.result.value
 

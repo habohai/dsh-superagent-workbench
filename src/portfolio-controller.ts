@@ -4,7 +4,7 @@
  *
  * The controller is a normal (never subagent-origin) Session whose one durable
  * identity lives in plugin data (`portfolio-controller.json`). It is never a
- * Workspace main Session and never resolves a Workspace from its working
+ * Workspace planning Session and never resolves a Workspace from its working
  * directory: every cross-Workspace read or delegate names the Workspace root
  * explicitly. It may read need_you / run status across Workspaces and delegate
  * any (workspace, feature) to a fresh Run Orchestrator under its own grant,
@@ -142,7 +142,7 @@ export function portfolioControllerPrompt(): string {
     '',
     'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run /workspace-implement-spec or /workspace-run command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
     '',
-    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
+    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace planning Session, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
     '',
     'Run Orchestrators report through their final answer; the Host parses the report and delivers it to you as a Host message that wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
@@ -180,7 +180,7 @@ export function portfolioControllerToolDenial(
       reason: `Tool ${JSON.stringify(toolName)} is not in the Portfolio Controller whitelist `
         + '(superagent_portfolio and read-only tools). The Portfolio Controller schedules only: creating tickets, '
         + 'changing acceptance criteria, writing Context authority and changing permission boundaries belong to '
-        + 'each Workspace main Session.',
+        + 'each Workspace planning Session.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED' },
     }
   }
@@ -528,7 +528,7 @@ export function withPortfolioControllerWorkspaceBinding(
 export interface PortfolioControllerWorkspaceRow {
   root: string
   title: string
-  mainSessionId?: string
+  planningSessionId?: string
   registered: boolean
 }
 
@@ -884,7 +884,7 @@ function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspace
   return {
     root: workspace.root,
     title: workspace.title,
-    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
     registered: workspace.registered,
   }
 }

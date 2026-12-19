@@ -1,7 +1,7 @@
 /**
  * Workspace entry operations shared by the Agent tool and the panel's session
  * command. One implementation owns layout checks, DSH project registration,
- * and plugin-owned main-Session bindings. The Host-resolved Agent is always
+ * and plugin-owned planning-Session bindings. The Host-resolved Agent is always
  * the acting Session; callers never supply a target Session for binding.
  */
 
@@ -28,7 +28,7 @@ export class WorkspaceOperationError extends Error {
   /**
    * @param code - stable machine code.
    * @param message - human-readable reason.
-   * @param details - optional structured facts, such as the current main Session.
+   * @param details - optional structured facts, such as the current planning Session.
    */
   constructor(
     readonly code: WorkspaceOperationErrorCode,
@@ -46,7 +46,7 @@ export interface WorkspaceSummary {
   title: string
   initEligible: boolean
   origin: WorkspaceOrigin
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -114,10 +114,10 @@ export interface WorkspaceOperations {
   enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
   release(input: WorkspacePathInput): Promise<WorkspaceResult>
   /**
-   * Require the acting Session to be the bound main Session of the Workspace
+   * Require the acting Session to be the bound planning Session of the Workspace
    * whose root is its current working directory. Workers are always rejected.
    * A controller-style caller may name the explicit `workspace` root; a normal
-   * main Session may repeat its own bound root but never another Workspace's.
+   * planning Session may repeat its own bound root but never another Workspace's.
    */
   requireBoundMain(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<WorkspaceResult>
   /**
@@ -133,7 +133,7 @@ export interface WorkspaceOperations {
    */
   onBound(listener: (agent: Agent) => void | Promise<void>): () => void
   /**
-   * Notify binding listeners for a main Session that another plugin path just
+   * Notify binding listeners for a planning Session that another plugin path just
    * bound to a Workspace (for example the panel's initialization selection).
    */
   notifyBound(agent: Agent): Promise<void>
@@ -146,7 +146,7 @@ function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
     title: record.title,
     initEligible: record.initEligible,
     origin: record.origin,
-    ...(record.mainSessionId === undefined ? {} : { mainSessionId: record.mainSessionId }),
+    ...(record.planningSessionId === undefined ? {} : { planningSessionId: record.planningSessionId }),
     ...(project === undefined ? {} : { projectId: String(project.id) }),
     registered: project !== undefined,
   }
@@ -175,7 +175,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     if (agent.session.header.origin === 'subagent') {
       throw new WorkspaceOperationError(
         'worker-not-eligible',
-        'Worker (subagent-origin) Sessions can never be bound as a Workspace main Session.',
+        'Worker (subagent-origin) Sessions can never be bound as a Workspace planning Session.',
       )
     }
   }
@@ -245,11 +245,11 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       )
     }
     const sessionId = String(agent.session.header.id)
-    if (record.mainSessionId !== sessionId) {
+    if (record.planningSessionId !== sessionId) {
       throw new WorkspaceOperationError(
         'not-main-session',
-        `not-main-session: Workspace ${root} is bound to main Session ${record.mainSessionId ?? 'none'}, not ${sessionId}.`,
-        { mainSessionId: record.mainSessionId },
+        `not-main-session: Workspace ${root} is bound to planning Session ${record.planningSessionId ?? 'none'}, not ${sessionId}.`,
+        { planningSessionId: record.planningSessionId },
       )
     }
     if (typeof input.workspace === 'string' && input.workspace.trim() !== '') {
@@ -356,7 +356,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           title,
           initEligible: true,
           origin: 'created',
-          mainSessionId: String(agent.session.header.id),
+          planningSessionId: String(agent.session.header.id),
           createdAt: now,
           updatedAt: now,
         }
@@ -381,13 +381,13 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       const sessionId = String(agent.session.header.id)
       const result = await store.run(async (state) => {
         const existing = state.workspaces[root]
-        const currentMain = existing?.mainSessionId
+        const currentMain = existing?.planningSessionId
         if (currentMain !== undefined && currentMain !== sessionId && input.takeover !== true) {
           throw new WorkspaceOperationError(
             'user-action-required',
-            `user-action-required: Workspace ${root} is bound to main Session ${currentMain}. `
+            `user-action-required: Workspace ${root} is bound to planning Session ${currentMain}. `
               + 'Ask the user to use the Superagent Workbench panel\'s Take over control.',
-            { mainSessionId: currentMain },
+            { planningSessionId: currentMain },
           )
         }
         const title = existing?.title ?? titleOf(undefined, layout, root)
@@ -400,13 +400,13 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
               title,
               initEligible: false,
               origin: 'discovered',
-              mainSessionId: sessionId,
+              planningSessionId: sessionId,
               createdAt: now,
               updatedAt: now,
             }
           : {
               ...existing,
-              mainSessionId: sessionId,
+              planningSessionId: sessionId,
               updatedAt: now,
             }
         state.workspaces[root] = record
@@ -425,15 +425,15 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         if (record === undefined) {
           throw new WorkspaceOperationError('workspace-not-found', `Workspace is not known to this plugin: ${root}`)
         }
-        if (record.mainSessionId === undefined) return { workspace: summarize(ctx, record) }
-        if (record.mainSessionId !== sessionId) {
+        if (record.planningSessionId === undefined) return { workspace: summarize(ctx, record) }
+        if (record.planningSessionId !== sessionId) {
           throw new WorkspaceOperationError(
             'not-main-session',
-            `Workspace ${root} is bound to main Session ${record.mainSessionId}, not ${sessionId}.`,
-            { mainSessionId: record.mainSessionId },
+            `Workspace ${root} is bound to planning Session ${record.planningSessionId}, not ${sessionId}.`,
+            { planningSessionId: record.planningSessionId },
           )
         }
-        delete record.mainSessionId
+        delete record.planningSessionId
         record.updatedAt = new Date().toISOString()
         return { workspace: summarize(ctx, record) }
       })

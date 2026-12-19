@@ -149,7 +149,7 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
       if (args.action === 'status') {
         const result = await operations.status({ agent: exec.agent, signal: exec.signal })
         if (!result.found || result.workspace === undefined || result.init === undefined) {
-          throw new Error('superagent_init status requires the acting Session to be the bound main Session of a Workspace.')
+          throw new Error('superagent_init status requires the acting Session to be the bound planning Session of a Workspace.')
         }
         const init = result.init
         const parts: string[] = []
@@ -239,7 +239,7 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
 
   guardToolFromWorkers(ctx, {
     toolName: INIT_TOOL_NAME,
-    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_init; only the bound main Session can initialize a Workspace.',
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_init; only the bound planning Session can initialize a Workspace.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_INIT_FORBIDDEN' },
   })
 }

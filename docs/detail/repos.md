@@ -24,7 +24,7 @@
 
 ### 接入仓库（批量）
 
-- 入口：绑定 Workspace 的主会话在面板 Workspace 卡片里点「接入仓库」；表单可加多行，每行填 `类型`（`dev` / `contract` / `reference`）、`URL 或本地路径`、`分支`、`slot`，一次提交。Agent 工具 `superagent_workspace` 的 `add-repositories` action 接受同样的 `repositories` 数组；面板走 `superagent-workspace` 命令的 `add-repositories` action。
+- 入口：绑定 Workspace 的规划会话在面板 Workspace 卡片里点「接入仓库」；表单可加多行，每行填 `类型`（`dev` / `contract` / `reference`）、`URL 或本地路径`、`分支`、`slot`，一次提交。Agent 工具 `superagent_workspace` 的 `add-repositories` action 接受同样的 `repositories` 数组；面板走 `superagent-workspace` 命令的 `add-repositories` action。
 - 每个来源被克隆为 Workspace 根目录下的 `<slot>` 目录（`git clone`，目录里是 `.git`），并追加一行到 `WORKSPACE.md` 的仓库表：`真实仓库` 记来源（URL 原样或本地路径），`分支` 记检出分支，`目录` 等于 slot；三类仓库统一如此。
 - `分支` 省略时使用来源的默认分支；`slot` 省略时取仓库名（URL 或路径最后一段、去掉尾部 `.git`），与表内或本次批量已有 slot 重名时依次追加 `-2`、`-3`…；手填 slot 必须是一个安全路径段且不能已存在（冲突直接报错，不自动改名）。
 - 来源是 URL 或本地路径：本地路径相对 Workspace 根解析（也可写绝对路径），直接用 `git clone` 建目录；URL 原样交给 `git clone`。凭据沿用本机 git（SSH key / 已配置的 https），插件不读也不存 token。
@@ -42,7 +42,7 @@
 ### 契约 tag 校验 + need_you
 
 - 一个需求可登记多个契约仓：`WORKSPACE.md` 仓库表的每个 `contract` 行各自在 `契约 tag` 单元格记自己的 tag（一个契约仓一个 tag）；Task Packet 的 `repos` 可引用其中若干。被引用的契约仓资源在 Task Packet 里带已校验的 `contractTag`，Task Packet markdown 的资源块写 `Contract tag: <tag>`，`contracts.md` 也列出引用到的仓库与 tag。
-- tag 可人工填写，或从契约仓已有 tag 列表选择：`superagent_contract_tag` 工具的 `list` 只读列出每个 `contract` 行已记录的 tag（以及它是否存在于本地）和该契约仓本地已有的 tag 列表（`git tag --list`，不 fetch）；`set` 把选定/填写的 tag 写进该行的 `契约 tag` 单元格。写入走仓库表守卫（标记缺失/不符或表头被改时拒绝，不丢列），并在写前用 `git rev-parse --verify refs/tags/<tag>^{commit}` 校验它在契约仓本地真实存在；没有该 tag 时拒绝且不改表，错误里给出可用本地 tag。只有绑定 Workspace 的主会话可调用；Worker、编排者与总控不可用。`set` 只登记已存在的 tag，不创建、移动或删除 tag；打 tag 走下面的 `tag` action。
+- tag 可人工填写，或从契约仓已有 tag 列表选择：`superagent_contract_tag` 工具的 `list` 只读列出每个 `contract` 行已记录的 tag（以及它是否存在于本地）和该契约仓本地已有的 tag 列表（`git tag --list`，不 fetch）；`set` 把选定/填写的 tag 写进该行的 `契约 tag` 单元格。写入走仓库表守卫（标记缺失/不符或表头被改时拒绝，不丢列），并在写前用 `git rev-parse --verify refs/tags/<tag>^{commit}` 校验它在契约仓本地真实存在；没有该 tag 时拒绝且不改表，错误里给出可用本地 tag。只有绑定 Workspace 的规划会话可调用；Worker、编排者与总控不可用。`set` 只登记已存在的 tag，不创建、移动或删除 tag；打 tag 走下面的 `tag` action。
 - 校验只针对 `type: contract` 且被 Task Packet / run plan 引用的仓库：`dev` / `reference` 行没有契约 tag 承诺，旧四列（全 `dev`）表无需迁移。
 - 两道闸门，都 fail closed（Git 读不到或 tag 不存在都按缺失处理，绝不默默当成可用）：
   - `superagent_task_packet` 校验：任何被引用的契约仓缺 tag 或记录的 tag 不存在时以 `contract-tag-missing` 拒绝，details 列出每个仓库；失败时不物化 `contracts.md`，因此不会把无效引用写进 Task Packet。
@@ -52,7 +52,7 @@
 
 ### 契约定稿：人合并后打 tag
 
-- 入口仍是 `superagent_contract_tag`，新增 `tag` action：人工审核并合并契约 PR 后，主会话调用 `{ action: "tag", repo: "<槽位>", tag: "<人给的名字>" }`，插件校验合并结果、在主干提交上创建 tag，并把该 tag 写进该行 `契约 tag` 单元格。
+- 入口仍是 `superagent_contract_tag`，新增 `tag` action：人工审核并合并契约 PR 后，规划会话调用 `{ action: "tag", repo: "<槽位>", tag: "<人给的名字>" }`，插件校验合并结果、在主干提交上创建 tag，并把该 tag 写进该行 `契约 tag` 单元格。
 - 合并校验：先按 06 的主干判定 `readTrunkBoundary`（`refs/remotes/<remote>/HEAD` 记录的 remote HEAD 分支 + `main` / `master` 保留字），再要求 `WORKSPACE.md` 该行 `分支`（PR 的来源分支）的 tip 是某条主干 ref 的祖先（`git merge-base --is-ancestor`）。本地分支与 `refs/remotes/<remote>/<branch>` 都是候选；多个主干 ref 都含该合并时取最前进的那个提交，主干 tip 若分叉（互不为祖先）则以 `trunk-ambiguous` 拒绝、不猜。`分支` 本身是主干（`branch-is-trunk`）或本地不存在（`branch-not-found`）也拒绝。
 - 默认先 `git fetch --no-tags <remote>` 刷新主干（`origin`，否则唯一远端；可用 `remote` 指定，`refresh: false` 跳过），因为人在托管平台合并后本地 remote-tracking ref 可能仍是旧的。fetch 只更新 remote-tracking ref（不改主干提交）；fetch 失败只作为提示，仍用本地 ref 校验，校验不过才拒绝。环境面板的环境仓库行仍然不 fetch。
 - tag 名来自人：`tag` 必填（可手填新名字，也可从 `list` 返回的已有本地 tag 里选名字；插件从不自己起名）。创建前用 `git check-ref-format refs/tags/<tag>` 校验名字（`tag-invalid`）；已有同名 tag 指向同一个已校验的主干提交时幂等成功（`created: false`），指向别的提交时以 `tag-already-exists` 拒绝，绝不覆盖或移动已有 tag。

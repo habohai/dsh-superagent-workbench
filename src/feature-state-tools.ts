@@ -30,7 +30,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const FEATURE_STATE_TOOL_NAME = 'superagent_status'
 
 /** Chinese text for the `superagent_status` tool description. */
-export const FEATURE_STATE_TOOL_DESCRIPTION_ZH = "读取派生的 feature 状态投影，不写入任何状态。给出 feature 时返回该 feature 的 `{ feature, hasSpec, stage, flags, counts }`；省略时返回整个 Workspace 的 `{ workspace, features, sessions }`。`workspace` 省略时使用当前绑定 Workspace。投影每次调用都从现有票、run 记录、整体 review、修复请求与 live Session 现算；绝不创建或修改票、run、grant、修复请求或 Session。`stage` 与 `flags` 是开放字符串：无法识别的值按未知处理，不要因此失败。只有已绑定的主会话可以调用本工具；Worker/subagent Session 永远不会获得它。"
+export const FEATURE_STATE_TOOL_DESCRIPTION_ZH = "读取派生的 feature 状态投影，不写入任何状态。给出 feature 时返回该 feature 的 `{ feature, hasSpec, stage, flags, counts }`；省略时返回整个 Workspace 的 `{ workspace, features, sessions }`。`workspace` 省略时使用当前绑定 Workspace。投影每次调用都从现有票、run 记录、整体 review、修复请求与 live Session 现算；绝不创建或修改票、run、grant、修复请求或 Session。`stage` 与 `flags` 是开放字符串：无法识别的值按未知处理，不要因此失败。只有已绑定的规划会话可以调用本工具；Worker/subagent Session 永远不会获得它。"
 
 const FEATURE_SESSION_SCHEMA = {
   type: 'object',
@@ -219,7 +219,7 @@ export function registerFeatureStateTools(ctx: Context, reader: FeatureStateRead
     name: FEATURE_STATE_TOOL_NAME,
     description: localizeHostText(
       ctx,
-      'Read the derived feature-state projection without writing anything. With feature, return that feature\'s { feature, hasSpec, stage, flags, counts }; without it, return the whole Workspace\'s { workspace, features, sessions }. workspace defaults to the Workspace this Session is bound to. The projection is computed fresh on every call from existing tickets, the run record, the overall review, repair requests and live Session state; it never creates or changes tickets, runs, grants, repair requests or Sessions. stage and flags are open strings: treat a value you do not recognize as unknown instead of failing. Only the bound main Session may call this tool; Worker/subagent Sessions never receive it.',
+      'Read the derived feature-state projection without writing anything. With feature, return that feature\'s { feature, hasSpec, stage, flags, counts }; without it, return the whole Workspace\'s { workspace, features, sessions }. workspace defaults to the Workspace this Session is bound to. The projection is computed fresh on every call from existing tickets, the run record, the overall review, repair requests and live Session state; it never creates or changes tickets, runs, grants, repair requests or Sessions. stage and flags are open strings: treat a value you do not recognize as unknown instead of failing. Only the bound planning Session may call this tool; Worker/subagent Sessions never receive it.',
       FEATURE_STATE_TOOL_DESCRIPTION_ZH,
     ),
     isConcurrencySafe: () => true,
@@ -248,7 +248,7 @@ export function registerFeatureStateTools(ctx: Context, reader: FeatureStateRead
     async execute(args, exec) {
       if (exec.agent === undefined) {
         throw new Error(
-          `${FEATURE_STATE_TOOL_NAME} requires a calling Agent (the bound Workspace main Session).`,
+          `${FEATURE_STATE_TOOL_NAME} requires a calling Agent (the bound Workspace planning Session).`,
         )
       }
       const value = await reader.read({
@@ -268,7 +268,7 @@ export function registerFeatureStateTools(ctx: Context, reader: FeatureStateRead
 
   guardToolFromWorkers(ctx, {
     toolName: FEATURE_STATE_TOOL_NAME,
-    denialReason: 'Superagent plugin tool "superagent_status" is unavailable to Worker subagent Sessions; only the bound Workspace main Session can read the feature-state projection.',
+    denialReason: 'Superagent plugin tool "superagent_status" is unavailable to Worker subagent Sessions; only the bound Workspace planning Session can read the feature-state projection.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_FEATURE_STATE_FORBIDDEN' },
   })
 }

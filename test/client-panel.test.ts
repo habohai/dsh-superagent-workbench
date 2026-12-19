@@ -27,7 +27,7 @@ interface WorkspaceRecord {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -134,7 +134,7 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
         title: request.title ?? request.path.split('/').pop(),
         initEligible: true,
         origin: 'created',
-        mainSessionId: agentId,
+        planningSessionId: agentId,
         projectId: `project-${workspaces.length + 1}`,
         registered: true,
       }
@@ -156,22 +156,22 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     if (request.action === 'enter') {
       const workspace = workspaces.find(row => row.root === request.path)
       if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
-      if (workspace.mainSessionId !== undefined && workspace.mainSessionId !== agentId && request.takeover !== true) {
+      if (workspace.planningSessionId !== undefined && workspace.planningSessionId !== agentId && request.takeover !== true) {
         return commandFailure(
-          `Workspace ${workspace.root} is bound to main Session ${workspace.mainSessionId}; set takeover: true to take it over explicitly.`,
+          `Workspace ${workspace.root} is bound to planning Session ${workspace.planningSessionId}; set takeover: true to take it over explicitly.`,
         )
       }
-      workspace.mainSessionId = agentId
+      workspace.planningSessionId = agentId
       return commandSuccess({ workspace })
     }
     if (request.action === 'release') {
       const workspace = workspaces.find(row => row.root === request.path)
       if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
-      delete workspace.mainSessionId
+      delete workspace.planningSessionId
       return commandSuccess({ workspace })
     }
     if (request.action === 'need-you') {
-      const workspace = workspaces.find(row => row.mainSessionId === agentId)
+      const workspace = workspaces.find(row => row.planningSessionId === agentId)
       return commandSuccess(workspace === undefined
         ? { workspace: '', tasks: [] }
         : { workspace: workspace.root, tasks: [] })
@@ -278,7 +278,7 @@ test('the panel Client calls the Host session command for create, import, enter,
     title: 'Existing',
     initEligible: false,
     origin: 'imported',
-    mainSessionId: 'other-session',
+    planningSessionId: 'other-session',
     projectId: 'project-existing',
     registered: true,
   }])
@@ -386,7 +386,7 @@ test('the panel stop entry offers soft and hard explicitly and defaults to soft'
     title: 'Existing',
     initEligible: false,
     origin: 'imported',
-    mainSessionId: 'session-1',
+    planningSessionId: 'session-1',
     registered: true,
   }])
   const registrations: Registration[] = []
@@ -469,7 +469,7 @@ test('the panel bulk repository form submits multiple rows in one add-repositori
     title: 'Active',
     initEligible: false,
     origin: 'created',
-    mainSessionId: 'session-1',
+    planningSessionId: 'session-1',
     registered: true,
   }])
   const registrations: Registration[] = []

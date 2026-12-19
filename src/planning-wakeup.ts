@@ -1,7 +1,7 @@
 /**
  * Event-driven wake-up of one Workspace's planning Session.
  *
- * The planning Session is the Workspace record's `mainSessionId`
+ * The planning Session is the Workspace record's `planningSessionId`
  * (`workspace-store.ts`), never a new transport: a wake is an ordinary
  * `sessionController.prompt` in the same shape the Portfolio Controller
  * auto-scheduler uses (`portfolio-auto-schedule.ts`), so a cold Session resumes
@@ -120,7 +120,7 @@ export interface PlanningWakeupTaskRow {
 
 /** Minimal Workspace listing the wake-up needs (the WorkspaceOperations profile). */
 export interface PlanningWakeupWorkspaces {
-  list(): Promise<{ workspaces: readonly { root: string; mainSessionId?: string }[] }>
+  list(): Promise<{ workspaces: readonly { root: string; planningSessionId?: string }[] }>
 }
 
 /** Minimal Task scan the wake-up needs, implemented by `TaskOperations.needYou`. */
@@ -153,7 +153,7 @@ export interface PlanningWakeupDeps {
 /** One delivered wake. */
 export interface PlanningWakeupDelivery {
   workspace: string
-  mainSessionId: string
+  planningSessionId: string
   /** Whether the planning Session was mid-turn when the message was queued. */
   busy: boolean
   items: PlanningWakeupItem[]
@@ -222,12 +222,12 @@ const scanAgents = new WeakSet<object>()
 /**
  * Build the scan-only Agent the wake-up passes to `TaskOperations.needYou`.
  *
- * `needYou` normally resolves a bound main Session. The wake-up runs without an
+ * `needYou` normally resolves a bound planning Session. The wake-up runs without an
  * Agent of its own and must scan even when the planning Session is cold, so the
  * Host mounts `withPlanningWakeupScanBinding` and only Agents created here are
  * accepted by it. The wrapper still verifies the Workspace record's
- * `mainSessionId`, so one scan Agent can never read another Workspace.
- * @param sessionId - the Workspace record's `mainSessionId`.
+ * `planningSessionId`, so one scan Agent can never read another Workspace.
+ * @param sessionId - the Workspace record's `planningSessionId`.
  * @returns an Agent-shaped value good only for the planning scan binding.
  */
 export function planningWakeupScanAgent(sessionId: string): Agent {
@@ -247,7 +247,7 @@ function isPlanningWakeupScanAgent(agent: Agent): boolean {
  * `planningWakeupScanAgent` take this path.
  * @param workspace - the plugin's Workspace operations.
  * @returns a wrapper that resolves the scan Agent's explicit root and verifies
- *   that root's `mainSessionId` is the Agent's own Session id.
+ *   that root's `planningSessionId` is the Agent's own Session id.
  */
 export function withPlanningWakeupScanBinding(workspace: WorkspaceOperations): WorkspaceOperations {
   return {
@@ -281,12 +281,12 @@ export function withPlanningWakeupScanBinding(workspace: WorkspaceOperations): W
           `workspace-not-found: ${root} is not a Superagent Workspace known to this plugin.`,
         )
       }
-      if (record.mainSessionId !== String(input.agent.id)) {
+      if (record.planningSessionId !== String(input.agent.id)) {
         throw new WorkspaceOperationError(
           'not-main-session',
-          `not-main-session: Workspace ${root} is bound to main Session ${record.mainSessionId ?? 'none'}, `
+          `not-main-session: Workspace ${root} is bound to planning Session ${record.planningSessionId ?? 'none'}, `
             + `not ${String(input.agent.id)}.`,
-          { mainSessionId: record.mainSessionId },
+          { planningSessionId: record.planningSessionId },
         )
       }
       return { workspace: record }
@@ -469,10 +469,10 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
 
   async function reconcile(
     workspace: string,
-    mainSessionId: string,
+    planningSessionId: string,
     result: PlanningWakeupScanResult,
   ): Promise<void> {
-    const agent = planningWakeupScanAgent(mainSessionId)
+    const agent = planningWakeupScanAgent(planningSessionId)
     let state: RepairRequestState
     let needYou: Awaited<ReturnType<PlanningWakeupTasks['needYou']>>
     try {
@@ -495,7 +495,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
       // The list did not change; never call the planning Session again for it.
       return
     }
-    const live = deps.runtime.agent(mainSessionId)
+    const live = deps.runtime.agent(planningSessionId)
     const busy = live !== undefined && live.status !== 'idle'
     // The state values above were read from the projection in this reconcile
     // pass, immediately before the message is built. The version and the
@@ -506,7 +506,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     try {
       await deps.runtime.prompt({
         requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
-        sessionId: brandString<SessionPromptRequest['sessionId']>(mainSessionId),
+        sessionId: brandString<SessionPromptRequest['sessionId']>(planningSessionId),
         mode: 'queue',
         content: [{
           type: 'text',
@@ -522,7 +522,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     // failed prompt is retried by the next event or startup scan instead of
     // being silently treated as delivered.
     snapshots.set(workspace, signature)
-    result.delivered.push({ workspace, mainSessionId, busy, items, version, capturedAt })
+    result.delivered.push({ workspace, planningSessionId, busy, items, version, capturedAt })
   }
 
   async function reconcileWorkspaces(
@@ -538,13 +538,13 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
         result.skipped.push({ workspace: root, reason: 'workspace-not-found' })
         continue
       }
-      if (record.mainSessionId === undefined || record.mainSessionId.trim() === '') {
+      if (record.planningSessionId === undefined || record.planningSessionId.trim() === '') {
         result.skipped.push({ workspace: root, reason: 'no-planning-session' })
         continue
       }
       // Re-read the record's Session every time: a rebind to another main
       // Session must wake that Session, never the one remembered earlier.
-      await reconcile(root, record.mainSessionId, result)
+      await reconcile(root, record.planningSessionId, result)
     }
   }
 

@@ -143,12 +143,12 @@ test('a Task turning blocked wakes the planning Session once with that ticket', 
   await mkdir(join(workspace, '.scratch', feature, 'issues'), { recursive: true })
   await writeFile(ticketPath, ticketBody('01', 'Build the widget'), 'utf8')
 
-  // The real Workbench state: the Workspace record's mainSessionId is this
+  // The real Workbench state: the Workspace record's planningSessionId is this
   // Session, so it is the planning Session the Host must wake.
   const state = JSON.parse(
     await readFile(join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json'), 'utf8'),
   )
-  assert.equal(state.workspaces[workspace].mainSessionId, String(agent.id))
+  assert.equal(state.workspaces[workspace].planningSessionId, String(agent.id))
 
   // pending -> running is not a wake source; running -> blocked is.
   const running = await callTool(ctx, agent, TASK_TOOL, {

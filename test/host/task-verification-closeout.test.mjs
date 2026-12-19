@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
   deferred,
   executionEntries,
@@ -133,9 +134,8 @@ async function followupUser(agent, text) {
 }
 
 async function issueGrant(agent) {
-  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature: 'demo' })
-  assert.equal(issued.isError, false, issued.text)
-  return issued.result.value.grantId
+  const provisioned = await provisionTestOrchestrator(agent, 'demo')
+  return provisioned.grantId
 }
 
 async function verificationRuns(workspace) {
@@ -256,7 +256,7 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   const afterRetry = executionEntries(retriedTicket)
   assert.deepEqual(afterRetry.slice(0, beforeRetry.length), beforeRetry,
     'the earlier integration and blocked verification entries stay untouched and in order')
-  assert.equal(afterRetry.length, 4)
+  assert.equal(afterRetry.length, 5)
   assert.equal(afterRetry.filter(entry => entry.status === 'done'
     && entry.reference === 'integration:demo/02').length, 1,
   're-running verification does not accumulate a duplicate integration evidence entry')

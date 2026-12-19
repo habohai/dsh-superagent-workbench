@@ -6,8 +6,18 @@ user-invocable: true
 ---
 # Workspace run
 
+> **Authorization boundary:** only the Portfolio Controller Session may authorize
+> a run and dispatch an orchestrator. A planning Session cannot issue a run
+> grant (`superagent_run` issue / delegate / start is refused with
+> `controller-authorization-required`) and cannot call `superagent_worker`
+> (`PLANNING_WORKER_FORBIDDEN`). This planning-Session skill is retained only
+> until the unified dispatch command lands: do not call `superagent_run` from a
+> planning Session; tell the human to hand the feature to the Portfolio
+> Controller. The Host loop below applies to the Portfolio Controller's
+> delegated orchestrator.
+
 This is the `workspace-run` skill. It runs one feature's Task graph in the
-Workspace through the plugin's deterministic Host loop. You are the main
+Workspace through the plugin's deterministic Host loop. You are the planning
 Session: you prepare each Task Packet input, and the Host decides order,
 concurrency, retries, integration, and records. You never write implementation
 yourself. `workspace-implement-spec` is a thin alias for the same loop: both
@@ -92,8 +102,9 @@ same one-shot human authorization.
    run is refused; different features of one Workspace can run in parallel.
    Dispatch over `worker.globalMaxConcurrent` queues with a readable wait reason
    instead of failing.
-   You have definition authority; the orchestrator has scheduling authority and
-   performs this feature's overall review, but cannot create tickets, change
+   You have definition authority; the orchestrator dispatches Workers, integrates
+   their results and performs this feature's overall review (scheduling belongs
+   to the Portfolio Controller), but cannot create tickets, change
    acceptance criteria or permissions, write Context authority, use review
    `findingTasks` to create tickets, or close external issues. Do not ask it to
    widen the plan; a changed scope, acceptance criterion, or permission boundary
@@ -198,7 +209,7 @@ same one-shot human authorization.
    turn a `waiting-review` run into `completed`), and a missing `pass` review
    means the run is not complete. The orchestrator calls `superagent_review`
    `status`, then `record` (verdict pass, or findings with findings text) or
-   `auxiliary` for the official read-only auxiliary reviewer. The main Session
+   `auxiliary` for the official read-only auxiliary reviewer. The planning Session
    is no longer required to perform or record that review. A `findings` verdict
    is reported as `need-human`; it is not a pass and does not create tickets.
    When you need the closeout, call `superagent_review` with
@@ -208,7 +219,7 @@ same one-shot human authorization.
    attached to locally fixed bug tickets that are closeable, preserved
    worktrees/branches, and the next actions that need a human. Do not repeat the
    bug list ticket by ticket. Closing an external issue always needs explicit
-   human authorization and only the main Session may call `close_issues` (an
+   human authorization and only the planning Session may call `close_issues` (an
    orchestrator call is refused with `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN`):
    call `superagent_review` with
    `{"action": "close_issues", "feature": "<feature>",
@@ -222,9 +233,9 @@ same one-shot human authorization.
    `{"action": "record", "feature": "<feature>", "verdict": "pass" | "findings",
    "summary": "...", "findings": [...]}` (findings text only; the orchestrator
    cannot pass `findingTasks`) or with
-   `{"action": "auxiliary", "feature": "<feature>"}`. The main Session may still
+   `{"action": "auxiliary", "feature": "<feature>"}`. The planning Session may still
    perform the review itself and then use `record` (with `findingTasks` to
-   create new Task tickets for findings, which only the main Session may do) or
+   create new Task tickets for findings, which only the planning Session may do) or
    `auxiliary`. Every ticket created from `findingTasks` carries the same
    mandatory `**Docs domain:**` line and the domain-detail documentation
    acceptance as any other ticket. Never claim a pass while findings exist,
@@ -237,8 +248,8 @@ same one-shot human authorization.
    pass, `SUPERAGENT_REPORT need-human` when a ticket waits for a person
    (other features keep running), and `SUPERAGENT_REPORT failed` when the run
    stopped or failed. The Host parses that line and delivers the report to the
-   Session that authorized the run (the Portfolio Controller for a batch run,
-   the main Session for a direct delegate); no messaging tool is needed and the
+   Session that authorized the run (always the Portfolio Controller Session);
+   no messaging tool is needed and the
    orchestrator never chooses a recipient. Those reports are notifications, not
    a new authorization. A duplicate report is harmless. If the final answer has
    no valid report line after a terminal run, the Host records an

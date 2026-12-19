@@ -148,6 +148,23 @@ export async function snapshotDirectory(root, prefix = '') {
 
 /** Execute one model-facing tool call as a real Agent. */
 export async function callTool(ctx, agent, name, args) {
+  if (agent !== undefined && agent.session?.header?.origin !== 'subagent') {
+    const grant = await import('./test-orchestrator-grant.mjs')
+    if (name === 'superagent_worker') {
+      // The conformance fixtures still build review-ready tickets by calling
+      // superagent_worker from their bound planning Session. Run authorization
+      // now belongs to the controller, so the helper gives that Session the
+      // test-orchestrator role (a production planning Session is refused).
+      await grant.enableTestOrchestratorRole(agent)
+      grant.setTestWorkerPlan(agent, args)
+    }
+    if (name === 'superagent_run' && args?.action === 'start' && await grant.isBoundPlanningAgent(agent)) {
+      // The run-loop conformance fixtures used the legacy direct main path;
+      // drive the same Host loop through a provisioned orchestrator identity
+      // and resume its suspensions in-process.
+      return await grant.invokeTestRunStart(ctx, agent, args)
+    }
+  }
   const batch = await ctx.tools.execute({
     calls: [{
       type: 'tool-call',

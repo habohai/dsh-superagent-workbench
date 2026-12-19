@@ -6,6 +6,15 @@ user-invocable: true
 ---
 # Workspace implement spec
 
+> **Authorization boundary:** only the Portfolio Controller Session may authorize
+> a run and dispatch an orchestrator. A planning Session cannot issue a run
+> grant (`superagent_run` issue / delegate / start is refused with
+> `controller-authorization-required`) and cannot call `superagent_worker`
+> (`PLANNING_WORKER_FORBIDDEN`). This planning-Session alias is retained only
+> until the unified dispatch command lands: do not call `superagent_run` from a
+> planning Session; tell the human to hand the feature to the Portfolio
+> Controller. The Host loop it refers to applies to the delegated orchestrator.
+
 This is the `workspace-implement-spec` skill, a thin alias of `workspace-run`.
 It starts the same Superagent Task graph through the same Host
 `superagent_run` loop: one authorization, one run state, the same lease,
@@ -15,7 +24,7 @@ store. The human starts it by explicitly invoking
 plugin's own local workflow; it never uses an external issue tracker or Gitee
 work items.
 
-You are the main Session bound to one Workspace. Workers never run this skill.
+You are the planning Session bound to one Workspace. Workers never run this skill.
 
 1. Confirm the invocation and the Workspace. Stop, and say why, unless the
    human explicitly invoked `/workspace-implement-spec` (or `/workspace-run`)
@@ -81,7 +90,7 @@ You are the main Session bound to one Workspace. Workers never run this skill.
    every Task is done and integrated: the orchestrator performs the feature's
    overall review, the Host hard-checks it (a run stays `waiting-review` and is
    prompted until a `pass` review exists; findings become `needs-decision` in
-   `need_you`; a mid-run failure triggers no review), and the main Session is
+   `need_you`; a mid-run failure triggers no review), and the planning Session is
    no longer required to. The final
    PR/merge remains with the human; no external issue tracker, Gitee API, Gitee
    work item, or PR is created by this skill.

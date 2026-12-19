@@ -242,7 +242,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     let policy = reviewer ?? pendingRoots.get(agentId)
     if (controller) {
       // The one Portfolio Controller is a normal Session, never a Worker or a
-      // Workspace main Session. Its whitelist is its scheduling/read tool plus
+      // Workspace planning Session. Its whitelist is its cross-Workspace scheduling/read tool plus
       // read-only tools; it has no definition authority, so every ticket,
       // acceptance, Context and permission tool is hidden and guarded.
       policy = {
@@ -252,7 +252,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       policies.set(agentId, policy)
     } else if (orchestrator) {
       // The run orchestrator is a role, never a Worker: its whitelist is the
-      // scheduling/review tools plus read-only tools, with no skill and no
+      // dispatch/integration/review tools plus read-only tools, with no skill and no
       // definition authority. Membership is by exact Session id, so Workers
       // and auxiliary reviewers keep their stricter policy.
       policy = {
@@ -313,7 +313,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     if (agent.session.header.origin !== 'subagent') return undefined
     if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
     if (orchestratorScopes.has(String(agent.id))) {
-      // Role-aware whitelist: the orchestrator may use the scheduling and
+      // Role-aware whitelist: the orchestrator may use the dispatch, integration and
       // review tool families and read-only tools, but every definition-
       // authority tool or action is refused with an explicit error. Workers
       // never reach this branch, so they still cannot call any plugin tool.

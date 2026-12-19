@@ -58,7 +58,7 @@ const WORKSPACE = {
   title: 'One',
   initEligible: false,
   origin: 'imported',
-  mainSessionId: 'session-1',
+  planningSessionId: 'session-1',
   registered: true,
 }
 

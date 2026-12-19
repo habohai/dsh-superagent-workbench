@@ -17,7 +17,7 @@ import {
 import type { TrackerPlatform, TrackerRemote } from './issue-tracker.js'
 import type { TicketExternalReference } from './task-tickets.js'
 
-/** Verdicts the main Session may return for one fetched issue. */
+/** Verdicts the planning Session may return for one fetched issue. */
 export const IMPORT_VERDICTS = ['yes', 'no', 'needs-more-info'] as const
 
 /** One verdict about whether an imported issue is a real problem. */
@@ -424,7 +424,7 @@ export function parseIssueComments(
 /**
  * Content-bound token returned by the preview and required by the write.
  * A changed title or body invalidates the token, so the human confirmation
- * always refers to the issue content the main Session actually judged.
+ * always refers to the issue content the planning Session actually judged.
  * @param reference - resolved issue reference.
  * @param title - raw issue title.
  * @param body - raw issue body.
@@ -462,7 +462,7 @@ export function truncateIssueBody(
   return { text: `${text.slice(0, limit - 1)}…`, truncated: true }
 }
 
-/** One normalized verdict from the main Session. */
+/** One normalized verdict from the planning Session. */
 export interface IssueVerdict {
   verdict: ImportVerdict
   reasoning: string
@@ -497,7 +497,7 @@ function normalizedComparison(text: string): string {
 }
 
 /**
- * Validate the main Session's verdict. A verdict needs one of the three
+ * Validate the planning Session's verdict. A verdict needs one of the three
  * allowed values, a non-empty reasoning, and at least one concrete code or
  * document reference; a plain restatement of the issue is rejected.
  * @param input - raw tool arguments.

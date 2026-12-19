@@ -65,13 +65,18 @@ type GrantAuthority = ReturnType<typeof createGrantAuthority>
  */
 export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuthority) {
   const { ctx, tasks, store, reviews, grants, activity, heartbeatIntervalMs, activeRuns, integration } = rt
-  const { boundRoot, orchestratorGrantRoot, delegatedPlanFor } = authority
+  const { boundRoot, orchestratorGrantRoot, delegatedPlanFor, requireControllerAuthorization } = authority
 
   async function runStart(input: WorkspaceRunStartInput): Promise<WorkspaceRunResult> {
       input.signal?.throwIfAborted()
       const agent = input.agent
       const sessionId = String(agent.id)
       const orchestratorScope = orchestratorScopes.get(sessionId)
+      if (orchestratorScope === undefined) {
+        // The direct "main" path is the Portfolio Controller's alone now. A
+        // planning Session cannot authorize a run, even with an old grant.
+        await requireControllerAuthorization(agent, 'start')
+      }
       const root = orchestratorScope === undefined
         ? await boundRoot(agent, input.signal)
         : await orchestratorGrantRoot(agent, input.grantId, input.signal)
@@ -248,7 +253,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               const record: WorkspaceRunRecord = {
                 workspace: root,
                 feature,
-                mainSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
+                planningSessionId: orchestratorScope === undefined ? sessionId : grant.authorizedBy,
                 owner: sessionId,
                 grantId: grant.id,
                 status: 'running',
@@ -408,8 +413,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
          * Whether this run is owned by a delegated Run Orchestrator (the
          * product path). Only a real orchestrator scope returns to a separate
          * Session that must perform the feature's overall review; a legacy
-         * main-Session-owned start (even one that names itself as the grant
-         * orchestrator) finishes in the same call and the main Session records
+         * planning-Session-owned start (even one that names itself as the grant
+         * orchestrator) finishes in the same call and the planning Session records
          * the review through the same review tool, so the Host completion gate
          * does not apply to it.
          */
@@ -473,7 +478,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             'Do not final-reply while the run is waiting-review, and do not start a new run: the grant stays valid and the Host closes the run when the review is recorded.',
             'A pass review completes the run; a findings verdict marks the run needs-decision and leaves the decision to the human (no Task ticket is created automatically).',
           ].join('\n')
-          const mainAgent = ctx.agents.get(SessionId(record.mainSessionId))
+          const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
           const owner = record.owner
           if (mainAgent === undefined) {
             progress.reviewWoken = false
@@ -483,7 +488,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               // The run record is already persisted; a later start retries.
             }
             ctx.logger.warn(
-              'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing main Session is not live',
+              'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing planning Session is not live',
               record.owner,
             )
             return false

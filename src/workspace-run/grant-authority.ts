@@ -1,7 +1,7 @@
 /**
  * Grant authority for `/workspace-run`: resolving the bound Workspace root,
  * validating an orchestrator's grant-carried Workspace root, and enforcing
- * that an orchestrator runs exactly the plan the main Session delegated.
+ * that an orchestrator runs exactly the plan the Portfolio Controller delegated.
  *
  * Responsibility: the authorization/identity checks that happen before a run
  * touches its lease, run record or dispatch state.
@@ -38,9 +38,9 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
   /**
    * Resolve the Workspace root of one orchestrator start THROUGH the grant it
    * presents: the grant's `workspace` must still be a Superagent Workspace
-   * bound to the authorizing main Session, and its layout must still be valid.
+   * bound to the authorizing planning Session, and its layout must still be valid.
    * The orchestrator is a subagent-origin Session and is never itself bound as
-   * a main Session. A failed check throws before the lease or any write, so it
+   * a planning Session. A failed check throws before the lease or any write, so it
    * can never start a run.
    */
   async function orchestratorGrantRoot(
@@ -53,7 +53,7 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
     if (requested === '') {
       throw new WorkspaceRunError(
         'grant-missing',
-        'An orchestrator Session starts only with the run grant id the main Session issued and bound to it. '
+        'An orchestrator Session starts only with the run grant id the Portfolio Controller issued and bound to it. '
           + 'The run was not started.',
       )
     }
@@ -84,14 +84,14 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
         { grantId: grant.id, workspace: grant.workspace },
       )
     }
-    if (record.mainSessionId !== grant.authorizedBy
+    if (record.planningSessionId !== grant.authorizedBy
       && !(await isPortfolioControllerSession(grant.authorizedBy))) {
       throw new WorkspaceRunError(
         'workspace-changed',
         `Run grant ${grant.id} was authorized by Session ${grant.authorizedBy}, but Workspace ${grant.workspace} `
-          + `is now bound to main Session ${record.mainSessionId ?? 'none'}. The orchestrator Workspace check failed `
-          + 'and the run was not started; re-authorize from the bound main Session.',
-        { grantId: grant.id, authorizedBy: grant.authorizedBy, mainSessionId: record.mainSessionId },
+          + `is now bound to planning Session ${record.planningSessionId ?? 'none'}. The orchestrator Workspace check failed `
+          + 'and the run was not started; re-authorize from the Portfolio Controller.',
+        { grantId: grant.id, authorizedBy: grant.authorizedBy, planningSessionId: record.planningSessionId },
       )
     }
     let inspected
@@ -117,7 +117,27 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
   }
 
   /**
-   * The plan an orchestrator may run: exactly the plan its main Session
+   * Refuse a run-authorizing main-path call that does not come from the one
+   * Portfolio Controller Session. A planning Session keeps its definition and
+   * observation authority, but it never issues a grant, delegates a run or
+   * dispatches Workers.
+   * @param agent - the calling Agent.
+   * @param action - the refused `superagent_run` action, for the message.
+   */
+  async function requireControllerAuthorization(agent: Agent, action: string): Promise<void> {
+    if (await isPortfolioControllerSession(String(agent.id))) return
+    throw new WorkspaceRunError(
+      'controller-authorization-required',
+      `superagent_run action ${JSON.stringify(action)} can authorize a run only from the Portfolio Controller Session. `
+        + 'This is a planning Session: it still owns ticket definition, acceptance criteria and Context authority, '
+        + 'but it cannot issue a run grant, delegate a run or dispatch Workers. '
+        + 'Hand the feature to the Portfolio Controller and let it delegate the run; do not retry here.',
+      { sessionId: String(agent.id), action },
+    )
+  }
+
+  /**
+   * The plan an orchestrator may run: exactly the plan the Portfolio Controller
    * delegated. Omitting the plan uses the delegated plan; presenting a
    * changed plan is refused (an orchestrator cannot change acceptance
    * criteria, goals, non-goals, permissions or write boundaries).
@@ -129,7 +149,7 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
     if (provided !== undefined && provided.length > 0 && !sameTaskPlan(scope.plan, provided)) {
       throw new WorkspaceRunError(
         'invalid-plan',
-        'An orchestrator cannot change the Task Packet plan the main Session delegated '
+        'An orchestrator cannot change the Task Packet plan the Portfolio Controller delegated '
           + '(goal, acceptance criteria, non-goals, permissions, repositories, facts, read-only mode, or write boundaries). '
           + 'Call superagent_run action start without a plan, or with the exact delegated plan.',
       )
@@ -137,5 +157,5 @@ export function createGrantAuthority(rt: WorkspaceRunRuntime) {
     return scope.plan
   }
 
-  return { boundRoot, orchestratorGrantRoot, delegatedPlanFor }
+  return { boundRoot, orchestratorGrantRoot, delegatedPlanFor, requireControllerAuthorization }
 }
