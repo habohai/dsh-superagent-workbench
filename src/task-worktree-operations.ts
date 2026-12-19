@@ -12,6 +12,7 @@ import { readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
 import { parseRepositoryContractTable } from './task-context.js'
+import type { RepositoryContractRow } from './task-context.js'
 import type { TaskOperations } from './task-operations.js'
 import {
   TaskWorktreeError,
@@ -30,16 +31,26 @@ import { inspectWorkspaceLayout } from './workspace-layout.js'
 type WorkspaceLayout = Awaited<ReturnType<typeof inspectWorkspaceLayout>>
 
 /**
- * Repository slots listed in WORKSPACE.md. The layout parser owns the legacy
- * four-column table; an extended table with a type/contract column is also
- * accepted here through the tolerant repository-table parser so the contract
- * column can be used before repository onboarding lands.
+ * Repository-table rows by slot from WORKSPACE.md. The layout parser owns the
+ * table shape (legacy four-column and v2 six-column); the tolerant contract
+ * parser is a fallback for tables the layout section scan did not reach.
  */
-async function listedSlots(root: string, layout: WorkspaceLayout): Promise<Set<string>> {
-  const slots = new Set(layout.repos.filter(repo => repo.listed).map(repo => repo.slot))
+async function tableRows(root: string, layout: WorkspaceLayout): Promise<Map<string, RepositoryContractRow>> {
+  const rows = new Map<string, RepositoryContractRow>()
+  for (const repo of layout.repos) {
+    if (!repo.listed) continue
+    rows.set(repo.slot, {
+      repo: repo.slot,
+      type: repo.type ?? 'dev',
+      ...(repo.branch === undefined ? {} : { branch: repo.branch }),
+      ...(repo.contract === undefined ? {} : { contract: repo.contract }),
+    })
+  }
   try {
     const content = await readFile(join(root, 'WORKSPACE.md'), 'utf8')
-    for (const row of parseRepositoryContractTable(content).rows) slots.add(row.repo)
+    for (const row of parseRepositoryContractTable(content).rows) {
+      if (!rows.has(row.repo)) rows.set(row.repo, row)
+    }
   } catch (error) {
     const missing = error !== null
       && typeof error === 'object'
@@ -47,7 +58,7 @@ async function listedSlots(root: string, layout: WorkspaceLayout): Promise<Set<s
       && (error as { code?: unknown }).code === 'ENOENT'
     if (!missing) throw error
   }
-  return slots
+  return rows
 }
 
 /** Input common to Task worktree operations. */
@@ -138,12 +149,12 @@ function normalizeRepos(input: unknown): string[] {
 
 async function resolveRepos(root: string, requested: string[]): Promise<ResolvedRepo[]> {
   const layout = await inspectWorkspaceLayout(root)
-  const listed = await listedSlots(root, layout)
+  const rows = await tableRows(root, layout)
   const resolved: ResolvedRepo[] = []
   for (const name of requested) {
-    const repo = layout.repos.find(candidate => candidate.slot === name && (candidate.listed || listed.has(name)))
+    const repo = layout.repos.find(candidate => candidate.slot === name && (candidate.listed || rows.has(name)))
     if (repo === undefined) {
-      if (listed.has(name)) {
+      if (rows.has(name)) {
         throw new TaskWorktreeError(
           'requirement-worktree-missing',
           `Requirement worktree for repository ${name} is missing or is not a Git worktree at ${join(root, name)}.`,
@@ -164,6 +175,16 @@ async function resolveRepos(root: string, requested: string[]): Promise<Resolved
         'requirement-worktree-missing',
         `Requirement worktree for repository ${name} is missing or is not a Git worktree at ${repo.path}.`,
         { repo: name, path: repo.path },
+      )
+    }
+    const type = repo.type ?? rows.get(name)?.type ?? 'dev'
+    if (type === 'reference') {
+      throw new TaskWorktreeError(
+        'repo-read-only',
+        `Repository ${JSON.stringify(name)} is a reference repository (type reference) in the Workspace `
+          + 'repository table and is read-only; a reference repository cannot be assigned to a write Task or '
+          + 'included in the create_worktree writable allocation.',
+        { repo: name, type },
       )
     }
     resolved.push({ repo: name, requirementPath: repo.path })
@@ -279,10 +300,10 @@ export function createTaskWorktreeOperations(deps: {
         const branch = taskBranchName(feature, stem)
         const taskRoot = taskRootPath(root, feature, stem)
         const layout = await inspectWorkspaceLayout(root)
-        const listed = await listedSlots(root, layout)
-        const tableSlots = [...listed]
+        const rows = await tableRows(root, layout)
+        const tableSlots = [...rows.keys()]
         const repos: ResolvedRepo[] = layout.repos
-          .filter(repo => (repo.listed || listed.has(repo.slot)) && repo.isWorktree)
+          .filter(repo => (repo.listed || rows.has(repo.slot)) && repo.isWorktree)
           .map(repo => ({ repo: repo.slot, requirementPath: repo.path }))
         await validateTaskBranch(git, root, branch, input.signal)
         const state = await cleanupTaskWorktrees({

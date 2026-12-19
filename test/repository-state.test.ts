@@ -37,6 +37,7 @@ function table(rows: readonly string[]): string {
     '',
     '## 仓库工作树',
     '',
+    '<!-- workbench-repo-table: v2 -->',
     '| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |',
     '| --- | --- | --- | --- | --- | --- |',
     ...rows,

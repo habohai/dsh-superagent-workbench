@@ -173,6 +173,8 @@ test('creates a minimal workspace, registers the DSH project, binds the Session,
   assert.match(agents, /<!-- wb:test\.env\.front -->/)
   const index = await readFile(join(canonical, 'WORKSPACE.md'), 'utf8')
   assert.match(index, /## 仓库工作树/)
+  assert.match(index, /<!-- workbench-repo-table: v2 -->/)
+  assert.match(index, /\| Worktree \| 类型 \| 真实仓库 \| 分支 \| 契约 tag \| 目录 \|/)
   assert.match(await readFile(join(canonical, 'GLOSSARY.md'), 'utf8'), /词汇表/)
   assert.equal(await pathExists(join(canonical, 'docs/prd.md')), false)
   assert.equal(await pathExists(join(canonical, 'docs/design.md')), false)

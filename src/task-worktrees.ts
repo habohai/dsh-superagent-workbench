@@ -19,6 +19,7 @@ export type TaskWorktreeErrorCode =
   | 'invalid-task'
   | 'workspace-changed'
   | 'repo-not-in-table'
+  | 'repo-read-only'
   | 'requirement-worktree-missing'
   | 'requirement-worktree-dirty'
   | 'foreign-task-root'
