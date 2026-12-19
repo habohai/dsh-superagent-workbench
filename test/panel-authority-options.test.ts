@@ -1,0 +1,446 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import React, { act } from 'react'
+import { JSDOM } from 'jsdom'
+import { readPortfolioAuthorityOptions } from '../src/client/api.js'
+import type { PortfolioAuthorityFeatureOption } from '../src/client/api.js'
+
+const require = createRequire(import.meta.url)
+
+interface Registration {
+  spec: { name: string; key?: string; id?: string }
+  component: React.ComponentType<Record<string, unknown>>
+}
+
+interface ClientModule {
+  name: string
+  inject: readonly string[]
+  apply(ctx: unknown): void
+  messages: { en: Record<string, string>; zh: Record<string, string> }
+}
+
+interface AuthorityRecord {
+  id: string
+  scope:
+    | { kind: 'all' }
+    | { kind: 'selected'; items: Array<{ workspace: string; feature: string }> }
+  grantedBy: string
+  grantedAt: string
+  updatedAt: string
+  status: 'active' | 'revoked'
+}
+
+interface AuthorityRequest {
+  action: 'status' | 'options' | 'grant' | 'revoke'
+  scope?: AuthorityRecord['scope']
+}
+
+interface WorkspaceOption {
+  root: string
+  title: string
+  features: string[]
+  featureStates?: PortfolioAuthorityFeatureOption[]
+}
+
+function loadClient(): ClientModule {
+  let factory: ((require: NodeRequire) => ClientModule) | undefined
+  let id: string | undefined
+  const window = {
+    __ModuleLoader__: {
+      load(entry: { id: string; factory: (require: NodeRequire) => ClientModule }) {
+        id = entry.id
+        factory = entry.factory
+      },
+    },
+  }
+  const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
+  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  assert.equal(id, 'dsh-superagent-workbench')
+  assert.ok(factory, 'the module loader factory is registered')
+  return factory(require)
+}
+
+function installDom() {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  const globals = globalThis as unknown as Record<string, unknown>
+  const saved = {
+    window: globals.window,
+    document: globals.document,
+    HTMLElement: globals.HTMLElement,
+    HTMLInputElement: globals.HTMLInputElement,
+    Event: globals.Event,
+    MouseEvent: globals.MouseEvent,
+    Node: globals.Node,
+    IS_REACT_ACT_ENVIRONMENT: globals.IS_REACT_ACT_ENVIRONMENT,
+  }
+  globals.window = dom.window
+  globals.document = dom.window.document
+  globals.HTMLElement = dom.window.HTMLElement
+  globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.Event = dom.window.Event
+  globals.MouseEvent = dom.window.MouseEvent
+  globals.Node = dom.window.Node
+  globals.IS_REACT_ACT_ENVIRONMENT = true
+  return {
+    dom,
+    restore() {
+      for (const [key, value] of Object.entries(saved)) globals[key] = value
+      dom.window.close()
+    },
+  }
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+}
+
+async function click(element: HTMLElement) {
+  await act(async () => {
+    if (element instanceof globalThis.HTMLInputElement) {
+      element.click()
+    } else {
+      element.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+    }
+  })
+  await settle()
+}
+
+function translator(dictionary: Record<string, string>) {
+  return (key: string, params?: Record<string, string | number>): string => {
+    const template = dictionary[key] ?? key
+    if (params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name: string) => (
+      name in params ? String(params[name]) : match
+    ))
+  }
+}
+
+interface AuthorityHarness {
+  requests: AuthorityRequest[]
+  authorityRun: (sessionId: string | undefined, request: AuthorityRequest) => Promise<unknown>
+}
+
+function createAuthorityHarness(workspaces: WorkspaceOption[]): AuthorityHarness {
+  const requests: AuthorityRequest[] = []
+  let record: AuthorityRecord | undefined
+  const authorityRun = async (
+    _sessionId: string | undefined,
+    request: AuthorityRequest,
+  ): Promise<unknown> => {
+    requests.push(structuredClone(request))
+    if (request.action === 'status') {
+      return {
+        ...(record === undefined ? {} : { authority: record }),
+        openDecisions: [],
+        message: record === undefined ? 'no run authority' : 'run authority',
+      }
+    }
+    if (request.action === 'options') {
+      return { workspaces, message: 'options' }
+    }
+    if (request.action === 'grant') {
+      record = {
+        id: 'authority-1',
+        scope: request.scope ?? { kind: 'all' },
+        grantedBy: 'human',
+        grantedAt: '2026-12-19T00:00:00.000Z',
+        updatedAt: '2026-12-19T00:00:00.000Z',
+        status: 'active',
+      }
+      return { status: 'granted', authority: record, message: 'granted' }
+    }
+    if (record === undefined) return { status: 'none', message: 'nothing to revoke' }
+    record = { ...record, status: 'revoked' }
+    return { status: 'revoked', authority: record, message: 'revoked' }
+  }
+  return { requests, authorityRun }
+}
+
+async function withPanel(
+  harness: AuthorityHarness,
+  options: { t?: (key: string, params?: Record<string, string | number>) => string },
+  run: (context: { container: HTMLElement; requests: AuthorityRequest[] }) => Promise<void>,
+) {
+  const mod = loadClient()
+  const registrations: Registration[] = []
+  const commandSuccess = (value: unknown) => ({
+    ok: true,
+    value: { commandId: 'cmd-test', result: { kind: 'success', text: JSON.stringify(value) } },
+  })
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: {
+      register() {
+        return () => {}
+      },
+    },
+    remote: {
+      commands: {
+        async execute(agentId: string, line: string) {
+          const AUTHORITY_PREFIX = '/superagent-authority '
+          if (line.startsWith(AUTHORITY_PREFIX)) {
+            const request = JSON.parse(line.slice(AUTHORITY_PREFIX.length)) as AuthorityRequest
+            return commandSuccess(await harness.authorityRun(agentId, request))
+          }
+          const WORKSPACE_PREFIX = '/superagent-workspace '
+          if (line.startsWith(WORKSPACE_PREFIX)) {
+            const request = JSON.parse(line.slice(WORKSPACE_PREFIX.length)) as { action?: string }
+            if (request.action === 'overview') {
+              return commandSuccess({ workspaces: [], init: { found: false } })
+            }
+            return commandSuccess({})
+          }
+          return commandSuccess({})
+        },
+      },
+    },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, {
+        sessionId: 'session-1',
+        ...(options.t === undefined ? {} : { t: options.t }),
+      }))
+    })
+    await settle()
+    await run({ container, requests: harness.requests })
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+}
+
+function authoritySection(container: HTMLElement): HTMLElement {
+  const section = container.querySelector<HTMLElement>('[data-authority]')
+  assert.ok(section, 'the panel renders a run-authority section')
+  return section
+}
+
+async function showSelectedOptions(container: HTMLElement): Promise<HTMLElement> {
+  const selected = container.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+  assert.ok(selected, 'the panel offers a selected-pairs scope')
+  await click(selected)
+  return authoritySection(container)
+}
+
+function featureRow(container: HTMLElement, feature: string): HTMLElement {
+  const row = container.querySelector<HTMLElement>(`[data-authority-feature-row="${feature}"]`)
+  assert.ok(row, `feature ${feature} has a row`)
+  return row
+}
+
+function stageText(row: HTMLElement): string | null {
+  return row.querySelector<HTMLElement>('[data-authority-feature-stage]')?.textContent ?? null
+}
+
+function flagElements(row: HTMLElement): HTMLElement[] {
+  return Array.from(row.querySelectorAll<HTMLElement>('[data-authority-feature-flag]'))
+}
+
+function countsText(row: HTMLElement): string | null {
+  return row.querySelector<HTMLElement>('[data-authority-feature-counts]')?.textContent ?? null
+}
+
+/**
+ * Three projected feature rows covering the three flags. The counts are
+ * deliberately awkward values: the Client has no ticket list of its own and
+ * must print exactly what the projection carried.
+ */
+const PROJECTED_STATES: PortfolioAuthorityFeatureOption[] = [
+  {
+    name: 'alpha',
+    hasSpec: true,
+    stage: 'stalled',
+    flags: ['blocked'],
+    counts: { total: 5, done: 3, blocked: 2, ready: 0 },
+  },
+  {
+    name: 'beta',
+    hasSpec: true,
+    stage: 'done',
+    flags: ['awaiting-human'],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+  },
+  {
+    name: 'gamma',
+    hasSpec: true,
+    stage: 'ready',
+    flags: ['repair-request'],
+    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+  },
+]
+
+function projectedHarness(): AuthorityHarness {
+  return createAuthorityHarness([{
+    root: '/w/one',
+    title: 'One',
+    features: ['alpha', 'beta', 'gamma'],
+    featureStates: PROJECTED_STATES,
+  }])
+}
+
+test('readPortfolioAuthorityOptions keeps the projection and accepts an old response without it', () => {
+  const options = readPortfolioAuthorityOptions({
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: ['alpha'],
+      featureStates: [PROJECTED_STATES[0]],
+    }],
+    message: 'options',
+  })
+  assert.deepEqual(options.workspaces[0]?.featureStates, [PROJECTED_STATES[0]])
+
+  const legacy = readPortfolioAuthorityOptions({
+    workspaces: [{ root: '/w/one', title: 'One', features: ['alpha'] }],
+    message: 'options',
+  })
+  assert.deepEqual(legacy.workspaces[0]?.features, ['alpha'])
+  assert.equal(legacy.workspaces[0]?.featureStates, undefined)
+
+  assert.throws(
+    () => readPortfolioAuthorityOptions({
+      workspaces: [{
+        root: '/w/one',
+        title: 'One',
+        features: ['alpha'],
+        featureStates: [{
+          name: 'alpha',
+          hasSpec: true,
+          stage: 'ready',
+          flags: [],
+          counts: { total: 1, done: 0, blocked: 0 },
+        }],
+      }],
+      message: 'options',
+    }),
+    /Unexpected response from the run authority option operation/u,
+  )
+})
+
+test('each authority feature row renders the projected stage, flags and counts verbatim', async () => {
+  const harness = projectedHarness()
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = await showSelectedOptions(container)
+
+    const alpha = featureRow(container, 'alpha')
+    assert.match(alpha.textContent ?? '', /alpha/u)
+    assert.equal(stageText(alpha), 'stalled')
+    assert.equal(
+      alpha.querySelector<HTMLElement>('[data-authority-feature-stage]')?.getAttribute('data-authority-feature-stage'),
+      'stalled',
+    )
+    assert.deepEqual(flagElements(alpha).map(element => element.getAttribute('data-authority-feature-flag')), ['blocked'])
+    assert.equal(flagElements(alpha)[0]?.textContent, 'blocked')
+    assert.equal(countsText(alpha), '3/5 tickets done · 2 blocked · 0 ready')
+
+    const beta = featureRow(container, 'beta')
+    assert.equal(stageText(beta), 'done')
+    assert.deepEqual(flagElements(beta).map(element => element.getAttribute('data-authority-feature-flag')), ['awaiting-human'])
+    assert.equal(flagElements(beta)[0]?.textContent, 'awaiting human')
+    assert.equal(countsText(beta), '2/2 tickets done · 0 blocked · 0 ready')
+
+    const gamma = featureRow(container, 'gamma')
+    assert.equal(stageText(gamma), 'ready')
+    assert.deepEqual(flagElements(gamma).map(element => element.getAttribute('data-authority-feature-flag')), ['repair-request'])
+    assert.equal(flagElements(gamma)[0]?.textContent, 'repair request')
+    assert.equal(countsText(gamma), '0/1 tickets done · 0 blocked · 1 ready')
+
+    // Checking a row still records the pair by (workspace, feature), with no
+    // dependence on the state the row displays.
+    const alphaCheckbox = alpha.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
+    const gammaCheckbox = gamma.querySelector<HTMLInputElement>('[data-authority-feature="gamma"]')
+    assert.ok(alphaCheckbox && gammaCheckbox)
+    await click(alphaCheckbox)
+    await click(gammaCheckbox)
+    assert.equal(alphaCheckbox.checked, true)
+    assert.equal(gammaCheckbox.checked, true)
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'alpha' },
+        { workspace: '/w/one', feature: 'gamma' },
+      ],
+    })
+  })
+})
+
+test('an old options response without featureStates shows names only and still grants by pair', async () => {
+  const harness = createAuthorityHarness([{
+    root: '/w/one',
+    title: 'One',
+    features: ['alpha', 'beta'],
+  }])
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = await showSelectedOptions(container)
+    assert.equal(section.querySelector('[data-authority-error]'), null)
+
+    const alpha = featureRow(container, 'alpha')
+    assert.match(alpha.textContent ?? '', /alpha/u)
+    assert.equal(alpha.querySelector('[data-authority-feature-stage]'), null)
+    assert.equal(alpha.querySelector('[data-authority-feature-flag]'), null)
+    assert.equal(alpha.querySelector('[data-authority-feature-counts]'), null)
+
+    const checkbox = alpha.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
+    assert.ok(checkbox, 'the feature checkbox is still rendered by name')
+    await click(checkbox)
+    assert.equal(checkbox.checked, true)
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: [{ workspace: '/w/one', feature: 'alpha' }],
+    })
+  })
+})
+
+test('the three projected flags and counts follow the Client zh dictionary', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  await withPanel(projectedHarness(), { t: zh }, async ({ container }) => {
+    await showSelectedOptions(container)
+
+    const alpha = featureRow(container, 'alpha')
+    assert.match(alpha.textContent ?? '', /阻塞/u)
+    assert.match(alpha.textContent ?? '', /3\/5 票完成 · 2 阻塞 · 0 就绪/u)
+
+    const beta = featureRow(container, 'beta')
+    assert.match(beta.textContent ?? '', /等待人工/u)
+
+    const gamma = featureRow(container, 'gamma')
+    assert.match(gamma.textContent ?? '', /修复请求/u)
+  })
+})
