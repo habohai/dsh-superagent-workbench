@@ -45,6 +45,7 @@ import {
   refreshPortfolioControllerScopes,
 } from './portfolio-controller.js'
 import { workspaceRunStateKey } from './workspace-run.js'
+import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -52,6 +53,7 @@ export * from './register/tasks.js'
 export * from './register/runs.js'
 export * from './register/portfolio.js'
 export * from './feature-state.js'
+export * from './feature-state-tools.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -99,6 +101,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   registerRuns(ctx, shared)
   registerPortfolio(ctx, shared)
   completeDeferredRegistrations(shared)
+
+  // Feature state has two read-only entries that share one implementation:
+  // the model-facing `superagent_status` tool registered here, and the panel
+  // read route's `action=state` (registered with the workspace read route
+  // above). Both wrap `createFeatureStateReader` -> feature-state.ts.
+  registerFeatureStateTools(ctx, createFeatureStateReader(ctx, {
+    workspace: requireWorkspaceRegistration(shared).workspaceOperations,
+    tasks: requireTasksRegistration(shared).taskOperations,
+  }))
 
   // The auto-scheduler reads all four domains' operations, so it starts after
   // they registered; the portfolio operations read its snapshot on demand.
