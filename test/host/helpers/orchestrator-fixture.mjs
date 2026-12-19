@@ -38,9 +38,17 @@ let adapterCounter = 0
 
 before(async () => {
   host = await openRealHost({
+    // The desktop profile configures the agent-instructions project root
+    // markers the same way; the temporary Host must mirror it for a Workspace
+    // without a `.git` marker. A profile `- id:` patch replaces the entry's
+    // whole `config` object, so the base layer's maxBytes is repeated here.
     extraPatch: `- id: subagent
   config:
     maxDepth: 2
+- id: agent-instructions
+  config:
+    maxBytes: 65536
+    projectRootMarkers: ['.git', 'WORKSPACE.md']
 `,
   })
   ctx = host.ctx
@@ -90,8 +98,8 @@ export async function pathExists(path) {
   }
 }
 
-export async function createBoundWorkspaceWithRepos(label, slots = ['repo-a'], provider = 'harness-fake') {
-  const base = await freshDir(label)
+export async function createBoundWorkspaceWithRepos(label, slots = ['repo-a'], provider = 'harness-fake', options = {}) {
+  const base = options.base ?? await freshDir(label)
   const workspace = join(base, 'workspace')
   const repos = slots.map((slot, index) => ({
     slot,
