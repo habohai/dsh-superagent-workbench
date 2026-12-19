@@ -170,6 +170,17 @@ export interface TaskListResult {
   tasks: TaskView[]
 }
 
+/**
+ * Input for the read-only, explicitly addressed ticket listing the
+ * cross-Workspace feature-state projection uses.
+ */
+export interface TaskProjectionListInput {
+  /** Explicit Workspace root; never resolved from the calling Session's cwd. */
+  workspace: string
+  feature: string
+  signal?: AbortSignal
+}
+
 /** Result of reading the ready frontier. */
 export interface TaskReadinessResult extends TaskListResult {
   ready: string[]
@@ -366,6 +377,17 @@ export interface TaskPlanningSignal {
 /** Operations exposed through the task tool and reusable by later tickets. */
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
+  /**
+   * Read one feature's Task views from an explicitly named Workspace without
+   * resolving or requiring the calling Session's Workspace binding.
+   *
+   * Read-only and explicit: it reads tickets only and never writes. This is
+   * the ticket read of the cross-Workspace feature-state projection (the
+   * human run-authority options list spans every known Workspace); every
+   * model-facing Task operation keeps resolving the bound main Session
+   * through `list` / `readiness` / `read`.
+   */
+  listForProjection(input: TaskProjectionListInput): Promise<TaskListResult>
   needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<TaskNeedYouResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
@@ -1144,6 +1166,21 @@ export function createTaskOperations(
         const tickets = await loadTickets(root, feature)
         return { workspace: root, feature, tasks: await viewsFor(root, feature, tickets) }
       })
+    },
+
+    async listForProjection(input) {
+      input.signal?.throwIfAborted()
+      const feature = normalizeFeature(input.feature)
+      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (workspace === '' || workspace.includes('\0')) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'listForProjection requires an explicit Workspace root.',
+        )
+      }
+      const tickets = await loadTickets(workspace, feature)
+      input.signal?.throwIfAborted()
+      return { workspace, feature, tasks: await viewsFor(workspace, feature, tickets) }
     },
 
     async needYou(input) {

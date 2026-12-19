@@ -332,6 +332,18 @@ export interface FeatureStateQuery {
   workspace: string
   feature: string
   signal?: AbortSignal
+  /**
+   * Read the explicit `workspace` root as a cross-Workspace read-only
+   * projection through `TaskOperations.listForProjection`, without requiring
+   * the calling Session's bound main-Session admission.
+   *
+   * Only the human run-authority `options` list, which spans every known
+   * Workspace, sets this. Omitted or false keeps the bound Workspace path
+   * through `TaskOperations.list` exactly as before, and the tool / read
+   * route still run their own `requireBoundMain` admission before calling
+   * the projection.
+   */
+  crossWorkspace?: boolean
 }
 
 /** Query for the whole Workspace's projections. */
@@ -339,6 +351,8 @@ export interface WorkspaceFeatureStateQuery {
   agent: Agent
   workspace: string
   signal?: AbortSignal
+  /** Same cross-Workspace read-only switch as `FeatureStateQuery.crossWorkspace`. */
+  crossWorkspace?: boolean
 }
 
 /**
@@ -346,8 +360,13 @@ export interface WorkspaceFeatureStateQuery {
  * default to the same plugin-owned store classes the rest of the Host uses.
  */
 export interface FeatureStateDependencies {
-  /** `TaskOperations` (or the `list` subset) used for ticket loading. */
+  /**
+   * `TaskOperations` (or the `list` / `listForProjection` subset) used for
+   * ticket loading. `listForProjection` is required for a `crossWorkspace`
+   * read: it is the read-only explicit-Workspace ticket listing.
+   */
   tasks: Pick<TaskOperations, 'list'>
+    & Partial<Pick<TaskOperations, 'listForProjection'>>
   runs?: Pick<WorkspaceRunStore, 'read'>
   reviews?: Pick<FinalReviewStore, 'read'>
   repairs?: Pick<RepairRequestStore, 'read'>
@@ -448,15 +467,35 @@ export function createFeatureStateOperations(
     agent: Agent,
     workspace: string,
     feature: string,
+    crossWorkspace: boolean,
     signal?: AbortSignal,
   ): Promise<TaskView[]> {
     try {
-      const listing = await deps.tasks.list({
-        agent,
-        feature,
-        workspace,
-        ...(signal === undefined ? {} : { signal }),
-      })
+      let listing
+      if (crossWorkspace) {
+        // The cross-Workspace read-only projection path: an explicit Workspace
+        // root with no binding admission. This is the same ticket read
+        // `TaskOperations.list` performs for a bound main Session, so the
+        // derived projection cannot diverge; it never writes.
+        if (deps.tasks.listForProjection === undefined) {
+          throw new TaskOperationError(
+            'invalid-request',
+            'The cross-Workspace feature-state projection requires TaskOperations.listForProjection.',
+          )
+        }
+        listing = await deps.tasks.listForProjection({
+          workspace,
+          feature,
+          ...(signal === undefined ? {} : { signal }),
+        })
+      } else {
+        listing = await deps.tasks.list({
+          agent,
+          feature,
+          workspace,
+          ...(signal === undefined ? {} : { signal }),
+        })
+      }
       return listing.tasks
     } catch (error) {
       // A real feature directory without an `issues/` directory has no ticket
@@ -486,9 +525,10 @@ export function createFeatureStateOperations(
     runState: WorkspaceRunState,
     reviewState: FinalReviewState,
     repairState: RepairRequestState,
+    crossWorkspace: boolean,
     signal?: AbortSignal,
   ): Promise<{ state: FeatureState; tasks: TaskView[]; run?: WorkspaceRunRecord }> {
-    const tasks = await readTickets(agent, workspace, feature, signal)
+    const tasks = await readTickets(agent, workspace, feature, crossWorkspace, signal)
     const hasSpec = await hasSpecFile(workspace, feature)
     const run = runRecordFor(workspace, feature, runState)
     const review = reviewRecordFor(workspace, feature, reviewState)
@@ -517,6 +557,7 @@ export function createFeatureStateOperations(
         runState,
         reviewState,
         repairState,
+        input.crossWorkspace === true,
         input.signal,
       )
       return derived.state
@@ -541,6 +582,7 @@ export function createFeatureStateOperations(
           runState,
           reviewState,
           repairState,
+          input.crossWorkspace === true,
           input.signal,
         )
         features.push(derived.state)
