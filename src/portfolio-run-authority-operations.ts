@@ -25,6 +25,15 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { localizeHostText } from './host-i18n.js'
+import { createFeatureStateOperations } from './feature-state.js'
+import type {
+  FeatureFlag,
+  FeatureStage,
+  FeatureStateCounts,
+  FeatureStateOperations,
+} from './feature-state.js'
+import { createTaskOperations } from './task-operations.js'
+import type { TaskOperations } from './task-operations.js'
 import {
   PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
   PortfolioRunAuthorityStore,
@@ -94,11 +103,45 @@ export interface PortfolioAuthorityStatusResult {
   message: string
 }
 
-/** One Workspace and its known feature directories, offered to the panel. */
+/**
+ * One feature option carrying the feature-state projection.
+ *
+ * The five projected fields are copied from `FeatureState` exactly as
+ * `feature-state.ts` derives them; nothing is recomputed from tickets here.
+ * `degraded` is only present when that feature's projection could not be
+ * computed at all (the feature directory vanished, a ticket was unreadable,
+ * or no calling Agent was available). Such an option keeps the readable
+ * fallback `stage: 'empty'` so one broken feature never fails the whole list.
+ */
+export interface PortfolioAuthorityFeatureOption {
+  /** Feature directory name under `.scratch/`. */
+  name: string
+  /** Whether `.scratch/<name>/spec.md` exists, from the projection. */
+  hasSpec: boolean
+  /** Derived feature stage, the same value `superagent_status` returns. */
+  stage: FeatureStage
+  /** Independent flags of the projection, in the projection's fixed order. */
+  flags: FeatureFlag[]
+  /** Ticket counts of the projection. */
+  counts: FeatureStateCounts
+  /** Readable reason when the projection could not be computed; `stage` is then `empty`. */
+  degraded?: string
+}
+
+/**
+ * One Workspace and its known feature directories, offered to the panel.
+ *
+ * `features` is the original sorted name list and keeps its shape for older
+ * consumers. `featureStates` is the additive, index-aligned projection list:
+ * one `{ name, hasSpec, stage, flags, counts }` option per name.
+ */
 export interface PortfolioAuthorityWorkspaceOption {
   root: string
   title: string
+  /** Backwards-compatible sorted feature directory names. */
   features: string[]
+  /** The feature-state projection of each name in `features`, in the same order. */
+  featureStates: PortfolioAuthorityFeatureOption[]
 }
 
 /** Read-only scope options the panel renders as checkboxes. */
@@ -125,8 +168,14 @@ export interface PortfolioAuthorityRevokeResult {
 export interface PortfolioRunAuthorityOperations {
   /** Read the one record and the spec's open items (read-only). */
   status(input?: { signal?: AbortSignal }): Promise<PortfolioAuthorityStatusResult>
-  /** List the Workspaces and feature directories the panel may offer. */
-  options(input?: { signal?: AbortSignal }): Promise<PortfolioAuthorityOptionsResult>
+  /**
+   * List the Workspaces and feature options the panel may offer.
+   *
+   * `agent` is the calling Session: the projection needs it to read the same
+   * ticket views `superagent_status` reads. Without one every feature degrades
+   * to `stage: 'empty'` with a readable `degraded` reason.
+   */
+  options(input?: { signal?: AbortSignal; agent?: Agent }): Promise<PortfolioAuthorityOptionsResult>
   /** Grant or replace the one record after a human command. */
   grant(input: {
     agent: Agent
@@ -253,6 +302,70 @@ async function listAuthorityFeatureDirectories(root: string): Promise<string[]> 
     .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
+}
+
+/**
+ * The readable fallback for a feature whose projection cannot be computed.
+ * @param name - feature directory name.
+ * @param reason - readable degradation reason.
+ * @returns a feature option with an empty stage and zero counts.
+ */
+function degradedAuthorityFeatureOption(name: string, reason: string): PortfolioAuthorityFeatureOption {
+  return {
+    name,
+    hasSpec: false,
+    stage: 'empty',
+    flags: [],
+    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+    degraded: reason,
+  }
+}
+
+/**
+ * Project one feature option from the shared `feature-state.ts` projection.
+ *
+ * The projection entry point is the same one `superagent_status` calls, so
+ * `stage` (and `hasSpec` / `flags` / `counts`) cannot diverge. A failure for
+ * this one feature is caught and becomes the readable `stage: 'empty'`
+ * degradation; it never fails the whole `options` call. Cancellation is not
+ * a degradation and is rethrown.
+ * @param states - the shared feature-state operations.
+ * @param agent - the Session calling the options query.
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @param signal - abort signal of the options query.
+ * @returns the projected feature option.
+ */
+async function projectAuthorityFeature(
+  states: FeatureStateOperations,
+  agent: Agent,
+  workspace: string,
+  feature: string,
+  signal: AbortSignal | undefined,
+): Promise<PortfolioAuthorityFeatureOption> {
+  try {
+    const state = await states.feature({
+      agent,
+      workspace,
+      feature,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    // All five fields come from the projection; `name` is its `feature` field.
+    // No ticket, review, run or repair fact is recomputed in this module.
+    return {
+      name: state.feature,
+      hasSpec: state.hasSpec,
+      stage: state.stage,
+      flags: state.flags,
+      counts: state.counts,
+    }
+  } catch (error) {
+    signal?.throwIfAborted()
+    return degradedAuthorityFeatureOption(
+      feature,
+      `The feature-state projection could not be computed: ${errorText(error)}`,
+    )
+  }
 }
 
 /**
@@ -387,10 +500,36 @@ export function createPortfolioRunAuthorityOperations(
     store?: PortfolioRunAuthorityStore
     /** Read the Host auto-scheduler's readable wake state for the status read. */
     autoSchedule?: () => PortfolioAutoScheduleState | undefined
+    /**
+     * The feature-state projection `options` consumes. When omitted it is
+     * built from `tasks`, so the options stage is the same derivation
+     * `superagent_status` uses rather than a private second implementation.
+     */
+    states?: FeatureStateOperations
+    /**
+     * Ticket reader for the default projection. Defaults to this plugin's
+     * TaskOperations over the shared Workspace operations (the same reader
+     * `superagent_status` calls through).
+     */
+    tasks?: Pick<TaskOperations, 'list'>
   },
 ): PortfolioRunAuthorityOperations {
   const store = deps.store ?? new PortfolioRunAuthorityStore()
   const workspace = deps.workspace
+
+  // Built lazily (only `options` projects features) and only when an Agent is
+  // available: the projection needs the calling Session for the ticket read.
+  let states: FeatureStateOperations | undefined
+  function featureStateOperations(): FeatureStateOperations {
+    if (states === undefined) {
+      states = deps.states ?? createFeatureStateOperations(ctx, {
+        // The registered Workspace operations object is complete; the deps type
+        // narrows it to `list` so the authority tests can pass a listing stub.
+        tasks: deps.tasks ?? createTaskOperations(ctx, deps.workspace as unknown as WorkspaceOperations),
+      })
+    }
+    return states
+  }
 
   return {
     async status(input = {}) {
@@ -412,10 +551,25 @@ export function createPortfolioRunAuthorityOperations(
       const workspaces: PortfolioAuthorityWorkspaceOption[] = []
       for (const summary of listing.workspaces) {
         input.signal?.throwIfAborted()
+        const features = await listAuthorityFeatureDirectories(summary.root)
+        // Only build the projection when there is a calling Agent to read the
+        // ticket views; otherwise every feature keeps the readable fallback.
+        const states = input.agent === undefined ? undefined : featureStateOperations()
+        const featureStates: PortfolioAuthorityFeatureOption[] = []
+        for (const feature of features) {
+          input.signal?.throwIfAborted()
+          featureStates.push(states === undefined || input.agent === undefined
+            ? degradedAuthorityFeatureOption(
+              feature,
+              'The feature-state projection could not be computed: no calling Agent was provided.',
+            )
+            : await projectAuthorityFeature(states, input.agent, summary.root, feature, input.signal))
+        }
         workspaces.push({
           root: summary.root,
           title: summary.title,
-          features: await listAuthorityFeatureDirectories(summary.root),
+          features,
+          featureStates,
         })
       }
       return {
@@ -506,7 +660,9 @@ async function executeRequest(
     case 'status':
       return await operations.status(signalOption(signal))
     case 'options':
-      return await operations.options(signalOption(signal))
+      // The projection reads the ticket views through the calling Session, the
+      // same Agent `superagent_status` would run as.
+      return await operations.options({ agent, ...signalOption(signal) })
     case 'grant':
       return await operations.grant({
         agent,

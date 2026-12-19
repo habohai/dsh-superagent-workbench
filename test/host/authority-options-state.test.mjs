@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool } from './helpers/workspace-fixture.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const STATUS_TOOL = 'superagent_status'
+const STATE_DIR = 'dsh-superagent-workbench'
+
+let host
+let ctx
+let pluginModule
+const handles = []
+
+before(async () => {
+  host = await openRealHost()
+  ctx = host.ctx
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+function stateTicket(number, title, execution) {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the feature-state projection consumed by the authority options.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** none
+**Reports:** none
+`
+}
+
+async function writeFeature(root, feature, tickets) {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  for (const ticket of tickets) {
+    await writeFile(
+      join(directory, `${ticket.number}-task.md`),
+      stateTicket(ticket.number, ticket.title, ticket.execution),
+      'utf8',
+    )
+  }
+}
+
+async function callAuthority(agent, payload) {
+  const execution = await ctx.commands.execute(
+    agent,
+    `/superagent-authority ${JSON.stringify(payload)}`,
+    [],
+    new AbortController().signal,
+  )
+  if (execution === undefined) return { ok: false, text: 'command not registered', value: undefined }
+  const result = execution.result
+  if (result.kind === 'error') return { ok: false, text: result.text, value: undefined }
+  let value
+  try {
+    value = JSON.parse(result.text ?? '')
+  } catch {
+    value = undefined
+  }
+  return { ok: true, text: result.text ?? '', value }
+}
+
+test('the authority options stage is the same feature-state projection superagent_status returns', async () => {
+  const base = await freshDir('authority-options-state')
+  const root = join(base, 'workspace')
+  const agent = await newAgent('authority-options-state-agent', base)
+  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Authority Options State Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  // Three projections that differ in stage and in flags:
+  // done with a current pass review, all blocked, and ready plus blocked.
+  await writeFeature(root, 'done-feature', [
+    { number: '01', title: 'Done task', execution: 'done' },
+  ])
+  await writeFeature(root, 'blocked-feature', [
+    { number: '01', title: 'Blocked task', execution: 'blocked' },
+  ])
+  await writeFeature(root, 'mixed-feature', [
+    { number: '01', title: 'Ready task', execution: 'pending' },
+    { number: '02', title: 'Blocked task', execution: 'blocked' },
+  ])
+
+  // The current pass review the projection reads from FinalReviewStore.
+  const data = join(host.home, 'data', STATE_DIR)
+  await mkdir(data, { recursive: true })
+  await writeFile(
+    join(data, 'reviews.json'),
+    `${JSON.stringify({
+      version: 1,
+      reviews: {
+        [`${canonical}\u0000done-feature`]: {
+          workspace: canonical,
+          feature: 'done-feature',
+          reviewer: 'main-controller',
+          reviewerKind: 'main-controller',
+          verdict: 'pass',
+          summary: 'Looks good.',
+          findings: [],
+          findingTaskIds: [],
+          reviewedTaskIds: ['done-feature/01'],
+          cycle: 1,
+          recordedAt: '2026-12-18T00:00:00.000Z',
+          file: '.scratch/done-feature/reviews/main-controller.md',
+          referenceTaskId: 'done-feature/01',
+          requestFingerprint: 'fp',
+        },
+      },
+    })}\n`,
+    'utf8',
+  )
+
+  const options = await callAuthority(agent, { action: 'options' })
+  assert.equal(options.ok, true, options.text)
+  const optionRow = options.value.workspaces.find(workspace => workspace.root === canonical)
+  assert.ok(optionRow, 'the command lists the bound Workspace')
+  assert.deepEqual(
+    optionRow.features,
+    ['blocked-feature', 'done-feature', 'mixed-feature'],
+    'the legacy name list keeps its shape',
+  )
+  assert.deepEqual(optionRow.featureStates.map(feature => feature.name), optionRow.features)
+
+  const status = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(status.isError, false, status.text)
+  const projected = status.result.value
+  assert.equal(projected.workspace, canonical)
+  assert.deepEqual(
+    projected.features.map(feature => feature.stage),
+    ['stalled', 'done', 'ready'],
+  )
+
+  // One projection, no divergence: for every feature the five option fields
+  // are exactly the superagent_status projection values of the same Workspace.
+  assert.deepEqual(
+    optionRow.featureStates.map((option) => {
+      const projectedFeature = projected.features.find(feature => feature.feature === option.name)
+      assert.ok(projectedFeature, `superagent_status also projects ${option.name}`)
+      assert.deepEqual(
+        {
+          name: option.name,
+          hasSpec: option.hasSpec,
+          stage: option.stage,
+          flags: option.flags,
+          counts: option.counts,
+        },
+        {
+          name: projectedFeature.feature,
+          hasSpec: projectedFeature.hasSpec,
+          stage: projectedFeature.stage,
+          flags: projectedFeature.flags,
+          counts: projectedFeature.counts,
+        },
+        `${option.name} carries the superagent_status projection`,
+      )
+      return {
+        name: option.name,
+        hasSpec: option.hasSpec,
+        stage: option.stage,
+        flags: option.flags,
+        counts: option.counts,
+      }
+    }),
+    [
+      {
+        name: 'blocked-feature',
+        hasSpec: true,
+        stage: 'stalled',
+        flags: ['blocked', 'awaiting-human'],
+        counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+      },
+      {
+        name: 'done-feature',
+        hasSpec: true,
+        stage: 'done',
+        flags: [],
+        counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+      },
+      {
+        name: 'mixed-feature',
+        hasSpec: true,
+        stage: 'ready',
+        flags: ['blocked', 'awaiting-human'],
+        counts: { total: 2, done: 0, blocked: 1, ready: 1 },
+      },
+    ],
+  )
+  assert.equal(
+    optionRow.featureStates.some(feature => feature.degraded !== undefined),
+    false,
+    'computed projections carry no degradation reason',
+  )
+
+  // The single-feature superagent_status read is the same projection too.
+  for (const option of optionRow.featureStates) {
+    const one = await callTool(ctx, agent, STATUS_TOOL, { feature: option.name })
+    assert.equal(one.isError, false, one.text)
+    assert.equal(one.result.value.feature, option.name)
+    assert.equal(one.result.value.stage, option.stage)
+    assert.deepEqual(one.result.value.flags, option.flags)
+    assert.deepEqual(one.result.value.counts, option.counts)
+    assert.equal(one.result.value.hasSpec, option.hasSpec)
+  }
+})
