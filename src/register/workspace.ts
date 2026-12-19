@@ -125,6 +125,7 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
       workspaceOperations,
       initOperations,
       tasks.taskOperations,
+      tasks.repositoryRemovalOperations,
       requirePortfolioRegistration(shared).portfolioControllerOperations,
     )
   })

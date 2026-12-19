@@ -22,6 +22,15 @@ The current Workspace `feat-superagent-v2` repository worktrees (from the worksp
 - The plugin integrates and verifies per repository slot: `verify.repos[<slot>]` maps a slot to a command and timeout; see "Host configuration requirements" on the index page.
 - A Task can create one task worktree per repository (see [Tasks and workflow](tasks.en.md)); integration and cleanup are in [Verification and integration](verify.en.md).
 
+### Removing repositories
+
+- Development, contract, and reference repositories are all removable through one guarded Host operation (`RepositoryRemovalOperations.remove`). The panel entry is the right-sidebar tab's "Repository worktrees" block ("Manage repositories" → per-row "Remove" → confirm) through the `superagent-workspace` `remove-repository` action (`repo: <slot>`); the Agent tool is `superagent_repository` (`action: "remove"`, `repo: <slot>`). Both entries call the same implementation, so the rules cannot drift.
+- Reference guard: while a `running` / `review` Task still references the repository, removal is refused with an explanation — the reference is the Task's task worktree (`.scratch/<feature>/worktrees/<task>/<slot>` exists) or a persisted run plan assigning the repository to that Task; the error names the Task id, execution state, and source. The worktree and the table row stay.
+- Dirty guard: when the requirement worktree's `git status --porcelain` is non-empty (including untracked files), removal is refused and the dirty paths are listed; nothing is stashed, committed, or reset, and the worktree, its changes, and the table row all stay.
+- When allowed: a linked worktree is removed with `git worktree remove`, a standalone clone by deleting its directory; then only that slot's row is removed from the `WORKSPACE.md` repository table, leaving other repositories, other rows, and text outside the table unchanged (a legacy four-column table is upgraded to v2 by the table write rules). A worktree directory that is already missing only has its table row synced and is reported as such.
+- A slot not in the repository table, a repository-table write-guard conflict, a path that is not a Git worktree, or an unreadable Git status is refused with the scene preserved; a refused removal changes no file or table row.
+- After a successful removal the panel re-reads `repositories` and dispatches a `window` event so the Environment rows refresh; the panel's repository list is read from the read-only `repositories` action only when "Manage repositories" is opened (no command fallback, nothing written to the Session timeline).
+
 ### Trunk boundary
 
 - The trunk is determined by each repository's recorded remote HEAD (`refs/remotes/<remote>/HEAD`); the reserved names `main` / `master` are always the trunk.

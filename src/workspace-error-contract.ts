@@ -16,6 +16,12 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'worker-not-eligible',
   'user-action-required',
   'not-main-session',
+  'repository-not-in-table',
+  'repository-referenced',
+  'repository-worktree-dirty',
+  'repository-worktree-invalid',
+  'repository-table-conflict',
+  'repository-remove-failed',
 ] as const
 
 /** Stable failure code carried by a Workspace operation failure. */

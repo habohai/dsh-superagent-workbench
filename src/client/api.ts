@@ -257,11 +257,14 @@ export interface WorkspaceRequest {
     | 'init-select'
     | 'need-you'
     | 'controller-session'
+    | 'remove-repository'
   path?: string
   title?: string
   takeover?: boolean
   range?: InitRange
   requirementSource?: string
+  /** Repository slot for remove-repository. */
+  repo?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */

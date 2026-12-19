@@ -18,6 +18,9 @@ import type { PlanningWakeup } from '../planning-wakeup.js'
 import { registerWorkspaceRepairSkill, registerWorkspaceRepairTools } from '../repair-command.js'
 import { createTaskWorktreeOperations } from '../task-worktree-operations.js'
 import type { TaskWorktreeOperations } from '../task-worktree-operations.js'
+import { createRepositoryRemovalOperations } from '../repository-removal.js'
+import type { RepositoryRemovalOperations } from '../repository-removal.js'
+import { registerRepositoryTools } from '../repository-tools.js'
 import { createTaskIntegrationOperations } from '../task-integration-operations.js'
 import type { TaskIntegrationOperations } from '../task-integration-operations.js'
 import { createExternalIssueOperations } from '../external-issue-operations.js'
@@ -37,6 +40,24 @@ import { registerWorkerTools } from '../worker-tools.js'
 
 export { TASK_TOOL_NAME } from '../task-tools.js'
 export { BRANCH_TOOL_NAME } from '../branch-tools.js'
+export { REPOSITORY_TOOL_NAME } from '../repository-tools.js'
+export {
+  RepositoryRemovalError,
+  createRepositoryRemovalOperations,
+  findActiveRepositoryReferences,
+  isActiveRepositoryExecution,
+  planEntryMatchesTask,
+  planEntryReferencesRepository,
+  repositoryFeatureDirectories,
+} from '../repository-removal.js'
+export type {
+  ActiveRepositoryReference,
+  RepositoryRemoveInput,
+  RepositoryRemoveResult,
+  RepositoryRemovalDependencies,
+  RepositoryRemovalErrorCode,
+  RepositoryRemovalOperations,
+} from '../repository-removal.js'
 export {
   BranchOperationError,
   createBranchOperations,
@@ -357,6 +378,7 @@ export interface TasksRegistration {
   readonly taskPacketOperations: TaskPacketOperations
   readonly workerOperations: WorkerOperations
   readonly workerPolicies: WorkerPolicyRegistry
+  readonly repositoryRemovalOperations: RepositoryRemovalOperations
 }
 
 /**
@@ -417,6 +439,15 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     tasks: taskOperations,
     git,
   })
+  // One shared guard for the panel command and the Agent tool: development,
+  // contract, and reference repositories are all removed through this path.
+  const repositoryRemovalOperations = createRepositoryRemovalOperations({
+    workspace: workspaceOperations,
+    tasks: taskOperations,
+    runs: shared.runStore,
+    git,
+  })
+  registerRepositoryTools(ctx, repositoryRemovalOperations)
   const taskIntegrationOperations = createTaskIntegrationOperations(ctx, {
     workspace: workspaceOperations,
     tasks: taskOperations,
@@ -474,5 +505,6 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     taskPacketOperations,
     workerOperations,
     workerPolicies,
+    repositoryRemovalOperations,
   }
 }

@@ -59,6 +59,7 @@
 | `superagent_portfolio` | 仅常驻总控会话可用的跨 Workspace 调度：`workspaces`、`need_you`、`status`、`authority_status`（读持久 run 权限）、`delegate`（带显式 `workspace` root 与 `(workspace, feature)`；依据为 run 权限 ∪ 批次授权），以及批次 `batch_authorize` / `batch_status` / `batch_open` / `batch_revoke` / `batch_advance` |
 | `superagent_recover` | Host 重启/插件重载后的中断任务恢复 |
 | `superagent_review` | 整体 review 的状态查询、记录、只读辅助审阅，以及人显式授权后关闭外部 issue（`close_issues`） |
+| `superagent_repository` | 移除一个仓库 worktree：开发仓 / 契约仓 / 参考仓同一套护栏——有 running / review 的 Task 引用它，或 worktree 有未提交改动，就拒绝并保留现场；允许时删除 worktree 并只移除 `WORKSPACE.md` 对应表行；与面板 `superagent-workspace` 的 `remove-repository` action 共用同一 Host 操作 |
 | `superagent_git` | 主干边界内的 push / PR / merge：`status` 只读返回各仓库槽位的主干（remote HEAD 记录 + `main`/`master` 保留字）与已分配分支；`push` push 已分配分支；`create_pr` 创建 PR（目标可为任意分支，包括 `main`）；`merge` 把中间分支合进自己的 feat 分支。任何推进主干的动作都以 `trunk-advance-forbidden` 拒绝 |
 | `workspace-init` skill | 初始化流程；人和模型都可调用 |
 | `workspace-grill-with-docs` skill | spec 前的可选需求 Grill；仅人可调用 |

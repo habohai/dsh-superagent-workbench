@@ -10,6 +10,7 @@ import type { ReactNode } from 'react'
 import {
   PORTFOLIO_AUTHORITY_COMMAND_NAME,
   WORKSPACE_COMMAND_NAME,
+  WorkspaceClientError,
   runPortfolioAuthorityCommand,
   runWorkspaceRequest,
   runWorkspaceRunCommand,
@@ -27,7 +28,7 @@ import {
 } from './environment-rows.js'
 import { createRunActivityRegistration } from './run-activity.js'
 import { RUN_ACTIVITY_ID, RUN_ACTIVITY_ORDER } from '../run-activity-contract.js'
-import { createBrowserWorkspaceReadTransport } from './remote-read.js'
+import { createBrowserWorkspaceReadTransport, readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, ClientWorkspaceNavigation, Translator } from './types.js'
 
@@ -336,6 +337,19 @@ export function apply(ctx: ClientContext): void {
   const authorityRun = (sessionId: string | undefined, request: PortfolioAuthorityRequest) =>
     runPortfolioAuthorityCommand(commands, sessionId, request)
   const overview = createWorkspaceOverviewStore(run)
+  // The repository list stays on the read-only route only (there is no
+  // superagent-workspace command for it): the panel's repository management
+  // reads through this closure, and never falls back to a command.
+  const readRepositories = readTransport === undefined
+    ? undefined
+    : async (sessionId: string): Promise<unknown> => {
+      const outcome = await readWorkspacePanel(readTransport, sessionId, { action: 'repositories' })
+      if (outcome.kind === 'value') return outcome.value
+      if (outcome.kind === 'error') {
+        throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+      }
+      return undefined
+    }
   // Workspace navigation is an optional Client capability: resolve it without
   // an inject requirement (ctx.get) and re-check per render, so the need-you
   // rows show a hint instead of a dead action button when it is unavailable.
@@ -356,6 +370,7 @@ export function apply(ctx: ClientContext): void {
         run={run}
         stopRun={stopRun}
         authorityRun={authorityRun}
+        readRepositories={readRepositories}
         overview={overview}
         openSession={openSession}
       />

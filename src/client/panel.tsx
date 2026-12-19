@@ -10,6 +10,8 @@ import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
+import { WORKSPACE_REPOSITORIES_CHANGED_EVENT, isWorkspaceRepositoriesRead } from '../repository-state-contract.js'
+import type { WorkspaceRepositoryState } from '../repository-state-contract.js'
 import {
   WorkspaceClientError,
   needYouKind,
@@ -45,6 +47,8 @@ export interface WorkspacePanelProps {
   stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
   /** Optional human-only run-authority command bridge for the grant/revoke block. */
   authorityRun?: (sessionId: string | undefined, request: PortfolioAuthorityRequest) => Promise<unknown>
+  /** Optional read-only repository reader (the repositories read route, never a command). */
+  readRepositories?: (sessionId: string) => Promise<unknown>
   overview: WorkspaceOverviewStore
   t?: Translator
   /** Optional Workspace navigation; when absent the need-you rows show a hint. */
@@ -185,6 +189,7 @@ export function WorkspacePanel({
   run,
   stopRun,
   authorityRun,
+  readRepositories,
   overview,
   t: providedT,
   openSession,
@@ -215,6 +220,11 @@ export function WorkspacePanel({
   const [authorityNotice, setAuthorityNotice] = useState<string | undefined>()
   const [authorityError, setAuthorityError] = useState<PanelError | undefined>()
   const [authorityLoaded, setAuthorityLoaded] = useState(false)
+  const [repositoryPanelOpen, setRepositoryPanelOpen] = useState(false)
+  const [repositories, setRepositories] = useState<WorkspaceRepositoryState[]>([])
+  const [repositoriesLoaded, setRepositoriesLoaded] = useState(false)
+  const [repositoryError, setRepositoryError] = useState<PanelError | undefined>()
+  const [confirmRemoveRepository, setConfirmRemoveRepository] = useState<string | undefined>()
 
   const resetForm = useCallback(() => {
     setSelectedRange(undefined)
@@ -336,6 +346,59 @@ export function WorkspacePanel({
   useEffect(() => {
     void loadAuthority()
   }, [loadAuthority])
+
+  const loadRepositories = useCallback(async (): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      setRepositories([])
+      setRepositoriesLoaded(true)
+      return
+    }
+    if (readRepositories === undefined) {
+      setRepositories([])
+      setRepositoryError({ key: 'repository.unavailable' })
+      setRepositoriesLoaded(true)
+      return
+    }
+    try {
+      const value = await readRepositories(sessionId)
+      setRepositories(isWorkspaceRepositoriesRead(value) ? value.repositories : [])
+      setRepositoryError(undefined)
+    } catch (caught) {
+      setRepositories([])
+      setRepositoryError(errorOf(caught))
+    } finally {
+      setRepositoriesLoaded(true)
+    }
+  }, [readRepositories, sessionId])
+
+  const toggleRepositories = (): void => {
+    if (repositoryPanelOpen) {
+      setRepositoryPanelOpen(false)
+      return
+    }
+    setRepositoryPanelOpen(true)
+    void loadRepositories()
+  }
+
+  const removeRepository = async (repo: string): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') return
+    setBusy(`repository:${repo}`)
+    setRepositoryError(undefined)
+    try {
+      await run(sessionId, { action: 'remove-repository', repo })
+      setConfirmRemoveRepository(undefined)
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function'
+        && typeof window.Event === 'function') {
+        window.dispatchEvent(new window.Event(WORKSPACE_REPOSITORIES_CHANGED_EVENT))
+      }
+      await loadRepositories()
+      await refresh(true)
+    } catch (caught) {
+      setRepositoryError(errorOf(caught))
+    } finally {
+      setBusy(undefined)
+    }
+  }
 
   const perform = async (key: string, request: WorkspaceRequest): Promise<void> => {
     setBusy(key)
@@ -529,6 +592,7 @@ export function WorkspacePanel({
       : source
   )
 
+  const boundWorkspace = workspaces.find(workspace => workspace.mainSessionId === sessionId)
   const authorityRecord = authorityStatus?.authority
   const authorityScopeText = (scope: PortfolioAuthorityScope): string => {
     if (scope.kind === 'all') return t('authority.scopeAll')
@@ -1092,6 +1156,138 @@ export function WorkspacePanel({
                 </div>
               )}
           </div>
+        )}
+
+      {boundWorkspace === undefined
+        ? null
+        : (
+          <section
+            data-repositories-section={boundWorkspace.root}
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ fontWeight: 600 }}>{t('repository.title')}</div>
+              <button
+                type="button"
+                data-repositories-toggle
+                aria-expanded={repositoryPanelOpen}
+                aria-label={t(repositoryPanelOpen ? 'repository.close' : 'repository.open')}
+                disabled={busy !== undefined}
+                onClick={toggleRepositories}
+                style={secondaryButton}
+              >
+                {t(repositoryPanelOpen ? 'repository.close' : 'repository.open')}
+              </button>
+            </div>
+            {repositoryPanelOpen
+              ? (
+                <div data-repositories-body>
+                  <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+                    {t('repository.hint')}
+                  </div>
+                  {repositoryError === undefined
+                    ? null
+                    : (
+                      <div
+                        role="alert"
+                        data-repository-error
+                        style={{ color: danger, marginBottom: 6, overflowWrap: 'anywhere' }}
+                      >
+                        {'key' in repositoryError
+                          ? t(repositoryError.key, repositoryError.params)
+                          : repositoryError.text}
+                      </div>
+                    )}
+                  {!repositoriesLoaded
+                    ? null
+                    : repositories.length === 0
+                      ? (
+                        <div data-repositories-empty style={{ color: labelSecondary, fontSize: 12 }}>
+                          {t('repository.empty')}
+                        </div>
+                      )
+                      : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {repositories.map((repository) => {
+                            const confirming = confirmRemoveRepository === repository.repo
+                            const working = busy === `repository:${repository.repo}`
+                            const meta: string[] = [repository.type]
+                            if (repository.branch !== undefined && repository.branch !== '') {
+                              meta.push(t('repository.branch', { value: repository.branch }))
+                            }
+                            if (repository.contract !== undefined && repository.contract !== '') {
+                              meta.push(t('repository.contract', { value: repository.contract }))
+                            }
+                            if (repository.type === 'dev') {
+                              meta.push(repository.clean === true
+                                ? t('environment.repo.clean')
+                                : repository.clean === false
+                                  ? t('environment.repo.dirty')
+                                  : t('environment.repo.unknownState'))
+                            }
+                            return (
+                              <div
+                                key={repository.repo}
+                                data-repository-row={repository.repo}
+                                data-repository-type={repository.type}
+                                style={{ padding: 6, background: 'var(--dsw-alias-bg-layer-3)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+                              >
+                                <div style={{ fontWeight: 600 }}>{repository.repo}</div>
+                                <div style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
+                                  {meta.join(' · ')}
+                                </div>
+                                {confirming
+                                  ? (
+                                    <div data-repository-remove-confirm={repository.repo} style={{ marginTop: 4 }}>
+                                      <div style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
+                                        {t('repository.removeConfirm', { repo: repository.repo })}
+                                      </div>
+                                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                        <button
+                                          type="button"
+                                          data-repository-remove-confirm-button={repository.repo}
+                                          aria-label={t('repository.removeConfirmAria', { repo: repository.repo })}
+                                          disabled={busy !== undefined}
+                                          onClick={() => { void removeRepository(repository.repo) }}
+                                          style={secondaryButton}
+                                        >
+                                          {working ? t('repository.removing') : t('repository.confirmButton')}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-repository-remove-cancel={repository.repo}
+                                          disabled={busy !== undefined}
+                                          onClick={() => setConfirmRemoveRepository(undefined)}
+                                          style={quietButton}
+                                        >
+                                          {t('repository.cancel')}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )
+                                  : (
+                                    <div style={{ marginTop: 4 }}>
+                                      <button
+                                        type="button"
+                                        data-repository-remove={repository.repo}
+                                        aria-label={t('repository.removeAria', { repo: repository.repo })}
+                                        disabled={busy !== undefined}
+                                        onClick={() => setConfirmRemoveRepository(repository.repo)}
+                                        style={quietButton}
+                                      >
+                                        {t('repository.remove')}
+                                      </button>
+                                    </div>
+                                  )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                </div>
+              )
+              : null}
+          </section>
         )}
 
       <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 6 }}>

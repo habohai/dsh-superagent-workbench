@@ -317,6 +317,14 @@ test('the command row summarizes each action and falls back without raw JSON', (
       expected: 'Read tickets waiting for a person',
     },
     {
+      name: 'remove-repository',
+      node: {
+        args: json({ action: 'remove-repository', repo: 'api' }),
+        outcome: success({ action: 'remove', repo: 'api', remaining: ['contract'] }),
+      },
+      expected: 'Removed repository api from the Workspace',
+    },
+    {
       name: 'unknown action fallback',
       node: {
         args: json({ action: 'future-action' }),

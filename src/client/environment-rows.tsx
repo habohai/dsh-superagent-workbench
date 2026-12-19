@@ -13,7 +13,10 @@
  */
 
 import { useEffect, useState, type ReactNode } from 'react'
-import { isWorkspaceRepositoriesRead } from '../repository-state-contract.js'
+import {
+  WORKSPACE_REPOSITORIES_CHANGED_EVENT,
+  isWorkspaceRepositoriesRead,
+} from '../repository-state-contract.js'
 import type {
   RepositoryKind,
   WorkspaceRepositoriesRead,
@@ -177,15 +180,27 @@ export function createEnvironmentRepositoriesRow(
         return
       }
       let cancelled = false
+      const load = (): void => {
+        void readWorkspacePanel(transport, sessionId, { action: 'repositories' }).then((result) => {
+          if (cancelled) return
+          // A missing route, an unsupported origin, a transport failure, or an
+          // unexpected body all mean the same thing here: no rows, no error.
+          setRead(result.kind === 'value' && isWorkspaceRepositoriesRead(result.value) ? result.value : undefined)
+        })
+      }
       setRead(undefined)
-      void readWorkspacePanel(transport, sessionId, { action: 'repositories' }).then((result) => {
-        if (cancelled) return
-        // A missing route, an unsupported origin, a transport failure, or an
-        // unexpected body all mean the same thing here: no rows, no error.
-        setRead(result.kind === 'value' && isWorkspaceRepositoriesRead(result.value) ? result.value : undefined)
-      })
+      load()
+      // The panel's repository removal dispatches this event after its table
+      // row is gone, so the Environment rows never keep showing a removed
+      // repository until the Session is remounted.
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener(WORKSPACE_REPOSITORIES_CHANGED_EVENT, load)
+      }
       return () => {
         cancelled = true
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener(WORKSPACE_REPOSITORIES_CHANGED_EVENT, load)
+        }
       }
     }, [sessionId])
 

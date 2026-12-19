@@ -14,6 +14,8 @@ import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
+import { RepositoryRemovalError } from './repository-removal.js'
+import type { RepositoryRemovalOperations } from './repository-removal.js'
 import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
 
 /** Slash command name used by the panel's Client module. */
@@ -35,6 +37,7 @@ type WorkspaceAction =
   | 'init-select'
   | 'need-you'
   | 'controller-session'
+  | 'remove-repository'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -49,6 +52,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-select',
   'need-you',
   'controller-session',
+  'remove-repository',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -60,6 +64,7 @@ interface WorkspaceCommandRequest {
   takeover?: boolean
   range?: 1 | 2 | 3 | 4
   requirementSource?: string
+  repo?: string
 }
 
 function requestError(message: string): WorkspaceOperationError {
@@ -84,7 +89,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError('Workspace command input must be a JSON object.')
   }
   const record = parsed as Record<string, unknown>
-  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource'])
+  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repo'])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
   }
@@ -115,11 +120,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('requirementSource must be a string of at most 2000 characters.')
     }
   }
+  const repo = record.repo
+  if (repo !== undefined && (typeof repo !== 'string' || repo.trim() === '' || repo.length > 200)) {
+    throw requestError('repo must be a non-empty string of at most 200 characters.')
+  }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || takeover !== undefined
-      || range !== undefined || requirementSource !== undefined) {
-      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, or requirementSource.`)
+      || range !== undefined || requirementSource !== undefined || repo !== undefined) {
+      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, or repo.`)
     }
   } else if (INIT_ACTIONS.has(typedAction)) {
     if (typedAction === 'init-select') {
@@ -130,8 +139,14 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     } else if (range !== undefined || requirementSource !== undefined) {
       throw requestError(`range and requirementSource are only supported for init-select, not ${typedAction}.`)
     }
+  } else if (typedAction === 'remove-repository') {
+    if (path !== undefined) throw requestError('path is not supported for remove-repository.')
+    if (repo === undefined) throw requestError('repo is required for remove-repository.')
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
+  }
+  if (repo !== undefined && typedAction !== 'remove-repository') {
+    throw requestError(`repo is only supported for remove-repository, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import') {
     throw requestError(`title is only supported for create or import, not ${typedAction}.`)
@@ -152,6 +167,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(takeover === undefined ? {} : { takeover }),
     ...(range === undefined ? {} : { range }),
     ...(requirementSource === undefined ? {} : { requirementSource }),
+    ...(repo === undefined ? {} : { repo }),
   }
 }
 
@@ -159,6 +175,7 @@ async function executeRequest(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  repositoryRemovals: RepositoryRemovalOperations,
   controller: PortfolioControllerOperations,
   agent: Agent,
   request: WorkspaceCommandRequest,
@@ -223,6 +240,8 @@ async function executeRequest(
       return await taskOperations.needYou({ agent, signal })
     case 'controller-session':
       return await controller.ensure({ agent, signal })
+    case 'remove-repository':
+      return await repositoryRemovals.remove({ agent, repo: request.repo ?? '', signal })
   }
 }
 
@@ -232,6 +251,7 @@ async function executeRequest(
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param repositoryRemovals - shared guarded repository removal operations.
  * @param controller - shared Portfolio Controller operations for the panel entry.
  */
 export function registerWorkspaceCommand(
@@ -239,6 +259,7 @@ export function registerWorkspaceCommand(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  repositoryRemovals: RepositoryRemovalOperations,
   controller: PortfolioControllerOperations,
 ): void {
   ctx.commands.register({
@@ -252,6 +273,7 @@ export function registerWorkspaceCommand(
           operations,
           initOperations,
           taskOperations,
+          repositoryRemovals,
           controller,
           invocation.agent,
           request,
@@ -261,7 +283,7 @@ export function registerWorkspaceCommand(
       } catch (error) {
         return {
           kind: 'error',
-          text: error instanceof WorkspaceOperationError
+          text: error instanceof WorkspaceOperationError || error instanceof RepositoryRemovalError
             ? encodeWorkspaceCommandError(error.code, error.message)
             : error instanceof Error ? error.message : String(error),
         }
