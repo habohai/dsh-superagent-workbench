@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { openRealHost } from './helpers/host.mjs'
 
 const CJK = /[\u3400-\u9fff]/
@@ -65,6 +67,10 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     const command = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(command)
     assert.match(command.description, CJK)
+
+    const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
+    assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), '编排者 · demo')
+    assert.equal(labels.workerActivationLabel(host.ctx, 'demo/01'), 'Worker · demo/01')
   } finally {
     await host.close()
   }
@@ -78,6 +84,10 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.equal(descriptions(workspace.parameters).some(description => CJK.test(description)), false)
     const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
     assert.match(skill.description, /^Initialize a Superagent Workbench Workspace/)
+
+    const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
+    assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), 'Orchestrator · demo')
+    assert.equal(labels.workerActivationLabel(host.ctx, 'demo/01'), 'Worker · demo/01')
   } finally {
     await host.close()
   }

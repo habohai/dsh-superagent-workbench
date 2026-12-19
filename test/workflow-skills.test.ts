@@ -85,6 +85,15 @@ test('run guidance renders old full-check acceptance in the two-layer form and k
   assert.match(implementSpecText, /not\s+edited/i)
 })
 
+test('run guidance names the role labels and the hierarchical subagent names', () => {
+  const runSkill = readSkillBody('assets/skills/workspace-run.md')
+  assert.match(runSkill, /`Orchestrator · <feature>`/)
+  assert.match(runSkill, /`编排者 · <feature>`/)
+  assert.match(runSkill, /`Worker · <taskId>`/)
+  assert.match(runSkill, /`orchestrator-` and `worker-` prefixes/)
+  assert.match(runSkill, /hover origin card/)
+})
+
 test('workspace-implement-spec is a thin alias of the shared workspace-run loop and authorization', () => {
   assert.match(implementSpec, /thin alias of `workspace-run`/)
   assert.match(implementSpec, /same Host\s+`superagent_run` loop/)

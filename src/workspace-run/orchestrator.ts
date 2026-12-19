@@ -31,6 +31,7 @@ import {
   renderOrchestratorReport,
 } from '../orchestrator.js'
 import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
+import { orchestratorActivationLabel } from '../subagent-labels.js'
 import { portfolioControllerScopes } from '../portfolio-controller.js'
 import { WorkspaceRunError } from './contracts.js'
 import type {
@@ -801,7 +802,7 @@ export function createOrchestratorOperations(
     try {
       activation = await ctx.subagents.startActivation({
         provider: 'spawn',
-        label: `superagent orchestrator ${feature}`,
+        label: orchestratorActivationLabel(ctx, feature),
         name,
         childId: SessionId(orchestratorId),
         parent: agent,

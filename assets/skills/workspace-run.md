@@ -65,8 +65,13 @@ same one-shot human authorization.
    `{"action": "delegate", "feature": "<feature>", "plan": [...]}` (omit
    `feature` only when there is a single feature). The Host issues a durable run
    grant, spawns one Run Orchestrator child Session bound to it, and returns
-   immediately with the orchestrator Session id, its name and the grant id. Do
-   not call action `start` for the orchestrator's grant yourself and do not call
+   immediately with the orchestrator Session id, its name and the grant id. In
+   the Host's subagents column the orchestrator is labelled
+   `Orchestrator · <feature>` (`编排者 · <feature>` on a Chinese Host) and each
+   Worker is labelled `Worker · <taskId>`; their spawn names keep the
+   `orchestrator-` and `worker-` prefixes, so the path and hover origin card
+   show the hierarchy.
+   Do not call action `start` for the orchestrator's grant yourself and do not call
    `superagent_worker` directly, schedule, or confirm each Worker yourself. The
    orchestrator runs the same `superagent_run` loop under the grant with the
    Task Packet plan you delegated unchanged: the Host creates task worktrees,

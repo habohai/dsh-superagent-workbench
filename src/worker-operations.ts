@@ -34,6 +34,7 @@ import {
 import type { WorkerReport } from './worker-report.js'
 import { executionStateForReportStatus } from './task-stage.js'
 export { executionStateForReportStatus } from './task-stage.js'
+import { workerActivationLabel, workerSessionName } from './subagent-labels.js'
 
 /** Outcome of one Worker dispatch attempt. */
 export type WorkerDispatchOutcome =
@@ -293,7 +294,8 @@ export function createWorkerOperations(
         try {
           activation = await ctx.subagents.startActivation({
             provider: 'spawn',
-            label: `superagent task ${packet.taskId}`,
+            label: workerActivationLabel(ctx, packet.taskId),
+            name: workerSessionName(packet.taskId, workerId),
             childId: SessionId(workerId),
             parent: agent,
             signal,
