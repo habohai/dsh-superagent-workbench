@@ -107,6 +107,17 @@ same one-shot human authorization.
    ticket: no Worker is dispatched again. Report the failure and preserved
    scene to the human instead of rolling anything back.
 
+   The done Report convention for a write Task: its `commits` field must list
+   at least one commit SHA, and every listed SHA must be a real commit within
+   `baseline..taskBranch` of an assigned repository. A SHA written only in
+   the Artifacts or Verification prose does not count; the integrator reads
+   only the `commits` field and refuses the Report with `the done Report
+   lists no commits in commits`. Put this requirement into the Task Packet
+   acceptance you render (the delivery contract also repeats it) instead of
+   relying on a per-ticket patch-up; a ticket newly written from the
+   `workspace-to-tickets` template carries the same reminder in its
+   acceptance criteria.
+
    Tickets written from the old template may still carry acceptance wording
    that demands the full suite (`pnpm check 通过`) and a repository
    `testEnvironment` such as `mise exec -- pnpm check`. Do not edit the ticket
