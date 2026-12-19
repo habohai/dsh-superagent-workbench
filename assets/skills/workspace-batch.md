@@ -53,8 +53,11 @@ invent missing resources or widen acceptance). Then call
 The Host opens one item per requested pair: it read-only re-checks the spec
 and ready tickets, issues that item's own run grant (`authorizedBy` = this
 Portfolio Controller Session, `workspace` = that item's root, `feature` = that
-item's feature), and spawns a fresh Run Orchestrator bound to the grant. It
-records the grant id and orchestrator on the item as `started`.
+item's feature), and spawns a fresh Run Orchestrator bound to the grant. The
+orchestrator Session starts at that feature's `.scratch/<feature>/` cwd (so
+the feature-level AGENTS.md is in its DSH instruction chain) and resolves its
+Workspace from the grant root. It records the grant id and orchestrator on the
+item as `started`.
 
 - Only items that belong to `batchId` can be opened. The Host refuses a
   `(workspace, feature)` outside the batch, an item that already started, and

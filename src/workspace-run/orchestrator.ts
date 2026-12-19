@@ -25,6 +25,7 @@ import {
   orchestratorPrompt,
   orchestratorScopes,
   orchestratorSessionName,
+  orchestratorWorkingDirectory,
   parseOrchestratorReport,
   readOrchestratorFailures,
   recordOrchestratorFailure,
@@ -806,7 +807,11 @@ export function createOrchestratorOperations(
         childId: SessionId(orchestratorId),
         parent: agent,
         signal: new AbortController().signal,
-        cwd: root,
+        // DSH's AGENTS.md chain follows the Session cwd: the feature directory
+        // lets the orchestrator load the feature-level instructions next to the
+        // Workspace-level file. Workspace resolution stays on the grant root
+        // (withOrchestratorWorkspaceBinding) and the Worker cwd is unchanged.
+        cwd: orchestratorWorkingDirectory(root, feature),
         prompt: [{
           type: 'text',
           text: orchestratorPrompt({

@@ -9,6 +9,7 @@ import {
   orchestratorScopes,
   orchestratorSessionName,
   orchestratorToolDenial,
+  orchestratorWorkingDirectory,
   parseOrchestratorReport,
   renderOrchestratorReport,
   sameTaskPlan,
@@ -70,6 +71,24 @@ test('orchestrator Session names follow the subagent name contract and bind one 
   assert.match(orchestratorSessionName('中文 feature', 'ffffffff-0000'), /^orchestrator-feature-ffffffff$/u)
 })
 
+test('the orchestrator Session cwd is the feature directory under the Workspace', () => {
+  assert.equal(
+    orchestratorWorkingDirectory('/workspaces/demo', 'feature-a'),
+    '/workspaces/demo/.scratch/feature-a',
+    'the orchestrator starts in .scratch/<feature>/, not at the grant root',
+  )
+  assert.equal(
+    orchestratorWorkingDirectory('/workspaces/demo/', 'feature-a'),
+    '/workspaces/demo/.scratch/feature-a',
+    'a trailing separator on the Workspace root does not double the separator',
+  )
+  assert.equal(
+    orchestratorWorkingDirectory('/workspaces/demo', '中文 feature'),
+    '/workspaces/demo/.scratch/中文 feature',
+    'the feature name is used verbatim, like the Workspace feature paths',
+  )
+})
+
 test('the orchestrator prompt names the grant, the loop action, and the boundary', () => {
   const prompt = orchestratorPrompt({
     feature: 'demo',
@@ -82,6 +101,8 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
   assert.match(prompt, /"action": "start"/u)
   assert.match(prompt, /Do not call action "issue"/u)
   assert.match(prompt, /scheduling authority plus this feature's overall review/u)
+  assert.match(prompt, /Session working directory is the feature directory/u)
+  assert.match(prompt, /\/workspace\/\.scratch\/demo/u)
   assert.match(prompt, /cannot create tickets, change acceptance criteria/u)
   assert.match(prompt, /superagent_review/u)
   assert.match(prompt, /findingTasks/u)
