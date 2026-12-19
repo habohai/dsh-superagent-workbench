@@ -53,11 +53,12 @@ const DESCRIPTION = 'Initialize a Superagent Workbench Workspace with its fixed 
 /** Chinese text for the workspace-init skill description. */
 export const WORKSPACE_INIT_SKILL_DESCRIPTION_ZH = "使用固定的四范围选择初始化 Superagent 工作台的 Workspace。调用 superagent_init 解析所选范围（仅当没有存储任何范围时才询问固定问题），然后只执行该范围。用于 /workspace-init、固定的面板初始化提示，或在 Agent 选择工具之后。"
 
-const RUN_DESCRIPTION = 'Run one feature\'s Superagent Task graph after the human explicitly invokes /workspace-run or /workspace-implement-spec. '
-  + 'Prepare the Task Packet inputs, then call superagent_run to let the Host schedule and integrate Workers.'
+const RUN_DESCRIPTION = 'Reference for one feature\'s Superagent Task graph and the Host run loop that only the Portfolio Controller may authorize. '
+  + 'A planning Session cannot issue a run grant or call superagent_worker; it keeps definition and observation authority. '
+  + 'The delegated orchestrator runs the Host loop.'
 
 /** Chinese text for workspace-run skill description. */
-export const WORKSPACE_RUN_SKILL_DESCRIPTION_ZH = "在人类显式调用 /workspace-run 或 /workspace-implement-spec 后，运行一个 feature 的 Superagent Task 图。准备 Task Packet 输入，然后调用 superagent_run 让 Host 调度并集成 Worker。"
+export const WORKSPACE_RUN_SKILL_DESCRIPTION_ZH = "一个 feature 的 Superagent Task 图与 Host run 循环的参考契约：run 授权只来自总控 Session。规划会话不能签发 run grant，也不能调用 superagent_worker，只保留定义与观察权；Host 循环由总控派生的编排者运行。"
 
 const GRILL_DESCRIPTION = 'Optional requirement grill before a spec, run only after the human explicitly invokes /workspace-grill-with-docs. '
   + 'Grill one feature with the human, reusing the global grilling and domain-modeling skills when available or an embedded fallback, '
@@ -81,12 +82,13 @@ const TO_TICKETS_DESCRIPTION = 'Plugin-local ticket workflow: after the human ex
 /** Chinese text for workspace-to-tickets skill description. */
 export const WORKSPACE_TO_TICKETS_SKILL_DESCRIPTION_ZH = "插件本地的拆票工作流：在人类显式调用 /workspace-to-tickets 后，读取一个 feature 的 spec 和现有 tickets，展示包含 Blocked by、交付范围和粒度的垂直切片拆票方案，等待人类明确确认，然后为每张票写一个本地 .scratch/<feature>/issues/NN-*.md Task 票。绝不调用 Gitee API、创建 Gitee 工作项或 PR，也不使用外部 issue tracker。"
 
-const IMPLEMENT_SPEC_DESCRIPTION = 'Plugin-local implement workflow: after the human explicitly invokes /workspace-implement-spec, follow the same Superagent Task graph loop through superagent_run as /workspace-run. '
-  + 'It is a thin alias sharing the same run state, lease, integration, and review, not a second orchestrator. '
+const IMPLEMENT_SPEC_DESCRIPTION = 'Plugin-local reference for the thin workspace-implement-spec alias of workspace-run. '
+  + 'It describes the same Host superagent_run loop, state, lease, integration, and review, not a second orchestrator. '
+  + 'Only the Portfolio Controller may authorize a run; a planning Session call is refused. '
   + 'This workflow uses only the local .scratch loop, never an external issue tracker or Gitee work items.'
 
 /** Chinese text for workspace-implement-spec skill description. */
-export const WORKSPACE_IMPLEMENT_SPEC_SKILL_DESCRIPTION_ZH = "插件本地的实现工作流：在人类显式调用 /workspace-implement-spec 后，通过 superagent_run 走与 /workspace-run 相同的 Superagent Task 图循环。它是共享同一 run 状态、租约、集成和 review 的薄别名，不是第二套 orchestrator。只使用本地 .scratch 工作流，绝不使用外部 issue tracker 或 Gitee 工作项。"
+export const WORKSPACE_IMPLEMENT_SPEC_SKILL_DESCRIPTION_ZH = "插件本地的 workspace-run 薄别名 workspace-implement-spec 的参考：与 workspace-run 描述同一个 Host superagent_run 循环、状态、租约、集成与 review，不是第二套 orchestrator。run 授权只来自总控 Session；规划会话调用会被拒绝。只使用本地 .scratch 工作流，绝不使用外部 issue tracker 或 Gitee 工作项。"
 
 const REPORT_BUG_DESCRIPTION = 'Plugin-local bug feedback intake: after the human explicitly invokes /workspace-report-bug, turn one reported bug into a local Task ticket in .scratch/<feature>/issues/ carrying Kind: bug and Regression of: <feature>/<NN>. '
   + 'Validate that the originating Task exists and its execution is done, or accept an explicit 无 only together with a recorded discovery source; show near-duplicate tickets without blocking creation. '

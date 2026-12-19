@@ -137,10 +137,9 @@ You are the planning Session bound to one Workspace. Workers never run this skil
    missing, report exactly which credential and permission are missing and do
    not claim success.
 9. Report the written ticket path, any external issue link or wontfix record,
-   and the next step:
-   `/workspace-run` (or
-   `/workspace-implement-spec`) dispatches the fix Task through the existing
-   loop. The original done Task stays done. The human confirms the fix and
+   and the next step: ask the Portfolio Controller to delegate the fix Task
+   through the existing loop (a planning Session cannot authorize a run). The
+   original done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
    not dispatch a Worker, start a run, integrate, or close anything, and it
    never closes or changes the state of an external issue or a work item.

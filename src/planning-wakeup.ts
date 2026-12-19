@@ -542,7 +542,7 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
         result.skipped.push({ workspace: root, reason: 'no-planning-session' })
         continue
       }
-      // Re-read the record's Session every time: a rebind to another main
+      // Re-read the record's Session every time: a rebind to another planning
       // Session must wake that Session, never the one remembered earlier.
       await reconcile(root, record.planningSessionId, result)
     }

@@ -501,8 +501,8 @@ function canonical(value: unknown): string {
 }
 
 /**
- * Whether a plan presented by an orchestrator is exactly the plan the main
- * Session delegated. Only an unchanged copy (or no plan at all) is allowed.
+ * Whether a plan presented by an orchestrator is exactly the plan the
+ * Portfolio Controller delegated. Only an unchanged copy (or no plan at all) is allowed.
  */
 export function sameTaskPlan(
   delegated: readonly WorkspaceRunTaskPlan[],
@@ -605,7 +605,7 @@ export function orchestratorToolDenial(
       return {
         reason: `Run orchestrator Sessions cannot call superagent_review action ${JSON.stringify(action)}. `
           + 'An orchestrator may use only "status", "record" (findings text, without findingTasks) and "auxiliary" '
-          + 'for this feature\'s overall review. close_issues changes external issue state and stays with the main '
+          + 'for this feature\'s overall review. close_issues changes external issue state and stays with the planning '
           + 'Session after explicit human authorization.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN' },
       }

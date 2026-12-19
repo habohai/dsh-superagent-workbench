@@ -31,7 +31,7 @@
 - 人对人的问题一次一个：feature 选择、feature 命名和每道 grill 问题都通过 DSH 原生 `ask_user_question` 卡片提问，一次调用只带一个问题；卡片带清晰 header，推荐答案放第一项并标 `(Recommended)`/`（推荐）`，有意义的备选附 tradeoff 说明。卡片返回的 `selected`/自定义回答才是人的回答，跳过（`selected` 为空且无 `custom`）或 pending 不算确认。全局 `grilling` 的纯文字 Q1/Q2 格式与此冲突时，以本 skill 的卡片规则为准；`ask_user_question` 不可用时回退原有的文字提问协议。subagent 只并发互不依赖的问题，回答只是事实或意见，写入 Context 只能是 `agent-inferred` + `pending`，人的回答才是 `human-confirmed`。
 - 未决题生命周期：跳过或 timed pending 当下就把问题与未决原因（skipped，或尚未回答的 timed pending）写进 `spec.md` 的 `## 未决问题`，只写问题与原因，不写选项、推荐或问答过程，也不写成已确认的 Context record。不立刻重问，继续其余互不依赖的 frontier（依赖它的分支继续等待）；收尾前把仍未决的题各再问一次，仍无答案则保留；下次显式 `/workspace-grill-with-docs` 先复问这些题，回答后把决定写入「决策 / 非目标」并移除该项。默认 blocking 模式不产生 pending，只有 timed preset 会；pending 不是答案、原卡仍可回答，迟到回答按答案结算，到收尾仍未回答按未决处理。还有未决题时不宣称达成共识。
 - 每轮人确认后立即把决定追加到 `spec.md` 的「决策 / 非目标」，并把当轮确认的冲突追加到「对既有文档的影响」（冲突对象、判断与修改建议）；结束时通过 `superagent_context` 记录影响执行的 `human-confirmed` 决定并提示下一步；不自动改 `docs/prd.md` / `docs/design.md`，GLOSSARY/ADR 按 domain-modeling 即时更新。
-- 不保存问答过程、不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件；结束时提示下一步：用 `/workspace-to-spec` 整理 spec，再用 `/workspace-to-tickets` 拆票，然后 `/workspace-implement-spec`。
+- 不保存问答过程、不建 `grill.md`；与初始化范围 2 相互独立，不改初始化、`/workspace-run` 或旧插件；结束时提示下一步：用 `/workspace-to-spec` 整理 spec，再用 `/workspace-to-tickets` 拆票，然后把开工交给总控（run 授权只来自总控，规划会话不能触发 run）。
 
 ### 本地工作流（`workspace-to-spec` / `workspace-to-tickets` / `workspace-implement-spec`）
 
@@ -40,14 +40,14 @@
 - `workspace-to-tickets`：读 spec 与现有 tickets；spec 缺失即停止并提示先 `workspace-to-spec`。拆票前先展示方案——每张票的标题、`Blocked by`、交付范围、切片粒度——经人明确确认或调整后才写本地文件，不直接落盘；切成可端到端验证的垂直小切片，按依赖上游编号并保留 `Blocked by`。一票一文件写 `.scratch/<feature>/issues/NN-*.md`，用插件 Task 票格式（What to build / Docs domain / Blocked by / Status / 可勾选验收），票头必须带 `**Docs domain:** <domain>[, <domain>...]`，取值限 `runs` / `tasks` / `portfolio` / `verify` / `repos` / `client` 这六个域，跨域票逗号分隔列出全部域，缺该字段应报错而不是猜；不创建/关闭父 issue、不建 Task worktree、不派 Worker、不启动 run；写完后提示 `workspace-implement-spec`。
 - 验证验收模板（两层验证）：票面验收只要求「与本次改动相关的测试 + build/typecheck」，不写全量 `pnpm check`（全量由集成后 Host 按 `verify` Config 运行）。`workspace-to-tickets` 写完票前自检，仍是旧模板的「pnpm check 通过」就改写成两层形式；已存在的票不改验收文本。`workspace-run` 在 delegate 的 plan acceptance 里把旧票面的全量验收项改写成两层表述，`testEnvironment` 只写相关测试的环境/命令（不写 `mise exec -- pnpm check`）。`workspace-to-spec` 的 Testing Decisions 同样写两层，不只写 `pnpm check` 通过。
 - `workspace-to-tickets` 本身只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不读写外部 issue tracker、不需要 Gitee 凭据；本地 `.scratch` 是唯一 tracker。
-- `workspace-implement-spec` 是 `workspace-run` 的薄别名：不是第二套 orchestrator、run store、Worker 调度或 review 路径，而是读取同目录的 `workspace-run.md` 并走同一套 `superagent_run` 循环、状态、租约、集成与 review。Host 在 `workspace-run-operations` 的显式调用判断里同时接受 `workspace-run` 与 `workspace-implement-spec`（skill-invocation 事件，或用户消息首行 `/workspace-implement-spec` 命令形式），仍是一次消费一次；`/workspace-run` 保持可用。
+- `workspace-implement-spec` 是 `workspace-run` 的薄别名：不是第二套 orchestrator、run store、Worker 调度或 review 路径，而是读取同目录的 `workspace-run.md` 并描述同一套 `superagent_run` 循环、状态、租约、集成与 review。run 授权只来自总控：总控凭 run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工；规划会话调用 `superagent_run` 会被拒为 `controller-authorization-required`。
 - spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 与 `workspace-implement-spec` 先列出每条未决项及其影响范围，由人明确确认后才继续（也可拒绝或先回 `workspace-grill-with-docs`）；这不是硬闸门，不宣称达成共识，也不在本 feature 里结算或移除未决项。
 
 ### Bug 反馈（`workspace-report-bug`）
 
 - 仅人类可调用（`userInvocable: true`、`modelInvocable: false`），并加入 Worker 的插件 skill 禁用列表；provider 保持 `dsh-superagent-workbench`，描述随 `localizeHostText` 走中英文。模型和 Worker 都不能自建 bug 票。
 - 一次只处理一个 feature，票写入 `.scratch/<feature>/issues/NN-*.md`；票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。`Regression of` 指向的 Task 必须存在且 `execution` 为 `done`，否则 Host 拒绝并说明原因；追溯不到时允许显式「无」，但必须同时记录发现来源（谁、何时、何处）。
-- 票内记录现象、复现步骤、期望与实际、原 Task；新票固定 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。原 `done` Task 状态不变，不重开、不改写。
+- 票内记录现象、复现步骤、期望与实际、原 Task；新票固定 `Status: ready-for-agent`、`Blocked by` 为空，直接进入可派发前沿。原 `done` Task 状态不变，不重开、不改写。
 - 建票前用 `superagent_task` 的 `bug_matches` 列相近票：同 feature 且 `Regression of` 相同的票优先，其次按标题/现象文本相似度；只提示，由人决定新建还是追加，不阻断建票。
 - skill 资产内置插件自己的精简诊断协议：复现（最小化步骤）→ 定位层级（配置/契约/实现/环境）→ 根因假设 → 最小验证 → 定修复范围。诊断不是硬闸门，不依赖也不引用外部诊断 skill；结论写进票，供后续 fix Task 共用。
 - fix Task 的 Task Packet 对 `Kind: bug` 票自动附带同一份诊断协议（含协议引用与五步）与显式回归验证要求：done Report 的 `verification` 必须同时有 `reproduction:`（复现步骤与修复前结果）和 `post-fix:`（同一复现步骤修复后的结果）两条。集成在合并前校验，缺任一条即拒绝并逐条说明缺什么，保留 task worktree/task branch 与票面现场；`set_execution done` 同样拒绝。普通 Task 的 Packet 与执行状态机不变。

@@ -166,7 +166,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   assert.equal(errorCode(changedStart), 'invalid-plan')
   assert.match(changedStart.text, /cannot change|delegated|acceptance/i)
 
-  // The orchestrator still has read-only + scheduling authority.
+  // The orchestrator still has read-only tools plus dispatch and review authority.
   const status = await callTool(ctx, orchestratorAgent, RUN_TOOL, { action: 'status', feature: 'demo' })
   assert.equal(status.isError, false, status.text)
   const listed = await callTool(ctx, orchestratorAgent, TASK_TOOL, { action: 'list', feature: 'demo' })
@@ -326,7 +326,7 @@ test('a restored orchestrator Session keeps its whitelist from the durable grant
       assert.equal(context.isError, true)
       assert.equal(errorCode(context), 'ORCHESTRATOR_TOOL_NOT_ALLOWED')
 
-      // The restored role still has its scheduling authority: status is allowed
+      // The restored role still has its dispatch and review authority: status is allowed
       // and resolves the Workspace root through the durable grant.
       const status = await callTool(secondCtx, resumed.agent, RUN_TOOL, { action: 'status', feature: 'demo' })
       assert.equal(status.isError, false, status.text)

@@ -826,7 +826,7 @@ export function createOrchestratorOperations(
         ctx.logger.warn('superagent: revoking grant after orchestrator launch failure failed: %o', revokeError)
       }
       const message = `The run orchestrator could not be launched: ${errorText(error)}. `
-        + `Run grant ${issued.grantId} was revoked; re-authorize the run with a new /workspace-run invocation.`
+        + `Run grant ${issued.grantId} was revoked; ask the Portfolio Controller to delegate the run again.`
       try {
         await recordOrchestratorFailure({
           workspace: root,
@@ -846,8 +846,8 @@ export function createOrchestratorOperations(
       })
     }
 
-    // Observe the orchestrator's terminal outcome without making the main
-    // Session wait for it. A model error, or an orchestrator that finishes
+    // Observe the orchestrator's terminal outcome without making the
+    // Portfolio Controller wait for it. A model error, or an orchestrator that finishes
     // without starting its granted run, becomes a derived need-you row.
     void activation.result.then(async (result) => {
       // The scope may be gone (the disposing Session released it before this

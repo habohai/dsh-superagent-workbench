@@ -65,7 +65,7 @@ const NORMAL_NO_ANSWER_CODES: ReadonlySet<string> = new Set([
 /** Input shared by status/claim callers. */
 export interface InitTargetInput {
   agent: Agent
-  /** Workspace root; omitted resolves the bound main Workspace of the acting Session. */
+  /** Workspace root; omitted resolves the bound Workspace of the acting Session. */
   path?: string
   signal?: AbortSignal
 }
@@ -599,7 +599,7 @@ export function createInitOperations(
       if (root === undefined) {
         throw new WorkspaceOperationError(
           'not-main-session',
-          'No bound main Workspace is associated with the current Session.',
+          'No bound Workspace is associated with the current Session.',
         )
       }
       const now = new Date().toISOString()

@@ -9,7 +9,7 @@
 ## 核心概念
 
 - **Workspace**：需求目录，保存仓库 Worktree、文档、票和上下文记录。
-- **规划会话**：绑定 Workspace 的规划会话，负责初始化、任务拆分、资源分配、Task 验收和集成，不直接写实现；该 feature 的整体 review 由编排者做。
+- **规划会话**：绑定 Workspace 的规划会话，负责初始化、任务拆分、验收标准与 Context 权威，并可读状态、报 bug、评审；它不产生 run 授权、不派 Worker、不做集成。run 授权只来自总控，执行归编排者。
 - **总控**：不绑定 Workspace、长期常驻的唯一会话，只做跨 Workspace 调度（读 need_you / run 状态，按人授权的持久 run 权限范围或批次为 `(workspace, feature)` 派编排者，两者取并集；run 权限生效时在范围内自动调度 ready feature）；不建票、不改验收、不写 Context 权威。
 - **Worker**：临时 subagent，只拿 Task Packet 和分配的上下文，返回结构化 Report。
 - **收尾**：所有 Task 完成后只做一次整体 code review（由该 feature 的编排者或规划会话做）。Host 对它做硬检查：没有当前 `pass` 的整体 review 时 run 不算完成，Host 主动催编排者做；review 判 `findings` 时 run 进 `needs-decision` 并出现在 `need_you`；因票失败 / 阻塞中途停下时不做 review。最终 PR 和合并由人决定。
@@ -71,7 +71,7 @@
 
 - `workspace-to-spec`：读取当前对话、工作区文档、已有 grill 结论和既有 spec/tickets，把缺失的 spec 章节补齐（Problem Statement / Solution / User Stories / Implementation Decisions / Testing Decisions / Out of Scope / Further Notes）；不重新访谈、不追加需求问题。保留已有「决策 / 非目标」「对既有文档的影响」「未决问题」，不覆盖已确认决定；无法从现有材料得出的写 `待补`/未决，不编造，不自动修改 PRD/design，不写问答过程或 `grill.md`；结束时给出 spec 路径和下一步 `workspace-to-tickets`。
 - `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）；票面验收只要求与本次改动相关的测试 + build/typecheck，旧模板的 `pnpm check` 全量验收须改写成两层形式（全量属于集成后 Host 闸门）。该命令本身只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
-- `workspace-implement-spec`：现有 `workspace-run` 的薄别名，不是第二套编排/状态。Host 把人类显式调用 `workspace-implement-spec`（skill invocation 或用户消息首行命令）和 `/workspace-run` 都认作同一套一次消费的 run 授权；两者共享 `superagent_run`、状态、租约、集成与 review，`/workspace-run` 仍然可用。
+- `workspace-implement-spec`：现有 `workspace-run` 的薄别名，不是第二套编排/状态；两者共享同一 `superagent_run` 循环、状态、租约、集成与 review。run 授权只来自总控（run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工）；规划会话调用 `superagent_run` 会被拒为 `controller-authorization-required`。
 - 未决问题：spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 和 `workspace-implement-spec` 先列出未决项及其影响范围，由人明确确认后才继续（可拒绝或先回去 `workspace-grill-with-docs`），不是硬闸门，也不宣称达成共识。
 
 ### Bug 反馈（`workspace-report-bug` skill）
@@ -79,7 +79,7 @@
 已完成 Task 之后发现 bug 时，由人显式输入 `/workspace-report-bug` 建一张本地 fix Task 票；模型和 Worker 都不能自建。新票进入 `.scratch/<feature>/issues/`，并让该 feature 的整体 review 按现有机制重新打开。默认只建本地票；只有人再明确要求推送时，才会把一个 bug 票推到外部 issue。
 
 - 票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。原 Task 必须存在且 `execution` 为 `done`，否则拒绝并说明原因；追溯不到时可显式写「无」，但必须同时记录发现来源（谁、何时、何处）。
-- 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入 `/workspace-run` 的可派发前沿。
+- 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入可派发前沿。
 - 建票前先列相近票：同 feature 且 `Regression of` 指向同一原 Task 的票优先，其次按标题与现象文本相似度；只提示由人决定新建或追加，不阻断建票。
 - 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
 - fix Task 的 Task Packet 自动带同一份诊断协议与回归验证要求；其 done Report 必须含 `reproduction:`（复现证据）和 `post-fix:`（修复后结果）两条 verification，否则不能进入 `done`：集成会拒绝并说明缺哪一条，同时保留 task worktree、task branch 与票面现场。普通 Task 的 Packet 与完成路径不变。
@@ -114,7 +114,7 @@
 ### 集成与清理
 
 - **Workspace 串行集成队列**：建 task worktree、集成 merge、集成后验证（含验证重跑与 closeout）都先提交到每 Workspace 一条的持久队列（`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`）；Host 后台消费者每 Workspace 一个、一次只消化一个请求，不创建也不占用模型 Session。请求记录 `id`、`workspace`、`feature`、`task`、`submitter`、`status`（`queued` / `running` / `done` / `blocked` / `failed`）、`attempts`、`result`，写入沿用串行读改写 + 临时文件 + rename。它是队列而不是锁：同一 `(kind, feature, task, repos, closeout)` 的重复提交加入现有请求（已完成的 `integrate` 结果直接复用，不会二次 merge）；一个请求失败/冲突记录可读原因并继续处理后面的请求；重启时把上次遗留的 `running` 请求重新排队。
-- **提交后不等、挂起与唤醒**：run loop 把 worktree / merge / verify 请求入队后立即继续调度其它就绪 Task；没有 in-flight Worker 且只剩队列请求时，run 记录 `status: waiting-integration`（持久化在 `runs.json`）并返回，grant 仍为 `started`、不当作终态。队列请求到达终态后 Host 给提交它的编排者 Session 发消息，编排者再调 `superagent_run action start`（**同一 grant**）继续；重复唤醒 / 重复 start 幂等，不重复 merge 也不重复派 Worker，grant 只在 run 真正 `completed` / `stopped` 时作废。规划会话不再有直连 `start` 路径；所有 start 都来自绑定 grant 的编排者。
+- **提交后不等、挂起与唤醒**：run loop 把 worktree / merge / verify 请求入队后立即继续派发其它就绪 Task；没有 in-flight Worker 且只剩队列请求时，run 记录 `status: waiting-integration`（持久化在 `runs.json`）并返回，grant 仍为 `started`、不当作终态。队列请求到达终态后 Host 给提交它的编排者 Session 发消息，编排者再调 `superagent_run action start`（**同一 grant**）继续；重复唤醒 / 重复 start 幂等，不重复 merge 也不重复派 Worker，grant 只在 run 真正 `completed` / `stopped` 时作废。规划会话不再有直连 `start` 路径；所有 start 都来自绑定 grant 的编排者。
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
 - 合并前硬闸门（只读 Task 全部跳过）：
@@ -127,15 +127,15 @@
 - 验证结果（命令、耗时、通过/失败与摘要）追加到票的 `## Executions`（`reference: verification:<task>`），失败原因写明是哪个仓库、哪条命令。
 - `verify.timing: closeout` 时不逐票跑，而是在全部集成完成后、整体 review 之前按仓库各跑一次；失败归因到该仓库最后集成的票并使其 `blocked`。
 - `verify` 没给某仓库配置（或整个 `verify.repos` 为空）时该仓库不跑验证、行为与以前一致；票面写 `**Verify:** skip — <理由>` 才跳过该票的集成后验证（缺理由不跳过，仍照跑）。只读 Task 不合并需求 worktree，不跑集成后验证。
-- 验证失败 blocked 后，下一次显式 `/workspace-run`（新授权）只重跑验证、不重派 Worker；通过则票 `done` 并清理任务 worktree/分支。验证运行不得改动 git 现场，脏了报告失败、不算通过。
+- 验证失败 blocked 后，下一张由总控签发的 run grant（新授权）只重跑验证、不重派 Worker；通过则票 `done` 并清理任务 worktree/分支。验证运行不得改动 git 现场，脏了报告失败、不算通过。
 - 集成成功后清理干净的任务工作树/分支；脏现场或 `blocked`/`needs-decision`/`failed` 一律保留。
 - 合并前闸门失败保留任务 worktree、任务分支和现场，票停在 `review`。
 - 主干边界：`superagent_git` 可 push 已分配分支（仓库表记录的需求分支，或本 Workspace 内 worktree 检出的任务分支）、创建 PR（目标可为任意分支，包括 `main` / `master`）、把中间分支合进自己的 feat 分支（仓库表记录的分支）。任何会让主干前进的动作——merge / rebase / cherry-pick 到主干，或直接 push 到主干——都以 `trunk-advance-forbidden` 拒绝并给出清晰错误；主干按仓库 remote HEAD 记录判定，`main` / `master` 永远是主干；在主干上打 tag 不算推进内容。主干合并与最终 PR 审核始终由人决定。
 
 ### `/workspace-run` 编排
 
-- `workspace-run`（及其薄别名 `workspace-implement-spec`）仅人类可调用；必须显式 `/workspace-run` 或 `/workspace-implement-spec` 才能启动，一次只处理一个 feature。
-- Host 确定性调度：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发排队（不报错），run 记录 `waitReason` 并在结果 `warnings` 给出可读等待原因；每个 Task 同时最多一个 Worker。
+- `workspace-run`（及其薄别名 `workspace-implement-spec`）是仅人类可调用的 skill，但 run 授权只来自总控：总控凭 run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工；规划会话调用 `superagent_run` 会被拒为 `controller-authorization-required`。一次只处理一个 feature。
+- Host 确定性循环：按票号找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发排队（不报错），run 记录 `waitReason` 并在结果 `warnings` 给出可读等待原因；每个 Task 同时最多一个 Worker。
 - 非 `done` Report 后最多自动重派一次，且只做**预授权有界修复**（补已确认 Context fact 引用或重新确保既有 Task worktree），不能扩大 scope/验收/权限/仓库/写边界；无可用修复即停止。
 - 停止条件保留现场：`blocked`/`needs-decision`/`failed`、无就绪但仍有未完成、需要新授权；集成后验证失败以 `stopReason: verification-failed` 停止（票 blocked，合并结果保留）。
 - 人可随时停：`superagent_run` action `stop`（`mode: "soft" | "hard"`，省略即默认柔和）或面板的停止区（两种模式显式可选，默认柔和）。循环在每轮和每次等待前检查停止信号，停止派发并在结束时释放租约。柔和停不再派发新 Task、在跑 Worker 做完；硬停通过祖先权限取消在跑 Worker 的 activation，在跑票落 `blocked`、worktree / 任务分支提交 / 现场保留、不写 `failed`。只有 run 拥有者或其创建祖先链上的会话可以 stop，越权返回 `stop-not-authorized`；stop 不自动续跑。run 因其他原因停下时，仍处 `review` 的票会转 `blocked` 并进入 `need_you`。
@@ -220,7 +220,7 @@
 
 ## Host 配置要求
 
-`/workspace-run` 的编排者是规划会话派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
+run 的编排者是总控派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
 
 ```yaml
 - id: subagent

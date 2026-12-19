@@ -1317,8 +1317,8 @@ export function createTaskIntegrationOperations(
 
   /**
    * The Host background consumer has no model Session. It resolves its
-   * Workspace through a dedicated internal scope (never a main or orchestrator
-   * Session) so the existing bound-main operations can run without a live
+   * Workspace through a dedicated internal scope (never a planning or orchestrator
+   * Session) so the existing bound operations can run without a live
    * Agent: the request itself records the canonical Workspace root.
    */
   function queuePrincipal(root: string): Agent {
