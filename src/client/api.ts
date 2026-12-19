@@ -11,6 +11,7 @@
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
+import type { FeatureFlag, FeatureStage, FeatureStateCounts } from '../feature-state.js'
 import type {
   InitClaimResult,
   InitRange,
@@ -67,11 +68,39 @@ export interface PortfolioAuthorityStatusResult {
   message: string
 }
 
+/**
+ * One feature option carrying the feature-state projection.
+ *
+ * The fields are read verbatim from the Host's `options.featureStates`; the
+ * Client never counts tickets, derives a stage or builds flags itself.
+ * `stage` / `flags` keep their projection types here, while the reader also
+ * passes through an unknown value instead of failing the whole response.
+ */
+export interface PortfolioAuthorityFeatureOption {
+  /** Feature directory name under `.scratch/`. */
+  name: string
+  /** Whether `.scratch/<name>/spec.md` exists, from the projection. */
+  hasSpec: boolean
+  /** Derived feature stage, the same value `superagent_status` returns. */
+  stage: FeatureStage
+  /** Independent flags of the projection. */
+  flags: FeatureFlag[]
+  /** Ticket counts of the projection. */
+  counts: FeatureStateCounts
+  /** Readable reason when the projection could not be computed. */
+  degraded?: string
+}
+
 /** One Workspace and its known feature directories. */
 export interface PortfolioAuthorityWorkspaceOption {
   root: string
   title: string
   features: string[]
+  /**
+   * The additive feature-state projection, index-aligned with `features`.
+   * Absent only in an older Host response; the panel then shows names only.
+   */
+  featureStates?: PortfolioAuthorityFeatureOption[]
 }
 
 /** Read-only result of the scope-option query. */
@@ -485,6 +514,31 @@ function isPortfolioAuthorityScope(value: unknown): value is PortfolioAuthorityS
     && value.items.every(isPortfolioAuthorityItem)
 }
 
+function isNonNegativeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAuthorityFeatureOption {
+  if (!isJsonRecord(value)
+    || typeof value.name !== 'string' || value.name === ''
+    || typeof value.hasSpec !== 'boolean'
+    || typeof value.stage !== 'string' || value.stage === ''
+    || !Array.isArray(value.flags)
+    || !value.flags.every(flag => typeof flag === 'string' && flag !== '')
+    || !isJsonRecord(value.counts)
+    || (value.degraded !== undefined && typeof value.degraded !== 'string')) {
+    return false
+  }
+  return isNonNegativeCount(value.counts.total)
+    && isNonNegativeCount(value.counts.done)
+    && isNonNegativeCount(value.counts.blocked)
+    && isNonNegativeCount(value.counts.ready)
+}
+
+function isPortfolioAuthorityFeatureStateList(value: unknown): value is PortfolioAuthorityFeatureOption[] {
+  return Array.isArray(value) && value.every(isPortfolioAuthorityFeatureOption)
+}
+
 function isPortfolioAuthorityRecord(value: unknown): value is PortfolioAuthorityRecord {
   return isJsonRecord(value)
     && typeof value.id === 'string' && value.id !== ''
@@ -519,8 +573,12 @@ export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthority
 
 /**
  * Read the scope-option shape from one command result.
+ *
+ * `featureStates` is additive: an older Host response without it is still a
+ * valid options result, so the panel keeps showing the plain feature names.
+ * When present, each entry must carry the whole projection shape.
  * @param value - parsed command result.
- * @returns Workspaces and their feature directories.
+ * @returns Workspaces and their feature directories with the optional projection.
  */
 export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
   if (isJsonRecord(value) && Array.isArray(value.workspaces)
@@ -528,7 +586,9 @@ export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorit
       && typeof workspace.root === 'string' && workspace.root !== ''
       && typeof workspace.title === 'string'
       && Array.isArray(workspace.features)
-      && workspace.features.every(feature => typeof feature === 'string' && feature !== ''))) {
+      && workspace.features.every(feature => typeof feature === 'string' && feature !== '')
+      && (workspace.featureStates === undefined
+        || isPortfolioAuthorityFeatureStateList(workspace.featureStates)))) {
     return value as unknown as PortfolioAuthorityOptionsResult
   }
   throw new WorkspaceClientError(

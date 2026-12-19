@@ -478,6 +478,58 @@ test('option feature projections carry stage, flags and counts from feature-stat
   })
 })
 
+test('option counts use the ticket total and the done / blocked / ready predicates', async () => {
+  await withHome('authority-ops-options-counts', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'authority-options-counts-workspace-'))
+    try {
+      await mkdir(join(root, '.scratch', 'counts-feature', 'issues'), { recursive: true })
+      await writeFile(join(root, '.scratch', 'counts-feature', 'spec.md'), '# counts-feature\n', 'utf8')
+      const views = [
+        optionTask('counts-feature', '01', {
+          execution: 'done',
+          ready: false,
+          eligibility: 'not-pending',
+          stage: 'ended',
+        }),
+        optionTask('counts-feature', '02', {
+          execution: 'blocked',
+          ready: false,
+          eligibility: 'not-pending',
+          stage: 'person',
+        }),
+        optionTask('counts-feature', '03', { execution: 'pending', ready: true, stage: 'idle' }),
+        optionTask('counts-feature', '04', { execution: 'pending', ready: true, stage: 'idle' }),
+      ]
+      const tasks: Pick<TaskOperations, 'list' | 'listForProjection'> = {
+        async list(input) {
+          return { workspace: root, feature: input.feature, tasks: views }
+        },
+        async listForProjection(input) {
+          return { workspace: input.workspace, feature: input.feature, tasks: views }
+        },
+      }
+      const operations = createPortfolioRunAuthorityOperations(contextWith([]), {
+        workspace: workspaceOperations(root),
+        store: new PortfolioRunAuthorityStore(),
+        tasks,
+      })
+      const options = await operations.options({ agent: AGENT })
+      const option = options.workspaces[0]
+      assert.equal(option?.featureStates?.length, option?.features.length)
+      assert.equal(option?.featureStates?.[0]?.name, option?.features[0])
+      assert.deepEqual(option?.featureStates, [{
+        name: 'counts-feature',
+        hasSpec: true,
+        stage: 'ready',
+        flags: ['blocked', 'awaiting-human'],
+        counts: { total: 4, done: 1, blocked: 1, ready: 2 },
+      }])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
 test('options projects a non-bound Workspace through the read-only cross-Workspace path', async () => {
   await withHome('authority-ops-options-cross-workspace', async () => {
     const base = await mkdtemp(join(tmpdir(), 'authority-options-cross-'))

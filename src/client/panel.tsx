@@ -25,6 +25,7 @@ import {
 } from './api.js'
 import type {
   NeedYouResult,
+  PortfolioAuthorityFeatureOption,
   PortfolioAuthorityItem,
   PortfolioAuthorityRequest,
   PortfolioAuthorityScope,
@@ -76,6 +77,15 @@ const quietButton = {
   border: '1px solid var(--dsw-alias-border-l2)',
   borderRadius: 4,
 }
+const featureStateBadge = {
+  padding: '0 5px',
+  fontSize: 11,
+  lineHeight: '16px',
+  color: labelSecondary,
+  background: 'var(--dsw-alias-bg-layer-3)',
+  borderRadius: 8,
+  whiteSpace: 'nowrap' as const,
+}
 
 type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
 
@@ -89,6 +99,67 @@ function authorityPairKey(item: PortfolioAuthorityItem): string {
 function authorityPairFromKey(key: string): PortfolioAuthorityItem {
   const index = key.indexOf(AUTHORITY_PAIR_SEPARATOR)
   return { workspace: key.slice(0, index), feature: key.slice(index + 1) }
+}
+
+function authorityFeatureFlagLabel(flag: string, t: Translator): string {
+  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
+    return t(`activity.flag.${flag}`)
+  }
+  return flag
+}
+
+/**
+ * The projection for one feature row. `featureStates` is index-aligned with
+ * `features`; an older response without it leaves the row with the name only.
+ */
+function authorityFeatureStateAt(
+  workspace: PortfolioAuthorityWorkspaceOption,
+  feature: string,
+  index: number,
+): PortfolioAuthorityFeatureOption | undefined {
+  const state = workspace.featureStates?.[index]
+  return state !== undefined && state.name === feature ? state : undefined
+}
+
+/**
+ * Render the stage, flags and counts verbatim from the feature-state
+ * projection. Nothing is counted or derived again here.
+ */
+function authorityFeatureStateBadges(
+  state: PortfolioAuthorityFeatureOption,
+  t: Translator,
+): ReactNode {
+  return (
+    <>
+      <span
+        data-authority-feature-stage={state.stage}
+        title={state.degraded}
+        style={featureStateBadge}
+      >
+        {state.stage}
+      </span>
+      {state.flags.map(flag => (
+        <span key={flag} data-authority-feature-flag={flag} style={featureStateBadge}>
+          {authorityFeatureFlagLabel(flag, t)}
+        </span>
+      ))}
+      <span data-authority-feature-counts style={featureStateBadge}>
+        {t('activity.counts', {
+          done: state.counts.done,
+          total: state.counts.total,
+          blocked: state.counts.blocked,
+          ready: state.counts.ready,
+        })}
+      </span>
+      {state.degraded === undefined
+        ? null
+        : (
+          <span data-authority-feature-degraded style={{ fontSize: 11, color: labelSecondary }}>
+            {state.degraded}
+          </span>
+        )}
+    </>
+  )
 }
 
 function errorOf(error: unknown): PanelError {
@@ -589,12 +660,14 @@ export function WorkspacePanel({
                                     {t('authority.noFeatures')}
                                   </div>
                                 )
-                                : workspace.features.map(feature => {
+                                : workspace.features.map((feature, index) => {
                                   const key = authorityPairKey({ workspace: workspace.root, feature })
+                                  const state = authorityFeatureStateAt(workspace, feature, index)
                                   return (
                                     <label
                                       key={key}
-                                      style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}
+                                      data-authority-feature-row={feature}
+                                      style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}
                                     >
                                       <input
                                         type="checkbox"
@@ -608,6 +681,7 @@ export function WorkspacePanel({
                                         onChange={() => toggleAuthorityPair(key)}
                                       />
                                       <span>{feature}</span>
+                                      {state === undefined ? null : authorityFeatureStateBadges(state, t)}
                                     </label>
                                   )
                                 })}
