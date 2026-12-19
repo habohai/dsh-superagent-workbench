@@ -66,7 +66,7 @@ test('an orchestrator model error becomes a need-you row asking to re-authorize 
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
@@ -109,7 +109,7 @@ const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
 
   // Because the unused grant was revoked, the human can re-authorize with a
   // fresh explicit invocation and the planning Session can delegate again.
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const again = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
     workspace,
@@ -144,7 +144,7 @@ test('a failed orchestrator Workspace check refuses the start and never begins t
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
@@ -196,7 +196,7 @@ test('a successful run start and a successful run completion clear the feature o
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-failure-clear', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const recordStaleFailure = async (message) => {
     await orchestratorModule.recordOrchestratorFailure({

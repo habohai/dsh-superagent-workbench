@@ -54,7 +54,6 @@ import type {
 } from './contracts.js'
 import {
   errorText,
-  latestInvocationSeq,
   resolveFeature,
   resolvePlanEntries,
   signalOption,
@@ -188,74 +187,15 @@ export function createOrchestratorOperations(
       input.signal?.throwIfAborted()
       const agent = input.agent
       await requireControllerAuthorization(agent, 'issue')
-      const root = await boundRoot(agent, input.signal)
-      const sessionId = String(agent.id)
-      const invocationSeq = await latestInvocationSeq(ctx, agent)
-      if (invocationSeq === undefined) {
-        throw new WorkspaceRunError(
-          'explicit-invocation-required',
-          'A run grant is issued only after the human explicitly invokes /workspace-run or /workspace-implement-spec in this Session. '
-            + 'The model cannot issue a grant on its own; ask the human to invoke /workspace-run or /workspace-implement-spec.',
-        )
-      }
-      const feature = await resolveFeature(root, input.feature)
-      const orchestrator = typeof input.orchestrator === 'string' && input.orchestrator.trim() !== ''
-        ? input.orchestrator.trim()
-        : undefined
-      const now = Date.now()
-      const outcome = await grants.run(async (grantState) => {
-        const runState = await store.read()
-        const consumed = runState.sessions[sessionId]?.consumedInvocationSeq ?? 0
-        if (invocationSeq <= consumed) {
-          return {
-            ok: false as const,
-            code: 'explicit-invocation-required' as const,
-            message: 'This explicit run invocation was already consumed by an issued grant. '
-              + 'A new run grant requires a new explicit human invocation of /workspace-run or /workspace-implement-spec.',
-            details: { invocationSeq, consumedInvocationSeq: consumed },
-          }
-        }
-        const issued = issueRunGrant(grantState, {
-          workspace: root,
-          feature,
-          authorizedBy: sessionId,
-          ...(orchestrator === undefined ? {} : { orchestrator }),
-          invocationSeq,
-          now,
-        })
-        if (!issued.ok) return issued
-        await store.run(async (runStateToUpdate) => {
-          const current = runStateToUpdate.sessions[sessionId]?.consumedInvocationSeq ?? 0
-          if (invocationSeq <= current) {
-            throw new WorkspaceRunError(
-              'explicit-invocation-required',
-              'This explicit run invocation was consumed by another grant issuance. '
-                + 'A new run grant requires a new explicit human invocation of /workspace-run or /workspace-implement-spec.',
-              { invocationSeq, consumedInvocationSeq: current },
-            )
-          }
-          runStateToUpdate.sessions[sessionId] = { consumedInvocationSeq: invocationSeq }
-        })
-        return issued
-      })
-      if (!outcome.ok) {
-        throw new WorkspaceRunError(outcome.code, outcome.message, outcome.details)
-      }
-      const grant: RunGrantRecord = outcome.grant
-      return {
-        workspace: root,
-        feature,
-        grantId: grant.id,
-        authorizedBy: grant.authorizedBy,
-        ...(grant.orchestrator === undefined ? {} : { orchestrator: grant.orchestrator }),
-        issuedAt: grant.issuedAt,
-        expiresAt: grant.expiresAt,
-        status: grant.status,
-        message: `Issued run grant ${grant.id} for feature ${feature}, authorized by Portfolio Controller Session ${sessionId}`
-          + `${grant.orchestrator === undefined ? '' : ` for orchestrator Session ${grant.orchestrator}`}. `
-          + `It expires at ${grant.expiresAt} unless the run starts first and is revoked when the run reaches a terminal state. `
-          + 'Pass this grantId to a start action for this Workspace feature.',
-      }
+      // The old per-run commands are gone. A single item and a batch both go
+      // through /workspace-dispatch and the Host batch record, so there is no
+      // standalone grant issuance path left.
+      throw new WorkspaceRunError(
+        'explicit-invocation-required',
+        'Single and batch dispatch both go through /workspace-dispatch and the Host batch record: '
+          + 'call superagent_portfolio batch_authorize for the chosen items, then batch_open with their Task Packet plans. '
+          + 'superagent_run action issue no longer authorizes a run on its own.',
+      )
   }
 
   async function statusInternal(input: WorkspaceRunStatusInput): Promise<WorkspaceRunStatusResult> {
@@ -671,9 +611,9 @@ export function createOrchestratorOperations(
   /**
    * Issue the Portfolio Controller's own grant for one (workspace, feature).
    * The controller's authority is the durable controller identity, not a
-   * /workspace-run invocation in its Session log: the Host still records the
-   * exact Workspace root on the grant, and the orchestrator validates it
-   * through that root. There is no cwd resolution and no consumed invocation.
+   * Session log: the Host still records the exact Workspace root on the grant,
+   * and the orchestrator validates it through that root. There is no cwd
+   * resolution and no consumed invocation.
    */
   async function issueControllerGrant(
     agent: Agent,

@@ -10,7 +10,7 @@ This is the `workspace-grill-with-docs` skill. It is an optional requirement
 grill that runs before a spec: you challenge the requirement with the human and
 record the confirmed decisions. The human starts it by explicitly invoking
 `/workspace-grill-with-docs`; the model never starts it on its own. It is not a
-gate, so it never blocks `/workspace-implement-spec`.
+gate, so it never blocks `/workspace-dispatch`.
 
 You are the planning Session bound to one Workspace. Workers never run this skill.
 
@@ -166,9 +166,10 @@ another question tool or question UI.
      Do not write a Context record for an unresolved item — a skipped or
      pending question stays out of Context until a human answer confirms it.
    - Report the spec path and the next step: synthesize the spec with
-     `/workspace-to-spec`, then split it with `/workspace-to-tickets`, then run
-     `/workspace-implement-spec`. This skill runs none of those flows nor
-     `/workspace-run`. If items remain in `## 未决问题`, report them and say
+     `/workspace-to-spec`, then split it with `/workspace-to-tickets`, then hand
+     the start to the Portfolio Controller with `/workspace-dispatch` in the
+     controller Session. This skill runs none of those flows. If items remain in
+     `## 未决问题`, report them and say
      shared understanding is not reached; the next explicit
      `/workspace-grill-with-docs` invocation re-asks them first.
 
@@ -218,7 +219,7 @@ naming, and each grilling question) in the original prose form instead:
 ## Boundary and token discipline
 
 - Scope: this flow does not run or change `/workspace-init` (including range 2)
-  or `/workspace-run`, and does not touch the old plugin. Writes are limited to
+  or `/workspace-dispatch`, and does not touch the old plugin. Writes are limited to
   what steps 6–8 name: the three grill sections of `.scratch/<feature>/spec.md`
   (「决策 / 非目标」, 「对既有文档的影响」, and 「未决问题」), GLOSSARY/ADR
   updates, and final Context records.

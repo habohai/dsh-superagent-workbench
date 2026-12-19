@@ -1,12 +1,12 @@
 /**
- * Durable per-run grants for `/workspace-run`.
+ * Durable per-run grants for the Host run loop.
  *
- * A grant is issued by the bound planning Session after one real human
- * `/workspace-run` (or `/workspace-implement-spec`) invocation and is presented
- * by the run that it authorizes. It is stored in its own plugin data file using
- * the same serialized read-modify-write + temporary-file + rename convention as
- * the run state. The grant never replaces the human invocation: issuance is the
- * only place that consumes an invocation, and run start validates the grant.
+ * A grant is issued by the Portfolio Controller after the human's
+ * `/workspace-dispatch` authorization (the batch items it authorizes) and is
+ * presented by the run that it authorizes. It is stored in its own plugin data
+ * file using the same serialized read-modify-write + temporary-file + rename
+ * convention as the run state. The grant never replaces the human command: run
+ * start validates the grant it was given.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -146,7 +146,7 @@ export function issueRunGrant(state: RunGrantState, input: IssueRunGrantInput): 
       'grant-duplicate',
       `Feature ${JSON.stringify(input.feature)} already has an active run grant ${existing.id} `
         + `(status ${existing.status}). Only one valid grant per feature is allowed; `
-        + 'finish or let it expire before issuing another after a new explicit /workspace-run invocation.',
+        + 'finish or let it expire before the Portfolio Controller authorizes it again.',
       {
         workspace: input.workspace,
         feature: input.feature,
@@ -207,10 +207,9 @@ export function validateRunGrantStart(
   if (grantId === '') {
     return failure(
       'grant-missing',
-      'Run start requires the id of a run grant issued by the planning Session after an explicit '
-        + '/workspace-run or /workspace-implement-spec invocation. If the human has just invoked it, '
-        + 'call superagent_run with action "issue" for this feature to obtain a grant, then call action '
-        + '"start" with its grantId. The model cannot start a run without a grant.',
+      'Run start requires the id of a run grant issued by the Portfolio Controller after a human '
+        + '/workspace-dispatch authorization. The model cannot start a run without a grant; '
+        + 'a single item and a batch both go through the Host batch record.',
       { workspace: input.workspace, feature: input.feature },
     )
   }
@@ -219,8 +218,7 @@ export function validateRunGrantStart(
     return failure(
       'grant-missing',
       `Run grant ${JSON.stringify(grantId)} does not exist. `
-        + 'A run starts only with a grant issued after a real explicit /workspace-run or /workspace-implement-spec invocation; '
-        + 'use action "issue" to obtain one.',
+        + 'A run starts only with a grant issued by the Portfolio Controller from a human /workspace-dispatch authorization.',
       { grantId, workspace: input.workspace, feature: input.feature },
     )
   }
@@ -230,7 +228,7 @@ export function validateRunGrantStart(
     return failure(
       'grant-expired',
       `Run grant ${grant.id} expired at ${grant.expiresAt} before the run started. `
-        + 'A new grant requires a new explicit /workspace-run or /workspace-implement-spec invocation.',
+        + 'A new grant requires a new human /workspace-dispatch authorization in the Portfolio Controller Session.',
       { grantId: grant.id, workspace: input.workspace, feature: input.feature, expiresAt: grant.expiresAt },
     )
   }
@@ -238,7 +236,7 @@ export function validateRunGrantStart(
     return failure(
       'grant-revoked',
       `Run grant ${grant.id} was revoked when its run reached a terminal state. `
-        + 'A new grant requires a new explicit /workspace-run or /workspace-implement-spec invocation.',
+        + 'A new grant requires a new human /workspace-dispatch authorization in the Portfolio Controller Session.',
       { grantId: grant.id, workspace: input.workspace, feature: input.feature, revokedAt: grant.revokedAt },
     )
   }
@@ -269,7 +267,7 @@ export function validateRunGrantStart(
       'grant-already-started',
       `Run grant ${grant.id} was already consumed by a started run; one grant authorizes exactly one run. `
         + 'A run suspended in waiting-integration or waiting-review resumes through a Host message and another start with this same grant; '
-        + 'otherwise a new explicit /workspace-run invocation and a new grant are required.',
+        + 'otherwise a new human /workspace-dispatch authorization and a new grant are required.',
       { grantId: grant.id, workspace: input.workspace, feature: input.feature, startedAt: grant.startedAt },
     )
   }

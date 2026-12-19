@@ -1,6 +1,6 @@
 /**
- * Run-domain registration: run orchestration, the overall review, run
- * recovery and the `/workspace-run` skills.
+ * Run-domain registration: run orchestration, the overall review and run
+ * recovery. The dispatch command skill lives in the portfolio domain.
  *
  * The run domain consumes the Workspace and task operations published on
  * `shared` and reads the shared run / grant / lease / review stores.
@@ -16,11 +16,6 @@ import type { WorkspaceRunOperations } from '../workspace-run-operations.js'
 import { registerWorkspaceRunTools } from '../workspace-run-tools.js'
 import { createRunRecoveryOperations } from '../run-recovery-operations.js'
 import { registerRunRecoveryTools } from '../run-recovery-tools.js'
-import {
-  registerWorkspaceImplementSpecSkill,
-  registerWorkspaceRunSkill,
-} from '../skills.js'
-
 export { WORKSPACE_RUN_TOOL_NAME } from '../workspace-run-tools.js'
 export { FINAL_REVIEW_TOOL_NAME } from '../final-review-tools.js'
 export {
@@ -162,12 +157,6 @@ export type {
   OrchestratorFailureState,
   OrchestratorScope,
 } from '../orchestrator.js'
-export {
-  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
-  WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES,
-  WORKSPACE_RUN_SKILL_NAME,
-} from '../skills.js'
-
 /** Operations the run domain publishes for the Portfolio Controller. */
 export interface RunsRegistration {
   readonly workspaceRunOperations: WorkspaceRunOperations
@@ -232,9 +221,6 @@ export function registerRuns(ctx: Context, shared: RegisterShared): void {
     heartbeatTimeoutMs: shared.config.run.heartbeatTimeoutMs,
   })
   registerRunRecoveryTools(ctx, runRecoveryOperations)
-
-  registerWorkspaceRunSkill(ctx)
-  registerWorkspaceImplementSpecSkill(ctx)
 
   shared.runs = { workspaceRunOperations }
 }

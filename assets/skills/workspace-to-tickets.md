@@ -99,9 +99,10 @@ You are the planning Session bound to one Workspace. Workers never run this skil
    `baseline..taskBranch` 内的 commit SHA；只写在 Artifacts 或 Verification
    叙述里不算」 so every Worker sees the requirement without a per-ticket
    patch-up.
-7. Report the written ticket paths and the next step:
-   `/workspace-implement-spec`. This skill does not create Task worktrees,
-   dispatch Workers, or start a run; it does not change the spec.
+7. Report the written ticket paths and the next step: the human opens the
+   Portfolio Controller Session and issues `/workspace-dispatch` there. This
+   skill does not create Task worktrees, dispatch Workers, or start a run; it
+   does not change the spec.
 
 Boundary: local `.scratch/<feature>/issues/NN-*.md` is the only ticket store.
 Never call Gitee APIs, never create Gitee work items or PRs, and never read or

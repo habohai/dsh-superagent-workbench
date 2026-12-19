@@ -1,5 +1,5 @@
 /**
- * Host-restart / plugin-reload recovery for interrupted `/workspace-run` Tasks.
+ * Host-restart / plugin-reload recovery for interrupted Host run loop Tasks.
  *
  * Recovery scans the bound Workspace feature for Tasks whose persisted
  * execution is `running` with a Worker Session reference. For each Task it
@@ -422,7 +422,7 @@ export function createRunRecoveryOperations(
     }
     if (nextState === 'review') {
       followUp.push(
-        `Task ${task.id} is in review with a recovered valid done Report; the planning Session/human must review and integrate it explicitly (a new /workspace-run invocation). Recovery did not merge, mark the Task done, or clean up; the task worktrees and branch ${preservedBranch} at ${preservedTaskRoot} are preserved.`,
+        `Task ${task.id} is in review with a recovered valid done Report; the planning Session/human must review and integrate it explicitly (a new /workspace-dispatch authorization from the Portfolio Controller). Recovery did not merge, mark the Task done, or clean up; the task worktrees and branch ${preservedBranch} at ${preservedTaskRoot} are preserved.`,
       )
     } else {
       followUp.push(
@@ -479,7 +479,7 @@ export function createRunRecoveryOperations(
               + `and the holder is ${snapshot.holderActive ? 'live' : 'not live'}.`
           throw new RunRecoveryError(
             'workspace-busy',
-            `Cannot recover feature ${feature} while a live ${active === 'run' ? '/workspace-run loop' : 'Workspace activity'} is active for this feature. `
+            `Cannot recover feature ${feature} while a live ${active === 'run' ? 'run loop' : 'Workspace activity'} is active for this feature. `
               + 'Wait for it to finish; recovery will not reclassify a running Task with a live Worker or duplicate its Report.'
               + holder,
           )

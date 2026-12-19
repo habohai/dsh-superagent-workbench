@@ -257,6 +257,47 @@ const PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA = {
   },
 } as const
 
+const PORTFOLIO_DISPATCH_OPTION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    workspaceTitle: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    ready: { type: 'boolean', required: true },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_RESOLVED_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    shortId: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    workspaceTitle: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    ready: { type: 'boolean', required: true },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_AMBIGUOUS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    shortId: { type: 'string', required: true },
+    candidates: { type: 'array', required: true, items: PORTFOLIO_DISPATCH_OPTION_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_UNKNOWN_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    shortId: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+  },
+} as const
+
 const PORTFOLIO_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -264,6 +305,10 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     action: { type: 'string', required: true },
     message: { type: 'string', required: true },
     workspaces: { type: 'array', items: PORTFOLIO_WORKSPACE_SCHEMA },
+    options: { type: 'array', items: PORTFOLIO_DISPATCH_OPTION_SCHEMA },
+    resolved: { type: 'array', items: PORTFOLIO_DISPATCH_RESOLVED_SCHEMA },
+    ambiguous: { type: 'array', items: PORTFOLIO_DISPATCH_AMBIGUOUS_SCHEMA },
+    unresolved: { type: 'array', items: PORTFOLIO_DISPATCH_UNKNOWN_SCHEMA },
     tasks: { type: 'array', items: PORTFOLIO_NEED_YOU_ROW_SCHEMA },
     runs: { type: 'array', items: PORTFOLIO_RUN_ROW_SCHEMA },
     batches: { type: 'array', items: PORTFOLIO_BATCH_SCHEMA },
@@ -321,13 +366,14 @@ const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
 const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
       + 'The controller is not bound to any Workspace: every cross-Workspace call names the Workspace root explicitly and never resolves one from a working directory. '
       + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
+      + 'Action "dispatch_options" is the read-only choice read for the human /workspace-dispatch command: without shortIds it returns every known requirement as {workspace, workspaceTitle, feature, ready} for the multi-select ask_user_question card; with shortIds it resolves each {workspaceTitle}.{feature} short id (Workspace title, never a directory path) into a full Workspace root, returns every candidate with its full path for an ambiguous id (several same-named Workspaces) and reports unresolved ids. It writes no batch; an ambiguous or unresolved id never authorizes anything. '
       + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
       + 'Action "status" reads run status across Workspaces, optionally filtered by workspace root and feature (read-only). '
       + 'Action "authority_status" reads the durable human-granted run authority (active or revoked, its scope, who granted it and when; it never expires) plus the spec\'s still-undecided items; the controller can read it but never grant, widen or revoke it. '
-      + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-batch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
+      + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-dispatch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
       + 'Action "batch_status" reads all batches (or one by batchId), sweeps unstarted items past their deadline to expired, and folds terminal run results. '
       + 'Action "batch_open" opens pending items of one authorized batch by batchId with their Task Packet plans: each item gets its own run grant (authorizedBy = this Session) and Run Orchestrator, and an item outside the batch is refused. '
-      + 'Action "batch_revoke" is called after a human /workspace-batch revoke and revokes only still-pending items; started runs continue. '
+      + 'Action "batch_revoke" is called after a human /workspace-dispatch revoke and revokes only still-pending items; started runs continue. '
       + 'Action "batch_advance" is called after an orchestration report says a feature passed its overall review: it records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Open the next item with batch_open and its Task Packet plan; a repeated advance never opens an item twice. '
       + 'Action "delegate" schedules one (workspace, feature): the controller may start it when the active run authority covers it or an authorized batch names it (the union of both sources; a pair outside both is refused with a readable reason). The Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
       + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace planning Session and over-privileged calls are refused. '
@@ -335,7 +381,7 @@ const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persi
       + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary planning Sessions are refused.'
 
 /** Chinese text for the Portfolio Controller scheduling tool description. */
-export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-batch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-batch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的规划会话，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且有 ready 的票。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通规划会话都会被拒绝。"
+export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的规划会话，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且有 ready 的票。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通规划会话都会被拒绝。"
 
 /**
  * Register the Portfolio Controller scheduling tool.
@@ -356,6 +402,7 @@ export function registerPortfolioControllerTools(
         type: 'string',
         enum: [
           'workspaces',
+          'dispatch_options',
           'need_you',
           'status',
           'authority_status',
@@ -369,7 +416,12 @@ export function registerPortfolioControllerTools(
           'batch_advance',
         ],
         required: true,
-        description: localizeHostText(ctx, 'Read Workspaces, aggregate need_you, read run status, read the durable run authority, read the repair-request ledger, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.', "读取 Workspace、聚合 need_you、读 run 状态、读取持久 run 权限、读修复请求台账、把一个已授权的 (workspace, feature) 委派给 Run Orchestrator，或授权、开工、查看、推进并撤销一个 (workspace, feature) 批次。"),
+        description: localizeHostText(ctx, 'Read Workspaces, read the /workspace-dispatch options and resolve short ids, aggregate need_you, read run status, read the durable run authority, read the repair-request ledger, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.', "读取 Workspace、读取 /workspace-dispatch 选项并解析短标识、聚合 need_you、读 run 状态、读取持久 run 权限、读修复请求台账、把一个已授权的 (workspace, feature) 委派给 Run Orchestrator，或授权、开工、查看、推进并撤销一个 (workspace, feature) 批次。"),
+      },
+      shortIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: localizeHostText(ctx, 'Short ids for dispatch_options from a human /workspace-dispatch argument: each is {workspaceTitle}.{feature}, using the Workspace title (never a directory path). An ambiguous id returns every candidate with its full Workspace root for the human to choose before authorizing.', 'dispatch_options 的短标识，来自人类 /workspace-dispatch 的参数：每个是 {workspaceTitle}.{feature}，用 Workspace 的 title（绝不用目录路径）。有歧义的 id 会返回带完整 Workspace 根路径的全部候选，人选择后才授权。'),
       },
       workspace: {
         type: 'string',
@@ -481,6 +533,22 @@ export function registerPortfolioControllerTools(
         throw new Error('superagent_portfolio requires a calling Agent (the Portfolio Controller Session).')
       }
       const agent = exec.agent
+      if (args.action === 'dispatch_options') {
+        const result = await operations.dispatchOptions({
+          agent,
+          ...(args.shortIds === undefined ? {} : { shortIds: args.shortIds }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'dispatch_options',
+          message: result.message,
+          options: result.options,
+          resolved: result.resolved,
+          ambiguous: result.ambiguous,
+          unresolved: result.unresolved,
+          warnings: result.warnings,
+        }
+      }
       if (args.action === 'workspaces') {
         const result = await operations.workspaces({ agent, signal: exec.signal })
         return {

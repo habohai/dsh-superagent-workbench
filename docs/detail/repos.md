@@ -46,7 +46,7 @@
 - 校验只针对 `type: contract` 且被 Task Packet / run plan 引用的仓库：`dev` / `reference` 行没有契约 tag 承诺，旧四列（全 `dev`）表无需迁移。
 - 两道闸门，都 fail closed（Git 读不到或 tag 不存在都按缺失处理，绝不默默当成可用）：
   - `superagent_task_packet` 校验：任何被引用的契约仓缺 tag 或记录的 tag 不存在时以 `contract-tag-missing` 拒绝，details 列出每个仓库；失败时不物化 `contracts.md`，因此不会把无效引用写进 Task Packet。
-  - `superagent_run` 的 `start` 预检：在取租约、标记 grant 开始、写 run record 之前，校验本次 plan 引用到的全部契约仓；失败以 `contract-tag-missing` 拒绝，不启动 run、不派发 Worker，也不动 run record / grant。同一张 grant 在补 tag 后可直接再 `start`，不需要重新 `/workspace-run`。
+  - `superagent_run` 的 `start` 预检：在取租约、标记 grant 开始、写 run record 之前，校验本次 plan 引用到的全部契约仓；失败以 `contract-tag-missing` 拒绝，不启动 run、不派发 Worker，也不动 run record / grant。同一张 grant 在补 tag 后可直接再 `start`，不需要重新授权。
 - tag 缺失时的 need_you 行：`need_you` 派生 `contract-tag-missing:<feature>`（`stage: person`、`waitsFor: blocked`、`execution: failed`），标题与 `errors` 逐条写明哪个契约仓缺哪个 tag（未记录 tag：`contract repository "<slot>" has no contract tag recorded …`；记录的 tag 不存在：`… records contract tag "<tag>", but that tag does not exist …`），并提示补齐后重试。记录写在 `orchestrator-failures.json`（`kind: contract-tag-missing`），不写票；下一次成功的 `start` 会清掉它。
 - 与上方「环境仓库行」一致：只读本地 tag，不 fetch、不比较 tag 是否落后主干。
 

@@ -1,5 +1,5 @@
 /**
- * Assembly of one `/workspace-run` operations instance.
+ * Assembly of one run operations instance.
  *
  * Responsibility: resolve the optional stores/timing defaults exactly once,
  * construct the shared runtime (including the per-operations active-run map),

@@ -1,5 +1,5 @@
 /**
- * Planning helpers for one explicit `/workspace-run` invocation.
+ * Planning helpers for one explicit run authorization.
  *
  * Responsibility: pure feature resolution, Task Packet plan/repair
  * validation and shaping, the explicit-invocation scan over the Session log,
@@ -16,7 +16,6 @@ import { join } from 'node:path'
 import type { ContextOperations } from '../context-operations.js'
 import type { ContextScopeEntry } from '../context-record.js'
 import type { FinalReviewRecord } from '../final-review.js'
-import { WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES } from '../skills.js'
 import { isWorkerReportEntry } from '../task-integration-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { TaskPacketFactInput, TaskPacketInput } from '../task-packet-operations.js'
@@ -149,44 +148,12 @@ export async function resolveFeature(root: string, requested: string | undefined
   if (features.length > 1) {
     throw new WorkspaceRunError(
       'feature-required',
-      `Multiple features exist (${features.join(', ')}); select exactly one feature for /workspace-run or /workspace-implement-spec. `
+      `Multiple features exist (${features.join(', ')}); select exactly one feature to dispatch. `
         + 'The run never crosses features automatically.',
       { available: features },
     )
   }
   return features[0] as string
-}
-
-export async function latestInvocationSeq(
-  ctx: Context,
-  agent: Agent,
-): Promise<number | undefined> {
-  const snapshot = await ctx.sessionQuery.readSession(agent.id)
-  let latest: number | undefined
-  for (const event of snapshot.events) {
-    if (event.type !== 'user/message') continue
-    const message = event.data as {
-      source?: { kind?: unknown; name?: unknown }
-      content?: readonly unknown[]
-    }
-    const source = message.source
-    if (source === undefined || source === null || typeof source !== 'object') continue
-    let matches = false
-    if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
-      matches = WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES.some(name => name === source.name)
-    } else if (source.kind === 'user') {
-      const text = contentText(message.content ?? []).trim()
-      const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
-      matches = WORKSPACE_RUN_AUTHORIZATION_SKILL_NAMES.some(name => (
-        firstLine === `/${name}` || firstLine.startsWith(`/${name} `)
-      ))
-    }
-    if (!matches) continue
-    const seq = Number(event.seq)
-    if (!Number.isFinite(seq)) continue
-    latest = latest === undefined ? seq : Math.max(latest, seq)
-  }
-  return latest
 }
 
 export function resolvePlanEntries(

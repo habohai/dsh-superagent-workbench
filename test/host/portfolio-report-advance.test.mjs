@@ -179,9 +179,9 @@ async function grantAllRunAuthority() {
   })
 }
 
-async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
+async function invokeWorkspaceBatch(agent, text = '/workspace-dispatch') {
   agent.followup({
-    id: `workspace-batch-${Math.random().toString(36).slice(2)}`,
+    id: `workspace-dispatch-${Math.random().toString(36).slice(2)}`,
     role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
@@ -191,25 +191,8 @@ async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
   assert.ok(
     events.some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-batch'),
-    'the real Host injected the workspace-batch skill instructions for the user message',
-  )
-}
-
-async function invokeWorkspaceRun(agent, text = '/workspace-run') {
-  agent.followup({
-    id: `workspace-run-${Math.random().toString(36).slice(2)}`,
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: { kind: 'user' },
-  })
-  await agent.whenIdle()
-  const events = agent.session.snapshotEvents()
-  assert.ok(
-    events.some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-run'),
-    'the real Host injected the workspace-run skill instructions for the user message',
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the workspace-dispatch skill instructions for the user message',
   )
 }
 

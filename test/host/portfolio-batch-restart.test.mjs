@@ -124,15 +124,15 @@ test('a persisted batch resumes after a real Host restart and opens its remainin
       controller.followup({
         id: 'restart-batch-human',
         role: 'user',
-        content: [{ type: 'text', text: '/workspace-batch' }],
+        content: [{ type: 'text', text: '/workspace-dispatch' }],
         source: { kind: 'user' },
       })
       await controller.whenIdle()
       assert.ok(
         controller.session.snapshotEvents().some(event => event.type === 'user/message'
           && event.data.source?.kind === 'skill-invocation'
-          && event.data.source?.name === 'workspace-batch'),
-        'the real Host injected the workspace-batch skill for the human invocation',
+          && event.data.source?.name === 'workspace-dispatch'),
+        'the real Host injected the workspace-dispatch skill for the human invocation',
       )
 
       const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {

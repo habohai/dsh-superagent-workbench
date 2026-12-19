@@ -57,7 +57,7 @@ test('a grant-bound orchestrator cannot create tickets, change acceptance or per
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-whitelist', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const controller = await ensureTestController(ctx, host, provider)
 
   const plan = [runPlan('demo', '01')]
@@ -235,7 +235,7 @@ test('a restored orchestrator Session keeps its whitelist from the durable grant
       assert.equal(entered.isError, false, entered.text)
       await writeTicket(workspace, 'demo', '01-build-widget.md')
       await writeTestSpec(workspace, 'demo')
-      await followupUser(main, '/workspace-run')
+      await followupUser(main, 'run this feature')
       const controller = await ensureTestController(firstCtx, firstHost, provider)
       const delegated = await callTool(firstCtx, controller, 'superagent_portfolio', {
         action: 'delegate',

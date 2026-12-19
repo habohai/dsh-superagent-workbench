@@ -528,12 +528,12 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
 
     const pluginSkill = await ctx.skills.get('workspace-init', { scope: childAgent, cwd: taskRoot })
     assert.equal(pluginSkill?.invocation.modelInvocable, false, 'plugin init skills are shadowed for the Worker')
-    const runSkill = await ctx.skills.get('workspace-run', { scope: childAgent, cwd: taskRoot })
-    assert.equal(runSkill?.invocation.modelInvocable, false, 'plugin orchestration skills are shadowed for the Worker')
+    const dispatchSkill = await ctx.skills.get('workspace-dispatch', { scope: childAgent, cwd: taskRoot })
+    assert.equal(dispatchSkill?.invocation.modelInvocable, false, 'plugin orchestration skills are shadowed for the Worker')
     const grillSkill = await ctx.skills.get('workspace-grill-with-docs', { scope: childAgent, cwd: taskRoot })
     assert.equal(grillSkill?.invocation.modelInvocable, false, 'plugin grill skills are shadowed for the Worker')
     for (const name of [
-      'workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec', 'workspace-report-bug',
+      'workspace-to-spec', 'workspace-to-tickets', 'workspace-dispatch', 'workspace-report-bug',
     ]) {
       const shadowed = await ctx.skills.get(name, { scope: childAgent, cwd: taskRoot })
       assert.equal(shadowed?.invocation.modelInvocable, false, `${name} is shadowed for the Worker`)
@@ -592,10 +592,10 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   )).join('\n').split(host.workspace).join('<plugin>').split(host.home).join('<host>')
   assert.match(messageText, /worker-style/, 'the Worker skill catalog includes the Task Packet skill')
   assert.equal(messageText.includes('workspace-init'), false, 'the Worker skill catalog excludes plugin init skills')
-  assert.equal(messageText.includes('workspace-run'), false, 'the Worker skill catalog excludes plugin orchestration skills')
+  assert.equal(messageText.includes('workspace-dispatch'), false, 'the Worker skill catalog excludes plugin orchestration skills')
   assert.equal(messageText.includes('workspace-grill-with-docs'), false, 'the Worker skill catalog excludes plugin grill skills')
   for (const hiddenName of [
-    'workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec', 'workspace-report-bug',
+    'workspace-to-spec', 'workspace-to-tickets', 'workspace-dispatch', 'workspace-report-bug',
   ]) {
     assert.equal(messageText.includes(hiddenName), false, `the Worker skill catalog excludes ${hiddenName}`)
   }

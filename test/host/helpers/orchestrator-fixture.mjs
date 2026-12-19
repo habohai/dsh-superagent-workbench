@@ -193,7 +193,7 @@ export function registerAdapter(provider, director) {
   return { mainCalls, orchestratorCalls }
 }
 
-export async function followupUser(agent, text, skillName = 'workspace-run') {
+export async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -201,13 +201,6 @@ export async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  const events = agent.session.snapshotEvents()
-  assert.ok(
-    events.some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill instructions for the user message`,
-  )
 }
 
 export async function chatUser(agent, text) {

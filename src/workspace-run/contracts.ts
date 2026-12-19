@@ -1,5 +1,5 @@
 /**
- * Contracts and runtime shapes for the `/workspace-run` operation domain.
+ * Contracts and runtime shapes for the run operation domain.
  *
  * Responsibility: the public run-operation request/result/error contracts,
  * the internal run-control record shared by the lifecycle and stop paths, and
@@ -46,7 +46,7 @@ export type WorkspaceRunTaskPlan = Omit<TaskPacketInput, 'agent' | 'feature' | '
   repair?: WorkspaceRunTaskRepair
 }
 
-/** Input for starting one explicit `/workspace-run` loop. */
+/** Input for starting one explicit run loop. */
 export interface WorkspaceRunStartInput {
   agent: Agent
   /** Feature directory; omittable only when the Workspace has exactly one feature. */

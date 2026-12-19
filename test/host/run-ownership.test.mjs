@@ -35,7 +35,7 @@ async function waitUntil(predicate, label, timeoutMs = 8000) {
   }
 }
 
-async function followupUser(agent, text, skillName = 'workspace-run') {
+async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -43,12 +43,6 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  assert.ok(
-    agent.session.snapshotEvents().some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill for the user message`,
-  )
 }
 
 /**
@@ -243,7 +237,7 @@ test('a live gated run writes owner and advancing heartbeats and stops them when
     const bound = await createBoundWorkspace(host, 'owner-heartbeat', ['repo-a'], provider)
     const feature = 'demo'
     await writeTicket(bound.workspace, feature, '01-build-widget.md', ticketBody('01', 'Build widget'))
-    await followupUser(bound.agent, '/workspace-run')
+    await followupUser(bound.agent, 'run this feature')
     const issued = await provisionTestOrchestrator(bound.agent, feature)
 
     const { WorkspaceRunStore, workspaceRunStateKey, workspaceRunLeaseKey } = host.pluginModule
@@ -335,7 +329,7 @@ test('a stale lease is reclaimed on start, but a running Task referencing its Wo
     const release = secondHost.ctx.on('subagent/start', info => { started.push(info) }, { global: true })
     let result
     try {
-      await followupUser(resumed.agent, '/workspace-run')
+      await followupUser(resumed.agent, 'run this feature')
       const issued = await provisionTestOrchestrator(resumed.agent, scenario.feature)
       result = await callTool(secondHost.ctx, resumed.agent, RUN_TOOL, {
         action: 'start',

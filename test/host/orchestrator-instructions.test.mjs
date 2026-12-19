@@ -122,7 +122,7 @@ test('the orchestrator starts in .scratch/<feature>/, loads both instruction lev
 
   const { created, dispose } = watchCreatedAgents()
   try {
-    await followupUser(agent, '/workspace-run')
+    await followupUser(agent, 'run this feature')
     const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
   action: 'delegate',
@@ -173,7 +173,7 @@ test('the Worker cwd is unchanged at the task root and its instruction chain als
 
   const { created, dispose } = watchCreatedAgents()
   try {
-    await followupUser(agent, '/workspace-run')
+    await followupUser(agent, 'run this feature')
     const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
   action: 'delegate',
@@ -245,7 +245,7 @@ test('delegate at the feature cwd still works when the feature has no AGENTS.md 
 
   const { created, dispose } = watchCreatedAgents()
   try {
-    await followupUser(agent, '/workspace-run')
+    await followupUser(agent, 'run this feature')
     const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
   action: 'delegate',

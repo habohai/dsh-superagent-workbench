@@ -105,16 +105,10 @@ async function followupUser(agent) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
-    content: [{ type: 'text', text: '/workspace-run' }],
+    content: [{ type: 'text', text: 'run this feature' }],
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  assert.ok(
-    agent.session.snapshotEvents().some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-run'),
-    'the real Host injected the workspace-run skill instructions for the user message',
-  )
 }
 
 async function issueGrant(agent, feature, orchestrator) {

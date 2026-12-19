@@ -353,7 +353,7 @@ test('granting the run authority automatically starts an in-scope ready feature 
   assert.equal(autoState.autoDelegated.has(`${target.workspace}\u0000auto-beta`), false)
   assert.equal(autoState.autoDelegated.has(`${other.workspace}\u0000auto-gamma`), false)
 
-  // The controller was woken by the Host, not by a human /workspace-implement-spec.
+  // The controller was woken by the Host, not by a human /workspace-dispatch.
   assert.ok(autoState.prompts > 0)
   assert.ok(controller)
 })

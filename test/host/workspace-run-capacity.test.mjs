@@ -118,7 +118,7 @@ test('obeys the DSH subagent capacity even when Config allows more Workers', asy
   agent.followup({
     id: 'capacity-user',
     role: 'user',
-    content: [{ type: 'text', text: '/workspace-run' }],
+    content: [{ type: 'text', text: 'run this feature' }],
     source: { kind: 'user' },
   })
   const idle = agent.whenIdle()

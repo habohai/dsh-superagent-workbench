@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  WORKSPACE_DISPATCH_SKILL_NAME,
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
-  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
-  WORKSPACE_RUN_SKILL_NAME,
   WORKSPACE_TO_SPEC_SKILL_NAME,
   WORKSPACE_TO_TICKETS_SKILL_NAME,
   stripSkillFrontmatter,
@@ -27,12 +26,6 @@ const SKILLS: readonly SkillAsset[] = [
     heading: '# Workspace initialization',
   },
   {
-    name: WORKSPACE_RUN_SKILL_NAME,
-    file: 'workspace-run.md',
-    modelInvocable: false,
-    heading: '# Workspace run',
-  },
-  {
     name: WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
     file: 'workspace-grill-with-docs.md',
     modelInvocable: false,
@@ -51,10 +44,10 @@ const SKILLS: readonly SkillAsset[] = [
     heading: '# Workspace to tickets',
   },
   {
-    name: WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
-    file: 'workspace-implement-spec.md',
+    name: WORKSPACE_DISPATCH_SKILL_NAME,
+    file: 'workspace-dispatch.md',
     modelInvocable: false,
-    heading: '# Workspace implement spec',
+    heading: '# Workspace dispatch',
   },
   {
     name: WORKSPACE_REPORT_BUG_SKILL_NAME,

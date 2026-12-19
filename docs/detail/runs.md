@@ -2,14 +2,14 @@
 
 [English](runs.en.md) | 中文
 
-返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「`/workspace-run` 编排、柔和停与硬停、编排者会话与 run grant、恢复、整体 review 与收尾」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
+返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「`/workspace-dispatch` 入口与 run 编排、柔和停与硬停、编排者会话与 run grant、恢复、整体 review 与收尾」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
-### `/workspace-run` 编排
+### `/workspace-dispatch` 与 run 编排
 
-- `workspace-run`（以及薄别名 `workspace-implement-spec`）是仅人类可调用的 skill（model-invocable=false），但 run 授权只来自总控：总控凭 run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工；规划会话调用 `superagent_run` 会被拒为 `controller-authorization-required`。一次只处理一个 feature，多 feature 必须先选定。
+- `/workspace-dispatch` 是仅人类可调用的唯一调度入口（总控会话里显式调用；旧的 `/workspace-implement-spec`、`/workspace-run`、`/workspace-batch` 已删除，旧名不再注册），run 授权只来自总控：总控凭 run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工；规划会话调用 `superagent_run` 会被拒为 `controller-authorization-required`。一次只处理一个 feature，多 feature 必须先选定。不带参数时用 `ask_user_question` 多选卡列出已知 Workspace 与需求（选 1 个 = 单条，多个 = 批次）；带参数时解析 `{workspaceTitle}.{feature}` 短标识（用 title，不用目录路径）；同名 Workspace 歧义展开各自完整路径、人选择后才执行。单条与批量都写批次记录（24 小时过期、可撤销）。
 - 总控提交计划后由 Host 确定性循环：按票号顺序找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发进入 FIFO 队列（不报错），run 记录 `waitReason` 并在结果 `warnings` 写明等待原因；每个 Task 同时最多一个活动 Worker。
 - 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树（入 Workspace 串行集成队列）→ 生成并校验 Task Packet → 启动 Worker → 收 Report → 编排者验收/集成（入同一队列；提交后不等，无其它工作时 `waiting-integration` 挂起再由 Host 唤醒）→ 更新票和 Context record → 下一个。
-- `workspace-run` skill 的 done Report 约定：写任务的 done Report 必须在 `commits` 字段列出至少一个 commit SHA，且每个 SHA 都是某个已分配仓库 `baseline..taskBranch` 内的真实提交；只写在 Artifacts 或 Verification 叙述里不算（集成器只读 `commits`，缺失时拒绝并报 `the done Report lists no commits in commits`）。`workspace-to-tickets` 的票模板让新建写任务的验收带上同一条提醒，Task Packet delivery contract 也会重复该要求。
+- run 循环的 done Report 约定：写任务的 done Report 必须在 `commits` 字段列出至少一个 commit SHA，且每个 SHA 都是某个已分配仓库 `baseline..taskBranch` 内的真实提交；只写在 Artifacts 或 Verification 叙述里不算（集成器只读 `commits`，缺失时拒绝并报 `the done Report lists no commits in commits`）。`workspace-to-tickets` 的票模板让新建写任务的验收带上同一条提醒，Task Packet delivery contract 也会重复该要求。
 - 集成重试的幂等边界：重复提交在 `queued` / `running` 时加入同一请求，已完成的 `integrate` 直接复用结果；但 Host 重启会把遗留的 `running` 请求放回 `queued`，下次认领时 `attempts + 1`，所以一次 `integrate` 可能在 merge 已经写进 requirement worktree 之后重新进入。重试时若 task branch 已是 requirement HEAD 的祖先（merge-base 即 `state.baseline` 等于 task commit），视为这次 merge 已完成：不报 baseline 不匹配、不再产生第二个 merge commit，继续同一流程的提交范围校验、集成后验证和 done 记录；从未 merge 的分支仍按记录的 baseline 校验并拒绝。
 - 非 `done` Report 后最多自动重派一次，且只在总控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
 - 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复；集成后验证失败也会停止（`stopReason: verification-failed`）。
@@ -119,8 +119,8 @@
 ### 按域注册（`src/register/`）
 
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。
-- `src/register/runs.ts` 的 `registerRuns(ctx, shared)` 创建并注册 run 域：`createFinalReviewOperations` 与 `superagent_review`、`createWorkspaceRunOperations` 与 `superagent_run`、`createRunRecoveryOperations` 与 `superagent_recover`，以及 `workspace-run` / `workspace-implement-spec` skill。它从 `shared.tasks` 取 TaskOperations / worktree / Task Packet / Worker / 集成句柄，从 `shared.workspace` 取 Workspace / context operations，并读写共享的 run / grant / lease / review store。
-- 其余域：`src/register/workspace.ts` 负责 Workspace / init / context / 只读 route / workspace 命令，`src/register/tasks.ts` 负责 Task 与 Worker、planning wakeup、Task Packet、worktree / 集成 / 外部 issue / repair，`src/register/portfolio.ts` 负责总控、run authority 与批次。`index.ts` 只 `export *` 再导出各域导出，调用方 import 路径不变；新增 run 域工具只改 `src/register/runs.ts` 与工具文件。完整分工见[任务与工作流](tasks.md)的「按域注册」。
+- `src/register/runs.ts` 的 `registerRuns(ctx, shared)` 创建并注册 run 域：`createFinalReviewOperations` 与 `superagent_review`、`createWorkspaceRunOperations` 与 `superagent_run`、`createRunRecoveryOperations` 与 `superagent_recover`。调度 skill `workspace-dispatch` 由 `registerPortfolio` 注册。它从 `shared.tasks` 取 TaskOperations / worktree / Task Packet / Worker / 集成句柄，从 `shared.workspace` 取 Workspace / context operations，并读写共享的 run / grant / lease / review store。
+- 其余域：`src/register/workspace.ts` 负责 Workspace / init / context / 只读 route / workspace 命令，`src/register/tasks.ts` 负责 Task 与 Worker、planning wakeup、Task Packet、worktree / 集成 / 外部 issue / repair，`src/register/portfolio.ts` 负责总控、run authority、批次与 `workspace-dispatch` skill。`index.ts` 只 `export *` 再导出各域导出，调用方 import 路径不变；新增 run 域工具只改 `src/register/runs.ts` 与工具文件。完整分工见[任务与工作流](tasks.md)的「按域注册」。
 
 ### Host 测试按域拆文件（`test/host/`）
 
