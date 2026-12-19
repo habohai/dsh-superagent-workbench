@@ -44,6 +44,7 @@ import {
   mergeTaskBranch,
   preflightTaskRepoMerge,
   requirementChangeSinceBaseline,
+  taskBranchMergeState,
   verifyReportCommits,
 } from './task-integration.js'
 import type {
@@ -967,7 +968,34 @@ export function createTaskIntegrationOperations(
           problems.push(`repository ${JSON.stringify(resource.repo)} task branch is ${state.branch}, not ${resource.branch}`)
         }
         if (resource.baseline !== state.baseline) {
-          problems.push(`repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}`)
+          // A retry after this Task's own merge sees merge-base(requirement
+          // HEAD, task branch) moved to the task commit. The recorded baseline
+          // guard is about the pre-merge state, so a branch that is already an
+          // ancestor of the requirement HEAD is recognised as merged (that is
+          // the idempotent retry boundary after an interrupted queue request)
+          // instead of being reported as a baseline mismatch. A branch that
+          // was never merged keeps the original refusal below.
+          let alreadyMerged = false
+          if (resource.branch !== undefined && resource.branch === state.branch) {
+            try {
+              const merged = await taskBranchMergeState(
+                git,
+                resource.requirementWorktree,
+                resource.branch,
+                input.signal,
+              )
+              alreadyMerged = merged.state === 'merged' && merged.taskHead === state.baseline
+            } catch (error) {
+              problems.push(
+                `repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}; `
+                  + `cannot check whether the task branch is already merged: ${errorText(error)}`,
+              )
+              continue
+            }
+          }
+          if (!alreadyMerged) {
+            problems.push(`repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}`)
+          }
         }
       }
     }
