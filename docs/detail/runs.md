@@ -15,7 +15,7 @@
 - 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复；集成后验证失败也会停止（`stopReason: verification-failed`）。
 - `needs-decision` 的人工闭环：人回答后，绑定 Workspace 的主会话用 `superagent_task` 的 `answer` action 把答案追加进票的 `## Executions` 并把票放回 `pending`（不手改票文件）；就绪前沿恢复后，控制面可按其现有授权再次调度该票（例如 `delegate` 或重开 run）。`done` 票永不重开，其他执行状态不接受 `answer`。
 - `blocked` 的人工闭环：人手工解冲突/合并并跑通验证后，绑定 Workspace 的主会话用 `superagent_task` 的 `resolve` action 记录处置说明与证据（merge commit / 验证输出），票直接到 `done`（或处置为 `needs-decision` 后再走 `answer`），不伪造 Worker，也不走 `running -> review -> done` 三跳；就绪前沿与 `isIntegrated` 门禁读到的都是同一条真实记录。
-- 每个 Task 结果追加一条 agent 推断、待确认的 Context record；不写实现、不提 PR、不 git push、不合并主干。
+- 每个 Task 结果追加一条 agent 推断、待确认的 Context record；run 本身不写实现、不提 PR、不 git push、不合并主干（push / PR / 合并到自己的 feat 分支走主控显式调用的 `superagent_git`，主干推进一律被拒）。
 - run 与 recovery 共享 feature 级活动租约，key = Workspace 根路径 + feature（`workspaceRunLeaseKey(root, feature)`，格式同 `workspaceRunStateKey`），持久记录在 run state 的 `leases[<key>]`（`{ id, kind: run | recovery, holder, acquiredAt, heartbeatAt, heartbeatCount }`，沿用同一串行读改写 + 临时文件 rename）：租约有效 = 持有者 Session 在 `ctx.agents` 中仍活跃 **且** `heartbeatAt` 未超过 `run.heartbeatTimeoutMs`。同一 Workspace 的不同 feature 可并行；同一 feature 的 live run 期间 recovery 与重叠 start 被拒绝。旧版本写入的 `leases[root]` Workspace 级记录仍被兼容读取：有效时阻挡该 Workspace 的每个 feature，陈旧时随 feature 获取被回收并写明原因。持有者已不在（重启/会话释放）或心跳超时的旧租约可被回收，`warnings` 写明原因（旧 holder / 旧心跳时间 / 超时值 / holder 是否 live）。`activeRuns` 也按 feature key 记录，stop / 清理不会串到同一 Workspace 的另一 feature。进程内 Map 仍做同实例互斥，但不再单独决定租约有效性。
 
 ### 规划会话唤醒（planning-wakeup）
@@ -72,7 +72,7 @@
 - 评审按工作区约定落盘：PR 前 `.scratch/<feature>/reviews/<agent>.md`，有 PR 时 `docs/pr/<n>/review-<agent>.md`，并在最后完成的 Task 的 `## Executions` 中追加 `review:` 引用。
 - findings 必须转成新 Task（主控可用 `findingTasks` 建票；编排者不能用 `findingTasks`，应把 findings 文本报告给主控或人）或留给人工，绝不能带着 findings 报 pass。review verdict 是 findings 时，正在 `waiting-review` 的 run 被标 `needs-decision` 并进入 `need_you`（`run-needs-decision:<feature>`），**不自动建票**。
 - Host 硬检查：委派 run 的全部 Task `done` 且集成后，没有当前 pass review 就不算完成，run 停 `waiting-review` 并由 Host 给编排者发消息催它现在做；编排者执行 `status` + `record` / `auxiliary` 后 run 才被结算。因票失败 / 阻塞中途停下时不做 review，直接 `stopped` 并把失败票的现场留在 `need_you`。
-- 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
+- 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；run 不自动改实现、创建 PR、push 或合并主干（`superagent_git` 是主控显式调用的单独能力，主干推进一律被拒）。
 - `close_issues` 仅主控可在人显式授权后调用（编排者被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝）：人可勾选收尾列出的具体 issue，或明确同意整批 `closeAllCloseable`；未授权时只返回可关闭列表且不动外部状态。关闭结果/失败原因回写票内，已关闭的 issue 不重复调用。
 
 ### Feature 状态投影（`feature-state`）

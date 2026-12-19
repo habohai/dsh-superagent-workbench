@@ -19,9 +19,9 @@ The current Workspace `feat-superagent-v2` repository worktrees (from the worksp
 
 ### Trunk boundary
 
-- The trunk is determined by each repository's remote HEAD; the reserved names `main` / `master` are always the trunk.
-- The plugin may push an allocated task branch and may create PRs (targeting any branch), but no action may advance the trunk: no branch of any repository may be merged into the trunk.
-- Trunk merges, the final PR, and releases are always decided by humans; tagging on the trunk does not advance trunk content.
-- Integration only performs a local non-fast-forward merge into the requirement worktree; no rebase, cherry-pick, force overwrite, or branch switching; no git push, no PR creation, no trunk merge (see [Verification and integration](verify.en.md)).
+- The trunk is determined by each repository's recorded remote HEAD (`refs/remotes/<remote>/HEAD`); the reserved names `main` / `master` are always the trunk.
+- `superagent_git` provides push / PR / merge: `status` is read-only and reports the trunk, assigned branches, and requirement branch; `push` only pushes an assigned branch (the requirement branch recorded in the repository table, or a task branch checked out by a worktree inside this Workspace); `create_pr` opens a pull request for an assigned branch whose target may be any branch, including `main` / `master` (opening a PR does not advance the trunk by itself); `merge` only merges an intermediate branch into that slot's own feature branch (the branch recorded in the repository table).
+- Any action that would advance the trunk — merge / rebase / cherry-pick into the trunk, or a direct push to it — is refused with `trunk-advance-forbidden` and a clear message; ordinary branch merges still work. Tagging on the trunk does not advance trunk content.
+- Trunk merges, the final PR review, and releases always stay with a human.
+- Integration (`integrate`) only performs a local non-fast-forward merge into the requirement worktree; no rebase, cherry-pick, force overwrite, or branch switching; integration itself does no git push, no PR creation, and no trunk merge (see [Verification and integration](verify.en.md)). If the requirement branch is a trunk branch, the integration preflight refuses it with `trunk-advance-forbidden` too.
 - `main` in `dsh-superagent-workbench` is a protected branch: any change (including documentation formatting) must open a `feat/*` or `fix/*` branch and go through a PR; pushing directly to `main` is forbidden (workspace `AGENTS.md`).
-- Changes to these boundaries touch only this file and its language counterpart, never code.

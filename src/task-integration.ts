@@ -9,6 +9,13 @@
 
 import { GitCommandError } from './git-runner.js'
 import type { GitRunner } from './git-runner.js'
+import {
+  TrunkAdvanceError,
+  assertBranchMayAdvance,
+  readTrunkBoundary,
+  trunkBranchSource,
+  trunkAdvanceMessage,
+} from './trunk-guard.js'
 
 /** Result of the read-only preflight for one repository. */
 export interface TaskRepoPreflight {
@@ -172,6 +179,17 @@ export async function preflightTaskRepoMerge(input: TaskRepoPreflightInput): Pro
     requirementBranch = branch.stdout.trim()
     if (requirementBranch === '') {
       problems.push('the requirement worktree is on a detached HEAD, not a current branch')
+    } else {
+      // The trunk boundary applies to the integration merge too: merging a task
+      // branch into the requirement worktree may never advance a trunk branch
+      // (the recorded remote HEAD or the reserved main/master names).
+      const boundary = await readTrunkBoundary(runner, requirementPath, signal)
+      try {
+        assertBranchMayAdvance({ boundary, branch: requirementBranch, operation: 'merge' })
+      } catch (error) {
+        if (error instanceof TrunkAdvanceError) problems.push(error.message)
+        else throw error
+      }
     }
   }
 
@@ -539,6 +557,22 @@ export async function mergeTaskBranch(
 ): Promise<TaskRepoMergeResult> {
   signal?.throwIfAborted()
   const previousHead = (await run(runner, ['rev-parse', 'HEAD'], requirementPath, signal)).trim()
+  // Defensive guard for direct callers: never merge into a trunk branch even
+  // when the read-only preflight was skipped.
+  const current = (await run(runner, ['branch', '--show-current'], requirementPath, signal)).trim()
+  if (current !== '') {
+    const boundary = await readTrunkBoundary(runner, requirementPath, signal)
+    const source = trunkBranchSource(current, boundary)
+    if (source !== undefined) {
+      return {
+        status: 'failed',
+        previousHead,
+        reason: `${trunkAdvanceMessage(current, 'merge', source, boundary)} No merge was performed.`,
+        aborted: false,
+        clean: await statusClean(runner, requirementPath, signal),
+      }
+    }
+  }
   try {
     await run(runner, ['merge', '--no-ff', '--no-edit', taskBranch], requirementPath, signal)
   } catch (error) {

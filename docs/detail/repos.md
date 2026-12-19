@@ -19,9 +19,9 @@
 
 ### 主干边界
 
-- 主干按仓库 remote HEAD 记录判定；保留字 `main` / `master` 永远是主干。
-- 插件可以 push 已分配的任务分支、可以创建 PR（目标可为任意分支），但任何动作都不得让主干前进：不得把任何仓库的分支合并到主干。
-- 主干合并、最终 PR 与发布始终由人决定；在主干上打 tag 不算推进主干内容。
-- 集成只做需求 Worktree 的本地非 fast-forward merge，不 rebase、不 cherry-pick、不强制覆盖、不切换分支；不 git push、不创建 PR、不合并主干（见 [验证与集成](verify.md)）。
+- 主干按仓库 remote HEAD 记录判定（`refs/remotes/<remote>/HEAD` 指向的分支）；保留字 `main` / `master` 永远是主干。
+- `superagent_git` 提供 push / PR / merge 能力：`status` 只读返回主干、已分配分支与需求分支；`push` 只 push 已分配分支（仓库表记录的需求分支，或本 Workspace 内 worktree 检出的任务分支）；`create_pr` 为已分配分支创建 PR，目标可为任意分支，包括 `main` / `master`（建 PR 本身不推进主干）；`merge` 只把中间分支合进该仓库槽位自己的 feat 分支（仓库表记录的分支）。
+- 任何会让主干前进的动作——merge / rebase / cherry-pick 到主干，或直接 push 到主干——都以 `trunk-advance-forbidden` 拒绝并给出清晰错误；普通分支之间的合并仍可用。在主干上打 tag 不算推进主干内容。
+- 主干合并、最终 PR 审核与发布始终由人决定。
+- 集成（`integrate`）只做需求 Worktree 的本地非 fast-forward merge，不 rebase、不 cherry-pick、不强制覆盖、不切换分支；集成本身不 git push、不创建 PR、不合并主干（见 [验证与集成](verify.md)）。需求分支若是主干，集成预检同样以 `trunk-advance-forbidden` 拒绝。
 - `dsh-superagent-workbench` 的 `main` 是保护分支：任何改动（含文档排版）都必须新开 `feat/*` 或 `fix/*` 分支并走 PR；严禁直接 push 到 `main`（工作区 `AGENTS.md` 的约定）。
-- 上述边界若有变化，只改本文件与对应英文版，不改代码。

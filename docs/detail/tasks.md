@@ -77,7 +77,7 @@
 - Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports`、`## Executions` 区，以及人显式推送或导入时写入的 `External`。
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 明确区分，`Worker` 字段在运行时指向活动 Worker、空闲时为 `none`。
 - 旧票缺少执行字段时按 `pending` 处理；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
-- Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立，不 fetch/rebase/push。
+- Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立；已分配分支可 fetch / push、可创建 PR，但不 rebase 到需求分支（集成仍是非快进 merge；见 [仓库与主干](repos.md)）。
 - 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。拒绝的错误文本列出 `git status --porcelain` 的具体路径（每仓库至多前 5 个，其余给数量），区分未提交修改（uncommitted modifications）与未跟踪文件（untracked files），并提示常见原因是规划会话直接改了仓库文件；同一文本进入 run 的 `stopMessage` 与派生的 need_you 行。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；不建持久化文件，Worker Session log 是实际输入记录。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。Worker 的 cwd 不变：任务根目录位于 feature 目录之下，DSH 的 AGENTS.md 链（项目根到 cwd 之间）也会带上 `.scratch/<feature>/AGENTS.md`；编排者自己的 cwd 是 `.scratch/<feature>/`（见 runs 域文档）。
