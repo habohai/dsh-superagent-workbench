@@ -60,7 +60,7 @@ function registerPlainAdapter(provider) {
   disposers.push(ctx.llm.registerAdapter([provider], new ScriptedAdapter()))
 }
 
-async function followupUser(agent, text, skillName = 'workspace-run') {
+async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -68,12 +68,6 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  assert.ok(
-    agent.session.snapshotEvents().some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill instructions for the user message`,
-  )
 }
 
 function errorCode(result) {
@@ -107,7 +101,7 @@ test('delegating with the default subagent.maxDepth 1 yields a readable depth er
   await writeFile(ticketPath, ticketBody('01', 'Build widget'), 'utf8')
   await writeTestSpec(await realpath(workspace), 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
   const started = []

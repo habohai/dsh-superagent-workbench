@@ -93,7 +93,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   await writeTestSpec(workspace, 'demo')
   const requirement = join(workspace, 'repo-a')
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   assert.equal(mainCalls.length, 1)
   const controller = await ensureTestController(ctx, host, provider)
 

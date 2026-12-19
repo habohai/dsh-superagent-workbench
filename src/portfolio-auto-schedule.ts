@@ -2,7 +2,7 @@
  * Automatic scheduling under the durable Portfolio Controller run authority.
  *
  * Once a human grants the run authority, the controller no longer waits for a
- * per-run `/workspace-implement-spec` (or `/workspace-run`) command. While the
+ * per-run human command. While the
  * controller is idle, the Host scans the **authorized scope only** with the
  * existing readiness predicate (a `spec.md` and at least one ready Task under
  * `.scratch/<feature>/issues/`) and wakes the controller with the exact ready
@@ -441,14 +441,14 @@ export function buildPortfolioAutoSchedulePrompt(input: {
     PORTFOLIO_AUTO_SCHEDULE_MARKER,
     `The Portfolio Controller run authority ${authority.id} is active, covering `
       + `${describePortfolioRunAuthorityScope(authority.scope)}. You may start runs inside that scope `
-      + 'without a per-run /workspace-implement-spec or /workspace-run command.',
+      + 'without a per-run human command.',
     'The Host scanned the authorized scope and found these ready features with no active run:',
     ...candidates.map(candidate => (
       `- ${candidate.workspace} ${candidate.feature} (ready Tasks: ${candidate.ready.join(', ')})`
     )),
     'Start them now: for each pair, read its Task tickets and Workspace documents, then call '
       + 'superagent_portfolio with {"action":"delegate","workspace":"<root>","feature":"<feature>","plan":[...]}. '
-      + 'Build the same Task Packet plan /workspace-run uses and never invent repositories, acceptance criteria, '
+      + 'Build the same Task Packet plan the Host run loop uses and never invent repositories, acceptance criteria, '
       + 'permissions or write boundaries.',
     'Never name a pair outside this list. The Host refuses an out-of-scope pair, and it never starts a second '
       + 'run for a feature that already has an active grant or run.',

@@ -13,9 +13,9 @@
  *
  * Revoking only changes this record. A run that was already started keeps the
  * ordinary per-run grant the controller issued, so it continues to completion
- * exactly like a run started from a batch. The planning Session's existing run
- * authorization path (`/workspace-run` and `/workspace-implement-spec` through
- * `consumedInvocationSeq`) is untouched and never consults this record.
+ * exactly like a run started from a batch. Every run authorization goes through
+ * the Portfolio Controller's `/workspace-dispatch` batch record (and, for the
+ * controller's automatic path, this record's scope).
  *
  * State is written through the same serialized read-modify-write convention as
  * the other plugin files: one mutation at a time, a temporary file, then an

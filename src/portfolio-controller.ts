@@ -30,7 +30,7 @@ import type { TaskOperations } from './task-operations.js'
 import { normalizeTaskFeature } from './task-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
-import { WORKSPACE_BATCH_SKILL_NAME } from './skills.js'
+import { WORKSPACE_DISPATCH_SKILL_NAME } from './skills.js'
 import { readOrchestratorFailures } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
@@ -89,7 +89,7 @@ export const PORTFOLIO_CONTROLLER_SESSION_NAME = 'portfolio-controller'
 export const PORTFOLIO_CONTROLLER_WORKSPACE_TITLE = 'SuperAgent Portfolio Control'
 
 /** Read-only tools the controller may call in addition to its own tool. */
-export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
+export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'ask_user_question'] as const
 
 /** Every tool name a Portfolio Controller Session may call. */
 export const PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST = [
@@ -100,6 +100,7 @@ export const PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST = [
 /** `superagent_portfolio` actions that only schedule or read. */
 export const PORTFOLIO_CONTROLLER_ACTIONS = [
   'workspaces',
+  'dispatch_options',
   'need_you',
   'status',
   'authority_status',
@@ -123,24 +124,25 @@ export function portfolioControllerPrompt(): string {
     'You are the one persistent Portfolio Controller Session of Superagent Workbench. You are not bound to any Workspace.',
     'You schedule work across Workspaces; you never define it.',
     '',
-    'You may use only the read-only tools (read, glob, grep) and `superagent_portfolio`:',
+    'You may use only the read-only tools (read, glob, grep, ask_user_question) and `superagent_portfolio`:',
     '- action "workspaces": list the Superagent Workspaces and their roots.',
+    '- action "dispatch_options": read-only choices for the human `/workspace-dispatch` command: every known requirement as {workspace, workspaceTitle, feature, ready} for the multi-select ask_user_question card, or (with shortIds) resolve {workspaceTitle}.{feature} short ids into full Workspace roots — ambiguous ids return every candidate with its full path, unresolved ids are reported, and nothing is authorized.',
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
     '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
     '- action "requestRepair": leave one structured repair request for a Workspace planning Session instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace planning Session may settle accepted / rejected / stale.',
-    '- action "batch_authorize": after the human explicitly invokes /workspace-batch in this Session, authorize the (workspace, feature) pairs they listed (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
+    '- action "batch_authorize": after the human explicitly invokes `/workspace-dispatch` in this Session, authorize the (workspace, feature) pairs they chose (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
     '- action "batch_advance": call after an orchestration report says a feature passed its overall review. It records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Then open the next item with batch_open and its Task Packet plan so the batch continues; if none remains, tell the human the batch ended.',
-    '- action "batch_revoke": after the human explicitly invokes /workspace-batch revoke in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
+    '- action "batch_revoke": after the human explicitly invokes `/workspace-dispatch revoke` in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
     '- action "delegate": schedule one (workspace, feature) by naming the explicit Workspace root, the feature and its Task Packet plan. Your run authority to start it is the union of the durable run authority scope and the authorized batch items: a pair inside the active run authority is schedulable on its own (batchId optional), a pair an authorized batch names is schedulable through that batch, and a pair outside both is refused. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it.',
     '',
     'Always pass the Workspace root explicitly. Never rely on or report a working directory.',
-    'A batch exists only after a human /workspace-batch invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
+    'A batch exists only after a human `/workspace-dispatch` invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
     'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
     '',
-    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run /workspace-implement-spec or /workspace-run command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
+    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
     '',
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace planning Session, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
@@ -192,7 +194,7 @@ export function portfolioControllerToolDenial(
   if (!(PORTFOLIO_CONTROLLER_ACTIONS as readonly string[]).includes(action)) {
     return {
       reason: `Portfolio Controller Sessions may only call superagent_portfolio actions `
-        + '"workspaces", "need_you", "status", "authority_status", "requestRepair", "delegate", '
+        + '"workspaces", "dispatch_options", "need_you", "status", "authority_status", "requestRepair", "delegate", '
         + '"batch_authorize", "batch_status", "batch_open", "batch_revoke" and "batch_advance"; action '
         + `${JSON.stringify(action)} is not allowed. The controller schedules only and never defines tickets, `
         + 'acceptance criteria, Context authority or permission boundaries.',
@@ -676,12 +678,74 @@ export interface PortfolioControllerAuthorityResult {
   message: string
 }
 
+/** One known requirement offered by the read-only `/workspace-dispatch` options read. */
+export interface PortfolioControllerDispatchOption {
+  /** Full Workspace root path — the value `batch_authorize` takes. */
+  workspace: string
+  /** Workspace display title — the workspace part of a `{workspace}.{feature}` short id. */
+  workspaceTitle: string
+  feature: string
+  /** Whether the feature has a spec and at least one ready Task. */
+  ready: boolean
+}
+
+/** One candidate of an ambiguous `{workspace}.{feature}` short id. */
+export interface PortfolioControllerDispatchCandidate {
+  workspace: string
+  workspaceTitle: string
+  feature: string
+  ready: boolean
+}
+
+/** A short id that matched exactly one known (workspace title, feature) pair. */
+export interface PortfolioControllerDispatchResolution extends PortfolioControllerDispatchOption {
+  shortId: string
+}
+
+/** A short id that matched several known Workspaces sharing one title. */
+export interface PortfolioControllerDispatchAmbiguity {
+  shortId: string
+  candidates: PortfolioControllerDispatchCandidate[]
+}
+
+/** A short id that matched no known (workspace title, feature) pair. */
+export interface PortfolioControllerDispatchUnknown {
+  shortId: string
+  message: string
+}
+
+/** Result of the read-only `/workspace-dispatch` options read and short-id resolution. */
+export interface PortfolioControllerDispatchOptionsResult {
+  /** Every known requirement, for the multi-select card. */
+  options: PortfolioControllerDispatchOption[]
+  /** Short ids that matched exactly one known candidate. */
+  resolved: PortfolioControllerDispatchResolution[]
+  /** Short ids that match several same-named Workspaces; each candidate carries its full root. */
+  ambiguous: PortfolioControllerDispatchAmbiguity[]
+  /** Short ids that matched no known candidate. */
+  unresolved: PortfolioControllerDispatchUnknown[]
+  warnings: string[]
+  message: string
+}
+
 /** Operations the controller Session and the panel entry share. */
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
   ensure(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerSessionResult>
   /** List Workspaces the controller may read or schedule. */
   workspaces(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerWorkspacesResult>
+  /**
+   * Read-only choices for the human `/workspace-dispatch` command: every known
+   * (workspace title, feature) pair, plus optional resolution of
+   * `{workspaceTitle}.{feature}` short ids. It never writes a batch; an
+   * ambiguous id returns every candidate with its full Workspace root so the
+   * human can choose first.
+   */
+  dispatchOptions(input: {
+    agent: Agent
+    shortIds?: string[]
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerDispatchOptionsResult>
   /** Aggregate person-stage tickets across Workspaces (read-only). */
   needYou(input: {
     agent: Agent
@@ -715,7 +779,7 @@ export interface PortfolioControllerOperations {
   /** Read the durable run authority this controller starts runs from (read-only). */
   authorityStatus(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerAuthorityResult>
   /**
-   * Authorize one batch after the human explicitly invoked /workspace-batch in
+   * Authorize one batch after the human explicitly invoked /workspace-dispatch in
    * this Session: the listed items, or all ready features across Workspaces.
    */
   authorizeBatch(input: {
@@ -747,7 +811,7 @@ export interface PortfolioControllerOperations {
     items?: PortfolioControllerBatchItemInput[]
     signal?: AbortSignal
   }): Promise<PortfolioControllerBatchResult>
-  /** Revoke still-pending items of one batch after a human /workspace-batch revoke. */
+  /** Revoke still-pending items of one batch after a human /workspace-dispatch revoke. */
   revokeBatch(input: {
     agent: Agent
     batchId: string
@@ -830,8 +894,8 @@ function messageContentText(content: readonly unknown[]): string {
 }
 
 /**
- * Sequence of the latest explicit human `/workspace-batch` invocation in one
- * Session. Like `/workspace-run`, the command is the authorization evidence:
+ * Sequence of the latest explicit human `/workspace-dispatch` invocation in one
+ * Session. The command is the authorization evidence:
  * the Host accepts it either as a real skill invocation or as a user message
  * whose first line names the skill.
  */
@@ -848,12 +912,12 @@ async function latestBatchInvocationSeq(ctx: Context, sessionId: string): Promis
     if (source === undefined || source === null || typeof source !== 'object') continue
     let matches = false
     if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
-      matches = source.name === WORKSPACE_BATCH_SKILL_NAME
+      matches = source.name === WORKSPACE_DISPATCH_SKILL_NAME
     } else if (source.kind === 'user') {
       const text = messageContentText(message.content ?? []).trim()
       const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
-      matches = firstLine === `/${WORKSPACE_BATCH_SKILL_NAME}`
-        || firstLine.startsWith(`/${WORKSPACE_BATCH_SKILL_NAME} `)
+      matches = firstLine === `/${WORKSPACE_DISPATCH_SKILL_NAME}`
+        || firstLine.startsWith(`/${WORKSPACE_DISPATCH_SKILL_NAME} `)
     }
     if (!matches) continue
     const seq = Number(event.seq)
@@ -1518,6 +1582,111 @@ export function createPortfolioControllerOperations(
       }
     },
 
+    async dispatchOptions(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const shortIds = Array.isArray(input.shortIds)
+        ? input.shortIds
+          .filter((shortId): shortId is string => typeof shortId === 'string')
+          .map(shortId => shortId.trim())
+          .filter(shortId => shortId !== '')
+        : []
+      const listing = await workspace.list()
+      const options: PortfolioControllerDispatchOption[] = []
+      const warnings: string[] = []
+      for (const target of listing.workspaces) {
+        input.signal?.throwIfAborted()
+        let features: string[]
+        try {
+          features = await listFeatureDirectories(target.root)
+        } catch (error) {
+          warnings.push(`${target.root}: ${errorText(error)}`)
+          continue
+        }
+        for (const feature of features) {
+          input.signal?.throwIfAborted()
+          let ready = false
+          try {
+            const spec = await stat(join(target.root, '.scratch', feature, 'spec.md'))
+            if (spec.isFile()) {
+              const readiness = await tasks.readiness({
+                agent: input.agent,
+                feature,
+                workspace: target.root,
+                ...signalOption(input.signal),
+              })
+              ready = readiness.ready.length > 0
+            }
+          } catch (error) {
+            if (!isNotFound(error)) warnings.push(`${target.root} ${feature}: ${errorText(error)}`)
+          }
+          options.push({ workspace: target.root, workspaceTitle: target.title, feature, ready })
+        }
+      }
+      options.sort((left, right) => (
+        left.workspaceTitle.localeCompare(right.workspaceTitle)
+          || left.workspace.localeCompare(right.workspace)
+          || left.feature.localeCompare(right.feature)
+      ))
+
+      const resolved: PortfolioControllerDispatchResolution[] = []
+      const ambiguous: PortfolioControllerDispatchAmbiguity[] = []
+      const unresolved: PortfolioControllerDispatchUnknown[] = []
+      for (const shortId of shortIds) {
+        const matches = options.filter(option => `${option.workspaceTitle}.${option.feature}` === shortId)
+        if (matches.length === 1) {
+          resolved.push({ shortId, ...matches[0] as PortfolioControllerDispatchOption })
+        } else if (matches.length > 1) {
+          ambiguous.push({
+            shortId,
+            candidates: matches.map(option => ({
+              workspace: option.workspace,
+              workspaceTitle: option.workspaceTitle,
+              feature: option.feature,
+              ready: option.ready,
+            })),
+          })
+        } else {
+          unresolved.push({
+            shortId,
+            message: `No known Workspace title and feature match the short id ${JSON.stringify(shortId)}. `
+              + 'A short id uses the Workspace title (not a directory path) and the feature directory name, '
+              + 'for example <workspaceTitle>.<feature>. Ask the human rather than guessing a root.',
+          })
+        }
+      }
+
+      const lines: string[] = []
+      if (shortIds.length === 0) {
+        lines.push(options.length === 0
+          ? 'No known Workspace requirement is available to dispatch.'
+          : `${options.length} known requirement(s) across ${listing.workspaces.length} Workspace(s) are available to dispatch. `
+            + `Show them on one multi-select ask_user_question card: ${options
+              .map(option => `${option.workspaceTitle} · ${option.feature} (${option.ready ? 'ready' : 'not ready'} at ${option.workspace})`)
+              .join('; ')}.`)
+      } else {
+        if (resolved.length > 0) {
+          lines.push(`Resolved ${resolved.length} short id(s): ${resolved
+            .map(item => `${item.shortId} -> ${item.workspace} ${item.feature}`)
+            .join('; ')}.`)
+        }
+        if (ambiguous.length > 0) {
+          lines.push(`Ambiguous ${ambiguous.length} short id(s): ${ambiguous
+            .map(item => `${item.shortId} matches ${item.candidates
+              .map(candidate => `${candidate.workspaceTitle} ${candidate.feature} at ${candidate.workspace}`)
+              .join(' | ')}`)
+            .join('; ')}. Ask the human to choose the full Workspace root path; do not authorize before the choice.`)
+        }
+        if (unresolved.length > 0) {
+          lines.push(`Unresolved ${unresolved.length} short id(s): ${unresolved
+            .map(item => `${item.shortId} (${item.message})`)
+            .join('; ')}.`)
+        }
+      }
+      if (warnings.length > 0) lines.push(`Warnings: ${warnings.join('; ')}.`)
+      return { options, resolved, ambiguous, unresolved, warnings, message: lines.join(' ') }
+    },
+
     async needYou(input) {
       assertController(input.agent)
       input.signal?.throwIfAborted()
@@ -1764,8 +1933,8 @@ export function createPortfolioControllerOperations(
       if (invocationSeq === undefined) {
         throw new BatchAuthorizationError(
           'human-invocation-required',
-          'A batch is authorized only after the human explicitly invokes /workspace-batch in the Portfolio Controller Session. '
-            + 'The model cannot authorize a batch on its own; ask the human to issue /workspace-batch.',
+          'A batch is authorized only after the human explicitly invokes /workspace-dispatch in the Portfolio Controller Session. '
+            + 'The model cannot authorize a batch on its own; ask the human to issue /workspace-dispatch.',
         )
       }
       const allReady = input.allReady === true
@@ -1817,8 +1986,8 @@ export function createPortfolioControllerOperations(
         if (invocationSeq <= consumed) {
           throw new BatchAuthorizationError(
             'human-invocation-consumed',
-            'This /workspace-batch invocation was already consumed by a batch authorization or revoke. '
-              + 'A new batch command needs a new explicit human /workspace-batch invocation.',
+            'This /workspace-dispatch invocation was already consumed by a batch authorization or revoke. '
+              + 'A new batch command needs a new explicit human /workspace-dispatch invocation.',
             { invocationSeq, consumedInvocationSeq: consumed },
           )
         }
@@ -1969,7 +2138,7 @@ export function createPortfolioControllerOperations(
       if (invocationSeq === undefined) {
         throw new BatchAuthorizationError(
           'human-invocation-required',
-          'A batch revoke needs an explicit human /workspace-batch revoke invocation in the Portfolio Controller Session.',
+          'A batch revoke needs an explicit human /workspace-dispatch revoke invocation in the Portfolio Controller Session.',
         )
       }
       const now = Date.now()
@@ -1992,8 +2161,8 @@ export function createPortfolioControllerOperations(
         if (invocationSeq <= consumed) {
           throw new BatchAuthorizationError(
             'human-invocation-consumed',
-            'This /workspace-batch invocation was already consumed by a batch authorization or revoke. '
-              + 'A new batch command needs a new explicit human /workspace-batch invocation.',
+            'This /workspace-dispatch invocation was already consumed by a batch authorization or revoke. '
+              + 'A new batch command needs a new explicit human /workspace-dispatch invocation.',
             { invocationSeq, consumedInvocationSeq: consumed },
           )
         }

@@ -27,7 +27,7 @@ test('a completed delegated run is not recorded as run-start-failed after its or
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-scope-race', ['repo-a'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const controller = await ensureTestController(ctx, host, provider)
 
   const delegated = await callTool(ctx, controller, 'superagent_portfolio', {

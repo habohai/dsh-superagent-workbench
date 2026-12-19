@@ -121,9 +121,9 @@ async function ensureController() {
   return ctx.agents.get(controllerSessionId)
 }
 
-async function invokeWorkspaceBatch(controller, text = '/workspace-batch') {
+async function invokeWorkspaceBatch(controller, text = '/workspace-dispatch') {
   controller.followup({
-    id: `workspace-batch-${Math.random().toString(36).slice(2)}`,
+    id: `workspace-dispatch-${Math.random().toString(36).slice(2)}`,
     role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
@@ -132,8 +132,8 @@ async function invokeWorkspaceBatch(controller, text = '/workspace-batch') {
   assert.ok(
     controller.session.snapshotEvents().some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-batch'),
-    'the real Host injected the workspace-batch skill for the human invocation',
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the workspace-dispatch skill for the human invocation',
   )
 }
 
@@ -517,20 +517,20 @@ test('an active run authority authorizes only the controller; the planning Sessi
     'the authority never issues a grant for the planning Session',
   )
 
-  // Even a human /workspace-implement-spec invocation in the planning Session
+  // Even a human /workspace-dispatch invocation in the planning Session
   // no longer authorizes anything: run authorization converged on the controller.
   target.agent.followup({
-    id: 'workspace-implement-spec-main',
+    id: 'workspace-dispatch-main',
     role: 'user',
-    content: [{ type: 'text', text: '/workspace-implement-spec' }],
+    content: [{ type: 'text', text: '/workspace-dispatch' }],
     source: { kind: 'user' },
   })
   await target.agent.whenIdle()
   assert.ok(
     target.agent.session.snapshotEvents().some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-implement-spec'),
-    'the real Host injected the human /workspace-implement-spec invocation',
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the human /workspace-dispatch invocation',
   )
   const again = await callTool(ctx, target.agent, RUN_TOOL, {
     action: 'delegate',

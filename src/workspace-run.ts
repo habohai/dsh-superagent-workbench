@@ -1,5 +1,5 @@
 /**
- * Plugin-owned run state and handoff records for `/workspace-run`.
+ * Plugin-owned run state and handoff records for the Host run loop.
  *
  * The run record lives in this plugin's own DSH data directory, never in the
  * Workspace documents. It records which explicit human invocation was consumed

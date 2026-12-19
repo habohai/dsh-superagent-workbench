@@ -11,9 +11,8 @@ function read(path: string): string {
 
 const toSpec = readSkillBody('assets/skills/workspace-to-spec.md')
 const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
-const implementSpec = readSkillBody('assets/skills/workspace-implement-spec.md')
 const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
-const workspaceBatch = readSkillBody('assets/skills/workspace-batch.md')
+const workspaceDispatch = readSkillBody('assets/skills/workspace-dispatch.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -62,7 +61,7 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /external issue tracker/)
   assert.match(toTickets, /does not create Task worktrees/)
   assert.match(toTickets, /dispatch Workers/)
-  assert.match(toTickets, /workspace-implement-spec/)
+  assert.match(toTickets, /workspace-dispatch/)
 })
 
 test('ticket and spec guidance put the full pnpm check on the Host gate, not the Worker', () => {
@@ -74,40 +73,63 @@ test('ticket and spec guidance put the full pnpm check on the Host gate, not the
   assert.match(toSpecText, /full `pnpm check`/i)
 })
 
-test('run guidance renders old full-check acceptance in the two-layer form and keeps testEnvironment narrow', () => {
-  const runSkill = readSkillBody('assets/skills/workspace-run.md')
-  assert.match(runSkill, /old[- ]template/i)
-  assert.match(runSkill, /two-layer form/i)
-  assert.match(runSkill, /Never put the full-suite command in `testEnvironment`/i)
-  assert.match(runSkill, /pnpm check/)
-  const implementSpecText = readSkillBody('assets/skills/workspace-implement-spec.md')
-  assert.match(implementSpecText, /full-suite `pnpm check`/i)
-  assert.match(implementSpecText, /not\s+edited/i)
+test('dispatch run guidance renders old full-check acceptance in the two-layer form and keeps testEnvironment narrow', () => {
+  assert.match(workspaceDispatch, /old[- ]template/i)
+  assert.match(workspaceDispatch, /two-layer form/i)
+  assert.match(workspaceDispatch, /Never put the full-suite command in `testEnvironment`/i)
+  assert.match(workspaceDispatch, /pnpm check/)
 })
 
-test('run guidance names the role labels and the hierarchical subagent names', () => {
-  const runSkill = readSkillBody('assets/skills/workspace-run.md')
-  assert.match(runSkill, /`Orchestrator · <feature>`/)
-  assert.match(runSkill, /`编排者 · <feature>`/)
-  assert.match(runSkill, /`Worker · <taskId>`/)
-  assert.match(runSkill, /`orchestrator-` and `worker-` prefixes/)
-  assert.match(runSkill, /hover origin card/)
+test('dispatch run guidance names the role labels and the hierarchical subagent names', () => {
+  assert.match(workspaceDispatch, /Orchestrator/)
+  assert.match(workspaceDispatch, /Worker · <taskId>/)
+  assert.match(workspaceDispatch, /orchestrator scopes|Run Orchestrator/)
 })
 
-test('workspace-implement-spec is a thin alias of the shared workspace-run loop and authorization', () => {
-  assert.match(implementSpec, /thin alias of `workspace-run`/)
-  assert.match(implementSpec, /same Host\s+`superagent_run` loop/)
-  assert.match(implementSpec, /not a second orchestrator or run\s+store/)
-  assert.match(implementSpec, /one authorization, one run state, the same lease/)
-  assert.match(implementSpec, /workspace-run\.md/)
-  assert.match(implementSpec, /## 未决问题/)
-  assert.match(implementSpec, /explicit confirmation/)
-  assert.match(implementSpec, /not a\s+hard gate/)
-  assert.match(implementSpec, /does not claim shared understanding/)
-  assert.match(implementSpec, /consumed once/)
-  assert.match(implementSpec, /`\/workspace-run` remains\s+available/)
-  assert.match(implementSpec, /does not create a second run state/)
-  assert.match(implementSpec, /never uses an external issue tracker or Gitee/)
+test('workspace-dispatch clearly states the visible workflow change and the single/batch command', () => {
+  assert.match(workspaceDispatch, /replaces the removed/)
+  assert.match(workspaceDispatch, /`\/workspace-implement-spec`, `\/workspace-run` and `\/workspace-batch`/)
+  assert.match(workspaceDispatch, /those names no longer exist/)
+  assert.match(workspaceDispatch, /single and batch are the same command/i)
+  assert.match(workspaceDispatch, /one-item batch record/)
+  assert.match(workspaceDispatch, /multi-item batch record/)
+  assert.match(workspaceDispatch, /human-invocable only/)
+  assert.match(workspaceDispatch, /model cannot\s+schedule anything by itself/i)
+  assert.match(workspaceDispatch, /multi_select` is `true`/)
+  assert.match(workspaceDispatch, /ask_user_question/)
+  assert.match(workspaceDispatch, /\{workspaceTitle\}\.\{feature\}/)
+  assert.match(workspaceDispatch, /never the directory path|not a directory path/i)
+  assert.match(workspaceDispatch, /ambiguous/i)
+  assert.match(workspaceDispatch, /full Workspace root path/)
+  assert.match(workspaceDispatch, /do not authorize.*before the human has chosen|do not authorize before the choice/i)
+  assert.match(workspaceDispatch, /dispatch_options/)
+  assert.match(workspaceDispatch, /shortIds/)
+  assert.match(workspaceDispatch, /24 hour/)
+  assert.match(workspaceDispatch, /revoke/)
+  assert.match(workspaceDispatch, /batches\.json/)
+})
+
+test('workspace-dispatch authorizes one batch and opens only its pending items', () => {
+  assert.match(workspaceDispatch, /Portfolio Controller Session/)
+  assert.match(workspaceDispatch, /batch_authorize/)
+  assert.match(workspaceDispatch, /allReady/)
+  assert.match(workspaceDispatch, /all ready/)
+  assert.match(workspaceDispatch, /batch_open/)
+  assert.match(workspaceDispatch, /batch_status/)
+  assert.match(workspaceDispatch, /batch_revoke/)
+  assert.match(workspaceDispatch, /authority_status/)
+  assert.match(workspaceDispatch, /run authority/)
+  assert.match(workspaceDispatch, /SUPERAGENT_AUTO_SCHEDULE/)
+  assert.match(workspaceDispatch, /Automatic scheduling under the run authority/)
+  assert.match(workspaceDispatch, /union/)
+  assert.match(workspaceDispatch, /24 hour/)
+  assert.match(workspaceDispatch, /revoked/)
+  assert.match(workspaceDispatch, /expired/)
+  assert.match(workspaceDispatch, /never cross/)
+  assert.match(workspaceDispatch, /authorizedBy/)
+  assert.match(workspaceDispatch, /Host restart/i)
+  assert.match(workspaceDispatch, /never creates or edits tickets/)
+  assert.match(workspaceDispatch, /superagent_review/)
 })
 
 test('workspace-report-bug writes a local bug Task ticket with the embedded diagnosis protocol', () => {
@@ -158,14 +180,21 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
     for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
       assert.equal(text.includes(`/${bare}`), false, `${path} does not send users to the external short command ${bare}`)
     }
-    for (const name of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec']) {
+    for (const name of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-dispatch']) {
       assert.ok(text.includes(name), `${path} names ${name}`)
     }
+    for (const removed of ['workspace-run', 'workspace-implement-spec', 'workspace-batch']) {
+      if (text.includes(`/${removed}`)) {
+        assert.match(
+          text,
+          /已删除|deleted|no longer registered|旧名不再注册|removed/i,
+          `${path} only mentions /${removed} as a removed command`,
+        )
+      }
+    }
   }
-  const runSkill = readSkillBody('assets/skills/workspace-run.md')
-  assert.ok(runSkill.includes('workspace-implement-spec'), 'the run skill names its thin alias')
   for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
-    assert.equal(runSkill.includes(`/${bare}`), false, `assets/skills/workspace-run.md does not send users to the external short command ${bare}`)
+    assert.equal(workspaceDispatch.includes(`/${bare}`), false, `assets/skills/workspace-dispatch.md does not send users to the external short command ${bare}`)
   }
 
   for (const path of ['README.md', 'README.en.md', 'docs/detail/tasks.md', 'docs/detail/tasks.en.md']) {
@@ -176,29 +205,6 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
     assert.match(text, /Blocked by/, `${path} names the ticket dependency field`)
     assert.match(text, /vertical|垂直/, `${path} requires vertical slicing`)
   }
-})
-
-test('workspace-batch authorizes one batch and opens only its pending items', () => {
-  assert.match(workspaceBatch, /Portfolio Controller Session/)
-  assert.match(workspaceBatch, /batch_authorize/)
-  assert.match(workspaceBatch, /allReady/)
-  assert.match(workspaceBatch, /"all ready"/)
-  assert.match(workspaceBatch, /batch_open/)
-  assert.match(workspaceBatch, /batch_status/)
-  assert.match(workspaceBatch, /batch_revoke/)
-  assert.match(workspaceBatch, /authority_status/)
-  assert.match(workspaceBatch, /run authority/)
-  assert.match(workspaceBatch, /SUPERAGENT_AUTO_SCHEDULE/)
-  assert.match(workspaceBatch, /Automatic scheduling under the run authority/)
-  assert.match(workspaceBatch, /union/)
-  assert.match(workspaceBatch, /batches\.json/)
-  assert.match(workspaceBatch, /24 hour/)
-  assert.match(workspaceBatch, /revoked/)
-  assert.match(workspaceBatch, /expired/)
-  assert.match(workspaceBatch, /never cross/)
-  assert.match(workspaceBatch, /authorizedBy/)
-  assert.match(workspaceBatch, /Host restart/i)
-  assert.match(workspaceBatch, /never creates or edits tickets/)
 })
 
 function flattenedToSpec(): string {

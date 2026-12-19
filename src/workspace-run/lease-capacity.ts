@@ -46,8 +46,8 @@ export async function acquireRunLease(
     throw new WorkspaceRunError(
       active === 'recovery' ? 'workspace-busy' : 'run-in-progress',
       active === 'recovery'
-        ? `A recovery pass is active for feature ${feature} of this Workspace; wait for it to finish before starting /workspace-run.${holder}`
-        : `A /workspace-run loop is already active for feature ${feature} of this Workspace.${holder}`,
+        ? `A recovery pass is active for feature ${feature} of this Workspace; wait for it to finish before starting a run.${holder}`
+        : `A run loop is already active for feature ${feature} of this Workspace.${holder}`,
       {
         active,
         ...(snapshot === undefined

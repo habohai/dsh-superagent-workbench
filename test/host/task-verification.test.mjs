@@ -216,7 +216,7 @@ test('runs the configured verification after each integration and continues the 
   await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
   await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01'), runPlan('demo', '02')])
   assert.equal(result.isError, false, result.text)
@@ -248,7 +248,7 @@ test('a verification failure blocks the ticket, stops the run, and preserves the
   const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
   await setVerifyControl(workspace, { default: 'fail' })
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01')])
   assert.equal(result.isError, false, result.text)
@@ -279,7 +279,7 @@ test('an unconfigured repository does not run verification and integrates as bef
   const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-unconfigured', ['repo-unconfigured'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-unconfigured'])])
   assert.equal(result.isError, false, result.text)
@@ -296,7 +296,7 @@ test('verification that leaves the requirement worktree dirty is reported and do
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
   await setVerifyControl(workspace, { default: 'dirty' })
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01')])
   assert.equal(result.isError, false, result.text)
@@ -318,7 +318,7 @@ test('a verification timeout blocks the ticket with a readable reason', async ()
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
   await setVerifyControl(workspace, { default: 'sleep' })
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const startedAt = Date.now()
   const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-timeout'])])
@@ -339,7 +339,7 @@ test('a missing verification command is a readable failure, never a silent skip'
   const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-missing', ['repo-missing'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-missing'])])
   assert.equal(result.isError, false, result.text)
@@ -358,7 +358,7 @@ test('an invalid verification config entry is a readable failure', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-empty', ['repo-empty'], provider)
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-empty'])])
   assert.equal(result.isError, false, result.text)
@@ -376,7 +376,7 @@ test('verification is mapped per repository and the failure is attributed to its
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
   await setVerifyControl(workspace, { 'repo-b': 'fail' })
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-a', 'repo-b'])])
   assert.equal(result.isError, false, result.text)
@@ -407,7 +407,7 @@ test('**Verify:** skip skips verification only when the ticket states a reason',
     ),
   )
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01')])
   assert.equal(result.isError, false, result.text)
@@ -438,7 +438,7 @@ test('a **Verify:** skip without a stated reason still runs verification', async
     ),
   )
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const result = await startRun(agent, grantId, [runPlan('demo', '01')])
   assert.equal(result.isError, false, result.text)
@@ -463,7 +463,7 @@ test('after the next authorization verification re-runs without re-dispatching t
   const requirement = join(workspace, 'repo-a')
   await setVerifyControl(workspace, { default: 'fail' })
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const firstGrant = await issueGrant(agent, 'demo')
   const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
   assert.equal(first.isError, false, first.text)
@@ -480,7 +480,7 @@ test('after the next authorization verification re-runs without re-dispatching t
 
   // The human authorizes the next run explicitly; the verification now passes.
   await setVerifyControl(workspace, { default: 'pass' })
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const secondGrant = await issueGrant(agent, 'demo')
   const second = await startRun(agent, secondGrant, [runPlan('demo', '01')])
   assert.equal(second.isError, false, second.text)
@@ -522,7 +522,7 @@ test('superagent_task integrate re-runs only verification for a verification-blo
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
   await setVerifyControl(workspace, { default: 'fail' })
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const firstGrant = await issueGrant(agent, 'demo')
   const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
   assert.equal(first.isError, false, first.text)

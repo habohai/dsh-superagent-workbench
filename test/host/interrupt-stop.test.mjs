@@ -156,7 +156,7 @@ function registerAdapter(provider, director) {
   return { mainCalls, orchestratorCalls }
 }
 
-async function followupUser(agent, text, skillName = 'workspace-run') {
+async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -164,13 +164,6 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  const events = agent.session.snapshotEvents()
-  assert.ok(
-    events.some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill instructions for the user message`,
-  )
 }
 
 async function waitUntil(predicate, label, timeoutMs = 20000) {
@@ -326,7 +319,7 @@ test('hard stop cancels the running Worker, blocks the Ticket, releases the leas
   await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
   const plan = [runPlan('demo', '01'), runPlan('demo', '02')]
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const startPromise = callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
@@ -396,7 +389,7 @@ test('hard stop cancels the running Worker, blocks the Ticket, releases the leas
   assert.equal(record?.status, 'stopped')
   assert.ok(record?.stoppedAt)
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const newGrantId = await issueGrant(agent, 'demo')
   assert.notEqual(newGrantId, grantId, 'the stopped run revoked its grant')
   const restart = await callTool(ctx, agent, RUN_TOOL, {
@@ -436,7 +429,7 @@ test('soft stop is the default: no new dispatch, and the running Worker finishes
   const ticket01 = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
   await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const startPromise = callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
@@ -599,7 +592,7 @@ test('the panel Session command stops the active run with the default soft mode'
   const { workspace, agent } = await createBoundWorkspace('stop-command', provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const startPromise = callTool(ctx, agent, RUN_TOOL, {
     action: 'start',

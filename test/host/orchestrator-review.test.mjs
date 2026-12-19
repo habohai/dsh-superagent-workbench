@@ -125,7 +125,7 @@ test('the orchestrator performs the overall review after the run, refusing findi
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
@@ -226,7 +226,7 @@ test('the orchestrator can dispatch the read-only auxiliary reviewer for the ove
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-aux', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
@@ -339,7 +339,7 @@ test('the Host refuses completion without a pass overall review and wakes an orc
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-wake', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
@@ -446,7 +446,7 @@ test('a findings overall review marks the run needs-decision and surfaces it in 
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-findings-run', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
@@ -542,7 +542,7 @@ test('a run that stops on a failed Task triggers no overall review and surfaces 
   const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-failed-no-review', ['repo-a'], provider)
   await writeTicket(workspace, 'demo', '01-build-widget.md')
   await writeTestSpec(workspace, 'demo')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
   const controller = await ensureTestController(ctx, host, provider)
 const delegated = await callTool(ctx, controller, 'superagent_portfolio', {

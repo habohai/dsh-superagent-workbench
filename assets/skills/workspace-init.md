@@ -54,4 +54,4 @@ never invent them.
    ask any for range 3 or 4, and never ask for the range or requirement source
    through another tool.
 4. Stop when the selected range is finished. Do not continue to
-   `/workspace-run`, create tasks, or start Workers.
+   `/workspace-dispatch`, create tasks, or start Workers.

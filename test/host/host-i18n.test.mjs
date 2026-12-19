@@ -59,7 +59,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.deepEqual(repair.parameters.properties.status.enum, ['accepted', 'rejected', 'stale'])
 
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
-    assert.equal(skills.length, 9)
+    assert.equal(skills.length, 7)
     for (const skill of skills) {
       assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
     }

@@ -215,7 +215,7 @@ async function writeTicket(workspace, feature, fileName, content) {
   return path
 }
 
-async function followupUser(agent, text = '/workspace-run') {
+async function followupUser(agent, text = 'run this feature') {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -318,7 +318,7 @@ test('two features of one Workspace run in parallel; a second run of the same fe
   const alphaRecovery = await callTool(ctx, agent, RECOVER_TOOL, { feature: 'alpha' })
   assert.equal(alphaRecovery.isError, true, 'recovery for the live feature is refused')
   assert.match(alphaRecovery.text, /Cannot recover feature alpha/u)
-  assert.match(alphaRecovery.text, /live \/workspace-run loop/u)
+  assert.match(alphaRecovery.text, /live run loop/u)
 
   gates['alpha/01'].resolve()
   gates['beta/02'].resolve()

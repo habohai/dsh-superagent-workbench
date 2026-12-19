@@ -1,5 +1,5 @@
 /**
- * Grant authority for `/workspace-run`: resolving the bound Workspace root,
+ * Grant authority for the run loop: resolving the bound Workspace root,
  * validating an orchestrator's grant-carried Workspace root, and enforcing
  * that an orchestrator runs exactly the plan the Portfolio Controller delegated.
  *

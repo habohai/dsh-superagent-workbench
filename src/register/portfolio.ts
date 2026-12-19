@@ -1,6 +1,6 @@
 /**
  * Portfolio-domain registration: the Portfolio Controller, the durable run
- * authority, the batch tools and the `workspace-batch` skill.
+ * authority, the batch tools and the one `workspace-dispatch` command skill.
  *
  * The auto-scheduler itself is central (`index.ts` starts it and installs it
  * on `shared.autoSchedule` after all four registers ran); the portfolio
@@ -19,7 +19,7 @@ import type { PortfolioControllerOperations } from '../portfolio-controller.js'
 import { registerPortfolioControllerTools } from '../portfolio-controller-tools.js'
 import { createPortfolioRunAuthorityOperations } from '../portfolio-run-authority-operations.js'
 import { registerPortfolioAuthorityCommand } from '../portfolio-run-authority-operations.js'
-import { registerWorkspaceBatchSkill } from '../skills.js'
+import { registerWorkspaceDispatchSkill } from '../skills.js'
 
 export {
   BATCH_ITEM_TTL_MS,
@@ -111,7 +111,7 @@ export type {
   PortfolioAutoScheduleRuntime,
   PortfolioAutoScheduleWakeState,
 } from '../portfolio-auto-schedule.js'
-export { WORKSPACE_BATCH_SKILL_NAME } from '../skills.js'
+export { WORKSPACE_DISPATCH_SKILL_NAME } from '../skills.js'
 
 /** Operations the portfolio domain publishes for the deferred workspace command. */
 export interface PortfolioRegistration {
@@ -149,7 +149,7 @@ export function registerPortfolio(ctx: Context, shared: RegisterShared): void {
   })
   registerPortfolioAuthorityCommand(ctx, portfolioRunAuthorityOperations)
 
-  registerWorkspaceBatchSkill(ctx)
+  registerWorkspaceDispatchSkill(ctx)
 
   shared.portfolio = { portfolioControllerOperations }
 }

@@ -172,7 +172,7 @@ test('closeout timing runs the configured verification once after all integratio
   await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
   await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent)
   const pending = callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
@@ -211,7 +211,7 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
   await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'fail' }), 'utf8')
 
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const firstGrant = await issueGrant(agent)
   const first = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
@@ -240,7 +240,7 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   assert.equal(beforeRetry.at(-1).reference, 'verification:demo/02')
 
   await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'pass' }), 'utf8')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const secondGrant = await issueGrant(agent)
   const second = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',

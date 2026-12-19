@@ -1,5 +1,5 @@
 /**
- * Public facade for the `/workspace-run` operation domain.
+ * Public facade for the run orchestration operation domain.
  *
  * The implementation is split by responsibility under `src/workspace-run/`:
  * `contracts.ts` (public contracts/runtime types), `plan.ts` (feature/plan

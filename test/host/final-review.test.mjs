@@ -161,7 +161,7 @@ async function followupUser(agent, text) {
 setTestAutoReviewPass(false)
 
 async function runFeature(agent, feature, numbers) {
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const issued = await provisionTestOrchestrator(agent, feature)
   const started = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',

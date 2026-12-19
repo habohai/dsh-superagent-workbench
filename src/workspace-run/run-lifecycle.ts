@@ -1,5 +1,5 @@
 /**
- * Run lifecycle and state machine for one explicit `/workspace-run` start.
+ * Run lifecycle and state machine for one explicit run start.
  *
  * Responsibility: bound-root + grant validation before the lease, run record
  * creation/resume, state initialisation, the deterministic dispatch loop, the

@@ -285,7 +285,7 @@ function workerAdapter() {
   }
 }
 
-async function followupUser(agent, text, skillName = 'workspace-run') {
+async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -293,13 +293,6 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  const events = agent.session.snapshotEvents()
-  assert.ok(
-    events.some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill instructions for the user message`,
-  )
 }
 
 async function issueGrant(agent, feature) {
@@ -347,7 +340,7 @@ test('two contract repositories keep their own tags and the Task Packet referenc
   assert.match(contracts, /v2\.0\.0/u)
 
   // The run starts after the preflight and the Worker receives both tags.
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const started = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
@@ -454,7 +447,7 @@ test('a missing tag refuses the run start and raises a need_you row; it passes a
   runGit(['tag', 'v1.0.0'], join(base, 'contract-a-main'))
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
   const ticketBefore = await readFile(ticketPath, 'utf8')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const plan = runPlan('demo', '01', ['contract-a', 'contract-b'])
 
@@ -631,7 +624,7 @@ test('a recorded contract tag that does not exist locally refuses the run and na
     'contract-a': 'v1.0.0',
   })
   await writeTicket(workspace, 'demo', '01-build-widget.md')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
   const grantId = await issueGrant(agent, 'demo')
   const refused = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
