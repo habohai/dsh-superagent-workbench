@@ -19,6 +19,12 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'repository-add-invalid',
   'repository-add-conflict',
   'repository-add-failed',
+  'repository-not-in-table',
+  'repository-referenced',
+  'repository-worktree-dirty',
+  'repository-worktree-invalid',
+  'repository-table-conflict',
+  'repository-remove-failed',
 ] as const
 
 /** Stable failure code carried by a Workspace operation failure. */

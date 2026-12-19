@@ -31,6 +31,15 @@
 - 整体回滚：先校验所有行（类型、slot、分支名、路径）再开始克隆；克隆按提交顺序执行；任一行失败时，本次已克隆出的目录全部删除，`WORKSPACE.md` 保持原样不写。只有全部克隆成功才原子写入仓库表（临时文件 + rename）；写入前发现 `WORKSPACE.md` 被外部改动则取消并回滚。失败使用 `repository-add-invalid`（请求无效）、`repository-add-conflict`（slot 或表冲突）或 `repository-add-failed`（拉取/写入失败）错误码。
 - 旧四列无标记表照常读为全 `dev`，第一次批量接入会按 v2 表重写（加标记与类型 / 契约 tag 列）；外部改过或缺标记的扩展表仍由写保护拒绝。
 
+### 移除仓库
+
+- 开发仓、契约仓、参考仓都允许移除，三类共用同一条带护栏的 Host 操作（`RepositoryRemovalOperations.remove`）。面板入口在右侧栏页签的「仓库工作树」区块（「管理仓库」→ 每行「移除」→ 二次确认），经 `superagent-workspace` 的 `remove-repository` action（`repo: <槽位>`）；Agent 工具是 `superagent_repository`（`action: "remove"`、`repo: <槽位>`）。两个入口调用同一实现，规则不会分叉。
+- 引用护栏：仍有 `running` / `review` 的 Task 引用该仓库就拒绝并说明——引用来自该 Task 的 task worktree（`.scratch/<feature>/worktrees/<任务>/<slot>` 存在）或持久 run plan 给该 Task 分配了该仓库；错误里列出 Task id、执行状态与来源。worktree 与表行都保留。
+- 脏护栏：需求 worktree 的 `git status --porcelain` 非空（含未跟踪文件）就拒绝并列出脏路径；不 stash、不 commit、不 reset，worktree、改动与表行都保留。
+- 允许时：链接 worktree 用 `git worktree remove` 删除，独立 clone 删除目录；然后只移除 `WORKSPACE.md` 仓库表里该槽位的那一行，其它仓库、其它表行和表外文本保持不变（旧四列表按仓库表写入规则升级为 v2）。worktree 目录已经缺失时只同步表行并说明。
+- 槽位不在仓库表、仓库表写守卫冲突、worktree 不是 Git worktree 或读不到 Git 状态时同样拒绝并保留现场；被拒绝的移除不会改动任何文件或表行。
+- 移除成功后，面板重新读取 `repositories` 并派发 `window` 事件，让「环境」分栏的仓库行同步刷新；面板的仓库列表只在点开「管理仓库」时读取只读 `repositories` action（没有命令回退，不写会话时间线）。
+
 ### 主干边界
 
 - 主干按仓库 remote HEAD 记录判定（`refs/remotes/<remote>/HEAD` 指向的分支）；保留字 `main` / `master` 永远是主干。

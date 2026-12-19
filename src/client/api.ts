@@ -260,6 +260,7 @@ export interface WorkspaceRequest {
     | 'need-you'
     | 'controller-session'
     | 'add-repositories'
+    | 'remove-repository'
   path?: string
   title?: string
   takeover?: boolean
@@ -267,6 +268,8 @@ export interface WorkspaceRequest {
   requirementSource?: string
   /** Bulk rows for the add-repositories action. */
   repositories?: RepositoryAddRequest[]
+  /** Repository slot for remove-repository. */
+  repo?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */

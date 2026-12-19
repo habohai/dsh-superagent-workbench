@@ -14,6 +14,8 @@ import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
+import { RepositoryRemovalError } from './repository-removal.js'
+import type { RepositoryRemovalOperations } from './repository-removal.js'
 import { encodeWorkspaceCommandError } from './workspace-error-contract.js'
 import { isRepositoryKind } from './repository-state-contract.js'
 import { REPOSITORY_ADD_MAX_BATCH } from './repository-add-contract.js'
@@ -40,6 +42,7 @@ type WorkspaceAction =
   | 'need-you'
   | 'controller-session'
   | 'add-repositories'
+  | 'remove-repository'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -55,6 +58,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'need-you',
   'controller-session',
   'add-repositories',
+  'remove-repository',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -68,6 +72,7 @@ interface WorkspaceCommandRequest {
   requirementSource?: string
   /** Bulk rows for the add-repositories action. */
   repositories?: RepositoryAddRequest[]
+  repo?: string
 }
 
 function requestError(message: string): WorkspaceOperationError {
@@ -133,7 +138,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError('Workspace command input must be a JSON object.')
   }
   const record = parsed as Record<string, unknown>
-  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories'])
+  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'repo'])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
   }
@@ -165,11 +170,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     }
   }
   const repositories = record.repositories === undefined ? undefined : parseRepositoryAddRows(record.repositories)
+  const repo = record.repo
+  if (repo !== undefined && (typeof repo !== 'string' || repo.trim() === '' || repo.length > 200)) {
+    throw requestError('repo must be a non-empty string of at most 200 characters.')
+  }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || takeover !== undefined
-      || range !== undefined || requirementSource !== undefined || repositories !== undefined) {
-      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, or repositories.`)
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined || repo !== undefined) {
+      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, repositories, or repo.`)
     }
   } else if (typedAction === 'add-repositories') {
     if (repositories === undefined) throw requestError('repositories is required for add-repositories.')
@@ -185,8 +194,14 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     } else if (range !== undefined || requirementSource !== undefined) {
       throw requestError(`range and requirementSource are only supported for init-select, not ${typedAction}.`)
     }
+  } else if (typedAction === 'remove-repository') {
+    if (path !== undefined) throw requestError('path is not supported for remove-repository.')
+    if (repo === undefined) throw requestError('repo is required for remove-repository.')
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
+  }
+  if (repo !== undefined && typedAction !== 'remove-repository') {
+    throw requestError(`repo is only supported for remove-repository, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import') {
     throw requestError(`title is only supported for create or import, not ${typedAction}.`)
@@ -211,6 +226,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(range === undefined ? {} : { range }),
     ...(requirementSource === undefined ? {} : { requirementSource }),
     ...(repositories === undefined ? {} : { repositories }),
+    ...(repo === undefined ? {} : { repo }),
   }
 }
 
@@ -218,6 +234,7 @@ async function executeRequest(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  repositoryRemovals: RepositoryRemovalOperations,
   controller: PortfolioControllerOperations,
   agent: Agent,
   request: WorkspaceCommandRequest,
@@ -289,6 +306,8 @@ async function executeRequest(
         repositories: request.repositories ?? [],
         signal,
       })
+    case 'remove-repository':
+      return await repositoryRemovals.remove({ agent, repo: request.repo ?? '', signal })
   }
 }
 
@@ -298,6 +317,7 @@ async function executeRequest(
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param repositoryRemovals - shared guarded repository removal operations.
  * @param controller - shared Portfolio Controller operations for the panel entry.
  */
 export function registerWorkspaceCommand(
@@ -305,6 +325,7 @@ export function registerWorkspaceCommand(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  repositoryRemovals: RepositoryRemovalOperations,
   controller: PortfolioControllerOperations,
 ): void {
   ctx.commands.register({
@@ -318,6 +339,7 @@ export function registerWorkspaceCommand(
           operations,
           initOperations,
           taskOperations,
+          repositoryRemovals,
           controller,
           invocation.agent,
           request,
@@ -328,6 +350,7 @@ export function registerWorkspaceCommand(
         return {
           kind: 'error',
           text: error instanceof WorkspaceOperationError || error instanceof RepositoryAddError
+            || error instanceof RepositoryRemovalError
             ? encodeWorkspaceCommandError(error.code, error.message)
             : error instanceof Error ? error.message : String(error),
         }

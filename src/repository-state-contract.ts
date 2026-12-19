@@ -47,6 +47,13 @@ export interface WorkspaceRepositoryState {
   shortCommit?: string
 }
 
+/**
+ * DOM event a successful repository removal dispatches on `window` so the
+ * Session panel's Environment rows re-read the repository table. It carries no
+ * payload and never crosses the Host/Client boundary.
+ */
+export const WORKSPACE_REPOSITORIES_CHANGED_EVENT = 'superagent-workbench:repositories-changed'
+
 /** Response of the read-only `repositories` action. */
 export interface WorkspaceRepositoriesRead {
   /**
