@@ -22,6 +22,7 @@ It is a complete successor to `dsh-feature-workbench`, developed from scratch ac
 - **Workspace**: the requirement directory, holding repository worktrees, `AGENTS.md`, `WORKSPACE.md`, `docs/`, `.scratch/<feature>/`, and context records.
 - **main Session**: the primary session bound to a Workspace. It handles initialization, task breakdown, resource allocation, Task Packets, Task acceptance, and integration, and does not directly write implementation; the feature's overall review belongs to the orchestrator and is hard-checked by the Host (see [Run orchestration](detail/runs.en.md), "Overall review and wrap-up").
 - **Worker**: a one-off temporary subagent execution. It receives only the Task Packet and its assigned context and returns a structured Report; it has no long-lived identity or semantic memory.
+- **Subagent labels and hierarchy**: DSH's own Subagents column is unchanged. The orchestrator's `startActivation` label is `Orchestrator · <feature>` / `编排者 · <feature>` (Host language), and a Worker's is `Worker · <taskId>`; the spawn `name` starts with `orchestrator-` / `worker-`, so `path` and the hover origin card show the hierarchy.
 - **Human**: decides the final PR and merge; explicitly triggers `/workspace-run`; handles Workspace takeover or authorization changes.
 
 ## Design principles
