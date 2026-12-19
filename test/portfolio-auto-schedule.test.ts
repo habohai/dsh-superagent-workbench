@@ -8,8 +8,10 @@ import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controll
 import {
   PORTFOLIO_AUTO_SCHEDULE_MARKER,
   PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX,
+  PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX,
   buildPortfolioAutoSchedulePrompt,
   createPortfolioAutoScheduler,
+  portfolioAutoScheduleStateVersion,
   scanPortfolioAutoSchedule,
 } from '../src/portfolio-auto-schedule.js'
 import type {
@@ -77,6 +79,20 @@ function runStore(state: WorkspaceRunState = { version: 1, sessions: {}, runs: {
 
 function grantStore(state: RunGrantState = { version: 1, grants: {} }) {
   return { read: async () => state }
+}
+
+function promptText(request: SessionPromptRequest): string {
+  return request.content.map(part => part.type === 'text' ? part.text : '').join('')
+}
+
+function promptState(text: string): { version: string; capturedAt?: string } | undefined {
+  const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX))
+  return line === undefined
+    ? undefined
+    : JSON.parse(line.slice(PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX.length)) as {
+        version: string
+        capturedAt?: string
+      }
 }
 
 test('automatic scheduling is inactive without an active run authority', async () => {
@@ -273,6 +289,50 @@ test('the wake message names only the scanned candidates and restates the constr
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ])
   assert.equal(text.includes('gamma'), false)
+
+  const state = promptState(text)
+  assert.ok(state, 'the message carries a machine-readable state line')
+  assert.equal(state.version, portfolioAutoScheduleStateVersion(candidates))
+  assert.match(state.version, /^[0-9a-f]{64}$/u)
+  assert.equal(state.capturedAt, undefined, 'no capture time is invented when the caller did not read one')
+})
+
+test('the auto-schedule state version is a deterministic content fingerprint of the candidate snapshot', () => {
+  const candidates: PortfolioAutoScheduleCandidate[] = [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01', 'alpha/02'] },
+    { workspace: '/ws/two', feature: 'beta', ready: ['beta/01'] },
+  ]
+  const version = portfolioAutoScheduleStateVersion(candidates)
+  assert.match(version, /^[0-9a-f]{64}$/u)
+  assert.equal(
+    portfolioAutoScheduleStateVersion([...candidates].reverse()),
+    version,
+    'the version is order-independent',
+  )
+  assert.equal(
+    portfolioAutoScheduleStateVersion([
+      { ...candidates[0]!, ready: ['alpha/02', 'alpha/01'] },
+      candidates[1]!,
+    ]),
+    version,
+    'the ready Task ids are a set, so reordering them does not change the version',
+  )
+  assert.notEqual(
+    portfolioAutoScheduleStateVersion([
+      candidates[0]!,
+      { ...candidates[1]!, ready: ['beta/01', 'beta/02'] },
+    ]),
+    version,
+    'a changed ready Task set changes the version',
+  )
+  assert.notEqual(
+    portfolioAutoScheduleStateVersion([
+      candidates[0]!,
+      { ...candidates[1]!, feature: 'gamma' },
+    ]),
+    version,
+    'a changed candidate feature changes the version',
+  )
 })
 
 function schedulerDeps(overrides: {
@@ -380,6 +440,43 @@ test('the scheduler wakes an idle or cold controller once per candidate signatur
   const regranted = await scheduler.tick()
   assert.equal(regranted.status, 'prompted', 'a new grant/update time is a new signature')
   assert.equal(prompts.length, 2)
+})
+
+test('a wake carries the state version and capturedAt of the live candidates at message generation', async () => {
+  const prompts: SessionPromptRequest[] = []
+  const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] })
+  const candidates: PortfolioAutoScheduleCandidate[] = [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
+  ]
+  const deps = schedulerDeps({ authority: active, prompts, candidates })
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock, wakeRetryMs: 10_000 })
+
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  const first = promptState(promptText(prompts[0]!))
+  assert.ok(first, 'the first wake carries a state line')
+  assert.equal(first.version, portfolioAutoScheduleStateVersion(candidates))
+  assert.equal(first.capturedAt, new Date(NOW).toISOString())
+
+  // After the tick scanned the state, and before the next message is
+  // generated, the live readiness moves on: alpha/02 becomes ready. The next
+  // wake must carry the post-change ready set, its version and the time those
+  // values were read, never the snapshot the earlier scan saw.
+  candidates[0] = { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01', 'alpha/02'] }
+  clock += 10_000
+  assert.equal((await scheduler.tick()).status, 'prompted')
+  const text = promptText(prompts[1]!)
+  const second = promptState(text)
+  assert.ok(second, 'the retry wake carries a state line')
+  assert.equal(second.version, portfolioAutoScheduleStateVersion(candidates))
+  assert.notEqual(second.version, first.version, 'the changed state yields a different version')
+  assert.equal(second.capturedAt, new Date(clock).toISOString())
+  assert.match(text, /alpha\/01, alpha\/02/u, 'the message names the post-change ready Tasks')
+  const pairs = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
+  assert.ok(pairs)
+  assert.deepEqual(JSON.parse(pairs.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01', 'alpha/02'] },
+  ])
 })
 
 test('the scheduler never prompts when the authorized scope has no ready feature', async () => {

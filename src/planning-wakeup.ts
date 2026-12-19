@@ -46,13 +46,14 @@
  * deliver while it was down.
  */
 
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { RepairRequestState } from './repair-requests.js'
+import { wakeupStateVersion } from './wakeup-state-version.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 
@@ -309,18 +310,18 @@ function inventorySignature(items: readonly PlanningWakeupItem[]): string {
   return items.map(itemKey).sort().join('\n')
 }
 
-function stateValueKey(item: PlanningWakeupItem): string {
+function stateValueKey(item: PlanningWakeupItem): unknown[] {
   if (item.kind === 'ticket') {
-    return JSON.stringify([
+    return [
       'ticket',
       item.workspace,
       item.feature,
       item.task,
       item.execution,
       item.waitsFor ?? null,
-    ])
+    ]
   }
-  return JSON.stringify([
+  return [
     'request',
     item.workspace,
     item.feature,
@@ -329,7 +330,7 @@ function stateValueKey(item: PlanningWakeupItem): string {
     item.requestKind,
     item.risk,
     item.status,
-  ])
+  ]
 }
 
 /**
@@ -346,8 +347,7 @@ function stateValueKey(item: PlanningWakeupItem): string {
  * @returns a SHA-256 hex digest of the state values.
  */
 export function planningWakeupStateVersion(items: readonly PlanningWakeupItem[]): string {
-  const canonical = items.map(stateValueKey).sort().join('\n')
-  return createHash('sha256').update(canonical).digest('hex')
+  return wakeupStateVersion(items.map(stateValueKey))
 }
 
 /**
