@@ -78,7 +78,7 @@
 - 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 明确区分，`Worker` 字段在运行时指向活动 Worker、空闲时为 `none`。
 - 旧票缺少执行字段时按 `pending` 处理；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立，不 fetch/rebase/push。
-- 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。
+- 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。拒绝的错误文本列出 `git status --porcelain` 的具体路径（每仓库至多前 5 个，其余给数量），区分未提交修改（uncommitted modifications）与未跟踪文件（untracked files），并提示常见原因是规划会话直接改了仓库文件；同一文本进入 run 的 `stopMessage` 与派生的 need_you 行。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；不建持久化文件，Worker Session log 是实际输入记录。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。
 - Worker 工具/skill 由 Task Packet 决定，经官方 `tools.restrict`/`guard` 限制；插件任务/上下文/初始化/编排工具对 Worker 禁用，`structured_output` 保留；Worker 不能写票或 Context。

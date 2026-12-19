@@ -5,6 +5,8 @@ import {
   deriveTaskStage,
   executionStateForReportStatus,
   latestWorkerReportEntry,
+  runDispatchFailedNeedYouRow,
+  RUN_DISPATCH_FAILED_ROW_PREFIX,
 } from '../src/task-stage.js'
 import type { ExecutionEntry } from '../src/task-tickets.js'
 
@@ -180,4 +182,18 @@ test('the latest Worker Report is chosen by execution number and ignores non-Wor
   ]
   assert.equal(latestWorkerReportEntry(entries)?.execution, 3)
   assert.equal(latestWorkerReportEntry([entries[1]!]), undefined)
+})
+
+test('a run that stopped before dispatch derives a blocked need-you row carrying its stopMessage', () => {
+  const row = runDispatchFailedNeedYouRow({
+    feature: 'demo',
+    message: 'Task demo/01 could not be prepared or dispatched: not clean: README.md',
+  })
+  assert.equal(row.id, `${RUN_DISPATCH_FAILED_ROW_PREFIX}demo`)
+  assert.equal(row.feature, 'demo')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.match(row.title, /README\.md/)
+  assert.match(row.message, /README\.md/)
+  const fallback = runDispatchFailedNeedYouRow({ feature: 'demo', message: '  ' })
+  assert.match(fallback.message, /stopped before dispatch/i)
 })

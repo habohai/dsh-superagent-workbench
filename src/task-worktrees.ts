@@ -367,7 +367,75 @@ async function worktreeStatus(
     { cwd: path, signal },
     `status in ${path}`,
   )
-  return stdout.trim()
+  // Keep the leading status column of the first porcelain line (` M path`):
+  // trimming the whole output would drop that space and shift the path.
+  return stdout.trimEnd()
+}
+
+/** Maximum number of dirty paths named per repository in the diagnostic. */
+export const DIRTY_WORKTREE_PATH_LIMIT = 5
+
+/** One repository whose requirement worktree is not clean. */
+export interface DirtyRequirementWorktree {
+  repo: string
+  path: string
+  /** Raw `git status --porcelain` lines for this repository. */
+  changes: readonly string[]
+}
+
+/**
+ * Summarize one repository's `git status --porcelain` lines for an error
+ * message. Uncommitted modifications and untracked files are distinguished,
+ * only the first few paths are named, and the remainder is counted.
+ * @param changes - raw porcelain lines (for example ` M README.md`, `?? notes.txt`).
+ * @param limit - maximum number of paths named in the summary.
+ * @returns the human-readable summary, or an empty string for no changes.
+ */
+export function describeDirtyWorktreeChanges(
+  changes: readonly string[],
+  limit: number = DIRTY_WORKTREE_PATH_LIMIT,
+): string {
+  const entries = changes
+    .filter(line => line.trim() !== '')
+    .map((line) => {
+      const code = line.slice(0, 2)
+      const raw = line.length > 3 ? line.slice(3) : line
+      return {
+        untracked: code === '??',
+        path: raw.trim() === '' ? line.trim() : raw.trim(),
+      }
+    })
+  if (entries.length === 0) return ''
+  const shown = entries.slice(0, Math.max(0, limit))
+  const modified = shown.filter(entry => !entry.untracked).map(entry => entry.path)
+  const untracked = shown.filter(entry => entry.untracked).map(entry => entry.path)
+  const parts: string[] = []
+  if (modified.length > 0) parts.push(`uncommitted modifications: ${modified.join(', ')}`)
+  if (untracked.length > 0) parts.push(`untracked files: ${untracked.join(', ')}`)
+  const hidden = entries.length - shown.length
+  if (hidden > 0) parts.push(`showing ${shown.length} of ${entries.length} dirty paths; ${hidden} more not shown`)
+  return parts.join('; ')
+}
+
+/**
+ * Build the pre-worktree cleanliness failure message. It names the concrete
+ * dirty paths of every unclean requirement worktree, distinguishes uncommitted
+ * modifications from untracked files, and hints at the common cause of a
+ * planning Session editing repository files directly.
+ * @param dirty - every unclean repository with its porcelain lines.
+ * @returns the complete error message.
+ */
+export function describeDirtyRequirementWorktrees(
+  dirty: readonly DirtyRequirementWorktree[],
+): string {
+  const facts = dirty.map(entry => (
+    `${entry.repo} (${entry.path}): ${entry.changes.length} dirty path(s); `
+      + describeDirtyWorktreeChanges(entry.changes)
+  )).join('; ')
+  return `Requirement worktree(s) are not clean: ${facts}. `
+    + 'Refusing to create task worktrees; nothing was stashed, committed, reset, or overwritten. '
+    + 'A common cause is the planning Session editing tracked repository files directly; '
+    + 'commit or clean these paths and retry the run.'
 }
 
 interface RepoPlan {
@@ -422,8 +490,7 @@ export async function createTaskWorktrees(input: CreateTaskWorktreesInput): Prom
   if (dirty.length > 0) {
     throw new TaskWorktreeError(
       'requirement-worktree-dirty',
-      `Requirement worktree(s) are not clean: ${dirty.map(entry => `${entry.repo} (${entry.path})`).join(', ')}. `
-        + 'Refusing to create task worktrees; nothing was stashed, committed, reset, or overwritten.',
+      describeDirtyRequirementWorktrees(dirty),
       { dirty },
     )
   }

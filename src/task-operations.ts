@@ -40,6 +40,7 @@ import {
   isWorkerReportEntry,
   latestWorkerReportEntry,
   orchestratorFailureNeedYouRow,
+  runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
 import type { TaskStage } from './task-stage.js'
@@ -843,6 +844,42 @@ function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
 }
 
 /**
+ * Build the synthetic `need-you` Task view for one run that stopped with
+ * `dispatch-failed` because a Task could not be prepared (for example a
+ * requirement worktree that is not clean). It is derived state, never a
+ * ticket: the id comes from the run row prefix and the message is the run's
+ * stopMessage, so the dirty paths reach the person without any ticket change.
+ */
+function runDispatchFailedView(record: WorkspaceRunRecord): TaskView {
+  const row = runDispatchFailedNeedYouRow({
+    feature: record.feature,
+    message: record.stopMessage ?? '',
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'run',
+    title: row.title,
+    file: '',
+    execution: 'failed',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['blocked'],
+  }
+}
+
+/**
  * Build the synthetic `need-you` Task view for one run stopped at
  * `needs-decision` because the overall review recorded findings. It is derived
  * state, never a ticket: the id comes from the run row prefix and no ticket
@@ -1163,8 +1200,11 @@ export function createTaskOperations(
           const runState = await new WorkspaceRunStore().read()
           for (const record of Object.values(runState.runs)) {
             if (record.workspace !== root) continue
-            if (record.status !== 'needs-decision') continue
-            tasks.push(runNeedsDecisionView(record))
+            if (record.status === 'needs-decision') {
+              tasks.push(runNeedsDecisionView(record))
+            } else if (record.status === 'stopped' && record.stopReason === 'dispatch-failed') {
+              tasks.push(runDispatchFailedView(record))
+            }
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
