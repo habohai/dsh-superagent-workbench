@@ -93,6 +93,8 @@
 - 3 个 flag 仍独立于 stage：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（有 `open` 的修复请求）；`counts = { total, done, blocked, ready }`，其中 `ready` 与 `TaskOperations.readiness().ready` 同一谓词，`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 同一判据，`done` 的当前 review 与 run 完成门禁同一判据（`reviewedTaskIds` 覆盖当前票集合且 verdict 为 `pass`）。
 - Workspace 聚合的 `sessions` 段是 Workspace 级的（不按 feature 重复）：`controller` / `planning` / `orchestrators` / `workers`，每项 `{ sessionId?, state }`，`state` 由 `ctx.agents.get(sessionId)` 现查为 `idle` / `busy` / `cold` / `unrecorded`。编排者 id 取 run record 的 `owner`（缺 `owner` 的旧记录退回 `mainSessionId`），Worker 只列 `execution=running` 的票上的活动 `worker`。投影只读：不修改票、run、grant、修复请求或会话，也不写任何文件。
 
+- 投影的两个只读暴露入口共用同一份实现：模型工具 `superagent_status`（`src/feature-state-tools.ts`，`src/index.ts` 注册）与面板只读 route 的 `action=state`（`src/workspace-read-route.ts`）。两者都只经 `createFeatureStateReader` 调用 `feature-state.ts` 的 `createFeatureStateOperations`；`runs.json` 的 run 记录只是它们每次现算的输入，只读入口不写 run 记录、租约、grant、修复请求或会话状态，连续调用结果稳定。工具入参 `{ workspace?, feature? }`（`feature` 省略时返回 Workspace 聚合 `{ workspace, features, sessions }`），route 的 `state` action 与 `overview` / `need-you` 同一套 admission / sessionId 校验并返回与工具相同的 Workspace 聚合（同一形状、同一取值）。形状只增不改，`stage` / `flags` 为开放字符串，未知值由消费方降级；两个入口不得各自实现或分叉形状。真实 Host 契约测试在 `test/host/feature-state-route.test.mjs`。
+
 ### run 域代码结构（`src/workspace-run/`）
 
 `src/workspace-run-operations.ts` 现在只是门面：原 public 导出、`WorkspaceRunError`、`resolveWorkspaceFeature` 与 `createWorkspaceRunOperations(ctx, deps)` 的签名均不变，调用方 import 路径不需要修改；实现按下述职责拆在 `src/workspace-run/`，由 `operations.ts` 组装。

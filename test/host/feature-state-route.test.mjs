@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool, snapshotDirectory } from './helpers/workspace-fixture.mjs'
+
+const STATUS_TOOL = 'superagent_status'
+const WORKSPACE_TOOL = 'superagent_workspace'
+const STATE_DIR = 'dsh-superagent-workbench'
+const WEBSERVER_PATCH = `- insert:
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: 127.0.0.1
+        port: 0
+`
+
+let host
+let ctx
+let pluginModule
+const handles = []
+
+before(async () => {
+  host = await openRealHost({ extraPatch: WEBSERVER_PATCH })
+  ctx = host.ctx
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  await waitForRoute()
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function newAgent(sessionId, cwd) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+function readUrl(query, path = pluginModule.WORKSPACE_PANEL_READ_PATH) {
+  const url = new URL(`http://webserver${path}`)
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) url.searchParams.set(key, value)
+  }
+  return url.toString()
+}
+
+async function readRoute(query, options = {}) {
+  const response = await ctx.webServer.readResource(
+    new Request(readUrl(query, options.path ?? pluginModule.WORKSPACE_PANEL_READ_PATH), {
+      method: options.method ?? 'GET',
+    }),
+    ctx.connection.browserPeer,
+  )
+  const text = await response.text()
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch {
+    value = undefined
+  }
+  return { response, status: response.status, text, value }
+}
+
+async function waitForRoute() {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const result = await readRoute({ sessionId: 'route-ready-probe', action: 'overview' })
+    if (result.response.headers.get('content-type')?.includes('application/json') === true) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error('the Superagent Workbench read route was not registered')
+}
+
+function stateTicket(number, title, execution, blockedBy = 'None (can start immediately)') {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the read-only feature-state projection.
+
+**Blocked by:** ${blockedBy}
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** none
+**Reports:** none
+`
+}
+
+async function writeFeature(root, feature, tickets) {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  for (const ticket of tickets) {
+    await writeFile(
+      join(directory, `${ticket.number}-task.md`),
+      stateTicket(ticket.number, ticket.title, ticket.execution, ticket.blockedBy),
+      'utf8',
+    )
+  }
+}
+
+async function snapshotOrEmpty(directory) {
+  try {
+    return await snapshotDirectory(directory)
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return {}
+    throw error
+  }
+}
+
+test('superagent_status and the read route state action return the same projection for one Workspace', async () => {
+  const base = await freshDir('feature-state-route')
+  const root = join(base, 'feat-state')
+  const agent = await newAgent('feature-state-agent', base)
+  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Feature State Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  // Three different projections: a ready feature that also carries flags, a
+  // spec-only empty feature, and an all-done feature with no current review.
+  await writeFeature(root, 'demo', [
+    { number: '01', title: 'Ready task', execution: 'pending' },
+    { number: '02', title: 'Blocked task', execution: 'blocked' },
+  ])
+  await mkdir(join(root, '.scratch', 'empty-feature'), { recursive: true })
+  await writeFile(join(root, '.scratch', 'empty-feature', 'spec.md'), '# empty-feature\n', 'utf8')
+  await writeFeature(root, 'unreviewed-feature', [
+    { number: '01', title: 'Done task', execution: 'done' },
+  ])
+
+  const dataDirectory = join(host.home, 'data', STATE_DIR)
+  const workspaceBefore = await snapshotDirectory(root)
+  const dataBefore = await snapshotOrEmpty(dataDirectory)
+
+  const viaTool = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(viaTool.isError, false, viaTool.text)
+  const projected = viaTool.result.value
+  assert.deepEqual(Object.keys(projected).sort(), ['features', 'sessions', 'workspace'])
+  assert.equal(projected.workspace, canonical)
+  assert.deepEqual(
+    projected.features.map(feature => feature.feature),
+    ['demo', 'empty-feature', 'unreviewed-feature'],
+  )
+  assert.deepEqual(projected.features.map(feature => feature.stage), ['ready', 'empty', 'unreviewed'])
+  assert.deepEqual(projected.features[0], {
+    feature: 'demo',
+    hasSpec: true,
+    stage: 'ready',
+    flags: ['blocked', 'awaiting-human'],
+    counts: { total: 2, done: 0, blocked: 1, ready: 1 },
+  })
+  assert.deepEqual(projected.features[1], {
+    feature: 'empty-feature',
+    hasSpec: true,
+    stage: 'empty',
+    flags: [],
+    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+  })
+  assert.deepEqual(projected.features[2], {
+    feature: 'unreviewed-feature',
+    hasSpec: true,
+    stage: 'unreviewed',
+    flags: [],
+    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+  })
+  assert.deepEqual(Object.keys(projected.sessions).sort(), [
+    'controller',
+    'orchestrators',
+    'planning',
+    'workers',
+  ])
+  assert.deepEqual(projected.sessions.orchestrators, [])
+  assert.deepEqual(projected.sessions.workers, [])
+
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(
+    route.value,
+    projected,
+    'the read route returns exactly the same shape and values as the tool for the same Workspace',
+  )
+
+  // The tool also answers one feature's projection, exactly the entry the
+  // Workspace projection already carries for that feature.
+  const oneFeature = await callTool(ctx, agent, STATUS_TOOL, { feature: 'demo' })
+  assert.equal(oneFeature.isError, false, oneFeature.text)
+  assert.deepEqual(oneFeature.result.value, projected.features[0])
+  assert.deepEqual(
+    Object.keys(oneFeature.result.value).sort(),
+    ['counts', 'feature', 'flags', 'hasSpec', 'stage'],
+  )
+
+  // Explicitly naming the same bound Workspace returns the same values.
+  const explicit = await callTool(ctx, agent, STATUS_TOOL, { workspace: canonical })
+  assert.equal(explicit.isError, false, explicit.text)
+  assert.deepEqual(explicit.result.value, projected)
+
+  // Repeated calls are stable and the read changes nothing.
+  const viaToolAgain = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.deepEqual(viaToolAgain.result.value, projected, 'the tool read is stable across calls')
+  const routeAgain = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.deepEqual(routeAgain.value, projected, 'the state route is stable across calls')
+
+  assert.deepEqual(
+    await snapshotDirectory(root),
+    workspaceBefore,
+    'no ticket, spec or .scratch file changed bytes and no file was added',
+  )
+  assert.deepEqual(
+    await snapshotOrEmpty(dataDirectory),
+    dataBefore,
+    'no run, grant, review, repair-request or Session state file changed',
+  )
+  const events = await agent.session.readEvents()
+  assert.equal(
+    events.filter(event => event.type === 'command/run').length,
+    0,
+    'the read-only entries log no panel command',
+  )
+})
+
+test('the state read keeps the shared read-route admission and reports readable errors', async () => {
+  const base = await freshDir('feature-state-validation')
+  const root = join(base, 'feat-state-validation')
+  const agent = await newAgent('feature-state-validation-agent', base)
+  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Feature State Validation Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  await writeFeature(root, 'demo', [
+    { number: '01', title: 'Ready task', execution: 'pending' },
+  ])
+
+  // Same sessionId / query admission as overview and need-you.
+  const missingSession = await readRoute({ action: 'state' })
+  assert.equal(missingSession.status, 400)
+  assert.equal(missingSession.value.error.code, 'invalid-request')
+
+  const missingAgent = 'feature-state-missing-agent'
+  const notLive = await readRoute({ sessionId: missingAgent, action: 'state' })
+  assert.equal(notLive.status, 404)
+  assert.equal(notLive.value.error.code, 'session-not-live')
+  assert.equal(ctx.agents.get(missingAgent), undefined, 'the state read never creates an Agent')
+
+  const withPath = await readRoute({ sessionId: agent.id, action: 'state', path: root })
+  assert.equal(withPath.status, 400)
+  assert.equal(withPath.value.error.code, 'invalid-request')
+  assert.match(withPath.value.error.message, /state read accepts no path/)
+
+  const unknownField = await readRoute({
+    sessionId: agent.id,
+    action: 'state',
+    feature: 'demo',
+  })
+  assert.equal(unknownField.status, 400)
+  assert.match(unknownField.value.error.message, /Unsupported read query field/)
+
+  // The state read uses the same bound-Workspace admission as need-you: a
+  // Session whose working directory is not a Superagent Workspace is refused.
+  const unbound = await newAgent('feature-state-unbound-agent', base)
+  const unboundRoute = await readRoute({ sessionId: unbound.id, action: 'state' })
+  assert.equal(unboundRoute.status, 404)
+  assert.equal(unboundRoute.value.error.code, 'workspace-not-found')
+  assert.match(unboundRoute.value.error.message, /not a Superagent Workspace/)
+
+  // The tool gives readable validation errors for an unknown feature and an
+  // unknown Workspace too (the unit tests cover the same paths in isolation).
+  const unknownFeature = await callTool(ctx, agent, STATUS_TOOL, { feature: 'missing' })
+  assert.equal(unknownFeature.isError, true)
+  assert.match(unknownFeature.text, /Unknown feature "missing"/)
+  assert.match(unknownFeature.text, /Workspace/)
+
+  const unknownWorkspace = await callTool(ctx, agent, STATUS_TOOL, {
+    workspace: join(base, 'never-a-workspace'),
+  })
+  assert.equal(unknownWorkspace.isError, true)
+  assert.match(unknownWorkspace.text, /does not exist|not a Superagent Workspace/i)
+})
