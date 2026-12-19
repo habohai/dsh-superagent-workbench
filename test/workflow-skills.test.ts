@@ -171,3 +171,68 @@ test('workspace-batch authorizes one batch and opens only its pending items', ()
   assert.match(workspaceBatch, /Host restart/i)
   assert.match(workspaceBatch, /never creates or edits tickets/)
 })
+
+function flattenedToSpec(): string {
+  return toSpec.replace(/\s+/gu, ' ')
+}
+
+/** The indented feature AGENTS.md template from the skill, dedented for byte measurement. */
+function featureAgentsTemplate(): string {
+  const match = /```markdown\n([\s\S]*?)```/u.exec(toSpec)
+  assert.notEqual(match, null, 'workspace-to-spec carries a markdown feature AGENTS.md template')
+  return (match?.[1] ?? '')
+    .split('\n')
+    .map(line => line.replace(/^ {5}/u, ''))
+    .join('\n')
+}
+
+test('workspace-to-spec drafts a short feature AGENTS.md from the existing spec', () => {
+  const text = flattenedToSpec()
+  assert.ok(text.includes('.scratch/<feature>/AGENTS.md'), 'the skill names the feature AGENTS.md path')
+  const template = featureAgentsTemplate()
+  for (const heading of ['## 目标', '## 已确认决策 / 非目标', '## 关键路径', '## 当前状态', '## 验证要求']) {
+    assert.ok(template.includes(heading), `the feature AGENTS.md template has ${heading}`)
+  }
+  for (const link of ['[spec.md](spec.md)', '[issues/](issues/)', '[context/](context/)']) {
+    assert.ok(template.includes(link), `the feature AGENTS.md template links ${link}`)
+  }
+  assert.ok(text.includes('With a spec, take the one-line goal from its `Problem Statement` / `Solution`'))
+  assert.ok(text.includes('take the confirmed decisions and non-goals from `## 决策 / 非目标` and `## Out of Scope`'))
+  assert.ok(text.includes('take the current state from the spec\'s `Status` line and the tickets'))
+  assert.ok(text.includes('take the verification requirement from `Testing Decisions` and each ticket\'s `**Verify:**` line'))
+  assert.ok(text.includes('written as `待补`'))
+  assert.ok(text.includes('Never turn an open question, a recommendation, or your own guess into a confirmed decision'))
+})
+
+test('workspace-to-spec summarizes the existing tickets when a feature has no spec', () => {
+  const text = flattenedToSpec()
+  assert.ok(text.includes('When the feature has no usable spec (no `.scratch/<feature>/spec.md`, or only a `待补` skeleton'))
+  assert.ok(text.includes('do not skip the file and do not write a placeholder-only file'))
+  assert.ok(text.includes('summarize the existing tickets'))
+  for (const field of ['titles', '`**What to build:**`', '`Status`', '`Blocked by`', '`Execution`']) {
+    assert.ok(text.includes(field), `the no-spec ticket summary draws on ${field}`)
+  }
+  assert.ok(text.includes('into the draft instead'))
+})
+
+test('workspace-to-spec never overwrites an existing feature AGENTS.md without explicit confirmation', () => {
+  const text = flattenedToSpec()
+  assert.ok(text.includes('Check whether the file already exists before writing'))
+  assert.ok(text.includes('leave it untouched and report that it was not overwritten'))
+  assert.ok(text.includes('Rewrite it only when the human explicitly confirms regeneration in this conversation'))
+  assert.ok(text.includes('A repeated `/workspace-to-spec` invocation alone is not that confirmation'))
+  assert.ok(text.includes('do not ask a question about it and do not rewrite it automatically'))
+})
+
+test('the feature AGENTS.md template stays within the 2KB budget', () => {
+  const template = featureAgentsTemplate()
+  const bytes = Buffer.byteLength(template, 'utf8')
+  assert.ok(bytes <= 2048, `the feature AGENTS.md template is ${bytes} bytes`)
+  assert.match(toSpec, /at most 2048 UTF-8 bytes/)
+  assert.match(toSpec, /about 2KB or less/)
+  const filled = template.replace(/<[^>\n]+>/gu, '来自现有 spec 或票的一句事实说明')
+  const filledBytes = Buffer.byteLength(filled, 'utf8')
+  assert.ok(filledBytes <= 2048, `a filled feature AGENTS.md template is ${filledBytes} bytes`)
+  assert.ok(template.includes('## 详情'), 'detail links have their own section')
+  assert.ok(template.includes('[spec.md](spec.md) · [issues/](issues/) · [context/](context/)'))
+})

@@ -68,10 +68,12 @@ export const WORKSPACE_GRILL_WITH_DOCS_SKILL_DESCRIPTION_ZH = "在 spec 之前�
 
 const TO_SPEC_DESCRIPTION = 'Plugin-local spec workflow: after the human explicitly invokes /workspace-to-spec, synthesize one feature\'s .scratch/<feature>/spec.md from the current conversation, Workspace documents, and existing grill decisions. '
   + 'Do not interview again; preserve confirmed Decisions / Non-goals, Impact on existing docs, and Open questions, fill missing spec sections, and mark unknown content 待补. '
+  + 'Then draft the feature\'s short .scratch/<feature>/AGENTS.md (about 2KB or less) from the existing spec and tickets only: one-line goal, confirmed decisions and non-goals, key paths, current state, and verification requirement, with 待补 for anything unsupported. '
+  + 'Never overwrite an existing AGENTS.md automatically; regenerating needs explicit human confirmation. When there is no spec, summarize the existing tickets instead. '
   + 'This workflow uses only local Workspace files, never an external issue tracker or Gitee work items.'
 
 /** Chinese text for workspace-to-spec skill description. */
-export const WORKSPACE_TO_SPEC_SKILL_DESCRIPTION_ZH = "插件本地的 spec 工作流：在人类显式调用 /workspace-to-spec 后，根据当前对话、Workspace 文档和已有 grill 决定整理一个 feature 的 .scratch/<feature>/spec.md。不重新访谈；保留已确认的「决策 / 非目标」「对既有文档的影响」和「未决问题」，补全缺失的 spec 章节，未知内容标 待补。只使用本地 Workspace 文件，绝不使用外部 issue tracker 或 Gitee 工作项。"
+export const WORKSPACE_TO_SPEC_SKILL_DESCRIPTION_ZH = "插件本地的 spec 工作流：在人类显式调用 /workspace-to-spec 后，根据当前对话、Workspace 文档和已有 grill 决定整理一个 feature 的 .scratch/<feature>/spec.md。不重新访谈；保留已确认的「决策 / 非目标」「对既有文档的影响」和「未决问题」，补全缺失的 spec 章节，未知内容标 待补。补全 spec 后再从现有 spec 与票生成该 feature 的短 .scratch/<feature>/AGENTS.md 初稿（约 ≤2KB：目标一句、已确认决策/非目标、关键路径、当前状态、验证要求；无依据写 待补）；已存在的文件绝不自动覆盖，重生成需人类显式确认；没有 spec 的 feature 从现有票摘要生成。只使用本地 Workspace 文件，绝不使用外部 issue tracker 或 Gitee 工作项。"
 
 const TO_TICKETS_DESCRIPTION = 'Plugin-local ticket workflow: after the human explicitly invokes /workspace-to-tickets, read one feature\'s spec and existing tickets, show a proposed vertical-slice breakdown with Blocked by, delivery scope, and granularity, wait for explicit human confirmation, then write one local .scratch/<feature>/issues/NN-*.md Task ticket per ticket. '
   + 'This ticket workflow never calls Gitee APIs, creates Gitee work items or PRs, or uses an external issue tracker.'
