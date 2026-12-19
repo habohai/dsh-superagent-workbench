@@ -51,6 +51,7 @@ export * from './register/workspace.js'
 export * from './register/tasks.js'
 export * from './register/runs.js'
 export * from './register/portfolio.js'
+export * from './feature-state.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'

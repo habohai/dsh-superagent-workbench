@@ -69,6 +69,26 @@
 - 收尾摘要包含已完成 Task、未决问题、仍未修复的 bug 票、可关闭的外部 issue、保留的工作树/分支和人工下一步；不自动改实现、创建 PR、push 或合并主干。
 - `close_issues` 仅主控可在人显式授权后调用（编排者被 `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN` 拒绝）：人可勾选收尾列出的具体 issue，或明确同意整批 `closeAllCloseable`；未授权时只返回可关闭列表且不动外部状态。关闭结果/失败原因回写票内，已关闭的 issue 不重复调用。
 
+### Feature 状态投影（`feature-state`）
+
+- run 记录只是 feature 投影的输入之一。`src/feature-state.ts` 从票、run、整体 review、修复请求与会话现算每个 feature 的 `{ feature, hasSpec, stage, flags, counts }`，不落盘、不缓存跨调用；完整定义见[任务与工作流](tasks.md) 的「Feature 状态投影」，此处记下与 run 的关系和同一套定义。
+- 8 个 stage 固定按下面的顺序判定，第一个命中即返回：`empty` → `done` → `unreviewed` → `running` → `waiting` → `ready` → `stalled` → `stopped`。
+
+| 顺序 | stage | 判据 |
+| --- | --- | --- |
+| 1 | `empty` | 没有 `.scratch/<feature>/spec.md`，或有 spec 但没有任何票 |
+| 2 | `done` | 票全部 `Execution: done`，且有覆盖当前全部票的 `pass` 整体 review |
+| 3 | `unreviewed` | 票全部 `Execution: done`，但没有当前的 `pass` 整体 review（含 run 停在 `waiting-review`） |
+| 4 | `running` | run 记录状态为 `running` |
+| 5 | `waiting` | run 记录状态为 `waiting-integration` |
+| 6 | `ready` | 存在 `execution=pending` 且 `Blocked by` 全部 done 的票（`TaskView.ready`） |
+| 7 | `stalled` | 没有可推进的票、没有 run 在跑，且 run 不是以 `stopped` / `failed` 结束（典型：票全部 blocked） |
+| 8 | `stopped` | run 以 `stopped` / `failed` 结束，且之后没有新的 ready 票（顺序 6 会先命中） |
+
+- run 状态映射：`running` → `running`（4）；`waiting-integration` → `waiting`（5）；`waiting-review` → `unreviewed`（3，不是 `waiting`：票已全 done 只差整体验收）；`stopped` / `failed` 在没有任何新 ready 票时才落到 `stopped`（8），之后出现 ready 票会先在 6 命中 `ready`；`completed` 只有「票全 done + 当前 pass 整体 review」才落到 `done`（2），否则按余下顺序判定。
+- 3 个 flag 仍独立于 stage：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（有 `open` 的修复请求）；`counts = { total, done, blocked, ready }`，其中 `ready` 与 `TaskOperations.readiness().ready` 同一谓词，`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 同一判据，`done` 的当前 review 与 run 完成门禁同一判据（`reviewedTaskIds` 覆盖当前票集合且 verdict 为 `pass`）。
+- Workspace 聚合的 `sessions` 段是 Workspace 级的（不按 feature 重复）：`controller` / `planning` / `orchestrators` / `workers`，每项 `{ sessionId?, state }`，`state` 由 `ctx.agents.get(sessionId)` 现查为 `idle` / `busy` / `cold` / `unrecorded`。编排者 id 取 run record 的 `owner`（缺 `owner` 的旧记录退回 `mainSessionId`），Worker 只列 `execution=running` 的票上的活动 `worker`。投影只读：不修改票、run、grant、修复请求或会话，也不写任何文件。
+
 ### run 域代码结构（`src/workspace-run/`）
 
 `src/workspace-run-operations.ts` 现在只是门面：原 public 导出、`WorkspaceRunError`、`resolveWorkspaceFeature` 与 `createWorkspaceRunOperations(ctx, deps)` 的签名均不变，调用方 import 路径不需要修改；实现按下述职责拆在 `src/workspace-run/`，由 `operations.ts` 组装。

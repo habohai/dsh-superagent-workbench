@@ -69,6 +69,26 @@ Back to the [DETAIL index](../DETAIL.en.md). This file covers only `/workspace-r
 - The wrap-up summary includes completed Tasks, open issues, still-unrepaired bug tickets, closeable external issues, preserved worktrees/branches, and human next steps; it does not automatically change implementation, create a PR, git push, or merge to trunk.
 - `close_issues` is available only to the main Session, after explicit human authorization (an orchestrator is refused with `ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN`): the human either selects the issues listed by the closeout or explicitly approves the whole `closeAllCloseable` batch; without authorization it only reports the closeable list and changes nothing external. Close results and failure reasons are written back onto the ticket, and an issue already recorded as closed is never closed twice.
 
+### Feature state projection (`feature-state`)
+
+- The run record is only one input of the feature projection. `src/feature-state.ts` computes each feature's `{ feature, hasSpec, stage, flags, counts }` from tickets, runs, the overall review, repair requests and Sessions without persisting or caching across calls; the full definitions are in the Feature state projection section of [Tasks and workflow](tasks.en.md), and this section records the run relation and the same definitions.
+- The eight stages are decided in the fixed order below, first hit wins: `empty` → `done` → `unreviewed` → `running` → `waiting` → `ready` → `stalled` → `stopped`.
+
+| Order | stage | Rule |
+| --- | --- | --- |
+| 1 | `empty` | no `.scratch/<feature>/spec.md`, or a spec with no ticket |
+| 2 | `done` | every ticket is `Execution: done` and a `pass` overall review covers all current tickets |
+| 3 | `unreviewed` | every ticket is `Execution: done` without a current `pass` overall review (including a run suspended at `waiting-review`) |
+| 4 | `running` | the run record status is `running` |
+| 5 | `waiting` | the run record status is `waiting-integration` |
+| 6 | `ready` | a ticket is `execution=pending` with every `Blocked by` done (`TaskView.ready`) |
+| 7 | `stalled` | no advanceable ticket, no run in flight, and the run did not end `stopped` / `failed` (typical: every ticket blocked) |
+| 8 | `stopped` | the run ended `stopped` / `failed` and no new ready ticket exists after it (rule 6 would have hit first) |
+
+- Run status mapping: `running` → `running` (4); `waiting-integration` → `waiting` (5); `waiting-review` → `unreviewed` (3, not `waiting`: every ticket is done and only the overall review is missing); `stopped` / `failed` reaches `stopped` (8) only with no new ready ticket — a later ready ticket hits `ready` at 6 first; `completed` reaches `done` (2) only when every ticket is done and the overall review is a current pass, otherwise the remaining order applies.
+- The three flags stay independent of the stage: `blocked` (a ticket with `execution=blocked`), `awaiting-human` (a ticket with `TaskView.stage === 'person'`), `repair-request` (an `open` repair request); `counts = { total, done, blocked, ready }`, where `ready` uses the same predicate as `TaskOperations.readiness().ready`, `awaiting-human` is the same criterion as `stage === 'person'` in `needYou()`, and the current review for `done` is the same criterion as the run completion gate (`reviewedTaskIds` covers the current ticket set and the verdict is `pass`).
+- The Workspace aggregate's `sessions` section is Workspace-level (not repeated per feature): `controller` / `planning` / `orchestrators` / `workers`, each `{ sessionId?, state }`, with `state` read live through `ctx.agents.get(sessionId)` as `idle` / `busy` / `cold` / `unrecorded`. The orchestrator id is the run record's `owner` (legacy records without `owner` fall back to `mainSessionId`), and Workers are only the active `worker` of `execution=running` tickets. The projection is read-only: it changes no ticket, run, grant, repair request or Session and writes no file.
+
 ### Run-domain code structure (`src/workspace-run/`)
 
 `src/workspace-run-operations.ts` is now only a facade: its public exports, `WorkspaceRunError`, `resolveWorkspaceFeature`, and the signature of `createWorkspaceRunOperations(ctx, deps)` are unchanged, so caller import paths stay the same. The implementation lives under `src/workspace-run/`, assembled by `operations.ts`:
