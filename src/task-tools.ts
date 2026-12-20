@@ -997,7 +997,7 @@ export function registerTaskTools(
           workspace: result.workspace,
           feature: result.feature,
           task: result.task,
-          changed: true,
+          changed: result.outcome !== 'superseded',
           execution: result.recordExecution,
           integration: {
             taskId: result.taskId,

@@ -94,6 +94,16 @@ export function createIntegrationQueue(
       return
     }
     const execution = integrated.execution
+    if (integrated.outcome === 'superseded') {
+      // The ticket left review while the request was in flight (an answer
+      // returned it to pending). The stale integration wrote nothing to the
+      // ticket; keep the run alive so the reopened pending Task is dispatched
+      // again in this run.
+      const message = `Task ${taskId} integration result was superseded: the Task left review while the integration was in flight, nothing was written to the ticket.`
+      if (!warnings.includes(message)) warnings.push(message)
+      await updateRunTask(taskId, { execution, lastOutcome: 'integration-superseded' })
+      return
+    }
     if (integrated.outcome === 'integrated') {
       if (verifyTiming === 'closeout' && integrated.verification?.outcome !== 'skipped') {
         for (const repo of integrated.repos) {
