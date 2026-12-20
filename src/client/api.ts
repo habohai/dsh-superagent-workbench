@@ -23,7 +23,12 @@ import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js
 import { isAddedRepository } from '../repository-add-contract.js'
 import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
 import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
-import type { WorkspacePanelAuthoritySummary, WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type {
+  WorkspacePanelAuthoritySummary,
+  WorkspacePanelRoleView,
+  WorkspacePanelSessionRole,
+  WorkspacePanelTicketRow,
+} from '../panel-read-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -152,11 +157,17 @@ export interface WorkspaceOverviewResult {
   workspaces: WorkspaceSummary[]
   init: InitStatusResult
   /**
-   * Role of this Session for the panel's authority / requirement blocks.
-   * Absent in an older Host response and then treated as `other` (no
-   * authority is shown or read).
+   * Role of this Session for the five-role workbench view. Absent in an older
+   * Host response; the Client then keeps the pre-role full panel (with no
+   * authority read, as before).
    */
   role?: WorkspacePanelSessionRole
+  /**
+   * Read-only run / ticket view of an orchestrator or Worker Session. The Host
+   * scopes it to this Session's own run or own ticket; absent for every other
+   * role.
+   */
+  view?: WorkspacePanelRoleView
 }
 
 export interface WorkspaceResult {
@@ -173,6 +184,8 @@ export interface NeedYouTaskRow {
   title: string
   waitsFor: NeedYouWaitingFor
   execution: string
+  /** Workspace root of a controller's cross-Workspace row. Absent for the Domain Lead read. */
+  workspace?: string
 }
 
 /** Result of the read-only need-you action. */
@@ -500,6 +513,36 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
   throw new WorkspaceClientError('Unexpected response from the Workspace list operation.', 'unexpectedList')
 }
 
+function isWorkspacePanelTicketRow(value: unknown): value is WorkspacePanelTicketRow {
+  return isJsonRecord(value)
+    && typeof value.id === 'string' && value.id !== ''
+    && typeof value.feature === 'string' && value.feature !== ''
+    && typeof value.number === 'string' && value.number !== ''
+    && typeof value.title === 'string'
+    && typeof value.execution === 'string'
+    && typeof value.stage === 'string'
+}
+
+/**
+ * Whether a value is the role-specific read-only workbench view the Host
+ * returns for an orchestrator (its own run) or a Worker (its own ticket).
+ */
+export function isWorkspacePanelRoleView(value: unknown): value is WorkspacePanelRoleView {
+  if (!isJsonRecord(value)) return false
+  if (value.kind === 'orchestrator') {
+    return typeof value.feature === 'string' && value.feature !== ''
+      && typeof value.runStatus === 'string'
+      && Array.isArray(value.tickets) && value.tickets.every(isWorkspacePanelTicketRow)
+      && isJsonRecord(value.progress)
+      && isNonNegativeCount(value.progress.total)
+      && isNonNegativeCount(value.progress.done)
+      && (value.stopReason === undefined || typeof value.stopReason === 'string')
+      && (value.waitReason === undefined || typeof value.waitReason === 'string')
+  }
+  if (value.kind === 'worker') return isWorkspacePanelTicketRow(value.ticket)
+  return false
+}
+
 /**
  * Read the combined Workspace list and bound-init status shape from one
  * command result.
@@ -508,12 +551,13 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
  */
 export function readWorkspaceOverview(value: unknown): WorkspaceOverviewResult {
   if (value !== null && typeof value === 'object') {
-    const record = value as { workspaces?: unknown; init?: unknown; role?: unknown }
+    const record = value as { workspaces?: unknown; init?: unknown; role?: unknown; view?: unknown }
     try {
       return {
         workspaces: readWorkspaceList({ workspaces: record.workspaces }),
         init: readInitStatus(record.init),
         ...(isWorkspacePanelSessionRole(record.role) ? { role: record.role } : {}),
+        ...(isWorkspacePanelRoleView(record.view) ? { view: record.view } : {}),
       }
     } catch {
       // Report one stable overview error for either malformed half.
