@@ -46,7 +46,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.equal(workspace.name, 'superagent_workspace')
     assert.deepEqual(workspace.parameters.properties.action.enum, [
       'list', 'inspect', 'create', 'import', 'enter', 'release', 'add-repositories',
-      'archive-feature', 'unarchive-feature',
+      'archive-feature', 'unarchive-feature', 'run-requirement',
     ], 'identifiers and enum values stay unchanged')
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
