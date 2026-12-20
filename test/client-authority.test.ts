@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
+import type { PortfolioAuthorityFeatureOption } from '../src/client/api.js'
 
 const require = createRequire(import.meta.url)
 
@@ -123,7 +124,7 @@ interface AuthorityHarness {
 
 function createAuthorityHarness(options: {
   initial?: AuthorityRecord
-  workspaces?: Array<{ root: string; title: string; features: string[] }>
+  workspaces?: Array<{ root: string; title: string; features: string[]; featureStates?: PortfolioAuthorityFeatureOption[] }>
 } = {}): AuthorityHarness {
   let record = options.initial === undefined ? undefined : structuredClone(options.initial)
   const requests: AuthorityRequest[] = []
@@ -325,6 +326,72 @@ test('the panel shows a scope chosen by the human command and revokes the active
     assert.match(after?.textContent ?? '', /Revoked/u)
     assert.match(after?.textContent ?? '', /only new starts are blocked/u)
     assert.equal(revokeButton.disabled, true, 'a revoked authority cannot be revoked again from the panel')
+  })
+})
+
+test('a completed pair already in the authority scope stays checked but is disabled', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'done-one',
+      hasSpec: true,
+      stage: 'done',
+      flags: [],
+      counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    },
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    },
+  ]
+  const initial: AuthorityRecord = {
+    id: 'authority-done',
+    scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'done-one' }] },
+    grantedBy: 'human',
+    grantedAt: '2026-12-17T20:00:00.000Z',
+    updatedAt: '2026-12-17T20:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{ root: '/w/one', title: 'One', features: ['done-one', 'alpha'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.equal(selectedRadio?.checked, true)
+
+    const done = section.querySelector<HTMLInputElement>('[data-authority-feature="done-one"]')
+    assert.ok(done, 'the completed pair is listed')
+    assert.equal(done.checked, true, 'the existing scope entry stays checked')
+    assert.equal(done.disabled, true, 'the completed pair cannot be edited any more')
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-completed]')
+    assert.ok(details, 'the completed pair is collapsed into the completed group')
+    assert.equal(details.open, false)
+    assert.equal(details.contains(done), true)
+
+    await click(done)
+    assert.equal(done.checked, true, 'a click cannot silently clear the existing scope entry')
+
+    const alpha = section.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
+    assert.ok(alpha, 'the unfinished pair is listed')
+    assert.equal(alpha.disabled, false, 'the unfinished pair stays selectable')
+    await click(alpha)
+    assert.equal(alpha.checked, true)
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'done-one' },
+        { workspace: '/w/one', feature: 'alpha' },
+      ],
+    })
   })
 })
 

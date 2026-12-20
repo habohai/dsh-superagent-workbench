@@ -306,6 +306,80 @@ function projectedHarness(): AuthorityHarness {
   }])
 }
 
+/**
+ * One feature per projection stage. Completed stages (`done` / `unreviewed`)
+ * are the only ones the panel may collapse and disable.
+ */
+const ALL_STAGE_STATES: PortfolioAuthorityFeatureOption[] = [
+  {
+    name: 'done-one',
+    hasSpec: true,
+    stage: 'done',
+    flags: ['awaiting-human'],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+  },
+  {
+    name: 'ready-one',
+    hasSpec: true,
+    stage: 'ready',
+    flags: [],
+    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+  },
+  {
+    name: 'unreviewed-one',
+    hasSpec: true,
+    stage: 'unreviewed',
+    flags: ['repair-request'],
+    counts: { total: 3, done: 3, blocked: 0, ready: 0 },
+  },
+  {
+    name: 'running-one',
+    hasSpec: true,
+    stage: 'running',
+    flags: [],
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+  },
+  {
+    name: 'waiting-one',
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+  },
+  {
+    name: 'stalled-one',
+    hasSpec: true,
+    stage: 'stalled',
+    flags: ['blocked'],
+    counts: { total: 2, done: 0, blocked: 1, ready: 0 },
+  },
+  {
+    name: 'stopped-one',
+    hasSpec: true,
+    stage: 'stopped',
+    flags: [],
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+  },
+  {
+    name: 'empty-one',
+    hasSpec: false,
+    stage: 'empty',
+    flags: [],
+    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+  },
+]
+
+const SELECTABLE_STAGES = ['ready-one', 'running-one', 'waiting-one', 'stalled-one', 'stopped-one', 'empty-one']
+
+function allStagesHarness(): AuthorityHarness {
+  return createAuthorityHarness([{
+    root: '/w/one',
+    title: 'One',
+    features: ALL_STAGE_STATES.map(state => state.name),
+    featureStates: ALL_STAGE_STATES,
+  }])
+}
+
 test('readPortfolioAuthorityOptions keeps the projection and accepts an old response without it', () => {
   const options = readPortfolioAuthorityOptions({
     workspaces: [{
@@ -396,6 +470,66 @@ test('each authority feature row renders the projected stage, flags and counts v
   })
 })
 
+test('done and unreviewed rows collapse into a closed Completed group with disabled checkboxes', async () => {
+  const harness = allStagesHarness()
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = await showSelectedOptions(container)
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-completed]')
+    assert.ok(details, 'the completed group is rendered')
+    assert.equal(details.open, false, 'the completed group is collapsed by default')
+    const summary = details.querySelector('summary')
+    assert.ok(summary, 'the group has a native expandable summary')
+    assert.match(summary.textContent ?? '', /Completed \(2\)/u)
+
+    const done = featureRow(container, 'done-one')
+    const unreviewed = featureRow(container, 'unreviewed-one')
+    assert.ok(details.contains(done), 'the done row lives inside the completed group')
+    assert.ok(details.contains(unreviewed), 'the unreviewed row lives inside the completed group')
+
+    for (const [feature, row] of [['done-one', done], ['unreviewed-one', unreviewed]] as const) {
+      const checkbox = row.querySelector<HTMLInputElement>(`[data-authority-feature="${feature}"]`)
+      assert.ok(checkbox, `${feature} renders a checkbox`)
+      assert.equal(checkbox.checked, false, `${feature} starts unchecked`)
+      assert.equal(checkbox.disabled, true, `${feature} is disabled and cannot be checked`)
+      await click(checkbox)
+      assert.equal(checkbox.checked, false, `${feature} stays unchecked after a click`)
+    }
+
+    // Every other stage stays outside the collapsed group and is selectable.
+    for (const feature of SELECTABLE_STAGES) {
+      const row = featureRow(container, feature)
+      assert.equal(details.contains(row), false, `${feature} is not collapsed into the completed group`)
+      const checkbox = row.querySelector<HTMLInputElement>(`[data-authority-feature="${feature}"]`)
+      assert.ok(checkbox, `${feature} renders a checkbox`)
+      assert.equal(checkbox.disabled, false, `${feature} stays selectable`)
+      assert.equal(checkbox.checked, false)
+      await click(checkbox)
+      assert.equal(checkbox.checked, true, `${feature} can be checked`)
+    }
+
+    // Expanding the group reveals the verbatim projection badges again.
+    await click(summary)
+    assert.equal(details.open, true, 'the summary expands the completed group')
+    assert.equal(details.contains(done), true)
+    assert.equal(stageText(done), 'done')
+    assert.deepEqual(flagElements(done).map(element => element.getAttribute('data-authority-feature-flag')), ['awaiting-human'])
+    assert.equal(countsText(done), '2/2 tickets done · 0 blocked · 0 ready')
+    assert.equal(stageText(unreviewed), 'unreviewed')
+    assert.deepEqual(flagElements(unreviewed).map(element => element.getAttribute('data-authority-feature-flag')), ['repair-request'])
+    assert.equal(countsText(unreviewed), '3/3 tickets done · 0 blocked · 0 ready')
+
+    // The disabled pairs never enter the granted scope.
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: SELECTABLE_STAGES.map(feature => ({ workspace: '/w/one', feature })),
+    })
+  })
+})
+
 test('an old options response without featureStates shows names only and still grants by pair', async () => {
   const harness = createAuthorityHarness([{
     root: '/w/one',
@@ -406,6 +540,8 @@ test('an old options response without featureStates shows names only and still g
     const section = await showSelectedOptions(container)
     assert.equal(section.querySelector('[data-authority-error]'), null)
 
+    assert.equal(section.querySelector('[data-authority-feature-completed]'), null, 'no completed group without the projection')
+
     const alpha = featureRow(container, 'alpha')
     assert.match(alpha.textContent ?? '', /alpha/u)
     assert.equal(alpha.querySelector('[data-authority-feature-stage]'), null)
@@ -414,6 +550,7 @@ test('an old options response without featureStates shows names only and still g
 
     const checkbox = alpha.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
     assert.ok(checkbox, 'the feature checkbox is still rendered by name')
+    assert.equal(checkbox.disabled, false, 'an older Host leaves the row selectable')
     await click(checkbox)
     assert.equal(checkbox.checked, true)
 
@@ -442,5 +579,8 @@ test('the three projected flags and counts follow the Client zh dictionary', asy
 
     const gamma = featureRow(container, 'gamma')
     assert.match(gamma.textContent ?? '', /修复请求/u)
+
+    const completed = container.querySelector<HTMLElement>('[data-authority-feature-completed] summary')
+    assert.match(completed?.textContent ?? '', /已完成 \(1\)/u)
   })
 })
