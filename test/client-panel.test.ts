@@ -504,7 +504,19 @@ test('the panel bulk repository form submits multiple rows in one add-repositori
     })
     await settle()
 
-    assert.ok(container.querySelector('[data-repo-add]'), 'the bound Workspace card carries the add form')
+    assert.equal(container.querySelector('[data-repo-add]'), null,
+      'the add form is not rendered in a Workspace card before the repository section opens')
+    const repositoriesSection = container.querySelector('[data-repositories-section]')
+    assert.ok(repositoriesSection, 'the bound Session has a repository worktree section')
+    await click(container.querySelector<HTMLButtonElement>('[data-repositories-toggle]') as HTMLButtonElement)
+    assert.equal(container.querySelectorAll('[data-repo-add]').length, 1,
+      'the repository worktree section is the only place that renders the add form')
+    assert.ok(repositoriesSection.querySelector('[data-repo-add]'),
+      'the repository worktree section carries the add form')
+    const workspaceCard = container.querySelector('[data-workspace-root="/w/active"]')
+    assert.ok(workspaceCard, 'the bound Workspace card is still rendered')
+    assert.equal(workspaceCard.querySelector('[data-repo-add]'), null,
+      'the Workspace card no longer carries the add form')
     await click(container.querySelector<HTMLButtonElement>('[data-repo-add-open]') as HTMLButtonElement)
     assert.equal(container.querySelectorAll('[data-repo-add-row]').length, 1)
 

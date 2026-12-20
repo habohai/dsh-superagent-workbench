@@ -39,7 +39,7 @@ import type {
   WorkspaceSummary,
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
-import { RepositoryAddForm } from './repository-add-form.js'
+import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { WorkspacePanelAuthoritySummary, WorkspacePanelSessionRole } from '../panel-read-contract.js'
 import type { Translator } from './types.js'
@@ -513,6 +513,15 @@ export function WorkspacePanel({
       setRepositoriesLoaded(true)
     }
   }, [readRepositories, sessionId])
+
+  const repositoryAdded = useCallback(async (): Promise<void> => {
+    await refresh(true)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function'
+      && typeof window.Event === 'function') {
+      window.dispatchEvent(new window.Event(WORKSPACE_REPOSITORIES_CHANGED_EVENT))
+    }
+    await loadRepositories()
+  }, [loadRepositories, refresh])
 
   const toggleRepositories = (): void => {
     if (repositoryPanelOpen) {
@@ -1763,90 +1772,143 @@ export function WorkspacePanel({
                     )}
                   {!repositoriesLoaded
                     ? null
-                    : repositories.length === 0
-                      ? (
-                        <div data-repositories-empty style={{ color: labelSecondary, fontSize: 12 }}>
-                          {t('repository.empty')}
-                        </div>
-                      )
-                      : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          {repositories.map((repository) => {
-                            const confirming = confirmRemoveRepository === repository.repo
-                            const working = busy === `repository:${repository.repo}`
-                            const meta: string[] = [repository.type]
-                            if (repository.branch !== undefined && repository.branch !== '') {
-                              meta.push(t('repository.branch', { value: repository.branch }))
-                            }
-                            if (repository.contract !== undefined && repository.contract !== '') {
-                              meta.push(t('repository.contract', { value: repository.contract }))
-                            }
-                            if (repository.type === 'dev') {
-                              meta.push(repository.clean === true
-                                ? t('environment.repo.clean')
-                                : repository.clean === false
-                                  ? t('environment.repo.dirty')
-                                  : t('environment.repo.unknownState'))
-                            }
+                    : (
+                      <>
+                        {repositories.length === 0
+                          ? (
+                            <div
+                              data-repositories-empty
+                              style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}
+                            >
+                              {t('repository.empty')}
+                            </div>
+                          )
+                          : null}
+                        <div data-repositories-groups style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          {REPOSITORY_TYPE_GROUPS.map((group) => {
+                            const matching = repositories.filter(repository => repository.type === group.kind)
                             return (
-                              <div
-                                key={repository.repo}
-                                data-repository-row={repository.repo}
-                                data-repository-type={repository.type}
-                                style={{ padding: 6, background: 'var(--dsw-alias-bg-layer-3)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
-                              >
-                                <div style={{ fontWeight: 600 }}>{repository.repo}</div>
-                                <div style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
-                                  {meta.join(' · ')}
+                              <div key={group.kind} data-repository-group={group.kind}>
+                                <div data-repository-group-title={group.kind} style={{ fontWeight: 600, fontSize: 12 }}>
+                                  {t(group.labelKey)}
                                 </div>
-                                {confirming
+                                <div
+                                  data-repository-group-hint={group.kind}
+                                  style={{ color: labelSecondary, fontSize: 11.5, marginBottom: 4 }}
+                                >
+                                  {t(group.hintKey)}
+                                </div>
+                                {matching.length === 0
                                   ? (
-                                    <div data-repository-remove-confirm={repository.repo} style={{ marginTop: 4 }}>
-                                      <div style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
-                                        {t('repository.removeConfirm', { repo: repository.repo })}
-                                      </div>
-                                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                        <button
-                                          type="button"
-                                          data-repository-remove-confirm-button={repository.repo}
-                                          aria-label={t('repository.removeConfirmAria', { repo: repository.repo })}
-                                          disabled={busy !== undefined}
-                                          onClick={() => { void removeRepository(repository.repo) }}
-                                          style={secondaryButton}
-                                        >
-                                          {working ? t('repository.removing') : t('repository.confirmButton')}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          data-repository-remove-cancel={repository.repo}
-                                          disabled={busy !== undefined}
-                                          onClick={() => setConfirmRemoveRepository(undefined)}
-                                          style={quietButton}
-                                        >
-                                          {t('repository.cancel')}
-                                        </button>
-                                      </div>
+                                    <div
+                                      data-repository-group-empty={group.kind}
+                                      style={{ color: labelSecondary, fontSize: 12 }}
+                                    >
+                                      {t('repository.group.empty')}
                                     </div>
                                   )
                                   : (
-                                    <div style={{ marginTop: 4 }}>
-                                      <button
-                                        type="button"
-                                        data-repository-remove={repository.repo}
-                                        aria-label={t('repository.removeAria', { repo: repository.repo })}
-                                        disabled={busy !== undefined}
-                                        onClick={() => setConfirmRemoveRepository(repository.repo)}
-                                        style={quietButton}
-                                      >
-                                        {t('repository.remove')}
-                                      </button>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                      {matching.map((repository) => {
+                                        const confirming = confirmRemoveRepository === repository.repo
+                                        const working = busy === `repository:${repository.repo}`
+                                        // The group title carries the type; only reference rows are name-only.
+                                        const meta: string[] = []
+                                        if (repository.type !== 'reference') {
+                                          if (repository.branch !== undefined && repository.branch !== '') {
+                                            meta.push(t('repository.branch', { value: repository.branch }))
+                                          }
+                                          if (repository.contract !== undefined && repository.contract !== '') {
+                                            meta.push(t('repository.contract', { value: repository.contract }))
+                                          }
+                                        }
+                                        if (repository.type === 'dev') {
+                                          meta.push(repository.clean === true
+                                            ? t('environment.repo.clean')
+                                            : repository.clean === false
+                                              ? t('environment.repo.dirty')
+                                              : t('environment.repo.unknownState'))
+                                        }
+                                        return (
+                                          <div
+                                            key={repository.repo}
+                                            data-repository-row={repository.repo}
+                                            data-repository-type={repository.type}
+                                            style={{ padding: 6, background: 'var(--dsw-alias-bg-layer-3)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+                                          >
+                                            <div style={{ fontWeight: 600 }}>{repository.repo}</div>
+                                            {meta.length === 0
+                                              ? null
+                                              : (
+                                                <div style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
+                                                  {meta.join(' · ')}
+                                                </div>
+                                              )}
+                                            {confirming
+                                              ? (
+                                                <div data-repository-remove-confirm={repository.repo} style={{ marginTop: 4 }}>
+                                                  <div style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
+                                                    {t('repository.removeConfirm', { repo: repository.repo })}
+                                                  </div>
+                                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                                    <button
+                                                      type="button"
+                                                      data-repository-remove-confirm-button={repository.repo}
+                                                      aria-label={t('repository.removeConfirmAria', { repo: repository.repo })}
+                                                      disabled={busy !== undefined}
+                                                      onClick={() => { void removeRepository(repository.repo) }}
+                                                      style={secondaryButton}
+                                                    >
+                                                      {working ? t('repository.removing') : t('repository.confirmButton')}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      data-repository-remove-cancel={repository.repo}
+                                                      disabled={busy !== undefined}
+                                                      onClick={() => setConfirmRemoveRepository(undefined)}
+                                                      style={quietButton}
+                                                    >
+                                                      {t('repository.cancel')}
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                              )
+                                              : (
+                                                <div style={{ marginTop: 4 }}>
+                                                  <button
+                                                    type="button"
+                                                    data-repository-remove={repository.repo}
+                                                    aria-label={t('repository.removeAria', { repo: repository.repo })}
+                                                    disabled={busy !== undefined}
+                                                    onClick={() => setConfirmRemoveRepository(repository.repo)}
+                                                    style={quietButton}
+                                                  >
+                                                    {t('repository.remove')}
+                                                  </button>
+                                                </div>
+                                              )}
+                                          </div>
+                                        )
+                                      })}
                                     </div>
                                   )}
                               </div>
                             )
                           })}
                         </div>
-                      )}
+                      </>
+                    )}
+                  {sessionId === undefined || boundWorkspace === undefined
+                    ? null
+                    : (
+                      <RepositoryAddForm
+                        sessionId={sessionId}
+                        workspaceRoot={boundWorkspace.root}
+                        run={run}
+                        t={t}
+                        onAdded={repositoryAdded}
+                      />
+                    )}
                 </div>
               )
               : null}
@@ -1928,17 +1990,6 @@ export function WorkspacePanel({
                   {targetInitialized ? t('action.reinitialize') : t('action.initialize')}
                 </button>
               </div>
-              {currentMain && sessionId !== undefined
-                ? (
-                  <RepositoryAddForm
-                    sessionId={sessionId}
-                    workspaceRoot={workspace.root}
-                    run={run}
-                    t={t}
-                    onAdded={() => { void refresh(true) }}
-                  />
-                )
-                : null}
             </div>
           )
         })}
