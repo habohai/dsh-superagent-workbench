@@ -222,12 +222,13 @@ When a bug appears after a Task is done, the human explicitly invokes `/workspac
 
 ## Host configuration requirements
 
-The run orchestrator is a child Agent Session spawned by the Portfolio Controller (depth 1) and dispatches Workers itself (depth 2), so the Host profile must raise `subagent.maxDepth` to at least 2 (DSH default is 1). For example, write in the profile's `cordis.patch.yml`:
+The run orchestrator is a child Agent Session spawned by the Portfolio Controller (depth 1) and dispatches Workers itself (depth 2), so the Host profile must raise `subagent.maxDepth` to at least 2 (DSH default is 1). It is also recommended to set `subagent.maxActiveSubagents` to 24 (DSH default is 8): during `waiting-integration` the orchestrator blocks inside `superagent_run start` with its turn still open, so it keeps holding a DSH active-child slot, and the ActivationPool shared by the whole subagent tree needs the larger pool. For example, write in the profile's `cordis.patch.yml`:
 
 ```yaml
 - id: subagent
   config:
     maxDepth: 2
+    maxActiveSubagents: 24
 ```
 
 The plugin obeys the Host's depth and capacity policy and never raises it on its own. With insufficient depth, `superagent_run` action `delegate` returns the readable error `subagent-depth-insufficient` (naming the current `subagent.maxDepth` and the required minimum of 2) instead of failing silently; it issues no grant and starts no child Session. A Worker that needs auxiliary subagents relies on the same ≥ 2 setting.

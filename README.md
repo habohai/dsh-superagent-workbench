@@ -222,12 +222,13 @@
 
 ## Host 配置要求
 
-run 的编排者是总控派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。例如在 profile 的 `cordis.patch.yml` 写：
+run 的编排者是总控派生的子 Agent 会话（depth 1），它再派 Worker（depth 2），因此 Host profile 必须把 `subagent.maxDepth` 提到至少 2（DSH 默认是 1）。同时建议把 `subagent.maxActiveSubagents` 设为 24（DSH 默认是 8）：`waiting-integration` 时编排者在 `superagent_run start` 内阻塞等待、turn 不结束，会持续占用一个 DSH active child 名额，整棵 subagent 树共享的 ActivationPool 需要更大的池子。例如在 profile 的 `cordis.patch.yml` 写：
 
 ```yaml
 - id: subagent
   config:
     maxDepth: 2
+    maxActiveSubagents: 24
 ```
 
 插件遵守 Host 的深度与容量策略，不会自行提高。不足时 `superagent_run action delegate` 会返回可读错误 `subagent-depth-insufficient`（说明当前 `subagent.maxDepth` 值并提示至少 2），不会静默失败，也不会签发 grant 或启动任何子会话。Worker 自己还需要辅助 subagent 时同样依赖这个 ≥ 2 的设置。
