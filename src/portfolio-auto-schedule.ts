@@ -48,6 +48,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { isFeatureArchived } from './feature-archive.js'
 import { normalizeTaskFeature } from './task-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -114,6 +115,7 @@ export const PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS = 30_000
 export type PortfolioAutoScheduleSkipReason =
   | 'workspace-not-found'
   | 'invalid-feature'
+  | 'archived'
   | 'spec-missing'
   | 'run-active'
   | 'grant-active'
@@ -172,6 +174,8 @@ export interface PortfolioAutoScheduleScanDeps {
   leaseActive?: (workspace: string, feature: string) => Promise<boolean>
   /** Injectable spec probe for deterministic callers; defaults to the real `.scratch/<feature>/spec.md`. */
   hasSpec?: (workspace: string, feature: string) => Promise<boolean>
+  /** Injectable archive probe; defaults to the real `.scratch/<feature>/.archive.json` marker. */
+  isArchived?: (workspace: string, feature: string) => Promise<boolean>
   signal?: AbortSignal
 }
 
@@ -328,6 +332,11 @@ export async function scanPortfolioAutoSchedule(
         reason: 'invalid-feature',
         detail: error instanceof Error ? error.message : String(error),
       })
+      continue
+    }
+    if (await (deps.isArchived ?? isFeatureArchived)(pair.workspace, feature)) {
+      // Full scan: an archived feature is never an auto-schedule candidate.
+      skipped.push({ workspace: pair.workspace, feature, reason: 'archived' })
       continue
     }
     if (!(await (deps.hasSpec ?? featureHasSpec)(pair.workspace, feature))) {
@@ -490,6 +499,8 @@ export interface PortfolioAutoSchedulerDeps {
   leaseActive?: (workspace: string, feature: string) => Promise<boolean>
   /** Injectable spec probe used by tests; the real sweep reads `.scratch/<feature>/spec.md`. */
   hasSpec?: (workspace: string, feature: string) => Promise<boolean>
+  /** Injectable archive probe used by tests; the real sweep reads `.scratch/<feature>/.archive.json`. */
+  isArchived?: (workspace: string, feature: string) => Promise<boolean>
 }
 
 /** Optional scheduler tuning. */
@@ -770,6 +781,7 @@ export function createPortfolioAutoScheduler(
       grants: { read: async () => grantState },
       ...(deps.leaseActive === undefined ? {} : { leaseActive: deps.leaseActive }),
       ...(deps.hasSpec === undefined ? {} : { hasSpec: deps.hasSpec }),
+      ...(deps.isArchived === undefined ? {} : { isArchived: deps.isArchived }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     const signature = signatureOf(authority, scan.candidates)

@@ -177,11 +177,16 @@ function summarizeDomainLeadAuthority(
   record: PortfolioRunAuthorityRecord | undefined,
 ): WorkspacePanelAuthoritySummary {
   if (record === undefined || record.status !== 'active') return { inScope: false, features: [] }
+  // `workspace.features` already skips archived features (`authority options`
+  // is a full read); a selected scope intersects with it so an archived pair
+  // never reappears in the Domain Lead summary.
+  const active = new Set(workspace.features)
   const features = record.scope.kind === 'all'
     ? [...workspace.features]
     : [...new Set(record.scope.items
       .filter(item => item.workspace === workspace.root)
-      .map(item => item.feature))]
+      .map(item => item.feature)
+      .filter(feature => active.has(feature)))]
   if (record.scope.kind === 'selected' && features.length === 0) return { inScope: false, features: [] }
   return {
     inScope: true,

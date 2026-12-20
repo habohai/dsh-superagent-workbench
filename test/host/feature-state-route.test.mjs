@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
@@ -151,7 +151,8 @@ test('superagent_status and the read route state action return the same projecti
   const viaTool = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(viaTool.isError, false, viaTool.text)
   const projected = viaTool.result.value
-  assert.deepEqual(Object.keys(projected).sort(), ['features', 'sessions', 'workspace'])
+  assert.deepEqual(Object.keys(projected).sort(), ['archived', 'features', 'sessions', 'workspace'])
+  assert.deepEqual(projected.archived, [])
   assert.equal(projected.workspace, canonical)
   assert.deepEqual(
     projected.features.map(feature => feature.feature),
@@ -293,4 +294,107 @@ test('the state read keeps the shared read-route admission and reports readable 
   })
   assert.equal(unknownWorkspace.isError, true)
   assert.match(unknownWorkspace.text, /does not exist|not a Superagent Workspace/i)
+})
+
+
+test('superagent_workspace archive-feature / unarchive-feature write and remove the marker', async () => {
+  const base = await freshDir('feature-state-archive')
+  const root = join(base, 'archive-ws')
+  const agent = await newAgent('feature-state-archive-agent', base)
+  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Feature Archive Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'done-feature', [
+    { number: '01', title: 'Done task', execution: 'done' },
+  ])
+  await writeFeature(root, 'ready-feature', [
+    { number: '01', title: 'Ready task', execution: 'pending' },
+  ])
+  const reviewsPath = join(host.home, 'data', 'dsh-superagent-workbench', 'reviews.json')
+  await mkdir(dirname(reviewsPath), { recursive: true })
+  let reviews = { version: 1, reviews: {} }
+  try {
+    reviews = JSON.parse(await readFile(reviewsPath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  reviews.reviews[`${canonical}\u0000done-feature`] = {
+    workspace: canonical,
+    feature: 'done-feature',
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['done-feature/01'],
+    cycle: 1,
+    recordedAt: '2026-12-18T00:00:00.000Z',
+    file: '.scratch/done-feature/reviews/main-controller.md',
+    referenceTaskId: 'done-feature/01',
+    requestFingerprint: 'fp',
+  }
+  await writeFile(reviewsPath, `${JSON.stringify(reviews)}\n`, 'utf8')
+
+  const before = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(before.isError, false, before.text)
+  assert.deepEqual(before.result.value.features.map(feature => feature.feature), ['done-feature', 'ready-feature'])
+  assert.deepEqual(before.result.value.archived, [])
+
+  // Only a stage=done feature may be archived; the refusal is readable.
+  const refused = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'ready-feature',
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /only a feature in stage "done" can be archived/u)
+  assert.match(refused.text, /"ready"/u)
+  await assert.rejects(() => stat(join(root, '.scratch', 'ready-feature', '.archive.json')))
+
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'done-feature',
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.equal(archived.result.value.feature, 'done-feature')
+  assert.equal(archived.result.value.archivedBy, agent.id)
+  const marker = JSON.parse(await readFile(join(root, '.scratch', 'done-feature', '.archive.json'), 'utf8'))
+  assert.equal(marker.archivedBy, agent.id)
+  assert.equal(marker.archivedAt, archived.result.value.archivedAt)
+  assert.equal(typeof marker.archivedAt, 'string')
+
+  // Full reads skip the archived feature; the explicit single-feature read
+  // still returns it with the archived flag, and the state route shares the
+  // same Workspace projection (including the archived list).
+  const after = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(after.isError, false, after.text)
+  assert.deepEqual(after.result.value.features.map(feature => feature.feature), ['ready-feature'])
+  assert.deepEqual(after.result.value.archived.map(feature => feature.feature), ['done-feature'])
+  assert.equal(after.result.value.archived[0].stage, 'done')
+  assert.deepEqual(after.result.value.archived[0].flags, ['archived'])
+  const one = await callTool(ctx, agent, STATUS_TOOL, { feature: 'done-feature' })
+  assert.equal(one.isError, false, one.text)
+  assert.equal(one.result.value.stage, 'done')
+  assert.deepEqual(one.result.value.flags, ['archived'])
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(route.value, after.result.value)
+
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'unarchive-feature',
+    feature: 'done-feature',
+  })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  await assert.rejects(() => stat(join(root, '.scratch', 'done-feature', '.archive.json')))
+  const restoredState = await callTool(ctx, agent, STATUS_TOOL, { feature: 'done-feature' })
+  assert.equal(restoredState.isError, false, restoredState.text)
+  assert.equal(restoredState.result.value.stage, 'done')
+  assert.deepEqual(restoredState.result.value.flags, [])
 })

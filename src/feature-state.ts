@@ -23,6 +23,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { isFeatureArchived } from './feature-archive.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
@@ -49,8 +50,8 @@ export const FEATURE_STAGES = [
 /** One derived feature stage. */
 export type FeatureStage = (typeof FEATURE_STAGES)[number]
 
-/** The three independent feature flags, in their fixed output order. */
-export const FEATURE_FLAGS = ['blocked', 'awaiting-human', 'repair-request'] as const
+/** The four independent feature flags, in their fixed output order. */
+export const FEATURE_FLAGS = ['blocked', 'awaiting-human', 'repair-request', 'archived'] as const
 
 /** One independent feature flag. */
 export type FeatureFlag = (typeof FEATURE_FLAGS)[number]
@@ -98,6 +99,8 @@ export interface FeatureStateInput {
   review?: FeatureStateReviewInput
   /** The repair requests recorded for this feature (any status). */
   repairRequests?: readonly Pick<RepairRequest, 'status'>[]
+  /** Whether the explicit archive marker exists in the feature directory. */
+  archived?: boolean
 }
 
 function sameTaskIdSet(reviewed: readonly string[], taskIds: readonly string[]): boolean {
@@ -154,6 +157,7 @@ export function deriveFeatureState(input: FeatureStateInput): FeatureState {
   if ((input.repairRequests ?? []).some(request => request.status === 'open')) {
     flags.push('repair-request')
   }
+  if (input.archived === true) flags.push('archived')
 
   const stage = deriveStage(input, counts)
   return {
@@ -323,8 +327,15 @@ export function deriveWorkspaceSessions(input: WorkspaceSessionsInput): Workspac
 /** The Workspace-level aggregate returned by the projection reader. */
 export interface WorkspaceFeatureState {
   workspace: string
-  /** Every feature projection, sorted by feature name. */
+  /** Every non-archived feature projection, sorted by feature name. */
   features: FeatureState[]
+  /**
+   * The read-only archive list: every archived feature projection (with the
+   * `archived` flag set), sorted by feature name. Archived features are left
+   * out of `features` and out of `sessions`; this is the data source for the
+   * panel's archived list.
+   */
+  archived: FeatureState[]
   /** The Workspace-level Session section (not repeated per feature). */
   sessions: WorkspaceSessionsView
 }
@@ -533,6 +544,7 @@ export function createFeatureStateOperations(
   ): Promise<{ state: FeatureState; tasks: TaskView[]; run?: WorkspaceRunRecord }> {
     const tasks = await readTickets(agent, workspace, feature, crossWorkspace, signal)
     const hasSpec = await hasSpecFile(workspace, feature)
+    const archived = await isFeatureArchived(workspace, feature)
     const run = runRecordFor(workspace, feature, runState)
     const review = reviewRecordFor(workspace, feature, reviewState)
     const state = deriveFeatureState({
@@ -542,6 +554,7 @@ export function createFeatureStateOperations(
       ...(run === undefined ? {} : { run }),
       ...(review === undefined ? {} : { review }),
       repairRequests: repairRequestsFor(repairState, workspace, feature),
+      archived,
     })
     return { state, tasks, ...(run === undefined ? {} : { run }) }
   }
@@ -576,6 +589,7 @@ export function createFeatureStateOperations(
       ])
       const names = await listFeatureNames(input.workspace)
       const features: FeatureState[] = []
+      const archived: FeatureState[] = []
       const sessionFacts: FeatureSessionsInput[] = []
       for (const name of names) {
         const derived = await deriveOne(
@@ -588,6 +602,12 @@ export function createFeatureStateOperations(
           input.crossWorkspace === true,
           input.signal,
         )
+        if (derived.state.flags.includes('archived')) {
+          // Full reads skip an archived feature: it stays out of `features`
+          // and its Sessions section entry disappears as well.
+          archived.push(derived.state)
+          continue
+        }
         features.push(derived.state)
         sessionFacts.push({
           feature: name,
@@ -605,7 +625,7 @@ export function createFeatureStateOperations(
         features: sessionFacts,
         sessionStatus: sessionId => ctx.agents.get(sessionId as Agent['id'])?.status,
       })
-      return { workspace: input.workspace, features, sessions }
+      return { workspace: input.workspace, features, archived, sessions }
     },
   }
 }

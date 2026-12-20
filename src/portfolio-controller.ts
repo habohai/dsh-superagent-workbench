@@ -28,6 +28,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import type { TaskOperations } from './task-operations.js'
 import { normalizeTaskFeature } from './task-operations.js'
+import { isFeatureArchived } from './feature-archive.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
 import { WORKSPACE_DISPATCH_SKILL_NAME } from './skills.js'
@@ -1818,6 +1819,8 @@ export function createPortfolioControllerOperations(
         }
         for (const feature of features) {
           input.signal?.throwIfAborted()
+          // Full dispatch read: an archived feature is skipped entirely.
+          if (await isFeatureArchived(target.root, feature)) continue
           let ready = false
           try {
             const spec = await stat(join(target.root, '.scratch', feature, 'spec.md'))

@@ -121,7 +121,7 @@ export interface WorkspacePanelAuthoritySummary {
 export const WORKSPACE_PANEL_READ_PATH = '/superagent-workbench/api/read'
 
 /** Read actions the route accepts. */
-export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories', 'activity', 'authority'] as const
+export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories', 'activity', 'authority', 'state'] as const
 
 /** One read the panel may make through the remote route. */
 export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[number]

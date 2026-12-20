@@ -66,7 +66,7 @@ function stageOf(overrides: Partial<FeatureStateInput>): string {
   return deriveFeatureState(input(overrides)).stage
 }
 
-test('the stage list and flag list are the specified eight and three, in order', () => {
+test('the stage list and flag list are the specified eight and four, in order', () => {
   assert.deepEqual([...FEATURE_STAGES], [
     'empty',
     'done',
@@ -77,7 +77,23 @@ test('the stage list and flag list are the specified eight and three, in order',
     'stalled',
     'stopped',
   ])
-  assert.deepEqual([...FEATURE_FLAGS], ['blocked', 'awaiting-human', 'repair-request'])
+  assert.deepEqual([...FEATURE_FLAGS], ['blocked', 'awaiting-human', 'repair-request', 'archived'])
+})
+
+test('archived is an independent flag and leaves the stage done', () => {
+  const archived = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'done', ready: false, stage: 'ended' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+    archived: true,
+  }))
+  assert.equal(archived.stage, 'done')
+  assert.deepEqual(archived.flags, ['archived'])
+  const active = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'done', ready: false, stage: 'ended' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+  }))
+  assert.equal(active.stage, 'done')
+  assert.deepEqual(active.flags, [])
 })
 
 test('stage: empty is no spec.md or a spec without any ticket', () => {
@@ -574,6 +590,81 @@ test('a feature directory without an issues directory is empty rather than a fai
     assert.equal(state.features[0]?.stage, 'empty')
     assert.equal(state.features[0]?.hasSpec, true)
     assert.deepEqual(state.features[0]?.counts, { total: 0, done: 0, blocked: 0, ready: 0 })
+  })
+})
+
+test('an archived done feature is skipped by the Workspace full read yet still returned by an explicit single read', async () => {
+  await withHome('feature-state-archived', async (root, home) => {
+    await writeFeature(root, 'alpha', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'beta', [{ number: '01', execution: 'pending' }])
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    await writeFile(finalReviewStatePath(), `${JSON.stringify({
+      version: 1,
+      reviews: {
+        [finalReviewStateKey(root, 'alpha')]: {
+          workspace: root,
+          feature: 'alpha',
+          reviewer: 'main-controller',
+          reviewerKind: 'main-controller',
+          verdict: 'pass',
+          summary: 'Looks good.',
+          findings: [],
+          findingTaskIds: [],
+          reviewedTaskIds: ['alpha/01'],
+          cycle: 1,
+          recordedAt: '2026-12-18T00:00:00.000Z',
+          file: '.scratch/alpha/reviews/main-controller.md',
+          referenceTaskId: 'alpha/01',
+          requestFingerprint: 'fp',
+        },
+      },
+    })}\n`, 'utf8')
+    await writeFile(workspaceRunStatePath(), `${JSON.stringify({
+      version: 1,
+      sessions: {},
+      leases: {},
+      runs: {
+        [workspaceRunStateKey(root, 'alpha')]: {
+          workspace: root,
+          feature: 'alpha',
+          planningSessionId: 'planning-session',
+          owner: 'orchestrator-alpha',
+          status: 'stopped',
+          startedAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+          maxConcurrent: 1,
+          tasks: {},
+        },
+      },
+    })}\n`, 'utf8')
+    await writeFile(
+      join(root, '.scratch', 'alpha', '.archive.json'),
+      `${JSON.stringify({
+        archivedAt: '2026-12-19T10:00:00.000Z',
+        archivedBy: 'planning-session',
+        feature: 'alpha',
+        workspace: root,
+      })}\n`,
+      'utf8',
+    )
+    const markerBefore = await readFile(join(root, '.scratch', 'alpha', '.archive.json'), 'utf8')
+    const { agent, reader } = makeFixture(root, { 'orchestrator-alpha': { status: 'idle' } })
+
+    const whole = await readWorkspace(reader, agent, root)
+    assert.deepEqual(whole.features.map(feature => feature.feature), ['beta'])
+    assert.deepEqual(whole.archived.map(feature => feature.feature), ['alpha'])
+    assert.equal(whole.archived[0]?.stage, 'done')
+    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
+    assert.deepEqual(whole.sessions.orchestrators, [], 'an archived feature also drops out of the Workspace sessions section')
+
+    const one = await reader.feature({ agent, workspace: root, feature: 'alpha' })
+    assert.equal(one.stage, 'done')
+    assert.deepEqual(one.flags, ['archived'])
+    assert.equal(await readFile(join(root, '.scratch', 'alpha', '.archive.json'), 'utf8'), markerBefore,
+      'reading the projection leaves the archive marker unchanged')
+    assert.equal((await stat(join(root, '.scratch', 'alpha', 'spec.md'))).isFile(), true,
+      'the feature directory itself is still in place')
   })
 })
 

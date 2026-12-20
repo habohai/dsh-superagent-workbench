@@ -777,3 +777,47 @@ test('a draft ticket makes a feature ready only after set_execution pending', as
     { workspace: root, feature: 'demo', ready: ['demo/01'] },
   ], 'the same feature becomes a candidate only after draft -> pending')
 })
+
+test('the auto-schedule scan skips archived features in both all and selected scopes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-archived-'))
+  await feature(root, 'alpha', { tickets: ['01'] })
+  await feature(root, 'beta', { tickets: ['01'] })
+  await writeFile(
+    join(root, '.scratch', 'alpha', '.archive.json'),
+    `${JSON.stringify({ archivedAt: '2026-12-19T10:00:00.000Z', archivedBy: 'planning-session' })}\n`,
+    'utf8',
+  )
+
+  const all = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({ alpha: ['alpha/01'], beta: ['beta/01'] }) },
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(all.candidates.map(candidate => candidate.feature), ['beta'])
+  assert.deepEqual(all.skipped.filter(skip => skip.reason === 'archived'), [
+    { workspace: root, feature: 'alpha', reason: 'archived' },
+  ])
+
+  // A selected authority scope that names the archived pair still skips it.
+  const selected = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+      ],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({ alpha: ['alpha/01'], beta: ['beta/01'] }) },
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(selected.candidates.map(candidate => candidate.feature), ['beta'])
+  assert.deepEqual(selected.skipped.filter(skip => skip.reason === 'archived'), [
+    { workspace: root, feature: 'alpha', reason: 'archived' },
+  ])
+})
