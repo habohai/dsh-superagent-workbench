@@ -1,0 +1,881 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import {
+  FEATURE_FLAGS,
+  FEATURE_STAGES,
+  createFeatureStateOperations,
+  deriveFeatureState,
+  deriveWorkspaceSessions,
+} from '../src/feature-state.js'
+import type {
+  FeatureState,
+  FeatureStateInput,
+  FeatureStateOperations,
+  WorkspaceSessionsInput,
+} from '../src/feature-state.js'
+import { finalReviewStateKey, finalReviewStatePath } from '../src/final-review.js'
+import { portfolioControllerStatePath } from '../src/portfolio-controller.js'
+import { repairRequestStatePath } from '../src/repair-requests.js'
+import { createTaskOperations } from '../src/task-operations.js'
+import type { TaskOperations, TaskView } from '../src/task-operations.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
+import { workspaceStatePath } from '../src/workspace-store.js'
+import { WorkspaceRunStore, workspaceRunStateKey, workspaceRunStatePath } from '../src/workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunStatus } from '../src/workspace-run.js'
+
+function taskView(overrides: Partial<TaskView> = {}): TaskView {
+  const number = overrides.number ?? '01'
+  return {
+    id: `demo/${number}`,
+    feature: 'demo',
+    number,
+    title: `Task ${number}`,
+    file: `.scratch/demo/issues/${number}-task.md`,
+    execution: 'pending',
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: 'None (can start immediately)',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'ready',
+    ready: true,
+    reasons: [],
+    errors: [],
+    stage: 'idle',
+    ...overrides,
+  }
+}
+
+function input(overrides: Partial<FeatureStateInput> = {}): FeatureStateInput {
+  return {
+    feature: 'demo',
+    hasSpec: true,
+    tasks: [taskView()],
+    ...overrides,
+  }
+}
+
+function stageOf(overrides: Partial<FeatureStateInput>): string {
+  return deriveFeatureState(input(overrides)).stage
+}
+
+test('the stage list and flag list are the specified eight and three, in order', () => {
+  assert.deepEqual([...FEATURE_STAGES], [
+    'empty',
+    'done',
+    'unreviewed',
+    'running',
+    'waiting',
+    'ready',
+    'stalled',
+    'stopped',
+  ])
+  assert.deepEqual([...FEATURE_FLAGS], ['blocked', 'awaiting-human', 'repair-request'])
+})
+
+test('stage: empty is no spec.md or a spec without any ticket', () => {
+  assert.equal(stageOf({ hasSpec: false }), 'empty')
+  assert.equal(stageOf({ hasSpec: false, tasks: [taskView({ execution: 'done' })] }), 'empty')
+  assert.equal(stageOf({ hasSpec: true, tasks: [] }), 'empty')
+})
+
+test('stage: done is every ticket execution=done with a current pass review', () => {
+  const state = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'done', ready: false, stage: 'ended' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+  }))
+  assert.equal(state.stage, 'done')
+  assert.deepEqual(state.counts, { total: 1, done: 1, blocked: 0, ready: 0 })
+})
+
+test('stage: unreviewed is every ticket done without a current pass review', () => {
+  assert.equal(stageOf({ tasks: [taskView({ execution: 'done' })] }), 'unreviewed')
+})
+
+test('stage: running is a running run record', () => {
+  const state = deriveFeatureState(input({
+    tasks: [taskView({ ready: false, execution: 'running', worker: 'worker-1', stage: 'working' })],
+    run: { status: 'running' },
+  }))
+  assert.equal(state.stage, 'running')
+})
+
+test('stage: waiting is a waiting-integration run record', () => {
+  assert.equal(stageOf({
+    tasks: [taskView({ ready: false, execution: 'running', worker: 'worker-1', stage: 'working' })],
+    run: { status: 'waiting-integration' },
+  }), 'waiting')
+})
+
+test('stage: ready is at least one ready pending ticket', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', ready: true }),
+      taskView({ number: '02', ready: false, execution: 'blocked', stage: 'person' }),
+    ],
+  }))
+  assert.equal(state.stage, 'ready')
+})
+
+test('stage: stalled is all blocked with no ready ticket and no run', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'blocked', ready: false, stage: 'person' }),
+      taskView({ number: '02', execution: 'blocked', ready: false, stage: 'person' }),
+    ],
+  }))
+  assert.equal(state.stage, 'stalled')
+})
+
+test('stage: stopped is a stopped or failed run with no new ready ticket', () => {
+  assert.equal(stageOf({
+    tasks: [taskView({ ready: false, execution: 'failed', stage: 'person' })],
+    run: { status: 'stopped' },
+  }), 'stopped')
+  assert.equal(stageOf({
+    tasks: [taskView({ ready: false, execution: 'failed', stage: 'person' })],
+    run: { status: 'failed' as unknown as WorkspaceRunStatus },
+  }), 'stopped')
+})
+
+test('stage order: done wins over unreviewed when the review is a current pass', () => {
+  assert.equal(stageOf({
+    tasks: [taskView({ execution: 'done' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+    // A stale run status must not override the fixed stage order either.
+    run: { status: 'running' },
+  }), 'done')
+})
+
+test('stage order: waiting-review is unreviewed, not waiting', () => {
+  assert.equal(stageOf({
+    tasks: [taskView({ execution: 'done' })],
+    run: { status: 'waiting-review' },
+  }), 'unreviewed')
+})
+
+test('stage order: a ready ticket wins over a stopped run and over a recorded stop', () => {
+  assert.equal(stageOf({
+    tasks: [taskView({ ready: true })],
+    run: { status: 'stopped' },
+  }), 'ready')
+  assert.equal(stageOf({
+    tasks: [taskView({ ready: true })],
+    run: { status: 'failed' as unknown as WorkspaceRunStatus },
+  }), 'ready')
+})
+
+test('stage order: empty wins over every later rule', () => {
+  assert.equal(stageOf({
+    hasSpec: true,
+    tasks: [],
+    review: { verdict: 'pass', reviewedTaskIds: [] },
+    run: { status: 'running' },
+  }), 'empty')
+  assert.equal(stageOf({
+    hasSpec: false,
+    tasks: [taskView({ execution: 'done' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+  }), 'empty')
+})
+
+test('stage order: ready wins over stalled when both a ready and a blocked ticket exist', () => {
+  assert.equal(stageOf({
+    tasks: [
+      taskView({ number: '01', ready: true }),
+      taskView({ number: '02', execution: 'blocked', ready: false, stage: 'person' }),
+    ],
+  }), 'ready')
+})
+
+test('a stale or findings review is not a current pass and stays unreviewed', () => {
+  assert.equal(stageOf({
+    tasks: [taskView({ execution: 'done' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01', 'demo/02'] },
+  }), 'unreviewed')
+  assert.equal(stageOf({
+    tasks: [taskView({ execution: 'done' })],
+    review: { verdict: 'findings', reviewedTaskIds: ['demo/01'] },
+  }), 'unreviewed')
+})
+
+test('flags: blocked, awaiting-human and repair-request are independent of the stage', () => {
+  const readyWithBlocked = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', ready: true }),
+      taskView({ number: '02', execution: 'blocked', ready: false, stage: 'person' }),
+    ],
+  }))
+  assert.equal(readyWithBlocked.stage, 'ready')
+  assert.deepEqual(readyWithBlocked.flags, ['blocked', 'awaiting-human'])
+
+  const runningWithPerson = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'needs-decision', ready: false, stage: 'person' })],
+    run: { status: 'running' },
+  }))
+  assert.equal(runningWithPerson.stage, 'running')
+  assert.deepEqual(runningWithPerson.flags, ['awaiting-human'])
+
+  const doneWithRepairRequest = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'done' })],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+    repairRequests: [{ status: 'open' }],
+  }))
+  assert.equal(doneWithRepairRequest.stage, 'done')
+  assert.deepEqual(doneWithRepairRequest.flags, ['repair-request'])
+
+  const allThree = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'blocked', ready: false, stage: 'person' }),
+      taskView({ number: '02', execution: 'blocked', ready: false, stage: 'person' }),
+    ],
+    repairRequests: [{ status: 'open' }, { status: 'accepted' }],
+  }))
+  assert.equal(allThree.stage, 'stalled')
+  assert.deepEqual(allThree.flags, ['blocked', 'awaiting-human', 'repair-request'])
+})
+
+test('a settled repair request never raises the repair-request flag', () => {
+  for (const status of ['accepted', 'rejected', 'stale'] as const) {
+    const state = deriveFeatureState(input({ repairRequests: [{ status }] }))
+    assert.deepEqual(state.flags, [], `${status} is not open`)
+  }
+})
+
+test('counts are ticket counts; done, blocked and ready use their exact predicates', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'blocked', ready: false, stage: 'person' }),
+      taskView({ number: '03', execution: 'pending', ready: true }),
+      taskView({ number: '04', execution: 'pending', ready: false, stage: 'idle' }),
+      taskView({ number: '05', execution: 'needs-decision', ready: false, stage: 'person' }),
+    ],
+  }))
+  assert.deepEqual(state.counts, { total: 5, done: 1, blocked: 1, ready: 1 })
+  assert.equal(state.stage, 'ready')
+  assert.deepEqual(state.flags, ['blocked', 'awaiting-human'])
+})
+
+function sessionsInput(overrides: Partial<WorkspaceSessionsInput> = {}): WorkspaceSessionsInput {
+  return {
+    controllerSessionId: 'controller-session',
+    planningSessionId: 'planning-session',
+    features: [],
+    sessionStatus: () => undefined,
+    ...overrides,
+  }
+}
+
+test('sessions: controller and planning are classified from live agent status', () => {
+  const statuses: Record<string, string> = {
+    'controller-session': 'idle',
+    'planning-session': 'running',
+  }
+  const sessions = deriveWorkspaceSessions(sessionsInput({ sessionStatus: id => statuses[id] }))
+  assert.deepEqual(sessions.controller, { sessionId: 'controller-session', state: 'idle' })
+  assert.deepEqual(sessions.planning, { sessionId: 'planning-session', state: 'busy' })
+  assert.deepEqual(sessions.orchestrators, [])
+  assert.deepEqual(sessions.workers, [])
+
+  const cold = deriveWorkspaceSessions(sessionsInput())
+  assert.deepEqual(cold.controller, { sessionId: 'controller-session', state: 'cold' })
+  assert.deepEqual(cold.planning, { sessionId: 'planning-session', state: 'cold' })
+
+  const unrecorded = deriveWorkspaceSessions(sessionsInput({
+    controllerSessionId: undefined,
+    planningSessionId: undefined,
+  }))
+  assert.deepEqual(unrecorded.controller, { state: 'unrecorded' })
+  assert.deepEqual(unrecorded.planning, { state: 'unrecorded' })
+})
+
+test('sessions: orchestrators and active Workers are listed once, sorted by feature then task', () => {
+  const sessions = deriveWorkspaceSessions(sessionsInput({
+    features: [
+      {
+        feature: 'zeta',
+        tasks: [taskView({ id: 'zeta/01', feature: 'zeta', number: '01', execution: 'running', worker: 'worker-z' })],
+        run: { owner: 'orchestrator-z', planningSessionId: 'planning-session' },
+      },
+      {
+        feature: 'alpha',
+        tasks: [
+          taskView({ id: 'alpha/02', feature: 'alpha', number: '02', execution: 'running', worker: 'worker-a2' }),
+          taskView({ id: 'alpha/01', feature: 'alpha', number: '01', execution: 'running', worker: 'worker-a1' }),
+          taskView({ id: 'alpha/03', feature: 'alpha', number: '03', execution: 'pending', worker: 'worker-idle' }),
+          taskView({
+            id: 'alpha/04', feature: 'alpha', number: '04', execution: 'running', worker: 'none', stage: 'working',
+          }),
+        ],
+        run: { owner: 'orchestrator-a', planningSessionId: 'planning-session' },
+      },
+      {
+        feature: 'legacy',
+        tasks: [],
+        run: { planningSessionId: 'main-session' },
+      },
+      { feature: 'no-run', tasks: [] },
+    ],
+    sessionStatus: () => 'idle',
+  }))
+
+  assert.deepEqual(sessions.orchestrators.map(item => item.feature), ['alpha', 'legacy', 'zeta'])
+  assert.deepEqual(sessions.orchestrators.map(item => item.sessionId), [
+    'orchestrator-a',
+    'main-session',
+    'orchestrator-z',
+  ])
+  assert.deepEqual(sessions.workers.map(item => item.taskId), ['alpha/01', 'alpha/02', 'zeta/01'])
+  assert.deepEqual(new Set(sessions.workers.map(item => item.sessionId)), new Set([
+    'worker-a1',
+    'worker-a2',
+    'worker-z',
+  ]))
+  assert.ok(sessions.workers.every(item => item.state === 'idle'))
+  assert.ok(sessions.orchestrators.every(item => item.state === 'idle'))
+})
+
+const TICKET_TEMPLATE = (number: string, execution: string, blockedBy: string, worker: string) => `# ${number}: Task ${number}
+
+**What to build:** Do the task.
+
+**Blocked by:** ${blockedBy}
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** ${worker}
+**Reports:** none
+
+- [ ] Done
+`
+
+interface TicketSpec {
+  number: string
+  execution?: string
+  blockedBy?: string
+  worker?: string
+}
+
+async function writeFeature(
+  root: string,
+  feature: string,
+  tickets: readonly TicketSpec[],
+  options: { spec?: boolean } = {},
+): Promise<void> {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  if (options.spec !== false) {
+    await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  }
+  for (const ticket of tickets) {
+    const path = join(directory, `${ticket.number}-task.md`)
+    await writeFile(
+      path,
+      TICKET_TEMPLATE(
+        ticket.number,
+        ticket.execution ?? 'pending',
+        ticket.blockedBy ?? 'None (can start immediately)',
+        ticket.worker ?? 'none',
+      ),
+      'utf8',
+    )
+  }
+}
+
+async function withHome<T>(
+  label: string,
+  run: (root: string, home: string) => Promise<T>,
+): Promise<T> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), `${label}-`))
+  const root = join(home, 'workspace')
+  await mkdir(root, { recursive: true })
+  process.env.DSH_HOME = home
+  try {
+    return await run(root, home)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+interface LiveAgent {
+  status: string
+}
+
+function makeFixture(root: string, live: Record<string, LiveAgent> = {}) {
+  const ctx = {
+    logger: { warn() {} },
+    agents: {
+      get(sessionId: string): Agent | undefined {
+        const agent = live[sessionId]
+        return agent === undefined ? undefined : (agent as unknown as Agent)
+      },
+    },
+  } as unknown as Context
+  const workspaceOperations = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspaceOperations)
+  const agent = {
+    id: 'planning-session',
+    session: { header: { id: 'planning-session', origin: 'normal' } },
+  } as unknown as Agent
+  const reader = createFeatureStateOperations(ctx, { tasks })
+  return { ctx, tasks, agent, reader }
+}
+
+async function readWorkspace(reader: FeatureStateOperations, agent: Agent, workspace: string) {
+  return await reader.workspace({ agent, workspace })
+}
+
+async function snapshotTree(root: string): Promise<Record<string, string>> {
+  const result: Record<string, string> = {}
+  async function walk(directory: string, prefix: string): Promise<void> {
+    let entries
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    for (const entry of entries) {
+      const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) await walk(path, relative)
+      else result[relative] = (await readFile(path)).toString('hex')
+    }
+  }
+  await walk(root, '')
+  return result
+}
+
+test('the Workspace aggregate lists every feature sorted, with the Workspace sessions section', async () => {
+  await withHome('feature-state-aggregate', async (root, home) => {
+    await writeFeature(root, 'zeta', [{ number: '01', execution: 'blocked' }])
+    await writeFeature(root, 'alpha', [{ number: '01', execution: 'done' }])
+    const review = {
+      workspace: root,
+      feature: 'alpha',
+      reviewer: 'main-controller',
+      reviewerKind: 'main-controller',
+      verdict: 'pass',
+      summary: 'Looks good.',
+      findings: [],
+      findingTaskIds: [],
+      reviewedTaskIds: ['alpha/01'],
+      cycle: 1,
+      recordedAt: '2026-12-18T00:00:00.000Z',
+      file: '.scratch/alpha/reviews/main-controller.md',
+      referenceTaskId: 'alpha/01',
+      requestFingerprint: 'fp',
+    }
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    await writeFile(
+      join(data, 'reviews.json'),
+      `${JSON.stringify({ version: 1, reviews: { [finalReviewStateKey(root, 'alpha')]: review } })}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(data, 'portfolio-controller.json'),
+      `${JSON.stringify({
+        version: 1,
+        controller: {
+          sessionId: 'controller-session',
+          name: 'superagent-portfolio-controller',
+          createdAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      })}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(data, 'workspaces.json'),
+      `${JSON.stringify({
+        version: 1,
+        workspaces: {
+          [root]: {
+            root,
+            title: 'demo',
+            initEligible: false,
+            origin: 'imported',
+            planningSessionId: 'planning-session',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            updatedAt: '2026-12-18T00:00:00.000Z',
+          },
+        },
+      })}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(data, 'runs.json'),
+      `${JSON.stringify({
+        version: 1,
+        sessions: {},
+        leases: {},
+        runs: {
+          [workspaceRunStateKey(root, 'zeta')]: {
+            workspace: root,
+            feature: 'zeta',
+            planningSessionId: 'planning-session',
+            owner: 'orchestrator-session',
+            status: 'stopped',
+            startedAt: '2026-12-18T00:00:00.000Z',
+            updatedAt: '2026-12-18T00:00:00.000Z',
+            maxConcurrent: 1,
+            tasks: {},
+          },
+        },
+      })}\n`,
+      'utf8',
+    )
+
+    const live: Record<string, LiveAgent> = {
+      'controller-session': { status: 'idle' },
+      'planning-session': { status: 'running' },
+      'orchestrator-session': { status: 'idle' },
+    }
+    const { agent, reader } = makeFixture(root, live)
+    const state = await readWorkspace(reader, agent, root)
+    assert.equal(state.workspace, root)
+    assert.deepEqual(state.features.map(feature => feature.feature), ['alpha', 'zeta'])
+    assert.deepEqual(state.features.map(feature => feature.stage), ['done', 'stopped'])
+    assert.equal(state.features[0]?.hasSpec, true)
+    assert.deepEqual(state.features[1]?.flags, ['blocked', 'awaiting-human'])
+    assert.deepEqual(state.sessions.controller, { sessionId: 'controller-session', state: 'idle' })
+    assert.deepEqual(state.sessions.planning, { sessionId: 'planning-session', state: 'busy' })
+    assert.deepEqual(state.sessions.orchestrators, [
+      { feature: 'zeta', sessionId: 'orchestrator-session', state: 'idle' },
+    ])
+    assert.deepEqual(state.sessions.workers, [])
+  })
+})
+
+test('a feature directory without an issues directory is empty rather than a failed aggregate', async () => {
+  await withHome('feature-state-spec-only', async (root) => {
+    await mkdir(join(root, '.scratch', 'spec-only'), { recursive: true })
+    await writeFile(join(root, '.scratch', 'spec-only', 'spec.md'), '# spec-only\n', 'utf8')
+    const { agent, reader } = makeFixture(root)
+    const state = await readWorkspace(reader, agent, root)
+    assert.deepEqual(state.features.map(feature => feature.feature), ['spec-only'])
+    assert.equal(state.features[0]?.stage, 'empty')
+    assert.equal(state.features[0]?.hasSpec, true)
+    assert.deepEqual(state.features[0]?.counts, { total: 0, done: 0, blocked: 0, ready: 0 })
+  })
+})
+
+test('feature() reads the real ticket views and derives the blocked + awaiting-human flags', async () => {
+  await withHome('feature-state-feature', async (root) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'blocked' },
+      { number: '02', execution: 'pending' },
+    ])
+    const { agent, reader } = makeFixture(root)
+    const state = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(state.stage, 'ready', 'ticket 02 is pending and unblocked')
+    assert.deepEqual(state.flags, ['blocked', 'awaiting-human'])
+    assert.deepEqual(state.counts, { total: 2, done: 0, blocked: 1, ready: 1 })
+    assert.equal(state.hasSpec, true)
+  })
+})
+
+test('stage=ready implies readiness().ready non-empty; with no run the converse also holds', async () => {
+  await withHome('feature-state-readiness', async (root) => {
+    // ready: a pending ticket with no unfinished blocker.
+    await writeFeature(root, 'ready-feature', [
+      { number: '01', execution: 'pending' },
+      { number: '02', execution: 'blocked' },
+    ])
+    // not ready: the only pending ticket waits on an unfinished blocker.
+    await writeFeature(root, 'waiting-feature', [
+      { number: '01', execution: 'blocked' },
+      { number: '02', execution: 'pending', blockedBy: '01' },
+    ])
+    // all done with a pass review is done, never ready.
+    await writeFeature(root, 'done-feature', [{ number: '01', execution: 'done' }])
+    const { agent, tasks, reader } = makeFixture(root)
+
+    for (const feature of ['ready-feature', 'waiting-feature', 'done-feature']) {
+      const readiness = await tasks.readiness({ agent, workspace: root, feature })
+      const state = await reader.feature({ agent, workspace: root, feature })
+      // With no run in flight, stage=ready and a non-empty readiness.ready imply
+      // each other. The run-in-flight case below shows that this converse does
+      // not hold once a run is in flight.
+      assert.equal(
+        state.stage === 'ready',
+        readiness.ready.length > 0,
+        `${feature}: without a run, stage ${state.stage} must agree with readiness.ready (${JSON.stringify(readiness.ready)})`,
+      )
+      assert.equal(state.counts.ready, readiness.ready.length)
+    }
+    const readyState = await reader.feature({ agent, workspace: root, feature: 'ready-feature' })
+    assert.equal(readyState.stage, 'ready')
+    const waitingState = await reader.feature({ agent, workspace: root, feature: 'waiting-feature' })
+    assert.notEqual(waitingState.stage, 'ready')
+    assert.equal(waitingState.stage, 'stalled')
+    const doneState = await reader.feature({ agent, workspace: root, feature: 'done-feature' })
+    assert.equal(doneState.stage, 'unreviewed')
+  })
+})
+
+test('a run in flight with a ready pending ticket keeps readiness().ready non-empty while stage is running/waiting', async () => {
+  await withHome('feature-state-ready-run-in-flight', async (root) => {
+    const cases = [
+      { feature: 'running-feature', status: 'running', stage: 'running' },
+      { feature: 'waiting-feature', status: 'waiting-integration', stage: 'waiting' },
+    ] as const
+
+    for (const { feature, status, stage } of cases) {
+      // The run in flight does not remove the ready pending ticket from the
+      // readiness frontier; the run status simply outranks `ready` in the
+      // fixed stage order.
+      await writeFeature(root, feature, [
+        { number: '01', execution: 'pending' },
+        { number: '02', execution: 'blocked' },
+      ])
+      const store = new WorkspaceRunStore()
+      await store.run(async (state) => {
+        state.runs[workspaceRunStateKey(root, feature)] = {
+          workspace: root,
+          feature,
+          planningSessionId: 'planning-session',
+          status,
+          startedAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+          maxConcurrent: 1,
+          tasks: {},
+        }
+      })
+
+      const { agent, tasks, reader } = makeFixture(root)
+      const readiness = await tasks.readiness({ agent, workspace: root, feature })
+      const state = await reader.feature({ agent, workspace: root, feature })
+
+      assert.ok(
+        readiness.ready.length > 0,
+        `${feature}: ticket 01 is a ready pending ticket while the run is in flight`,
+      )
+      assert.equal(state.stage, stage, `${feature}: the in-flight run outranks ready in the stage order`)
+      assert.notEqual(state.stage, 'ready')
+      assert.equal(state.counts.ready, readiness.ready.length)
+    }
+  })
+})
+
+test('the projection is read-only: ticket, run, review and repair bytes stay unchanged and no file is added', async () => {
+  await withHome('feature-state-readonly', async (root, home) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'done' },
+      { number: '02', execution: 'blocked' },
+    ])
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    await writeFile(workspaceRunStatePath(), `${JSON.stringify({
+      version: 1,
+      sessions: {},
+      leases: {},
+      runs: {
+        [workspaceRunStateKey(root, 'demo')]: {
+          workspace: root,
+          feature: 'demo',
+          planningSessionId: 'planning-session',
+          status: 'running',
+          startedAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+          maxConcurrent: 1,
+          tasks: {},
+        },
+      },
+    })}\n`, 'utf8')
+    await writeFile(finalReviewStatePath(), `${JSON.stringify({
+      version: 1,
+      reviews: {
+        [finalReviewStateKey(root, 'demo')]: {
+          workspace: root,
+          feature: 'demo',
+          reviewer: 'main-controller',
+          reviewerKind: 'main-controller',
+          verdict: 'findings',
+          summary: 'One finding.',
+          findings: ['Fix it.'],
+          findingTaskIds: [],
+          reviewedTaskIds: ['demo/01'],
+          cycle: 1,
+          recordedAt: '2026-12-18T00:00:00.000Z',
+          file: '.scratch/demo/reviews/main-controller.md',
+          referenceTaskId: 'demo/01',
+          requestFingerprint: 'fp',
+        },
+      },
+    })}\n`, 'utf8')
+    await writeFile(repairRequestStatePath(), `${JSON.stringify({
+      version: 1,
+      requests: {
+        'request-1': {
+          id: 'request-1',
+          workspace: root,
+          feature: 'demo',
+          task: 'demo/01',
+          kind: 'ticket',
+          risk: 'routine',
+          status: 'open',
+          phenomenon: 'The ticket contradicts the spec.',
+          evidence: '.scratch/demo/issues/01-task.md',
+          suggestion: 'Reconcile them.',
+          createdAt: '2026-12-18T00:00:00.000Z',
+          requestedBy: 'controller-session',
+        },
+      },
+    })}\n`, 'utf8')
+    await writeFile(workspaceStatePath(), `${JSON.stringify({
+      version: 1,
+      workspaces: {
+        [root]: {
+          root,
+          title: 'demo',
+          initEligible: false,
+          origin: 'imported',
+          planningSessionId: 'planning-session',
+          createdAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    })}\n`, 'utf8')
+    await writeFile(portfolioControllerStatePath(), `${JSON.stringify({ version: 1 })}\n`, 'utf8')
+
+    const { agent, reader } = makeFixture(root)
+    const before = await snapshotTree(home)
+    assert.ok(before['workspace/.scratch/demo/issues/01-task.md'], 'ticket fixture exists')
+    assert.ok(before['data/dsh-superagent-workbench/runs.json'], 'run state fixture exists')
+
+    const first = await readWorkspace(reader, agent, root)
+    const second = await readWorkspace(reader, agent, root)
+    assert.deepEqual(second, first, 'two consecutive calls return the same projection')
+
+    const after = await snapshotTree(home)
+    assert.deepEqual(after, before, 'no byte changed and no file was added under the Workspace or DSH_HOME')
+    assert.deepEqual(first.features.map(feature => feature.stage), ['running'])
+    assert.deepEqual(first.features[0]?.flags, ['blocked', 'awaiting-human', 'repair-request'])
+  })
+})
+
+test('an unknown feature keeps the readable feature-not-found error', async () => {
+  await withHome('feature-state-unknown', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const { agent, reader } = makeFixture(root)
+    await assert.rejects(
+      () => reader.feature({ agent, workspace: root, feature: 'missing' }),
+      /has no issues directory|not found/u,
+    )
+  })
+})
+
+test('a ticket state change is reflected on the very next call (no cross-call cache)', async () => {
+  await withHome('feature-state-fresh', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'blocked' }])
+    const { agent, reader } = makeFixture(root)
+    const before = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(before.stage, 'stalled')
+
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'pending' }])
+    const after = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(after.stage, 'ready')
+    assert.deepEqual(after.flags, [])
+  })
+})
+
+test('the workspace reader reads the current review record from the existing review store', async () => {
+  await withHome('feature-state-review-store', async (root, home) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    const writeReview = async (verdict: string, reviewedTaskIds: string[]) => {
+      await writeFile(finalReviewStatePath(), `${JSON.stringify({
+        version: 1,
+        reviews: {
+          [finalReviewStateKey(root, 'demo')]: {
+            workspace: root,
+            feature: 'demo',
+            reviewer: 'main-controller',
+            reviewerKind: 'main-controller',
+            verdict,
+            summary: 'Review summary.',
+            findings: verdict === 'pass' ? [] : ['One finding.'],
+            findingTaskIds: [],
+            reviewedTaskIds,
+            cycle: 1,
+            recordedAt: '2026-12-18T00:00:00.000Z',
+            file: '.scratch/demo/reviews/main-controller.md',
+            referenceTaskId: 'demo/01',
+            requestFingerprint: 'fp',
+          },
+        },
+      })}\n`, 'utf8')
+    }
+    const { agent, reader } = makeFixture(root)
+
+    await writeReview('pass', ['demo/01'])
+    assert.equal((await reader.feature({ agent, workspace: root, feature: 'demo' })).stage, 'done')
+
+    await writeReview('pass', ['demo/01', 'demo/02'])
+    assert.equal((await reader.feature({ agent, workspace: root, feature: 'demo' })).stage, 'unreviewed')
+
+    await writeReview('findings', ['demo/01'])
+    assert.equal((await reader.feature({ agent, workspace: root, feature: 'demo' })).stage, 'unreviewed')
+  })
+})
+
+test('the run reader maps waiting-review to unreviewed and reads run state via WorkspaceRunStore', async () => {
+  await withHome('feature-state-run-store', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const store = new WorkspaceRunStore()
+    const record: WorkspaceRunRecord = {
+      workspace: root,
+      feature: 'demo',
+      planningSessionId: 'planning-session',
+      status: 'waiting-review',
+      startedAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+      maxConcurrent: 1,
+      tasks: {},
+    }
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'demo')] = record
+    })
+    const { agent, reader } = makeFixture(root)
+    assert.equal((await reader.feature({ agent, workspace: root, feature: 'demo' })).stage, 'unreviewed')
+  })
+})
+
+test('all files under the data directory exist before and after the aggregate call', async () => {
+  await withHome('feature-state-no-new-files', async (root, home) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const { agent, reader } = makeFixture(root)
+    // Nothing is seeded yet; reading must not create the plugin data directory either.
+    const before = await snapshotTree(home)
+    await readWorkspace(reader, agent, root)
+    const after = await snapshotTree(home)
+    assert.deepEqual(after, before)
+    await assert.rejects(() => stat(join(home, 'data', 'dsh-superagent-workbench')))
+  })
+})
+
+test('a feature state has the stable { feature, hasSpec, stage, flags, counts } shape', () => {
+  const state: FeatureState = deriveFeatureState(input())
+  assert.deepEqual(Object.keys(state).sort(), ['counts', 'feature', 'flags', 'hasSpec', 'stage'])
+  assert.equal(typeof state.feature, 'string')
+  assert.equal(typeof state.hasSpec, 'boolean')
+})

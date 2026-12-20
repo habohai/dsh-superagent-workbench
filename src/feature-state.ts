@@ -1,0 +1,608 @@
+/**
+ * Pure derived feature-state projection.
+ *
+ * One feature's `stage`, `flags` and `counts` are computed from the records
+ * that already exist: the ticket views (`TaskOperations.list`), the feature's
+ * run record (`WorkspaceRunStore.read()`), its overall review record
+ * (`FinalReviewStore.read()`), the live Session registry (`ctx.agents.get`)
+ * and the repair-request ledger (`RepairRequestStore.read()`).
+ *
+ * Nothing here is persisted, cached, or written back: every call re-reads the
+ * existing readers and returns a fresh plain object. There is no state file
+ * and no new persistent field.
+ *
+ * Stage order is fixed and first hit wins:
+ *   empty -> done -> unreviewed -> running -> waiting -> ready -> stalled -> stopped
+ *
+ * `flags` are independent of the stage. `counts` count tickets, never
+ * sub-states, and `counts.ready` is exactly `TaskView.ready` /
+ * `TaskOperations.readiness().ready`.
+ */
+
+import { readdir, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
+import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
+import { PortfolioControllerStore } from './portfolio-controller.js'
+import { RepairRequestStore } from './repair-requests.js'
+import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import { TaskOperationError, normalizeTaskFeature } from './task-operations.js'
+import type { TaskOperations, TaskView } from './task-operations.js'
+import { WorkspaceStore } from './workspace-store.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
+
+/** The eight derived feature stages, written in their fixed decision order. */
+export const FEATURE_STAGES = [
+  'empty',
+  'done',
+  'unreviewed',
+  'running',
+  'waiting',
+  'ready',
+  'stalled',
+  'stopped',
+] as const
+
+/** One derived feature stage. */
+export type FeatureStage = (typeof FEATURE_STAGES)[number]
+
+/** The three independent feature flags, in their fixed output order. */
+export const FEATURE_FLAGS = ['blocked', 'awaiting-human', 'repair-request'] as const
+
+/** One independent feature flag. */
+export type FeatureFlag = (typeof FEATURE_FLAGS)[number]
+
+/** Ticket counts exposed by the projection. */
+export interface FeatureStateCounts {
+  total: number
+  done: number
+  blocked: number
+  ready: number
+}
+
+/** The derived state of one feature. */
+export interface FeatureState {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether `.scratch/<feature>/spec.md` exists (the `empty` gate uses it). */
+  hasSpec: boolean
+  stage: FeatureStage
+  flags: FeatureFlag[]
+  counts: FeatureStateCounts
+}
+
+/** The review facts read from the current overall-review record. */
+export interface FeatureStateReviewInput {
+  verdict: string
+  reviewedTaskIds: readonly string[]
+}
+
+/**
+ * Everything needed to derive one feature's state, as plain data.
+ *
+ * The production reader fills this from the existing readers; tests can build
+ * the same shape directly from `TaskView` fixtures. Deriving from this input
+ * performs no I/O.
+ */
+export interface FeatureStateInput {
+  feature: string
+  hasSpec: boolean
+  /** The same ticket views `TaskOperations.list` returns. */
+  tasks: readonly TaskView[]
+  /** The feature's latest run record, when any. */
+  run?: Pick<WorkspaceRunRecord, 'status'>
+  /** The feature's current overall-review record, when any. */
+  review?: FeatureStateReviewInput
+  /** The repair requests recorded for this feature (any status). */
+  repairRequests?: readonly Pick<RepairRequest, 'status'>[]
+}
+
+function sameTaskIdSet(reviewed: readonly string[], taskIds: readonly string[]): boolean {
+  const left = new Set(reviewed)
+  const right = new Set(taskIds)
+  if (left.size !== right.size) return false
+  for (const id of left) {
+    if (!right.has(id)) return false
+  }
+  return true
+}
+
+/**
+ * Whether the recorded overall review is the *current* pass for this ticket
+ * set: its `reviewedTaskIds` cover exactly the feature's current ticket ids
+ * and its verdict is `pass`.
+ *
+ * This is the same currentness the existing run completion gate uses
+ * (`reviewedTaskIds` equals the current ticket id set), so a review recorded
+ * before a ticket was added is stale and never yields `done`.
+ * @param tasks - the feature's current ticket views.
+ * @param review - the recorded overall-review summary, when any.
+ * @returns true only for a current `pass` review.
+ */
+export function isCurrentPassReview(
+  tasks: readonly Pick<TaskView, 'id'>[],
+  review: FeatureStateReviewInput | undefined,
+): boolean {
+  if (review === undefined || review.verdict !== 'pass') return false
+  return sameTaskIdSet(review.reviewedTaskIds, tasks.map(task => task.id))
+}
+
+/**
+ * Derive one feature's `{ stage, flags, counts }` from already-loaded records.
+ *
+ * Pure: no file access, no cache, no mutation of the input.
+ * @param input - ticket views and the feature's run / review / repair records.
+ * @returns the derived feature state.
+ */
+export function deriveFeatureState(input: FeatureStateInput): FeatureState {
+  const tasks = input.tasks
+  const counts: FeatureStateCounts = {
+    total: tasks.length,
+    done: tasks.filter(task => task.execution === 'done').length,
+    blocked: tasks.filter(task => task.execution === 'blocked').length,
+    ready: tasks.filter(task => task.ready).length,
+  }
+
+  const flags: FeatureFlag[] = []
+  if (counts.blocked > 0) flags.push('blocked')
+  if (tasks.some(task => task.stage === 'person')) flags.push('awaiting-human')
+  if ((input.repairRequests ?? []).some(request => request.status === 'open')) {
+    flags.push('repair-request')
+  }
+
+  const stage = deriveStage(input, counts)
+  return {
+    feature: input.feature,
+    hasSpec: input.hasSpec,
+    stage,
+    flags,
+    counts,
+  }
+}
+
+/**
+ * Apply the fixed stage order; the first rule that matches wins.
+ * @param input - derivation input.
+ * @param counts - the ticket counts already computed for the same input.
+ * @returns the stage.
+ */
+function deriveStage(input: FeatureStateInput, counts: FeatureStateCounts): FeatureStage {
+  // 1. empty: no spec.md, or a spec without any ticket.
+  if (!input.hasSpec || counts.total === 0) return 'empty'
+
+  const allDone = counts.done === counts.total
+
+  // 2. done: every ticket is execution=done and the overall review is a
+  //    current pass for exactly this ticket set.
+  if (allDone && isCurrentPassReview(input.tasks, input.review)) return 'done'
+
+  // 3. unreviewed: every ticket is done but there is no current pass review
+  //    (this includes a run suspended at `waiting-review`).
+  if (allDone) return 'unreviewed'
+
+  const status: string | undefined = input.run?.status
+
+  // 4. running: the run record is currently running.
+  if (status === 'running') return 'running'
+
+  // 5. waiting: the run is waiting for an integration queue request.
+  if (status === 'waiting-integration') return 'waiting'
+
+  // 6. ready: at least one pending ticket is unblocked. `TaskView.ready` is the
+  //    exact predicate `TaskOperations.readiness().ready` filters on.
+  if (counts.ready > 0) return 'ready'
+
+  const runInFlight = status === 'running' || status === 'waiting-integration'
+  const runStopped = status === 'stopped' || status === 'failed'
+
+  // 7. stalled: nothing can advance and no run is in flight. A run that ended
+  //    stopped/failed is not "stalled": rule 8 names that state.
+  if (!runInFlight && !runStopped) return 'stalled'
+
+  // 8. stopped: the run ended stopped/failed and no newer ready ticket exists
+  //    (a ready ticket would already have hit rule 6).
+  return 'stopped'
+}
+
+/** How a Session looks right now, as derived from `ctx.agents.get()`. */
+export type FeatureSessionState = 'idle' | 'busy' | 'cold' | 'unrecorded'
+
+/** One Session slot of the Workspace-level `sessions` section. */
+export interface FeatureSessionView {
+  sessionId?: string
+  state: FeatureSessionState
+}
+
+/** The feature orchestrator Session slot. */
+export interface OrchestratorSessionView extends FeatureSessionView {
+  feature: string
+}
+
+/** One active Worker Session slot. */
+export interface WorkerSessionView extends FeatureSessionView {
+  feature: string
+  taskId: string
+}
+
+/** The Workspace-level `sessions` section (not repeated per feature). */
+export interface WorkspaceSessionsView {
+  controller: FeatureSessionView
+  planning: FeatureSessionView
+  orchestrators: OrchestratorSessionView[]
+  workers: WorkerSessionView[]
+}
+
+/** The Session facts of one feature used by the Workspace `sessions` section. */
+export interface FeatureSessionsInput {
+  feature: string
+  tasks: readonly Pick<TaskView, 'id' | 'execution' | 'worker'>[]
+  run?: Pick<WorkspaceRunRecord, 'owner' | 'planningSessionId'>
+}
+
+/** Input for deriving the Workspace-level `sessions` section. */
+export interface WorkspaceSessionsInput {
+  /** Controller Session id from `portfolio-controller.json`, when recorded. */
+  controllerSessionId?: string
+  /** Domain Lead id from the Workspace record's `planningSessionId`, when recorded. */
+  planningSessionId?: string
+  features: readonly FeatureSessionsInput[]
+  /**
+   * Status of a live Session (`ctx.agents.get(sessionId)?.status`), or
+   * undefined when the Session is not live (cold).
+   */
+  sessionStatus(sessionId: string): string | undefined
+}
+
+function sessionView(
+  sessionId: string | undefined,
+  sessionStatus: (sessionId: string) => string | undefined,
+): FeatureSessionView {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (id === '') return { state: 'unrecorded' }
+  const status = sessionStatus(id)
+  if (status === undefined) return { sessionId: id, state: 'cold' }
+  return { sessionId: id, state: status === 'idle' ? 'idle' : 'busy' }
+}
+
+/**
+ * Derive the Workspace-level `sessions` section from Session ids and live
+ * Session status. This is a pure function: the caller supplies the lookup.
+ *
+ * - controller: from `portfolio-controller.json` (idle / busy / cold / unrecorded)
+ * - planning: from the Workspace record's `planningSessionId`
+ * - orchestrators: one per feature whose run record names `owner` (or, for a
+ *   legacy record, the Domain Lead), ordered by feature name
+ * - workers: the live Worker of every ticket whose execution is `running`,
+ *   ordered by feature name then ticket id
+ * @param input - Session ids and the live-status lookup.
+ * @returns the sessions section.
+ */
+export function deriveWorkspaceSessions(input: WorkspaceSessionsInput): WorkspaceSessionsView {
+  const features = [...input.features].sort((left, right) => left.feature.localeCompare(right.feature))
+  const orchestrators: OrchestratorSessionView[] = []
+  const workers: WorkerSessionView[] = []
+
+  for (const feature of features) {
+    const owner = typeof feature.run?.owner === 'string' && feature.run.owner.trim() !== ''
+      ? feature.run.owner
+      : feature.run?.planningSessionId
+    const orchestratorId = owner
+    if (orchestratorId !== undefined && orchestratorId.trim() !== '') {
+      orchestrators.push({
+        feature: feature.feature,
+        ...sessionView(orchestratorId, input.sessionStatus),
+      })
+    }
+    const active = feature.tasks
+      .filter(task => task.execution === 'running')
+      .filter(task => typeof task.worker === 'string' && task.worker.trim() !== '' && task.worker !== 'none')
+      .sort((left, right) => left.id.localeCompare(right.id))
+    for (const task of active) {
+      workers.push({
+        feature: feature.feature,
+        taskId: task.id,
+        ...sessionView(task.worker, input.sessionStatus),
+      })
+    }
+  }
+
+  return {
+    controller: sessionView(input.controllerSessionId, input.sessionStatus),
+    planning: sessionView(input.planningSessionId, input.sessionStatus),
+    orchestrators,
+    workers,
+  }
+}
+
+/** The Workspace-level aggregate returned by the projection reader. */
+export interface WorkspaceFeatureState {
+  workspace: string
+  /** Every feature projection, sorted by feature name. */
+  features: FeatureState[]
+  /** The Workspace-level Session section (not repeated per feature). */
+  sessions: WorkspaceSessionsView
+}
+
+/** Query for one feature's projection. */
+export interface FeatureStateQuery {
+  agent: Agent
+  workspace: string
+  feature: string
+  signal?: AbortSignal
+  /**
+   * Read the explicit `workspace` root as a cross-Workspace read-only
+   * projection through `TaskOperations.listForProjection`, without requiring
+   * the calling Session's bound Domain Lead admission.
+   *
+   * Only the human run-authority `options` list, which spans every known
+   * Workspace, sets this. Omitted or false keeps the bound Workspace path
+   * through `TaskOperations.list` exactly as before, and the tool / read
+   * route still run their own `requireBoundMain` admission before calling
+   * the projection.
+   */
+  crossWorkspace?: boolean
+}
+
+/** Query for the whole Workspace's projections. */
+export interface WorkspaceFeatureStateQuery {
+  agent: Agent
+  workspace: string
+  signal?: AbortSignal
+  /** Same cross-Workspace read-only switch as `FeatureStateQuery.crossWorkspace`. */
+  crossWorkspace?: boolean
+}
+
+/**
+ * Existing readers the projection reuses. Only `tasks` is required; the stores
+ * default to the same plugin-owned store classes the rest of the Host uses.
+ */
+export interface FeatureStateDependencies {
+  /**
+   * `TaskOperations` (or the `list` / `listForProjection` subset) used for
+   * ticket loading. `listForProjection` is required for a `crossWorkspace`
+   * read: it is the read-only explicit-Workspace ticket listing.
+   */
+  tasks: Pick<TaskOperations, 'list'>
+    & Partial<Pick<TaskOperations, 'listForProjection'>>
+  runs?: Pick<WorkspaceRunStore, 'read'>
+  reviews?: Pick<FinalReviewStore, 'read'>
+  repairs?: Pick<RepairRequestStore, 'read'>
+  controller?: Pick<PortfolioControllerStore, 'read'>
+  workspaces?: Pick<WorkspaceStore, 'read'>
+}
+
+/** The projection entry points used by tools and the panel read route. */
+export interface FeatureStateOperations {
+  /** Derive one feature's projection. */
+  feature(input: FeatureStateQuery): Promise<FeatureState>
+  /** Derive every feature plus the Workspace-level `sessions` section. */
+  workspace(input: WorkspaceFeatureStateQuery): Promise<WorkspaceFeatureState>
+}
+
+function isEnoent(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch (error) {
+    if (isEnoent(error)) return false
+    throw error
+  }
+}
+
+async function hasSpecFile(root: string, feature: string): Promise<boolean> {
+  try {
+    return (await stat(join(root, '.scratch', feature, 'spec.md'))).isFile()
+  } catch (error) {
+    if (isEnoent(error)) return false
+    throw error
+  }
+}
+
+/** Feature directories under `.scratch/` (sorted), including spec-only ones. */
+async function listFeatureNames(root: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (isEnoent(error)) return []
+    throw error
+  }
+  const names: string[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    try {
+      // Reject directory names `TaskOperations` would reject, instead of
+      // letting one odd directory fail the whole Workspace projection.
+      names.push(normalizeTaskFeature(entry.name))
+    } catch {
+      // Not a valid feature directory name: skip it.
+    }
+  }
+  return names.sort((left, right) => left.localeCompare(right))
+}
+
+function runRecordFor(root: string, feature: string, state: WorkspaceRunState): WorkspaceRunRecord | undefined {
+  const direct = state.runs[workspaceRunStateKey(root, feature)]
+  if (direct !== undefined) return direct
+  // Tolerate a key written for an earlier spelling of the same root: the record
+  // itself carries the Workspace and feature it belongs to.
+  return Object.values(state.runs).find(record => record.workspace === root && record.feature === feature)
+}
+
+function reviewRecordFor(root: string, feature: string, state: FinalReviewState): FinalReviewRecord | undefined {
+  const direct = state.reviews[finalReviewStateKey(root, feature)]
+  if (direct !== undefined) return direct
+  return Object.values(state.reviews).find(record => record.workspace === root && record.feature === feature)
+}
+
+/**
+ * Create the read-only feature-state projection operations.
+ *
+ * Every call reads the existing readers again (no cross-call cache). The
+ * function never writes a file: it calls `TaskOperations.list`, the run /
+ * review / repair / controller / workspace stores' `read()` methods and
+ * `ctx.agents.get()` only.
+ * @param ctx - Host context carrying the live Agent registry.
+ * @param deps - the existing readers; the stores default to the plugin-owned ones.
+ * @returns the feature / workspace projection entry points.
+ */
+export function createFeatureStateOperations(
+  ctx: Context,
+  deps: FeatureStateDependencies,
+): FeatureStateOperations {
+  const runs = deps.runs ?? new WorkspaceRunStore()
+  const reviews = deps.reviews ?? new FinalReviewStore()
+  const repairs = deps.repairs ?? new RepairRequestStore()
+  const controller = deps.controller ?? new PortfolioControllerStore()
+  const workspaces = deps.workspaces ?? new WorkspaceStore()
+
+  async function readTickets(
+    agent: Agent,
+    workspace: string,
+    feature: string,
+    crossWorkspace: boolean,
+    signal?: AbortSignal,
+  ): Promise<TaskView[]> {
+    try {
+      let listing
+      if (crossWorkspace) {
+        // The cross-Workspace read-only projection path: an explicit Workspace
+        // root with no binding admission. This is the same ticket read
+        // `TaskOperations.list` performs for a bound Domain Lead, so the
+        // derived projection cannot diverge; it never writes.
+        if (deps.tasks.listForProjection === undefined) {
+          throw new TaskOperationError(
+            'invalid-request',
+            'The cross-Workspace feature-state projection requires TaskOperations.listForProjection.',
+          )
+        }
+        listing = await deps.tasks.listForProjection({
+          workspace,
+          feature,
+          ...(signal === undefined ? {} : { signal }),
+        })
+      } else {
+        listing = await deps.tasks.list({
+          agent,
+          feature,
+          workspace,
+          ...(signal === undefined ? {} : { signal }),
+        })
+      }
+      return listing.tasks
+    } catch (error) {
+      // A real feature directory without an `issues/` directory has no ticket
+      // views; it is a valid `empty` feature. A missing feature directory is a
+      // real "feature not found" and keeps propagating.
+      if (error instanceof TaskOperationError && error.code === 'feature-not-found'
+        && await isDirectory(join(workspace, '.scratch', feature))) {
+        return []
+      }
+      throw error
+    }
+  }
+
+  function repairRequestsFor(
+    state: RepairRequestState,
+    workspace: string,
+    feature: string,
+  ): Array<Pick<RepairRequest, 'status'>> {
+    return Object.values(state.requests)
+      .filter(request => request.workspace === workspace && request.feature === feature)
+  }
+
+  async function deriveOne(
+    agent: Agent,
+    workspace: string,
+    feature: string,
+    runState: WorkspaceRunState,
+    reviewState: FinalReviewState,
+    repairState: RepairRequestState,
+    crossWorkspace: boolean,
+    signal?: AbortSignal,
+  ): Promise<{ state: FeatureState; tasks: TaskView[]; run?: WorkspaceRunRecord }> {
+    const tasks = await readTickets(agent, workspace, feature, crossWorkspace, signal)
+    const hasSpec = await hasSpecFile(workspace, feature)
+    const run = runRecordFor(workspace, feature, runState)
+    const review = reviewRecordFor(workspace, feature, reviewState)
+    const state = deriveFeatureState({
+      feature,
+      hasSpec,
+      tasks,
+      ...(run === undefined ? {} : { run }),
+      ...(review === undefined ? {} : { review }),
+      repairRequests: repairRequestsFor(repairState, workspace, feature),
+    })
+    return { state, tasks, ...(run === undefined ? {} : { run }) }
+  }
+
+  return {
+    async feature(input) {
+      const [runState, reviewState, repairState] = await Promise.all([
+        runs.read(),
+        reviews.read(),
+        repairs.read(),
+      ])
+      const derived = await deriveOne(
+        input.agent,
+        input.workspace,
+        normalizeTaskFeature(input.feature),
+        runState,
+        reviewState,
+        repairState,
+        input.crossWorkspace === true,
+        input.signal,
+      )
+      return derived.state
+    },
+
+    async workspace(input) {
+      const [runState, reviewState, repairState, controllerState, workspaceState] = await Promise.all([
+        runs.read(),
+        reviews.read(),
+        repairs.read(),
+        controller.read(),
+        workspaces.read(),
+      ])
+      const names = await listFeatureNames(input.workspace)
+      const features: FeatureState[] = []
+      const sessionFacts: FeatureSessionsInput[] = []
+      for (const name of names) {
+        const derived = await deriveOne(
+          input.agent,
+          input.workspace,
+          name,
+          runState,
+          reviewState,
+          repairState,
+          input.crossWorkspace === true,
+          input.signal,
+        )
+        features.push(derived.state)
+        sessionFacts.push({
+          feature: name,
+          tasks: derived.tasks,
+          ...(derived.run === undefined ? {} : { run: derived.run }),
+        })
+      }
+      const record = workspaceState.workspaces[input.workspace]
+        ?? Object.values(workspaceState.workspaces).find(candidate => candidate.root === input.workspace)
+      const sessions = deriveWorkspaceSessions({
+        ...(controllerState.controller?.sessionId === undefined
+          ? {}
+          : { controllerSessionId: controllerState.controller.sessionId }),
+        ...(record?.planningSessionId === undefined ? {} : { planningSessionId: record.planningSessionId }),
+        features: sessionFacts,
+        sessionStatus: sessionId => ctx.agents.get(sessionId as Agent['id'])?.status,
+      })
+      return { workspace: input.workspace, features, sessions }
+    },
+  }
+}

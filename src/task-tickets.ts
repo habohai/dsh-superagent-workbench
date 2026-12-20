@@ -322,7 +322,7 @@ export interface BugTicketDraft {
   discoverySource?: string
   /** External issue this ticket was imported from, recorded in the head. */
   external?: TicketExternalReference
-  /** The main Session's verdict recorded for an imported bug issue. */
+  /** The Domain Lead's verdict recorded for an imported bug issue. */
   verdict?: ImportedBugVerdict
 }
 
@@ -862,49 +862,32 @@ function singleLineList(values: string[] | undefined): string[] | undefined {
     .filter((item): item is string => item !== undefined)
 }
 
+/** One execution entry draft before its execution number and timestamp are assigned. */
+type ExecutionEntryDraft = Omit<ExecutionEntry, 'execution' | 'time'>
+
 /**
- * Append a Report under `## Executions` and update the
- * `**Reports:**` summary field. Repeating an identical Report is idempotent and
- * returns the existing execution entry without changing the ticket.
+ * Append one entry under `## Executions` and refresh the `**Reports:**`
+ * summary. Repeating an identical entry is idempotent and returns the existing
+ * entry without changing the ticket.
  * @param content - current ticket markdown.
- * @param values - Worker Report fields plus the timestamp to record.
- * @returns updated content and the execution entry (new or existing).
+ * @param candidate - entry fields other than its execution number and time.
+ * @param time - timestamp recorded on a newly appended entry.
+ * @param options - `reuseIdentical: false` always appends a new entry, even when
+ *   an earlier entry has the same fields (used by human answers, where the same
+ *   text can legitimately answer two separate needs-decision rounds).
+ * @returns updated content, the execution entry, and the Reports summary.
  */
-export function appendExecutionReport(
+function appendExecutionEntry(
   content: string,
-  values: {
-    status: string
-    worker: string
-    summary?: string
-    reference?: string
-    artifacts?: string[]
-    verification?: string[]
-    unresolved?: string[]
-    continuation?: string
-    needs?: ReportNeed[]
-    time: string
-  },
-): { content: string; entry: ExecutionEntry; changed: boolean } {
+  candidate: ExecutionEntryDraft,
+  time: string,
+  options: { reuseIdentical?: boolean } = {},
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
   const parsed = parseTicketContent(content)
   const entries = [...parsed.executionEntries]
-  const artifacts = singleLineList(values.artifacts)
-  const verification = singleLineList(values.verification)
-  const unresolved = singleLineList(values.unresolved)
-  const continuation = singleLine(values.continuation)
-  const normalizedNeeds = normalizeReportNeeds(values.needs)
-  if (!normalizedNeeds.ok) throw new TypeError(normalizedNeeds.reason)
-  const candidate = {
-    status: values.status,
-    worker: values.worker,
-    summary: singleLine(values.summary),
-    reference: singleLine(values.reference),
-    ...(artifacts === undefined ? {} : { artifacts }),
-    ...(verification === undefined ? {} : { verification }),
-    ...(unresolved === undefined ? {} : { unresolved }),
-    ...(continuation === undefined ? {} : { continuation }),
-    ...(normalizedNeeds.needs.length === 0 ? {} : { needs: normalizedNeeds.needs }),
-  }
-  let entry = entries.find(existing => reportIdentity(existing) === reportIdentity(candidate))
+  let entry = options.reuseIdentical === false
+    ? undefined
+    : entries.find(existing => reportIdentity(existing) === reportIdentity(candidate))
   let appended = false
   if (entry === undefined) {
     const nextExecution = entries.reduce((max, existing) => Math.max(max, existing.execution), 0) + 1
@@ -912,7 +895,7 @@ export function appendExecutionReport(
       execution: nextExecution,
       status: candidate.status,
       worker: candidate.worker,
-      time: values.time,
+      time,
       ...(candidate.summary === undefined ? {} : { summary: candidate.summary }),
       ...(candidate.reference === undefined ? {} : { reference: candidate.reference }),
       ...(candidate.artifacts === undefined ? {} : { artifacts: candidate.artifacts }),
@@ -939,7 +922,133 @@ export function appendExecutionReport(
   ensureExecutionsSection(document.lines)
   if (appended) appendExecutionEntryBlock(document.lines, entry)
   const output = joinDocument(document)
-  return { content: output, entry, changed: output !== content }
+  return { content: output, entry, changed: output !== content, reports }
+}
+
+/**
+ * Append a Report under `## Executions` and update the
+ * `**Reports:**` summary field. Repeating an identical Report is idempotent and
+ * returns the existing execution entry without changing the ticket.
+ * @param content - current ticket markdown.
+ * @param values - Worker Report fields plus the timestamp to record.
+ * @returns updated content, the execution entry (new or existing), and the Reports summary.
+ */
+export function appendExecutionReport(
+  content: string,
+  values: {
+    status: string
+    worker: string
+    summary?: string
+    reference?: string
+    artifacts?: string[]
+    verification?: string[]
+    unresolved?: string[]
+    continuation?: string
+    needs?: ReportNeed[]
+    time: string
+  },
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
+  const artifacts = singleLineList(values.artifacts)
+  const verification = singleLineList(values.verification)
+  const unresolved = singleLineList(values.unresolved)
+  const continuation = singleLine(values.continuation)
+  const normalizedNeeds = normalizeReportNeeds(values.needs)
+  if (!normalizedNeeds.ok) throw new TypeError(normalizedNeeds.reason)
+  return appendExecutionEntry(content, {
+    status: values.status,
+    worker: values.worker,
+    summary: singleLine(values.summary),
+    reference: singleLine(values.reference),
+    ...(artifacts === undefined ? {} : { artifacts }),
+    ...(verification === undefined ? {} : { verification }),
+    ...(unresolved === undefined ? {} : { unresolved }),
+    ...(continuation === undefined ? {} : { continuation }),
+    ...(normalizedNeeds.needs.length === 0 ? {} : { needs: normalizedNeeds.needs }),
+  }, values.time)
+}
+
+/**
+ * Status recorded for the human answer that reopens a `needs-decision` Task.
+ * The entry names a person, not a Worker Report, so stage derivation keeps
+ * reading the latest Worker Report while the `Execution` field decides
+ * readiness.
+ */
+export const ANSWER_EXECUTION_STATUS = 'answered'
+
+/**
+ * Append the human answer that reopens a `needs-decision` Task to
+ * `## Executions`. The entry carries `Status: answered`, `Worker: none`, the
+ * answer as `Summary`, and an optional `Reference`. Every earlier entry stays
+ * untouched; the caller flips the execution field back to `pending`.
+ * @param content - current ticket markdown.
+ * @param values - the human answer, an optional reference, and the timestamp.
+ * @returns updated content, the new or existing entry, and the Reports summary.
+ */
+export function appendExecutionAnswer(
+  content: string,
+  values: { answer: string; reference?: string; time: string },
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
+  const answer = singleLine(values.answer)
+  if (answer === undefined) {
+    throw new TypeError('A human answer must be non-empty to reopen a needs-decision Task.')
+  }
+  const reference = singleLine(values.reference)
+  return appendExecutionEntry(content, {
+    status: ANSWER_EXECUTION_STATUS,
+    worker: 'none',
+    summary: answer,
+    ...(reference === undefined ? {} : { reference }),
+  }, values.time, { reuseIdentical: false })
+}
+
+/** Target states a human resolution of a blocked Task may record. */
+export const RESOLUTION_DISPOSITIONS = ['done', 'needs-decision'] as const
+
+/** One human-resolution disposition for a blocked Task. */
+export type ResolutionDisposition = (typeof RESOLUTION_DISPOSITIONS)[number]
+
+/**
+ * Append the human resolution of a `blocked` Task to `## Executions`.
+ *
+ * The entry names no Worker (`Worker: none`), records what the person did as
+ * `Summary`, and records the merge commit / verification output as
+ * `Verification` evidence. A `done` disposition also carries the
+ * `reference: integration:<taskId>` marker that the integration-completeness
+ * gates (`isIntegrated`) read, so a hand-merged and hand-verified Task counts
+ * as integrated without fabricating a Worker or an integration run. A
+ * resolution is a human event and is always appended, never deduplicated, so
+ * two resolution rounds with the same wording both stay in history. Every
+ * earlier entry stays untouched; the caller moves the execution field to the
+ * disposition.
+ * @param content - current ticket markdown.
+ * @param values - disposition, resolution note, evidence, task id, and timestamp.
+ * @returns updated content, the new or existing entry, and the Reports summary.
+ */
+export function appendExecutionResolution(
+  content: string,
+  values: {
+    disposition: ResolutionDisposition
+    resolution: string
+    evidence: string
+    taskId: string
+    time: string
+  },
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
+  const resolution = singleLine(values.resolution)
+  if (resolution === undefined) {
+    throw new TypeError('A human resolution must be non-empty to resolve a blocked Task.')
+  }
+  const evidence = singleLine(values.evidence)
+  if (evidence === undefined) {
+    throw new TypeError('A human resolution must record non-empty evidence to resolve a blocked Task.')
+  }
+  return appendExecutionEntry(content, {
+    status: values.disposition,
+    worker: 'none',
+    summary: resolution,
+    ...(values.disposition === 'done' ? { reference: `integration:${values.taskId}` } : {}),
+    verification: [evidence],
+  }, values.time, { reuseIdentical: false })
 }
 
 export { normalizeNumberKey }

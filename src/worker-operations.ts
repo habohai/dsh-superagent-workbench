@@ -34,6 +34,7 @@ import {
 import type { WorkerReport } from './worker-report.js'
 import { executionStateForReportStatus } from './task-stage.js'
 export { executionStateForReportStatus } from './task-stage.js'
+import { workerActivationLabel, workerSessionName } from './subagent-labels.js'
 
 /** Outcome of one Worker dispatch attempt. */
 export type WorkerDispatchOutcome =
@@ -133,7 +134,7 @@ function failureReason(result: {
  * Create the Worker dispatch operation surface.
  * @param ctx - real Host context carrying the official subagent service.
  * @param deps - shared Task, Task Packet, and Worker policy operations.
- * @returns Worker dispatch operations for the bound main Session.
+ * @returns Worker dispatch operations for the bound Domain Lead.
  */
 export function createWorkerOperations(
   ctx: Context,
@@ -293,7 +294,8 @@ export function createWorkerOperations(
         try {
           activation = await ctx.subagents.startActivation({
             provider: 'spawn',
-            label: `superagent task ${packet.taskId}`,
+            label: workerActivationLabel(ctx, packet.taskId),
+            name: workerSessionName(packet.taskId, workerId),
             childId: SessionId(workerId),
             parent: agent,
             signal,

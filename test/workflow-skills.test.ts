@@ -11,9 +11,8 @@ function read(path: string): string {
 
 const toSpec = readSkillBody('assets/skills/workspace-to-spec.md')
 const toTickets = readSkillBody('assets/skills/workspace-to-tickets.md')
-const implementSpec = readSkillBody('assets/skills/workspace-implement-spec.md')
 const reportBug = readSkillBody('assets/skills/workspace-report-bug.md')
-const workspaceBatch = readSkillBody('assets/skills/workspace-batch.md')
+const workspaceDispatch = readSkillBody('assets/skills/workspace-dispatch.md')
 
 test('workspace-to-spec only synthesizes existing material and marks unknown content', () => {
   assert.match(toSpec, /current conversation/i)
@@ -62,23 +61,75 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /external issue tracker/)
   assert.match(toTickets, /does not create Task worktrees/)
   assert.match(toTickets, /dispatch Workers/)
-  assert.match(toTickets, /workspace-implement-spec/)
+  assert.match(toTickets, /workspace-dispatch/)
 })
 
-test('workspace-implement-spec is a thin alias of the shared workspace-run loop and authorization', () => {
-  assert.match(implementSpec, /thin alias of `workspace-run`/)
-  assert.match(implementSpec, /same Host\s+`superagent_run` loop/)
-  assert.match(implementSpec, /not a second orchestrator or run\s+store/)
-  assert.match(implementSpec, /one authorization, one run state, the same lease/)
-  assert.match(implementSpec, /workspace-run\.md/)
-  assert.match(implementSpec, /## 未决问题/)
-  assert.match(implementSpec, /explicit confirmation/)
-  assert.match(implementSpec, /not a\s+hard gate/)
-  assert.match(implementSpec, /does not claim shared understanding/)
-  assert.match(implementSpec, /consumed once/)
-  assert.match(implementSpec, /`\/workspace-run` remains\s+available/)
-  assert.match(implementSpec, /does not create a second run state/)
-  assert.match(implementSpec, /never uses an external issue tracker or Gitee/)
+test('ticket and spec guidance put the full pnpm check on the Host gate, not the Worker', () => {
+  assert.match(toTickets, /never\s+require a full-suite command such as `pnpm check`/i)
+  assert.match(toTickets, /old\s+template/i)
+  assert.match(toTickets, /post-integration verification gate/i)
+  const toSpecText = readSkillBody('assets/skills/workspace-to-spec.md')
+  assert.match(toSpecText, /two-layer verification/i)
+  assert.match(toSpecText, /full `pnpm check`/i)
+})
+
+test('dispatch run guidance renders old full-check acceptance in the two-layer form and keeps testEnvironment narrow', () => {
+  assert.match(workspaceDispatch, /old[- ]template/i)
+  assert.match(workspaceDispatch, /two-layer form/i)
+  assert.match(workspaceDispatch, /Never put the full-suite command in `testEnvironment`/i)
+  assert.match(workspaceDispatch, /pnpm check/)
+})
+
+test('dispatch run guidance names the role labels and the hierarchical subagent names', () => {
+  assert.match(workspaceDispatch, /Orchestrator/)
+  assert.match(workspaceDispatch, /Worker · <taskId>/)
+  assert.match(workspaceDispatch, /orchestrator scopes|Run Orchestrator/)
+})
+
+test('workspace-dispatch clearly states the visible workflow change and the single/batch command', () => {
+  assert.match(workspaceDispatch, /replaces the removed/)
+  assert.match(workspaceDispatch, /`\/workspace-implement-spec`, `\/workspace-run` and `\/workspace-batch`/)
+  assert.match(workspaceDispatch, /those names no longer exist/)
+  assert.match(workspaceDispatch, /single and batch are the same command/i)
+  assert.match(workspaceDispatch, /one-item batch record/)
+  assert.match(workspaceDispatch, /multi-item batch record/)
+  assert.match(workspaceDispatch, /human-invocable only/)
+  assert.match(workspaceDispatch, /model cannot\s+schedule anything by itself/i)
+  assert.match(workspaceDispatch, /multi_select` is `true`/)
+  assert.match(workspaceDispatch, /ask_user_question/)
+  assert.match(workspaceDispatch, /\{workspaceTitle\}\.\{feature\}/)
+  assert.match(workspaceDispatch, /never the directory path|not a directory path/i)
+  assert.match(workspaceDispatch, /ambiguous/i)
+  assert.match(workspaceDispatch, /full Workspace root path/)
+  assert.match(workspaceDispatch, /do not authorize.*before the human has chosen|do not authorize before the choice/i)
+  assert.match(workspaceDispatch, /dispatch_options/)
+  assert.match(workspaceDispatch, /shortIds/)
+  assert.match(workspaceDispatch, /24 hour/)
+  assert.match(workspaceDispatch, /revoke/)
+  assert.match(workspaceDispatch, /batches\.json/)
+})
+
+test('workspace-dispatch authorizes one batch and opens only its pending items', () => {
+  assert.match(workspaceDispatch, /Portfolio Controller Session/)
+  assert.match(workspaceDispatch, /batch_authorize/)
+  assert.match(workspaceDispatch, /allReady/)
+  assert.match(workspaceDispatch, /all ready/)
+  assert.match(workspaceDispatch, /batch_open/)
+  assert.match(workspaceDispatch, /batch_status/)
+  assert.match(workspaceDispatch, /batch_revoke/)
+  assert.match(workspaceDispatch, /authority_status/)
+  assert.match(workspaceDispatch, /run authority/)
+  assert.match(workspaceDispatch, /SUPERAGENT_AUTO_SCHEDULE/)
+  assert.match(workspaceDispatch, /Automatic scheduling under the run authority/)
+  assert.match(workspaceDispatch, /union/)
+  assert.match(workspaceDispatch, /24 hour/)
+  assert.match(workspaceDispatch, /revoked/)
+  assert.match(workspaceDispatch, /expired/)
+  assert.match(workspaceDispatch, /never cross/)
+  assert.match(workspaceDispatch, /authorizedBy/)
+  assert.match(workspaceDispatch, /Host restart/i)
+  assert.match(workspaceDispatch, /never creates or edits tickets/)
+  assert.match(workspaceDispatch, /superagent_review/)
 })
 
 test('workspace-report-bug writes a local bug Task ticket with the embedded diagnosis protocol', () => {
@@ -122,24 +173,31 @@ test('workspace-report-bug writes a local bug Task ticket with the embedded diag
 
 test('active plugin docs and the grill handoff use the prefixed workflow commands', () => {
   for (const path of [
-    'README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md',
+    'README.md', 'README.en.md', 'docs/detail/tasks.md', 'docs/detail/tasks.en.md',
     'assets/skills/workspace-grill-with-docs.md',
   ]) {
     const text = read(path)
     for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
       assert.equal(text.includes(`/${bare}`), false, `${path} does not send users to the external short command ${bare}`)
     }
-    for (const name of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec']) {
+    for (const name of ['workspace-to-spec', 'workspace-to-tickets', 'workspace-dispatch']) {
       assert.ok(text.includes(name), `${path} names ${name}`)
     }
+    for (const removed of ['workspace-run', 'workspace-implement-spec', 'workspace-batch']) {
+      if (text.includes(`/${removed}`)) {
+        assert.match(
+          text,
+          /已删除|deleted|no longer registered|旧名不再注册|removed/i,
+          `${path} only mentions /${removed} as a removed command`,
+        )
+      }
+    }
   }
-  const runSkill = readSkillBody('assets/skills/workspace-run.md')
-  assert.ok(runSkill.includes('workspace-implement-spec'), 'the run skill names its thin alias')
   for (const bare of ['to-spec', 'to-tickets', 'implement-spec']) {
-    assert.equal(runSkill.includes(`/${bare}`), false, `assets/skills/workspace-run.md does not send users to the external short command ${bare}`)
+    assert.equal(workspaceDispatch.includes(`/${bare}`), false, `assets/skills/workspace-dispatch.md does not send users to the external short command ${bare}`)
   }
 
-  for (const path of ['README.md', 'README.en.md', 'docs/DETAIL.md', 'docs/DETAIL.en.md']) {
+  for (const path of ['README.md', 'README.en.md', 'docs/detail/tasks.md', 'docs/detail/tasks.en.md']) {
     const text = read(path)
     assert.match(text, /未决问题|unresolved questions/i, `${path} documents unresolved-question handling`)
     assert.match(text, /Gitee/, `${path} says external Gitee work belongs outside this flow`)
@@ -149,20 +207,67 @@ test('active plugin docs and the grill handoff use the prefixed workflow command
   }
 })
 
-test('workspace-batch authorizes one batch and opens only its pending items', () => {
-  assert.match(workspaceBatch, /Portfolio Controller Session/)
-  assert.match(workspaceBatch, /batch_authorize/)
-  assert.match(workspaceBatch, /allReady/)
-  assert.match(workspaceBatch, /"all ready"/)
-  assert.match(workspaceBatch, /batch_open/)
-  assert.match(workspaceBatch, /batch_status/)
-  assert.match(workspaceBatch, /batch_revoke/)
-  assert.match(workspaceBatch, /batches\.json/)
-  assert.match(workspaceBatch, /24 hour/)
-  assert.match(workspaceBatch, /revoked/)
-  assert.match(workspaceBatch, /expired/)
-  assert.match(workspaceBatch, /never cross/)
-  assert.match(workspaceBatch, /authorizedBy/)
-  assert.match(workspaceBatch, /Host restart/i)
-  assert.match(workspaceBatch, /never creates or edits tickets/)
+function flattenedToSpec(): string {
+  return toSpec.replace(/\s+/gu, ' ')
+}
+
+/** The indented feature AGENTS.md template from the skill, dedented for byte measurement. */
+function featureAgentsTemplate(): string {
+  const match = /```markdown\n([\s\S]*?)```/u.exec(toSpec)
+  assert.notEqual(match, null, 'workspace-to-spec carries a markdown feature AGENTS.md template')
+  return (match?.[1] ?? '')
+    .split('\n')
+    .map(line => line.replace(/^ {5}/u, ''))
+    .join('\n')
+}
+
+test('workspace-to-spec drafts a short feature AGENTS.md from the existing spec', () => {
+  const text = flattenedToSpec()
+  assert.ok(text.includes('.scratch/<feature>/AGENTS.md'), 'the skill names the feature AGENTS.md path')
+  const template = featureAgentsTemplate()
+  for (const heading of ['## 目标', '## 已确认决策 / 非目标', '## 关键路径', '## 当前状态', '## 验证要求']) {
+    assert.ok(template.includes(heading), `the feature AGENTS.md template has ${heading}`)
+  }
+  for (const link of ['[spec.md](spec.md)', '[issues/](issues/)', '[context/](context/)']) {
+    assert.ok(template.includes(link), `the feature AGENTS.md template links ${link}`)
+  }
+  assert.ok(text.includes('With a spec, take the one-line goal from its `Problem Statement` / `Solution`'))
+  assert.ok(text.includes('take the confirmed decisions and non-goals from `## 决策 / 非目标` and `## Out of Scope`'))
+  assert.ok(text.includes('take the current state from the spec\'s `Status` line and the tickets'))
+  assert.ok(text.includes('take the verification requirement from `Testing Decisions` and each ticket\'s `**Verify:**` line'))
+  assert.ok(text.includes('written as `待补`'))
+  assert.ok(text.includes('Never turn an open question, a recommendation, or your own guess into a confirmed decision'))
+})
+
+test('workspace-to-spec summarizes the existing tickets when a feature has no spec', () => {
+  const text = flattenedToSpec()
+  assert.ok(text.includes('When the feature has no usable spec (no `.scratch/<feature>/spec.md`, or only a `待补` skeleton'))
+  assert.ok(text.includes('do not skip the file and do not write a placeholder-only file'))
+  assert.ok(text.includes('summarize the existing tickets'))
+  for (const field of ['titles', '`**What to build:**`', '`Status`', '`Blocked by`', '`Execution`']) {
+    assert.ok(text.includes(field), `the no-spec ticket summary draws on ${field}`)
+  }
+  assert.ok(text.includes('into the draft instead'))
+})
+
+test('workspace-to-spec never overwrites an existing feature AGENTS.md without explicit confirmation', () => {
+  const text = flattenedToSpec()
+  assert.ok(text.includes('Check whether the file already exists before writing'))
+  assert.ok(text.includes('leave it untouched and report that it was not overwritten'))
+  assert.ok(text.includes('Rewrite it only when the human explicitly confirms regeneration in this conversation'))
+  assert.ok(text.includes('A repeated `/workspace-to-spec` invocation alone is not that confirmation'))
+  assert.ok(text.includes('do not ask a question about it and do not rewrite it automatically'))
+})
+
+test('the feature AGENTS.md template stays within the 2KB budget', () => {
+  const template = featureAgentsTemplate()
+  const bytes = Buffer.byteLength(template, 'utf8')
+  assert.ok(bytes <= 2048, `the feature AGENTS.md template is ${bytes} bytes`)
+  assert.match(toSpec, /at most 2048 UTF-8 bytes/)
+  assert.match(toSpec, /about 2KB or less/)
+  const filled = template.replace(/<[^>\n]+>/gu, '来自现有 spec 或票的一句事实说明')
+  const filledBytes = Buffer.byteLength(filled, 'utf8')
+  assert.ok(filledBytes <= 2048, `a filled feature AGENTS.md template is ${filledBytes} bytes`)
+  assert.ok(template.includes('## 详情'), 'detail links have their own section')
+  assert.ok(template.includes('[spec.md](spec.md) · [issues/](issues/) · [context/](context/)'))
 })

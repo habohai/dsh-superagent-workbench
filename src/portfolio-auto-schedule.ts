@@ -1,0 +1,889 @@
+/**
+ * Automatic scheduling under the durable Portfolio Controller run authority.
+ *
+ * Once a human grants the run authority, the controller no longer waits for a
+ * per-run human command. While the
+ * controller is idle, the Host scans the **authorized scope only** with the
+ * existing readiness predicate (a `spec.md` and at least one ready Task under
+ * `.scratch/<feature>/issues/`) and wakes the controller with the exact ready
+ * pairs. The controller then starts each one through the ordinary
+ * `superagent_portfolio` `delegate` action, building the same Task Packet plan
+ * it would build for a manually authorized run.
+ *
+ * Each wake message also carries `SUPERAGENT_AUTO_SCHEDULE_STATE `, the
+ * content version of the exact candidate snapshot the message names plus the
+ * time those state values were read, so a recipient can recompute the version
+ * and tell whether the message is stale.
+ *
+ * The Host never starts a run itself and never invents a plan: authorization is
+ * the run authority, the plan stays the controller's read-only-derived work,
+ * and every existing constraint still applies unchanged —
+ * `worker.globalMaxConcurrent`, the per-run `worker.maxConcurrent`, the
+ * feature-level activity lease and the serial Workspace integration queue.
+ *
+ * A pair is skipped when its run is still `running`/`waiting-integration`/
+ * `waiting-review`, when
+ * it still holds an unexpired active run grant (the window between delegation
+ * and the orchestrator's start), or while a live feature-level activity lease
+ * holds it. That, plus the existing one-active-grant-per-feature rule, is what
+ * makes a repeated sweep and a Host restart incapable of starting the same
+ * feature twice.
+ *
+ * Revoking the authority stops the sweep immediately: the next tick sees no
+ * active authority and wakes nobody. Runs that already started keep their own
+ * grants and continue to completion, exactly as before.
+ *
+ * The scheduling state itself is not a new file. It is derived from the durable
+ * run authority, the run records and the run grants on every tick, so a Host
+ * restart resumes from those records instead of from a cache that could be
+ * stale. `PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS` keeps the spec's still-open
+ * items recorded as pending; the scan deliberately reuses the existing
+ * portfolio-control readiness semantics rather than deciding a new predicate.
+ */
+
+import { randomUUID } from 'node:crypto'
+import { readdir, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { normalizeTaskFeature } from './task-operations.js'
+import type { TaskOperations } from './task-operations.js'
+import type { WorkspaceOperations } from './workspace-operations.js'
+import { PortfolioControllerStore, portfolioControllerScopes } from './portfolio-controller.js'
+import { describePortfolioRunAuthorityScope } from './portfolio-run-authority.js'
+import type {
+  PortfolioRunAuthorityRecord,
+  PortfolioRunAuthorityStore,
+} from './portfolio-run-authority.js'
+import { activeRunGrant, expireRunGrants } from './run-grant.js'
+import type { RunGrantState, RunGrantStore } from './run-grant.js'
+import { workspaceRunStateKey } from './workspace-run.js'
+import type { WorkspaceRunState, WorkspaceRunStore } from './workspace-run.js'
+import { wakeupStateVersion } from './wakeup-state-version.js'
+
+/** First line marker of the Host wake message that asks the controller to schedule. */
+export const PORTFOLIO_AUTO_SCHEDULE_MARKER = 'SUPERAGENT_AUTO_SCHEDULE'
+
+/** Prefix of the machine-readable candidate line in the wake message. */
+export const PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_PAIRS '
+
+/**
+ * Prefix of the machine-readable state line in the wake message.
+ *
+ * The line carries the content version of the live candidate snapshot the
+ * message was generated from plus the time those state values were read. A
+ * recipient can re-read the current authorized-scope candidates and compare
+ * their version with the one in the message: a different version means this
+ * message is stale.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX = 'SUPERAGENT_AUTO_SCHEDULE_STATE '
+
+/**
+ * Default sweep cadence. A short interval keeps "granting starts scheduling"
+ * responsive without introducing a second event bus; every tick is a cheap
+ * read of the durable records and a no-op when the authority is absent or
+ * revoked.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_INTERVAL_MS = 1000
+
+/**
+ * Delay before the Host re-wakes the controller for the same candidate
+ * signature when the previous wake produced no delegation.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS = 30_000
+
+/**
+ * Maximum wake prompts sent for one candidate signature. The first prompt
+ * counts, so two bounded retries follow it. Once spent, the scheduler stops
+ * re-waking and reports `woken-not-started` until a grant, candidate set or
+ * Host restart changes the picture.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS = 3
+
+/**
+ * Ceiling of the exponential idle re-probe backoff. Once the durable
+ * scheduling state stops changing, the expensive per-feature readiness sweep
+ * is repeated at most once per this interval instead of every timer tick, so
+ * an idle system stops re-reading every in-scope `spec.md` and `issues/`.
+ */
+export const PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS = 30_000
+
+/** Why one authorized-in-scope feature is not ready to start right now. */
+export type PortfolioAutoScheduleSkipReason =
+  | 'workspace-not-found'
+  | 'invalid-feature'
+  | 'spec-missing'
+  | 'run-active'
+  | 'grant-active'
+  | 'lease-active'
+  | 'no-ready-task'
+  | 'readiness-failed'
+
+/** One authorized `(workspace, feature)` pair that is ready and not running. */
+export interface PortfolioAutoScheduleCandidate {
+  /** Canonical Workspace root from the plugin's Workspace records. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Ready Task ids of that feature, in ticket order. */
+  ready: string[]
+}
+
+/** The machine-readable state line an auto-schedule wake message carries. */
+export interface PortfolioAutoScheduleWakeState {
+  /** Content version of the live candidate snapshot the message carries. */
+  version: string
+  /** ISO 8601 time the state values were read from the current candidate scan. */
+  capturedAt?: string
+}
+
+/** One in-scope pair the sweep did not schedule, with a machine-readable reason. */
+export interface PortfolioAutoScheduleSkip {
+  workspace: string
+  feature: string
+  reason: PortfolioAutoScheduleSkipReason
+  detail?: string
+}
+
+/** Read-only result of one authorized-scope sweep. */
+export interface PortfolioAutoScheduleScan {
+  /** The active authority that scoped this sweep, when one is active. */
+  authority?: PortfolioRunAuthorityRecord
+  /** Whether a sweep ran under an active authority. */
+  active: boolean
+  candidates: PortfolioAutoScheduleCandidate[]
+  skipped: PortfolioAutoScheduleSkip[]
+  message: string
+}
+
+/** Dependencies of the read-only authorized-scope sweep. */
+export interface PortfolioAutoScheduleScanDeps {
+  /** The recorded run authority; missing or revoked means the sweep is inactive. */
+  authority?: PortfolioRunAuthorityRecord
+  /** The controller Agent (or its identity) used for the explicit-root Workspace binding. */
+  agent: Agent
+  workspace: Pick<WorkspaceOperations, 'list'>
+  tasks: Pick<TaskOperations, 'readiness'>
+  runs: Pick<WorkspaceRunStore, 'read'>
+  grants: Pick<RunGrantStore, 'read'>
+  /** Whether a live feature-level activity lease currently holds the pair. */
+  leaseActive?: (workspace: string, feature: string) => Promise<boolean>
+  /** Injectable spec probe for deterministic callers; defaults to the real `.scratch/<feature>/spec.md`. */
+  hasSpec?: (workspace: string, feature: string) => Promise<boolean>
+  signal?: AbortSignal
+}
+
+function isNotFound(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+/**
+ * Feature directories under one Workspace `.scratch/` that carry an `issues/`
+ * directory. This is the same feature listing the Portfolio Controller already
+ * uses when it resolves "all ready" and when it delegates.
+ * @param root - canonical Workspace root.
+ * @returns sorted feature directory names.
+ */
+async function listFeatureDirectories(root: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (isNotFound(error)) return []
+    throw error
+  }
+  const features: string[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    try {
+      const info = await stat(join(root, '.scratch', entry.name, 'issues'))
+      if (info.isDirectory()) features.push(entry.name)
+    } catch (error) {
+      if (!isNotFound(error)) throw error
+    }
+  }
+  return features.sort((left, right) => left.localeCompare(right))
+}
+
+/** A feature has a spec when `.scratch/<feature>/spec.md` is a regular file. */
+async function featureHasSpec(root: string, feature: string): Promise<boolean> {
+  try {
+    const info = await stat(join(root, '.scratch', feature, 'spec.md'))
+    return info.isFile()
+  } catch (error) {
+    if (isNotFound(error)) return false
+    throw error
+  }
+}
+
+/** The pairs named by the active authority scope, canonicalized against known Workspaces. */
+async function authorizedPairs(
+  deps: PortfolioAutoScheduleScanDeps,
+  authority: PortfolioRunAuthorityRecord,
+): Promise<{ pairs: Array<{ workspace: string; feature: string }>; skipped: PortfolioAutoScheduleSkip[] }> {
+  const listing = await deps.workspace.list()
+  const byRoot = new Map(listing.workspaces.map(workspace => [workspace.root, workspace]))
+  const skipped: PortfolioAutoScheduleSkip[] = []
+  const pairs: Array<{ workspace: string; feature: string }> = []
+  const seen = new Set<string>()
+  const push = (workspace: string, feature: string): void => {
+    const key = `${workspace}\u0000${feature}`
+    if (seen.has(key)) return
+    seen.add(key)
+    pairs.push({ workspace, feature })
+  }
+
+  if (authority.scope.kind === 'selected') {
+    for (const item of authority.scope.items) {
+      const workspace = byRoot.get(item.workspace)
+      if (workspace === undefined) {
+        skipped.push({
+          workspace: item.workspace,
+          feature: item.feature,
+          reason: 'workspace-not-found',
+          detail: 'the selected Workspace root is not a Superagent Workspace known to this plugin',
+        })
+        continue
+      }
+      push(workspace.root, item.feature)
+    }
+    return { pairs, skipped }
+  }
+
+  for (const workspace of listing.workspaces) {
+    let features: string[]
+    try {
+      features = await listFeatureDirectories(workspace.root)
+    } catch (error) {
+      skipped.push({
+        workspace: workspace.root,
+        feature: '*',
+        reason: 'readiness-failed',
+        detail: `listing .scratch/ failed: ${error instanceof Error ? error.message : String(error)}`,
+      })
+      continue
+    }
+    for (const feature of features) push(workspace.root, feature)
+  }
+  return { pairs, skipped }
+}
+
+function activeRunFor(state: WorkspaceRunState, workspace: string, feature: string): boolean {
+  const record = state.runs[workspaceRunStateKey(workspace, feature)]
+  return record !== undefined
+    && (record.status === 'running'
+      || record.status === 'waiting-integration'
+      || record.status === 'waiting-review')
+}
+
+function activeGrantFor(state: RunGrantState, workspace: string, feature: string): boolean {
+  // Expiry is a read-only transition on this loaded copy: an expired `issued`
+  // grant must not suppress scheduling.
+  expireRunGrants(state)
+  return activeRunGrant(state, workspace, feature) !== undefined
+}
+
+/**
+ * Scan the authorized scope for features that are ready and have no active run.
+ *
+ * The sweep is read-only. It reuses the exact readiness predicate the
+ * portfolio-control batch and delegate paths already use: the feature has a
+ * `spec.md` and `TaskOperations.readiness` reports at least one ready Task.
+ * Anything outside the recorded scope is never listed, let alone started.
+ * @param deps - the active authority, controller identity, and read-only state.
+ * @returns candidates, skipped pairs with reasons, and a readable summary.
+ */
+export async function scanPortfolioAutoSchedule(
+  deps: PortfolioAutoScheduleScanDeps,
+): Promise<PortfolioAutoScheduleScan> {
+  const authority = deps.authority
+  if (authority === undefined || authority.status !== 'active') {
+    return {
+      active: false,
+      candidates: [],
+      skipped: [],
+      message: authority === undefined
+        ? 'No Portfolio Controller run authority is recorded, so automatic scheduling is inactive.'
+        : 'The recorded Portfolio Controller run authority is revoked, so automatic scheduling is inactive.',
+    }
+  }
+
+  const { pairs, skipped } = await authorizedPairs(deps, authority)
+  const runState = await deps.runs.read()
+  const grantState = await deps.grants.read()
+  const candidates: PortfolioAutoScheduleCandidate[] = []
+
+  for (const pair of pairs) {
+    deps.signal?.throwIfAborted()
+    let feature: string
+    try {
+      feature = normalizeTaskFeature(pair.feature)
+    } catch (error) {
+      skipped.push({
+        workspace: pair.workspace,
+        feature: pair.feature,
+        reason: 'invalid-feature',
+        detail: error instanceof Error ? error.message : String(error),
+      })
+      continue
+    }
+    if (!(await (deps.hasSpec ?? featureHasSpec)(pair.workspace, feature))) {
+      skipped.push({ workspace: pair.workspace, feature, reason: 'spec-missing' })
+      continue
+    }
+    if (activeRunFor(runState, pair.workspace, feature)) {
+      skipped.push({ workspace: pair.workspace, feature, reason: 'run-active' })
+      continue
+    }
+    if (activeGrantFor(grantState, pair.workspace, feature)) {
+      skipped.push({ workspace: pair.workspace, feature, reason: 'grant-active' })
+      continue
+    }
+    if (deps.leaseActive !== undefined && await deps.leaseActive(pair.workspace, feature)) {
+      skipped.push({ workspace: pair.workspace, feature, reason: 'lease-active' })
+      continue
+    }
+    let readiness
+    try {
+      readiness = await deps.tasks.readiness({
+        agent: deps.agent,
+        feature,
+        workspace: pair.workspace,
+        ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+      })
+    } catch (error) {
+      skipped.push({
+        workspace: pair.workspace,
+        feature,
+        reason: 'readiness-failed',
+        detail: error instanceof Error ? error.message : String(error),
+      })
+      continue
+    }
+    if (readiness.ready.length === 0) {
+      skipped.push({ workspace: pair.workspace, feature, reason: 'no-ready-task' })
+      continue
+    }
+    candidates.push({ workspace: pair.workspace, feature, ready: [...readiness.ready] })
+  }
+
+  candidates.sort((left, right) => (
+    left.workspace.localeCompare(right.workspace) || left.feature.localeCompare(right.feature)
+  ))
+  return {
+    authority,
+    active: true,
+    candidates,
+    skipped,
+    message: candidates.length === 0
+      ? 'No ready feature inside the authorized scope is waiting to start.'
+      : `${candidates.length} ready feature(s) inside the authorized scope have no active run: `
+        + candidates.map(candidate => `${candidate.workspace} ${candidate.feature}`).join(', ') + '.',
+  }
+}
+
+function autoScheduleStateValue(candidate: PortfolioAutoScheduleCandidate): unknown[] {
+  // The ready Task ids are a set: reordering them does not change the state.
+  return ['candidate', candidate.workspace, candidate.feature, [...candidate.ready].sort()]
+}
+
+/**
+ * Content version of one live auto-schedule candidate snapshot.
+ *
+ * Deterministic and order-independent: the same state values always produce
+ * the same version, and a change of any candidate's workspace / feature / ready
+ * Task ids produces a different one. It is the value carried on the wake
+ * message's `SUPERAGENT_AUTO_SCHEDULE_STATE` line, so a recipient that re-reads
+ * the current authorized-scope candidates can recompute it with this same
+ * function and tell whether the message is stale.
+ * @param candidates - the current auto-schedule candidate snapshot.
+ * @returns a SHA-256 hex digest of the state values.
+ */
+export function portfolioAutoScheduleStateVersion(
+  candidates: readonly PortfolioAutoScheduleCandidate[],
+): string {
+  return wakeupStateVersion(candidates.map(autoScheduleStateValue))
+}
+
+/**
+ * Build the deterministic Host wake message for one sweep.
+ *
+ * The message names only the scanned in-scope candidates, tells the controller
+ * to start them through `delegate` with the ordinary Task Packet plan rules,
+ * and restates the constraints it must not cross. The machine-readable pairs
+ * line lets a scripted Session (and the tests) read the same list without
+ * parsing prose; the state line carries the content version of exactly that
+ * candidate snapshot plus the time those state values were read, so the
+ * recipient can tell whether this message is stale.
+ * @param input - the active authority, the scanned candidates and the optional
+ *   time those state values were read.
+ * @returns the complete wake message text.
+ */
+export function buildPortfolioAutoSchedulePrompt(input: {
+  authority: PortfolioRunAuthorityRecord
+  candidates: readonly PortfolioAutoScheduleCandidate[]
+  capturedAt?: string
+}): string {
+  const { authority, candidates } = input
+  const pairs = candidates.map(candidate => ({
+    workspace: candidate.workspace,
+    feature: candidate.feature,
+    ready: [...candidate.ready],
+  }))
+  const state: PortfolioAutoScheduleWakeState = {
+    version: portfolioAutoScheduleStateVersion(candidates),
+    ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
+  }
+  return [
+    PORTFOLIO_AUTO_SCHEDULE_MARKER,
+    `The Portfolio Controller run authority ${authority.id} is active, covering `
+      + `${describePortfolioRunAuthorityScope(authority.scope)}. You may start runs inside that scope `
+      + 'without a per-run human command.',
+    'The Host scanned the authorized scope and found these ready features with no active run:',
+    ...candidates.map(candidate => (
+      `- ${candidate.workspace} ${candidate.feature} (ready Tasks: ${candidate.ready.join(', ')})`
+    )),
+    'Start them now: for each pair, read its Task tickets and Workspace documents, then call '
+      + 'superagent_portfolio with {"action":"delegate","workspace":"<root>","feature":"<feature>","plan":[...]}. '
+      + 'Build the same Task Packet plan the Host run loop uses and never invent repositories, acceptance criteria, '
+      + 'permissions or write boundaries.',
+    'Never name a pair outside this list. The Host refuses an out-of-scope pair, and it never starts a second '
+      + 'run for a feature that already has an active grant or run.',
+    'worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease and the serial '
+      + 'integration queue still apply. Do not bypass, raise, reorder or wait around them; if the Host refuses '
+      + 'a start, report the refusal and do not retry it.',
+    'After scheduling, reply with one short report naming what started and what was refused.',
+    `${PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX}${JSON.stringify(pairs)}`,
+    `${PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX}${JSON.stringify(state)}`,
+  ].join('\n')
+}
+
+/** Minimal live-Session runtime the scheduler needs. */
+export interface PortfolioAutoScheduleRuntime {
+  /** The live Agent for one Session id, when it is currently loaded. */
+  agent(sessionId: string): Agent | undefined
+  /** Wake the controller with ordinary queued prompt input. */
+  prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<unknown>
+  /** Log a failed sweep or wake without failing the Host. */
+  warn(message: string, detail?: unknown): void
+}
+
+/** Durable and operational dependencies of the scheduler. */
+export interface PortfolioAutoSchedulerDeps {
+  controller: Pick<PortfolioControllerStore, 'read'>
+  authorities: Pick<PortfolioRunAuthorityStore, 'read'>
+  workspace: Pick<WorkspaceOperations, 'list'>
+  tasks: Pick<TaskOperations, 'readiness'>
+  runs: Pick<WorkspaceRunStore, 'read'>
+  grants: Pick<RunGrantStore, 'read'>
+  runtime: PortfolioAutoScheduleRuntime
+  /** Live feature-level lease probe so a recovery or a starting run is never raced. */
+  leaseActive?: (workspace: string, feature: string) => Promise<boolean>
+  /** Injectable spec probe used by tests; the real sweep reads `.scratch/<feature>/spec.md`. */
+  hasSpec?: (workspace: string, feature: string) => Promise<boolean>
+}
+
+/** Optional scheduler tuning. */
+export interface PortfolioAutoSchedulerOptions {
+  /** Sweep cadence in milliseconds; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_INTERVAL_MS}. */
+  intervalMs?: number
+  /** Injectable clock for deterministic callers. */
+  now?: () => number
+  /** Delay before re-waking after a wake produced no delegation; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS}. */
+  wakeRetryMs?: number
+  /** Maximum wake prompts per candidate signature, including the first; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS}. */
+  maxWakeAttempts?: number
+  /** First idle re-probe backoff in milliseconds; defaults to {@link intervalMs}. */
+  idleBackoffMs?: number
+  /** Ceiling of the exponential idle re-probe backoff; defaults to {@link PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS}. */
+  maxIdleBackoffMs?: number
+}
+
+/** Outcome of one sweep attempt. */
+export type PortfolioAutoScheduleTickStatus =
+  | 'inactive'
+  | 'no-controller'
+  | 'busy'
+  | 'no-candidates'
+  | 'already-prompted'
+  | 'prompted'
+  | 'failed'
+  | 'woken-not-started'
+
+/** Result of one sweep attempt. */
+export interface PortfolioAutoScheduleTickResult {
+  status: PortfolioAutoScheduleTickStatus
+  candidates: PortfolioAutoScheduleCandidate[]
+  message: string
+}
+
+/** Readable wake state of the automatic scheduler, exposed through `status` / `authority_status`. */
+export interface PortfolioAutoScheduleState {
+  /** Outcome of the sweep that produced this state. */
+  status: PortfolioAutoScheduleTickStatus
+  /** True when the controller was woken for these candidates and has not delegated them. */
+  awaitingStart: boolean
+  /** Successful wake prompts sent for the current candidate signature. */
+  wakeAttempts: number
+  /** Upper bound on wake prompts for one candidate signature. */
+  maxWakeAttempts: number
+  /** ISO time of the latest successful wake for this signature. */
+  lastWokenAt?: string
+  /** ISO time the next wake retry is due, while the retry budget remains. */
+  nextRetryAt?: string
+  /** Ready candidates that are still waiting for the controller to delegate. */
+  candidates: PortfolioAutoScheduleCandidate[]
+  /** Readable sentence naming the wake state and what happens next. */
+  message: string
+}
+
+/** Lifecycle of the process-wide automatic scheduler. */
+export interface PortfolioAutoScheduler {
+  /** Run one sweep; safe to call directly from tests or a manual trigger. */
+  tick(input?: { signal?: AbortSignal }): Promise<PortfolioAutoScheduleTickResult>
+  /**
+   * Readable state of the last sweep: which ready candidates were woken, how
+   * many wake attempts were sent for that signature, and whether the
+   * controller has not delegated them yet. Absent before the first tick.
+   */
+  snapshot(): PortfolioAutoScheduleState | undefined
+  /** Start the periodic sweep (idempotent). */
+  start(): void
+  /** Stop the periodic sweep (idempotent). */
+  stop(): void
+}
+
+/** Suppress repeating the identical wake after a prompt-delivery failure. */
+const WAKE_FAILURE_RETRY_MS = 30_000
+
+function signatureOf(
+  authority: PortfolioRunAuthorityRecord,
+  candidates: readonly PortfolioAutoScheduleCandidate[],
+): string {
+  return [
+    authority.id,
+    authority.updatedAt,
+    ...candidates.map(candidate => `${candidate.workspace}\u0000${candidate.feature}`),
+  ].join('\n')
+}
+
+/**
+ * Fingerprint of the cheap durable records a tick already reads anyway. An
+ * unchanged fingerprint is what lets the scheduler skip the expensive
+ * per-feature readiness sweep while the idle backoff window is open.
+ * @param authority - current active run authority record.
+ * @param controllerSessionId - recorded Portfolio Controller Session id.
+ * @param runState - durable run records and feature leases.
+ * @param grantState - durable run grants.
+ * @returns a stable string that changes only when scheduling state changes.
+ */
+function schedulingStateStamp(
+  authority: PortfolioRunAuthorityRecord,
+  controllerSessionId: string,
+  runState: WorkspaceRunState,
+  grantState: RunGrantState,
+): string {
+  const runs = Object.entries(runState.runs)
+    .map(([key, record]) => `${key}\u0001${record.status}`)
+    .sort()
+  const grants = Object.entries(grantState.grants)
+    .map(([key, grant]) => `${key}\u0001${grant.status}\u0001${grant.expiresAt}`)
+    .sort()
+  const leases = Object.entries(runState.leases)
+    .map(([key, lease]) => `${key}\u0001${lease.id}`)
+    .sort()
+  return [
+    authority.id,
+    authority.status,
+    authority.updatedAt,
+    controllerSessionId,
+    ...runs,
+    ...grants,
+    ...leases,
+  ].join('\n')
+}
+
+/** One delivered wake prompt for one candidate signature. */
+interface PortfolioAutoScheduleWake {
+  signature: string
+  /** How many successful wake prompts were sent for this signature. */
+  attempts: number
+  /** Clock time of the most recent successful wake prompt. */
+  lastPromptedAt: number
+}
+
+/**
+ * Create the Host-side automatic scheduler.
+ *
+ * The controller is woken only while it is idle (or cold, where the queued
+ * prompt resumes it). The signature is the authority id/update time plus the
+ * exact ready pair set. A delivered wake prompt is not treated as a start: the
+ * scheduler keeps the readable "woken but not started" state for that
+ * signature, re-wakes the controller after
+ * {@link PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS} for at most
+ * {@link PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS} prompts in all, and then
+ * reports `woken-not-started` until the candidate set or the authority
+ * changes. `snapshot()` exposes what was woken and whether it is still
+ * waiting, so a controller that was woken but never delegated no longer
+ * stalls behind a silent `already-prompted`.
+ * @param deps - durable records, read-only operations and the live runtime.
+ * @param options - cadence, wake-retry window and injectable clock.
+ * @returns the scheduler lifecycle, a status snapshot and a directly callable tick.
+ */
+export function createPortfolioAutoScheduler(
+  deps: PortfolioAutoSchedulerDeps,
+  options: PortfolioAutoSchedulerOptions = {},
+): PortfolioAutoScheduler {
+  const intervalMs = options.intervalMs ?? PORTFOLIO_AUTO_SCHEDULE_INTERVAL_MS
+  const now = options.now ?? (() => Date.now())
+  const wakeRetryMs = options.wakeRetryMs ?? PORTFOLIO_AUTO_SCHEDULE_WAKE_RETRY_MS
+  const maxWakeAttempts = Math.max(1, options.maxWakeAttempts ?? PORTFOLIO_AUTO_SCHEDULE_MAX_WAKE_ATTEMPTS)
+  const initialIdleBackoffMs = options.idleBackoffMs ?? intervalMs
+  const maxIdleBackoffMs = Math.max(
+    options.maxIdleBackoffMs ?? PORTFOLIO_AUTO_SCHEDULE_MAX_IDLE_BACKOFF_MS,
+    initialIdleBackoffMs,
+  )
+  let timer: ReturnType<typeof setInterval> | undefined
+  let inFlight = false
+  let wake: PortfolioAutoScheduleWake | undefined
+  let failedSignature: string | undefined
+  let failedAt = 0
+  let lastState: PortfolioAutoScheduleState | undefined
+  /** Durable scheduling-state fingerprint recorded by the last scan. */
+  let lastScanState: string | undefined
+  /** Result of the last idle scan, replayed while the backoff suppresses a rescan. */
+  let idleResult: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'message'> | undefined
+  /** When the next filesystem sweep is allowed while the fingerprint is unchanged. */
+  let nextScanAt = 0
+  let idleBackoffMs = initialIdleBackoffMs
+
+  function publish(
+    status: PortfolioAutoScheduleTickStatus,
+    candidates: readonly PortfolioAutoScheduleCandidate[],
+    message: string,
+  ): PortfolioAutoScheduleTickResult {
+    const waiting = wake !== undefined && wake.attempts > 0 && candidates.length > 0
+    lastState = {
+      status,
+      awaitingStart: waiting,
+      wakeAttempts: wake?.attempts ?? 0,
+      maxWakeAttempts,
+      ...(wake === undefined ? {} : { lastWokenAt: new Date(wake.lastPromptedAt).toISOString() }),
+      ...(waiting && wake !== undefined && wake.attempts < maxWakeAttempts
+        ? { nextRetryAt: new Date(wake.lastPromptedAt + wakeRetryMs).toISOString() }
+        : {}),
+      candidates: [...candidates],
+      message,
+    }
+    return { status, candidates: [...candidates], message }
+  }
+
+  /** Forget every per-signature and per-fingerprint memo. */
+  function resetSchedulingState(): void {
+    wake = undefined
+    failedSignature = undefined
+    lastScanState = undefined
+    idleResult = undefined
+    nextScanAt = 0
+    idleBackoffMs = initialIdleBackoffMs
+  }
+
+  /**
+   * Remember an idle sweep and delay the next unconditional filesystem scan by
+   * the current backoff, doubling it for the following one.
+   */
+  function recordIdleScan(
+    stamp: string,
+    result: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'message'>,
+    windowMs?: number,
+  ): PortfolioAutoScheduleTickResult {
+    lastScanState = stamp
+    idleResult = result
+    nextScanAt = now() + (windowMs ?? idleBackoffMs)
+    idleBackoffMs = Math.min(idleBackoffMs * 2, maxIdleBackoffMs)
+    return result
+  }
+
+  async function tick(input: { signal?: AbortSignal } = {}): Promise<PortfolioAutoScheduleTickResult> {
+    input.signal?.throwIfAborted()
+    const authority = (await deps.authorities.read()).authority
+    if (authority === undefined || authority.status !== 'active') {
+      resetSchedulingState()
+      return publish(
+        'inactive',
+        [],
+        'No active Portfolio Controller run authority; automatic scheduling is inactive.',
+      )
+    }
+    const controller = (await deps.controller.read()).controller
+    if (controller === undefined) {
+      resetSchedulingState()
+      return publish(
+        'no-controller',
+        [],
+        'No Portfolio Controller Session is recorded yet; automatic scheduling waits for it.',
+      )
+    }
+    portfolioControllerScopes.set(controller.sessionId)
+    const live = deps.runtime.agent(controller.sessionId)
+    if (live !== undefined && live.status !== 'idle') {
+      // Do not overwrite the readable state: the last scan still says whether
+      // a wake is waiting for this controller to start a run.
+      return {
+        status: 'busy',
+        candidates: [],
+        message: 'The Portfolio Controller is busy with its current turn; the next sweep will retry.',
+      }
+    }
+    // A cold controller is still a valid scanner: the explicit-root Workspace
+    // binding only needs its Session id, and the queued prompt resumes it.
+    const agent = live ?? ({ id: SessionId(controller.sessionId) } as Agent)
+    // These two records are small JSON files and are read on every tick: their
+    // change is what invalidates the idle backoff. The per-feature `spec.md`
+    // and `issues/` readiness scan below is the expensive part we are gating.
+    const runState = await deps.runs.read()
+    const grantState = await deps.grants.read()
+    const stamp = schedulingStateStamp(authority, controller.sessionId, runState, grantState)
+    if (stamp !== lastScanState) idleBackoffMs = initialIdleBackoffMs
+    if (idleResult !== undefined && stamp === lastScanState && now() < nextScanAt) {
+      return {
+        status: idleResult.status,
+        candidates: idleResult.candidates.map(candidate => ({ ...candidate, ready: [...candidate.ready] })),
+        message: idleResult.message,
+      }
+    }
+    const scan = await scanPortfolioAutoSchedule({
+      authority,
+      agent,
+      workspace: deps.workspace,
+      tasks: deps.tasks,
+      runs: { read: async () => runState },
+      grants: { read: async () => grantState },
+      ...(deps.leaseActive === undefined ? {} : { leaseActive: deps.leaseActive }),
+      ...(deps.hasSpec === undefined ? {} : { hasSpec: deps.hasSpec }),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const signature = signatureOf(authority, scan.candidates)
+    if (scan.candidates.length === 0) {
+      wake = undefined
+      return recordIdleScan(stamp, publish('no-candidates', [], scan.message))
+    }
+    // A changed candidate set (a delegation appeared, a run ended, a newly
+    // ready Task arrived) or a new authority is a new signature: the wake
+    // attempt count starts over.
+    if (wake !== undefined && wake.signature !== signature) wake = undefined
+    if (wake !== undefined) {
+      if (wake.attempts >= maxWakeAttempts) {
+        return recordIdleScan(
+          stamp,
+          publish(
+            'woken-not-started',
+            scan.candidates,
+            `The Portfolio Controller was woken ${wake.attempts} time(s) for ${scan.candidates.length} ready `
+              + 'feature(s) but has not delegated them. Retries for this candidate set are exhausted; a new grant, '
+              + 'a changed candidate set or a Host restart wakes it again.',
+          ),
+        )
+      }
+      if (now() - wake.lastPromptedAt < wakeRetryMs) {
+        const result = publish(
+            'already-prompted',
+            scan.candidates,
+            `The Portfolio Controller was woken for ${scan.candidates.length} ready feature(s) `
+              + `(attempt ${wake.attempts} of ${maxWakeAttempts}) but has not delegated them yet; the Host will retry at `
+              + `${new Date(wake.lastPromptedAt + wakeRetryMs).toISOString()}.`,
+        )
+        // Back off exactly until the retry instant: no rescans meanwhile, and
+        // the retry itself still happens on time.
+        return recordIdleScan(stamp, result, wake.lastPromptedAt + wakeRetryMs - now())
+      }
+    }
+    if (signature === failedSignature && now() - failedAt < WAKE_FAILURE_RETRY_MS) {
+      idleResult = undefined
+      return publish(
+        'failed',
+        scan.candidates,
+        'The previous wake for this exact candidate set could not be delivered; retrying later.',
+      )
+    }
+    // The state line describes exactly the live candidate snapshot the scan in
+    // this tick read, captured when the message is generated (never a value
+    // remembered from an earlier tick or event). The scheduler's clock is
+    // Date.now by default.
+    const capturedAt = new Date(now()).toISOString()
+    const text = buildPortfolioAutoSchedulePrompt({
+      authority,
+      candidates: scan.candidates,
+      capturedAt,
+    })
+    try {
+      await deps.runtime.prompt({
+        requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+        sessionId: brandString<SessionPromptRequest['sessionId']>(controller.sessionId),
+        mode: 'queue',
+        content: [{ type: 'text', text }],
+      }, input.signal ?? new AbortController().signal)
+    } catch (error) {
+      failedSignature = signature
+      failedAt = now()
+      deps.runtime.warn('superagent: waking the Portfolio Controller to auto-schedule failed', error)
+      idleResult = undefined
+      return publish(
+        'failed',
+        scan.candidates,
+        `Could not wake the Portfolio Controller: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    wake = {
+      signature,
+      attempts: (wake?.attempts ?? 0) + 1,
+      lastPromptedAt: now(),
+    }
+    failedSignature = undefined
+    // A delivered prompt is not an idle state: clear the replayed result so the
+    // next tick rescans instead of replaying the pre-wake view.
+    lastScanState = stamp
+    idleResult = undefined
+    nextScanAt = 0
+    idleBackoffMs = initialIdleBackoffMs
+    return publish(
+      'prompted',
+      scan.candidates,
+      `Woke the Portfolio Controller to schedule ${scan.candidates.length} ready feature(s) `
+        + `(attempt ${wake.attempts} of ${maxWakeAttempts}); it has not delegated them yet.`,
+    )
+  }
+
+  function runTick(): void {
+    if (inFlight) return
+    inFlight = true
+    void tick()
+      .catch((error: unknown) => {
+        deps.runtime.warn('superagent: Portfolio Controller auto-schedule sweep failed', error)
+      })
+      .finally(() => {
+        inFlight = false
+      })
+  }
+
+  return {
+    tick,
+    snapshot() {
+      return lastState
+    },
+    start() {
+      if (timer !== undefined) return
+      timer = setInterval(runTick, intervalMs)
+      timer.unref?.()
+      runTick()
+    },
+    stop() {
+      if (timer === undefined) return
+      clearInterval(timer)
+      timer = undefined
+    },
+  }
+}

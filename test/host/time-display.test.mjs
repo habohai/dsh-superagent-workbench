@@ -92,7 +92,7 @@ async function writeRunRecord(workspace, agent) {
     state.runs[pluginModule.workspaceRunStateKey(workspace, FEATURE)] = {
       workspace,
       feature: FEATURE,
-      mainSessionId: String(agent.id),
+      planningSessionId: String(agent.id),
       owner: String(agent.id),
       status: 'stopped',
       startedAt: STARTED_AT,

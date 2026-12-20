@@ -74,6 +74,34 @@ ${body}
 `
 }
 
+/** Render a `WORKSPACE.md` carrying the v2 marked repository table. */
+export function workspaceIndexV2(title, rows = []) {
+  const body = rows.length === 0
+    ? '| — | — | — | — | — | — |'
+    : rows.map((row) => {
+      const type = row.type ?? 'dev'
+      const contract = row.contract === undefined ? '-' : `\`${row.contract}\``
+      return `| \`${row.slot}\` | ${type} | \`${row.repository}\` | \`${row.branch}\` | ${contract} | \`${row.slot}\` |`
+    }).join('\n')
+  return `# ${title}
+
+## 仓库工作树
+
+<!-- workbench-repo-table: v2 -->
+| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |
+| --- | --- | --- | --- | --- | --- |
+${body}
+
+## 文档
+
+- （尚未写入文档）
+
+## 目录约定
+
+- 文档位于 \`docs/\`。
+`
+}
+
 /**
  * Materialize a minimal existing Workbench layout.
  * @param root - workspace directory to create.
@@ -120,6 +148,23 @@ export async function snapshotDirectory(root, prefix = '') {
 
 /** Execute one model-facing tool call as a real Agent. */
 export async function callTool(ctx, agent, name, args) {
+  if (agent !== undefined && agent.session?.header?.origin !== 'subagent') {
+    const grant = await import('./test-orchestrator-grant.mjs')
+    if (name === 'superagent_worker') {
+      // The conformance fixtures still build review-ready tickets by calling
+      // superagent_worker from their bound Domain Lead. Run authorization
+      // now belongs to the controller, so the helper gives that Session the
+      // test-orchestrator role (a production Domain Lead is refused).
+      await grant.enableTestOrchestratorRole(agent)
+      grant.setTestWorkerPlan(agent, args)
+    }
+    if (name === 'superagent_run' && args?.action === 'start' && await grant.isBoundPlanningAgent(agent)) {
+      // The run-loop conformance fixtures used the legacy direct main path;
+      // drive the same Host loop through a provisioned orchestrator identity
+      // and resume its suspensions in-process.
+      return await grant.invokeTestRunStart(ctx, agent, args)
+    }
+  }
   const batch = await ctx.tools.execute({
     calls: [{
       type: 'tool-call',

@@ -4,7 +4,7 @@
  * One feature of a Workspace has one controller-visible orchestration scene:
  * requirement worktrees, Task tickets, run state, and Worker Sessions. Two
  * features of the same Workspace may run side by side, while a live
- * `/workspace-run` loop and a Host-restart recovery pass for the SAME feature
+ * run loop and a Host-restart recovery pass for the SAME feature
  * must never overlap; otherwise recovery could reclassify a running Task
  * while its Worker is still active. The durable key is the canonical
  * Workspace root plus the feature directory.

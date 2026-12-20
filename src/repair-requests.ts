@@ -1,0 +1,502 @@
+/**
+ * Durable repair-request ledger for the Portfolio Controller.
+ *
+ * The controller never edits tickets, files or code. When it finds something a
+ * Workspace Domain Lead should look at, it leaves one structured request
+ * here instead: what it observed, the evidence, a suggested action and a risk
+ * tier. The request is a suggestion, not a command.
+ *
+ * The ledger is its own plugin data file (`repair-requests.json`) next to
+ * `runs.json` and `batches.json`, with the same `version: 1` shape and the same
+ * serialized read-modify-write + temp-file rename convention.
+ *
+ * Write authority is split by role:
+ * - only a Portfolio Controller Session may create / refresh an `open` request;
+ * - only the owning Workspace Domain Lead (the Workspace record's
+ *   `planningSessionId`) may move one to `accepted`, `rejected` or `stale`.
+ *
+ * A `major` request never enters an execution queue. It additionally surfaces
+ * as a need_you row marked as needing approval; only a human approval lets the
+ * Domain Lead settle it and act on it.
+ */
+
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
+
+/** Risk tier of one repair request. */
+export const REPAIR_REQUEST_RISKS = ['routine', 'major'] as const
+
+/** Risk tier of one repair request. */
+export type RepairRequestRisk = (typeof REPAIR_REQUEST_RISKS)[number]
+
+/**
+ * Supported repair-request kinds. The list is intentionally small and stable:
+ * the controller names what kind of repair it believes is needed, and the
+ * Domain Lead decides whether that is right.
+ */
+export const REPAIR_REQUEST_KINDS = [
+  'ticket',
+  'spec',
+  'docs',
+  'conflict',
+  'config',
+  'authorization',
+  'refactor',
+  'branch',
+] as const
+
+/** Kind of repair one request asks for. */
+export type RepairRequestKind = (typeof REPAIR_REQUEST_KINDS)[number]
+
+/** Lifecycle state of one repair request. */
+export const REPAIR_REQUEST_STATUSES = ['open', 'accepted', 'rejected', 'stale'] as const
+
+/** Lifecycle state of one repair request. */
+export type RepairRequestStatus = (typeof REPAIR_REQUEST_STATUSES)[number]
+
+/** Every status a Workspace Domain Lead may settle an `open` request to. */
+export const REPAIR_REQUEST_SETTLED_STATUSES = ['accepted', 'rejected', 'stale'] as const
+
+/** A status a Workspace Domain Lead may settle an `open` request to. */
+export type RepairRequestSettledStatus = (typeof REPAIR_REQUEST_SETTLED_STATUSES)[number]
+
+/** The role that may create / refresh an `open` request. */
+export const REPAIR_REQUEST_OPEN_ROLE = 'portfolio-controller' as const
+
+/** The role that may settle a request. */
+export const REPAIR_REQUEST_SETTLE_ROLE = 'workspace-planning' as const
+
+/** Who is writing the ledger. */
+export interface RepairRequestActor {
+  /** The caller's role, never inferred from a free-form string. */
+  role: typeof REPAIR_REQUEST_OPEN_ROLE | typeof REPAIR_REQUEST_SETTLE_ROLE
+  /** Exact Session id of the acting Host Session. */
+  sessionId: string
+}
+
+/** One structured repair request. */
+export interface RepairRequest {
+  /** Stable id, also the key in `requests`. */
+  id: string
+  /** Canonical Workspace root the request belongs to. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Feature-qualified Task id (`<feature>/<NN>`) or the exact ticket reference. */
+  task: string
+  kind: RepairRequestKind
+  risk: RepairRequestRisk
+  status: RepairRequestStatus
+  /** What the controller observed, in its own words. */
+  phenomenon: string
+  /** Evidence the Domain Lead can check (paths, logs, ticket entries). */
+  evidence: string
+  /** Suggested action; the Domain Lead decides whether to follow it. */
+  suggestion: string
+  /** When this request was first created or last refreshed by the controller. */
+  createdAt: string
+  /** Exact Session id of the Portfolio Controller that requested it. */
+  requestedBy: string
+  /** When the owning Domain Lead settled it. */
+  settledAt?: string
+  /** Exact Session id of the owning Domain Lead that settled it. */
+  settledBy?: string
+  /** Resolution or rejection reason written by the Domain Lead. */
+  resolution?: string
+  /** Optional evidence reference (path, commit or link) recorded with the settlement. */
+  reference?: string
+}
+
+/** Entire plugin-owned repair-request ledger. */
+export interface RepairRequestState {
+  version: 1
+  requests: Record<string, RepairRequest>
+}
+
+/** Absolute path of this plugin's repair-request ledger. */
+export function repairRequestStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'repair-requests.json')
+}
+
+/** Stable repair-request failure codes. */
+export type RepairRequestErrorCode =
+  | 'invalid-request'
+  | 'not-controller'
+  | 'not-planning-session'
+  | 'wrong-workspace-planning-session'
+  | 'request-not-found'
+  | 'illegal-transition'
+
+/** Typed repair-request failure with a readable reason. */
+export class RepairRequestError extends HarnessError {
+  /**
+   * @param code - stable machine code.
+   * @param message - human-readable reason.
+   * @param details - optional structured facts.
+   */
+  constructor(
+    override readonly code: RepairRequestErrorCode,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(`${message} [${code}]`, code)
+    this.name = 'RepairRequestError'
+  }
+}
+
+/**
+ * The dedupe key of the ledger: a repeat with the same four facts refreshes the
+ * existing `open` request instead of adding a row.
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory name.
+ * @param task - ticket the request names.
+ * @param kind - repair kind.
+ * @returns a stable key for the four facts.
+ */
+export function repairRequestKey(
+  workspace: string,
+  feature: string,
+  task: string,
+  kind: string,
+): string {
+  return JSON.stringify([workspace, feature, task, kind])
+}
+
+function requireText(value: unknown, field: string): string {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') {
+    throw new RepairRequestError('invalid-request', `${field} must be a non-empty string`)
+  }
+  return text
+}
+
+/**
+ * Validate one repair-request kind.
+ * @param value - raw kind from a model call.
+ * @returns the canonical kind.
+ */
+export function normalizeRepairRequestKind(value: unknown): RepairRequestKind {
+  const kind = requireText(value, 'kind')
+  if (!(REPAIR_REQUEST_KINDS as readonly string[]).includes(kind)) {
+    throw new RepairRequestError(
+      'invalid-request',
+      `Unknown repair-request kind ${JSON.stringify(kind)}. Supported kinds: ${REPAIR_REQUEST_KINDS.join(', ')}.`,
+      { kinds: [...REPAIR_REQUEST_KINDS] },
+    )
+  }
+  return kind as RepairRequestKind
+}
+
+/**
+ * Validate one repair-request risk tier.
+ * @param value - raw risk from a model call.
+ * @returns the canonical risk tier.
+ */
+export function normalizeRepairRequestRisk(value: unknown): RepairRequestRisk {
+  const risk = requireText(value, 'risk')
+  if (!(REPAIR_REQUEST_RISKS as readonly string[]).includes(risk)) {
+    throw new RepairRequestError(
+      'invalid-request',
+      `Unknown repair-request risk ${JSON.stringify(risk)}. Supported risks: ${REPAIR_REQUEST_RISKS.join(', ')}.`,
+      { risks: [...REPAIR_REQUEST_RISKS] },
+    )
+  }
+  return risk as RepairRequestRisk
+}
+
+function normalizeSettledStatus(value: unknown): RepairRequestSettledStatus {
+  const status = requireText(value, 'status')
+  if (!(REPAIR_REQUEST_SETTLED_STATUSES as readonly string[]).includes(status)) {
+    throw new RepairRequestError(
+      'invalid-request',
+      `A Domain Lead may settle a repair request only as ${REPAIR_REQUEST_SETTLED_STATUSES.join(', ')}; `
+        + `got ${JSON.stringify(status)}. The controller creates only open requests.`,
+      { statuses: [...REPAIR_REQUEST_SETTLED_STATUSES] },
+    )
+  }
+  return status as RepairRequestSettledStatus
+}
+
+/** Input for creating or refreshing one repair request. */
+export interface CreateRepairRequestInput {
+  workspace: string
+  feature: string
+  task: string
+  kind: string
+  risk: string
+  phenomenon: string
+  evidence?: string
+  suggestion?: string
+  actor: RepairRequestActor
+  now?: number
+}
+
+/** Result of creating or refreshing one repair request. */
+export interface CreateRepairRequestResult {
+  request: RepairRequest
+  /** True when a new row was added; false when the existing open row was refreshed. */
+  created: boolean
+}
+
+function assertOpenWriter(actor: RepairRequestActor): void {
+  if (actor.role !== REPAIR_REQUEST_OPEN_ROLE) {
+    throw new RepairRequestError(
+      'not-controller',
+      'Only the Portfolio Controller Session may create or refresh an open repair request. '
+        + 'A Workspace Domain Lead may only settle one as accepted, rejected or stale.',
+    )
+  }
+  requireText(actor.sessionId, 'requestedBy')
+}
+
+/**
+ * Create one open repair request, or refresh the existing open row with the same
+ * `(workspace, feature, task, kind)` key. Only the Portfolio Controller may call
+ * this.
+ * @param state - ledger state mutated in place.
+ * @param input - the request facts and the writing controller.
+ * @returns the stored request and whether it was newly created.
+ */
+export function requestRepair(
+  state: RepairRequestState,
+  input: CreateRepairRequestInput,
+): CreateRepairRequestResult {
+  assertOpenWriter(input.actor)
+  const workspace = requireText(input.workspace, 'workspace')
+  const feature = requireText(input.feature, 'feature')
+  const task = requireText(input.task, 'task')
+  const kind = normalizeRepairRequestKind(input.kind)
+  const risk = normalizeRepairRequestRisk(input.risk)
+  const phenomenon = requireText(input.phenomenon, 'phenomenon')
+  const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+  const suggestion = typeof input.suggestion === 'string' ? input.suggestion.trim() : ''
+  const at = new Date(input.now ?? Date.now()).toISOString()
+  const key = repairRequestKey(workspace, feature, task, kind)
+  const existing = Object.values(state.requests).find(request => (
+    request.status === 'open' && repairRequestKey(
+      request.workspace,
+      request.feature,
+      request.task,
+      request.kind,
+    ) === key
+  ))
+  if (existing !== undefined) {
+    existing.phenomenon = phenomenon
+    existing.evidence = evidence
+    existing.suggestion = suggestion
+    existing.createdAt = at
+    // Risk is not part of the dedupe key. Never let a major request be hidden
+    // behind an earlier routine row: escalation is safe, downgrade is not.
+    if (risk === 'major' && existing.risk === 'routine') existing.risk = 'major'
+    return { request: existing, created: false }
+  }
+  const request: RepairRequest = {
+    id: randomUUID(),
+    workspace,
+    feature,
+    task,
+    kind,
+    risk,
+    status: 'open',
+    phenomenon,
+    evidence,
+    suggestion,
+    createdAt: at,
+    requestedBy: input.actor.sessionId,
+  }
+  state.requests[request.id] = request
+  return { request, created: true }
+}
+
+/** Input for settling one repair request. */
+export interface SettleRepairRequestInput {
+  /** Id of the request to settle. */
+  id: string
+  /** accepted / rejected / stale. */
+  status: string
+  /** The acting Workspace Domain Lead. */
+  actor: RepairRequestActor
+  /** The owning Workspace record's `planningSessionId`, read by the caller. */
+  workspaceMainSessionId: string | undefined
+  /** Resolution or rejection reason. */
+  resolution?: string
+  /** Optional evidence reference (path, commit or link) recorded with the settlement. */
+  reference?: string
+  now?: number
+}
+
+/**
+ * Settle one open repair request as accepted / rejected / stale. Only the
+ * owning Workspace Domain Lead may call this: the actor must be a
+ * Domain Lead role whose exact Session id is the Workspace record's
+ * `planningSessionId`. Terminal requests are never reopened.
+ * @param state - ledger state mutated in place.
+ * @param input - the request id, target status and acting Domain Lead.
+ * @returns the settled request.
+ */
+export function settleRepairRequest(
+  state: RepairRequestState,
+  input: SettleRepairRequestInput,
+): RepairRequest {
+  const request = state.requests[input.id]
+  if (request === undefined) {
+    throw new RepairRequestError('request-not-found', `No repair request ${JSON.stringify(input.id)} is recorded.`)
+  }
+  if (input.actor.role !== REPAIR_REQUEST_SETTLE_ROLE) {
+    throw new RepairRequestError(
+      'not-planning-session',
+      'Only the owning Workspace Domain Lead may settle a repair request. '
+        + 'The Portfolio Controller creates open requests only.',
+    )
+  }
+  const sessionId = requireText(input.actor.sessionId, 'settledBy')
+  const planningSessionId = typeof input.workspaceMainSessionId === 'string'
+    ? input.workspaceMainSessionId.trim()
+    : ''
+  if (planningSessionId === '' || planningSessionId !== sessionId) {
+    throw new RepairRequestError(
+      'wrong-workspace-planning-session',
+      `Workspace ${request.workspace} is planned by Session ${planningSessionId === '' ? 'none' : planningSessionId}, `
+        + `not ${sessionId}; only the owning Workspace Domain Lead may settle its repair requests.`,
+      { workspace: request.workspace, planningSessionId },
+    )
+  }
+  const status = normalizeSettledStatus(input.status)
+  if (request.status !== 'open') {
+    throw new RepairRequestError(
+      'illegal-transition',
+      `Repair request ${request.id} is already ${request.status}; only open -> accepted / rejected / stale `
+        + `is legal, and a terminal request is never reopened.`,
+      { from: request.status, to: status },
+    )
+  }
+  request.status = status
+  request.settledAt = new Date(input.now ?? Date.now()).toISOString()
+  request.settledBy = sessionId
+  if (typeof input.resolution === 'string' && input.resolution.trim() !== '') {
+    request.resolution = input.resolution.trim()
+  }
+  if (typeof input.reference === 'string' && input.reference.trim() !== '') {
+    request.reference = input.reference.trim()
+  }
+  return request
+}
+
+/**
+ * Every open major request, optionally narrowed to one Workspace. These are the
+ * rows a need_you read surfaces as needing human approval; nothing here is an
+ * execution instruction.
+ * @param state - ledger state.
+ * @param workspace - optional canonical Workspace root filter.
+ * @returns open major requests in ledger order.
+ */
+export function openMajorRepairRequests(
+  state: RepairRequestState,
+  workspace?: string,
+): RepairRequest[] {
+  return Object.values(state.requests).filter(request => (
+    request.status === 'open'
+    && request.risk === 'major'
+    && (workspace === undefined || request.workspace === workspace)
+  ))
+}
+
+function emptyState(): RepairRequestState {
+  return { version: 1, requests: {} }
+}
+
+function unsupported(target: string): Error {
+  return new Error(`superagent-workbench: repair-request state at ${target} has an unsupported shape`)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function assertStoredRecord(id: string, value: unknown, target: string): void {
+  if (!isRecord(value)) throw unsupported(target)
+  if (value.id !== id
+    || typeof value.workspace !== 'string'
+    || typeof value.feature !== 'string'
+    || typeof value.task !== 'string'
+    || typeof value.kind !== 'string'
+    || !(REPAIR_REQUEST_KINDS as readonly string[]).includes(value.kind)
+    || typeof value.risk !== 'string'
+    || !(REPAIR_REQUEST_RISKS as readonly string[]).includes(value.risk)
+    || typeof value.status !== 'string'
+    || !(REPAIR_REQUEST_STATUSES as readonly string[]).includes(value.status)
+    || typeof value.phenomenon !== 'string'
+    || typeof value.evidence !== 'string'
+    || typeof value.suggestion !== 'string'
+    || typeof value.createdAt !== 'string'
+    || typeof value.requestedBy !== 'string') {
+    throw unsupported(target)
+  }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to the repair-request ledger.
+ */
+export class RepairRequestStore {
+  private tail = Promise.resolve()
+
+  /** Read the ledger without creating the file. */
+  async read(): Promise<RepairRequestState> {
+    const target = repairRequestStatePath()
+    let raw
+    try {
+      raw = await readFile(target, 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as Partial<RepairRequestState> | null
+    } catch {
+      throw new Error(`superagent-workbench: repair-request state at ${target} is not valid JSON`)
+    }
+    if (!isRecord(parsed)
+      || parsed.version !== 1
+      || !isRecord(parsed.requests)) {
+      throw unsupported(target)
+    }
+    for (const [id, record] of Object.entries(parsed.requests)) {
+      assertStoredRecord(id, record, target)
+    }
+    return {
+      version: 1,
+      requests: { ...parsed.requests } as Record<string, RepairRequest>,
+    }
+  }
+
+  /**
+   * Run one state mutation exclusively and persist it when the callback
+   * settles. A callback that throws leaves the file unchanged.
+   */
+  run<T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  /** Write the ledger atomically. */
+  private async write(state: RepairRequestState): Promise<void> {
+    const target = repairRequestStatePath()
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}

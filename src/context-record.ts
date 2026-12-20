@@ -285,7 +285,7 @@ export function defaultLedgerHeader(): string[] {
   return [
     '# Context Records',
     '',
-    '> Durable decisions and open questions for this Workspace. Only the bound main Session writes this ledger through Superagent Workbench.',
+    '> Durable decisions and open questions for this Workspace. Only the bound Domain Lead writes this ledger through Superagent Workbench.',
     '',
   ]
 }

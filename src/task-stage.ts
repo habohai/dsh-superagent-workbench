@@ -12,12 +12,16 @@
  *   idle    -> execution === pending (waiting for dependencies; never a person)
  *   working -> execution === running (a live Worker owns it; never a person)
  *   person / answer  -> needs answer, status needs-decision, or state needs-decision
- *   person / review  -> needs review, status done, or state review
  *   person / blocked -> needs blocked, status blocked/failed, or state blocked/failed
+ *   working -> execution === review (waiting for Host auto-integration; never a person)
  *   idle    -> any other (invalid or legacy) execution state
  *
  * `pending` and `running` are checked before any Report-driven rule so they are
- * never classified as `person`.
+ * never classified as `person`. `review` is the intermediate state after a
+ * Worker's done Report, while the Host still has to integrate it: the confirmed
+ * decision need-you-review-removed-20261217 keeps it out of `need_you`, so a
+ * `review` state, a done Report status, or a `needs: review` declaration never
+ * produces a `person` row.
  */
 
 import { EXECUTION_STATES, REPORT_NEEDS } from './task-tickets.js'
@@ -59,7 +63,7 @@ export function executionStateForReportStatus(status: ReportStatus): ExecutionSt
 
 /**
  * Whether one `## Executions` entry is a Worker Report rather than a
- * main-Session/integration report. Only Worker Reports contribute the Report
+ * Domain Lead/integration report. Only Worker Reports contribute the Report
  * status and structured needs used for stage derivation.
  * @param entry - one execution entry.
  * @returns true for a Worker Report entry.
@@ -139,15 +143,103 @@ export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   if (needs.has('answer') || reportStatus === 'needs-decision' || execution === 'needs-decision') {
     return { stage: 'person', waitsFor: 'answer' }
   }
-  if (needs.has('review') || reportStatus === 'done' || execution === 'review') {
-    return { stage: 'person', waitsFor: 'review' }
-  }
   if (needs.has('blocked')
     || reportStatus === 'blocked' || reportStatus === 'failed'
     || execution === 'blocked' || execution === 'failed') {
     return { stage: 'person', waitsFor: 'blocked' }
   }
+  // `review` is the Host's automatic-integration intermediate state, never a
+  // person's job: a `review` state, a done Report status, or a `needs: review`
+  // declaration must not create a `person` row.
+  if (execution === 'review') return { stage: 'working' }
   return { stage: 'idle' }
+}
+
+/** Id prefix of the derived run-needs-decision row in `need-you`. */
+export const RUN_NEEDS_DECISION_ROW_PREFIX = 'run-needs-decision:'
+
+/** Input for the pure run-needs-decision need-you row derivation. */
+export interface RunNeedsDecisionNeedYouInput {
+  /** Feature whose delegated run stopped on review findings. */
+  feature: string
+  /** Human-readable reason, naming the recorded review file. */
+  message: string
+}
+
+/** One derived `need-you` row for a run stopped at `needs-decision`. */
+export interface RunNeedsDecisionNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'answer'
+  message: string
+}
+
+/**
+ * Derive the run-needs-decision row of `need-you`: the overall review recorded
+ * findings, so the run is not complete and a person must decide how to resolve
+ * them. The row is synthetic — it uses the derived id prefix instead of a
+ * ticket number and never creates a Task ticket or touches ticket files.
+ * @param input - feature and human-readable reason.
+ * @returns the row text and the `answer` wait reason.
+ */
+export function runNeedsDecisionNeedYouRow(
+  input: RunNeedsDecisionNeedYouInput,
+): RunNeedsDecisionNeedYouRow {
+  const message = input.message.trim() === ''
+    ? `Run for feature ${input.feature} needs a decision: the overall review recorded findings.`
+    : input.message
+  return {
+    id: `${RUN_NEEDS_DECISION_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'answer',
+    message,
+  }
+}
+
+/** Id prefix of the derived run-dispatch-failed row in `need-you`. */
+export const RUN_DISPATCH_FAILED_ROW_PREFIX = 'run-dispatch-failed:'
+
+/** One derived `need-you` row for a run that stopped before dispatch. */
+export interface RunDispatchFailedNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+}
+
+/** Input for the pure run-dispatch-failed need-you row derivation. */
+export interface RunDispatchFailedNeedYouInput {
+  /** Feature whose run stopped because a Task could not be prepared. */
+  feature: string
+  /** The run's stopMessage, naming what the person must clear. */
+  message: string
+}
+
+/**
+ * Derive the run-dispatch-failed row of `need-you`: the run stopped before a
+ * Worker was dispatched (for example because a requirement worktree is not
+ * clean), so no ticket entered a person stage. The row carries the run's
+ * stopMessage so a person can see what to commit or clean without reading
+ * git status by hand. The row is synthetic and never creates a Task ticket.
+ * @param input - feature and the run's stopMessage.
+ * @returns the row text and the `blocked` wait reason.
+ */
+export function runDispatchFailedNeedYouRow(
+  input: RunDispatchFailedNeedYouInput,
+): RunDispatchFailedNeedYouRow {
+  const message = input.message.trim() === ''
+    ? `Run for feature ${input.feature} stopped before dispatch and could not prepare a Task.`
+    : input.message
+  return {
+    id: `${RUN_DISPATCH_FAILED_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+  }
 }
 
 /** Input for validating a structured `needs` value against the ticket. */
@@ -164,6 +256,58 @@ export interface ReportNeedsConflictInput {
  * and only exists while that failure is open.
  */
 export const ORCHESTRATOR_FAILURE_ROW_PREFIX = 'orchestrator-failure:'
+
+/**
+ * Id prefix of the derived `orchestrator-report-missing` row in `need-you`.
+ * The row is not a ticket: it exists only while the Host has recorded that an
+ * orchestrator finished without a valid `SUPERAGENT_REPORT` line.
+ */
+export const ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX = 'orchestrator-report-missing:'
+
+/** Id prefix of the derived contract-tag-missing row in `need-you`. */
+export const CONTRACT_TAG_MISSING_ROW_PREFIX = 'contract-tag-missing:'
+
+/** Input for the pure contract-tag-missing need-you row derivation. */
+export interface ContractTagMissingNeedYouInput {
+  /** Feature whose run start was refused. */
+  feature: string
+  /** Readable refusal naming the contract repository and the missing tag. */
+  message: string
+}
+
+/** One derived `need-you` row for a run start refused over a contract tag. */
+export interface ContractTagMissingNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+}
+
+/**
+ * Derive the contract-tag-missing row of `need-you`: a run start was refused
+ * because the Workspace repository table records no existing contract tag for
+ * a contract repository the plan references. The row is synthetic — its id
+ * uses the derived prefix instead of a ticket number and no ticket file is
+ * written. It disappears only when the tag is supplied or changed and a later
+ * run starts successfully.
+ * @param input - feature and the readable refusal message.
+ * @returns the row text and the `blocked` wait reason (human handling).
+ */
+export function contractTagMissingNeedYouRow(
+  input: ContractTagMissingNeedYouInput,
+): ContractTagMissingNeedYouRow {
+  const message = input.message.trim() === ''
+    ? `Run for feature ${input.feature} did not start: a referenced contract repository has no usable contract tag.`
+    : input.message
+  return {
+    id: `${CONTRACT_TAG_MISSING_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+  }
+}
 
 /** Input for the pure orchestrator-failure need-you row derivation. */
 export interface OrchestratorFailureNeedYouInput {
@@ -196,6 +340,20 @@ export interface OrchestratorFailureNeedYouRow {
 export function orchestratorFailureNeedYouRow(
   input: OrchestratorFailureNeedYouInput,
 ): OrchestratorFailureNeedYouRow {
+  if (input.kind === 'contract-tag-missing') {
+    return contractTagMissingNeedYouRow({ feature: input.feature, message: input.message })
+  }
+  if (input.kind === 'report-missing') {
+    const message = `Orchestrator report missing for feature ${input.feature}: ${input.message} `
+      + 'The orchestrator finished without a valid SUPERAGENT_REPORT line. Re-authorize or retry the run.'
+    return {
+      id: `${ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX}${input.feature}`,
+      feature: input.feature,
+      title: message,
+      waitsFor: 'blocked',
+      message,
+    }
+  }
   const message = `Orchestrator failed for feature ${input.feature} (${input.kind}): ${input.message} `
     + 'Re-authorize or retry the run.'
   return {

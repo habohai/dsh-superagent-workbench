@@ -118,13 +118,13 @@ export function plan(feature, number, slots = ['repo-a'], overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }
 }
 
-export async function writeRunningRunState(host, workspace, feature, mainSessionId, entries) {
+export async function writeRunningRunState(host, workspace, feature, planningSessionId, entries) {
   const { WorkspaceRunStore, workspaceRunStateKey } = await import(
     pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href
   )
@@ -142,7 +142,7 @@ export async function writeRunningRunState(host, workspace, feature, mainSession
     state.runs[workspaceRunStateKey(workspace, feature)] = {
       workspace,
       feature,
-      mainSessionId,
+      planningSessionId,
       status: 'running',
       startedAt: now,
       updatedAt: now,
@@ -235,7 +235,7 @@ export async function prepareNoReportRunningTask(label, { uncommitted = false, e
       workspace: bound.workspace,
       feature,
       ticketPath,
-      mainSessionId: `${label}-main`,
+      planningSessionId: `${label}-main`,
       workerId,
       requirementPath,
       requirementHead,
@@ -338,7 +338,7 @@ export async function prepareValidReportRunningTasks(label, plans) {
       requirementPaths,
       requirementHeads,
       requirementCommitCounts,
-      mainSessionId: `${label}-main`,
+      planningSessionId: `${label}-main`,
       runState,
     }
   } catch (error) {
@@ -349,9 +349,9 @@ export async function prepareValidReportRunningTasks(label, plans) {
   }
 }
 
-export async function resumeMain(host, mainSessionId, provider) {
+export async function resumeMain(host, planningSessionId, provider) {
   const resumed = await host.ctx.agents.resume({
-    resumeSessionId: mainSessionId,
+    resumeSessionId: planningSessionId,
     agentOptions: { provider, model: 'fake-model' },
   })
   return resumed

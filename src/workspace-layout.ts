@@ -7,6 +7,12 @@
 
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { RepositoryKind } from './repository-state-contract.js'
+import {
+  REPOSITORY_TABLE_HEADING,
+  parseRepositoryTable,
+  renderRepositoryTable,
+} from './repository-table.js'
 
 export const AGENTS_FILE = 'AGENTS.md'
 export const WORKSPACE_INDEX = 'WORKSPACE.md'
@@ -14,19 +20,34 @@ export const GLOSSARY_FILE = 'GLOSSARY.md'
 export const DOCS_DIR = 'docs'
 
 export const REQUIRED_FILES = [AGENTS_FILE, WORKSPACE_INDEX, GLOSSARY_FILE] as const
-export const REPOSITORY_TABLE_HEADING = '## 仓库工作树'
-export const REPOSITORY_TABLE_COLUMNS = ['Worktree', '真实仓库', '分支', '目录'] as const
 
+export {
+  LEGACY_REPOSITORY_TABLE_COLUMNS,
+  REPOSITORY_TABLE_COLUMNS,
+  REPOSITORY_TABLE_HEADING,
+  REPOSITORY_TABLE_MARKER,
+  REPOSITORY_TABLE_VERSION,
+} from './repository-table.js'
+
+/** One repository row as read from `WORKSPACE.md` (v2 type + contract tag). */
 export interface WorkspaceIndexRepo {
   slot: string
   repository: string
   branch: string
+  /** Declared repository kind; a legacy four-column row is `dev`. */
+  type: RepositoryKind
+  /** Contract tag declared in the v2 `契约 tag` column, when one is recorded. */
+  contract?: string
 }
 
 export interface ParsedWorkspaceIndex {
   title?: string
   tablePresent: boolean
   repos: WorkspaceIndexRepo[]
+  /** Repository table schema version: `2` with the v2 marker, `1` for legacy. */
+  tableVersion?: 1 | 2
+  /** Read-compatible warnings (for example a missing v2 version marker). */
+  warnings: string[]
 }
 
 export interface RepoWorktree {
@@ -35,6 +56,10 @@ export interface RepoWorktree {
   branch?: string
   listed: boolean
   isWorktree: boolean
+  /** Declared kind for a listed repository; unlisted worktrees have no table row. */
+  type?: RepositoryKind
+  /** Contract tag of a listed contract repository, when the table records one. */
+  contract?: string
 }
 
 export interface WorkspaceLayoutReport {
@@ -43,6 +68,10 @@ export interface WorkspaceLayoutReport {
   valid: boolean
   missing: string[]
   repos: RepoWorktree[]
+  /** Repository table schema version recognized during layout detection. */
+  repositoryTableVersion?: 1 | 2
+  /** Read-compatible repository-table warnings; they never make a layout invalid. */
+  warnings: string[]
 }
 
 type EntryKind = 'file' | 'directory' | 'missing' | 'other'
@@ -76,10 +105,8 @@ function safeSlot(slot: string): boolean {
  */
 export function parseWorkspaceIndex(content: string): ParsedWorkspaceIndex {
   let title
-  const repos: WorkspaceIndexRepo[] = []
-  const header = `| ${REPOSITORY_TABLE_COLUMNS.join(' | ')} |`
+  const sectionLines: string[] = []
   let inSection = false
-  let headerSeen = false
   for (const line of content.split('\n')) {
     const trimmed = line.trim()
     if (title === undefined && trimmed.startsWith('# ')) {
@@ -90,24 +117,21 @@ export function parseWorkspaceIndex(content: string): ParsedWorkspaceIndex {
       inSection = trimmed === REPOSITORY_TABLE_HEADING
       continue
     }
-    if (!inSection) continue
-    if (trimmed === header) {
-      headerSeen = true
-      continue
-    }
-    if (!headerSeen) continue
-    const match = /^\|\s*`([^`]+)`\s*\|\s*`([^`]*)`\s*\|\s*`([^`]*)`\s*\|/u.exec(trimmed)
-    if (match === null) continue
-    repos.push({
-      slot: match[1] ?? '',
-      repository: match[2] ?? '',
-      branch: match[3] ?? '',
-    })
+    if (inSection) sectionLines.push(line)
   }
+  const parsed = parseRepositoryTable(sectionLines.join('\n'))
   return {
     ...(title === undefined || title === '' ? {} : { title }),
-    tablePresent: headerSeen,
-    repos,
+    tablePresent: parsed.present,
+    repos: parsed.rows.map(row => ({
+      slot: row.slot,
+      repository: row.repository,
+      branch: row.branch,
+      type: row.type,
+      ...(row.contract === undefined ? {} : { contract: row.contract }),
+    })),
+    ...(parsed.version === undefined ? {} : { tableVersion: parsed.version }),
+    warnings: parsed.warnings.map(warning => warning.message),
   }
 }
 
@@ -126,7 +150,7 @@ export async function inspectWorkspaceLayout(root: string): Promise<WorkspaceLay
   }
   if (await entryKind(join(root, DOCS_DIR)) !== 'directory') missing.push(`${DOCS_DIR}/`)
 
-  let index: ParsedWorkspaceIndex = { tablePresent: false, repos: [] }
+  let index: ParsedWorkspaceIndex = { tablePresent: false, repos: [], warnings: [] }
   if (!missing.includes(WORKSPACE_INDEX)) {
     index = parseWorkspaceIndex(await readFile(join(root, WORKSPACE_INDEX), 'utf8'))
     if (!index.tablePresent) missing.push('WORKSPACE.md repository table')
@@ -163,6 +187,8 @@ export async function inspectWorkspaceLayout(root: string): Promise<WorkspaceLay
       ...(row.branch === '' ? {} : { branch: row.branch }),
       listed: true,
       isWorktree,
+      type: row.type,
+      ...(row.contract === undefined ? {} : { contract: row.contract }),
     })
   }
   for (const slot of [...discovered].sort((left, right) => left.localeCompare(right))) {
@@ -176,6 +202,8 @@ export async function inspectWorkspaceLayout(root: string): Promise<WorkspaceLay
     valid: missing.length === 0,
     missing,
     repos,
+    ...(index.tableVersion === undefined ? {} : { repositoryTableVersion: index.tableVersion }),
+    warnings: index.warnings,
   }
 }
 
@@ -217,15 +245,17 @@ export function glossaryTemplate(): string {
 `
 }
 
-/** Render the generated Workspace index before any repository worktree exists. */
+/**
+ * Render the generated Workspace index before any repository worktree exists.
+ * The table carries the v2 version marker, the type column, and the contract
+ * tag column; an empty table uses one placeholder row.
+ */
 export function workspaceIndexTemplate(title: string): string {
   return `# ${title}
 
 ## 仓库工作树
 
-| ${REPOSITORY_TABLE_COLUMNS.join(' | ')} |
-| ${REPOSITORY_TABLE_COLUMNS.map(() => '---').join(' | ')} |
-| — | — | — | — |
+${renderRepositoryTable([])}
 
 ## 文档
 

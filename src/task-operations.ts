@@ -1,10 +1,10 @@
 /**
- * Task ticket operations for the bound main Session.
+ * Task ticket operations for the bound Domain Lead.
  *
  * Reads `.scratch/<feature>/issues/*.md`, derives the execution/readiness
  * view, and mutates only the plugin-owned execution fields and the
  * `## Executions` section. Ticket access is serialized per Workspace and
- * written atomically; the Workspace main-Session binding is always resolved
+ * written atomically; the Workspace Domain Lead binding is always resolved
  * through T02's Workspace operations, never reimplemented here.
  */
 
@@ -16,7 +16,10 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import {
   EXECUTION_STATES,
   REPORT_STATUSES,
+  RESOLUTION_DISPOSITIONS,
+  appendExecutionAnswer,
   appendExecutionReport,
+  appendExecutionResolution,
   bugTextSimilarity,
   isBugKind,
   isNoRegression,
@@ -37,10 +40,14 @@ import {
   isWorkerReportEntry,
   latestWorkerReportEntry,
   orchestratorFailureNeedYouRow,
+  runDispatchFailedNeedYouRow,
+  runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
 import type { TaskStage } from './task-stage.js'
-import { readOrchestratorFailures } from './orchestrator.js'
+import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import type { WorkspaceRunRecord } from './workspace-run.js'
 import type {
   ExecutionEntry,
   ExecutionState,
@@ -151,7 +158,7 @@ export interface TaskQueryInput {
   /**
    * Explicit Workspace root for a Portfolio Controller call: the controller is
    * never bound to a Workspace and never resolves a root from its cwd. A bound
-   * main Session omits it and keeps the cwd binding.
+   * Domain Lead omits it and keeps the cwd binding.
    */
   workspace?: string
 }
@@ -161,6 +168,17 @@ export interface TaskListResult {
   workspace: string
   feature: string
   tasks: TaskView[]
+}
+
+/**
+ * Input for the read-only, explicitly addressed ticket listing the
+ * cross-Workspace feature-state projection uses.
+ */
+export interface TaskProjectionListInput {
+  /** Explicit Workspace root; never resolved from the calling Session's cwd. */
+  workspace: string
+  feature: string
+  signal?: AbortSignal
 }
 
 /** Result of reading the ready frontier. */
@@ -193,6 +211,33 @@ export interface TaskSetExecutionInput extends TaskQueryInput {
   task: string
   state: ExecutionState
   worker?: string
+}
+
+/**
+ * Input for recording the human answer that reopens one `needs-decision`
+ * Task. The answer is mandatory: it is appended to `## Executions` and the
+ * Task returns to `pending`, so a reopened Task can never skip its recorded
+ * human answer.
+ */
+export interface TaskAnswerInput extends TaskQueryInput {
+  task: string
+  answer: string
+  reference?: string
+}
+
+/**
+ * Input for resolving one `blocked` Task after a person fixed it by hand. The
+ * disposition, the resolution note, and the evidence are all mandatory: the
+ * resolution is appended to `## Executions` with `Worker: none`, and the Task
+ * moves straight to the disposition without a fake `running` hop.
+ */
+export interface TaskResolveInput extends TaskQueryInput {
+  task: string
+  disposition: 'done' | 'needs-decision'
+  /** What the person did to resolve the blocked Task. */
+  resolution: string
+  /** Merge commit, verification output, or other proof of the resolution. */
+  evidence: string
 }
 
 /**
@@ -312,13 +357,45 @@ export interface TaskBugReportResult extends TaskMutationResult {
   matches: TaskBugMatch[]
 }
 
+/**
+ * The state change a Task write reports to the Host's planning wake-up.
+ *
+ * The signal fires after the ticket file was written and re-read, so the wake-up
+ * never summarises a state the write did not actually persist. A signal is only
+ * a hint that something may need a person or the Domain Lead; the wake-up
+ * re-scans the computed `need_you` inventory before deciding to deliver.
+ */
+export interface TaskPlanningSignal {
+  taskStateChanged(input: {
+    workspace: string
+    feature: string
+    task: string
+    execution: string
+  }): void
+}
+
 /** Operations exposed through the task tool and reusable by later tickets. */
 export interface TaskOperations {
   list(input: TaskQueryInput): Promise<TaskListResult>
+  /**
+   * Read one feature's Task views from an explicitly named Workspace without
+   * resolving or requiring the calling Session's Workspace binding.
+   *
+   * Read-only and explicit: it reads tickets only and never writes. This is
+   * the ticket read of the cross-Workspace feature-state projection (the
+   * human run-authority options list spans every known Workspace); every
+   * model-facing Task operation keeps resolving the bound Domain Lead
+   * through `list` / `readiness` / `read`.
+   */
+  listForProjection(input: TaskProjectionListInput): Promise<TaskListResult>
   needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<TaskNeedYouResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
+  /** Record the human answer and reopen a needs-decision Task to pending. */
+  answer(input: TaskAnswerInput): Promise<TaskMutationResult>
+  /** Record the human resolution of a blocked Task and move it to the disposition. */
+  resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Apply the verification gate's verdict without a Worker transition. */
   setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
@@ -788,6 +865,77 @@ function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
   }
 }
 
+/**
+ * Build the synthetic `need-you` Task view for one run that stopped with
+ * `dispatch-failed` because a Task could not be prepared (for example a
+ * requirement worktree that is not clean). It is derived state, never a
+ * ticket: the id comes from the run row prefix and the message is the run's
+ * stopMessage, so the dirty paths reach the person without any ticket change.
+ */
+function runDispatchFailedView(record: WorkspaceRunRecord): TaskView {
+  const row = runDispatchFailedNeedYouRow({
+    feature: record.feature,
+    message: record.stopMessage ?? '',
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'run',
+    title: row.title,
+    file: '',
+    execution: 'failed',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['blocked'],
+  }
+}
+
+/**
+ * Build the synthetic `need-you` Task view for one run stopped at
+ * `needs-decision` because the overall review recorded findings. It is derived
+ * state, never a ticket: the id comes from the run row prefix and no ticket
+ * file is written or changed.
+ */
+function runNeedsDecisionView(record: WorkspaceRunRecord): TaskView {
+  const row = runNeedsDecisionNeedYouRow({
+    feature: record.feature,
+    message: record.stopMessage ?? '',
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'run',
+    title: row.title,
+    file: '',
+    execution: 'needs-decision',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['answer'],
+  }
+}
+
 async function loadTickets(root: string, feature: string): Promise<LoadedTicket[]> {
   const issuesDirectory = join(root, '.scratch', feature, 'issues')
   let entries
@@ -943,11 +1091,14 @@ async function writeAtomic(path: string, content: string): Promise<void> {
  * Create the plugin's Task operation surface.
  * @param ctx - real Host context.
  * @param workspaceOperations - T02's shared Workspace operations and binding store.
- * @returns serialized Task operations for the bound main Session.
+ * @param planningSignal - optional signal fired after a write moved a ticket to
+ *   a person state; the Host wires this to the Domain Lead wake-up.
+ * @returns serialized Task operations for the bound Domain Lead.
  */
 export function createTaskOperations(
   ctx: Context,
   workspaceOperations: WorkspaceOperations,
+  planningSignal?: TaskPlanningSignal,
 ): TaskOperations {
   const queues = new Map<string, Promise<void>>()
 
@@ -984,6 +1135,30 @@ export function createTaskOperations(
     return tickets.map(ticket => buildTaskView(ticket, tickets, feature))
   }
 
+  /**
+   * Tell the Host's planning wake-up that a write moved a ticket into a state a
+   * person or the Domain Lead must look at. A failing signal must never
+   * turn a successful ticket write into a failed operation.
+   */
+  function signalPersonState(
+    root: string,
+    feature: string,
+    number: string,
+    execution: string,
+  ): void {
+    if (planningSignal === undefined) return
+    try {
+      planningSignal.taskStateChanged({
+        workspace: root,
+        feature,
+        task: `${feature}/${number}`,
+        execution,
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: signalling the planning wake-up failed: %o', error)
+    }
+  }
+
   return {
     async list(input) {
       const feature = normalizeFeature(input.feature)
@@ -993,9 +1168,26 @@ export function createTaskOperations(
       })
     },
 
+    async listForProjection(input) {
+      input.signal?.throwIfAborted()
+      const feature = normalizeFeature(input.feature)
+      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (workspace === '' || workspace.includes('\0')) {
+        throw new TaskOperationError(
+          'invalid-request',
+          'listForProjection requires an explicit Workspace root.',
+        )
+      }
+      const tickets = await loadTickets(workspace, feature)
+      input.signal?.throwIfAborted()
+      return { workspace, feature, tasks: await viewsFor(workspace, feature, tickets) }
+    },
+
     async needYou(input) {
       return await locked(input, async (root) => {
         const tasks: TaskView[] = []
+        /** Features whose every ticket already reached `done`. */
+        const completed = new Set<string>()
         for (const name of await featureDirectories(root)) {
           let feature: string
           try {
@@ -1010,16 +1202,49 @@ export function createTaskOperations(
             if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
             throw error
           }
-          for (const task of await viewsFor(root, feature, tickets)) {
+          const views = await viewsFor(root, feature, tickets)
+          if (views.length > 0 && views.every(task => task.execution === 'done')) completed.add(feature)
+          for (const task of views) {
             if (task.stage === 'person') tasks.push(task)
           }
         }
         try {
+          const stale: OrchestratorFailureRecord[] = []
           for (const failure of await readOrchestratorFailures(root)) {
+            // A feature whose every ticket is done needs no re-authorization or
+            // retry: an old orchestrator-failure row for it is a false alarm.
+            // Hide it and clear it through the same normal code path as a
+            // successful start/completion. A missing report is different: the
+            // run may be fully done yet the human still has to know the
+            // orchestrator never reported a terminal state.
+            if (completed.has(failure.feature) && failure.kind !== 'report-missing') {
+              stale.push(failure)
+              continue
+            }
             tasks.push(orchestratorFailureView(failure))
+          }
+          for (const failure of stale) {
+            try {
+              await clearOrchestratorFailures(root, failure.feature)
+            } catch (error) {
+              ctx.logger.warn('superagent: clearing a completed feature orchestrator failure failed: %o', error)
+            }
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading orchestrator failure state failed: %o', error)
+        }
+        try {
+          const runState = await new WorkspaceRunStore().read()
+          for (const record of Object.values(runState.runs)) {
+            if (record.workspace !== root) continue
+            if (record.status === 'needs-decision') {
+              tasks.push(runNeedsDecisionView(record))
+            } else if (record.status === 'stopped' && record.stopReason === 'dispatch-failed') {
+              tasks.push(runDispatchFailedView(record))
+            }
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
         }
         return { workspace: root, tasks }
       })
@@ -1096,6 +1321,27 @@ export function createTaskOperations(
             `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before changing it.`,
           )
         }
+        if (current === 'needs-decision' && state === 'pending') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is needs-decision and cannot go straight to pending; `
+              + 'record the human answer with the superagent_task "answer" action, which appends it under '
+              + '## Executions and returns the Task to pending. '
+              + `Allowed from needs-decision: ${allowedTargets(current).join(', ')}.`,
+            { from: current, to: state },
+          )
+        }
+        if (current === 'blocked' && (state === 'done' || state === 'needs-decision')) {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is blocked and cannot go straight to ${state} through set_execution; `
+              + 'record the human resolution with the superagent_task "resolve" action. It takes a disposition '
+              + '(done or needs-decision), a resolution note, and an evidence reference such as a merge commit '
+              + 'or verification output; it appends an Execution entry and moves the Task without a fake running hop. '
+              + `Allowed from blocked: ${allowedTargets(current).join(', ')}.`,
+            { from: current, to: state },
+          )
+        }
         if (current !== state && !isLegalTransition(current, state)) {
           throw new TaskOperationError(
             'invalid-transition',
@@ -1136,11 +1382,162 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        // Judge the new state after the write and re-read, never from the
+        // requested input: only a real transition into a person state wakes
+        // the Workspace Domain Lead.
+        const nextExecution = updated.parsed.execution ?? 'pending'
+        if (changed
+          && nextExecution !== current
+          && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
+          signalPersonState(root, feature, updated.number, nextExecution)
+        }
         return {
           workspace: root,
           feature,
           task: buildTaskView(updated, refreshed, feature),
           changed,
+        }
+      })
+    },
+
+    async answer(input) {
+      const feature = normalizeFeature(input.feature)
+      const answer = typeof input.answer === 'string' ? input.answer.trim() : ''
+      if (answer === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty answer is required: the human answer is appended under ## Executions before the Task returns to pending.',
+        )
+      }
+      const reference = typeof input.reference === 'string' ? input.reference.trim() : ''
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for answer.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? 'pending'
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before recording an answer.`,
+          )
+        }
+        if (current !== 'needs-decision') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not needs-decision; only a needs-decision Task can record a human answer and return to pending.`,
+            { from: current, to: 'pending' },
+          )
+        }
+        const appended = appendExecutionAnswer(ticket.content, {
+          answer,
+          ...(reference === '' ? {} : { reference }),
+          time: new Date().toISOString(),
+        })
+        const content = writeExecutionState(appended.content, {
+          execution: 'pending',
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async resolve(input) {
+      const feature = normalizeFeature(input.feature)
+      const disposition = input.disposition as string
+      if (!(RESOLUTION_DISPOSITIONS as readonly string[]).includes(disposition)) {
+        throw new TaskOperationError(
+          'invalid-request',
+          `A blocked Task can only be resolved to ${RESOLUTION_DISPOSITIONS.join(' or ')}; `
+            + `received ${JSON.stringify(input.disposition)}.`,
+        )
+      }
+      const resolution = typeof input.resolution === 'string' ? input.resolution.trim() : ''
+      if (resolution === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty resolution note is required: it is appended under ## Executions as the human resolution.',
+        )
+      }
+      const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+      if (evidence === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty evidence reference is required (for example a merge commit or verification output): '
+            + 'without it the resolved Task could reach done without proof of the resolution.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for resolve.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? 'pending'
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before resolving it.`,
+          )
+        }
+        if (current !== 'blocked') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not blocked; only a blocked Task can be resolved by a person.`,
+            { from: current, to: disposition },
+          )
+        }
+        if (disposition === 'done' && isBugKind(ticket.parsed.kind)) {
+          const missing = regressionEvidenceGap(ticket.parsed)
+          if (missing.length > 0) {
+            throw new TaskOperationError(
+              'invalid-report',
+              `Bug fix Task ${feature}/${ticket.number} cannot reach done without regression evidence in its Report. `
+                + `Missing: ${missing.join('; ')}. The ticket is unchanged.`,
+              { task: `${feature}/${ticket.number}`, missing },
+            )
+          }
+        }
+        const appended = appendExecutionResolution(ticket.content, {
+          disposition: disposition as 'done' | 'needs-decision',
+          resolution,
+          evidence,
+          taskId: `${feature}/${ticket.number}`,
+          time: new Date().toISOString(),
+        })
+        const content = writeExecutionState(appended.content, {
+          execution: disposition,
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
         }
       })
     },
@@ -1285,6 +1682,13 @@ export function createTaskOperations(
         const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        // A Worker Report that blocks the Task or asks for a decision makes it a
+        // person-stage row in need_you even though `**Execution:**` stays
+        // running; judge the freshly appended Report, and let the idempotent
+        // repeat (changed === false) stay silent.
+        if (appended.changed && (input.status === 'blocked' || input.status === 'needs-decision')) {
+          signalPersonState(root, feature, updated.number, input.status)
         }
         return {
           workspace: root,

@@ -36,13 +36,11 @@ test('the official profile bundle patch loads the plugin and its validated confi
   assert.equal(skills.some(skill => skill.name === 'superagent-probe'), false)
   const packagedSkillNames = [
     'workspace-init',
-    'workspace-run',
+    'workspace-dispatch',
     'workspace-grill-with-docs',
     'workspace-to-spec',
     'workspace-to-tickets',
-    'workspace-implement-spec',
     'workspace-report-bug',
-    'workspace-batch',
   ]
   for (const name of packagedSkillNames) {
     const detail = await host.ctx.skills.get(name)
@@ -51,21 +49,26 @@ test('the official profile bundle patch loads the plugin and its validated confi
     assert.equal(detail.content.includes('\n---\n'), false, `${name} registered content carries no frontmatter block`)
     assert.ok(detail.content.startsWith('# '), `${name} registered content keeps its asset heading`)
   }
-  const runSkill = skills.find(skill => skill.name === 'workspace-run')
-  assert.ok(runSkill, 'the plugin registers the workspace-run skill')
-  assert.equal(runSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-run')
-  assert.equal(runSkill.invocation.userInvocable, true, 'the human can invoke /workspace-run')
-  const runSkillDetail = await host.ctx.skills.get('workspace-run')
-  assert.match(runSkillDetail.content, /superagent_review/, 'the run skill tells the main Session to close out with the overall review')
+  for (const removed of ['workspace-run', 'workspace-implement-spec', 'workspace-batch']) {
+    assert.equal(skills.some(skill => skill.name === removed), false, `the removed ${removed} skill is not registered`)
+    assert.equal(await host.ctx.skills.get(removed), undefined, `the removed /${removed} command has no asset`)
+  }
 
-  const batchSkill = skills.find(skill => skill.name === 'workspace-batch')
-  assert.ok(batchSkill, 'the plugin registers the workspace-batch skill')
-  assert.equal(batchSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-batch')
-  assert.equal(batchSkill.invocation.userInvocable, true, 'the human can invoke /workspace-batch')
-  const batchSkillDetail = await host.ctx.skills.get('workspace-batch')
-  assert.match(batchSkillDetail.content, /batch_authorize/, 'the batch skill tells the controller to authorize a batch')
-  assert.match(batchSkillDetail.content, /batch_open/, 'the batch skill tells the controller to open the batch items')
-  assert.match(batchSkillDetail.content, /batches\.json/, 'the batch skill names the Host-owned batch record')
+  const dispatchSkill = skills.find(skill => skill.name === 'workspace-dispatch')
+  assert.ok(dispatchSkill, 'the plugin registers the one workspace-dispatch skill')
+  assert.equal(dispatchSkill.invocation.modelInvocable, false, 'the model cannot invoke workspace-dispatch')
+  assert.equal(dispatchSkill.invocation.userInvocable, true, 'the human can invoke /workspace-dispatch')
+  const dispatchSkillDetail = await host.ctx.skills.get('workspace-dispatch')
+  assert.match(dispatchSkillDetail.content, /ask_user_question/, 'the dispatch skill asks through the native question card')
+  assert.match(dispatchSkillDetail.content, /multi_select/, 'the dispatch skill asks for a multi-select card')
+  assert.match(dispatchSkillDetail.content, /dispatch_options/, 'the dispatch skill reads the known options read-only')
+  assert.match(dispatchSkillDetail.content, /batch_authorize/, 'the dispatch skill tells the controller to authorize a batch')
+  assert.match(dispatchSkillDetail.content, /batch_open/, 'the dispatch skill tells the controller to open the batch items')
+  assert.match(dispatchSkillDetail.content, /batches\.json/, 'the dispatch skill names the Host-owned batch record')
+  assert.match(dispatchSkillDetail.content, /authority_status/, 'the dispatch skill explains the durable run authority')
+  assert.match(dispatchSkillDetail.content, /\{workspaceTitle\}\.\{feature\}/, 'the dispatch skill parses title-based short ids')
+  assert.match(dispatchSkillDetail.content, /ambiguous/i, 'the dispatch skill describes ambiguous candidates')
+  assert.match(dispatchSkillDetail.content, /superagent_review/, 'the dispatch skill keeps the overall review contract')
 
   const grillSkill = skills.find(skill => skill.name === 'workspace-grill-with-docs')
   assert.ok(grillSkill, 'the plugin registers the workspace-grill-with-docs skill')
@@ -88,7 +91,6 @@ test('the official profile bundle patch loads the plugin and its validated confi
   const prefixedWorkflowSkills = {
     'workspace-to-spec': /Do not ask additional requirement questions/,
     'workspace-to-tickets': /Do not write anything until the human explicitly confirms/,
-    'workspace-implement-spec': /thin alias of `workspace-run`/,
     'workspace-report-bug': /Regression of/,
   }
   for (const [name, semantics] of Object.entries(prefixedWorkflowSkills)) {
@@ -119,6 +121,10 @@ test('the official profile bundle patch loads the plugin and its validated confi
     assert.ok(
       host.ctx.commands.find(handle.agent, 'superagent-workspace'),
       'bundle patch registered the panel session command',
+    )
+    assert.ok(
+      host.ctx.commands.find(handle.agent, 'superagent-authority'),
+      'bundle patch registered the human-only run-authority command',
     )
   } finally {
     await handle.dispose()

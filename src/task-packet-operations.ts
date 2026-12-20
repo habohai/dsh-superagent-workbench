@@ -1,5 +1,5 @@
 /**
- * Task Packet validation and build operations for the bound main Session.
+ * Task Packet validation and build operations for the bound Domain Lead.
  *
  * A Task Packet is the validated dispatch input. Validation also materializes
  * (or refreshes) the ticket's persistent context subset under
@@ -14,11 +14,13 @@
  *
  * T03 owns the context ledger format and parser, T09 owns Task identity and
  * execution state, T10 owns Task worktree creation/ownership, and T02 owns
- * Workspace layout and main-Session binding. All of those are reused here.
+ * Workspace layout and Domain Lead binding. All of those are reused here.
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { readFile } from 'node:fs/promises'
+import { createGitRunner } from './git-runner.js'
+import type { GitRunner } from './git-runner.js'
 import { isAbsolute, join } from 'node:path'
 import {
   CONTEXT_RECORD_ID_PATTERN,
@@ -37,7 +39,8 @@ import {
   materializeTaskContext,
   readRepositoryContractTable,
 } from './task-context.js'
-import type { TaskContextFiles } from './task-context.js'
+import { checkContractTags } from './contract-tags.js'
+import type { RepositoryContractRow, TaskContextFiles } from './task-context.js'
 
 /** Report fields fixed by the Task Packet delivery contract. */
 export const TASK_PACKET_REPORT_FIELDS = [
@@ -153,6 +156,7 @@ export type TaskPacketErrorCode =
   | 'context-missing'
   | 'context-write-failed'
   | 'workspace-changed'
+  | 'contract-tag-missing'
 
 /** Typed Task Packet validation failure. */
 export class TaskPacketError extends Error {
@@ -237,6 +241,12 @@ export interface TaskPacketRepoResource {
   taskWorktree?: string
   branch?: string
   baseline?: string
+  /**
+   * Validated contract tag of a contract repository (type contract), when the
+   * repository table records one. The tag is checked to exist before the
+   * Task Packet is built; ordinary dev / reference repositories carry none.
+   */
+  contractTag?: string
   writablePaths: string[]
   writableModules: string[]
   testEnvironment?: string
@@ -359,12 +369,24 @@ export interface ParsedTaskPacket {
   }
 }
 
-const REPORT_RULES = [
+/**
+ * Delivery rule that resolves old-template wording which still asks a Worker
+ * for a full-suite `pnpm check`. Existing tickets are never rewritten, so the
+ * Task Packet must state the two-layer gate precedence: the Worker runs only
+ * the tests relevant to this change plus build/typecheck; the Host runs the
+ * configured full verification after integration.
+ */
+export const TASK_PACKET_OLD_FULL_CHECK_RULE =
+  'If the ticket acceptance, the delegated plan, or a repository testEnvironment still names a full-suite command such as `pnpm check` (old-template wording), it describes the Host post-integration verification requirement, not a command for you to run: run and record only the tests relevant to this change plus build/typecheck.'
+
+/** Delivery rules shared by every Task Packet; bug-only rules are appended. */
+export const TASK_PACKET_REPORT_RULES = [
   'Submit exactly one Report through structured_output before finishing.',
   'status must be one of done, blocked, needs-decision, failed.',
   'Run the tests relevant to this change plus build/typecheck, not the full suite unless it is relevant; '
     + 'write the actual commands you ran and their results under Report Verification. '
     + 'The Host does not parse or re-run your commands; after integration it runs the configured full verification itself.',
+  TASK_PACKET_OLD_FULL_CHECK_RULE,
   'A done Report must include non-empty verification evidence.',
   'A done Report for a write Task must list at least one commit SHA in commits; every SHA must be on the task branch after the recorded baseline. A done Report without a verifiable commit cannot be integrated.',
   'A non-done Report must state the reason and what was already completed.',
@@ -669,7 +691,7 @@ function normalizePermissions(raw: unknown): TaskPacketPermissions {
     if (tool.startsWith('superagent_')) {
       fail(
         'invalid-tools',
-        `Worker cannot be assigned plugin tool ${JSON.stringify(tool)}: Superagent Task/Context/Workspace/init/orchestration tools stay with the main Session.`,
+        `Worker cannot be assigned plugin tool ${JSON.stringify(tool)}: Superagent Task/Context/Workspace/init/orchestration tools stay with the Domain Lead.`,
         { tool },
       )
     }
@@ -752,6 +774,7 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
     if (repo.taskWorktree !== undefined) lines.push(`  - Task worktree: ${repo.taskWorktree}`)
     if (repo.branch !== undefined) lines.push(`  - Branch: ${repo.branch}`)
     if (repo.baseline !== undefined) lines.push(`  - Baseline: ${repo.baseline}`)
+    if (repo.contractTag !== undefined) lines.push(`  - Contract tag: ${repo.contractTag}`)
     if (repo.writablePaths.length === 0) {
       lines.push('  - Writable paths: (none)')
     } else {
@@ -764,7 +787,10 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
       lines.push('  - Writable modules:')
       for (const module of repo.writableModules) lines.push(`    - ${module}`)
     }
-    if (repo.testEnvironment !== undefined) lines.push(`  - Test environment: ${repo.testEnvironment}`)
+    if (repo.testEnvironment !== undefined) {
+      lines.push(`  - Test environment: ${repo.testEnvironment}`)
+      lines.push('  - Test environment note: context for the change-relevant tests you run; the Host runs the configured full verification after integration, so do not run a full-suite command such as `pnpm check` yourself.')
+    }
     if (repo.testEvidence !== undefined) lines.push(`  - Test evidence: ${repo.testEvidence}`)
   }
   lines.push('', '## Confirmed facts')
@@ -799,7 +825,7 @@ function renderTaskPacketMarkdown(packet: TaskPacket, cwd: string): string {
   lines.push('- When to report or ask:')
   for (const entry of packet.permissions.whenToReportOrAsk) lines.push(`  - ${entry}`)
   if (packet.permissions.modelRoute === undefined) {
-    lines.push('- Model route: inherit the main Session model')
+    lines.push('- Model route: inherit the Domain Lead model')
   } else {
     const effort = packet.permissions.modelRoute.reasoningEffort
     lines.push(
@@ -885,6 +911,7 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       ...(current.taskWorktree === undefined ? {} : { taskWorktree: current.taskWorktree }),
       ...(current.branch === undefined ? {} : { branch: current.branch }),
       ...(current.baseline === undefined ? {} : { baseline: current.baseline }),
+      ...(current.contractTag === undefined ? {} : { contractTag: current.contractTag }),
       writablePaths: current.writablePaths,
       writableModules: current.writableModules,
       ...(current.testEnvironment === undefined ? {} : { testEnvironment: current.testEnvironment }),
@@ -955,6 +982,7 @@ export function parseTaskPacketMarkdown(markdown: string): ParsedTaskPacket {
       else if (name === 'Task worktree') current.taskWorktree = rawValue
       else if (name === 'Branch') current.branch = rawValue
       else if (name === 'Baseline') current.baseline = rawValue
+      else if (name === 'Contract tag') current.contractTag = rawValue
       else if (name === 'Test environment') current.testEnvironment = rawValue
       else if (name === 'Test evidence') current.testEvidence = rawValue
       else if (name === 'Writable paths') {
@@ -1044,7 +1072,7 @@ function deliveryContract(bug: boolean): TaskPacketDelivery {
       tool: TASK_PACKET_REPORT_TOOL,
       fields: [...TASK_PACKET_REPORT_FIELDS],
       statuses: [...REPORT_STATUSES],
-      rules: [...REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],
+      rules: [...TASK_PACKET_REPORT_RULES, ...(bug ? BUG_REPORT_RULES : [])],
     },
   }
 }
@@ -1052,14 +1080,17 @@ function deliveryContract(bug: boolean): TaskPacketDelivery {
 /**
  * Create the Task Packet validation/build operation surface.
  * @param deps - shared Workspace, Task, and Task worktree operations.
- * @returns Task Packet operations for the bound main Session.
+ * @returns Task Packet operations for the bound Domain Lead.
  */
 export function createTaskPacketOperations(deps: {
   workspace: WorkspaceOperations
   tasks: TaskOperations
   worktrees: TaskWorktreeOperations
+  /** Shared local Git runner used for contract-tag existence checks. */
+  git?: GitRunner
 }): TaskPacketOperations {
   const { workspace, tasks, worktrees } = deps
+  const git = deps.git ?? createGitRunner({ timeoutMs: 120_000, concurrency: 4 })
 
   return {
     async validate(input) {
@@ -1152,7 +1183,11 @@ export function createTaskPacketOperations(deps: {
 
       const layout = await inspectWorkspaceLayout(root)
       const listed = new Set(layout.repos.filter(candidate => candidate.listed).map(candidate => candidate.slot))
-      for (const row of (await readRepositoryContractTable(root)).rows) listed.add(row.repo)
+      const rowsBySlot = new Map<string, RepositoryContractRow>()
+      for (const row of (await readRepositoryContractTable(root)).rows) {
+        listed.add(row.repo)
+        rowsBySlot.set(row.repo, row)
+      }
       for (const resource of resources) {
         const repo = layout.repos.find(
           candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
@@ -1171,6 +1206,15 @@ export function createTaskPacketOperations(deps: {
             { repo: resource.repo, path: repo.path },
           )
         }
+        const type = repo.type ?? rowsBySlot.get(resource.repo)?.type ?? 'dev'
+        if (!readOnly && type === 'reference') {
+          fail(
+            'invalid-resources',
+            `Repository ${JSON.stringify(resource.repo)} is a reference repository (type reference) and is read-only; `
+              + 'it cannot be assigned to a write Task. Reference repositories are for reading only.',
+            { repo: resource.repo, type },
+          )
+        }
       }
 
       const factsInput = normalizeFactInputs(input.facts)
@@ -1178,14 +1222,21 @@ export function createTaskPacketOperations(deps: {
 
       let cwd = root
       const resolvedRepos: TaskPacketRepoResource[] = []
+      /** The validated contract tag of a contract row; dev / reference rows carry none. */
+      const contractTagOf = (slot: string): string | undefined => {
+        const row = rowsBySlot.get(slot)
+        return row?.type === 'contract' ? row.contract : undefined
+      }
       if (readOnly) {
         for (const resource of resources) {
           const repo = layout.repos.find(
             candidate => candidate.slot === resource.repo && (candidate.listed || listed.has(candidate.slot)),
           )
+          const contractTag = contractTagOf(resource.repo)
           resolvedRepos.push({
             repo: resource.repo,
             requirementWorktree: repo?.path ?? '',
+            ...(contractTag === undefined ? {} : { contractTag }),
             writablePaths: [],
             writableModules: [],
             ...(resource.testEnvironment === undefined ? {} : { testEnvironment: resource.testEnvironment }),
@@ -1225,18 +1276,42 @@ export function createTaskPacketOperations(deps: {
               { repo: resource.repo },
             )
           }
+          const contractTag = contractTagOf(resource.repo)
           resolvedRepos.push({
             repo: resource.repo,
             requirementWorktree: repoState.requirementPath,
             taskWorktree: repoState.worktreePath,
             branch: repoState.branch,
             baseline: repoState.baseline,
+            ...(contractTag === undefined ? {} : { contractTag }),
             writablePaths: resource.writablePaths,
             writableModules: resource.writableModules,
             ...(resource.testEnvironment === undefined ? {} : { testEnvironment: resource.testEnvironment }),
             ...(resource.testEvidence === undefined ? {} : { testEvidence: resource.testEvidence }),
           })
         }
+      }
+
+      // A Task Packet may reference several contract repositories, each with
+      // its own contract tag recorded in the repository table. Before the
+      // Packet (and its contracts.md context) is built, every referenced
+      // contract tag must exist in its contract repository; a missing or
+      // non-existent tag fails the whole validation and materializes nothing.
+      const contractTagCheck = await checkContractTags({
+        workspaceRoot: root,
+        repos: resolvedRepos.map(repo => repo.repo),
+        rows: [...rowsBySlot.values()],
+        git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (!contractTagCheck.ok) {
+        fail('contract-tag-missing', contractTagCheck.message, {
+          problems: contractTagCheck.problems.map(problem => ({
+            repo: problem.repo,
+            ...(problem.tag === undefined ? {} : { tag: problem.tag }),
+            reason: problem.reason,
+          })),
+        })
       }
 
       const facts: TaskPacketFact[] = []

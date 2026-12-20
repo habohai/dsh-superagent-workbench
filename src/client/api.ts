@@ -11,6 +11,7 @@
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
+import type { FeatureFlag, FeatureStage, FeatureStateCounts } from '../feature-state.js'
 import type {
   InitClaimResult,
   InitRange,
@@ -19,12 +20,17 @@ import type {
 } from '../init-contract.js'
 import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
 import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js'
+import { isAddedRepository } from '../repository-add-contract.js'
+import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Slash command the panel uses to stop the active run. */
 export const WORKSPACE_RUN_COMMAND_NAME = 'superagent-run'
+
+/** Human-only slash command the panel uses to grant or revoke the controller run authority. */
+export const PORTFOLIO_AUTHORITY_COMMAND_NAME = 'superagent-authority'
 
 /** Panel request to stop the active run; the mode defaults to soft on the Host. */
 export interface WorkspaceRunStopRequest {
@@ -33,12 +39,105 @@ export interface WorkspaceRunStopRequest {
   feature?: string
 }
 
+/** One `(workspace, feature)` pair named by a selected run-authority scope. */
+export interface PortfolioAuthorityItem {
+  workspace: string
+  feature: string
+}
+
+/** What the durable run authority covers. */
+export type PortfolioAuthorityScope =
+  | { kind: 'all' }
+  | { kind: 'selected'; items: PortfolioAuthorityItem[] }
+
+/** One durable run-authority record, as the Host stores it. */
+export interface PortfolioAuthorityRecord {
+  id: string
+  scope: PortfolioAuthorityScope
+  grantedBy: string
+  grantedAt: string
+  updatedAt: string
+  status: 'active' | 'revoked'
+  revokedAt?: string
+  revokedBy?: string
+  revokeReason?: string
+}
+
+/** Read-only result of the run-authority status query. */
+export interface PortfolioAuthorityStatusResult {
+  authority?: PortfolioAuthorityRecord
+  openDecisions: string[]
+  message: string
+}
+
+/**
+ * One feature option carrying the feature-state projection.
+ *
+ * The fields are read verbatim from the Host's `options.featureStates`; the
+ * Client never counts tickets, derives a stage or builds flags itself.
+ * `stage` / `flags` keep their projection types here, while the reader also
+ * passes through an unknown value instead of failing the whole response.
+ */
+export interface PortfolioAuthorityFeatureOption {
+  /** Feature directory name under `.scratch/`. */
+  name: string
+  /** Whether `.scratch/<name>/spec.md` exists, from the projection. */
+  hasSpec: boolean
+  /** Derived feature stage, the same value `superagent_status` returns. */
+  stage: FeatureStage
+  /** Independent flags of the projection. */
+  flags: FeatureFlag[]
+  /** Ticket counts of the projection. */
+  counts: FeatureStateCounts
+  /** Readable reason when the projection could not be computed. */
+  degraded?: string
+}
+
+/** One Workspace and its known feature directories. */
+export interface PortfolioAuthorityWorkspaceOption {
+  root: string
+  title: string
+  features: string[]
+  /**
+   * The additive feature-state projection, index-aligned with `features`.
+   * Absent only in an older Host response; the panel then shows names only.
+   */
+  featureStates?: PortfolioAuthorityFeatureOption[]
+}
+
+/** Read-only result of the scope-option query. */
+export interface PortfolioAuthorityOptionsResult {
+  workspaces: PortfolioAuthorityWorkspaceOption[]
+  message: string
+}
+
+/** Panel request to read, grant, or revoke the run authority. */
+export type PortfolioAuthorityRequest =
+  | { action: 'status' }
+  | { action: 'options' }
+  | { action: 'grant'; scope: PortfolioAuthorityScope }
+  | { action: 'revoke'; reason?: string }
+
+/** Result of a successful grant. */
+export interface PortfolioAuthorityGrantResult {
+  status: 'granted'
+  authority: PortfolioAuthorityRecord
+  message: string
+}
+
+/** Result of a revoke, or a no-op when nothing was recorded. */
+export interface PortfolioAuthorityRevokeResult {
+  status: 'revoked' | 'none'
+  authority?: PortfolioAuthorityRecord
+  message: string
+}
+
 export interface WorkspaceSummary {
   root: string
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -81,6 +180,30 @@ export interface ControllerSessionResult {
   created: boolean
   prompted: boolean
   workspaceBound: false
+  message: string
+}
+
+/** One requirement row the Domain Lead panel lists for its Workspace. */
+export interface PlanningRequirementRow {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether the requirement has a spec and at least one ready Task. */
+  ready: boolean
+  /** Whether the requirement has a spec file (older Hosts may omit it). */
+  hasSpec?: boolean
+  /** Ready Task ids, when returned. */
+  readyTasks?: string[]
+  /** Readable reason when the requirement could not be evaluated. */
+  degraded?: string
+}
+
+/** Result of handing one requirement to the Portfolio Controller from the panel. */
+export interface PlanningRequirementRunResult {
+  status: 'handed-to-controller'
+  workspace: string
+  workspaceTitle?: string
+  feature: string
+  controllerSessionId: string
   message: string
 }
 
@@ -146,6 +269,28 @@ export function readControllerSession(value: unknown): ControllerSessionResult {
   )
 }
 
+/**
+ * Read the requirement-handoff shape from one command result. Success means
+ * only that the Host handed the request to the controller Session, never that
+ * the Domain Lead issued a grant.
+ * @param value - parsed command result.
+ * @returns the handoff result.
+ */
+export function readPlanningRequirementRun(value: unknown): PlanningRequirementRunResult {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    if (record.status === 'handed-to-controller'
+      && typeof record.feature === 'string' && record.feature !== ''
+      && typeof record.controllerSessionId === 'string' && record.controllerSessionId !== '') {
+      return value as unknown as PlanningRequirementRunResult
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run-requirement operation.',
+    'unexpectedRequirementRun',
+  )
+}
+
 export interface WorkspaceRequest {
   action:
     | 'list'
@@ -160,11 +305,20 @@ export interface WorkspaceRequest {
     | 'init-select'
     | 'need-you'
     | 'controller-session'
+    | 'add-repositories'
+    | 'remove-repository'
+    | 'run-requirement'
   path?: string
   title?: string
   takeover?: boolean
   range?: InitRange
   requirementSource?: string
+  /** Bulk rows for the add-repositories action. */
+  repositories?: RepositoryAddRequest[]
+  /** Repository slot for remove-repository. */
+  repo?: string
+  /** Requirement directory name for run-requirement. */
+  feature?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
@@ -179,6 +333,12 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedController'
   | 'unexpectedClaim'
   | 'unexpectedSelect'
+  | 'unexpectedAuthorityStatus'
+  | 'unexpectedAuthorityOptions'
+  | 'unexpectedAuthorityGrant'
+  | 'unexpectedAuthorityRevoke'
+  | 'unexpectedAddRepositories'
+  | 'unexpectedRequirementRun'
 
 export class WorkspaceClientError extends Error {
   constructor(
@@ -265,6 +425,23 @@ export async function runWorkspaceRunCommand(
   request: WorkspaceRunStopRequest,
 ): Promise<unknown> {
   return await runHostCommand(commands, sessionId, WORKSPACE_RUN_COMMAND_NAME, request)
+}
+
+/**
+ * Call the human-only Host command that grants or revokes the controller run
+ * authority. The command handler additionally verifies the human command
+ * record; the panel is one of its human-facing surfaces.
+ * @param commands - Client `remote.commands` face.
+ * @param sessionId - Session the panel belongs to; the Host resolves the actor.
+ * @param request - explicit status, option, grant, or revoke request.
+ * @returns the command's parsed JSON success value.
+ */
+export async function runPortfolioAuthorityCommand(
+  commands: ClientCommandsRemote | undefined,
+  sessionId: string | undefined,
+  request: PortfolioAuthorityRequest,
+): Promise<unknown> {
+  return await runHostCommand(commands, sessionId, PORTFOLIO_AUTHORITY_COMMAND_NAME, request)
 }
 
 /**
@@ -376,4 +553,158 @@ export function readInitSelect(value: unknown): InitSelectResult {
     return value as InitSelectResult
   }
   throw new WorkspaceClientError('Unexpected response from the initialization selection operation.', 'unexpectedSelect')
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isPortfolioAuthorityItem(value: unknown): value is PortfolioAuthorityItem {
+  return isJsonRecord(value)
+    && typeof value.workspace === 'string' && value.workspace !== ''
+    && typeof value.feature === 'string' && value.feature !== ''
+}
+
+function isPortfolioAuthorityScope(value: unknown): value is PortfolioAuthorityScope {
+  if (!isJsonRecord(value)) return false
+  if (value.kind === 'all') return true
+  return value.kind === 'selected'
+    && Array.isArray(value.items)
+    && value.items.every(isPortfolioAuthorityItem)
+}
+
+function isNonNegativeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAuthorityFeatureOption {
+  if (!isJsonRecord(value)
+    || typeof value.name !== 'string' || value.name === ''
+    || typeof value.hasSpec !== 'boolean'
+    || typeof value.stage !== 'string' || value.stage === ''
+    || !Array.isArray(value.flags)
+    || !value.flags.every(flag => typeof flag === 'string' && flag !== '')
+    || !isJsonRecord(value.counts)
+    || (value.degraded !== undefined && typeof value.degraded !== 'string')) {
+    return false
+  }
+  return isNonNegativeCount(value.counts.total)
+    && isNonNegativeCount(value.counts.done)
+    && isNonNegativeCount(value.counts.blocked)
+    && isNonNegativeCount(value.counts.ready)
+}
+
+function isPortfolioAuthorityFeatureStateList(value: unknown): value is PortfolioAuthorityFeatureOption[] {
+  return Array.isArray(value) && value.every(isPortfolioAuthorityFeatureOption)
+}
+
+function isPortfolioAuthorityRecord(value: unknown): value is PortfolioAuthorityRecord {
+  return isJsonRecord(value)
+    && typeof value.id === 'string' && value.id !== ''
+    && isPortfolioAuthorityScope(value.scope)
+    && typeof value.grantedBy === 'string'
+    && typeof value.grantedAt === 'string'
+    && typeof value.updatedAt === 'string'
+    && (value.status === 'active' || value.status === 'revoked')
+    && (value.revokedAt === undefined || typeof value.revokedAt === 'string')
+    && (value.revokedBy === undefined || typeof value.revokedBy === 'string')
+    && (value.revokeReason === undefined || typeof value.revokeReason === 'string')
+}
+
+/**
+ * Read the authority status shape from one command result.
+ * @param value - parsed command result.
+ * @returns the recorded authority (when any), open decisions, and message.
+ */
+export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthorityStatusResult {
+  if (isJsonRecord(value)
+    && (value.authority === undefined || isPortfolioAuthorityRecord(value.authority))
+    && Array.isArray(value.openDecisions)
+    && value.openDecisions.every(entry => typeof entry === 'string')
+    && typeof value.message === 'string') {
+    return value as unknown as PortfolioAuthorityStatusResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority status operation.',
+    'unexpectedAuthorityStatus',
+  )
+}
+
+/**
+ * Read the scope-option shape from one command result.
+ *
+ * `featureStates` is additive: an older Host response without it is still a
+ * valid options result, so the panel keeps showing the plain feature names.
+ * When present, each entry must carry the whole projection shape.
+ * @param value - parsed command result.
+ * @returns Workspaces and their feature directories with the optional projection.
+ */
+export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
+  if (isJsonRecord(value) && Array.isArray(value.workspaces)
+    && value.workspaces.every(workspace => isJsonRecord(workspace)
+      && typeof workspace.root === 'string' && workspace.root !== ''
+      && typeof workspace.title === 'string'
+      && Array.isArray(workspace.features)
+      && workspace.features.every(feature => typeof feature === 'string' && feature !== '')
+      && (workspace.featureStates === undefined
+        || isPortfolioAuthorityFeatureStateList(workspace.featureStates)))) {
+    return value as unknown as PortfolioAuthorityOptionsResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority option operation.',
+    'unexpectedAuthorityOptions',
+  )
+}
+
+/**
+ * Read the grant result shape from one command result.
+ * @param value - parsed command result.
+ * @returns the stored authority.
+ */
+export function readPortfolioAuthorityGrant(value: unknown): PortfolioAuthorityGrantResult {
+  if (isJsonRecord(value) && value.status === 'granted'
+    && isPortfolioAuthorityRecord(value.authority)) {
+    return value as unknown as PortfolioAuthorityGrantResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority grant operation.',
+    'unexpectedAuthorityGrant',
+  )
+}
+
+/**
+ * Read the revoke result shape from one command result.
+ * @param value - parsed command result.
+ * @returns the revoked record, or the no-op status.
+ */
+export function readPortfolioAuthorityRevoke(value: unknown): PortfolioAuthorityRevokeResult {
+  if (isJsonRecord(value)
+    && (value.status === 'revoked' || value.status === 'none')
+    && (value.authority === undefined || isPortfolioAuthorityRecord(value.authority))
+    && typeof value.message === 'string') {
+    return value as unknown as PortfolioAuthorityRevokeResult
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority revoke operation.',
+    'unexpectedAuthorityRevoke',
+  )
+}
+
+
+/**
+ * Read the added repositories from one add-repositories command result.
+ * @param value - parsed command result.
+ * @returns the rows the Host appended to the repository table.
+ */
+export function readAddedRepositories(value: unknown): AddedRepository[] {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as { repositories?: unknown }
+    if (Array.isArray(record.repositories) && record.repositories.every(isAddedRepository)) {
+      return record.repositories
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the add-repositories operation.',
+    'unexpectedAddRepositories',
+  )
 }

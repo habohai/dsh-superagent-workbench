@@ -45,7 +45,7 @@ export interface Config {
     /** Maximum concurrent Git processes. */
     concurrency: number
   }
-  /** Ownership heartbeat for a live `/workspace-run` activity lease. */
+  /** Ownership heartbeat for a live run activity lease. */
   run: {
     /** Milliseconds between run-state heartbeats written by the live run loop. */
     heartbeatIntervalMs: number

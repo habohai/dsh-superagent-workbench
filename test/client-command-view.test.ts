@@ -165,10 +165,15 @@ test('registers only the keyed superagent-workspace command view and disposes it
   const { mod, code, registrations, cleanups, injections } = setupClient()
 
   const views = registrations.filter(candidate => candidate.spec.name === 'conversation.chat.commandview')
-  assert.equal(views.length, 1, 'exactly one command view entry is registered')
-  assert.equal(views[0]?.spec.key, 'superagent-workspace')
-  assert.equal(views[0]?.spec.locale, 'superagent-workbench')
-  assert.equal(views[0]?.spec.id, undefined, 'the entry is keyed, not a global replacement')
+  assert.equal(views.length, 2, 'one keyed command view entry per plugin command name')
+  const workspaceView = views.find(candidate => candidate.spec.key === 'superagent-workspace')
+  const authorityView = views.find(candidate => candidate.spec.key === 'superagent-authority')
+  assert.ok(workspaceView, 'the workspace command view is registered')
+  assert.ok(authorityView, 'the authority command view is registered')
+  assert.equal(workspaceView.spec.locale, 'superagent-workbench')
+  assert.equal(authorityView.spec.locale, 'superagent-workbench')
+  assert.equal(workspaceView.spec.id, undefined, 'the entry is keyed, not a global replacement')
+  assert.equal(authorityView.spec.id, undefined, 'the authority entry is keyed too')
   assert.equal(injections.includes('conversation.chat.commandview'), true)
   assert.equal(
     registrations.some(candidate => candidate.spec.name === 'conversation.chat.commandview'
@@ -183,7 +188,7 @@ test('registers only the keyed superagent-workspace command view and disposes it
   assert.equal(code.includes('@deepseek-ai/'), false, 'the Client bundle imports no DSH Client runtime package')
 
   for (const cleanup of cleanups.reverse()) cleanup()
-  assert.equal(views[0]?.disposed, true, 'the command view entry is disposed with the plugin')
+  assert.equal(views.every(view => view.disposed === true), true, 'both command view entries are disposed with the plugin')
 })
 
 test('the command row summarizes each action and falls back without raw JSON', () => {
@@ -310,6 +315,14 @@ test('the command row summarizes each action and falls back without raw JSON', (
         outcome: success({ workspace: '/w/feature', tasks: [] }),
       },
       expected: 'Read tickets waiting for a person',
+    },
+    {
+      name: 'remove-repository',
+      node: {
+        args: json({ action: 'remove-repository', repo: 'api' }),
+        outcome: success({ action: 'remove', repo: 'api', remaining: ['contract'] }),
+      },
+      expected: 'Removed repository api from the Workspace',
     },
     {
       name: 'unknown action fallback',
@@ -485,7 +498,7 @@ test('the row expands and collapses with an accessible button and pretty JSON', 
     assert.equal(detail.hidden, false)
     assert.equal(detail.style.display, 'flex')
     const text = container.textContent ?? ''
-    assert.match(text, /Binds the current Session as the main Session of an existing Workspace\./)
+    assert.match(text, /Binds the current Session as the Domain Lead of an existing Workspace\./)
     assert.match(text, /Request JSON/)
     assert.match(text, /Result JSON/)
     assert.match(text, /Collapse details/)
@@ -566,4 +579,79 @@ test('expanded running, error, and malformed records show readable fallbacks', a
   } finally {
     restore()
   }
+})
+
+test('the authority command row summarizes grant, revoke, status and options in zh and en', () => {
+  const { mod } = loadClient()
+  const client = createClientContext()
+  mod.apply(client.ctx)
+  const registration = client.registrations.find(
+    candidate => candidate.spec.name === 'conversation.chat.commandview'
+      && candidate.spec.key === 'superagent-authority',
+  )
+  assert.ok(registration, 'the authority command view is registered')
+  const AuthorityRow = registration.component
+  const en = translator(mod.messages.en)
+  const zh = translator(mod.messages.zh)
+  const render = (node: CommandNode, t: Translator) => (
+    renderToStaticMarkup(React.createElement(AuthorityRow, { node, t }))
+  )
+
+  const granted = {
+    args: json({ action: 'grant', scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] } }),
+    outcome: success({
+      status: 'granted',
+      authority: {
+        id: 'authority-1',
+        scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      message: 'granted',
+    }),
+  }
+  assert.match(render(granted, en), /Granted the run authority: \/w\/one · alpha/u)
+  assert.match(render(granted, zh), /已授予 run 权限：\/w\/one · alpha/u)
+
+  const revoked = {
+    args: json({ action: 'revoke' }),
+    outcome: success({ status: 'revoked', message: 'revoked' }),
+  }
+  assert.match(render(revoked, en), /Revoked the run authority/u)
+  assert.match(render(revoked, zh), /已撤销 run 权限/u)
+
+  const status = {
+    args: json({ action: 'status' }),
+    outcome: success({
+      authority: {
+        id: 'authority-1',
+        scope: { kind: 'all' },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      openDecisions: [],
+      message: 'active',
+    }),
+  }
+  assert.match(render(status, en), /Read the run authority: Active/u)
+  assert.match(render(status, zh), /已读取 run 权限：生效/u)
+
+  const options = {
+    args: json({ action: 'options' }),
+    outcome: success({ workspaces: [], message: 'options' }),
+  }
+  assert.match(render(options, en), /Read the run authority scope options/u)
+  assert.match(render(options, zh), /已读取 run 权限范围选项/u)
+
+  // A failed grant keeps a readable localized error summary, never raw JSON.
+  const failed = {
+    args: json({ action: 'grant', scope: { kind: 'all' } }),
+    outcome: { kind: 'error' as const, text: 'human-command-required: model cannot grant itself run authority' },
+  }
+  assert.match(render(failed, en), /Workspace operation failed: human-command-required: model cannot grant itself run authority/u)
+  assert.match(render(failed, zh), /Workspace 操作失败：human-command-required: model cannot grant itself run authority/u)
 })

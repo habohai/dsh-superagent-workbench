@@ -8,6 +8,7 @@ import { JSDOM } from 'jsdom'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
+const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 const READ_PATH = '/superagent-workbench/api/read'
 
 interface Registration {
@@ -26,7 +27,7 @@ interface WorkspaceRecord {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -126,7 +127,7 @@ function initWorkspace(workspace: WorkspaceRecord) {
     title: workspace.title,
     initEligible: workspace.initEligible,
     origin: workspace.origin,
-    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
     ...(workspace.projectId === undefined ? {} : { projectId: workspace.projectId }),
     registered: workspace.registered,
   }
@@ -144,7 +145,7 @@ function createHarness(
   }
   const find = (root: string | undefined, agentId: string): WorkspaceRecord | undefined => {
     if (root !== undefined) return workspaces.find(workspace => workspace.root === root)
-    return workspaces.find(workspace => workspace.mainSessionId === agentId)
+    return workspaces.find(workspace => workspace.planningSessionId === agentId)
   }
   const statusFor = (root: string): InitStatus => {
     const status = statuses[root]
@@ -165,6 +166,18 @@ function createHarness(
     line: string,
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    // The panel also reads the unrelated run-authority block; answer it
+    // without counting it as a Workspace request under test.
+    if (line.startsWith(AUTHORITY_COMMAND_PREFIX)) {
+      const authorityRequest = JSON.parse(line.slice(AUTHORITY_COMMAND_PREFIX.length))
+      if (authorityRequest.action === 'status') {
+        return commandSuccess({ openDecisions: [], message: 'no run authority' })
+      }
+      if (authorityRequest.action === 'options') {
+        return commandSuccess({ workspaces: [], message: 'no option' })
+      }
+      return commandError(`unexpected authority action ${authorityRequest.action}`)
+    }
     requests.push({ agentId, line, attachments: [...attachments] })
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
@@ -219,7 +232,7 @@ function createHarness(
         range: request.range,
         selectedAt: status.selectedAt,
         prompted: request.range !== 4,
-        ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+        ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
         instruction: 'fixed initialization prompt',
         message: 'selected',
       })
@@ -230,7 +243,7 @@ function createHarness(
         title: request.title ?? request.path.split('/').pop(),
         initEligible: true,
         origin: 'created',
-        mainSessionId: agentId,
+        planningSessionId: agentId,
         projectId: `project-${workspaces.length + 1}`,
         registered: true,
       }
@@ -392,7 +405,7 @@ function newWorkspace(overrides: Partial<WorkspaceRecord> = {}): WorkspaceRecord
     title: 'Remote Workbench',
     initEligible: true,
     origin: 'created',
-    mainSessionId: 'session-1',
+    planningSessionId: 'session-1',
     projectId: 'project-1',
     registered: true,
     ...overrides,

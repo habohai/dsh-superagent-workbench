@@ -35,6 +35,9 @@ const WORKSPACE_ACTIONS = [
   'init-select',
   'need-you',
   'controller-session',
+  'add-repositories',
+  'remove-repository',
+  'run-requirement',
 ] as const
 
 type WorkspaceAction = typeof WORKSPACE_ACTIONS[number]
@@ -45,6 +48,8 @@ interface ParsedWorkspaceRequest {
   readonly title?: string
   readonly takeover?: boolean
   readonly range?: InitRange
+  readonly repo?: string
+  readonly feature?: string
 }
 
 type JsonText =
@@ -102,6 +107,8 @@ function readArgs(parsed: JsonText): ArgsView {
   const title = typeof record.title === 'string' ? record.title : undefined
   const takeover = typeof record.takeover === 'boolean' ? record.takeover : undefined
   const range = isInitRange(record.range) ? record.range : undefined
+  const repo = nonEmptyString(record.repo)
+  const feature = nonEmptyString(record.feature)
   return {
     kind: 'ok',
     request: {
@@ -110,6 +117,8 @@ function readArgs(parsed: JsonText): ArgsView {
       ...(title === undefined ? {} : { title }),
       ...(takeover === undefined ? {} : { takeover }),
       ...(range === undefined ? {} : { range }),
+      ...(repo === undefined ? {} : { repo }),
+      ...(feature === undefined ? {} : { feature }),
     },
   }
 }
@@ -210,6 +219,12 @@ function actionSummary(
       return t('command.summary.needYou')
     case 'controller-session':
       return t('command.summary.controllerSession')
+    case 'add-repositories':
+      return t('command.summary.addRepositories', { workspace })
+    case 'remove-repository':
+      return t('command.summary.removeRepository', { repo: request.repo ?? '?' })
+    case 'run-requirement':
+      return t('command.summary.runRequirement', { feature: request.feature ?? '?' })
     default:
       return t('command.summary.fallback')
   }
@@ -263,6 +278,12 @@ function explanationOf(args: ArgsView, t: Translator): string {
       return t('command.detail.needYou')
     case 'controller-session':
       return t('command.detail.controllerSession')
+    case 'add-repositories':
+      return t('command.detail.addRepositories')
+    case 'remove-repository':
+      return t('command.detail.removeRepository')
+    case 'run-requirement':
+      return t('command.detail.runRequirement')
     default:
       return t('command.detail.fallback')
   }
@@ -460,6 +481,198 @@ export function WorkspaceCommandRow({ node, t: providedT }: ClientCommandViewPro
         {expanded ? (
           <>
             <p style={explanationStyle}>{explanationOf(args, t)}</p>
+            <section style={sectionStyle}>
+              <div style={labelStyle}>{t('command.detail.request')}</div>
+              <pre style={preStyle}>{requestText}</pre>
+            </section>
+            <section style={sectionStyle}>
+              <div style={labelStyle}>{t('command.detail.result')}</div>
+              <pre
+                style={{
+                  ...preStyle,
+                  color: state === 'error'
+                    ? 'var(--dsw-alias-state-error-primary)'
+                    : 'var(--dsw-alias-label-primary)',
+                }}
+                data-error={state === 'error' || undefined}
+              >
+                {resultText}
+              </pre>
+            </section>
+          </>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+const AUTHORITY_ACTIONS = ['status', 'options', 'grant', 'revoke'] as const
+
+type AuthorityAction = typeof AUTHORITY_ACTIONS[number]
+
+interface ParsedAuthorityRequest {
+  readonly action: AuthorityAction
+}
+
+type AuthorityArgsView =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'malformed' }
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'ok'; readonly request: ParsedAuthorityRequest }
+
+function isAuthorityAction(value: unknown): value is AuthorityAction {
+  return typeof value === 'string' && (AUTHORITY_ACTIONS as readonly string[]).includes(value)
+}
+
+function readAuthorityArgs(parsed: JsonText): AuthorityArgsView {
+  if (parsed.kind === 'empty') return { kind: 'empty' }
+  if (parsed.kind === 'malformed') return { kind: 'malformed' }
+  if (!isRecord(parsed.value)) return { kind: 'malformed' }
+  const action = parsed.value.action
+  if (typeof action !== 'string' || action === '') return { kind: 'malformed' }
+  if (!isAuthorityAction(action)) return { kind: 'unknown' }
+  return { kind: 'ok', request: { action } }
+}
+
+function authorityScopeText(value: unknown, t: Translator): string | undefined {
+  if (!isRecord(value)) return undefined
+  const authority = isRecord(value.authority) ? value.authority : undefined
+  const scope = authority?.scope
+  if (!isRecord(scope)) return undefined
+  if (scope.kind === 'all') return t('authority.scopeAll')
+  if (scope.kind !== 'selected' || !Array.isArray(scope.items)) return undefined
+  const items = scope.items
+    .filter(isRecord)
+    .map(item => (typeof item.workspace === 'string' && typeof item.feature === 'string'
+      ? t('authority.scopePair', { workspace: item.workspace, feature: item.feature })
+      : ''))
+    .filter(item => item !== '')
+  return items.length === 0 ? t('authority.scopeEmpty') : items.join(' · ')
+}
+
+function authorityStateText(value: unknown, t: Translator): string {
+  if (isRecord(value) && isRecord(value.authority)) {
+    return value.authority.status === 'revoked' ? t('authority.revoked') : t('authority.active')
+  }
+  return t('authority.none')
+}
+
+function authorityOutcomeSummary(
+  node: ClientCommandNode | undefined,
+  outcome: ClientCommandOutcome | null,
+  t: Translator,
+): string {
+  if (outcome === null) return t('command.summary.running')
+  if (outcome.kind === 'error') return failedSummary(outcome.text, t)
+  const args = readAuthorityArgs(parseJsonText(node?.args))
+  if (args.kind === 'malformed') return t('command.summary.malformedArgs')
+  if (args.kind !== 'ok') return t('authority.command.fallback')
+  const result = parseJsonText(outcome.text)
+  switch (args.request.action) {
+    case 'grant': {
+      const scope = result.kind === 'ok' ? authorityScopeText(result.value, t) : undefined
+      return scope === undefined
+        ? t('authority.command.fallback')
+        : t('authority.command.granted', { scope })
+    }
+    case 'revoke':
+      return result.kind === 'ok' && isRecord(result.value) && result.value.status === 'none'
+        ? t('authority.command.revokedNone')
+        : t('authority.command.revoked')
+    case 'status':
+      return t('authority.command.status', {
+        state: result.kind === 'ok' ? authorityStateText(result.value, t) : t('authority.none'),
+      })
+    case 'options':
+      return t('authority.command.options')
+  }
+}
+
+function authorityExplanation(args: AuthorityArgsView, t: Translator): string {
+  if (args.kind !== 'ok') return t('authority.command.detail.fallback')
+  switch (args.request.action) {
+    case 'grant':
+      return t('authority.command.detail.grant')
+    case 'revoke':
+      return t('authority.command.detail.revoke')
+    case 'status':
+      return t('authority.command.detail.status')
+    case 'options':
+      return t('authority.command.detail.options')
+    default:
+      return t('authority.command.detail.fallback')
+  }
+}
+
+/**
+ * Render one retained `superagent-authority` command record as a localized,
+ * expandable summary row. The authority command is human-only; this row only
+ * formats the already-recorded command node.
+ * @param props - recorded command node and locale seat.
+ * @returns the command row.
+ */
+export function AuthorityCommandRow({ node, t: providedT }: ClientCommandViewProps): ReactNode {
+  const t = providedT ?? fallbackTranslator
+  const [expanded, setExpanded] = useState(false)
+  const detailId = useId()
+  const toggleExpanded = useCallback(() => { setExpanded(value => !value) }, [])
+  const outcome = node?.outcome ?? null
+  const state = outcome === null ? 'running' : outcome.kind === 'error' ? 'error' : 'ok'
+  const args = readAuthorityArgs(parseJsonText(node?.args))
+  const result = parseJsonText(outcome?.text)
+  const summary = authorityOutcomeSummary(node, outcome, t)
+  const requestText = prettyJson(parseJsonText(node?.args), t('command.detail.noRequest'), prettyValue)
+  const resultText = outcome === null
+    ? t('command.detail.running')
+    : prettyJson(result, t('command.detail.noResult'), prettyValue)
+  return (
+    <div
+      style={rootStyle}
+      data-superagent-command=""
+      data-superagent-authority-command=""
+      data-state={state}
+      aria-busy={state === 'running' || undefined}
+    >
+      <button
+        type="button"
+        style={toggleStyle}
+        aria-expanded={expanded}
+        aria-controls={detailId}
+        onClick={toggleExpanded}
+      >
+        <span style={iconStyle} aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M8 2.5 13 4.5v3.8c0 2.4-1.7 4.2-5 5.2-3.3-1-5-2.8-5-5.2V4.5L8 2.5Z"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+        <span style={titleStyle}>{t('authority.title')}</span>
+        <span
+          style={{
+            ...summaryBaseStyle,
+            color: state === 'error'
+              ? 'var(--dsw-alias-state-error-primary)'
+              : 'var(--dsw-alias-label-secondary)',
+          }}
+          data-error={state === 'error' || undefined}
+        >
+          {summary}
+        </span>
+        <span style={chevronStyle} aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+        <span style={visuallyHidden}>{expanded ? t('command.collapse') : t('command.expand')}</span>
+      </button>
+      <div
+        id={detailId}
+        style={expanded ? detailStyle : { ...detailStyle, display: 'none' }}
+        hidden={!expanded}
+      >
+        {expanded ? (
+          <>
+            <p style={explanationStyle}>{authorityExplanation(args, t)}</p>
             <section style={sectionStyle}>
               <div style={labelStyle}>{t('command.detail.request')}</div>
               <pre style={preStyle}>{requestText}</pre>

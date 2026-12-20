@@ -157,7 +157,7 @@ function packetArgs(overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }
@@ -169,7 +169,7 @@ function report(overrides = {}) {
     artifacts: ['repo-a: src/widget.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for main Session verification and integration.',
+    continuation: 'Ready for Domain Lead verification and integration.',
     ...overrides,
   }
 }
@@ -421,7 +421,7 @@ Existing comment stays.
   assert.match(afterTicket, /^  - pnpm test passes$/m)
   assert.match(afterTicket, /^- \*\*Unresolved:\*\*$/m)
   assert.match(afterTicket, /^  - No open questions remain\.$/m)
-  assert.match(afterTicket, /^- \*\*Continuation:\*\* Ready for main Session verification and integration\.$/m)
+  assert.match(afterTicket, /^- \*\*Continuation:\*\* Ready for Domain Lead verification and integration\.$/m)
   assert.ok(afterTicket.indexOf('<!-- Execution reports append below this line. -->') < afterTicket.indexOf('### Execution 1'))
   for (const line of ticketBefore.trimEnd().split('\n')) {
     assert.ok(afterTicket.includes(line), `original ticket line preserved: ${line}`)
@@ -475,7 +475,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
       skills: ['worker-style'],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
   })
 
@@ -528,12 +528,12 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
 
     const pluginSkill = await ctx.skills.get('workspace-init', { scope: childAgent, cwd: taskRoot })
     assert.equal(pluginSkill?.invocation.modelInvocable, false, 'plugin init skills are shadowed for the Worker')
-    const runSkill = await ctx.skills.get('workspace-run', { scope: childAgent, cwd: taskRoot })
-    assert.equal(runSkill?.invocation.modelInvocable, false, 'plugin orchestration skills are shadowed for the Worker')
+    const dispatchSkill = await ctx.skills.get('workspace-dispatch', { scope: childAgent, cwd: taskRoot })
+    assert.equal(dispatchSkill?.invocation.modelInvocable, false, 'plugin orchestration skills are shadowed for the Worker')
     const grillSkill = await ctx.skills.get('workspace-grill-with-docs', { scope: childAgent, cwd: taskRoot })
     assert.equal(grillSkill?.invocation.modelInvocable, false, 'plugin grill skills are shadowed for the Worker')
     for (const name of [
-      'workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec', 'workspace-report-bug',
+      'workspace-to-spec', 'workspace-to-tickets', 'workspace-dispatch', 'workspace-report-bug',
     ]) {
       const shadowed = await ctx.skills.get(name, { scope: childAgent, cwd: taskRoot })
       assert.equal(shadowed?.invocation.modelInvocable, false, `${name} is shadowed for the Worker`)
@@ -592,10 +592,10 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
   )).join('\n').split(host.workspace).join('<plugin>').split(host.home).join('<host>')
   assert.match(messageText, /worker-style/, 'the Worker skill catalog includes the Task Packet skill')
   assert.equal(messageText.includes('workspace-init'), false, 'the Worker skill catalog excludes plugin init skills')
-  assert.equal(messageText.includes('workspace-run'), false, 'the Worker skill catalog excludes plugin orchestration skills')
+  assert.equal(messageText.includes('workspace-dispatch'), false, 'the Worker skill catalog excludes plugin orchestration skills')
   assert.equal(messageText.includes('workspace-grill-with-docs'), false, 'the Worker skill catalog excludes plugin grill skills')
   for (const hiddenName of [
-    'workspace-to-spec', 'workspace-to-tickets', 'workspace-implement-spec', 'workspace-report-bug',
+    'workspace-to-spec', 'workspace-to-tickets', 'workspace-dispatch', 'workspace-report-bug',
   ]) {
     assert.equal(messageText.includes(hiddenName), false, `the Worker skill catalog excludes ${hiddenName}`)
   }
@@ -862,7 +862,7 @@ test('a fresh Worker never receives the parent context brief or parent conversat
   assert.ok(
     main2Log.events.some(event => event.type === 'agent/inbox/spliced'
       && event.data.inserted.some(message => message.source?.kind === 'superagent-context-brief')),
-    'the new main Session received its context brief',
+    'the new Domain Lead received its context brief',
   )
   assert.ok(JSON.stringify(main2Log.events).includes('BRIEF-ONLY-SECRET-STATEMENT'))
 
@@ -941,7 +941,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
       skills: ['worker-style'],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
   })
   const watcher = watchAllSubagents()
@@ -1017,7 +1017,7 @@ test('Worker auxiliary subagents inherit the Worker tool and skill limits and ca
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget', 'repo-a')), true)
 })
 
-test('a structured needs value survives the Worker Report into the ticket and need_you', async () => {
+test('a structured needs value survives the Worker Report into the ticket but review does not enter need_you', async () => {
   const value = report({ needs: ['review'] })
   const { agent, ticketPath } = await prepareTask(
     'worker-needs-review',
@@ -1032,12 +1032,12 @@ test('a structured needs value survives the Worker Report into the ticket and ne
   assert.deepEqual(outcome.report.needs, ['review'])
   assert.match(await readFile(ticketPath, 'utf8'), /^- \*\*Needs:\*\* review$/m)
   const task = await ticketText(agent, 'demo', 'demo/01')
-  assert.equal(task.stage, 'person')
-  assert.equal(task.waitsFor, 'review')
+  assert.equal(task.stage, 'working')
+  assert.equal(task.waitsFor, undefined)
   assert.deepEqual(task.needs, ['review'])
   const needYou = await callTask(agent, { action: 'need_you' })
   assert.equal(needYou.isError, false, needYou.text)
-  assert.deepEqual(needYou.result.value.tasks.map(row => row.id), ['demo/01'])
+  assert.deepEqual(needYou.result.value.tasks.map(row => row.id), [])
 })
 
 test('a Worker Report whose needs conflict with its status is an invalid Report, never success', async () => {

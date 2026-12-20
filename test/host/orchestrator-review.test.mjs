@@ -1,0 +1,588 @@
+import assert from 'node:assert/strict'
+import { readFile, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { callTool } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
+import {
+  deferred,
+  emitStructured,
+  emitText,
+  emitToolCall,
+  report,
+  runPlan,
+  scriptedWorker,
+} from './helpers/workspace-run-script.mjs'
+import {
+  REVIEW_TOOL,
+  RUN_TOOL,
+  TASK_TOOL,
+  createBoundWorkspaceWithRepos,
+  ctx,
+  host,
+  followupUser,
+  grantModule,
+  lastMessageText,
+  lastToolMessageText,
+  messageText,
+  nextProvider,
+  orchestratorModule,
+  pathExists,
+  registerAdapter,
+  runModule,
+  waitUntil,
+  wakeMessagesOf,
+  writeTicket,
+} from './helpers/orchestrator-fixture.mjs'
+
+test('the orchestrator performs the overall review after the run, refusing findingTasks and close_issues', async () => {
+  const provider = nextProvider('review')
+  let step = 0
+  let handledWakes = 0
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const wakes = wakeMessagesOf(options)
+      if (wakes.length > handledWakes) {
+        // A finished integration queue request wakes the suspended Session to
+        // call superagent_run start again under the SAME grant.
+        handledWakes = wakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (step === 0) {
+        step = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      // After enqueueing a queue request the run is persisted as
+      // waiting-integration and returns. Wait for the Host wake instead of
+      // starting the overall review before the Task is done and integrated.
+      if (lastMessageText(options).includes('suspended in waiting-integration')) {
+        yield* emitText('waiting for the integration queue')
+        return
+      }
+      if (step === 1) {
+        step = 2
+        yield* emitToolCall(REVIEW_TOOL, { action: 'status', feature: 'demo' })
+        return
+      }
+      if (step === 2) {
+        step = 3
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'findings',
+          summary: 'The orchestrator reviewed the completed Task set against the spec.',
+          findings: ['The header has no regression test for the widget.'],
+        })
+        return
+      }
+      if (step === 3) {
+        assert.match(
+          messageText(options),
+          /Recorded overall review cycle 1|orchestrator-review/u,
+          'the orchestrator recorded the overall review',
+        )
+        step = 4
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'findings',
+          summary: 'The orchestrator reviewed the completed Task set against the spec.',
+          findings: ['The header has no regression test for the widget.'],
+          findingTasks: [{ title: 'Add the missing regression test' }],
+        })
+        return
+      }
+      if (step === 4) {
+        assert.match(messageText(options), /findingTasks.*definition authority|definition authority.*findingTasks/is,
+          'the orchestrator record with findingTasks is refused')
+        step = 5
+        yield* emitToolCall(REVIEW_TOOL, { action: 'close_issues', feature: 'demo' })
+        return
+      }
+      if (step === 5) {
+        assert.match(messageText(options), /close_issues.*external issue state/is,
+          'the orchestrator close_issues is refused')
+        step = 6
+        yield* emitText('orchestrator recorded the overall review')
+        return
+      }
+      yield* emitText('orchestrator review finished')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
+  assert.equal(delegated.isError, false, delegated.text)
+  const orchestratorId = delegated.result.value.orchestrator
+
+  await waitUntil(() => step >= 6, 'the orchestrator to record its overall review')
+  await waitUntil(
+    () => !orchestratorModule.orchestratorScopes.has(orchestratorId),
+    'the orchestrator to finish and release its role',
+  )
+
+  const reviewFile = join(workspace, '.scratch', 'demo', 'reviews', 'orchestrator-review.md')
+  const recorded = await readFile(reviewFile, 'utf8')
+  assert.match(recorded, /Reviewer:\*\* orchestrator-review/u)
+  assert.match(recorded, /Verdict:\*\* findings/u)
+  assert.ok(recorded.includes('The orchestrator reviewed the completed Task set against the spec.'))
+  assert.ok(recorded.includes('The header has no regression test for the widget.'))
+
+  const ticket = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
+  assert.ok(ticket.includes('review:.scratch/demo/reviews/orchestrator-review.md'),
+    'the orchestrator review is referenced from the completed Task')
+  assert.equal(
+    (await readdir(join(workspace, '.scratch', 'demo', 'issues'))).length,
+    1,
+    'findingTasks and close_issues created or changed nothing',
+  )
+
+  const closeout = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(closeout.isError, false, closeout.text)
+  assert.equal(closeout.result.value.allDone, true)
+  assert.equal(closeout.result.value.review.verdict, 'findings')
+  assert.equal(closeout.result.value.review.reviewer, 'orchestrator-review')
+  assert.deepEqual(closeout.result.value.review.findingTaskIds, [])
+})
+
+test('the orchestrator can dispatch the read-only auxiliary reviewer for the overall review', async () => {
+  const provider = nextProvider('review-aux')
+  let step = 0
+  let reviewerTurns = 0
+  let handledWakes = 0
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    reviewer: async function* () {
+      reviewerTurns += 1
+      yield* emitStructured({
+        verdict: 'pass',
+        summary: 'The read-only auxiliary review found no issues.',
+        findings: [],
+      })
+    },
+    orchestrator: async function* (options) {
+      const wakes = wakeMessagesOf(options)
+      if (wakes.length > handledWakes) {
+        // A finished integration queue request wakes the suspended Session to
+        // call superagent_run start again under the SAME grant.
+        handledWakes = wakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (step === 0) {
+        step = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      // Wait for the Host wake while the run is suspended in waiting-integration.
+      if (lastMessageText(options).includes('suspended in waiting-integration')) {
+        yield* emitText('waiting for the integration queue')
+        return
+      }
+      if (step === 1) {
+        step = 2
+        yield* emitToolCall(REVIEW_TOOL, { action: 'auxiliary', feature: 'demo', reviewer: 'aux-review' })
+        return
+      }
+      if (step === 2) {
+        assert.match(messageText(options), /auxiliary review|aux-review/u)
+        step = 3
+        yield* emitText('orchestrator finished the auxiliary review')
+        return
+      }
+      yield* emitText('orchestrator review finished')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-aux', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
+  assert.equal(delegated.isError, false, delegated.text)
+  const orchestratorId = delegated.result.value.orchestrator
+
+  await waitUntil(() => step >= 3, 'the orchestrator to dispatch the auxiliary reviewer')
+  await waitUntil(
+    () => !orchestratorModule.orchestratorScopes.has(orchestratorId),
+    'the orchestrator to finish and release its role',
+  )
+  assert.equal(reviewerTurns, 1, 'exactly one read-only auxiliary reviewer ran')
+
+  const reviewFile = join(workspace, '.scratch', 'demo', 'reviews', 'aux-review.md')
+  const recorded = await readFile(reviewFile, 'utf8')
+  assert.match(recorded, /Reviewer Kind:\*\* auxiliary-read-only/u)
+  assert.match(recorded, /Verdict:\*\* pass/u)
+
+  const closeout = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(closeout.isError, false, closeout.text)
+  assert.equal(closeout.result.value.review.reviewer, 'aux-review')
+  assert.equal(closeout.result.value.review.reviewerKind, 'auxiliary-read-only')
+  assert.equal(closeout.result.value.allDone, true)
+})
+
+test('the Host refuses completion without a pass overall review and wakes an orchestrator that final-replies right after start', async () => {
+  const provider = nextProvider('review-wake')
+  const reviewGate = deferred()
+  let step = 0
+  let handledWakes = 0
+  let finalRepliedWithoutReview = false
+  let startResultText = ''
+  let reviewWakeSeen = false
+  let reviewStarted = false
+  let reviewRecorded = false
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const messages = options.messages ?? []
+      const reviewWake = messages.filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('SUPERAGENT_REVIEW_REQUIRED'))
+      if (reviewWake.length > 0) {
+        reviewWakeSeen = true
+        // Hold the prompted review until the test has observed the run is
+        // still waiting-review and not complete.
+        await reviewGate.promise
+        if (!reviewStarted) {
+          reviewStarted = true
+          yield* emitToolCall(REVIEW_TOOL, { action: 'status', feature: 'demo' })
+          return
+        }
+        if (!reviewRecorded) {
+          reviewRecorded = true
+          yield* emitToolCall(REVIEW_TOOL, {
+            action: 'record',
+            feature: 'demo',
+            reviewer: 'orchestrator-review',
+            verdict: 'pass',
+            summary: 'The orchestrator reviewed the completed Task set after the Host prompt.',
+          })
+          return
+        }
+        yield* emitText('orchestrator reported after the review')
+        return
+      }
+      // Follow the normal integration wake protocol until the run reaches the
+      // review hard check.
+      const integrationWakes = messages.filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (integrationWakes.length > handledWakes) {
+        handledWakes = integrationWakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      const lastTool = lastToolMessageText(options)
+      if (lastTool.includes('waiting-integration')) {
+        yield* emitText('orchestrator waits for integration')
+        return
+      }
+      if (lastTool.includes('waiting-review') && !finalRepliedWithoutReview) {
+        // The reported bug: the model final-replies right after start returns
+        // waiting-review instead of performing the overall review. The Host
+        // must still prompt it.
+        finalRepliedWithoutReview = true
+        startResultText = lastTool
+        yield* emitText('orchestrator final reply without the overall review')
+        return
+      }
+      if (step === 0) {
+        step = 1
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      yield* emitText('orchestrator idle')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-wake', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
+  assert.equal(delegated.isError, false, delegated.text)
+  const grantId = delegated.result.value.grantId
+
+  await waitUntil(
+    () => finalRepliedWithoutReview && reviewWakeSeen,
+    'the orchestrator to final-reply and the Host to prompt it for the review',
+  )
+  assert.match(startResultText, /waiting-review/, 'the start call does not report the run as complete')
+  assert.match(startResultText, /not complete/i, 'the start result says the run is not complete')
+
+  // Host logic: while no current pass review exists the persisted run is
+  // waiting-review, not completed, and its grant stays valid.
+  const waiting = (await new runModule.WorkspaceRunStore().read())
+    .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(waiting?.status, 'waiting-review', 'the run does not count as complete without the review')
+  assert.equal(
+    await pathExists(join(workspace, '.scratch', 'demo', 'reviews', 'orchestrator-review.md')),
+    false,
+    'no review was recorded before the Host prompt',
+  )
+  const grantWhileWaiting = (await new grantModule.RunGrantStore().read()).grants[grantId]
+  assert.equal(grantWhileWaiting?.status, 'started', 'the grant stays valid while waiting-review')
+
+  reviewGate.resolve()
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the run to complete after the pass review')
+  assert.equal(reviewWakeSeen, true, 'the Host prompted the orchestrator')
+  assert.equal(finalRepliedWithoutReview, true, 'the orchestrator had already final-replied once')
+  const recorded = await readFile(
+    join(workspace, '.scratch', 'demo', 'reviews', 'orchestrator-review.md'),
+    'utf8',
+  )
+  assert.match(recorded, /Verdict:\*\* pass/)
+  let revoked
+  await waitUntil(async () => {
+    revoked = (await new grantModule.RunGrantStore().read()).grants[grantId]
+    return revoked?.status === 'revoked'
+  }, 'the completed run to revoke the grant')
+  assert.equal(revoked?.status, 'revoked')
+})
+
+test('a findings overall review marks the run needs-decision and surfaces it in need_you without creating tickets', async () => {
+  const provider = nextProvider('review-findings-run')
+  let started = false
+  let handledWakes = 0
+  let reviewRecorded = false
+  let reviewWakeSeen = false
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const reviewWake = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('SUPERAGENT_REVIEW_REQUIRED'))
+      if (reviewWake.length > 0) {
+        reviewWakeSeen = true
+        if (!reviewRecorded) {
+          reviewRecorded = true
+          yield* emitToolCall(REVIEW_TOOL, {
+            action: 'record',
+            feature: 'demo',
+            reviewer: 'orchestrator-review',
+            verdict: 'findings',
+            summary: 'The completed Task set still misses a required regression test.',
+            findings: ['The header has no regression test for the widget.'],
+          })
+          return
+        }
+        yield* emitText('orchestrator reported the findings')
+        return
+      }
+      const integrationWakes = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (integrationWakes.length > handledWakes) {
+        handledWakes = integrationWakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (!started) {
+        started = true
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      yield* emitText('orchestrator idle')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-review-findings-run', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
+  assert.equal(delegated.isError, false, delegated.text)
+  const grantId = delegated.result.value.grantId
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'needs-decision'
+  }, 'the findings review to mark the run needs-decision')
+  assert.equal(reviewWakeSeen, true, 'the Host prompted the orchestrator for the review')
+
+  const record = (await new runModule.WorkspaceRunStore().read())
+    .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(record?.status, 'needs-decision')
+  assert.equal(record?.stopReason, 'review-findings')
+  assert.match(record?.stopMessage ?? '', /findings/)
+
+  const reviewFile = join(workspace, '.scratch', 'demo', 'reviews', 'orchestrator-review.md')
+  const recorded = await readFile(reviewFile, 'utf8')
+  assert.match(recorded, /Verdict:\*\* findings/)
+  assert.match(recorded, /The header has no regression test for the widget\./)
+
+  assert.deepEqual(
+    (await readdir(join(workspace, '.scratch', 'demo', 'issues'))).sort(),
+    ['01-build-widget.md'],
+    'review findings without findingTasks create no Task ticket',
+  )
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const row = needYou.result.value.tasks.find(task => task.id === 'run-needs-decision:demo')
+  assert.ok(row, `need_you surfaces the needs-decision run: ${JSON.stringify(needYou.result.value.tasks)}`)
+  assert.equal(row.feature, 'demo')
+  assert.equal(row.waitsFor, 'answer')
+  assert.match(row.title, /findings|decision/i)
+
+  let revoked
+  await waitUntil(async () => {
+    revoked = (await new grantModule.RunGrantStore().read()).grants[grantId]
+    return revoked?.status === 'revoked'
+  }, 'the needs-decision run to revoke the grant')
+  assert.equal(revoked?.status, 'revoked')
+})
+
+test('a run that stops on a failed Task triggers no overall review and surfaces the failure in need_you', async () => {
+  const provider = nextProvider('failed-no-review')
+  let started = false
+  let handledWakes = 0
+  let reviewPrompted = false
+  let reviewCalls = 0
+  const director = {
+    worker: scriptedWorker({
+      'demo/01': {
+        reports: [report({
+          status: 'failed',
+          unresolved: ['The widget cannot be built without a missing design asset.'],
+        })],
+      },
+    }),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const text = messageText(options)
+      if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) reviewPrompted = true
+      const integrationWakes = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('integration queue request'))
+      if (integrationWakes.length > handledWakes) {
+        handledWakes = integrationWakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [integrationWakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (!started) {
+        started = true
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      yield* emitText('orchestrator reports the failed run')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-failed-no-review', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+
+  const controller = await ensureTestController(ctx, host, provider)
+const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+  action: 'delegate',
+  workspace,
+  feature: 'demo',
+  plan: [runPlan('demo', '01')],
+})
+  assert.equal(delegated.isError, false, delegated.text)
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'stopped'
+  }, 'the failed Task to stop the run')
+  // Give a mistakenly scheduled review prompt a chance to arrive.
+  await new Promise(resolve => setTimeout(resolve, 500))
+
+  const record = (await new runModule.WorkspaceRunStore().read())
+    .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+  assert.equal(record?.status, 'stopped')
+  assert.equal(record?.stopReason, 'task-failed')
+  assert.match(record?.stopMessage ?? '', /failed/)
+  assert.equal(reviewPrompted, false, 'a mid-run failure never prompts for the overall review')
+  assert.equal(reviewCalls, 0)
+  assert.equal(
+    await pathExists(join(workspace, '.scratch', 'demo', 'reviews')),
+    false,
+    'a mid-run failure records no overall review',
+  )
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const row = needYou.result.value.tasks.find(task => task.id === 'demo/01')
+  assert.ok(row, `need_you surfaces the failed Task: ${JSON.stringify(needYou.result.value.tasks)}`)
+  assert.equal(row.waitsFor, 'blocked')
+  assert.equal(row.execution, 'failed')
+  assert.equal(
+    needYou.result.value.tasks.some(task => String(task.id).startsWith('run-needs-decision:')),
+    false,
+    'a stopped run is not reported as a needs-decision review run',
+  )
+})

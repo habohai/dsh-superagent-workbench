@@ -49,7 +49,7 @@ async function createBoundWorkspace(label) {
   const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
     action: 'create',
     path: workspacePath,
-    title: 'Brief Workspace',
+    title: `${label} Brief Workspace`,
   })
   assert.equal(created.isError, false, created.text)
   const root = await realpath(workspacePath)
@@ -133,7 +133,7 @@ async function createPreparedWorkspace(label, options = {}) {
   return { base, root, workspacePath }
 }
 
-test('creating a Workspace injects one logged brief into the bound main Session', async () => {
+test('creating a Workspace injects one logged brief into the bound Domain Lead', async () => {
   const { agent, root } = await createBoundWorkspace('brief-create')
   const messages = await briefMessages(agent)
   assert.equal(messages.length, 1, 'exactly one brief is injected')
@@ -142,7 +142,7 @@ test('creating a Workspace injects one logged brief into the bound main Session'
   assert.equal(message.source.kind, BRIEF_SOURCE)
   assert.equal(message.source.workspaceRoot, root)
   const text = messageText(message)
-  assert.match(text, /Workspace: Brief Workspace/)
+  assert.match(text, /Workspace: brief-create Brief Workspace/)
   assert.ok(text.includes(root), 'brief names the Workspace path')
   assert.match(text, /Key docs: .*AGENTS\.md/u)
   assert.match(text, /Key docs: .*WORKSPACE\.md/u)
@@ -493,7 +493,7 @@ test('Workers and non-bound Sessions never receive the brief or its read-only to
   const { agent: main, root, base } = await createBoundWorkspace('brief-worker')
   assert.ok(
     ctx.tools.getAll(main).some(entry => entry.name === BRIEF_TOOL),
-    'the bound main Session sees the brief tool',
+    'the bound Domain Lead sees the brief tool',
   )
 
   const worker = await newAgent('brief-worker-agent', root, { origin: 'subagent' })
@@ -515,7 +515,7 @@ test('Workers and non-bound Sessions never receive the brief or its read-only to
   )
   const otherCall = await callTool(ctx, other, BRIEF_TOOL, {})
   assert.equal(otherCall.isError, true)
-  assert.match(otherCall.text, /main Session|bound/i)
+  assert.match(otherCall.text, /Domain Lead|bound/i)
 
   const outsider = await newAgent('brief-outsider', base)
   assert.equal((await briefMessages(outsider)).length, 0)

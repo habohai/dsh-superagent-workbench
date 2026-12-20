@@ -1,0 +1,70 @@
+# Superagent 工作台 — 仓库与主干
+
+[English](repos.en.md) | 中文
+
+返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「仓库表、主干边界」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
+
+### 仓库表
+
+当前 Workspace `feat-superagent-v2` 的仓库工作树（来源：工作区 `WORKSPACE.md` 的「仓库工作树」表，v2 形状）：
+
+<!-- workbench-repo-table: v2 -->
+| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |
+| --- | --- | --- | --- | --- | --- |
+| `dsh-superagent-workbench` | dev | `.git-store` | `dev` | - | `dsh-superagent-workbench` |
+
+- 同一真实仓库可以有多个 slot，分支与仓库名保持不变；文档统一放在工作区根的 `docs/`。
+- 仓库表 v2 的列固定为 `| Worktree | 类型 | 真实仓库 | 分支 | 契约 tag | 目录 |`，表头前的 `<!-- workbench-repo-table: v2 -->` 是版本标记；新建 Workspace 的 `WORKSPACE.md` 模板直接写入这张 v2 空表（占位行）。
+- `类型` 是 `dev`（可写开发仓）、`contract`（可写契约仓，产物为 PR + tag）或 `reference`（只读参考仓）。类型列缺失或空单元格按 `dev`（与旧表一致），非法类型值报清晰错误；旧四列无标记表按全 `dev` 兼容读，不需要迁移。
+- 参考仓（`reference`）只读：不能分配给写 Task，也不能进入 `create_worktree` 的可写分配。
+- 写入仓库表前先校验版本标记：扩展表缺少 `<!-- workbench-repo-table: v2 -->`、标记版本不符或表头被外部改动时，先警告并停止写入，不静默丢列；旧四列表第一次被写入时升级为 v2。
+- 契约 tag 只表示该契约仓当前的 tag，不比较是否落后主干（见 [客户端与面板](client.md) 的「环境仓库行」）。
+- 插件按仓库槽位集成与验证：`verify.repos[<slot>]` 按槽位映射命令与超时，见索引页「Host 配置要求」。
+- Task 可在每个仓库建一棵任务工作树（见 [任务与工作流](tasks.md)）；集成与清理见 [验证与集成](verify.md)。
+
+### 接入仓库（批量）
+
+- 入口：绑定 Workspace 的领域主责在面板 Workspace 卡片里点「接入仓库」；表单可加多行，每行填 `类型`（`dev` / `contract` / `reference`）、`URL 或本地路径`、`分支`、`slot`，一次提交。Agent 工具 `superagent_workspace` 的 `add-repositories` action 接受同样的 `repositories` 数组；面板走 `superagent-workspace` 命令的 `add-repositories` action。
+- 每个来源被克隆为 Workspace 根目录下的 `<slot>` 目录（`git clone`，目录里是 `.git`），并追加一行到 `WORKSPACE.md` 的仓库表：`真实仓库` 记来源（URL 原样或本地路径），`分支` 记检出分支，`目录` 等于 slot；三类仓库统一如此。
+- `分支` 省略时使用来源的默认分支；`slot` 省略时取仓库名（URL 或路径最后一段、去掉尾部 `.git`），与表内或本次批量已有 slot 重名时依次追加 `-2`、`-3`…；手填 slot 必须是一个安全路径段且不能已存在（冲突直接报错，不自动改名）。
+- 来源是 URL 或本地路径：本地路径相对 Workspace 根解析（也可写绝对路径），直接用 `git clone` 建目录；URL 原样交给 `git clone`。凭据沿用本机 git（SSH key / 已配置的 https），插件不读也不存 token。
+- 整体回滚：先校验所有行（类型、slot、分支名、路径）再开始克隆；克隆按提交顺序执行；任一行失败时，本次已克隆出的目录全部删除，`WORKSPACE.md` 保持原样不写。只有全部克隆成功才原子写入仓库表（临时文件 + rename）；写入前发现 `WORKSPACE.md` 被外部改动则取消并回滚。失败使用 `repository-add-invalid`（请求无效）、`repository-add-conflict`（slot 或表冲突）或 `repository-add-failed`（拉取/写入失败）错误码。
+- 旧四列无标记表照常读为全 `dev`，第一次批量接入会按 v2 表重写（加标记与类型 / 契约 tag 列）；外部改过或缺标记的扩展表仍由写保护拒绝。
+
+### 移除仓库
+
+- 开发仓、契约仓、参考仓都允许移除，三类共用同一条带护栏的 Host 操作（`RepositoryRemovalOperations.remove`）。面板入口在右侧栏页签的「仓库工作树」区块（「管理仓库」→ 每行「移除」→ 二次确认），经 `superagent-workspace` 的 `remove-repository` action（`repo: <槽位>`）；Agent 工具是 `superagent_repository`（`action: "remove"`、`repo: <槽位>`）。两个入口调用同一实现，规则不会分叉。
+- 引用护栏：仍有 `running` / `review` 的 Task 引用该仓库就拒绝并说明——引用来自该 Task 的 task worktree（`.scratch/<feature>/worktrees/<任务>/<slot>` 存在）或持久 run plan 给该 Task 分配了该仓库；错误里列出 Task id、执行状态与来源。worktree 与表行都保留。
+- 脏护栏：需求 worktree 的 `git status --porcelain` 非空（含未跟踪文件）就拒绝并列出脏路径；不 stash、不 commit、不 reset，worktree、改动与表行都保留。
+- 允许时：链接 worktree 用 `git worktree remove` 删除，独立 clone 删除目录；然后只移除 `WORKSPACE.md` 仓库表里该槽位的那一行，其它仓库、其它表行和表外文本保持不变（旧四列表按仓库表写入规则升级为 v2）。worktree 目录已经缺失时只同步表行并说明。
+- 槽位不在仓库表、仓库表写守卫冲突、worktree 不是 Git worktree 或读不到 Git 状态时同样拒绝并保留现场；被拒绝的移除不会改动任何文件或表行。
+- 移除成功后，面板重新读取 `repositories` 并派发 `window` 事件，让「环境」分栏的仓库行同步刷新；面板的仓库列表只在点开「管理仓库」时读取只读 `repositories` action（没有命令回退，不写会话时间线）。
+### 契约 tag 校验 + need_you
+
+- 一个需求可登记多个契约仓：`WORKSPACE.md` 仓库表的每个 `contract` 行各自在 `契约 tag` 单元格记自己的 tag（一个契约仓一个 tag）；Task Packet 的 `repos` 可引用其中若干。被引用的契约仓资源在 Task Packet 里带已校验的 `contractTag`，Task Packet markdown 的资源块写 `Contract tag: <tag>`，`contracts.md` 也列出引用到的仓库与 tag。
+- tag 可人工填写，或从契约仓已有 tag 列表选择：`superagent_contract_tag` 工具的 `list` 只读列出每个 `contract` 行已记录的 tag（以及它是否存在于本地）和该契约仓本地已有的 tag 列表（`git tag --list`，不 fetch）；`set` 把选定/填写的 tag 写进该行的 `契约 tag` 单元格。写入走仓库表守卫（标记缺失/不符或表头被改时拒绝，不丢列），并在写前用 `git rev-parse --verify refs/tags/<tag>^{commit}` 校验它在契约仓本地真实存在；没有该 tag 时拒绝且不改表，错误里给出可用本地 tag。只有绑定 Workspace 的领域主责可调用；Worker、编排者与总控不可用。`set` 只登记已存在的 tag，不创建、移动或删除 tag；打 tag 走下面的 `tag` action。
+- 校验只针对 `type: contract` 且被 Task Packet / run plan 引用的仓库：`dev` / `reference` 行没有契约 tag 承诺，旧四列（全 `dev`）表无需迁移。
+- 两道闸门，都 fail closed（Git 读不到或 tag 不存在都按缺失处理，绝不默默当成可用）：
+  - `superagent_task_packet` 校验：任何被引用的契约仓缺 tag 或记录的 tag 不存在时以 `contract-tag-missing` 拒绝，details 列出每个仓库；失败时不物化 `contracts.md`，因此不会把无效引用写进 Task Packet。
+  - `superagent_run` 的 `start` 预检：在取租约、标记 grant 开始、写 run record 之前，校验本次 plan 引用到的全部契约仓；失败以 `contract-tag-missing` 拒绝，不启动 run、不派发 Worker，也不动 run record / grant。同一张 grant 在补 tag 后可直接再 `start`，不需要重新授权。
+- tag 缺失时的 need_you 行：`need_you` 派生 `contract-tag-missing:<feature>`（`stage: person`、`waitsFor: blocked`、`execution: failed`），标题与 `errors` 逐条写明哪个契约仓缺哪个 tag（未记录 tag：`contract repository "<slot>" has no contract tag recorded …`；记录的 tag 不存在：`… records contract tag "<tag>", but that tag does not exist …`），并提示补齐后重试。记录写在 `orchestrator-failures.json`（`kind: contract-tag-missing`），不写票；下一次成功的 `start` 会清掉它。
+- 与上方「环境仓库行」一致：只读本地 tag，不 fetch、不比较 tag 是否落后主干。
+
+### 契约定稿：人合并后打 tag
+
+- 入口仍是 `superagent_contract_tag`，新增 `tag` action：人工审核并合并契约 PR 后，领域主责调用 `{ action: "tag", repo: "<槽位>", tag: "<人给的名字>" }`，插件校验合并结果、在主干提交上创建 tag，并把该 tag 写进该行 `契约 tag` 单元格。
+- 合并校验：先按 06 的主干判定 `readTrunkBoundary`（`refs/remotes/<remote>/HEAD` 记录的 remote HEAD 分支 + `main` / `master` 保留字），再要求 `WORKSPACE.md` 该行 `分支`（PR 的来源分支）的 tip 是某条主干 ref 的祖先（`git merge-base --is-ancestor`）。本地分支与 `refs/remotes/<remote>/<branch>` 都是候选；多个主干 ref 都含该合并时取最前进的那个提交，主干 tip 若分叉（互不为祖先）则以 `trunk-ambiguous` 拒绝、不猜。`分支` 本身是主干（`branch-is-trunk`）或本地不存在（`branch-not-found`）也拒绝。
+- 默认先 `git fetch --no-tags <remote>` 刷新主干（`origin`，否则唯一远端；可用 `remote` 指定，`refresh: false` 跳过），因为人在托管平台合并后本地 remote-tracking ref 可能仍是旧的。fetch 只更新 remote-tracking ref（不改主干提交）；fetch 失败只作为提示，仍用本地 ref 校验，校验不过才拒绝。环境面板的环境仓库行仍然不 fetch。
+- tag 名来自人：`tag` 必填（可手填新名字，也可从 `list` 返回的已有本地 tag 里选名字；插件从不自己起名）。创建前用 `git check-ref-format refs/tags/<tag>` 校验名字（`tag-invalid`）；已有同名 tag 指向同一个已校验的主干提交时幂等成功（`created: false`），指向别的提交时以 `tag-already-exists` 拒绝，绝不覆盖或移动已有 tag。
+- 创建：`git tag -a <tag> -m ... <主干提交>`（annotated tag，只新增 `refs/tags/<tag>`），创建后用 `rev-parse refs/tags/<tag>^{commit}` 复查等于已校验提交（否则 `tag-verify-failed`）。不 merge / rebase / cherry-pick / push 分支，不改主干提交内容、不切换工作树分支，也不推 tag。
+- 成功时把 tag 写进该行 `契约 tag` 单元格（走同一仓库表守卫；表冲突在创建 tag 之前就拒绝）；任一校验不过或 tag 建不出来时不写表、不留下 tag。若 tag 已创建但 `WORKSPACE.md` 写入失败，返回 `workspace-index-write-failed` 并说明可用 `set` 补记。
+- 结果字段：`commit`（已校验主干提交）、`trunk`（所在主干分支）、`branch`（PR 分支）、`created`、`changed`、`tags`、`message`；fetch 失败另有 `warning`。错误码含 `merge-not-verified`、`trunk-ambiguous`、`branch-is-trunk`、`branch-not-found`、`trunk-not-found`、`tag-invalid`、`tag-already-exists`、`tag-create-failed`、`tag-verify-failed`、`merge-check-failed`，都是可读英文句子并写明没有创建 tag。
+
+### 主干边界
+
+- 主干按仓库 remote HEAD 记录判定（`refs/remotes/<remote>/HEAD` 指向的分支）；保留字 `main` / `master` 永远是主干。
+- `superagent_git` 提供 push / PR / merge 能力：`status` 只读返回主干、已分配分支与需求分支；`push` 只 push 已分配分支（仓库表记录的需求分支，或本 Workspace 内 worktree 检出的任务分支）；`create_pr` 为已分配分支创建 PR，目标可为任意分支，包括 `main` / `master`（建 PR 本身不推进主干）；`merge` 只把中间分支合进该仓库槽位自己的 feat 分支（仓库表记录的分支）。
+- 任何会让主干前进的动作——merge / rebase / cherry-pick 到主干，或直接 push 到主干——都以 `trunk-advance-forbidden` 拒绝并给出清晰错误；普通分支之间的合并仍可用。在主干上打 tag 不算推进主干内容。
+- 主干合并、最终 PR 审核与发布始终由人决定。
+- 集成（`integrate`）只做需求 Worktree 的本地非 fast-forward merge，不 rebase、不 cherry-pick、不强制覆盖、不切换分支；集成本身不 git push、不创建 PR、不合并主干（见 [验证与集成](verify.md)）。需求分支若是主干，集成预检同样以 `trunk-advance-forbidden` 拒绝。
+- `dsh-superagent-workbench` 的 `main` 是保护分支：任何改动（含文档排版）都必须新开 `feat/*` 或 `fix/*` 分支并走 PR；严禁直接 push 到 `main`（工作区 `AGENTS.md` 的约定）。

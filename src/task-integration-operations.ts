@@ -1,5 +1,5 @@
 /**
- * Host-bound Task integration for the bound main Session.
+ * Host-bound Task integration for the bound Domain Lead.
  *
  * Only a Task whose execution state is `review` and whose latest Worker Report
  * is `done` with verification evidence enters integration. The Task Packet
@@ -44,6 +44,7 @@ import {
   mergeTaskBranch,
   preflightTaskRepoMerge,
   requirementChangeSinceBaseline,
+  taskBranchMergeState,
   verifyReportCommits,
 } from './task-integration.js'
 import type {
@@ -265,6 +266,27 @@ export function isVerificationBlockedTask(task: TaskView): boolean {
     && isVerificationReference(latest.reference)
 }
 
+/**
+ * Whether a passing post-integration verification re-run must also append the
+ * `integration:<taskId>` done entry that a one-shot integration writes.
+ *
+ * `isIntegrated()` and the overall review gate keep accepting only that entry.
+ * A Task blocked by the verification gate has none, so the passing re-run
+ * records it after the earlier merge. A Task that already carries it (for
+ * example a closeout verification re-run of an already integrated Task) must
+ * never accumulate a duplicate.
+ */
+function needsIntegrationEvidence(
+  task: TaskView,
+  outcome: VerificationGateResult['outcome'],
+): boolean {
+  if (outcome === 'failed' || outcome === 'not-configured') return false
+  if (task.execution !== 'blocked') return false
+  return !task.executionEntries.some(entry => (
+    entry.status === 'done' && entry.reference === `integration:${task.id}`
+  ))
+}
+
 export function isWorkerReportEntry(entry: ExecutionEntry): boolean {
   if (typeof entry.reference === 'string' && entry.reference.startsWith('worker-session:')) return true
   const worker = typeof entry.worker === 'string' ? entry.worker.trim() : ''
@@ -318,7 +340,7 @@ function repoArtifact(result: TaskIntegrationRepoResult): string {
  * Create Task integration operations bound to the real Host and plugin config.
  * @param ctx - real Host context providing the official session query service.
  * @param deps - shared Workspace, Task, Task worktree operations and Git runner.
- * @returns serialized Task integration operations for the bound main Session.
+ * @returns serialized Task integration operations for the bound Domain Lead.
  */
 export function createTaskIntegrationOperations(
   ctx: Context,
@@ -532,6 +554,7 @@ export function createTaskIntegrationOperations(
       ...(signal === undefined ? {} : { signal }),
     })
     let updatedTask = appended.task
+    let recordExecution = appended.execution
     let cleanup: TaskIntegrationCleanupResult | undefined
     if (failed) {
       if (task.execution === 'done') {
@@ -553,6 +576,30 @@ export function createTaskIntegrationOperations(
         ...(signal === undefined ? {} : { signal }),
       })
       updatedTask = changed.task
+      if (needsIntegrationEvidence(task, gate.outcome)) {
+        // The first integration merged but its verification failed, so the
+        // one-shot done `integration:<taskId>` entry was never written. The
+        // passing re-run records that missing evidence now, after the
+        // verification entry, without touching any existing entry.
+        const evidence = await tasks.appendReport({
+          agent,
+          feature,
+          task: task.id,
+          status: 'done',
+          worker: 'none',
+          summary: `Integration for Task ${task.id} completed before this entry (the merge happened earlier); `
+            + (gate.outcome === 'skipped'
+              ? 'this entry records that the post-integration verification re-run was skipped per the ticket directive.'
+              : 'this entry records that the post-integration verification re-run passed.'),
+          reference: `integration:${task.id}`,
+          continuation: gate.outcome === 'skipped'
+            ? 'The earlier merge and the skipped verification re-run are both recorded; the Task is done.'
+            : 'The earlier merge and the passing verification re-run are both recorded; the Task is done.',
+          ...(signal === undefined ? {} : { signal }),
+        })
+        updatedTask = evidence.task
+        if (evidence.execution !== undefined) recordExecution = evidence.execution
+      }
       const stem = ticketStem(task.file, feature)
       const taskRoot = taskRootPath(root, feature, stem)
       const branchName = taskBranchName(feature, stem)
@@ -586,7 +633,7 @@ export function createTaskIntegrationOperations(
       repos: gate.repos,
       verification: gate.verification,
       unresolved: gate.unresolved,
-      ...(appended.execution === undefined ? {} : { recordExecution: appended.execution }),
+      ...(recordExecution === undefined ? {} : { recordExecution }),
       message: failed
         ? `Post-integration verification failed for Task ${task.id}: ${gate.message}. `
           + 'The Task is blocked; merged commits and the requirement worktree are preserved and nothing was rolled back.'
@@ -921,7 +968,34 @@ export function createTaskIntegrationOperations(
           problems.push(`repository ${JSON.stringify(resource.repo)} task branch is ${state.branch}, not ${resource.branch}`)
         }
         if (resource.baseline !== state.baseline) {
-          problems.push(`repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}`)
+          // A retry after this Task's own merge sees merge-base(requirement
+          // HEAD, task branch) moved to the task commit. The recorded baseline
+          // guard is about the pre-merge state, so a branch that is already an
+          // ancestor of the requirement HEAD is recognised as merged (that is
+          // the idempotent retry boundary after an interrupted queue request)
+          // instead of being reported as a baseline mismatch. A branch that
+          // was never merged keeps the original refusal below.
+          let alreadyMerged = false
+          if (resource.branch !== undefined && resource.branch === state.branch) {
+            try {
+              const merged = await taskBranchMergeState(
+                git,
+                resource.requirementWorktree,
+                resource.branch,
+                input.signal,
+              )
+              alreadyMerged = merged.state === 'merged' && merged.taskHead === state.baseline
+            } catch (error) {
+              problems.push(
+                `repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}; `
+                  + `cannot check whether the task branch is already merged: ${errorText(error)}`,
+              )
+              continue
+            }
+          }
+          if (!alreadyMerged) {
+            problems.push(`repository ${JSON.stringify(resource.repo)} baseline is ${state.baseline}, not ${resource.baseline}`)
+          }
         }
       }
     }
@@ -1243,8 +1317,8 @@ export function createTaskIntegrationOperations(
 
   /**
    * The Host background consumer has no model Session. It resolves its
-   * Workspace through a dedicated internal scope (never a main or orchestrator
-   * Session) so the existing bound-main operations can run without a live
+   * Workspace through a dedicated internal scope (never a planning or orchestrator
+   * Session) so the existing bound operations can run without a live
    * Agent: the request itself records the canonical Workspace root.
    */
   function queuePrincipal(root: string): Agent {

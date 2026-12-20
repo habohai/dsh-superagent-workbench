@@ -7,14 +7,29 @@
  */
 
 import type { ReactNode } from 'react'
-import { WORKSPACE_COMMAND_NAME, runWorkspaceRequest, runWorkspaceRunCommand } from './api.js'
-import type { WorkspaceRequest, WorkspaceRunStopRequest } from './api.js'
-import { WorkspaceCommandRow } from './command-view.js'
+import {
+  PORTFOLIO_AUTHORITY_COMMAND_NAME,
+  WORKSPACE_COMMAND_NAME,
+  WorkspaceClientError,
+  runPortfolioAuthorityCommand,
+  runWorkspaceRequest,
+  runWorkspaceRunCommand,
+} from './api.js'
+import type { PortfolioAuthorityRequest, WorkspaceRequest, WorkspaceRunStopRequest } from './api.js'
+import { AuthorityCommandRow, WorkspaceCommandRow } from './command-view.js'
 import { LOCALE_NAMESPACE, fallbackTranslator, messages } from './messages.js'
 import { createWorkspaceOverviewStore } from './overview.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import { WorkspacePanel } from './panel.js'
-import { createBrowserWorkspaceReadTransport } from './remote-read.js'
+import {
+  createEnvironmentRepositoriesRow,
+  ENVIRONMENT_REPOSITORIES_ORDER,
+  ENVIRONMENT_REPOSITORIES_ROW_ID,
+} from './environment-rows.js'
+import { createRunActivityRegistration } from './run-activity.js'
+import { RUN_ACTIVITY_ID, RUN_ACTIVITY_ORDER } from '../run-activity-contract.js'
+import { createBrowserWorkspaceReadTransport, readWorkspacePanel } from './remote-read.js'
+import type { WorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, ClientWorkspaceNavigation, Translator } from './types.js'
 
 export { LOCALE_NAMESPACE, messages } from './messages.js'
@@ -174,16 +189,130 @@ function registerAutoOpen(
  * @returns disposer that removes the slot entry.
  */
 function registerCommandView(ctx: ClientContext): () => void {
+  const disposers: Array<() => void> = []
   try {
-    return ctx.slots.inject('conversation.chat.commandview', () =>
-      ctx.slots.register({
+    disposers.push(ctx.slots.inject('conversation.chat.commandview', () => {
+      const disposeWorkspace = ctx.slots.register({
         name: 'conversation.chat.commandview',
         key: WORKSPACE_COMMAND_NAME,
         locale: LOCALE_NAMESPACE,
-      }, WorkspaceCommandRow))
+      }, WorkspaceCommandRow)
+      const disposeAuthority = ctx.slots.register({
+        name: 'conversation.chat.commandview',
+        key: PORTFOLIO_AUTHORITY_COMMAND_NAME,
+        locale: LOCALE_NAMESPACE,
+      }, AuthorityCommandRow)
+      return () => {
+        disposeAuthority()
+        disposeWorkspace()
+      }
+    }))
   } catch (error) {
     console.warn('[dsh-superagent-workbench] 命令行视图槽位注册失败：', error)
-    return () => {}
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) dispose()
+  }
+}
+
+/**
+ * Register the Session panel Environment rows: the three grouped repository
+ * rows (dev / contract / reference) read from the Workspace repository table
+ * through the read-only route. The forge rows keep their own slots and are
+ * neither replaced nor hidden.
+ * @param ctx - client plugin context.
+ * @param transport - same-origin read transport, when the page origin supports it.
+ * @returns disposer that removes the Environment row entry.
+ */
+function registerEnvironmentRows(
+  ctx: ClientContext,
+  transport: WorkspaceReadTransport | undefined,
+): () => void {
+  const disposers: Array<() => void> = []
+  try {
+    disposers.push(ctx.slots.inject('conversation.session.panel.environment.row', () =>
+      ctx.slots.register({
+        name: 'conversation.session.panel.environment.row',
+        id: ENVIRONMENT_REPOSITORIES_ROW_ID,
+        order: ENVIRONMENT_REPOSITORIES_ORDER,
+        locale: LOCALE_NAMESPACE,
+      }, createEnvironmentRepositoriesRow(transport))))
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] 环境仓库行槽位注册失败：', error)
+  }
+  return () => {
+    for (const dispose of disposers.reverse()) dispose()
+  }
+}
+
+/**
+ * Register the Session panel's run activity section and its expanded ticket
+ * body. The `sessionPanelActivities` service is an optional Client capability
+ * provided by the built-in Session panel plugin: wait for it through
+ * `ctx.inject` when the Cordis client exposes that hook, and skip silently
+ * when the host has no Session panel at all.
+ * @param ctx - client plugin context.
+ * @param transport - same-origin read transport for the `activity` action.
+ * @param stopRun - `superagent-run` command bridge reused for the stop action.
+ * @param t - locale-bound translator for this plugin's namespace.
+ * @returns disposer that removes the activity registration and the slot entry.
+ */
+function registerRunActivitySection(
+  ctx: ClientContext,
+  transport: WorkspaceReadTransport | undefined,
+  stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>,
+  t: Translator,
+): () => void {
+  const registration = createRunActivityRegistration({ transport, stopRun, t })
+  const disposers: Array<() => void> = []
+  let mounted = false
+  let disposed = false
+  const mount = (scope: ClientContext): void => {
+    if (disposed || mounted) return
+    const service = scope.sessionPanelActivities
+    if (service === undefined) return
+    mounted = true
+    try {
+      disposers.push(service.register({
+        id: RUN_ACTIVITY_ID,
+        title: () => t('activity.title'),
+        order: RUN_ACTIVITY_ORDER,
+        observe: sessionId => registration.observe(String(sessionId)),
+      }))
+    } catch (error) {
+      console.warn('[dsh-superagent-workbench] 活动分栏注册失败：', error)
+    }
+    try {
+      disposers.push(scope.slots.inject('conversation.session.panel.activity.item.content', () =>
+        scope.slots.register({
+          name: 'conversation.session.panel.activity.item.content',
+          key: RUN_ACTIVITY_ID,
+          locale: LOCALE_NAMESPACE,
+        }, registration.Content)))
+    } catch (error) {
+      console.warn('[dsh-superagent-workbench] 活动分栏展开内容槽位注册失败：', error)
+    }
+  }
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['sessionPanelActivities'], (scope) => { mount(scope) })
+    } else if (ctx.sessionPanelActivities !== undefined) {
+      mount(ctx)
+    }
+  } catch (error) {
+    console.warn('[dsh-superagent-workbench] 活动分栏服务不可用：', error)
+  }
+  return () => {
+    if (disposed) return
+    disposed = true
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The plugin is going away; a failing disposer must not mask the rest.
+      }
+    }
+    registration.dispose()
   }
 }
 
@@ -205,7 +334,22 @@ export function apply(ctx: ClientContext): void {
     runWorkspaceRequest(commands, sessionId, request, readTransport)
   const stopRun = (sessionId: string | undefined, request: WorkspaceRunStopRequest) =>
     runWorkspaceRunCommand(commands, sessionId, request)
+  const authorityRun = (sessionId: string | undefined, request: PortfolioAuthorityRequest) =>
+    runPortfolioAuthorityCommand(commands, sessionId, request)
   const overview = createWorkspaceOverviewStore(run)
+  // The repository list stays on the read-only route only (there is no
+  // superagent-workspace command for it): the panel's repository management
+  // reads through this closure, and never falls back to a command.
+  const readRepositories = readTransport === undefined
+    ? undefined
+    : async (sessionId: string): Promise<unknown> => {
+      const outcome = await readWorkspacePanel(readTransport, sessionId, { action: 'repositories' })
+      if (outcome.kind === 'value') return outcome.value
+      if (outcome.kind === 'error') {
+        throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+      }
+      return undefined
+    }
   // Workspace navigation is an optional Client capability: resolve it without
   // an inject requirement (ctx.get) and re-check per render, so the need-you
   // rows show a hint instead of a dead action button when it is unavailable.
@@ -225,6 +369,8 @@ export function apply(ctx: ClientContext): void {
         t={props.t}
         run={run}
         stopRun={stopRun}
+        authorityRun={authorityRun}
+        readRepositories={readRepositories}
         overview={overview}
         openSession={openSession}
       />
@@ -234,7 +380,11 @@ export function apply(ctx: ClientContext): void {
     const disposePanel = registerPanel(ctx, PanelBody, t)
     const disposeAutoOpen = registerAutoOpen(ctx, overview)
     const disposeCommandView = registerCommandView(ctx)
+    const disposeEnvironmentRows = registerEnvironmentRows(ctx, readTransport)
+    const disposeRunActivity = registerRunActivitySection(ctx, readTransport, stopRun, t)
     return () => {
+      disposeRunActivity()
+      disposeEnvironmentRows()
       disposeCommandView()
       disposeAutoOpen()
       disposePanel()

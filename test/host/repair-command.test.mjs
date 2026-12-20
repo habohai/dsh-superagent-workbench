@@ -1,0 +1,343 @@
+/**
+ * Real Host acceptance for planning-repair-channel/03: the human-only
+ * `/workspace-repair` capability prints the three-block repair report, is
+ * strictly read-only, and still prints all three blocks when the ledger and
+ * the pending list are empty.
+ *
+ * The test boots the real DSH Host, the real Workspace binding and the real
+ * computed `need_you` scan. The repair-request ledger is the plugin's own
+ * `repair-requests.json`; there is no fake Host and no fake Task scan.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import {
+  callPanel,
+  callTool,
+  createWorkbenchWorkspace,
+  snapshotDirectory,
+} from './helpers/workspace-fixture.mjs'
+
+const WORKSPACE_TOOL = 'superagent_workspace'
+const REPAIR_TOOL = 'superagent_repair'
+
+let host
+let ctx
+let controllerSessionId
+const handles = []
+
+async function newAgent(sessionId, cwd) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+/**
+ * Create the real Portfolio Controller Session through the panel entry, so the
+ * controller scope and its whitelist guard are the production ones.
+ */
+async function ensureController() {
+  if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
+  const anchorBase = await freshDir('repair-controller-anchor')
+  const anchor = await newAgent('repair-controller-anchor-main', anchorBase)
+  const first = await callPanel(ctx, anchor, { action: 'controller-session' })
+  assert.equal(first.ok, true, first.text)
+  controllerSessionId = first.value.sessionId
+  await waitIdle(ctx.agents.get(controllerSessionId))
+  return ctx.agents.get(controllerSessionId)
+}
+
+async function createBoundWorkspace(label) {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  await createWorkbenchWorkspace(workspace, { title: `${label} workbench` })
+  const agent = await newAgent(`${label}-main`, base)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { base, workspace: await realpath(workspace), agent }
+}
+
+/** Write one ticket whose recorded execution state is already a person state. */
+async function writeTicket(workspace, feature, number, title, execution) {
+  const directory = join(workspace, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, `${number}-ticket.md`), `# ${number}: ${title}
+
+**What to build:** ${title}.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+
+- [ ] Preserve this checklist item
+`, 'utf8')
+}
+
+/** Write the plugin's own repair-request ledger file. */
+async function writeRepairLedger(requests) {
+  const file = join(host.home, 'data', 'dsh-superagent-workbench', 'repair-requests.json')
+  await mkdir(join(host.home, 'data', 'dsh-superagent-workbench'), { recursive: true })
+  await writeFile(file, `${JSON.stringify({ version: 1, requests }, null, 2)}\n`, 'utf8')
+  return file
+}
+
+function repairRequest(overrides) {
+  return {
+    workspace: '',
+    feature: 'demo',
+    task: 'demo/01',
+    kind: 'ticket',
+    risk: 'routine',
+    status: 'open',
+    phenomenon: 'The acceptance contradicts the spec.',
+    evidence: '.scratch/demo/issues/01.md line 12',
+    suggestion: 'Reconcile the acceptance with the spec.',
+    createdAt: '2026-12-18T08:00:00.000Z',
+    requestedBy: 'controller-session',
+    ...overrides,
+  }
+}
+
+before(async () => {
+  host = await openRealHost()
+  ctx = host.ctx
+  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+})
+
+after(async () => {
+  for (const handle of handles.reverse()) {
+    try {
+      await handle.dispose()
+    } catch {
+      // Best-effort teardown of the test Sessions.
+    }
+  }
+  await host?.close()
+})
+
+test('the plugin registers the human-only repair command and its read/settle tool', async () => {
+  const skills = await ctx.skills.list()
+  const skill = skills.find(entry => entry.name === 'workspace-repair')
+  assert.ok(skill, 'the plugin registers the workspace-repair skill')
+  assert.equal(skill.invocation.modelInvocable, false, 'the model cannot invoke /workspace-repair')
+  assert.equal(skill.invocation.userInvocable, true, 'the human can invoke /workspace-repair')
+  assert.equal(skill.provider, 'dsh-superagent-workbench')
+  const detail = await ctx.skills.get('workspace-repair')
+  assert.ok(detail, 'the packaged skill body is registered')
+  assert.equal(detail.content.startsWith('---'), false, 'the registered body strips the frontmatter')
+  assert.ok(detail.content.startsWith('# Workspace repair'), 'the body keeps its heading')
+  assert.match(detail.content, /superagent_repair/, 'the command tells the model to call the shared repair tool')
+  assert.match(detail.content, /read-only/i)
+  assert.match(detail.content, /Do not create or edit a ticket/i)
+
+  const tool = ctx.tools.getAll().find(entry => entry.name === REPAIR_TOOL)
+  assert.ok(tool, 'the plugin registers the superagent_repair tool')
+  assert.deepEqual(
+    Object.keys(tool.parameters.properties ?? {}),
+    ['action', 'requestId', 'status', 'resolution', 'reference'],
+    'the repair tool exposes the read and settle parameters',
+  )
+  assert.deepEqual(tool.parameters.properties.action.enum, ['read', 'settle'])
+  assert.deepEqual(tool.parameters.properties.status.enum, ['accepted', 'rejected', 'stale'])
+})
+
+test('the report contains the open request, the pending list and the settled examples', async () => {
+  const { workspace, agent } = await createBoundWorkspace('repair-report')
+  await writeTicket(workspace, 'demo', '01', 'Build the widget', 'blocked')
+  await writeTicket(workspace, 'demo', '02', 'Choose the storage', 'needs-decision')
+  const other = await createBoundWorkspace('repair-other')
+  const ledgerFile = await writeRepairLedger({
+    'open-routine': repairRequest({ id: 'open-routine', workspace, task: 'demo/01' }),
+    'accepted-example': repairRequest({
+      id: 'accepted-example',
+      workspace,
+      task: 'demo/02',
+      kind: 'docs',
+      risk: 'major',
+      status: 'accepted',
+      settledAt: '2026-12-18T12:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'Updated the Workspace design document.',
+    }),
+    'rejected-example': repairRequest({
+      id: 'rejected-example',
+      workspace,
+      task: 'demo/03',
+      kind: 'config',
+      status: 'rejected',
+      settledAt: '2026-12-18T11:00:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'The verification command is intentional.',
+    }),
+    'stale-example': repairRequest({
+      id: 'stale-example',
+      workspace,
+      task: 'demo/06',
+      kind: 'branch',
+      status: 'stale',
+      settledAt: '2026-12-18T09:30:00.000Z',
+      settledBy: 'planning-session',
+      resolution: 'The branch was already merged.',
+    }),
+    'other-workspace': repairRequest({ id: 'other-workspace', workspace: other.workspace, task: 'other/01' }),
+  })
+  const ledgerBefore = await readFile(ledgerFile, 'utf8')
+  const workspaceBefore = await snapshotDirectory(workspace)
+
+  const first = await callTool(ctx, agent, REPAIR_TOOL, {})
+  assert.equal(first.isError, false, first.text)
+  const text = first.text
+  assert.match(text, /Workspace repair report: /u)
+  assert.match(text, /## Open repair requests \(1\)/u)
+  assert.match(text, /demo\/01 \| ticket \| routine \| opened 2026-12-18T08:00:00\.000Z/u)
+  assert.match(text, /phenomenon: The acceptance contradicts the spec\./u)
+  assert.match(text, /## Pending list \(2\)/u)
+  assert.match(text, /1 blocked, 1 needs-decision\./u)
+  assert.match(text, /- demo\/01 \(demo\) \| blocked \| waits for blocked/u)
+  assert.match(text, /- demo\/02 \(demo\) \| needs-decision \| waits for answer/u)
+  assert.match(text, /## Recently settled/u)
+  assert.match(text, /accepted: .*demo\/02 \| docs \| major \| settled 2026-12-18T12:00:00\.000Z \| Updated the Workspace design document\./u)
+  assert.match(text, /rejected: .*demo\/03 \| config \| routine \| settled 2026-12-18T11:00:00\.000Z \| The verification command is intentional\./u)
+  assert.match(text, /stale: .*demo\/06 \| branch \| routine \| settled 2026-12-18T09:30:00\.000Z \| The branch was already merged\./u)
+  assert.equal(text.includes('other/01'), false, 'the other Workspace request is not shown')
+
+  // Read-only: the ledger, every ticket and every file stay byte-identical,
+  // and no run state file appears.
+  const second = await callTool(ctx, agent, REPAIR_TOOL, {})
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.text, text, 'repeating the command prints the same report')
+  assert.equal(await readFile(ledgerFile, 'utf8'), ledgerBefore, 'the repair-request ledger is untouched')
+  assert.deepEqual(await snapshotDirectory(workspace), workspaceBefore, 'no ticket, doc or .scratch file changed')
+  await assert.rejects(readFile(join(host.home, 'data', 'dsh-superagent-workbench', 'runs.json'), 'utf8'))
+})
+
+test('an empty ledger and an empty pending list still print all three blocks', async () => {
+  const ledgerFile = await writeRepairLedger({})
+  const { workspace, agent } = await createBoundWorkspace('repair-empty')
+  const workspaceBefore = await snapshotDirectory(workspace)
+
+  const empty = await callTool(ctx, agent, REPAIR_TOOL, {})
+  assert.equal(empty.isError, false, empty.text)
+  assert.match(empty.text, /## Open repair requests \(0\)/u)
+  assert.match(empty.text, /No open repair request\./u)
+  assert.match(empty.text, /## Pending list \(0\)/u)
+  assert.match(empty.text, /No blocked or needs-decision ticket and no need_you row waits for a person\./u)
+  assert.match(empty.text, /## Recently settled/u)
+  assert.match(empty.text, /accepted: none recorded/u)
+  assert.match(empty.text, /rejected: none recorded/u)
+  assert.match(empty.text, /stale: none recorded/u)
+  assert.equal(empty.text.includes('undefined'), false)
+
+  assert.equal(await readFile(ledgerFile, 'utf8'), `${JSON.stringify({ version: 1, requests: {} }, null, 2)}\n`, 'the empty ledger is untouched')
+  assert.deepEqual(await snapshotDirectory(workspace), workspaceBefore, 'the empty Workspace stays untouched')
+})
+
+test('the bound Domain Lead settles a request and reads it back; the controller settle is refused', async () => {
+  const { workspace, agent } = await createBoundWorkspace('repair-settle')
+  const other = await createBoundWorkspace('repair-settle-other')
+  const ledgerFile = await writeRepairLedger({
+    'open-settle': repairRequest({ id: 'open-settle', workspace, task: 'demo/01' }),
+    'open-other': repairRequest({ id: 'open-other', workspace: other.workspace, task: 'other/01' }),
+  })
+
+  // The bound Domain Lead settles an open request, writing settledAt and
+  // settledBy from its own identity plus the resolution and evidence reference.
+  const settled = await callTool(ctx, agent, REPAIR_TOOL, {
+    action: 'settle',
+    requestId: 'open-settle',
+    status: 'accepted',
+    resolution: 'Applied the acceptance fix.',
+    reference: 'commit abc123',
+  })
+  assert.equal(settled.isError, false, settled.text)
+  assert.match(settled.text, /Settled repair request open-settle as accepted/u)
+
+  const ledger = JSON.parse(await readFile(ledgerFile, 'utf8'))
+  assert.equal(ledger.requests['open-settle'].status, 'accepted')
+  assert.equal(ledger.requests['open-settle'].settledBy, 'repair-settle-main', 'settledBy is the calling Session')
+  assert.match(ledger.requests['open-settle'].settledAt, /^\d{4}-\d{2}-\d{2}T/u)
+  assert.equal(ledger.requests['open-settle'].resolution, 'Applied the acceptance fix.')
+  assert.equal(ledger.requests['open-settle'].reference, 'commit abc123')
+  assert.equal(ledger.requests['open-other'].status, 'open', 'another Workspace request is untouched')
+
+  // The report reads the settled entry back: the request left the open block
+  // and appears in the settled block.
+  const report = await callTool(ctx, agent, REPAIR_TOOL, {})
+  assert.equal(report.isError, false, report.text)
+  assert.match(report.text, /## Open repair requests \(0\)/u)
+  assert.match(report.text, /accepted: .*demo\/01 \| ticket \| routine \| settled .*Applied the acceptance fix\./u)
+  assert.match(report.text, /rejected: none recorded/u)
+  assert.match(report.text, /stale: none recorded/u)
+
+  // Repeating the same terminal settle is explicitly refused, not idempotent.
+  const repeated = await callTool(ctx, agent, REPAIR_TOOL, {
+    action: 'settle',
+    requestId: 'open-settle',
+    status: 'accepted',
+    resolution: 'Try again.',
+  })
+  assert.equal(repeated.isError, true, repeated.text)
+  assert.match(repeated.text, /already accepted/u)
+  const ledgerAfterRepeat = await readFile(ledgerFile, 'utf8')
+  assert.equal(ledgerAfterRepeat, `${JSON.stringify(ledger, null, 2)}\n`, 'a refused repeat leaves the ledger unchanged')
+
+  // Unknown and other-Workspace requests are refused readably.
+  const unknown = await callTool(ctx, agent, REPAIR_TOOL, {
+    action: 'settle',
+    requestId: 'missing',
+    status: 'accepted',
+    resolution: 'No such request.',
+  })
+  assert.equal(unknown.isError, true, unknown.text)
+  assert.match(unknown.text, /No repair request "missing" is recorded/u)
+
+  const otherRequest = await callTool(ctx, agent, REPAIR_TOOL, {
+    action: 'settle',
+    requestId: 'open-other',
+    status: 'accepted',
+    resolution: 'Not this Workspace.',
+  })
+  assert.equal(otherRequest.isError, true, otherRequest.text)
+  assert.match(otherRequest.text, /belongs to Workspace .*not/u)
+  assert.equal(
+    JSON.parse(await readFile(ledgerFile, 'utf8')).requests['open-other'].status,
+    'open',
+    'the other Workspace request is still open',
+  )
+
+  // The Portfolio Controller's settle call is refused by its whitelist guard
+  // and writes nothing.
+  const controller = await ensureController()
+  const refused = await callTool(ctx, controller, REPAIR_TOOL, {
+    action: 'settle',
+    requestId: 'open-other',
+    status: 'stale',
+    resolution: 'The controller cannot settle.',
+  })
+  assert.equal(refused.isError, true, refused.text)
+  assert.match(refused.text, /not in the Portfolio Controller whitelist/u)
+  assert.equal(await readFile(ledgerFile, 'utf8'), ledgerAfterRepeat, 'the controller write attempt leaves the ledger byte-identical')
+})

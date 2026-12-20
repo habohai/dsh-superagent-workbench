@@ -14,14 +14,14 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SkillRegistry } from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import {
+  WORKSPACE_DISPATCH_SKILL_NAME,
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
-  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_INIT_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
-  WORKSPACE_RUN_SKILL_NAME,
   WORKSPACE_TO_SPEC_SKILL_NAME,
   WORKSPACE_TO_TICKETS_SKILL_NAME,
 } from './skills.js'
+import { WORKSPACE_REPAIR_SKILL_NAME } from './repair-command.js'
 import { TASK_PACKET_REPORT_TOOL } from './task-packet-operations.js'
 import {
   ORCHESTRATOR_TOOL_ALLOWLIST,
@@ -38,12 +38,12 @@ import {
 /** Plugin skill ids that must never be available to Workers. */
 export const PLUGIN_SKILL_IDS = [
   WORKSPACE_INIT_SKILL_NAME,
-  WORKSPACE_RUN_SKILL_NAME,
+  WORKSPACE_DISPATCH_SKILL_NAME,
   WORKSPACE_GRILL_WITH_DOCS_SKILL_NAME,
   WORKSPACE_TO_SPEC_SKILL_NAME,
   WORKSPACE_TO_TICKETS_SKILL_NAME,
-  WORKSPACE_IMPLEMENT_SPEC_SKILL_NAME,
   WORKSPACE_REPORT_BUG_SKILL_NAME,
+  WORKSPACE_REPAIR_SKILL_NAME,
 ] as const
 
 /**
@@ -240,7 +240,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     let policy = reviewer ?? pendingRoots.get(agentId)
     if (controller) {
       // The one Portfolio Controller is a normal Session, never a Worker or a
-      // Workspace main Session. Its whitelist is its scheduling/read tool plus
+      // Workspace Domain Lead. Its whitelist is its cross-Workspace scheduling/read tool plus
       // read-only tools; it has no definition authority, so every ticket,
       // acceptance, Context and permission tool is hidden and guarded.
       policy = {
@@ -250,7 +250,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
       policies.set(agentId, policy)
     } else if (orchestrator) {
       // The run orchestrator is a role, never a Worker: its whitelist is the
-      // scheduling/review tools plus read-only tools, with no skill and no
+      // dispatch/integration/review tools plus read-only tools, with no skill and no
       // definition authority. Membership is by exact Session id, so Workers
       // and auxiliary reviewers keep their stricter policy.
       policy = {
@@ -311,7 +311,7 @@ export function createWorkerPolicyRegistry(ctx: Context): WorkerPolicyRegistry {
     if (agent.session.header.origin !== 'subagent') return undefined
     if (exec.name === TASK_PACKET_REPORT_TOOL) return undefined
     if (orchestratorScopes.has(String(agent.id))) {
-      // Role-aware whitelist: the orchestrator may use the scheduling and
+      // Role-aware whitelist: the orchestrator may use the dispatch, integration and
       // review tool families and read-only tools, but every definition-
       // authority tool or action is refused with an explicit error. Workers
       // never reach this branch, so they still cannot call any plugin tool.

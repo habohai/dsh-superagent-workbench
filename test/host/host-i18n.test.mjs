@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { openRealHost } from './helpers/host.mjs'
 
 const CJK = /[\u3400-\u9fff]/
@@ -32,7 +34,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
   const host = await openRealHost({ bundle: true, extraPatch: ZH_LOCALE_PATCH })
   try {
     const tools = superagentTools(host.ctx)
-    assert.equal(tools.length, 11)
+    assert.equal(tools.length, 16, 'the plugin registers fourteen existing tools plus superagent_git, superagent_repository and superagent_contract_tag')
     for (const tool of tools) {
       assert.match(tool.description, CJK, `${tool.name} description is Chinese`)
       const parameters = descriptions(tool.parameters)
@@ -43,11 +45,21 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     const workspace = tools.find(tool => tool.name === 'superagent_workspace')
     assert.equal(workspace.name, 'superagent_workspace')
     assert.deepEqual(workspace.parameters.properties.action.enum, [
-      'list', 'inspect', 'create', 'import', 'enter', 'release',
+      'list', 'inspect', 'create', 'import', 'enter', 'release', 'add-repositories',
     ], 'identifiers and enum values stay unchanged')
 
+    const repair = tools.find(tool => tool.name === 'superagent_repair')
+    assert.equal(repair.name, 'superagent_repair')
+    assert.equal(
+      Object.keys(repair.parameters.properties ?? {}).length,
+      5,
+      'the repair tool description entries match its action, settle parameters',
+    )
+    assert.deepEqual(repair.parameters.properties.action.enum, ['read', 'settle'])
+    assert.deepEqual(repair.parameters.properties.status.enum, ['accepted', 'rejected', 'stale'])
+
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
-    assert.equal(skills.length, 8)
+    assert.equal(skills.length, 7)
     for (const skill of skills) {
       assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
     }
@@ -55,6 +67,10 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     const command = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(command)
     assert.match(command.description, CJK)
+
+    const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
+    assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), '编排者 · demo')
+    assert.equal(labels.workerActivationLabel(host.ctx, 'demo/01'), 'Worker · demo/01')
   } finally {
     await host.close()
   }
@@ -68,6 +84,10 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.equal(descriptions(workspace.parameters).some(description => CJK.test(description)), false)
     const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
     assert.match(skill.description, /^Initialize a Superagent Workbench Workspace/)
+
+    const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
+    assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), 'Orchestrator · demo')
+    assert.equal(labels.workerActivationLabel(host.ctx, 'demo/01'), 'Worker · demo/01')
   } finally {
     await host.close()
   }

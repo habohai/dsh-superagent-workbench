@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile, rm } from 'node:fs/promises'
 import { test } from 'node:test'
 import { callTool } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
   RECOVER_TOOL,
   createBoundWorkspace,
@@ -34,7 +35,7 @@ async function waitUntil(predicate, label, timeoutMs = 8000) {
   }
 }
 
-async function followupUser(agent, text, skillName = 'workspace-run') {
+async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -42,12 +43,6 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  assert.ok(
-    agent.session.snapshotEvents().some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill for the user message`,
-  )
 }
 
 /**
@@ -70,23 +65,23 @@ async function writeOwnership(host, scenario, { owner, heartbeatAt, heartbeatCou
 test('recovery refuses a fresh lease of a live holder, then reclaims an expired heartbeat and settles', async () => {
   const scenario = await prepareNoReportRunningTask('owner-expiry')
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const now = new Date().toISOString()
     await writeOwnership(secondHost, scenario, {
-      owner: scenario.mainSessionId,
+      owner: scenario.planningSessionId,
       heartbeatAt: now,
       heartbeatCount: 3,
       lease: {
         id: 'lease-before-restart',
         kind: 'run',
-        holder: scenario.mainSessionId,
+        holder: scenario.planningSessionId,
         acquiredAt: now,
         heartbeatAt: now,
         heartbeatCount: 3,
       },
     })
-    assert.ok(secondHost.ctx.agents.get(scenario.mainSessionId), 'the recovered main Session is live')
+    assert.ok(secondHost.ctx.agents.get(scenario.planningSessionId), 'the recovered Domain Lead is live')
 
     const started = []
     const release = secondHost.ctx.on('subagent/start', info => { started.push(info) }, { global: true })
@@ -95,7 +90,7 @@ test('recovery refuses a fresh lease of a live holder, then reclaims an expired 
       const refused = await callTool(secondHost.ctx, resumed.agent, RECOVER_TOOL, { feature: scenario.feature })
       assert.equal(refused.isError, true, 'a fresh durable lease whose live holder still holds it is refused')
       assert.match(refused.text, /active|busy/i)
-      assert.match(refused.text, new RegExp(scenario.mainSessionId, 'u'),
+      assert.match(refused.text, new RegExp(scenario.planningSessionId, 'u'),
         'the refusal names the live lease holder')
       assert.match(refused.text, /heartbeat/iu)
       assert.match(refused.text, /live/iu)
@@ -107,13 +102,13 @@ test('recovery refuses a fresh lease of a live holder, then reclaims an expired 
       // ago: the lease is now stale and reclaimable with a stated reason.
       const stale = new Date(Date.now() - 60_000).toISOString()
       await writeOwnership(secondHost, scenario, {
-        owner: scenario.mainSessionId,
+        owner: scenario.planningSessionId,
         heartbeatAt: stale,
         heartbeatCount: 3,
         lease: {
           id: 'lease-before-restart',
           kind: 'run',
-          holder: scenario.mainSessionId,
+          holder: scenario.planningSessionId,
           acquiredAt: stale,
           heartbeatAt: stale,
           heartbeatCount: 3,
@@ -143,10 +138,10 @@ test('recovery refuses a fresh lease of a live holder, then reclaims an expired 
     const runState = await readRunState(secondHost, scenario.workspace, scenario.feature)
     assert.equal(runState?.status, 'stopped')
     assert.equal(runState?.stopReason, 'host-restart-recovery')
-    assert.equal(runState?.owner, scenario.mainSessionId)
+    assert.equal(runState?.owner, scenario.planningSessionId)
     const durable = await new secondHost.pluginModule.WorkspaceRunStore().read()
     assert.equal(durable.leases[scenario.workspace], undefined, 'the recovery releases its lease')
-    assert.equal(secondHost.ctx.agents.get(scenario.mainSessionId)?.id, scenario.mainSessionId)
+    assert.equal(secondHost.ctx.agents.get(scenario.planningSessionId)?.id, scenario.planningSessionId)
   } finally {
     await resumed.dispose()
     await secondHost.close()
@@ -159,7 +154,7 @@ test('restart recovery settles an orchestrator-owned run from Worker logs withou
     { taskId: 'demo/01', report: workerReport() },
   ])
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const orchestrator = 'orchestrator-before-restart'
     const now = new Date().toISOString()
@@ -242,20 +237,20 @@ test('a live gated run writes owner and advancing heartbeats and stops them when
     const bound = await createBoundWorkspace(host, 'owner-heartbeat', ['repo-a'], provider)
     const feature = 'demo'
     await writeTicket(bound.workspace, feature, '01-build-widget.md', ticketBody('01', 'Build widget'))
-    await followupUser(bound.agent, '/workspace-run')
-    const issued = await callTool(host.ctx, bound.agent, RUN_TOOL, { action: 'issue', feature })
-    assert.equal(issued.isError, false, issued.text)
+    await followupUser(bound.agent, 'run this feature')
+    const issued = await provisionTestOrchestrator(bound.agent, feature)
 
-    const { WorkspaceRunStore, workspaceRunStateKey } = host.pluginModule
+    const { WorkspaceRunStore, workspaceRunStateKey, workspaceRunLeaseKey } = host.pluginModule
     const store = new WorkspaceRunStore()
     const key = workspaceRunStateKey(bound.workspace, feature)
     const readRecord = async () => (await store.read()).runs[key]
-    const readLease = async () => (await store.read()).leases[bound.workspace]
+    const leaseKey = workspaceRunLeaseKey(bound.workspace, feature)
+    const readLease = async () => (await store.read()).leases[leaseKey]
 
     const runPromise = callTool(host.ctx, bound.agent, RUN_TOOL, {
       action: 'start',
       feature,
-      grantId: issued.result.value.grantId,
+      grantId: issued.grantId,
       plan: [plan(feature, '01')],
     })
     await waitUntil(() => workerStarted, 'the gated Worker to start')
@@ -264,10 +259,11 @@ test('a live gated run writes owner and advancing heartbeats and stops them when
     // intervening heartbeat cannot make the two counts disagree.
     const snapshot = await store.read()
     const running = snapshot.runs[key]
-    const lease = snapshot.leases[bound.workspace]
+    const lease = snapshot.leases[leaseKey]
+    console.error('STATE ' + JSON.stringify({ status: running?.status, owner: running?.owner, agent: String(bound.agent.id), leaseHolder: lease?.holder, leaseKind: lease?.kind, hb: running?.heartbeatAt, hbCount: running?.heartbeatCount, leaseHbc: lease?.heartbeatCount }))
     assert.equal(running?.status, 'running')
     assert.equal(running?.owner, String(bound.agent.id),
-      'a main-Session-started run records its owner Session')
+      'a Domain Lead-started run records its owner Session')
     assert.ok(Number.isFinite(Date.parse(running?.heartbeatAt ?? '')), 'the run record carries a heartbeat timestamp')
     const firstCount = running?.heartbeatCount ?? 0
     assert.equal(lease?.kind, 'run')
@@ -308,7 +304,7 @@ test('a live gated run writes owner and advancing heartbeats and stops them when
 test('a stale lease is reclaimed on start, but a running Task referencing its Worker still blocks new work', async () => {
   const scenario = await prepareNoReportRunningTask('owner-running-block')
   const secondHost = await openPluginHost({ home: scenario.home })
-  const resumed = await resumeMain(secondHost, scenario.mainSessionId, scenario.provider)
+  const resumed = await resumeMain(secondHost, scenario.planningSessionId, scenario.provider)
   try {
     const orchestrator = 'orchestrator-before-restart'
     const now = new Date().toISOString()
@@ -333,16 +329,12 @@ test('a stale lease is reclaimed on start, but a running Task referencing its Wo
     const release = secondHost.ctx.on('subagent/start', info => { started.push(info) }, { global: true })
     let result
     try {
-      await followupUser(resumed.agent, '/workspace-run')
-      const issued = await callTool(secondHost.ctx, resumed.agent, RUN_TOOL, {
-        action: 'issue',
-        feature: scenario.feature,
-      })
-      assert.equal(issued.isError, false, issued.text)
+      await followupUser(resumed.agent, 'run this feature')
+      const issued = await provisionTestOrchestrator(resumed.agent, scenario.feature)
       result = await callTool(secondHost.ctx, resumed.agent, RUN_TOOL, {
         action: 'start',
         feature: scenario.feature,
-        grantId: issued.result.value.grantId,
+        grantId: issued.grantId,
         plan: [],
       })
     } finally {
@@ -355,7 +347,7 @@ test('a stale lease is reclaimed on start, but a running Task referencing its Wo
     assert.match(result.result.value.stopMessage, new RegExp(scenario.workerId, 'u'),
       'the stop names the Worker the running Task still references')
     assert.ok(
-      result.result.value.warnings.some(line => /Reclaimed a stale Workspace run lease/iu.test(line)),
+      result.result.value.warnings.some(line => /Reclaimed a stale .*lease/iu.test(line)),
       'the start reports that it reclaimed the stale lease before it stopped',
     )
     assert.equal(started.length, 0, 'the blocked start dispatches no Worker')
@@ -367,7 +359,7 @@ test('a stale lease is reclaimed on start, but a running Task referencing its Wo
     assert.equal(runState?.owner, String(resumed.agent.id),
       'the blocked start records the Session that attempted it as owner')
     const durable = await new secondHost.pluginModule.WorkspaceRunStore().read()
-    assert.equal(durable.leases[scenario.workspace], undefined, 'the stopped run released its lease')
+    assert.equal(durable.leases[secondHost.pluginModule.workspaceRunLeaseKey(scenario.workspace, scenario.feature)], undefined, 'the stopped run released its lease')
   } finally {
     await resumed.dispose()
     await secondHost.close()

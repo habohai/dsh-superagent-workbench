@@ -1,7 +1,7 @@
 /**
  * Batch authorization records for the Portfolio Controller.
  *
- * One human `/workspace-batch` command authorizes a batch of
+ * One human `/workspace-dispatch` command authorizes a batch of
  * `(workspace, feature)` pairs. The Host records the batch in plugin data
  * (`batches.json`); every item carries its own state, submission time and
  * 24 hour deadline. Only unstarted (`pending`) items expire or can be revoked:
@@ -66,6 +66,10 @@ export interface BatchItemRecord {
   finishedAt?: string
   /** When the controller observed this item's overall review verdict pass. */
   reviewPassedAt?: string
+  /** State the Host parsed from the Run Orchestrator's final answer. */
+  reportState?: 'completed' | 'need-human' | 'failed'
+  /** When the Host parsed that report. */
+  reportedAt?: string
   /** Short outcome line once the item is terminal. */
   result?: string
   /** Run stop reason when the run ended `stopped`. */
@@ -83,7 +87,7 @@ export interface BatchRecord {
   updatedAt: string
   /** The Portfolio Controller Session that issued the per-item grants. */
   authorizedBy: string
-  /** Human `/workspace-batch` invocation sequence consumed by this batch. */
+  /** Human `/workspace-dispatch` invocation sequence consumed by this batch. */
   invocationSeq: number
   /** Whether the items were resolved from the human's "all ready" command. */
   allReady: boolean
@@ -94,7 +98,7 @@ export interface BatchRecord {
   items: BatchItemRecord[]
 }
 
-/** Per-controller consumed `/workspace-batch` invocation sequence. */
+/** Per-controller consumed `/workspace-dispatch` invocation sequence. */
 export interface BatchSessionState {
   consumedInvocationSeq: number
 }

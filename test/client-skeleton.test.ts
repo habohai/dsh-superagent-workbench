@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 const require = createRequire(import.meta.url)
 
 interface Registration {
-  spec: { name: string; key?: string; id?: string; locale?: string }
+  spec: { name: string; key?: string; id?: string; order?: number; locale?: string }
   component: unknown
 }
 
@@ -79,7 +79,7 @@ test('client registers an independent tab type and its body/title slots', () => 
   assert.equal(tabs.length, 1)
   assert.equal(tabs[0]?.id, 'dsh-superagent-workbench')
   assert.equal(tabs[0]?.kind, 'dsh-superagent-workbench')
-  assert.equal(registrations.length, 3)
+  assert.equal(registrations.length, 5)
   assert.equal(registrations[0]?.spec.name, 'sidebar.right.pane.tab')
   assert.equal(registrations[0]?.spec.key, 'dsh-superagent-workbench')
   assert.equal(registrations[0]?.spec.locale, 'superagent-workbench')
@@ -88,6 +88,13 @@ test('client registers an independent tab type and its body/title slots', () => 
   assert.equal(registrations[2]?.spec.name, 'conversation.chat.commandview')
   assert.equal(registrations[2]?.spec.key, 'superagent-workspace')
   assert.equal(registrations[2]?.spec.locale, 'superagent-workbench')
+  assert.equal(registrations[3]?.spec.name, 'conversation.chat.commandview')
+  assert.equal(registrations[3]?.spec.key, 'superagent-authority')
+  assert.equal(registrations[3]?.spec.locale, 'superagent-workbench')
+  assert.equal(registrations[4]?.spec.name, 'conversation.session.panel.environment.row')
+  assert.equal(registrations[4]?.spec.id, 'superagent.environment.repositories')
+  assert.equal(registrations[4]?.spec.order, 10)
+  assert.equal(registrations[4]?.spec.locale, 'superagent-workbench')
   assert.equal(dictionaries.length, 1, 'the Client registers one locale namespace')
   assert.equal(dictionaries[0]?.namespace, 'superagent-workbench')
   assert.deepEqual(

@@ -1,0 +1,616 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import {
+  callPanel,
+  callTool,
+  createWorkbenchWorkspace,
+} from './helpers/workspace-fixture.mjs'
+import {
+  emitText,
+  emitToolCall,
+  ticketBody,
+} from './helpers/workspace-run-script.mjs'
+
+const PORTFOLIO_TOOL = 'superagent_portfolio'
+const WORKSPACE_TOOL = 'superagent_workspace'
+
+let host
+let ctx
+let LlmAdapter
+let controllerSessionId
+const handles = []
+const disposers = []
+
+/** The scripted controller flow for the current test. */
+let scenario = null
+let step = 0
+let controllerToolNames = []
+
+function messageText(options) {
+  return (options.messages ?? []).map((message) => {
+    if (typeof message.content === 'string') return message.content
+    if (!Array.isArray(message.content)) return ''
+    return message.content
+      .filter(block => block?.type === 'text')
+      .map(block => block.text)
+      .join('')
+  }).join('\n')
+}
+
+function lastMessageText(message) {
+  if (message === undefined) return ''
+  if (typeof message.content === 'string') return message.content
+  if (!Array.isArray(message.content)) return ''
+  return message.content
+    .filter(block => block?.type === 'text')
+    .map(block => block.text)
+    .join('')
+}
+
+function toolCallId() {
+  return `dispatch-call-${Math.random().toString(36).slice(2)}`
+}
+
+function errorCode(result) {
+  return result.result.error?.info?.code
+    ?? /\[([a-z-]+)\]\s*$/u.exec(result.text)?.[1]
+}
+
+/** Parse the option list the Host renders in the no-argument dispatch_options message. */
+function parseCardOptions(text) {
+  const marker = 'multi-select ask_user_question card: '
+  const start = text.indexOf(marker)
+  assert.notEqual(start, -1, `the dispatch_options message lists the card options: ${text}`)
+  const body = text.slice(start + marker.length).replace(/\.$/u, '')
+  return body.split('; ').map((part) => {
+    const match = /^(.*) · (.*) \((ready|not ready) at (.*)\)$/u.exec(part)
+    assert.notEqual(match, null, `dispatch_options renders one option per requirement: ${part}`)
+    const [, workspaceTitle, feature, ready, workspace] = match
+    return { label: `${workspaceTitle} · ${feature}`, workspaceTitle, feature, ready: ready === 'ready', workspace }
+  })
+}
+
+/** Parse "Resolved 1 short id(s): <id> -> <root> <feature>." out of the message. */
+function parseResolvedItems(text) {
+  const match = /Resolved \d+ short id\(s\): (.+?)\.$/u.exec(text)
+  assert.notEqual(match, null, `the dispatch_options message reports the unique resolution: ${text}`)
+  return match[1].split('; ').map((entry) => {
+    const resolved = /^(.+?) -> (.+) ([^\s]+)$/u.exec(entry)
+    assert.notEqual(resolved, null, `a resolved short id names its full root and feature: ${entry}`)
+    return { workspace: resolved[2], feature: resolved[3] }
+  })
+}
+
+function createDispatchAdapter() {
+  return class DispatchAdapter extends LlmAdapter {
+  async *stream(options) {
+    if (options.purpose === 'session-title') {
+      yield* emitText('title')
+      return
+    }
+    const toolNames = (options.tools ?? []).map(tool => tool.name)
+    if (toolNames.includes('structured_output')) {
+      yield* emitText('dispatch Worker acknowledgement')
+      return
+    }
+    if (String(options.sessionId) !== controllerSessionId) {
+      yield* emitText('acknowledged')
+      return
+    }
+    controllerToolNames = toolNames
+    const messages = options.messages ?? []
+    const last = messages.at(-1)
+
+    // A fresh human /workspace-dispatch invocation (the Host injected the
+    // workspace-dispatch skill) starts a new scripted dispatch flow.
+    if (last?.role === 'user' && last.source?.kind === 'skill-invocation'
+      && last.source?.name === 'workspace-dispatch' && scenario !== null) {
+      step = 1
+      if (scenario.kind === 'card') {
+        yield* emitToolCall(PORTFOLIO_TOOL, { action: 'dispatch_options' }, toolCallId())
+      } else {
+        yield* emitToolCall(
+          PORTFOLIO_TOOL,
+          { action: 'dispatch_options', shortIds: scenario.shortIds },
+          toolCallId(),
+        )
+      }
+      return
+    }
+
+    if (last?.role !== 'tool') {
+      yield* emitText('acknowledged')
+      return
+    }
+    const toolText = lastMessageText(last)
+
+    if (step === 1) {
+      scenario.dispatchOptionsText = toolText
+      if (scenario.kind === 'card') {
+        const options = parseCardOptions(toolText)
+        scenario.parsedCardOptions = options
+        scenario.labelToItem = new Map(options.map(option => [
+          option.label,
+          { workspace: option.workspace, feature: option.feature },
+        ]))
+        yield* emitToolCall('ask_user_question', {
+          questions: [{
+            id: 'workspace-dispatch-choice',
+            header: 'Workspace dispatch',
+            question: scenario.question ?? 'Which requirement(s) should I dispatch?',
+            multi_select: true,
+            options: options.map(option => ({
+              label: option.label,
+              description: `${option.ready ? 'ready' : 'not ready'} — full Workspace root: ${option.workspace}`,
+            })),
+          }],
+        }, toolCallId())
+        step = 2
+        return
+      }
+      if (toolText.includes('Ambiguous ')) {
+        yield* emitToolCall('ask_user_question', {
+          questions: [{
+            id: 'workspace-dispatch-ambiguous',
+            header: 'Choose the Workspace',
+            question: `The short id ${scenario.shortIds[0]} matches several known Workspaces. Which full path should I dispatch?`,
+            options: scenario.candidates.map(candidate => ({
+              label: `${candidate.workspaceTitle} · ${candidate.feature} — ${candidate.workspace}`,
+              description: `Full Workspace root path: ${candidate.workspace}`,
+            })),
+          }],
+        }, toolCallId())
+        step = 2
+        return
+      }
+      if (toolText.includes('Resolved ')) {
+        const items = parseResolvedItems(toolText)
+        scenario.authorizedItems = items
+        yield* emitToolCall(PORTFOLIO_TOOL, { action: 'batch_authorize', items }, toolCallId())
+        step = 3
+        return
+      }
+      step = 0
+      yield* emitText(`The short id could not be resolved: ${toolText}`)
+      return
+    }
+
+    if (step === 2) {
+      scenario.answerText = toolText
+      const payload = JSON.parse(toolText)
+      const selected = payload.answers.flatMap(answer => answer.selected)
+      scenario.selectedLabels = selected
+      const items = selected.map(label => scenario.labelToItem.get(label))
+      scenario.authorizedItems = items
+      yield* emitToolCall(PORTFOLIO_TOOL, { action: 'batch_authorize', items }, toolCallId())
+      step = 3
+      return
+    }
+
+    if (step === 3) {
+      scenario.batchAuthorizeText = toolText
+      step = 0
+      yield* emitText('Authorized the chosen requirements.')
+      return
+    }
+
+    yield* emitText('acknowledged')
+  }
+}
+}
+
+function batchStatePath() {
+  return join(host.home, 'data', 'dsh-superagent-workbench', 'batches.json')
+}
+
+function workspaceStatePath() {
+  return join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')
+}
+
+async function readBatchState() {
+  try {
+    return JSON.parse(await readFile(batchStatePath(), 'utf8'))
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return { version: 1, batches: {}, sessions: {} }
+    }
+    throw error
+  }
+}
+
+async function waitIdle(agent, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+async function newAgent(sessionId, cwd) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function createBoundWorkspace(label, title) {
+  const base = await freshDir(label)
+  const workspace = join(base, 'workspace')
+  await createWorkbenchWorkspace(workspace, { title })
+  const agent = await newAgent(`${label}-main`, base)
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+  assert.equal(entered.isError, false, entered.text)
+  return { base, workspace: await realpath(workspace), agent }
+}
+
+async function writeFeature(workspace, feature) {
+  const directory = join(workspace, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
+  await writeFile(join(directory, 'issues', '01-build-widget.md'), ticketBody('01', 'Build widget'), 'utf8')
+}
+
+async function ensureController() {
+  if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
+  const anchorBase = await freshDir('dispatch-anchor')
+  const anchor = await newAgent('dispatch-anchor-main', anchorBase)
+  const first = await callPanel(ctx, anchor, { action: 'controller-session' })
+  assert.equal(first.ok, true, first.text)
+  controllerSessionId = first.value.sessionId
+  await waitIdle(ctx.agents.get(controllerSessionId))
+  return ctx.agents.get(controllerSessionId)
+}
+
+/** Send one explicit human /workspace-dispatch invocation to the controller. */
+async function invokeDispatch(controller, text = '/workspace-dispatch') {
+  controller.followup({
+    id: `dispatch-${Math.random().toString(36).slice(2)}`,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  })
+  await waitIdle(controller)
+  assert.ok(
+    controller.session.snapshotEvents().some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'skill-invocation'
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the workspace-dispatch skill for the human invocation',
+  )
+}
+
+function answerQuestions(answerLabels) {
+  return ctx.on('user-questions/request', async (request) => {
+    scenario.questions.push(request)
+    scenario.batchStateBeforeAnswer = await readBatchState()
+    return {
+      answers: request.questions.map(question => ({
+        id: question.id,
+        selected: typeof answerLabels === 'function' ? answerLabels(question) : [...answerLabels],
+      })),
+    }
+  })
+}
+
+before(async () => {
+  host = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  ctx = host.ctx
+  const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  ;({ LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  ))
+  // The base bundle mounts the user-questions service but not the model-facing
+  // ask_user_question tool. The desktop profile mounts it; mount the same tool
+  // here so the real controller can actually show the multi-select card.
+  const askUserTool = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-tool-ask-user', 'lib', 'index.js')).href
+  )
+  await ctx.plugin(askUserTool)
+  const dispose = ctx.llm.registerAdapter(['harness-fake'], new (createDispatchAdapter())())
+  disposers.push(dispose)
+})
+
+after(async () => {
+  for (const dispose of disposers.reverse()) {
+    try {
+      dispose()
+    } catch {
+      // The Host may already have disposed the registration.
+    }
+  }
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+test('the controller whitelist includes ask_user_question and the dispatch skill is the only run entry', async () => {
+  const controller = await ensureController()
+  assert.ok(controllerToolNames.includes('ask_user_question'),
+    'the real controller model request carries the ask_user_question tool after the whitelist change')
+  assert.ok(controllerToolNames.includes(PORTFOLIO_TOOL))
+
+  const { PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST } = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'portfolio-controller.js')).href
+  )
+  assert.deepEqual(
+    [...PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST],
+    ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_TOOL],
+  )
+
+  for (const removed of ['workspace-run', 'workspace-implement-spec', 'workspace-batch']) {
+    assert.equal(await ctx.skills.get(removed), undefined, `the removed /${removed} skill is not registered`)
+  }
+  const dispatch = await ctx.skills.get('workspace-dispatch')
+  assert.ok(dispatch, 'the one workspace-dispatch skill is registered')
+  assert.equal(dispatch.provider, 'dsh-superagent-workbench')
+  assert.equal(dispatch.invocation.modelInvocable, false, 'the model cannot invoke workspace-dispatch')
+  assert.equal(dispatch.invocation.userInvocable, true, 'the human can invoke /workspace-dispatch')
+  assert.match(dispatch.content, /ask_user_question/)
+  assert.match(dispatch.content, /multi_select/)
+  assert.match(dispatch.content, /dispatch_options/)
+  assert.match(dispatch.content, /shortIds/)
+
+  // The model cannot authorize on its own: no human /workspace-dispatch
+  // invocation has happened in this controller Session yet.
+  const target = await createBoundWorkspace('dispatch-no-invocation', 'no invocation workbench')
+  await writeFeature(target.workspace, 'demo')
+  const unauthorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace: target.workspace, feature: 'demo' }],
+  })
+  assert.equal(unauthorized.isError, true)
+  assert.equal(errorCode(unauthorized), 'human-invocation-required')
+  assert.match(unauthorized.text, /workspace-dispatch/u)
+  assert.deepEqual(Object.keys((await readBatchState()).batches), [],
+    'a model-invented authorization writes no batch')
+})
+
+test('the no-argument multi-select card: one chosen requirement is a single-item batch and several are a multi-item batch', async () => {
+  const controller = await ensureController()
+  const one = await createBoundWorkspace('dispatch-card-one', 'card one workbench')
+  const two = await createBoundWorkspace('dispatch-card-two', 'card two workbench')
+  await writeFeature(one.workspace, 'alpha')
+  await writeFeature(one.workspace, 'beta')
+  await writeFeature(two.workspace, 'gamma')
+
+  scenario = {
+    kind: 'card',
+    questions: [],
+    answerLabels: ['card one workbench · alpha', 'card two workbench · gamma'],
+  }
+  const before = await readBatchState()
+  const off = answerQuestions(scenario.answerLabels)
+  try {
+    await invokeDispatch(controller)
+  } finally {
+    off()
+  }
+
+  // The Host read listed every known requirement for the card.
+  const ourLabels = [
+    'card one workbench · alpha',
+    'card one workbench · beta',
+    'card two workbench · gamma',
+  ]
+  for (const label of ourLabels) {
+    assert.ok(
+      scenario.parsedCardOptions.some(option => option.label === label),
+      `the Host read lists ${label} on the card`,
+    )
+  }
+  assert.ok(scenario.parsedCardOptions
+    .filter(option => option.workspace === one.workspace || option.workspace === two.workspace)
+    .every(option => option.ready === true))
+
+  const request = scenario.questions[0]
+  assert.ok(request, 'the controller asked the human through ask_user_question')
+  const question = request.questions[0]
+  assert.equal(question.multiSelect, true, 'the card is a multi-select card')
+  assert.equal(question.options.length, scenario.parsedCardOptions.length,
+    'the card lists every requirement the Host read returned')
+  assert.ok(question.options.some(option => option.label === 'card one workbench · alpha'))
+
+  // Nothing is authorized before the human has actually chosen.
+  const emptyBefore = scenario.batchStateBeforeAnswer
+  assert.equal(Object.keys(emptyBefore.batches).length, Object.keys(before.batches).length,
+    'the human answer is required before any batch record is written')
+
+  const after = await readBatchState()
+  const batches = Object.values(after.batches)
+  const multi = batches.find(batch => batch.items.some(item => item.feature === 'alpha'))
+  assert.ok(multi, 'the multi-select answer wrote a batch record')
+  assert.equal(multi.items.length, 2, 'choosing two options produced a two-item batch')
+  assert.deepEqual(
+    multi.items.map(item => `${item.workspace} ${item.feature}`).sort(),
+    [`${one.workspace} alpha`, `${two.workspace} gamma`].sort(),
+  )
+  assert.ok(multi.items.every(item => item.status === 'pending'))
+  assert.equal(multi.authorizedBy, controllerSessionId)
+  assert.ok(multi.items.every(item => (
+    Date.parse(item.expiresAt) - Date.parse(item.submittedAt) === 24 * 60 * 60 * 1000
+  )), 'the batch record keeps the 24 hour expiry')
+
+  // The same invocation was consumed: a replay cannot authorize another batch.
+  const replay = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace: one.workspace, feature: 'beta' }],
+  })
+  assert.equal(replay.isError, true)
+  assert.equal(errorCode(replay), 'human-invocation-consumed')
+
+  // Now a fresh invocation and a single choice: a one-item batch.
+  scenario = {
+    kind: 'card',
+    questions: [],
+    answerLabels: ['card one workbench · beta'],
+  }
+  const singleOff = answerQuestions(scenario.answerLabels)
+  try {
+    await invokeDispatch(controller)
+  } finally {
+    singleOff()
+  }
+  const afterSingle = await readBatchState()
+  const single = Object.values(afterSingle.batches).find(batch => (
+    batch.items.length === 1 && batch.items[0].feature === 'beta'
+  ))
+  assert.ok(single, 'choosing one option produced exactly one one-item batch')
+  assert.equal(single.items[0].workspace, one.workspace)
+  assert.equal(single.items[0].status, 'pending')
+})
+
+test('a {workspaceTitle}.{feature} short id resolves by title (not a directory path) to the full Workspace root', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('dispatch-shortid', 'short id workbench')
+  await writeFeature(target.workspace, 'demo')
+
+  // The read-only resolution: it must match the Workspace TITLE, not its root path.
+  const byTitle = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'dispatch_options',
+    shortIds: ['short id workbench.demo'],
+  })
+  assert.equal(byTitle.isError, false, byTitle.text)
+  assert.equal(byTitle.result.value.resolved.length, 1)
+  assert.equal(byTitle.result.value.resolved[0].workspace, target.workspace)
+  assert.equal(byTitle.result.value.resolved[0].feature, 'demo')
+  assert.equal(byTitle.result.value.resolved[0].workspaceTitle, 'short id workbench')
+
+  const byPath = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'dispatch_options',
+    shortIds: [`${target.workspace}.demo`],
+  })
+  assert.equal(byPath.isError, false, byPath.text)
+  assert.equal(byPath.result.value.resolved.length, 0)
+  assert.equal(byPath.result.value.unresolved.length, 1,
+    'a directory path is not a {workspace}.{feature} short id: it stays unresolved')
+
+  scenario = {
+    kind: 'shortid',
+    shortIds: ['short id workbench.demo'],
+    questions: [],
+  }
+  await invokeDispatch(controller, '/workspace-dispatch short id workbench.demo')
+
+  // The card was never needed for a unique short id.
+  assert.equal(scenario.questions.length, 0, 'a unique short id needs no question card')
+  assert.ok(scenario.dispatchOptionsText.includes('Resolved 1 short id(s)'))
+  assert.ok(scenario.dispatchOptionsText.includes(target.workspace))
+  assert.deepEqual(scenario.authorizedItems, [{ workspace: target.workspace, feature: 'demo' }])
+
+  const state = await readBatchState()
+  const batch = Object.values(state.batches).find(candidate => (
+    candidate.items.length === 1 && candidate.items[0].feature === 'demo'
+    && candidate.items[0].workspace === target.workspace
+  ))
+  assert.ok(batch, 'the resolved short id authorized a one-item batch')
+  assert.equal(batch.items[0].status, 'pending')
+  assert.equal(batch.authorizedBy, controllerSessionId)
+})
+
+test('an ambiguous short id returns every candidate with its full path and authorizes only after the human chooses', async () => {
+  const controller = await ensureController()
+  const first = await createBoundWorkspace('dispatch-ambiguous-one', 'ambiguous one')
+  const second = await createBoundWorkspace('dispatch-ambiguous-two', 'ambiguous two')
+  await writeFeature(first.workspace, 'demo')
+  await writeFeature(second.workspace, 'demo')
+  await writeFeature(first.workspace, 'other')
+  await writeFeature(second.workspace, 'other')
+
+  // Legacy duplicate titles: the unique-title write rule does not retroactively
+  // validate existing records, so rename both stored records to one title.
+  const wsState = JSON.parse(await readFile(workspaceStatePath(), 'utf8'))
+  wsState.workspaces[first.workspace].title = 'shared-title'
+  wsState.workspaces[second.workspace].title = 'shared-title'
+  await writeFile(workspaceStatePath(), `${JSON.stringify(wsState, null, 2)}\n`, 'utf8')
+
+  const resolution = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'dispatch_options',
+    shortIds: ['shared-title.demo'],
+  })
+  assert.equal(resolution.isError, false, resolution.text)
+  assert.equal(resolution.result.value.resolved.length, 0)
+  assert.equal(resolution.result.value.ambiguous.length, 1)
+  const candidates = resolution.result.value.ambiguous[0].candidates
+  assert.equal(candidates.length, 2, 'both same-named Workspaces are candidates, not a failure')
+  assert.deepEqual(
+    candidates.map(candidate => candidate.workspace).sort(),
+    [first.workspace, second.workspace].sort(),
+    'every candidate carries its full Workspace root path',
+  )
+  assert.ok(resolution.result.value.message.includes(first.workspace))
+  assert.ok(resolution.result.value.message.includes(second.workspace))
+
+  scenario = {
+    kind: 'ambiguous',
+    shortIds: ['shared-title.demo'],
+    questions: [],
+    candidates: candidates.map(candidate => ({
+      workspace: candidate.workspace,
+      workspaceTitle: candidate.workspaceTitle,
+      feature: candidate.feature,
+    })),
+    labelToItem: new Map(candidates.map(candidate => [
+      `${candidate.workspaceTitle} · ${candidate.feature} — ${candidate.workspace}`,
+      { workspace: candidate.workspace, feature: candidate.feature },
+    ])),
+    answerLabels: (question) => {
+      // Pick exactly the candidate whose label carries the chosen full path.
+      const chosen = question.options.find(option => option.label.includes(first.workspace))
+      assert.ok(chosen, 'the candidate label shows the full path to choose between')
+      return [chosen.label]
+    },
+  }
+  const before = await readBatchState()
+  const off = answerQuestions(scenario.answerLabels)
+  try {
+    await invokeDispatch(controller, '/workspace-dispatch shared-title.demo')
+  } finally {
+    off()
+  }
+
+  assert.equal(scenario.questions.length, 1, 'the ambiguity is shown to the human before authorizing')
+  const question = scenario.questions[0].questions[0]
+  assert.notEqual(question.multiSelect, true, 'the ambiguity choice is a single candidate selection')
+  assert.equal(question.options.length, 2)
+  for (const candidate of candidates) {
+    assert.ok(
+      question.options.some(option => (
+        option.label.includes(candidate.workspace)
+        || (option.description ?? '').includes(candidate.workspace)
+      )),
+      `the ambiguity card shows the full path ${candidate.workspace}`,
+    )
+  }
+
+  assert.equal(
+    Object.keys(scenario.batchStateBeforeAnswer.batches).length,
+    Object.keys(before.batches).length,
+    'no batch exists until the human has chosen the candidate',
+  )
+
+  const state = await readBatchState()
+  const batch = Object.values(state.batches).find(candidate => (
+    candidate.items.some(item => item.feature === 'demo'
+      && (item.workspace === first.workspace || item.workspace === second.workspace)
+      && item.status === 'pending')
+  ))
+  assert.ok(batch, 'the chosen candidate was authorized after the human selection')
+  const demoItem = batch.items.find(item => item.feature === 'demo')
+  assert.equal(demoItem.workspace, first.workspace, 'only the chosen full-path candidate is authorized')
+  assert.equal(batch.items.length, 1, 'the ambiguous choice produced a single-item batch')
+})

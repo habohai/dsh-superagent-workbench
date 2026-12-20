@@ -53,7 +53,7 @@ test('unresolved items contain only the question and reason, and the spec skelet
 })
 
 test('README and DETAIL describe the skip and pending unresolved lifecycle in Chinese', () => {
-  for (const path of ['README.md', 'docs/DETAIL.md']) {
+  for (const path of ['README.md', 'docs/detail/tasks.md']) {
     const text = read(path)
     assert.match(text, /未决题生命周期/, `${path} names the lifecycle`)
     assert.match(text, /跳过（`selected` 为空且无 `custom`）[^\n]*pending/, `${path} covers skip and pending`)
@@ -72,7 +72,7 @@ test('README and DETAIL describe the skip and pending unresolved lifecycle in Ch
 })
 
 test('README and DETAIL describe the skip and pending unresolved lifecycle in English', () => {
-  for (const path of ['README.en.md', 'docs/DETAIL.en.md']) {
+  for (const path of ['README.en.md', 'docs/detail/tasks.en.md']) {
     const text = read(path)
     assert.match(text, /Unresolved-question lifecycle/, `${path} names the lifecycle`)
     assert.match(text, /skip[^\n]*pending/, `${path} covers skip and pending`)

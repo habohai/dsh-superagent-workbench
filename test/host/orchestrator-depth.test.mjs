@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
+import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import { emitText, runPlan, ticketBody } from './helpers/workspace-run-script.mjs'
 
 const WORKSPACE_TOOL = 'superagent_workspace'
@@ -59,7 +60,7 @@ function registerPlainAdapter(provider) {
   disposers.push(ctx.llm.registerAdapter([provider], new ScriptedAdapter()))
 }
 
-async function followupUser(agent, text, skillName = 'workspace-run') {
+async function followupUser(agent, text) {
   agent.followup({
     id: `user-${Math.random().toString(36).slice(2)}`,
     role: 'user',
@@ -67,12 +68,6 @@ async function followupUser(agent, text, skillName = 'workspace-run') {
     source: { kind: 'user' },
   })
   await agent.whenIdle()
-  assert.ok(
-    agent.session.snapshotEvents().some(event => event.type === 'user/message'
-      && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === skillName),
-    `the real Host injected the ${skillName} skill instructions for the user message`,
-  )
 }
 
 function errorCode(result) {
@@ -104,15 +99,18 @@ test('delegating with the default subagent.maxDepth 1 yields a readable depth er
   await mkdir(issues, { recursive: true })
   const ticketPath = join(issues, '01-build-widget.md')
   await writeFile(ticketPath, ticketBody('01', 'Build widget'), 'utf8')
+  await writeTestSpec(await realpath(workspace), 'demo')
   const ticketBefore = await readFile(ticketPath, 'utf8')
-  await followupUser(agent, '/workspace-run')
+  await followupUser(agent, 'run this feature')
 
+  const controller = await ensureTestController(ctx, host, provider)
   const started = []
   const release = ctx.on('subagent/start', info => { started.push(info) }, { global: true })
   let denied
   try {
-    denied = await callTool(ctx, agent, RUN_TOOL, {
+    denied = await callTool(ctx, controller, 'superagent_portfolio', {
       action: 'delegate',
+      workspace: await realpath(workspace),
       feature: 'demo',
       plan: [runPlan('demo', '01')],
     })

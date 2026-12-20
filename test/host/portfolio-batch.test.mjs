@@ -20,6 +20,7 @@ import {
 
 const WORKSPACE_TOOL = 'superagent_workspace'
 const RUN_TOOL = 'superagent_run'
+const REVIEW_TOOL = 'superagent_review'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
 
 let host
@@ -31,6 +32,7 @@ const disposers = []
 const startedGrants = new Set()
 const handledWakes = new Map()
 const orchestratorTurns = []
+const reviewedGrants = new Set()
 const workerBehaviors = {}
 let worker
 
@@ -123,9 +125,9 @@ async function ensureController() {
   return ctx.agents.get(controllerSessionId)
 }
 
-async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
+async function invokeWorkspaceBatch(agent, text = '/workspace-dispatch') {
   agent.followup({
-    id: `workspace-batch-${Math.random().toString(36).slice(2)}`,
+    id: `workspace-dispatch-${Math.random().toString(36).slice(2)}`,
     role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
@@ -135,8 +137,8 @@ async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
   assert.ok(
     events.some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-batch'),
-    'the real Host injected the workspace-batch skill instructions for the user message',
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the workspace-dispatch skill instructions for the user message',
   )
 }
 
@@ -234,6 +236,23 @@ before(async () => {
       if (text.includes('Superagent Run Orchestrator')) {
         const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
         assert.ok(grantId, 'the orchestrator prompt names its grant')
+        if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          if (!reviewedGrants.has(grantId)) {
+            reviewedGrants.add(grantId)
+            const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
+            assert.ok(feature, 'the orchestrator prompt names the feature')
+            yield* emitToolCall(REVIEW_TOOL, {
+              action: 'record',
+              feature,
+              reviewer: 'orchestrator-review',
+              verdict: 'pass',
+              summary: 'The orchestrator reviewed the completed Task set against the spec.',
+            })
+            return
+          }
+          yield* emitText('orchestrator recorded the overall review')
+          return
+        }
         const wakes = wakeMessagesOf(options)
         const handled = handledWakes.get(grantId) ?? 0
         if (wakes.length > handled) {
@@ -383,7 +402,7 @@ test('all ready authorizes every ready feature across Workspaces and leaves non-
   // No spec and no ticket: this feature is not ready.
   await writeTicket(ready.workspace, 'not-ready', '01-build-widget.md')
 
-  await invokeWorkspaceBatch(controller, '/workspace-batch all ready')
+  await invokeWorkspaceBatch(controller, '/workspace-dispatch all ready')
   const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, { action: 'batch_authorize', allReady: true })
   assert.equal(authorized.isError, false, authorized.text)
   const batch = authorized.result.value.batch
@@ -490,7 +509,7 @@ test('revoke affects only unstarted items while a started run continues to compl
   assert.equal(alpha.status, 'started')
   assert.equal(beta.status, 'pending')
 
-  await invokeWorkspaceBatch(controller, `/workspace-batch revoke ${batchId}`)
+  await invokeWorkspaceBatch(controller, `/workspace-dispatch revoke ${batchId}`)
   const revoked = await callTool(ctx, controller, PORTFOLIO_TOOL, { action: 'batch_revoke', batchId })
   assert.equal(revoked.isError, false, revoked.text)
   const after = revoked.result.value.batch

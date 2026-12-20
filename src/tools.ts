@@ -5,13 +5,18 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import { isRepositoryAddRequest } from './repository-add-contract.js'
+import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
+
+/** Chinese text for the `superagent_workspace` tool description. */
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，或向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -21,7 +26,7 @@ const WORKSPACE_SUMMARY_SCHEMA = {
     title: { type: 'string', required: true },
     initEligible: { type: 'boolean', required: true },
     origin: { type: 'string', required: true },
-    mainSessionId: { type: 'string' },
+    planningSessionId: { type: 'string' },
     projectId: { type: 'string' },
     registered: { type: 'boolean', required: true },
   },
@@ -36,6 +41,8 @@ const REPO_WORKTREE_SCHEMA = {
     branch: { type: 'string' },
     listed: { type: 'boolean', required: true },
     isWorktree: { type: 'boolean', required: true },
+    type: { type: 'string' },
+    contract: { type: 'string' },
   },
 } as const
 
@@ -48,6 +55,31 @@ const WORKSPACE_LAYOUT_SCHEMA = {
     valid: { type: 'boolean', required: true },
     missing: { type: 'array', required: true, items: { type: 'string' } },
     repos: { type: 'array', required: true, items: REPO_WORKTREE_SCHEMA },
+    repositoryTableVersion: { type: 'number' },
+    warnings: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+const ADDED_REPOSITORY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    slot: { type: 'string', required: true },
+    type: { type: 'string', required: true },
+    repository: { type: 'string', required: true },
+    branch: { type: 'string', required: true },
+    directory: { type: 'string', required: true },
+  },
+} as const
+
+const REPOSITORY_ADD_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    type: { type: 'string', required: true, enum: ['dev', 'contract', 'reference'] },
+    source: { type: 'string', required: true },
+    branch: { type: 'string' },
+    slot: { type: 'string' },
   },
 } as const
 
@@ -60,6 +92,7 @@ const WORKSPACE_RESULT_SCHEMA = {
     workspaces: { type: 'array', items: WORKSPACE_SUMMARY_SCHEMA },
     workspace: WORKSPACE_SUMMARY_SCHEMA,
     layout: WORKSPACE_LAYOUT_SCHEMA,
+    repositories: { type: 'array', items: ADDED_REPOSITORY_SCHEMA },
   },
 } as const
 
@@ -75,28 +108,33 @@ export function registerWorkspaceTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: 'Recognize, create, import, enter, inspect, list, or release a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.',
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, or add repositories to a Superagent requirement Workspace. The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'inspect', 'create', 'import', 'enter', 'release'],
+        enum: ['list', 'inspect', 'create', 'import', 'enter', 'release', 'add-repositories'],
         required: true,
-        description: 'Workspace operation to perform.',
+        description: localizeHostText(ctx, 'Workspace operation to perform.', "要执行的 Workspace 操作。"),
       },
       path: {
         type: 'string',
-        description: 'Workspace directory path. Relative paths resolve from the Session working directory.',
+        description: localizeHostText(ctx, 'Workspace directory path. Relative paths resolve from the Session working directory.', "Workspace 目录路径。相对路径从 Session 工作目录解析。"),
       },
       title: {
         type: 'string',
-        description: 'Display title used when creating a new Workspace.',
+        description: localizeHostText(ctx, 'Display title used when creating or importing a new Workspace. It must be unique among known Workspaces; a duplicate is refused and asks for a rename.', "创建或导入新 Workspace 时使用的显示标题。须在已有 Workspace 中唯一；重复时拒绝并要求改名。"),
+      },
+      repositories: {
+        type: 'array',
+        items: REPOSITORY_ADD_REQUEST_SCHEMA,
+        description: localizeHostText(ctx, 'Bulk repository rows for the add-repositories action: each row has type (dev/contract/reference), source (Git URL or local path), and optional branch and slot.', 'add-repositories 操作的批量仓库行：每行给出类型（dev/contract/reference）、来源（Git URL 或本地路径），以及可选的分支和 slot。'),
       },
     },
     output: {
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title }, exec) {
+    async execute({ action, path, title, repositories }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -104,7 +142,7 @@ export function registerWorkspaceTools(
           : `${result.workspaces.length} Workspace(s) known to Superagent Workbench:\n`
             + result.workspaces.map(workspace => (
               `- ${workspace.title} (${workspace.root}) — ${workspace.initEligible ? 'new, initialization eligible' : 'existing'}`
-              + (workspace.mainSessionId === undefined ? '' : `, main Session ${workspace.mainSessionId}`)
+              + (workspace.planningSessionId === undefined ? '' : `, Domain Lead ${workspace.planningSessionId}`)
             )).join('\n')
         return {
           action,
@@ -116,6 +154,37 @@ export function registerWorkspaceTools(
         throw new Error('superagent_workspace requires a calling Agent for this action.')
       }
       const agent = exec.agent
+      if (action === 'add-repositories') {
+        if (repositories === undefined || repositories.length === 0) {
+          throw new Error('repositories is required for add-repositories')
+        }
+        const rows: RepositoryAddRequest[] = repositories.map((row, index) => {
+          if (!isRepositoryAddRequest(row)) {
+            throw new Error(`repositories[${index}] is not a valid repository add row`)
+          }
+          return {
+            type: row.type,
+            source: row.source.trim(),
+            ...(row.branch === undefined || row.branch.trim() === '' ? {} : { branch: row.branch.trim() }),
+            ...(row.slot === undefined || row.slot.trim() === '' ? {} : { slot: row.slot.trim() }),
+          }
+        })
+        const result = await operations.addRepositories({
+          agent,
+          repositories: rows,
+          signal: exec.signal,
+          ...(path === undefined ? {} : { path }),
+        })
+        const added = result.repositories
+          .map(repo => `${repo.slot} (${repo.type}, ${repo.branch})`)
+          .join(', ')
+        return {
+          action,
+          message: `Added ${result.repositories.length} repository row(s) to Workspace ${result.workspace.title}: ${added}.`,
+          workspace: result.workspace,
+          repositories: result.repositories,
+        }
+      }
       if (action === 'inspect') {
         if (path === undefined) throw new Error('path is required for inspect')
         const result = await operations.inspect({
@@ -129,11 +198,12 @@ export function registerWorkspaceTools(
           : layout.repos
             .map(repo => `${repo.slot}@${repo.branch ?? 'unknown'}${repo.listed ? '' : ' (unlisted)'}`)
             .join(', ')
+        const warnings = layout.warnings.length === 0 ? '' : ` Warning: ${layout.warnings.join(' ')}`
         return {
           action,
-          message: layout.valid
+          message: (layout.valid
             ? `Workspace layout valid at ${layout.root}: ${repos}.`
-            : `Workspace layout at ${layout.root} is incomplete: missing ${layout.missing.join(', ')}.`,
+            : `Workspace layout at ${layout.root} is incomplete: missing ${layout.missing.join(', ')}.`) + warnings,
           layout,
         }
       }
@@ -206,7 +276,7 @@ export function registerWorkspaceTools(
 
   guardToolFromWorkers(ctx, {
     toolName: WORKSPACE_TOOL_NAME,
-    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the main Session.',
+    denialReason: 'Worker (subagent-origin) Sessions cannot use superagent_workspace; Workspace entry and ownership stay with the Domain Lead.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_WORKSPACE_FORBIDDEN' },
   })
 }

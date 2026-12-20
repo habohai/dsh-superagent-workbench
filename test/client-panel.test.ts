@@ -9,6 +9,7 @@ import { JSDOM } from 'jsdom'
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
 const RUN_COMMAND_PREFIX = '/superagent-run '
+const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 
 interface Registration {
   spec: { name: string; key?: string; id?: string; order?: number; label?: () => string }
@@ -26,7 +27,7 @@ interface WorkspaceRecord {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -91,6 +92,16 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     line: string,
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
+    if (line.startsWith(AUTHORITY_COMMAND_PREFIX)) {
+      const authorityRequest = JSON.parse(line.slice(AUTHORITY_COMMAND_PREFIX.length))
+      if (authorityRequest.action === 'status') {
+        return commandSuccess({ openDecisions: [], message: 'no run authority' })
+      }
+      if (authorityRequest.action === 'options') {
+        return commandSuccess({ workspaces: [], message: 'no option' })
+      }
+      return commandFailure(`unexpected authority action ${authorityRequest.action}`)
+    }
     requests.push({ agentId, line, attachments: [...attachments] })
     if (line.startsWith(RUN_COMMAND_PREFIX)) {
       const runRequest = JSON.parse(line.slice(RUN_COMMAND_PREFIX.length))
@@ -123,7 +134,7 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
         title: request.title ?? request.path.split('/').pop(),
         initEligible: true,
         origin: 'created',
-        mainSessionId: agentId,
+        planningSessionId: agentId,
         projectId: `project-${workspaces.length + 1}`,
         registered: true,
       }
@@ -145,25 +156,42 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     if (request.action === 'enter') {
       const workspace = workspaces.find(row => row.root === request.path)
       if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
-      if (workspace.mainSessionId !== undefined && workspace.mainSessionId !== agentId && request.takeover !== true) {
+      if (workspace.planningSessionId !== undefined && workspace.planningSessionId !== agentId && request.takeover !== true) {
         return commandFailure(
-          `Workspace ${workspace.root} is bound to main Session ${workspace.mainSessionId}; set takeover: true to take it over explicitly.`,
+          `Workspace ${workspace.root} is bound to Domain Lead ${workspace.planningSessionId}; set takeover: true to take it over explicitly.`,
         )
       }
-      workspace.mainSessionId = agentId
+      workspace.planningSessionId = agentId
       return commandSuccess({ workspace })
     }
     if (request.action === 'release') {
       const workspace = workspaces.find(row => row.root === request.path)
       if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
-      delete workspace.mainSessionId
+      delete workspace.planningSessionId
       return commandSuccess({ workspace })
     }
     if (request.action === 'need-you') {
-      const workspace = workspaces.find(row => row.mainSessionId === agentId)
+      const workspace = workspaces.find(row => row.planningSessionId === agentId)
       return commandSuccess(workspace === undefined
         ? { workspace: '', tasks: [] }
         : { workspace: workspace.root, tasks: [] })
+    }
+    if (request.action === 'add-repositories') {
+      const workspace = workspaces.find(row => row.root === request.path)
+      if (workspace === undefined) return commandFailure(`Workspace not found: ${request.path}`)
+      if ((request.repositories ?? []).some((row: { source?: string }) => row.source === '/fail')) {
+        return commandFailure(JSON.stringify({
+          error: { code: 'repository-add-failed', message: 'fetch failed; rolled back' },
+        }))
+      }
+      const repositories = (request.repositories ?? []).map((row: { slot?: string; type?: string; source?: string; branch?: string }, index: number) => ({
+        slot: row.slot ?? `slot-${index + 1}`,
+        type: row.type,
+        repository: row.source,
+        branch: row.branch ?? 'main',
+        directory: row.slot ?? `slot-${index + 1}`,
+      }))
+      return commandSuccess({ action: 'add-repositories', workspace, repositories, rows: [] })
     }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
@@ -250,7 +278,7 @@ test('the panel Client calls the Host session command for create, import, enter,
     title: 'Existing',
     initEligible: false,
     origin: 'imported',
-    mainSessionId: 'other-session',
+    planningSessionId: 'other-session',
     projectId: 'project-existing',
     registered: true,
   }])
@@ -358,7 +386,7 @@ test('the panel stop entry offers soft and hard explicitly and defaults to soft'
     title: 'Existing',
     initEligible: false,
     origin: 'imported',
-    mainSessionId: 'session-1',
+    planningSessionId: 'session-1',
     registered: true,
   }])
   const registrations: Registration[] = []
@@ -420,6 +448,115 @@ test('the panel stop entry offers soft and hard explicitly and defaults to soft'
     await click(buttonByLabel(container, 'Stop the active run'))
     assert.deepEqual(runRequests().at(-1), { action: 'stop', mode: 'hard' })
     assert.match(container.querySelector('[data-run-stop-notice]')?.textContent ?? '', /Hard stop requested/)
+
+    for (const request of harness.requests) {
+      assert.equal(request.agentId, 'session-1')
+    }
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})
+
+
+test('the panel bulk repository form submits multiple rows in one add-repositories command and shows a rollback error', async () => {
+  const mod = loadClient()
+  const harness = createPanelHarness([{
+    root: '/w/active',
+    title: 'Active',
+    initEligible: false,
+    origin: 'created',
+    planningSessionId: 'session-1',
+    registered: true,
+  }])
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    assert.ok(container.querySelector('[data-repo-add]'), 'the bound Workspace card carries the add form')
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-open]') as HTMLButtonElement)
+    assert.equal(container.querySelectorAll('[data-repo-add-row]').length, 1)
+
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-add-row]') as HTMLButtonElement)
+    assert.equal(container.querySelectorAll('[data-repo-add-row]').length, 2)
+
+    const rows = () => Array.from(container.querySelectorAll('[data-repo-add-row]'))
+    const rowInputs = (index: number) => {
+      const row = rows()[index] as HTMLElement
+      return {
+        type: row.querySelector<HTMLSelectElement>('[data-repo-add-type]') as HTMLSelectElement,
+        source: row.querySelector<HTMLInputElement>('[data-repo-add-source]') as HTMLInputElement,
+        branch: row.querySelector<HTMLInputElement>('[data-repo-add-branch]') as HTMLInputElement,
+        slot: row.querySelector<HTMLInputElement>('[data-repo-add-slot]') as HTMLInputElement,
+      }
+    }
+
+    const first = rowInputs(0)
+    await typeInto(first.source, '/src/one')
+    await typeInto(first.branch, 'feature/one')
+    const second = rowInputs(1)
+    await act(async () => {
+      second.type.value = 'contract'
+      second.type.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+    })
+    await settle()
+    await typeInto(second.source, '/src/two')
+    await typeInto(second.slot, 'custom')
+
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-submit]') as HTMLButtonElement)
+
+    const addRequests = () => harness.requests
+      .map(request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)))
+      .filter(request => request.action === 'add-repositories')
+    assert.equal(addRequests().length, 1, 'one submit carries the whole batch')
+    assert.deepEqual(addRequests()[0], {
+      action: 'add-repositories',
+      path: '/w/active',
+      repositories: [
+        { type: 'dev', source: '/src/one', branch: 'feature/one' },
+        { type: 'contract', source: '/src/two', slot: 'custom' },
+      ],
+    })
+    assert.match(container.querySelector('[data-repo-add-notice]')?.textContent ?? '', /Added 2 repositories/)
+    assert.equal(container.querySelector('[data-repo-add-form]'), null)
+
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-open]') as HTMLButtonElement)
+    const failing = rowInputs(0)
+    await typeInto(failing.source, '/fail')
+    await click(container.querySelector<HTMLButtonElement>('[data-repo-add-submit]') as HTMLButtonElement)
+    assert.match(container.querySelector('[data-repo-add-error]')?.textContent ?? '', /fetch failed; rolled back/)
+    assert.notEqual(container.querySelector('[data-repo-add-form]'), null, 'a failed submit keeps the form open')
 
     for (const request of harness.requests) {
       assert.equal(request.agentId, 'session-1')

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -167,7 +168,7 @@ function packetArgs(slots, overrides = {}) {
       skills: [],
       readBoundary: ['Read the assigned task worktree and Workspace docs.'],
       writeBoundary: ['Write only the listed paths in the assigned task worktree.'],
-      whenToReportOrAsk: ['Ask the main Session before widening the scope.'],
+      whenToReportOrAsk: ['Ask the Domain Lead before widening the scope.'],
     },
     ...overrides,
   }
@@ -179,7 +180,7 @@ function report(overrides = {}) {
     artifacts: ['repo-a: src/widget.ts'],
     verification: ['pnpm test passes'],
     unresolved: ['No open questions remain.'],
-    continuation: 'Ready for main Session verification and integration.',
+    continuation: 'Ready for Domain Lead verification and integration.',
     ...overrides,
   }
 }
@@ -843,7 +844,7 @@ test('refuses integration when the registered task worktree or branch is no long
   assert.equal(value.task.execution, 'blocked')
 })
 
-test('only the bound main Session can integrate a Task', async () => {
+test('only the bound Domain Lead can integrate a Task', async () => {
   const { workspace, agent: main, taskRoot, taskBranch } = await setupWorkerTask({ label: 'integrate-auth' })
   const requirement = requirePath(workspace, 'repo-a')
   const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
@@ -853,7 +854,7 @@ test('only the bound main Session can integrate a Task', async () => {
   for (const actor of [worker, other]) {
     const rejected = await callTask(actor, { action: 'integrate', feature: 'demo', task: 'demo/01' })
     assert.equal(rejected.isError, true)
-    assert.match(rejected.text, /Worker|subagent|main Session|bound/i)
+    assert.match(rejected.text, /Worker|subagent|Domain Lead|bound/i)
   }
   assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), requirementHead)
   assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
@@ -1234,4 +1235,165 @@ test('a blocked integration request does not block the next queued request and i
   assert.equal(requests[1].status, 'done')
   assert.ok(requests[0].finishedAt <= requests[1].startedAt,
     'the later queued request ran after the failed one, one at a time')
+})
+
+test('a Host restart re-queues an interrupted integrate request and its retry treats its own merge as done', async () => {
+  const first = await openRealHost({
+    keepHome: true,
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+`,
+  })
+  const home = first.home
+  const workspace = join(home, 'retry-workspace')
+  const provider = nextProvider('integrate-retry-restart')
+  const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')
+  const taskBranch = 'task/demo/01-build-widget'
+  const statePath = join(home, 'data', 'dsh-superagent-workbench', 'integration-queue.json')
+  let taskHead
+  let mergeCommit
+  let submitter
+  try {
+    const firstPlugin = await import(pathToFileURL(join(first.workspace, 'lib', 'index.js')).href)
+    await first.ctx.plugin(firstPlugin, firstPlugin.Config({}))
+    await createWorkbenchWorkspace(workspace, {
+      title: 'retry workbench',
+      repos: [{ slot: 'repo-a', main: join(home, 'repo-a-main'), branch: 'feature/retry' }],
+    })
+    await writeTicket(workspace, 'demo', '01-build-widget.md')
+    const handle = await first.ctx.agents.create({
+      sessionId: 'integrate-retry-main',
+      meta: { cwd: home },
+      agentOptions: { provider, model: 'fake-model' },
+    })
+    const agent = handle.agent
+    submitter = String(agent.id)
+    const entered = await callTool(first.ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+    const created = await callTool(first.ctx, agent, TASK_TOOL, {
+      action: 'create_worktree',
+      feature: 'demo',
+      task: 'demo/01',
+      repos: ['repo-a'],
+    })
+    assert.equal(created.isError, false, created.text)
+    await commitWidget(join(taskRoot, 'repo-a'), 'repo-a')
+    taskHead = runGit(['rev-parse', 'HEAD'], join(taskRoot, 'repo-a')).trim()
+
+    const reportValue = report({ commits: [taskHead] })
+    const handler = await reportOnce(reportValue)
+    class RetryAdapter extends LlmAdapter {
+      async *stream(options) {
+        yield* handler(options)
+      }
+    }
+    const disposeAdapter = first.ctx.llm.registerAdapter([provider], new RetryAdapter())
+    const dispatched = await callTool(first.ctx, agent, WORKER_TOOL, packetArgs(['repo-a']))
+    assert.equal(dispatched.isError, false, dispatched.text)
+    assert.equal(dispatched.result.value.outcome, 'done')
+    disposeAdapter()
+
+    // Wait until the queue is idle before imitating the crash window.
+    const idleDeadline = Date.now() + 8000
+    while (Date.now() < idleDeadline) {
+      const state = JSON.parse(await readFile(statePath, 'utf8'))
+      const requests = state.workspaces[workspace]?.requests ?? []
+      if (requests.every(request => ['done', 'blocked', 'failed'].includes(request.status))) break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+
+    // Attempt 1's merge side effect landed in the requirement worktree, but the
+    // Host went away before the queue terminal write. The Ticket is still
+    // `review` and the task worktree/branch still exist.
+    const requirement = join(workspace, 'repo-a')
+    runGit(['merge', '--no-ff', '--no-edit', taskBranch], requirement)
+    mergeCommit = runGit(['rev-parse', 'HEAD'], requirement).trim()
+    assert.equal(runGit(['merge-base', 'HEAD', taskBranch], requirement).trim(), taskHead,
+      'after the merge the merge-base moves to the task commit')
+  } finally {
+    await first.close()
+  }
+
+  // The request was left `running` with attempts=1: exactly what a Host stop
+  // between the merge and the terminal queue write leaves in the queue file.
+  const state = JSON.parse(await readFile(statePath, 'utf8'))
+  assert.equal(state.workspaces[workspace].requests.some(request => request.kind === 'integrate'), false)
+  const interruptedId = randomUUID()
+  const now = new Date().toISOString()
+  state.workspaces[workspace].requests.push({
+    id: interruptedId,
+    kind: 'integrate',
+    workspace,
+    feature: 'demo',
+    task: 'demo/01',
+    submitter,
+    status: 'running',
+    attempts: 1,
+    result: null,
+    createdAt: now,
+    updatedAt: now,
+    startedAt: now,
+  })
+  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+
+  const second = await openRealHost({ home })
+  try {
+    const pluginModule = await import(pathToFileURL(join(second.workspace, 'lib', 'index.js')).href)
+    await second.ctx.plugin(pluginModule, pluginModule.Config({}))
+    const deadline = Date.now() + 20000
+    let request
+    while (Date.now() < deadline) {
+      const current = JSON.parse(await readFile(statePath, 'utf8'))
+      request = current.workspaces[workspace].requests.find(candidate => candidate.id === interruptedId)
+      if (request !== undefined && ['done', 'blocked', 'failed'].includes(request.status)) break
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.equal(request.status, 'done', JSON.stringify(request.result))
+    assert.equal(request.attempts, 2, 'the transient Host stop re-queued the running request once')
+    assert.equal(request.result.outcome, 'integrated')
+    assert.equal(request.result.execution, 'done')
+
+    const ticket = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+    assert.match(ticket, /integration:demo\/01/)
+    const requirement = join(workspace, 'repo-a')
+    assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), mergeCommit,
+      'the retry did not create a second merge commit')
+    assert.equal(runGit(['rev-list', '--parents', '-n', '1', 'HEAD'], requirement).trim().split(' ').length, 3)
+    assert.equal(branchExists(requirement, taskBranch), false, 'the already merged task branch is cleaned up')
+  } finally {
+    await second.close()
+  }
+})
+
+test('keeps the baseline guard for a task branch that was never merged', async () => {
+  const { workspace, agent, taskRoot, taskBranch } = await setupWorkerTask({ label: 'integrate-baseline-guard' })
+  const requirement = requirePath(workspace, 'repo-a')
+  const requirementBranch = runGit(['branch', '--show-current'], requirement).trim()
+
+  await writeFile(join(requirement, 'notes.txt'), 'dev moved after the task was created\n', 'utf8')
+  runGit(['add', 'notes.txt'], requirement)
+  runGit(['commit', '-q', '-m', 'dev moved after the task baseline'], requirement)
+  const movedBase = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // Bring the new dev head into the task branch, without merging the task
+  // branch back into dev: the merge-base moves but the branch is not merged.
+  runGit(['merge', '--no-ff', '--no-edit', requirementBranch], join(taskRoot, 'repo-a'))
+  const taskHead = runGit(['rev-parse', 'HEAD'], join(taskRoot, 'repo-a')).trim()
+  assert.notEqual(taskHead, movedBase)
+  assert.equal(runGit(['merge-base', 'HEAD', taskBranch], requirement).trim(), movedBase,
+    'the merge-base moved to the new dev head while the task branch is not an ancestor of dev')
+
+  const refused = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(refused.isError, false, refused.text)
+  const value = refused.result.value
+  assert.equal(value.integration.outcome, 'blocked')
+  assert.equal(value.integration.execution, 'blocked')
+  assert.match(value.message, /baseline is .* not /i)
+  assert.match(value.integration.repos[0].reason, /baseline is .* not /i)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), movedBase,
+    'a never-merged branch with a moved baseline is still blocked before any merge')
+  assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
+  assert.equal(branchExists(requirement, taskBranch), true)
 })

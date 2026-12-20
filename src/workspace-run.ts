@@ -1,5 +1,5 @@
 /**
- * Plugin-owned run state and handoff records for `/workspace-run`.
+ * Plugin-owned run state and handoff records for the Host run loop.
  *
  * The run record lives in this plugin's own DSH data directory, never in the
  * Workspace documents. It records which explicit human invocation was consumed
@@ -17,12 +17,22 @@ import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 /**
  * Lifecycle status of the persisted run record.
  *
- * `waiting-integration` is the suspended state: no Worker is in flight and the
- * only remaining work is one or more requests in the per-Workspace serial
- * integration queue. The grant is still `started`; it is revoked only when the
- * run reaches `completed` or `stopped` (a real terminal state).
+ * `waiting-integration` and `waiting-review` are suspended states: no Worker
+ * is in flight. In `waiting-integration` the only remaining work is one or
+ * more requests in the per-Workspace serial integration queue. In
+ * `waiting-review` every Task is done and integrated but the feature has no
+ * current `pass` overall review, so the Host refuses to call the run complete
+ * and prompts the orchestrator to perform the review. The grant is still
+ * `started`; it is revoked only at a real terminal state: `completed`,
+ * `needs-decision` (a review recorded findings) or `stopped`.
  */
-export type WorkspaceRunStatus = 'running' | 'waiting-integration' | 'stopped' | 'completed'
+export type WorkspaceRunStatus =
+  | 'running'
+  | 'waiting-integration'
+  | 'waiting-review'
+  | 'stopped'
+  | 'needs-decision'
+  | 'completed'
 
 /** What the run loop should do with one finished integration queue request. */
 export type WorkspaceRunQueuePurpose = 'worktree' | 'integrate' | 'verify' | 'closeout'
@@ -92,6 +102,8 @@ export interface WorkspaceRunProgress {
   closeoutVerifiedRepos: string[]
   /** Queue request ids for which a Host wake message was already sent. */
   wokenRequestIds: string[]
+  /** True once the Host prompted the orchestrator to perform the overall review. */
+  reviewWoken?: boolean
 }
 
 /** How one Task's execution ended inside the most recent run. */
@@ -108,10 +120,10 @@ export interface WorkspaceRunTaskState {
 export interface WorkspaceRunRecord {
   workspace: string
   feature: string
-  mainSessionId: string
+  planningSessionId: string
   /**
    * Session that owns the run loop: the orchestrator Session for a delegated
-   * run, otherwise the main Session that started it. Absent only in legacy
+   * run, otherwise the Domain Lead that started it. Absent only in legacy
    * records written before ownership was recorded.
    */
   owner?: string
@@ -143,7 +155,7 @@ export interface WorkspaceRunRecord {
 }
 
 /**
- * Consumed explicit-invocation event sequence for one main Session. Grant
+ * Consumed explicit-invocation event sequence for one Domain Lead. Grant
  * issuance (never run start) advances this counter; a new grant therefore
  * always needs a new human invocation.
  */
@@ -166,7 +178,7 @@ export interface WorkspaceRunLeaseRecord {
   id: string
   /** Which orchestration activity holds the lease. */
   kind: 'run' | 'recovery'
-  /** Session id of the holder: the run owner or the recovering main Session. */
+  /** Session id of the holder: the run owner or the recovering Domain Lead. */
   holder: string
   acquiredAt: string
   heartbeatAt: string

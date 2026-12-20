@@ -12,7 +12,7 @@ own the range, requirement source, and requirements interview answers; you
 never invent them.
 
 1. Call the `superagent_init` tool with `{"action": "prepare"}`. It resolves the
-   Workspace bound to the current main Session.
+   Workspace bound to the current Domain Lead.
    - When no range is selected yet, the tool shows the fixed range question
      itself. Do not ask the range through any other tool or in prose. If the
      answer is skipped or times out, stop: nothing is initialized.
@@ -54,4 +54,4 @@ never invent them.
    ask any for range 3 or 4, and never ask for the range or requirement source
    through another tool.
 4. Stop when the selected range is finished. Do not continue to
-   `/workspace-run`, create tasks, or start Workers.
+   `/workspace-dispatch`, create tasks, or start Workers.

@@ -1,13 +1,14 @@
 /**
  * Run Orchestrator Sessions: one child Agent Session per run grant.
  *
- * After one real human `/workspace-run` invocation the bound main Session
- * delegates the run to a fresh child Agent Session (the orchestrator). The
+ * The Portfolio Controller authorizes one run and delegates it to a fresh
+ * child Agent Session (the orchestrator). The
  * orchestrator calls the SAME `superagent_run` Host loop under the grant; the
- * main Session returns immediately and can keep talking to the human.
+ * Domain Lead returns immediately and can keep talking to the human.
  *
- * A run orchestrator holds scheduling authority and this feature's overall
- * review: run / task packet / Worker / review tools and read-only tools. It
+ * A run orchestrator dispatches Workers, integrates their results and owns this
+ * feature's overall review — scheduling belongs to the Portfolio Controller.
+ * It holds run / task packet / Worker / review tools and read-only tools. It
  * may use `superagent_review` only for status, record (findings text, never
  * findingTasks) and auxiliary; it never creates tickets, changes acceptance
  * criteria, writes confirmed Context authority, closes external issues, or
@@ -19,17 +20,22 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import type { WorkspaceOperations, WorkspaceResult } from './workspace-operations.js'
 import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
+import { RunGrantStore } from './run-grant.js'
+import type { RunGrantRecord } from './run-grant.js'
+import { WorkspaceRunStore } from './workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
 
 /**
- * The Host subagent recursion budget an orchestrator needs: main Session
+ * The Host subagent recursion budget an orchestrator needs: Portfolio Controller
  * (depth 0) -> orchestrator (depth 1) -> Worker (depth 2).
  */
 export const ORCHESTRATOR_MIN_SUBAGENT_DEPTH = 2
@@ -50,7 +56,6 @@ export const ORCHESTRATOR_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
 export const ORCHESTRATOR_TOOL_ALLOWLIST = [
   ...ORCHESTRATOR_READ_ONLY_TOOLS,
   ...ORCHESTRATOR_PLUGIN_TOOLS,
-  'send_message',
 ] as const
 
 /**
@@ -65,6 +70,32 @@ export type OrchestratorReportState = (typeof ORCHESTRATOR_REPORT_STATES)[number
 /** The marker and state that open an orchestrator report message. */
 export const ORCHESTRATOR_REPORT_PREFIX = 'SUPERAGENT_REPORT'
 
+/** Plugin-unique message source of one Host-delivered orchestrator report. */
+export const ORCHESTRATOR_REPORT_SOURCE_KIND = 'superagent-orchestrator-report' as const
+
+/** Source carried by every Host-delivered orchestrator report. */
+export interface OrchestratorReportSource {
+  readonly kind: 'superagent-orchestrator-report'
+  readonly state: OrchestratorReportState
+  readonly grantId: string
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'superagent-orchestrator-report': OrchestratorReportSource
+  }
+}
+
+/** One report parsed from an orchestrator's final answer. */
+export interface OrchestratorReport {
+  /** The reported state. */
+  state: OrchestratorReportState
+  /** Everything after the marker line, or an empty string when there is no more text. */
+  detail: string
+  /** The complete final-answer text the report was parsed from. */
+  text: string
+}
+
 /**
  * Render the first line of one orchestrator report. The controller reads the
  * state from this line; the rest is free-form detail.
@@ -75,7 +106,97 @@ export function orchestratorReportLine(state: OrchestratorReportState): string {
   return `${ORCHESTRATOR_REPORT_PREFIX} ${state}`
 }
 
-/** `superagent_task` actions that keep scheduling authority but not definition authority. */
+/** Decorations a model may put around the marker line (bullets, bold, code ticks). */
+function cleanReportLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^[-*][ \t]+/u, '')
+    .replace(/^\*\*/u, '')
+    .replace(/\*\*$/u, '')
+    .replace(/^`+/u, '')
+    .replace(/`+$/u, '')
+    .trim()
+}
+
+/**
+ * Parse the `SUPERAGENT_REPORT <state>` line from an orchestrator's final
+ * answer. The line must name one of `completed`, `need-human` or `failed`; any
+ * trailing text on the line and every following line become the free-form
+ * detail delivered with the report. A missing or malformed marker returns
+ * undefined so the caller can record the need_you fallback.
+ * @param text - the orchestrator's final-answer text.
+ * @returns the parsed report, or undefined when no valid marker line is present.
+ */
+export function parseOrchestratorReport(text: string): OrchestratorReport | undefined {
+  const normalized = text.replace(/\r\n?/gu, '\n')
+  const lines = normalized.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = cleanReportLine(lines[index] ?? '')
+    const match = /^SUPERAGENT_REPORT[ \t]+(completed|need-human|failed)(?:[ \t]+(.*))?$/u.exec(line)
+    if (match === null) continue
+    const state = match[1] as OrchestratorReportState
+    const sameLine = (match[2] ?? '').trim()
+    const rest = lines.slice(index + 1).join('\n').trim()
+    const detail = [sameLine, rest].filter(part => part !== '').join('\n')
+    return { state, detail, text: normalized.trim() }
+  }
+  return undefined
+}
+
+/**
+ * Join the text blocks of a terminal assistant output.
+ * @param output - the orchestrator's final assistant output.
+ * @returns the text content, trimmed; an empty string when there is none.
+ */
+export function assistantOutputText(output: readonly ContentBlock[] | undefined): string {
+  if (output === undefined) return ''
+  return output
+    .filter(block => block.type === 'text')
+    .map(block => (block as { text: string }).text)
+    .join('')
+    .trim()
+}
+
+/**
+ * Render the Host-delivered report message. It keeps the marker line first and
+ * carries the Workspace, feature and grant so the authorizing Session can route
+ * the report without trusting the orchestrator's prose.
+ * @param report - the parsed report.
+ * @param facts - authorizing run facts.
+ * @returns the Host-delivered report text.
+ */
+export function renderOrchestratorReport(
+  report: OrchestratorReport,
+  facts: { workspace: string; feature: string; grantId: string },
+): string {
+  return [
+    orchestratorReportLine(report.state),
+    `workspace: ${facts.workspace}`,
+    `feature: ${facts.feature}`,
+    `grant: ${facts.grantId}`,
+    report.detail.trim() === '' ? '(no further detail)' : report.detail.trim(),
+  ].join('\n')
+}
+
+/**
+ * Build the Host-delivered report message. It is a normal Host-authored user
+ * message with a plugin-unique source, so it wakes the authorizing Session
+ * without requiring the orchestrator to hold any messaging tool.
+ * @param text - the rendered report text.
+ * @param source - state and grant facts recorded on the message source.
+ * @returns a frozen user message carrying the plugin report source.
+ */
+export function createOrchestratorReportMessage(
+  text: string,
+  source: Omit<OrchestratorReportSource, 'kind'>,
+): UserMessage {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: ORCHESTRATOR_REPORT_SOURCE_KIND, ...source },
+  })
+}
+
+/** `superagent_task` actions that keep dispatch, integration and review authority but not definition authority. */
 const ORCHESTRATOR_TASK_ACTIONS = new Set([
   'list',
   'need_you',
@@ -97,8 +218,8 @@ const ORCHESTRATOR_RUN_ACTIONS = new Set(['start', 'status', 'stop'])
 /**
  * `superagent_review` actions an orchestrator may call for the feature's
  * overall review. `close_issues` changes external issue state and stays with
- * the main Session after explicit human authorization; a `record` call that
- * carries `findingTasks` creates tickets and keeps the main Session's
+ * the Domain Lead after explicit human authorization; a `record` call that
+ * carries `findingTasks` creates tickets and keeps the Domain Lead's
  * definition authority.
  */
 const ORCHESTRATOR_REVIEW_ACTIONS = new Set(['status', 'record', 'auxiliary'])
@@ -114,10 +235,10 @@ export interface OrchestratorScope {
   workspace: string
   feature: string
   grantId: string
-  /** Main Session that issued the grant after the human invocation. */
+  /** Domain Lead that issued the grant after the human invocation. */
   authorizedBy: string
   name: string
-  /** The exact Task Packet plan delegated by the main Session. */
+  /** The exact Task Packet plan delegated by the Portfolio Controller. */
   plan: WorkspaceRunTaskPlan[]
   startedAt: string
   /** Whether the orchestrator has actually started its granted run. */
@@ -166,6 +287,115 @@ export class OrchestratorScopes {
 export const orchestratorScopes = new OrchestratorScopes()
 
 /**
+ * Build the orchestrator scope a durable grant describes. The grant is the
+ * identity predicate: its `orchestrator` field names the exact Session bound
+ * at delegation time, while `workspace`, `feature` and `authorizedBy` carry
+ * the rest of the role. The run record, when it belongs to this grant and
+ * owner, supplies the delegated Task Packet plan and the run start time.
+ * @param grant - durable run grant record.
+ * @param record - the run record of this grant, when one exists.
+ * @returns the rebuilt scope, or undefined for a grant without an orchestrator.
+ */
+export function orchestratorScopeFromGrant(
+  grant: RunGrantRecord,
+  record?: WorkspaceRunRecord,
+): OrchestratorScope | undefined {
+  const sessionId = grant.orchestrator
+  if (sessionId === undefined) return undefined
+  const own = record !== undefined
+    && record.owner === sessionId
+    && record.grantId === grant.id
+    && record.workspace === grant.workspace
+    && record.feature === grant.feature
+    ? record
+    : undefined
+  return {
+    sessionId,
+    workspace: grant.workspace,
+    feature: grant.feature,
+    grantId: grant.id,
+    authorizedBy: grant.authorizedBy,
+    name: orchestratorSessionName(grant.feature, grant.id),
+    plan: own?.plan ?? [],
+    startedAt: own?.startedAt ?? grant.startedAt ?? grant.issuedAt,
+    started: own !== undefined || grant.status === 'started' || grant.startedAt !== undefined,
+  }
+}
+
+/** Find the run record owned by one orchestrator under its exact grant. */
+function orchestratorRunRecord(
+  state: WorkspaceRunState,
+  grant: RunGrantRecord,
+): WorkspaceRunRecord | undefined {
+  return Object.values(state.runs).find(record => (
+    record.grantId === grant.id
+    && record.owner === grant.orchestrator
+    && record.workspace === grant.workspace
+    && record.feature === grant.feature
+  ))
+}
+
+/**
+ * Rebuild the in-memory scope of one Session from the durable run grants.
+ *
+ * `orchestratorScopes` is process memory only: a Host restart drops it. The
+ * durable `run-grants.json` keeps the exact orchestrator Session id of every
+ * delegated run (`orchestrator`), together with its `workspace`, `feature`
+ * and `authorizedBy`, so a restored orchestrator Session is still recognised
+ * as the orchestrator and keeps its whitelist. A grant record names the role
+ * regardless of its lifecycle status: revocation stops a run, it does not
+ * turn the Session into an ordinary subagent.
+ * @param sessionId - Session id to restore.
+ * @returns the restored scope, or undefined when no durable grant names it.
+ */
+export async function restoreOrchestratorScope(sessionId: string): Promise<OrchestratorScope | undefined> {
+  if (sessionId === '') return undefined
+  const known = orchestratorScopes.get(sessionId)
+  if (known !== undefined) return known
+  const grantState = await new RunGrantStore().read()
+  const grant = Object.values(grantState.grants)
+    .find(candidate => candidate.orchestrator === sessionId)
+  if (grant === undefined) return undefined
+  let record: WorkspaceRunRecord | undefined
+  try {
+    record = orchestratorRunRecord(await new WorkspaceRunStore().read(), grant)
+  } catch {
+    // The whitelist identity still holds without the delegated plan.
+  }
+  const scope = orchestratorScopeFromGrant(grant, record)
+  if (scope === undefined) return undefined
+  orchestratorScopes.register(scope)
+  return scope
+}
+
+/**
+ * Restore every orchestrator identity a durable run grant names. Called once
+ * when the plugin mounts, before any restored Session can call a tool: the
+ * in-memory map died with the previous Host process, while `run-grants.json`
+ * kept the exact orchestrator Session ids.
+ * @returns the Session ids whose in-memory scope was rebuilt.
+ */
+export async function refreshOrchestratorScopesFromGrants(): Promise<string[]> {
+  const grantState = await new RunGrantStore().read()
+  let runState: WorkspaceRunState | undefined
+  try {
+    runState = await new WorkspaceRunStore().read()
+  } catch {
+    // Register the whitelist identities; delegated plans stay unknown.
+  }
+  const restored: string[] = []
+  for (const grant of Object.values(grantState.grants)) {
+    if (grant.orchestrator === undefined || orchestratorScopes.has(grant.orchestrator)) continue
+    const record = runState === undefined ? undefined : orchestratorRunRecord(runState, grant)
+    const scope = orchestratorScopeFromGrant(grant, record)
+    if (scope === undefined) continue
+    orchestratorScopes.register(scope)
+    restored.push(scope.sessionId)
+  }
+  return restored
+}
+
+/**
  * The orchestrator Session naming rule: `orchestrator-<feature-slug>-<grant8>`.
  * Lower-case letters, digits and hyphens only, 1–32 characters, starting with
  * a letter, and never `lead`. The grant id suffix makes the name stable and
@@ -185,6 +415,22 @@ export function orchestratorSessionName(feature: string, grantId: string): strin
 }
 
 /**
+ * The working directory of one orchestrator Session: the delegated feature's
+ * directory under the Workspace root. DSH's agent-instructions chain follows
+ * the Session cwd, so starting the orchestrator here lets it load the
+ * feature-level `.scratch/<feature>/AGENTS.md` next to the Workspace-level
+ * instructions. This is only the Session cwd: the orchestrator still resolves
+ * its Workspace from the grant's scope root (withOrchestratorWorkspaceBinding)
+ * and the Worker cwd is unchanged.
+ * @param workspace - the Workspace root recorded on the run grant.
+ * @param feature - feature directory name under `.scratch/`.
+ * @returns the absolute feature directory.
+ */
+export function orchestratorWorkingDirectory(workspace: string, feature: string): string {
+  return join(workspace, '.scratch', feature)
+}
+
+/**
  * The initial prompt of one orchestrator Session. It names the grant and the
  * one loop action to call; the plan stays Host-side so the orchestrator can
  * never rewrite acceptance criteria or permissions.
@@ -196,43 +442,54 @@ export function orchestratorPrompt(input: {
   grantId: string
   workspace: string
   taskCount: number
-  /** Address of the authorizing Session in the subagent tree; `lead` by default. */
-  reportTo?: string
 }): string {
-  const reportTo = input.reportTo ?? 'lead'
   return [
     `# ${ORCHESTRATOR_PROMPT_MARKER}`,
     '',
     `You are the run orchestrator for Superagent feature ${JSON.stringify(input.feature)} in the Workspace at ${input.workspace}.`,
-    `The main Session authorized one run under run grant ${input.grantId} after a real human /workspace-run invocation.`,
-    `The main Session delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
+    `Your Session working directory is the feature directory ${JSON.stringify(orchestratorWorkingDirectory(input.workspace, input.feature))}: `
+      + `DSH's AGENTS.md chain loads the feature-level instructions from here. Your Workspace tools still resolve the Workspace from the grant root, not from this cwd.`,
+    `The Portfolio Controller authorized one run under run grant ${input.grantId}.`,
+    `The Portfolio Controller delegated ${input.taskCount} Task Packet input(s) to the Host; they are fixed and you cannot change them.`,
     '',
     `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(input.grantId)}}.`,
-    'Do not pass a plan: the Host already holds the plan delegated by the main Session. Do not call action "issue".',
-    'The call runs the same deterministic Host loop the main Session used to run: it schedules the ready frontier,',
+    'Do not pass a plan: the Host already holds the plan delegated by the Portfolio Controller. Do not call action "issue".',
+    'The call runs the same deterministic Host loop: it computes the ready frontier,',
     'creates task worktrees, validates Task Packets, dispatches Workers, collects Reports, and integrates done Tasks.',
     '',
-    'You have scheduling authority plus this feature\'s overall review. You may call superagent_run, superagent_task,',
-    'superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
-    'those belong to the main Session.',
+    'You dispatch Workers, integrate their results and own this feature\'s overall review. Scheduling belongs to the Portfolio Controller.',
+    'You may call superagent_run, superagent_task,',
+    'superagent_task_packet, superagent_worker, superagent_review and read-only tools. You cannot create tickets, change acceptance criteria, goals, non-goals, permissions or write boundaries, or write Context authority —',
+    'those belong to the Domain Lead.',
     '',
-    'When the start call returns and every Task is done and integrated, perform the single overall review: call',
-    'superagent_review action "status", then action "record" (verdict pass or findings with findings text) or action',
-    '"auxiliary" for the official read-only auxiliary reviewer. You cannot pass findingTasks to record and cannot',
-    'call close_issues; report findings and closeable external issues to the main Session or the human instead.',
+    'The Host enforces the overall review; stating this requirement here is not what makes it happen. A run does',
+    'not count as complete while the feature has no current pass overall review. When superagent_run start returns',
+    'status "waiting-review", every Task is done and integrated but the review is still missing (or stale): the Host',
+    'sends you a message telling you to perform the overall review now. Do that before anything else and do not',
+    'final-reply while the run is waiting-review.',
+    '',
+    'The review is one single overall review of this feature: call superagent_review action "status", then action',
+    '"record" (verdict pass, or findings with findings text) or action "auxiliary" for the official read-only auxiliary',
+    'reviewer. A pass verdict completes the run; a findings verdict marks the run needs-decision and leaves the',
+    'decision to the human, so report it as need-human. You cannot pass findingTasks to record and cannot call',
+    'close_issues; report findings and closeable external issues to the Domain Lead or the human instead.',
     '',
     '',
-    `Report to the Session that authorized you — the root of your subagent tree, address ${JSON.stringify(reportTo)} —`,
-    `with the same-tree send_message tool: {"agent": ${JSON.stringify(reportTo)}, "message": "..."}.`,
-    'Send the report yourself as soon as one of these three states is reached; do not wait to be asked:',
+    'When one of these three states is reached, say so in your final answer with this exact marker line',
+    '(do not call a messaging tool; the Host reads your final answer):',
     `- "${orchestratorReportLine('completed')}" — every Task is done and integrated and the overall review verdict is pass. Name the review file and say the feature passed review.`,
     `- "${orchestratorReportLine('need-human')}" — a Task or a decision now waits for a person (a person-stage ticket, a blocked or needs-decision Report, or an unanswered question). Name the ticket and what it waits for. Other features keep running: do not stop or wait for them.`,
     `- "${orchestratorReportLine('failed')}" — the run stopped or failed and a person must re-authorize or retry. Name the stop reason and Task when there is one.`,
     'Put that state line first, followed by the workspace, feature, grant id and a one-line detail.',
+    'The Host parses this line from your final answer and delivers the report to the Session that authorized this run;',
+    'never choose or address a recipient yourself. Ignore any generic subagent reminder about messaging another agent:',
+    'this role has no messaging tool, so do not try to message anyone and do not wait for a tool to be granted. Always',
+    'end a terminal turn with one of these lines: a final answer without a valid report line is recorded as a missing',
+    'report and surfaced to a person as need-you.',
     'A report is a state notification only: never ask for wider acceptance criteria, permissions or Context authority.',
-    'A duplicate report is harmless: the controller treats the same state for the same feature as a no-op.',
+    'A duplicate report is harmless: the Host and the controller treat the same state for the same feature as a no-op.',
     '',
-    'After the report is sent, stop and wait. Do not start another run and do not call superagent_portfolio.',
+    'After the report, stop and wait. Do not start another run and do not call superagent_portfolio.',
   ].join('\n')
 }
 
@@ -244,8 +501,8 @@ function canonical(value: unknown): string {
 }
 
 /**
- * Whether a plan presented by an orchestrator is exactly the plan the main
- * Session delegated. Only an unchanged copy (or no plan at all) is allowed.
+ * Whether a plan presented by an orchestrator is exactly the plan the
+ * Portfolio Controller delegated. Only an unchanged copy (or no plan at all) is allowed.
  */
 export function sameTaskPlan(
   delegated: readonly WorkspaceRunTaskPlan[],
@@ -273,7 +530,7 @@ function numericTaskKey(value: string): string {
 }
 
 /**
- * Whether a Task Packet argument still matches the plan the main Session
+ * Whether a Task Packet argument still matches the plan the Portfolio Controller
  * delegated. The orchestrator may repeat or validate the delegated packet but
  * may never change its goal, acceptance, non-goals, permissions, repositories,
  * facts, read-only mode, or write boundaries.
@@ -310,9 +567,9 @@ export function orchestratorToolDenial(
   if (!(ORCHESTRATOR_TOOL_ALLOWLIST as readonly string[]).includes(toolName)) {
     return {
       reason: `Tool ${JSON.stringify(toolName)} is not in the orchestrator whitelist `
-        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review, send_message and read-only tools). '
-        + 'A run orchestrator has scheduling and review authority only; defining tickets, acceptance, Context '
-        + 'authority and permission boundaries belongs to the main Session.',
+        + '(superagent_run, superagent_task, superagent_task_packet, superagent_worker, superagent_review and read-only tools). '
+        + 'A run orchestrator has dispatch, integration and review authority only; defining tickets, acceptance, Context '
+        + 'authority and permission boundaries belongs to the Domain Lead.',
       info: { name: 'SuperagentError', code: 'ORCHESTRATOR_TOOL_NOT_ALLOWED' },
     }
   }
@@ -325,7 +582,7 @@ export function orchestratorToolDenial(
     if (!ORCHESTRATOR_RUN_ACTIONS.has(action)) {
       return {
         reason: `Run orchestrator Sessions may only call superagent_run actions "start", "status" and "stop"; action ${JSON.stringify(action)} is not allowed. `
-          + 'Only the main Session issues a run grant after a human /workspace-run invocation. An orchestrator cannot authorize itself.',
+          + 'Only the Portfolio Controller issues a run grant. An orchestrator cannot authorize itself.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_RUN_ACTION_FORBIDDEN' },
       }
     }
@@ -336,7 +593,7 @@ export function orchestratorToolDenial(
     if (!ORCHESTRATOR_TASK_ACTIONS.has(action)) {
       return {
         reason: `Run orchestrator Sessions cannot call superagent_task action ${JSON.stringify(action)}: creating tickets, `
-          + 'importing issues, and pushing issues are definition authority and belong to the main Session.',
+          + 'importing issues, and pushing issues are definition authority and belong to the Domain Lead.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }
@@ -348,7 +605,7 @@ export function orchestratorToolDenial(
       return {
         reason: `Run orchestrator Sessions cannot call superagent_review action ${JSON.stringify(action)}. `
           + 'An orchestrator may use only "status", "record" (findings text, without findingTasks) and "auxiliary" '
-          + 'for this feature\'s overall review. close_issues changes external issue state and stays with the main '
+          + 'for this feature\'s overall review. close_issues changes external issue state and stays with the planning '
           + 'Session after explicit human authorization.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_REVIEW_ACTION_FORBIDDEN' },
       }
@@ -356,8 +613,8 @@ export function orchestratorToolDenial(
     if (action === 'record' && record.findingTasks !== undefined) {
       return {
         reason: 'Run orchestrator Sessions cannot call superagent_review record with findingTasks: creating Task '
-          + 'tickets is definition authority and belongs to the main Session. Record the findings text and report '
-          + 'it to the main Session or the human instead.',
+          + 'tickets is definition authority and belongs to the Domain Lead. Record the findings text and report '
+          + 'it to the Domain Lead or the human instead.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
     }
@@ -367,7 +624,7 @@ export function orchestratorToolDenial(
     const result = matchesDelegatedPlan(scope, record)
     if (!result.taskHit) {
       return {
-        reason: `Task ${JSON.stringify(record.task ?? '')} is not in the Task Packet plan the main Session delegated. `
+        reason: `Task ${JSON.stringify(record.task ?? '')} is not in the Task Packet plan the Portfolio Controller delegated. `
           + 'The orchestrator cannot add, widen, or re-scope work outside that plan.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
@@ -375,7 +632,7 @@ export function orchestratorToolDenial(
     if (!result.matched) {
       return {
         reason: 'The orchestrator cannot change the Task Packet definition (goal, acceptance criteria, non-goals, '
-          + 'permissions, repositories, facts, read-only mode, or write boundaries). The main Session owns the delegated '
+          + 'permissions, repositories, facts, read-only mode, or write boundaries). The Portfolio Controller owns the delegated '
           + 'plan; call superagent_run action start to let the Host dispatch it unchanged.',
         info: { name: 'SuperagentError', code: 'ORCHESTRATOR_DEFINITION_FORBIDDEN' },
       }
@@ -384,8 +641,13 @@ export function orchestratorToolDenial(
   return undefined
 }
 
-/** A failure of the orchestrator itself that a person must clear. */
-export type OrchestratorFailureKind = 'launch-failed' | 'run-start-failed' | 'model-error'
+/**
+ * A failure of a delegated run that a person must clear. `contract-tag-missing`
+ * is recorded when a run start is refused because a referenced contract
+ * repository has no existing contract tag; the other kinds are orchestrator
+ * failures. All of them surface through the derived need_you query.
+ */
+export type OrchestratorFailureKind = 'launch-failed' | 'run-start-failed' | 'model-error' | 'report-missing' | 'contract-tag-missing'
 
 /** One durable orchestrator failure shown by the derived `need-you` query. */
 export interface OrchestratorFailureRecord {
@@ -483,10 +745,18 @@ export async function recordOrchestratorFailure(record: OrchestratorFailureRecor
   })
 }
 
-/** Clear the open orchestrator-failure row after a new delegation or run start succeeds. */
+/**
+ * Clear the open orchestrator-failure row for one feature: a successful run
+ * start or completion, or the observation that every ticket of the feature is
+ * already done, proves the recorded alarm is stale. Nothing is written when no
+ * row is open.
+ */
 export async function clearOrchestratorFailures(workspace: string, feature: string): Promise<void> {
+  const key = orchestratorFailureKey(workspace, feature)
+  const current = await failureStore.read()
+  if (current.failures[key] === undefined) return
   await failureStore.run(async (state) => {
-    delete state.failures[orchestratorFailureKey(workspace, feature)]
+    delete state.failures[key]
   })
 }
 
@@ -500,7 +770,7 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
 /**
  * Make Workspace operations accept a live orchestrator Session through the
  * grant's Workspace root. The orchestrator itself is a subagent-origin Session
- * and is never bound as a main Session; every operation it performs (Task
+ * and is never bound as a Domain Lead; every operation it performs (Task
  * reads, Task Packet validation, Worker dispatch, integration, Context
  * appends) resolves its root from the orchestrator scope registered at
  * delegation time — the same root the grant carries.
@@ -519,7 +789,7 @@ export function withOrchestratorWorkspaceBinding(workspace: WorkspaceOperations)
           title: scope.feature,
           initEligible: false,
           origin: 'imported',
-          mainSessionId: scope.authorizedBy,
+          planningSessionId: scope.authorizedBy,
           registered: true,
         },
       }

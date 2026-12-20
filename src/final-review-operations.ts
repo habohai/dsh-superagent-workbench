@@ -3,7 +3,7 @@
  *
  * The review is allowed only after every Task ticket in the feature is `done`
  * and carries T13's integration record. It runs at most once per completed
- * Task set: the main Session or the feature's run orchestrator may perform it
+ * Task set: the Domain Lead or the feature's run orchestrator may perform it
  * directly and record the result, or dispatch a read-only auxiliary subagent
  * through the official subagent runtime with read-only tool restrictions. The
  * auxiliary reviewer is never a formal Worker and gets no Task ticket. Findings
@@ -46,6 +46,7 @@ import { REVIEWER_READ_ONLY_TOOLS } from './worker-policy.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
+import { RunGrantStore, revokeRunGrant } from './run-grant.js'
 
 /** Stable failure codes before a review can be recorded. */
 export type FinalReviewErrorCode =
@@ -85,7 +86,7 @@ export interface FinalReviewFindingTaskInput {
   whatToBuild?: string
 }
 
-/** Input for recording a review performed by the main Session or the run orchestrator. */
+/** Input for recording a review performed by the Domain Lead or the run orchestrator. */
 export interface FinalReviewRecordInput {
   agent: Agent
   feature: string
@@ -819,7 +820,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
       nextActions.push('New Tasks exist since the last overall review; complete them and record a new review cycle.')
     }
   } else if (review === undefined) {
-    nextActions.push('Perform the single overall code review (main Session, run orchestrator, or read-only auxiliary reviewer) and record it with superagent_review.')
+    nextActions.push('Perform the single overall code review (Domain Lead, run orchestrator, or read-only auxiliary reviewer) and record it with superagent_review.')
   } else if (reviewStale) {
     nextActions.push('Complete the new Tasks and record the next overall review cycle.')
   } else if (review.verdict === 'findings') {
@@ -908,7 +909,7 @@ function validateAuxiliaryOutput(value: unknown, defaultReviewer: string): {
  * Create the overall-review operations bound to the real Host.
  * @param ctx - real Host context providing the official subagent runtime.
  * @param deps - shared Workspace/Task operations, Git runner, Worker policy registry.
- * @returns review and closeout operations for the bound main Session.
+ * @returns review and closeout operations for the bound Domain Lead.
  */
 export function createFinalReviewOperations(
   ctx: Context,
@@ -919,6 +920,7 @@ export function createFinalReviewOperations(
     policies: WorkerPolicyRegistry
     store?: FinalReviewStore
     runStore?: WorkspaceRunStore
+    grants?: RunGrantStore
     /** Explicitly authorized external issue close; defaults to the shared close client. */
     externalIssues?: Pick<ExternalIssueCloseOperations, 'close'>
   },
@@ -926,6 +928,7 @@ export function createFinalReviewOperations(
   const { workspace, tasks, git, policies } = deps
   const store = deps.store ?? new FinalReviewStore()
   const runStore = deps.runStore ?? new WorkspaceRunStore()
+  const grants = deps.grants ?? new RunGrantStore()
   const externalIssues = deps.externalIssues
     ?? createExternalIssueCloseOperations(ctx, { workspace, tasks })
   const queues = new Map<string, Promise<void>>()
@@ -958,6 +961,83 @@ export function createFinalReviewOperations(
       }
       return await task(root)
     })
+  }
+
+  /**
+   * Close the owning run once a review is recorded, when that run is suspended
+   * in `waiting-review` (the Host's hard overall-review check). A `pass`
+   * verdict completes the run; `findings` makes it `needs-decision` and leaves
+   * the decision to the human. The run grant is revoked only here, at this real
+   * terminal state. A run that is still `running` (or `waiting-integration`) is
+   * left to its own loop; a completed or stopped run is never reopened.
+   *
+   * A run that an earlier `findings` verdict left in `needs-decision`
+   * (`stopReason: review-findings`) is also settled by a later overall review
+   * that passes and covers every current Task: it becomes `completed`, so no
+   * `run-needs-decision:<feature>` row is derived from the stale run record.
+   * An uncovered pass review, or another findings verdict, leaves it alone.
+   */
+  async function settleRunAfterReview(
+    root: string,
+    feature: string,
+    record: FinalReviewRecord,
+    currentTaskIds: readonly string[],
+  ): Promise<void> {
+    const settled: { grantId?: string } = {}
+    try {
+      await runStore.run(async (state) => {
+        const run = state.runs[workspaceRunStateKey(root, feature)]
+        if (run === undefined) return
+        const at = new Date().toISOString()
+        if (run.status === 'needs-decision') {
+          // The overall review recorded findings earlier and the run stopped
+          // for a human decision. A new overall review pass that covers every
+          // current Task supersedes that verdict; the stale needs-decision
+          // record must not keep deriving a need_you row.
+          if (run.stopReason !== 'review-findings') return
+          if (record.verdict !== 'pass') return
+          if (!sameIdSet(record.reviewedTaskIds, currentTaskIds)) return
+          run.status = 'completed'
+          run.updatedAt = at
+          delete run.stoppedAt
+          delete run.stopReason
+          delete run.stopTaskId
+          delete run.stopMessage
+          if (run.grantId !== undefined) settled.grantId = run.grantId
+          return
+        }
+        if (run.status !== 'waiting-review') return
+        run.updatedAt = at
+        if (record.verdict === 'pass') {
+          run.status = 'completed'
+          delete run.stoppedAt
+          delete run.stopReason
+          delete run.stopTaskId
+          delete run.stopMessage
+        } else {
+          run.status = 'needs-decision'
+          run.stoppedAt = at
+          run.stopReason = 'review-findings'
+          run.stopMessage = `The overall review for feature ${feature} recorded findings in ${record.file}. `
+            + 'The run is not complete and needs a human decision; no Task ticket was created automatically.'
+        }
+        if (run.grantId !== undefined) settled.grantId = run.grantId
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: settling the run after a recorded review failed: %o', error)
+      return
+    }
+    if (settled.grantId === undefined) return
+    try {
+      await grants.run(async (grantState) => {
+        revokeRunGrant(grantState, settled.grantId!, {
+          at: new Date().toISOString(),
+          reason: record.verdict === 'pass' ? 'completed' : 'review-findings',
+        })
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: revoking the run grant after a recorded review failed: %o', error)
+    }
   }
 
   async function readRunRecord(root: string, feature: string): Promise<WorkspaceRunRecord | undefined> {
@@ -1038,6 +1118,9 @@ export function createFinalReviewOperations(
       const idempotent = sameInput
         && (newIds.length === 0 || (newIdsAllFinding && !readiness.allReady))
       if (idempotent) {
+        // A retried record can arrive after a crash between writing the review
+        // and closing the owning waiting-review run: settle it here too.
+        await settleRunAfterReview(root, feature, existing, taskIds)
         const status = await statusFor(root, feature, tasksNow, existing, options.signal)
         return {
           ...status,
@@ -1118,6 +1201,7 @@ export function createFinalReviewOperations(
     await store.run(async (current) => {
       current.reviews[key] = record
     })
+    await settleRunAfterReview(root, feature, record, taskIds)
     const refreshed = await tasks.list({
       agent,
       feature,
@@ -1323,7 +1407,7 @@ export function createFinalReviewOperations(
             createdTaskIds: [],
             outcome: 'invalid-report' as const,
             reviewerSessionId,
-            message: `The read-only auxiliary reviewer returned an invalid structured review (${validated.reason}). Nothing was recorded; the main Session or run orchestrator must review or re-dispatch.\n\n${status.closeout.message}`,
+            message: `The read-only auxiliary reviewer returned an invalid structured review (${validated.reason}). Nothing was recorded; the Domain Lead or run orchestrator must review or re-dispatch.\n\n${status.closeout.message}`,
           }
         }
         const recorded = await recordInternal(root, input.agent, feature, validated.review, {

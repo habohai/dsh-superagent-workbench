@@ -4,7 +4,7 @@
  *
  * The controller is a normal (never subagent-origin) Session whose one durable
  * identity lives in plugin data (`portfolio-controller.json`). It is never a
- * Workspace main Session and never resolves a Workspace from its working
+ * Workspace Domain Lead and never resolves a Workspace from its working
  * directory: every cross-Workspace read or delegate names the Workspace root
  * explicitly. It may read need_you / run status across Workspaces and delegate
  * any (workspace, feature) to a fresh Run Orchestrator under its own grant,
@@ -30,7 +30,7 @@ import type { TaskOperations } from './task-operations.js'
 import { normalizeTaskFeature } from './task-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
-import { WORKSPACE_BATCH_SKILL_NAME } from './skills.js'
+import { WORKSPACE_DISPATCH_SKILL_NAME } from './skills.js'
 import { readOrchestratorFailures } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
@@ -51,11 +51,27 @@ import type {
   BatchItemStatus,
   BatchRecord,
 } from './batch-authorization.js'
+import {
+  RepairRequestStore,
+  openMajorRepairRequests,
+  repairRequestStatePath,
+  requestRepair as recordRepairRequest,
+} from './repair-requests.js'
+import type { RepairRequest } from './repair-requests.js'
+import {
+  PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS,
+  PortfolioRunAuthorityStore,
+  describePortfolioRunAuthorityScope,
+  resolvePortfolioRunAuthorization,
+  runAuthorityCovers,
+} from './portfolio-run-authority.js'
+import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import type {
   WorkspaceRunDelegateResult,
   WorkspaceRunOperations,
   WorkspaceRunTaskPlan,
 } from './workspace-run-operations.js'
+import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
 
 /** Model-facing tool reserved for the one Portfolio Controller Session. */
 export const PORTFOLIO_CONTROLLER_TOOL_NAME = 'superagent_portfolio'
@@ -73,7 +89,7 @@ export const PORTFOLIO_CONTROLLER_SESSION_NAME = 'portfolio-controller'
 export const PORTFOLIO_CONTROLLER_WORKSPACE_TITLE = 'SuperAgent Portfolio Control'
 
 /** Read-only tools the controller may call in addition to its own tool. */
-export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep'] as const
+export const PORTFOLIO_CONTROLLER_READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'ask_user_question'] as const
 
 /** Every tool name a Portfolio Controller Session may call. */
 export const PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST = [
@@ -84,8 +100,11 @@ export const PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST = [
 /** `superagent_portfolio` actions that only schedule or read. */
 export const PORTFOLIO_CONTROLLER_ACTIONS = [
   'workspaces',
+  'dispatch_options',
   'need_you',
   'status',
+  'authority_status',
+  'requestRepair',
   'delegate',
   'batch_authorize',
   'batch_status',
@@ -105,25 +124,30 @@ export function portfolioControllerPrompt(): string {
     'You are the one persistent Portfolio Controller Session of Superagent Workbench. You are not bound to any Workspace.',
     'You schedule work across Workspaces; you never define it.',
     '',
-    'You may use only the read-only tools (read, glob, grep) and `superagent_portfolio`:',
+    'You may use only the read-only tools (read, glob, grep, ask_user_question) and `superagent_portfolio`:',
     '- action "workspaces": list the Superagent Workspaces and their roots.',
+    '- action "dispatch_options": read-only choices for the human `/workspace-dispatch` command: every known requirement as {workspace, workspaceTitle, feature, ready} for the multi-select ask_user_question card, or (with shortIds) resolve {workspaceTitle}.{feature} short ids into full Workspace roots — ambiguous ids return every candidate with its full path, unresolved ids are reported, and nothing is authorized.',
     '- action "need_you": read the person-stage tickets across Workspaces; optional "workspace" root filter.',
     '- action "status": read run status across Workspaces; optional "workspace" and "feature" filters.',
-    '- action "batch_authorize": after the human explicitly invokes /workspace-batch in this Session, authorize the (workspace, feature) pairs they listed (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
+    '- action "authority_status": read the durable human-granted run authority: whether it is active or revoked, its scope (all features of every Workspace, or selected (workspace, feature) pairs), who granted it and when. It never expires; only a human revoke ends it. You cannot grant, widen or revoke it.',
+    '- action "requestRepair": leave one structured repair request for a Workspace Domain Lead instead of only reporting to the human. Name workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), risk (routine or major), phenomenon, evidence and suggestion. The same (workspace, feature, task, kind) refreshes the existing open request instead of adding a row. A routine request only records open. A major request also produces a need_you row marked as needing approval and never enters any execution queue until a human approves it. You may create open only; only the owning Workspace Domain Lead may settle accepted / rejected / stale.',
+    '- action "batch_authorize": after the human explicitly invokes `/workspace-dispatch` in this Session, authorize the (workspace, feature) pairs they chose (items) or all ready features across the known Workspaces (allReady: true). The Host writes batches.json: each item has its own pending state, submission time and 24 hour deadline, and one human command authorizes one batch.',
     '- action "batch_open": open the pending items of an authorized batch by batchId, with a Task Packet plan per item. The Host issues each item its own run grant (authorizedBy = this Session, workspace = that item root) and spawns a Run Orchestrator bound to it. Never name an item outside the batch.',
     '- action "batch_status": read all batches, or one with batchId; sweeps unstarted items past their 24 hour deadline to expired and folds each started item terminal run result.',
     '- action "batch_advance": call after an orchestration report says a feature passed its overall review. It records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Then open the next item with batch_open and its Task Packet plan so the batch continues; if none remains, tell the human the batch ended.',
-    '- action "batch_revoke": after the human explicitly invokes /workspace-batch revoke in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
-    '- action "delegate": schedule one pending item of an authorized batch by naming the explicit Workspace root, the feature, the batch id (batchId) and its Task Packet plan. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it; a feature that no authorized batch names is refused.',
+    '- action "batch_revoke": after the human explicitly invokes `/workspace-dispatch revoke` in this Session, revoke still-pending items of batchId. Started runs continue untouched.',
+    '- action "delegate": schedule one (workspace, feature) by naming the explicit Workspace root, the feature and its Task Packet plan. Your run authority to start it is the union of the durable run authority scope and the authorized batch items: a pair inside the active run authority is schedulable on its own (batchId optional), a pair an authorized batch names is schedulable through that batch, and a pair outside both is refused. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it.',
     '',
     'Always pass the Workspace root explicitly. Never rely on or report a working directory.',
-    'A batch exists only after a human /workspace-batch invocation in this Session. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
+    'A batch exists only after a human `/workspace-dispatch` invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
     'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
     '',
-    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace main Session, and over-privileged calls are refused by the Host.',
+    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
+    '',
+    'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace Domain Lead, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
     '',
-    'Run Orchestrators report to you with the same-tree send_message tool, which wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
+    'Run Orchestrators report through their final answer; the Host parses the report and delivers it to you as a Host message that wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
     '- "completed": the feature finished and its overall review verdict is pass. Confirm with batch_status / batch_advance, report the pass to the human, then continue the batch with the next pending ready item (batch_open with its Task Packet plan). If no next item remains, report that the batch ended and stop.',
     '- "need-human": a feature waits for a person. Keep every other item running — do not stop, revoke or wait for them. Read the ticket with need_you (aggregated across Workspaces; pass workspace to narrow) and surface that need_you item to the human, naming the Workspace, feature, ticket and what it waits for.',
     '- "failed": a run stopped or failed. Report the failure and its stop reason to the human; the other items keep running.',
@@ -158,7 +182,7 @@ export function portfolioControllerToolDenial(
       reason: `Tool ${JSON.stringify(toolName)} is not in the Portfolio Controller whitelist `
         + '(superagent_portfolio and read-only tools). The Portfolio Controller schedules only: creating tickets, '
         + 'changing acceptance criteria, writing Context authority and changing permission boundaries belong to '
-        + 'each Workspace main Session.',
+        + 'each Workspace Domain Lead.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_TOOL_NOT_ALLOWED' },
     }
   }
@@ -170,8 +194,8 @@ export function portfolioControllerToolDenial(
   if (!(PORTFOLIO_CONTROLLER_ACTIONS as readonly string[]).includes(action)) {
     return {
       reason: `Portfolio Controller Sessions may only call superagent_portfolio actions `
-        + '"workspaces", "need_you", "status", "delegate", "batch_authorize", "batch_status", '
-        + '"batch_open", "batch_revoke" and "batch_advance"; action '
+        + '"workspaces", "dispatch_options", "need_you", "status", "authority_status", "requestRepair", "delegate", '
+        + '"batch_authorize", "batch_status", "batch_open", "batch_revoke" and "batch_advance"; action '
         + `${JSON.stringify(action)} is not allowed. The controller schedules only and never defines tickets, `
         + 'acceptance criteria, Context authority or permission boundaries.',
       info: { name: 'SuperagentError', code: 'PORTFOLIO_CONTROLLER_ACTION_FORBIDDEN' },
@@ -390,6 +414,12 @@ const controllerStore = new PortfolioControllerStore()
 /** Process-wide store for the human-authorized batch records. */
 const batchStore = new BatchStore()
 
+/** Process-wide store for the one human-granted controller run authority. */
+const runAuthorityStore = new PortfolioRunAuthorityStore()
+
+/** Process-wide store for the durable repair-request ledger. */
+const repairRequestStore = new RepairRequestStore()
+
 /**
  * The exact-Session-id membership of the one Portfolio Controller. Membership
  * is durable (the record in plugin data), not a live-orchestrator style scope:
@@ -500,11 +530,11 @@ export function withPortfolioControllerWorkspaceBinding(
 export interface PortfolioControllerWorkspaceRow {
   root: string
   title: string
-  mainSessionId?: string
+  planningSessionId?: string
   registered: boolean
 }
 
-/** One person-stage ticket row the controller aggregates across Workspaces. */
+/** One person-stage ticket or open major repair request the controller surfaces. */
 export interface PortfolioControllerNeedYouRow {
   workspace: string
   feature: string
@@ -512,6 +542,14 @@ export interface PortfolioControllerNeedYouRow {
   title: string
   execution: string
   waitsFor?: string
+  /** 'repair-request' only for a derived major-request approval row. */
+  source?: 'repair-request'
+  /** Repair-request kind, when this row is a repair request. */
+  kind?: string
+  /** Repair-request risk, when this row is a repair request. */
+  risk?: string
+  /** True when the row cannot proceed before a human approves it. */
+  approvalRequired?: boolean
 }
 
 /** One run-status row the controller reads across Workspaces. */
@@ -552,10 +590,29 @@ export interface PortfolioControllerNeedYouResult {
   message: string
 }
 
+/** Result of leaving one structured repair request. */
+export interface PortfolioControllerRequestRepairResult {
+  /** The created or refreshed durable request. */
+  request: RepairRequest
+  /** True when a new row was added; false when the open row was refreshed. */
+  created: boolean
+  /** True when the request is major and still needs human approval. */
+  approvalRequired: boolean
+  /** The need_you row a major request produces; absent for routine. */
+  needYou?: PortfolioControllerNeedYouRow
+  message: string
+}
+
 /** Result of the controller's cross-Workspace `status` read. */
 export interface PortfolioControllerStatusResult {
   runs: PortfolioControllerRunRow[]
   warnings: string[]
+  /**
+   * The Host auto-scheduler's readable wake state, when a scheduler is wired.
+   * `awaitingStart: true` means the controller was woken for these candidates
+   * but has not delegated them yet.
+   */
+  autoSchedule?: PortfolioAutoScheduleState
   message: string
 }
 
@@ -610,12 +667,120 @@ export interface PortfolioControllerAdvanceResult {
   message: string
 }
 
+/** Result of reading the durable controller run authority. */
+export interface PortfolioControllerAuthorityResult {
+  /** The stored record, when a human has granted one. */
+  authority?: PortfolioRunAuthorityRecord
+  /** The spec's still-undecided items, verbatim, so the controller never pretends they are settled. */
+  openDecisions: string[]
+  /** The Host auto-scheduler's readable wake state, when a scheduler is wired. */
+  autoSchedule?: PortfolioAutoScheduleState
+  message: string
+}
+
+/** One known requirement offered by the read-only `/workspace-dispatch` options read. */
+export interface PortfolioControllerDispatchOption {
+  /** Full Workspace root path — the value `batch_authorize` takes. */
+  workspace: string
+  /** Workspace display title — the workspace part of a `{workspace}.{feature}` short id. */
+  workspaceTitle: string
+  feature: string
+  /** Whether the feature has a spec and at least one ready Task. */
+  ready: boolean
+}
+
+/** One candidate of an ambiguous `{workspace}.{feature}` short id. */
+export interface PortfolioControllerDispatchCandidate {
+  workspace: string
+  workspaceTitle: string
+  feature: string
+  ready: boolean
+}
+
+/** A short id that matched exactly one known (workspace title, feature) pair. */
+export interface PortfolioControllerDispatchResolution extends PortfolioControllerDispatchOption {
+  shortId: string
+}
+
+/** A short id that matched several known Workspaces sharing one title. */
+export interface PortfolioControllerDispatchAmbiguity {
+  shortId: string
+  candidates: PortfolioControllerDispatchCandidate[]
+}
+
+/** A short id that matched no known (workspace title, feature) pair. */
+export interface PortfolioControllerDispatchUnknown {
+  shortId: string
+  message: string
+}
+
+/** Result of the read-only `/workspace-dispatch` options read and short-id resolution. */
+export interface PortfolioControllerDispatchOptionsResult {
+  /** Every known requirement, for the multi-select card. */
+  options: PortfolioControllerDispatchOption[]
+  /** Short ids that matched exactly one known candidate. */
+  resolved: PortfolioControllerDispatchResolution[]
+  /** Short ids that match several same-named Workspaces; each candidate carries its full root. */
+  ambiguous: PortfolioControllerDispatchAmbiguity[]
+  /** Short ids that matched no known candidate. */
+  unresolved: PortfolioControllerDispatchUnknown[]
+  warnings: string[]
+  message: string
+}
+
+/** One requirement (feature directory) of the bound planning Workspace. */
+export interface PlanningRequirementRow {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether the requirement has a spec file. */
+  hasSpec: boolean
+  /** Whether the requirement has a spec and at least one ready Task. */
+  ready: boolean
+  /** Ready Task ids (the same predicate `dispatch_options` uses). */
+  readyTasks: string[]
+  /** Readable reason when this requirement could not be evaluated. */
+  degraded?: string
+}
+
+/** Result of handing one requirement to the Portfolio Controller from the panel. */
+export interface PlanningRequirementRunResult {
+  status: 'handed-to-controller'
+  workspace: string
+  workspaceTitle: string
+  feature: string
+  controllerSessionId: string
+  message: string
+}
+
 /** Operations the controller Session and the panel entry share. */
 export interface PortfolioControllerOperations {
   /** Ensure and return the one persistent controller Session; panel entry uses it too. */
   ensure(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerSessionResult>
   /** List Workspaces the controller may read or schedule. */
   workspaces(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerWorkspacesResult>
+  /**
+   * Read-only choices for the human `/workspace-dispatch` command: every known
+   * (workspace title, feature) pair, plus optional resolution of
+   * `{workspaceTitle}.{feature}` short ids. It never writes a batch; an
+   * ambiguous id returns every candidate with its full Workspace root so the
+   * human can choose first.
+   */
+  dispatchOptions(input: {
+    agent: Agent
+    shortIds?: string[]
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerDispatchOptionsResult>
+  /**
+   * Hand one ready requirement to the Portfolio Controller after the human
+   * pressed "Run this requirement" in the Domain Lead panel. The Host
+   * relays a `/workspace-dispatch` user message to the controller Session; the
+   * Domain Lead itself issues no run grant.
+   */
+  runRequirement(input: {
+    agent: Agent
+    feature: string
+    signal?: AbortSignal
+  }): Promise<PlanningRequirementRunResult>
   /** Aggregate person-stage tickets across Workspaces (read-only). */
   needYou(input: {
     agent: Agent
@@ -630,7 +795,26 @@ export interface PortfolioControllerOperations {
     signal?: AbortSignal
   }): Promise<PortfolioControllerStatusResult>
   /**
-   * Authorize one batch after the human explicitly invoked /workspace-batch in
+   * Leave one structured repair request for the owning Workspace planning
+   * Session. Only the controller may create open; a major request also derives
+   * a need_you row marked as needing approval and never enters a queue.
+   */
+  requestRepair(input: {
+    agent: Agent
+    workspace: string
+    feature: string
+    task: string
+    kind: string
+    risk: string
+    phenomenon: string
+    evidence?: string
+    suggestion?: string
+    signal?: AbortSignal
+  }): Promise<PortfolioControllerRequestRepairResult>
+  /** Read the durable run authority this controller starts runs from (read-only). */
+  authorityStatus(input: { agent: Agent; signal?: AbortSignal }): Promise<PortfolioControllerAuthorityResult>
+  /**
+   * Authorize one batch after the human explicitly invoked /workspace-dispatch in
    * this Session: the listed items, or all ready features across Workspaces.
    */
   authorizeBatch(input: {
@@ -662,7 +846,7 @@ export interface PortfolioControllerOperations {
     items?: PortfolioControllerBatchItemInput[]
     signal?: AbortSignal
   }): Promise<PortfolioControllerBatchResult>
-  /** Revoke still-pending items of one batch after a human /workspace-batch revoke. */
+  /** Revoke still-pending items of one batch after a human /workspace-dispatch revoke. */
   revokeBatch(input: {
     agent: Agent
     batchId: string
@@ -687,6 +871,16 @@ function errorText(error: unknown): string {
 
 function signalOption(signal: AbortSignal | undefined): { signal?: AbortSignal } {
   return signal === undefined ? {} : { signal }
+}
+
+/**
+ * One readable line about a wake that has not turned into a delegation yet.
+ * Empty unless the auto-scheduler reports a pending `woken but not started`
+ * candidate set, so status text stays unchanged otherwise.
+ */
+function autoScheduleNote(state: PortfolioAutoScheduleState | undefined): string {
+  if (state === undefined || state.awaitingStart !== true) return ''
+  return ` Automatic scheduling: ${state.message}`
 }
 
 function assertController(agent: Agent): void {
@@ -735,8 +929,8 @@ function messageContentText(content: readonly unknown[]): string {
 }
 
 /**
- * Sequence of the latest explicit human `/workspace-batch` invocation in one
- * Session. Like `/workspace-run`, the command is the authorization evidence:
+ * Sequence of the latest explicit human `/workspace-dispatch` invocation in one
+ * Session. The command is the authorization evidence:
  * the Host accepts it either as a real skill invocation or as a user message
  * whose first line names the skill.
  */
@@ -753,12 +947,12 @@ async function latestBatchInvocationSeq(ctx: Context, sessionId: string): Promis
     if (source === undefined || source === null || typeof source !== 'object') continue
     let matches = false
     if (source.kind === 'skill-invocation' && typeof source.name === 'string') {
-      matches = source.name === WORKSPACE_BATCH_SKILL_NAME
+      matches = source.name === WORKSPACE_DISPATCH_SKILL_NAME
     } else if (source.kind === 'user') {
       const text = messageContentText(message.content ?? []).trim()
       const firstLine = (text.split(/\r?\n/u)[0] ?? '').trim()
-      matches = firstLine === `/${WORKSPACE_BATCH_SKILL_NAME}`
-        || firstLine.startsWith(`/${WORKSPACE_BATCH_SKILL_NAME} `)
+      matches = firstLine === `/${WORKSPACE_DISPATCH_SKILL_NAME}`
+        || firstLine.startsWith(`/${WORKSPACE_DISPATCH_SKILL_NAME} `)
     }
     if (!matches) continue
     const seq = Number(event.seq)
@@ -781,15 +975,36 @@ function batchSummary(batch: BatchRecord): string {
     + batch.items.map(item => `\n- ${item.workspace} ${item.feature}: ${item.status}`
       + `${item.grantId === undefined ? '' : ` grant ${item.grantId}`}`
       + `${item.result === undefined ? '' : ` (${item.result})`}`
-      + `${item.reviewPassedAt === undefined ? '' : ` review pass ${item.reviewPassedAt}`}`).join('')
+      + `${item.reviewPassedAt === undefined ? '' : ` review pass ${item.reviewPassedAt}`}`
+      + `${item.reportState === undefined ? '' : ` report ${item.reportState} at ${item.reportedAt ?? 'unknown'}`}`).join('')
 }
 
 function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspaceRow {
   return {
     root: workspace.root,
     title: workspace.title,
-    ...(workspace.mainSessionId === undefined ? {} : { mainSessionId: workspace.mainSessionId }),
+    ...(workspace.planningSessionId === undefined ? {} : { planningSessionId: workspace.planningSessionId }),
     registered: workspace.registered,
+  }
+}
+
+/**
+ * Project one open major repair request into the existing need_you shape. The
+ * row is derived, never a ticket: it carries `needs-approval` so no scheduler
+ * or Domain Lead can mistake it for executable work.
+ */
+function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNeedYouRow {
+  return {
+    workspace: request.workspace,
+    feature: request.feature,
+    id: request.id,
+    title: request.phenomenon,
+    execution: 'needs-approval',
+    waitsFor: 'human approval',
+    source: 'repair-request',
+    kind: request.kind,
+    risk: request.risk,
+    approvalRequired: true,
   }
 }
 
@@ -807,16 +1022,71 @@ export function createPortfolioControllerOperations(
     runs: WorkspaceRunOperations
     store?: PortfolioControllerStore
     batches?: BatchStore
+    authorities?: PortfolioRunAuthorityStore
     runStore?: WorkspaceRunStore
     /** Plugin-owned overall review state read to confirm a review pass. */
     reviews?: FinalReviewStore
+    /** Durable repair-request ledger shared by requestRepair and need_you. */
+    repairRequests?: RepairRequestStore
+    /** Read the Host auto-scheduler's readable wake state for status surfaces. */
+    autoSchedule?: () => PortfolioAutoScheduleState | undefined
   },
 ): PortfolioControllerOperations {
   const { workspace, tasks, runs } = deps
   const store = deps.store ?? controllerStore
   const batches = deps.batches ?? batchStore
+  const authorities = deps.authorities ?? runAuthorityStore
+  const repairRequests = deps.repairRequests ?? repairRequestStore
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
+
+  /**
+   * The Workspace bound to this Domain Lead, from the plugin's stored
+   * planningSessionId (never from a cwd guess). Undefined for every other
+   * Session, including the unbound Portfolio Controller.
+   */
+  async function boundPlanningWorkspace(agent: Agent): Promise<WorkspaceSummary | undefined> {
+    const sessionId = String(agent.session.header.id)
+    const listing = await workspace.list()
+    return listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+  }
+
+  /**
+   * The requirements under one Workspace root, with the same ready predicate
+   * `/workspace-dispatch` uses: a spec file and at least one ready Task. A
+   * feature whose readiness cannot be read is still listed, marked degraded.
+   */
+  async function planningRequirementRows(
+    root: string,
+    agent: Agent,
+    signal: AbortSignal | undefined,
+  ): Promise<PlanningRequirementRow[]> {
+    const features = await listFeatureDirectories(root)
+    const rows: PlanningRequirementRow[] = []
+    for (const feature of features) {
+      signal?.throwIfAborted()
+      const row: PlanningRequirementRow = { feature, hasSpec: false, ready: false, readyTasks: [] }
+      try {
+        const spec = await stat(join(root, '.scratch', feature, 'spec.md'))
+        row.hasSpec = spec.isFile()
+        if (row.hasSpec) {
+          const readiness = await tasks.readiness({
+            agent,
+            feature,
+            workspace: root,
+            ...signalOption(signal),
+          })
+          row.readyTasks = [...readiness.ready]
+          row.ready = row.readyTasks.length > 0
+        }
+      } catch (error) {
+        row.degraded = errorText(error)
+      }
+      rows.push(row)
+    }
+    rows.sort((left, right) => left.feature.localeCompare(right.feature))
+    return rows
+  }
 
   async function controllerPayload(record: PortfolioControllerRecord): Promise<PortfolioControllerSessionResult> {
     return {
@@ -935,10 +1205,13 @@ export function createPortfolioControllerOperations(
         if (item.status !== 'started' || item.grantId === undefined) continue
         const record: WorkspaceRunRecord | undefined = runState.runs[workspaceRunStateKey(item.workspace, item.feature)]
         if (record !== undefined && record.grantId === item.grantId) {
-          // A run suspended in waiting-integration is not terminal: the grant
-          // stays valid and a Host wake message resumes the same run. Keep the
-          // batch item started until the run really completes or stops.
-          if (record.status === 'running' || record.status === 'waiting-integration') continue
+          // A run suspended in waiting-integration or waiting-review is not
+          // terminal: the grant stays valid and a Host message resumes the same
+          // run. Keep the batch item started until the run really completes or
+          // stops (a review with findings is `needs-decision` -> stopped).
+          if (record.status === 'running'
+            || record.status === 'waiting-integration'
+            || record.status === 'waiting-review') continue
           item.status = record.status === 'completed' ? 'completed' : 'stopped'
           item.result = record.status === 'completed'
             ? 'completed'
@@ -1191,7 +1464,131 @@ export function createPortfolioControllerOperations(
     return { newlyPassed, passed }
   }
 
-  return {
+  /**
+   * Claim a pending batch item for one pair when a batch names it, without
+   * requiring one. Used when the durable run authority already covers the
+   * pair: the union allows the start, and a matching pending batch item is
+   * still marked started so the batch bookkeeping stays truthful.
+   */
+  async function claimOptionalBatchItem(
+    pair: { workspace: string; feature: string },
+    batchIdInput: string,
+    now: number,
+  ): Promise<{ batch: BatchRecord; item: BatchItemRecord } | undefined> {
+    return batches.run(async (state) => {
+      sweepExpiredBatchItems(state, now)
+      await reconcileBatchState(state)
+      if (batchIdInput !== '') {
+        const batch = state.batches[batchIdInput]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
+            { batchId: batchIdInput },
+          )
+        }
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        return item !== undefined && item.status === 'pending' ? { batch, item } : undefined
+      }
+      const pending: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
+      for (const batch of Object.values(state.batches)) {
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        if (item !== undefined && item.status === 'pending') pending.push({ batch, item })
+      }
+      if (pending.length > 1) {
+        throw new BatchAuthorizationError(
+          'invalid-request',
+          `(${pair.workspace}, ${pair.feature}) is pending in more than one batch; pass batchId to choose.`,
+          { batches: pending.map(match => match.batch.id) },
+        )
+      }
+      return pending[0]
+    })
+  }
+
+  /**
+   * Claim the pending batch item that authorizes one pair. This is the batch
+   * half of the union: when the durable run authority does not cover the pair,
+   * a pending item of an authorized batch is the only way in, and everything
+   * outside both sources is refused with one readable reason.
+   */
+  async function claimRequiredBatchItem(
+    pair: { workspace: string; feature: string },
+    batchIdInput: string,
+    now: number,
+    authority: PortfolioRunAuthorityRecord | undefined,
+  ): Promise<{ batch: BatchRecord; item: BatchItemRecord }> {
+    return batches.run(async (state) => {
+      sweepExpiredBatchItems(state, now)
+      await reconcileBatchState(state)
+      if (batchIdInput !== '') {
+        const batch = state.batches[batchIdInput]
+        if (batch === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-not-found',
+            `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
+            { batchId: batchIdInput },
+          )
+        }
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        if (item === undefined) {
+          throw new BatchAuthorizationError(
+            'batch-item-not-authorized',
+            `Batch ${batch.id} does not authorize (${pair.workspace}, ${pair.feature}); `
+              + 'the controller opens only items of the authorized batch and never crosses outside it.',
+            { batchId: batch.id, workspace: pair.workspace, feature: pair.feature },
+          )
+        }
+        if (item.status !== 'pending') {
+          throw new BatchAuthorizationError(
+            'batch-item-unavailable',
+            `Batch ${batch.id} item (${pair.workspace}, ${pair.feature}) is ${item.status}, not pending; `
+              + 'only an unstarted, unexpired, unrevoked authorized item can be opened.',
+            { batchId: batch.id, status: item.status },
+          )
+        }
+        return { batch, item }
+      }
+      const matches: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
+      for (const batch of Object.values(state.batches)) {
+        const item = findBatchItem(batch, pair.workspace, pair.feature)
+        if (item !== undefined) matches.push({ batch, item })
+      }
+      const pending = matches.filter(match => match.item.status === 'pending')
+      if (pending.length === 1) return pending[0]!
+      if (pending.length > 1) {
+        throw new BatchAuthorizationError(
+          'invalid-request',
+          `(${pair.workspace}, ${pair.feature}) is pending in more than one batch; pass batchId to choose.`,
+          { batches: pending.map(match => match.batch.id) },
+        )
+      }
+      if (matches.length > 0) {
+        throw new BatchAuthorizationError(
+          'batch-item-unavailable',
+          `The authorized item (${pair.workspace}, ${pair.feature}) is not pending `
+            + `(${matches.map(match => match.item.status).join(', ')}); `
+            + 'only a pending item of an authorized batch can be opened.',
+          { statuses: matches.map(match => match.item.status) },
+        )
+      }
+      const resolution = resolvePortfolioRunAuthorization({
+        ...(authority === undefined ? {} : { authority }),
+        workspace: pair.workspace,
+        feature: pair.feature,
+        batchAuthorized: false,
+      })
+      throw new BatchAuthorizationError(
+        'batch-item-not-authorized',
+        resolution.allowed
+          ? `No authorized batch names (${pair.workspace}, ${pair.feature}) and the run authority does not cover it.`
+          : resolution.reason,
+        { workspace: pair.workspace, feature: pair.feature },
+      )
+    })
+  }
+
+  const operations: PortfolioControllerOperations = {
     async ensure(input) {
       input.signal?.throwIfAborted()
       const existing = await store.read()
@@ -1268,6 +1665,199 @@ export function createPortfolioControllerOperations(
       }
     },
 
+    async dispatchOptions(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const shortIds = Array.isArray(input.shortIds)
+        ? input.shortIds
+          .filter((shortId): shortId is string => typeof shortId === 'string')
+          .map(shortId => shortId.trim())
+          .filter(shortId => shortId !== '')
+        : []
+      const listing = await workspace.list()
+      const options: PortfolioControllerDispatchOption[] = []
+      const warnings: string[] = []
+      for (const target of listing.workspaces) {
+        input.signal?.throwIfAborted()
+        let features: string[]
+        try {
+          features = await listFeatureDirectories(target.root)
+        } catch (error) {
+          warnings.push(`${target.root}: ${errorText(error)}`)
+          continue
+        }
+        for (const feature of features) {
+          input.signal?.throwIfAborted()
+          let ready = false
+          try {
+            const spec = await stat(join(target.root, '.scratch', feature, 'spec.md'))
+            if (spec.isFile()) {
+              const readiness = await tasks.readiness({
+                agent: input.agent,
+                feature,
+                workspace: target.root,
+                ...signalOption(input.signal),
+              })
+              ready = readiness.ready.length > 0
+            }
+          } catch (error) {
+            if (!isNotFound(error)) warnings.push(`${target.root} ${feature}: ${errorText(error)}`)
+          }
+          options.push({ workspace: target.root, workspaceTitle: target.title, feature, ready })
+        }
+      }
+      options.sort((left, right) => (
+        left.workspaceTitle.localeCompare(right.workspaceTitle)
+          || left.workspace.localeCompare(right.workspace)
+          || left.feature.localeCompare(right.feature)
+      ))
+
+      const resolved: PortfolioControllerDispatchResolution[] = []
+      const ambiguous: PortfolioControllerDispatchAmbiguity[] = []
+      const unresolved: PortfolioControllerDispatchUnknown[] = []
+      for (const shortId of shortIds) {
+        const matches = options.filter(option => `${option.workspaceTitle}.${option.feature}` === shortId)
+        if (matches.length === 1) {
+          resolved.push({ shortId, ...matches[0] as PortfolioControllerDispatchOption })
+        } else if (matches.length > 1) {
+          ambiguous.push({
+            shortId,
+            candidates: matches.map(option => ({
+              workspace: option.workspace,
+              workspaceTitle: option.workspaceTitle,
+              feature: option.feature,
+              ready: option.ready,
+            })),
+          })
+        } else {
+          unresolved.push({
+            shortId,
+            message: `No known Workspace title and feature match the short id ${JSON.stringify(shortId)}. `
+              + 'A short id uses the Workspace title (not a directory path) and the feature directory name, '
+              + 'for example <workspaceTitle>.<feature>. Ask the human rather than guessing a root.',
+          })
+        }
+      }
+
+      const lines: string[] = []
+      if (shortIds.length === 0) {
+        lines.push(options.length === 0
+          ? 'No known Workspace requirement is available to dispatch.'
+          : `${options.length} known requirement(s) across ${listing.workspaces.length} Workspace(s) are available to dispatch. `
+            + `Show them on one multi-select ask_user_question card: ${options
+              .map(option => `${option.workspaceTitle} · ${option.feature} (${option.ready ? 'ready' : 'not ready'} at ${option.workspace})`)
+              .join('; ')}.`)
+      } else {
+        if (resolved.length > 0) {
+          lines.push(`Resolved ${resolved.length} short id(s): ${resolved
+            .map(item => `${item.shortId} -> ${item.workspace} ${item.feature}`)
+            .join('; ')}.`)
+        }
+        if (ambiguous.length > 0) {
+          lines.push(`Ambiguous ${ambiguous.length} short id(s): ${ambiguous
+            .map(item => `${item.shortId} matches ${item.candidates
+              .map(candidate => `${candidate.workspaceTitle} ${candidate.feature} at ${candidate.workspace}`)
+              .join(' | ')}`)
+            .join('; ')}. Ask the human to choose the full Workspace root path; do not authorize before the choice.`)
+        }
+        if (unresolved.length > 0) {
+          lines.push(`Unresolved ${unresolved.length} short id(s): ${unresolved
+            .map(item => `${item.shortId} (${item.message})`)
+            .join('; ')}.`)
+        }
+      }
+      if (warnings.length > 0) lines.push(`Warnings: ${warnings.join('; ')}.`)
+      return { options, resolved, ambiguous, unresolved, warnings, message: lines.join(' ') }
+    },
+
+    async runRequirement(input) {
+      input.signal?.throwIfAborted()
+      const bound = await boundPlanningWorkspace(input.agent)
+      if (bound === undefined) {
+        throw new WorkspaceOperationError(
+          'not-main-session',
+          'not-main-session: Only the Domain Lead bound to a Workspace can run one of its requirements from the panel.',
+        )
+      }
+      const requested = typeof input.feature === 'string' ? input.feature : ''
+      let feature: string
+      try {
+        feature = normalizeTaskFeature(requested)
+      } catch {
+        throw new WorkspaceOperationError(
+          'requirement-not-found',
+          `Requirement ${JSON.stringify(requested)} is not a feature directory name under .scratch/ of Workspace ${JSON.stringify(bound.title)}.`,
+        )
+      }
+      const requirements = await planningRequirementRows(bound.root, input.agent, input.signal)
+      const row = requirements.find(candidate => candidate.feature === feature)
+      if (row === undefined) {
+        throw new WorkspaceOperationError(
+          'requirement-not-found',
+          `Requirement ${JSON.stringify(feature)} is not under .scratch/ of Workspace ${JSON.stringify(bound.title)} (${bound.root}).`,
+        )
+      }
+      if (!row.ready) {
+        throw new WorkspaceOperationError(
+          'requirement-not-runnable',
+          row.degraded !== undefined
+            ? `Requirement ${JSON.stringify(feature)} cannot be run because its readiness could not be read: ${row.degraded}`
+            : row.hasSpec
+              ? `Requirement ${JSON.stringify(feature)} cannot be run: it has no ready Task (a spec and at least one ready ticket are required).`
+              : `Requirement ${JSON.stringify(feature)} cannot be run: it has no spec at .scratch/${feature}/spec.md.`,
+        )
+      }
+      let controller: PortfolioControllerSessionResult
+      try {
+        controller = await operations.ensure({ agent: input.agent, signal: input.signal })
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'requirement-handoff-failed',
+          `Could not prepare the Portfolio Controller Session to hand over requirement ${JSON.stringify(feature)}: ${errorText(error)}`,
+        )
+      }
+      // The first line is the human /workspace-dispatch command the Host is
+      // relaying on the human's click. The controller Session reads it as user
+      // input (and DSH injects the workspace-dispatch skill for it), consumes
+      // its sequence when authorizing the batch, and alone issues the grant.
+      const text = [
+        `/workspace-dispatch ${bound.title}.${feature}`,
+        '',
+        `SUPERAGENT_PANEL_RUN_REQUIREMENT ${JSON.stringify({
+          workspace: bound.root,
+          workspaceTitle: bound.title,
+          feature,
+        })}`,
+        '',
+        'The human clicked "Run this requirement" in the Domain Lead panel for this one requirement. '
+          + 'The Host relayed the click as their human /workspace-dispatch instruction. '
+          + 'Authorize exactly this (workspace, feature) and continue with the normal /workspace-dispatch batch flow; '
+          + 'the Domain Lead itself issued no grant.',
+      ].join('\n')
+      try {
+        await ctx.sessionController.prompt({
+          requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+          sessionId: brandString<SessionPromptRequest['sessionId']>(controller.sessionId),
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        }, input.signal ?? new AbortController().signal)
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'requirement-handoff-failed',
+          `Could not hand requirement ${JSON.stringify(feature)} to the Portfolio Controller Session ${controller.sessionId}: ${errorText(error)}`,
+        )
+      }
+      return {
+        status: 'handed-to-controller' as const,
+        workspace: bound.root,
+        workspaceTitle: bound.title,
+        feature,
+        controllerSessionId: controller.sessionId,
+        message: `Handed requirement ${JSON.stringify(feature)} of Workspace ${JSON.stringify(bound.title)} to the Portfolio Controller Session ${controller.sessionId}. `
+          + 'The Domain Lead issued no run grant; the controller authorizes and opens the requirement from its own Session.',
+      }
+    },
+
     async needYou(input) {
       assertController(input.agent)
       input.signal?.throwIfAborted()
@@ -1295,13 +1885,123 @@ export function createPortfolioControllerOperations(
           warnings.push(`${target.root}: ${errorText(error)}`)
         }
       }
+      // need_you is derived, not a stored event: an open major repair request
+      // adds its approval row on every read and disappears once settled.
+      const ticketRows = rows.length
+      let repairRows = 0
+      try {
+        const ledger = await repairRequests.read()
+        for (const target of listing) {
+          input.signal?.throwIfAborted()
+          for (const request of openMajorRepairRequests(ledger, target.root)) {
+            rows.push(repairRequestNeedYouRow(request))
+            repairRows += 1
+          }
+        }
+      } catch (error) {
+        warnings.push(`${repairRequestStatePath()}: ${errorText(error)}`)
+      }
+      const base = ticketRows === 0
+        ? `No person-stage ticket across ${listing.length} Workspace(s).`
+        : `${ticketRows} person-stage ticket(s) across ${listing.length} Workspace(s): `
+          + rows.slice(0, ticketRows).map(row => `${row.workspace} ${row.id}`).join(', ') + '.'
       return {
         tasks: rows,
         warnings,
-        message: rows.length === 0
-          ? `No person-stage ticket across ${listing.length} Workspace(s).`
-          : `${rows.length} person-stage ticket(s) across ${listing.length} Workspace(s): `
-            + rows.map(row => `${row.workspace} ${row.id}`).join(', ') + '.',
+        message: repairRows === 0
+          ? base
+          : `${base} ${repairRows} open major repair request(s) need human approval and are not in any execution queue.`,
+      }
+    },
+
+    async requestRepair(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const requestedRoot = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+      if (requestedRoot === '') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'requestRepair requires an explicit Workspace root; the Portfolio Controller has no cwd binding.',
+        )
+      }
+      const listing = await targets(requestedRoot)
+      const workspaceRoot = listing[0]?.root
+      if (workspaceRoot === undefined) {
+        throw new WorkspaceOperationError(
+          'workspace-not-found',
+          `workspace-not-found: ${requestedRoot} is not a Superagent Workspace known to this plugin.`,
+        )
+      }
+      let feature: string
+      try {
+        feature = normalizeTaskFeature(input.feature)
+      } catch (error) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `requestRepair requires a valid feature directory name under .scratch/: ${errorText(error)}`,
+        )
+      }
+      let featureInfo: Awaited<ReturnType<typeof stat>>
+      try {
+        featureInfo = await stat(join(workspaceRoot, '.scratch', feature))
+      } catch (error) {
+        if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+          throw new WorkspaceOperationError(
+            'invalid-request',
+            `Unknown feature ${JSON.stringify(feature)} in ${workspaceRoot}: there is no .scratch/${feature} directory. `
+              + 'A repair request names an existing feature; it never invents one.',
+          )
+        }
+        throw error
+      }
+      if (!featureInfo.isDirectory()) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Unknown feature ${JSON.stringify(feature)} in ${workspaceRoot}: .scratch/${feature} is not a directory.`,
+        )
+      }
+      const task = typeof input.task === 'string' ? input.task.trim() : ''
+      if (task === '') {
+        throw new WorkspaceOperationError('invalid-request', 'requestRepair requires a non-empty task.')
+      }
+      const phenomenon = typeof input.phenomenon === 'string' ? input.phenomenon.trim() : ''
+      if (phenomenon === '') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'requestRepair requires a non-empty phenomenon: describe what you observed.',
+        )
+      }
+      const outcome = await repairRequests.run(async (state) => recordRepairRequest(state, {
+        workspace: workspaceRoot,
+        feature,
+        task,
+        kind: input.kind,
+        risk: input.risk,
+        phenomenon,
+        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        ...(input.suggestion === undefined ? {} : { suggestion: input.suggestion }),
+        actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
+      }))
+      const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'
+      const needYou = approvalRequired ? repairRequestNeedYouRow(outcome.request) : undefined
+      const action = outcome.created ? 'Recorded' : 'Updated the open'
+      const lines = [
+        `${action} repair request ${outcome.request.id} for ${workspaceRoot} ${feature} ${task} `
+          + `(${outcome.request.kind}, ${outcome.request.risk}, ${outcome.request.status}).`,
+        'It is a suggestion for the owning Workspace Domain Lead, never an execution instruction.',
+      ]
+      if (approvalRequired) {
+        lines.push(
+          'This is a major request: it also appears as a need_you row marked needs-approval and stays out of '
+            + 'every execution queue until a human explicitly approves it.',
+        )
+      }
+      return {
+        request: outcome.request,
+        created: outcome.created,
+        approvalRequired,
+        ...(needYou === undefined ? {} : { needYou }),
+        message: lines.join(' '),
       }
     },
 
@@ -1349,13 +2049,50 @@ export function createPortfolioControllerOperations(
           }
         }
       }
+      const autoSchedule = deps.autoSchedule?.()
       return {
         runs: rows,
         warnings,
-        message: rows.length === 0
+        ...(autoSchedule === undefined ? {} : { autoSchedule }),
+        message: (rows.length === 0
           ? `No run status across ${listing.length} Workspace(s).`
           : rows.map(row => `${row.workspace} ${row.feature}: ${row.status}`
-            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '),
+            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '))
+          + autoScheduleNote(autoSchedule),
+      }
+    },
+
+    async authorityStatus(input) {
+      assertController(input.agent)
+      input.signal?.throwIfAborted()
+      const state = await authorities.read()
+      const authority = state.authority
+      const autoSchedule = deps.autoSchedule?.()
+      if (authority === undefined) {
+        return {
+          openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+          ...(autoSchedule === undefined ? {} : { autoSchedule }),
+          message: 'No Portfolio Controller run authority is recorded. The controller may start a run only for an '
+            + 'item an authorized batch names. Granting the durable run authority still needs the human-only entry '
+            + 'point, which is pending (command name, scope selection UI and granter are undecided).'
+            + autoScheduleNote(autoSchedule),
+        }
+      }
+      const revoked = authority.status === 'revoked'
+      return {
+        authority,
+        openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
+        ...(autoSchedule === undefined ? {} : { autoSchedule }),
+        message: `Portfolio Controller run authority ${authority.id} is ${authority.status}`
+          + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
+          + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
+          + `${describePortfolioRunAuthorityScope(authority.scope)}; it never expires.`
+          + (revoked
+            ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
+            : ' Inside this scope the controller may start a run without a per-run human command, according to the '
+              + 'union with the authorized batch items. While this Session is idle the Host sweeps this scope for '
+              + 'ready features with no active run and wakes the Session to schedule them automatically.')
+          + autoScheduleNote(autoSchedule),
       }
     },
 
@@ -1367,8 +2104,8 @@ export function createPortfolioControllerOperations(
       if (invocationSeq === undefined) {
         throw new BatchAuthorizationError(
           'human-invocation-required',
-          'A batch is authorized only after the human explicitly invokes /workspace-batch in the Portfolio Controller Session. '
-            + 'The model cannot authorize a batch on its own; ask the human to issue /workspace-batch.',
+          'A batch is authorized only after the human explicitly invokes /workspace-dispatch in the Portfolio Controller Session. '
+            + 'The model cannot authorize a batch on its own; ask the human to issue /workspace-dispatch.',
         )
       }
       const allReady = input.allReady === true
@@ -1420,8 +2157,8 @@ export function createPortfolioControllerOperations(
         if (invocationSeq <= consumed) {
           throw new BatchAuthorizationError(
             'human-invocation-consumed',
-            'This /workspace-batch invocation was already consumed by a batch authorization or revoke. '
-              + 'A new batch command needs a new explicit human /workspace-batch invocation.',
+            'This /workspace-dispatch invocation was already consumed by a batch authorization or revoke. '
+              + 'A new batch command needs a new explicit human /workspace-dispatch invocation.',
             { invocationSeq, consumedInvocationSeq: consumed },
           )
         }
@@ -1572,7 +2309,7 @@ export function createPortfolioControllerOperations(
       if (invocationSeq === undefined) {
         throw new BatchAuthorizationError(
           'human-invocation-required',
-          'A batch revoke needs an explicit human /workspace-batch revoke invocation in the Portfolio Controller Session.',
+          'A batch revoke needs an explicit human /workspace-dispatch revoke invocation in the Portfolio Controller Session.',
         )
       }
       const now = Date.now()
@@ -1595,8 +2332,8 @@ export function createPortfolioControllerOperations(
         if (invocationSeq <= consumed) {
           throw new BatchAuthorizationError(
             'human-invocation-consumed',
-            'This /workspace-batch invocation was already consumed by a batch authorization or revoke. '
-              + 'A new batch command needs a new explicit human /workspace-batch invocation.',
+            'This /workspace-dispatch invocation was already consumed by a batch authorization or revoke. '
+              + 'A new batch command needs a new explicit human /workspace-dispatch invocation.',
             { invocationSeq, consumedInvocationSeq: consumed },
           )
         }
@@ -1743,67 +2480,15 @@ export function createPortfolioControllerOperations(
       )
       const batchIdInput = typeof input.batchId === 'string' ? input.batchId.trim() : ''
       const now = Date.now()
-      const claim = await batches.run(async (state) => {
-        sweepExpiredBatchItems(state, now)
-        await reconcileBatchState(state)
-        if (batchIdInput !== '') {
-          const batch = state.batches[batchIdInput]
-          if (batch === undefined) {
-            throw new BatchAuthorizationError(
-              'batch-not-found',
-              `Batch ${JSON.stringify(batchIdInput)} does not exist.`,
-              { batchId: batchIdInput },
-            )
-          }
-          const item = findBatchItem(batch, ready.workspace, ready.feature)
-          if (item === undefined) {
-            throw new BatchAuthorizationError(
-              'batch-item-not-authorized',
-              `Batch ${batch.id} does not authorize (${ready.workspace}, ${ready.feature}); `
-                + 'the controller opens only items of the authorized batch and never crosses outside it.',
-              { batchId: batch.id, workspace: ready.workspace, feature: ready.feature },
-            )
-          }
-          return { batch, item }
-        }
-        const matches: Array<{ batch: BatchRecord; item: BatchItemRecord }> = []
-        for (const batch of Object.values(state.batches)) {
-          const item = findBatchItem(batch, ready.workspace, ready.feature)
-          if (item !== undefined) matches.push({ batch, item })
-        }
-        const pending = matches.filter(match => match.item.status === 'pending')
-        if (pending.length === 1) return pending[0]!
-        if (pending.length > 1) {
-          throw new BatchAuthorizationError(
-            'invalid-request',
-            `(${ready.workspace}, ${ready.feature}) is pending in more than one batch; pass batchId to choose.`,
-            { batches: pending.map(match => match.batch.id) },
-          )
-        }
-        if (matches.length > 0) {
-          throw new BatchAuthorizationError(
-            'batch-item-unavailable',
-            `The authorized item (${ready.workspace}, ${ready.feature}) is not pending `
-              + `(${matches.map(match => match.item.status).join(', ')}); `
-              + 'only a pending item of an authorized batch can be opened.',
-            { statuses: matches.map(match => match.item.status) },
-          )
-        }
-        throw new BatchAuthorizationError(
-          'batch-item-not-authorized',
-          `No authorized batch names (${ready.workspace}, ${ready.feature}). `
-            + 'The controller opens only items a human authorized with /workspace-batch; the Host refuses a delegate outside the batch.',
-          { workspace: ready.workspace, feature: ready.feature },
-        )
-      })
-      if (claim.item.status !== 'pending') {
-        throw new BatchAuthorizationError(
-          'batch-item-unavailable',
-          `Batch ${claim.batch.id} item (${ready.workspace}, ${ready.feature}) is ${claim.item.status}, not pending; `
-            + 'only an unstarted, unexpired, unrevoked authorized item can be opened.',
-          { batchId: claim.batch.id, status: claim.item.status },
-        )
-      }
+      const authority = (await authorities.read()).authority
+      const covered = runAuthorityCovers(authority, ready.workspace, ready.feature)
+      // Union of the two authorization sources: the durable run authority may
+      // start the run on its own; otherwise the pair must be a pending item of
+      // an authorized batch. A matching pending batch item is still recorded
+      // as started when both sources cover the pair, so batches stay truthful.
+      const claim = covered
+        ? await claimOptionalBatchItem(ready, batchIdInput, now)
+        : await claimRequiredBatchItem(ready, batchIdInput, now, authority)
       try {
         const result = await runs.delegate({
           agent: input.agent,
@@ -1812,12 +2497,14 @@ export function createPortfolioControllerOperations(
           plan: input.plan,
           ...signalOption(input.signal),
         })
-        await markBatchItemStarted(claim.batch.id, claim.item.id, result)
+        if (claim !== undefined) await markBatchItemStarted(claim.batch.id, claim.item.id, result)
         return result
       } catch (error) {
-        await markBatchItemFailed(claim.batch.id, claim.item.id, error)
+        if (claim !== undefined) await markBatchItemFailed(claim.batch.id, claim.item.id, error)
         throw error
       }
-    },
+    }
   }
+
+  return operations
 }

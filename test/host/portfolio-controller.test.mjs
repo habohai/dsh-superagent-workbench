@@ -22,6 +22,7 @@ const WORKSPACE_TOOL = 'superagent_workspace'
 const TASK_TOOL = 'superagent_task'
 const CONTEXT_TOOL = 'superagent_context'
 const RUN_TOOL = 'superagent_run'
+const REVIEW_TOOL = 'superagent_review'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
 
 let host
@@ -34,6 +35,7 @@ const handles = []
 const disposers = []
 
 let orchestratorStep = 0
+const reviewedGrants = new Set()
 let handledWakes = 0
 let worker
 let controllerPrompts = 0
@@ -119,9 +121,9 @@ async function writeSpec(workspace, feature) {
   await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
 }
 
-async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
+async function invokeWorkspaceBatch(agent, text = '/workspace-dispatch') {
   agent.followup({
-    id: `workspace-batch-${Math.random().toString(36).slice(2)}`,
+    id: `workspace-dispatch-${Math.random().toString(36).slice(2)}`,
     role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
@@ -131,8 +133,8 @@ async function invokeWorkspaceBatch(agent, text = '/workspace-batch') {
   assert.ok(
     events.some(event => event.type === 'user/message'
       && event.data.source?.kind === 'skill-invocation'
-      && event.data.source?.name === 'workspace-batch'),
-    'the real Host injected the workspace-batch skill instructions for the user message',
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the workspace-dispatch skill instructions for the user message',
   )
 }
 
@@ -177,6 +179,25 @@ before(async () => {
         return
       }
       if (text.includes('Superagent Run Orchestrator')) {
+        if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          const grantId = /"grantId": "([^"]+)"/u.exec(text)?.[1]
+            ?? /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+          if (grantId !== undefined && !reviewedGrants.has(grantId)) {
+            reviewedGrants.add(grantId)
+            const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
+            assert.ok(feature, 'the orchestrator prompt names the feature')
+            yield* emitToolCall(REVIEW_TOOL, {
+              action: 'record',
+              feature,
+              reviewer: 'orchestrator-review',
+              verdict: 'pass',
+              summary: 'The orchestrator reviewed the completed Task set against the spec.',
+            })
+            return
+          }
+          yield* emitText('orchestrator recorded the overall review')
+          return
+        }
         const wakes = wakeMessagesOf(options)
         if (wakes.length > handledWakes) {
           // An integration queue result wakes the suspended orchestrator to
@@ -254,13 +275,13 @@ test('the panel entry ensures one persistent Portfolio Controller Session that i
   const matches = listed.items.filter(row => String(row.sessionId) === sessionId)
   assert.equal(matches.length, 1, 'exactly one persisted controller Session')
 
-  // The controller is a normal Session, not a Workspace main Session and not a subagent.
+  // The controller is a normal Session, not a Workspace Domain Lead and not a subagent.
   const controllerSession = await ctx.sessionQuery.readSession(sessionId)
   assert.notEqual(controllerSession.session.origin, 'subagent')
   assert.equal(controllerModule.portfolioControllerScopes.has(sessionId), true)
 
-  // Without a Workspace it is not a bound main Session: its cwd is the plugin data directory.
-  // A normal main Session cannot use the controller tool.
+  // Without a Workspace it is not a bound Domain Lead: its cwd is the plugin data directory.
+  // A normal Domain Lead cannot use the controller tool.
   const denied = await callTool(ctx, anchor, PORTFOLIO_TOOL, { action: 'workspaces' })
   assert.equal(denied.isError, true)
   assert.match(denied.text, /Portfolio Controller/i)
@@ -320,7 +341,7 @@ test('the controller reads across Workspaces without a cwd binding and delegates
   assert.equal(noRoot.isError, false, 'status without a workspace aggregates every Workspace')
   assert.ok(noRoot.result.value.runs.some(row => row.workspace === second.workspace))
 
-  // A human /workspace-batch command authorizes the item; the controller then
+  // A human /workspace-dispatch command authorizes the item; the controller then
   // delegates that one authorized item in the other Workspace.
   await invokeWorkspaceBatch(controller)
   const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
@@ -373,7 +394,7 @@ test('the controller reads across Workspaces without a cwd binding and delegates
     'utf8',
   ))
   for (const record of Object.values(workspaceState.workspaces)) {
-    assert.notEqual(record.mainSessionId, controllerSessionId)
+    assert.notEqual(record.planningSessionId, controllerSessionId)
   }
 })
 
@@ -458,5 +479,53 @@ test('the controller schedules only: ticket, acceptance, Context, and permission
   })
   assert.equal(noSpec.isError, true)
   assert.match(noSpec.text, /spec/i)
-  assert.equal(missing.agent === controller, false, 'the controller never became the Workspace main Session')
+  assert.equal(missing.agent === controller, false, 'the controller never became the Workspace Domain Lead')
+})
+
+test('a needs-decision-only feature is refused as having no ready Task until the answer reopens it', async () => {
+  const controller = await ensureController()
+  const { workspace, agent: workspaceMain } = await createBoundWorkspace('ctrl-needs-decision')
+  await writeSpec(workspace, 'demo')
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-needs-answer.md',
+    '# 01: Needs a human answer\n\n**What to build:** Finish the widget.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** needs-decision\n**Worker:** none\n'
+      + '**Reports:** 1:needs-decision\n\n## Executions\n\n'
+      + '<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** needs-decision\n- **Worker:** worker-7\n- **Summary:** Which path?\n',
+  )
+
+  // The controller's readiness gate reports the documented deadlock message.
+  await invokeWorkspaceBatch(controller)
+  const refused = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace, feature: 'demo' }],
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /has no ready Task to schedule/)
+
+  // The Workspace Domain Lead records the human answer and reopens the Task.
+  const answered = await callTool(ctx, workspaceMain, TASK_TOOL, {
+    action: 'answer',
+    feature: 'demo',
+    task: 'demo/01',
+    answer: 'Write to .scratch/demo/output.json; keep the existing directory.',
+  })
+  assert.equal(answered.isError, false, answered.text)
+  assert.equal(answered.result.value.task.execution, 'pending')
+  assert.equal(answered.result.value.task.ready, true)
+
+  // The same controller call now authorizes and schedules the reopened Task.
+  await invokeWorkspaceBatch(controller)
+  const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace, feature: 'demo' }],
+  })
+  assert.equal(authorized.isError, false, authorized.text)
+  assert.ok(
+    authorized.result.value.batch.items.some(item => item.workspace === workspace && item.feature === 'demo'),
+    'the reopened feature is authorized for scheduling',
+  )
 })

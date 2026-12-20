@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
+import { provisionTestOrchestrator, setTestAutoReviewPass } from './helpers/test-orchestrator-grant.mjs'
 import {
   emitStructured,
   emitText,
@@ -157,18 +158,19 @@ async function followupUser(agent, text) {
   await agent.whenIdle()
 }
 
+setTestAutoReviewPass(false)
+
 async function runFeature(agent, feature, numbers) {
-  await followupUser(agent, '/workspace-run')
-  const issued = await callTool(ctx, agent, RUN_TOOL, { action: 'issue', feature })
-  assert.equal(issued.isError, false, issued.text)
+  await followupUser(agent, 'run this feature')
+  const issued = await provisionTestOrchestrator(agent, feature)
   const started = await callTool(ctx, agent, RUN_TOOL, {
     action: 'start',
     feature,
-    grantId: issued.result.value.grantId,
+    grantId: issued.grantId,
     plan: numbers.map(number => runPlan(feature, number)),
   })
   assert.equal(started.isError, false, started.text)
-  assert.equal(started.result.value.status, 'completed', started.result.value.message)
+  assert.equal(started.result.value.status, 'waiting-review', started.result.value.message)
   return started.result.value
 }
 
@@ -546,6 +548,95 @@ test('a new Task reopens the review and the next completed Task set gets its own
   const reference = `review:${reviewFile}`
   assert.equal(firstAfterSecond.split(reference).length - 1, 1, 'the first Task keeps its single reference')
   assert.equal(secondAfterSecond.split(reference).length - 1, 1, 'the new last completed Task carries the new reference')
+})
+
+test('a main-session pass review settles a run left in needs-decision and removes its need_you row', async () => {
+  const provider = nextProvider('stale-needs-decision')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-stale-needs-decision', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
+  const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
+
+  // An overall review with findings leaves the run in needs-decision and surfaces
+  // the derived run-needs-decision row in need_you.
+  const findings = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'The first overall review found one gap.',
+    findings: ['The header validation still needs a follow-up Task.'],
+    findingTasks: [{ title: 'Follow up the header validation' }],
+  }))
+  assert.equal(findings.isError, false, findings.text)
+  assert.deepEqual([...findings.result.value.createdTaskIds], ['demo/02'])
+
+  let record = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(record?.status, 'needs-decision')
+  assert.equal(record?.stopReason, 'review-findings')
+
+  const before = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(before.isError, false, before.text)
+  const staleRow = before.result.value.tasks.find(task => task.id === 'run-needs-decision:demo')
+  assert.ok(staleRow, `need_you derives the needs-decision run row: ${before.text}`)
+  assert.equal(staleRow.waitsFor, 'answer')
+
+  // Finish the finding Task without starting another run, so the run record
+  // still sits in needs-decision while the ticket set becomes complete again.
+  for (const state of ['running', 'review', 'done']) {
+    const moved = await callTool(ctx, agent, TASK_TOOL, {
+      action: 'set_execution',
+      feature: 'demo',
+      task: 'demo/02',
+      state,
+      ...(state === 'running' ? { worker: 'worker-followup' } : {}),
+    })
+    assert.equal(moved.isError, false, moved.text)
+  }
+  const reported = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/02',
+    reportStatus: 'done',
+    worker: 'worker-followup',
+    summary: 'The follow-up Task is complete.',
+    reference: 'integration:demo/02',
+  })
+  assert.equal(reported.isError, false, reported.text)
+
+  const stillStale = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(stillStale.isError, false, stillStale.text)
+  assert.ok(
+    stillStale.result.value.tasks.some(task => task.id === 'run-needs-decision:demo'),
+    'the run row stays until the overall review pass is recorded',
+  )
+
+  const pass = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    summary: 'The second overall review covers every current Task and passes.',
+  }))
+  assert.equal(pass.isError, false, pass.text)
+  assert.equal(pass.result.value.review.verdict, 'pass')
+  assert.equal(pass.result.value.review.cycle, 2)
+  assert.deepEqual(
+    [...pass.result.value.review.reviewedTaskIds].sort(),
+    ['demo/01', 'demo/02'],
+    'the pass review covers every current ticket',
+  )
+
+  record = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(record?.status, 'completed', 'the stale needs-decision run record is advanced')
+  assert.equal(record?.stopReason, undefined)
+  assert.equal(record?.stopTaskId, undefined)
+  assert.equal(record?.stopMessage, undefined)
+  assert.equal(record?.stoppedAt, undefined)
+
+  const after = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(after.isError, false, after.text)
+  assert.equal(
+    after.result.value.tasks.some(task => task.id === 'run-needs-decision:demo'),
+    false,
+    `need_you no longer derives the settled run row: ${after.text}`,
+  )
 })
 
 test('an auxiliary reviewer is read-only, has no Task ticket, and records the review once', async () => {

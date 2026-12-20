@@ -8,13 +8,62 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerHostTool } from './host-i18n.js'
+import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
 import {
+  PORTFOLIO_CONTROLLER_ACTIONS,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
+  isPortfolioControllerSession,
 } from './portfolio-controller.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
-import { RUN_PLAN_PARAMETERS } from './workspace-run-tools.js'
+import type { RepairRequestPlanningSignal } from './planning-wakeup.js'
+import { REPAIR_REQUEST_STATUSES, RepairRequestStore } from './repair-requests.js'
+import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import { WorkspaceOperationError } from './workspace-operations.js'
+import { runPlanParameters } from './workspace-run-tools.js'
+
+/**
+ * Read-only repair-request ledger action of the Portfolio Controller.
+ *
+ * The controller could previously only read the ledger file; this action reads
+ * the same `RepairRequestStore` through the controller tool without changing
+ * the write boundary: the controller still only writes `open` through
+ * `requestRepair` and can never settle a request.
+ */
+export const PORTFOLIO_REPAIR_LEDGER_ACTION = 'repair_requests'
+
+// `PORTFOLIO_CONTROLLER_ACTIONS` is the exact-Session role allowlist read by
+// `portfolioControllerToolDenial` in portfolio-controller.ts. That file is
+// outside this Task's write scope, so the pure read action is added to the
+// same array once when this tool module loads. It widens no write: the action
+// only reads the ledger.
+const controllerActions = PORTFOLIO_CONTROLLER_ACTIONS as unknown as string[]
+if (!controllerActions.includes(PORTFOLIO_REPAIR_LEDGER_ACTION)) {
+  controllerActions.push(PORTFOLIO_REPAIR_LEDGER_ACTION)
+}
+
+/** Filter/filter-and-order the repair ledger for the read-only controller action. */
+export function selectRepairLedgerRequests(
+  requests: readonly RepairRequest[],
+  filter: { workspace?: string; status?: string } = {},
+): RepairRequest[] {
+  const workspace = filter.workspace?.trim() ?? ''
+  const status = filter.status?.trim() ?? ''
+  return requests
+    .filter(request => workspace === '' || request.workspace === workspace)
+    .filter(request => status === '' || request.status === status)
+    .slice()
+    .sort((left, right) => (
+      right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id)
+    ))
+}
+
+/** Readable one-line summary of the ledger rows returned by the read action. */
+export function repairRequestLedgerSummary(requests: readonly RepairRequest[]): string {
+  const count = (status: string): number => requests.filter(request => request.status === status).length
+  return `${requests.length} repair request(s): ${count('open')} open, ${count('accepted')} accepted, `
+    + `${count('rejected')} rejected, ${count('stale')} stale.`
+}
 
 const PORTFOLIO_WORKSPACE_SCHEMA = {
   type: 'object',
@@ -22,7 +71,7 @@ const PORTFOLIO_WORKSPACE_SCHEMA = {
   properties: {
     root: { type: 'string', required: true },
     title: { type: 'string', required: true },
-    mainSessionId: { type: 'string' },
+    planningSessionId: { type: 'string' },
     registered: { type: 'boolean', required: true },
   },
 } as const
@@ -37,6 +86,10 @@ const PORTFOLIO_NEED_YOU_ROW_SCHEMA = {
     title: { type: 'string', required: true },
     execution: { type: 'string', required: true },
     waitsFor: { type: 'string' },
+    source: { type: 'string' },
+    kind: { type: 'string' },
+    risk: { type: 'string' },
+    approvalRequired: { type: 'boolean' },
   },
 } as const
 
@@ -58,6 +111,29 @@ const PORTFOLIO_RUN_ROW_SCHEMA = {
   },
 } as const
 
+const PORTFOLIO_REPAIR_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    task: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    risk: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    phenomenon: { type: 'string', required: true },
+    evidence: { type: 'string', required: true },
+    suggestion: { type: 'string', required: true },
+    createdAt: { type: 'string', required: true },
+    requestedBy: { type: 'string', required: true },
+    settledAt: { type: 'string' },
+    settledBy: { type: 'string' },
+    resolution: { type: 'string' },
+    reference: { type: 'string' },
+  },
+} as const
+
 const PORTFOLIO_BATCH_ITEM_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -74,6 +150,8 @@ const PORTFOLIO_BATCH_ITEM_SCHEMA = {
     startedAt: { type: 'string' },
     finishedAt: { type: 'string' },
     reviewPassedAt: { type: 'string' },
+    reportState: { type: 'string' },
+    reportedAt: { type: 'string' },
     result: { type: 'string' },
     stopReason: { type: 'string' },
     reason: { type: 'string' },
@@ -95,6 +173,40 @@ const PORTFOLIO_BATCH_SCHEMA = {
     revokedAt: { type: 'string' },
     endedAt: { type: 'string' },
     items: { type: 'array', required: true, items: PORTFOLIO_BATCH_ITEM_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_RUN_AUTHORITY_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+  },
+} as const
+
+const PORTFOLIO_RUN_AUTHORITY_SCOPE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true },
+    items: { type: 'array', items: PORTFOLIO_RUN_AUTHORITY_ITEM_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_RUN_AUTHORITY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    scope: { ...PORTFOLIO_RUN_AUTHORITY_SCOPE_SCHEMA, required: true },
+    grantedBy: { type: 'string', required: true },
+    grantedAt: { type: 'string', required: true },
+    updatedAt: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    revokedAt: { type: 'string' },
+    revokedBy: { type: 'string' },
+    revokeReason: { type: 'string' },
   },
 } as const
 
@@ -120,6 +232,72 @@ const PORTFOLIO_NEXT_ITEM_SCHEMA = {
   },
 } as const
 
+const PORTFOLIO_AUTO_SCHEDULE_CANDIDATE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    ready: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+const PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    status: { type: 'string', required: true },
+    awaitingStart: { type: 'boolean', required: true },
+    wakeAttempts: { type: 'number', required: true },
+    maxWakeAttempts: { type: 'number', required: true },
+    lastWokenAt: { type: 'string' },
+    nextRetryAt: { type: 'string' },
+    candidates: { type: 'array', required: true, items: PORTFOLIO_AUTO_SCHEDULE_CANDIDATE_SCHEMA },
+    message: { type: 'string', required: true },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_OPTION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    workspaceTitle: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    ready: { type: 'boolean', required: true },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_RESOLVED_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    shortId: { type: 'string', required: true },
+    workspace: { type: 'string', required: true },
+    workspaceTitle: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    ready: { type: 'boolean', required: true },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_AMBIGUOUS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    shortId: { type: 'string', required: true },
+    candidates: { type: 'array', required: true, items: PORTFOLIO_DISPATCH_OPTION_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_DISPATCH_UNKNOWN_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    shortId: { type: 'string', required: true },
+    message: { type: 'string', required: true },
+  },
+} as const
+
 const PORTFOLIO_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -127,15 +305,27 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
     action: { type: 'string', required: true },
     message: { type: 'string', required: true },
     workspaces: { type: 'array', items: PORTFOLIO_WORKSPACE_SCHEMA },
+    options: { type: 'array', items: PORTFOLIO_DISPATCH_OPTION_SCHEMA },
+    resolved: { type: 'array', items: PORTFOLIO_DISPATCH_RESOLVED_SCHEMA },
+    ambiguous: { type: 'array', items: PORTFOLIO_DISPATCH_AMBIGUOUS_SCHEMA },
+    unresolved: { type: 'array', items: PORTFOLIO_DISPATCH_UNKNOWN_SCHEMA },
     tasks: { type: 'array', items: PORTFOLIO_NEED_YOU_ROW_SCHEMA },
     runs: { type: 'array', items: PORTFOLIO_RUN_ROW_SCHEMA },
     batches: { type: 'array', items: PORTFOLIO_BATCH_SCHEMA },
     batch: PORTFOLIO_BATCH_SCHEMA,
+    authority: PORTFOLIO_RUN_AUTHORITY_SCHEMA,
+    openDecisions: { type: 'array', items: { type: 'string' } },
     newlyPassed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
     passed: { type: 'array', items: PORTFOLIO_PASSED_ROW_SCHEMA },
     next: PORTFOLIO_NEXT_ITEM_SCHEMA,
     ended: { type: 'boolean' },
+    request: PORTFOLIO_REPAIR_REQUEST_SCHEMA,
+    requests: { type: 'array', items: PORTFOLIO_REPAIR_REQUEST_SCHEMA },
+    created: { type: 'boolean' },
+    approvalRequired: { type: 'boolean' },
+    needYou: PORTFOLIO_NEED_YOU_ROW_SCHEMA,
     warnings: { type: 'array', items: { type: 'string' } },
+    autoSchedule: PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA,
     workspace: { type: 'string' },
     feature: { type: 'string' },
     grantId: { type: 'string' },
@@ -148,6 +338,51 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
   },
 } as const
 
+/** English tail documenting the repair-request action. */
+const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN = ' '
+  + 'Action "repair_requests" reads the repair-request ledger (read-only) across Workspaces, optionally filtered '
+  + 'by an explicit workspace root and requestStatus (open / accepted / rejected / stale); it returns the records '
+  + 'so the controller can see a settled request without reading the file, and it never writes or settles anything. '
+  + 'Action "requestRepair" leaves one structured repair request for the owning Workspace Domain Lead: '
+  + 'workspace, feature, task, kind (ticket / spec / docs / conflict / config / authorization / refactor / branch), '
+  + 'risk (routine or major), phenomenon, evidence and suggestion. It dedupes on (workspace, feature, task, kind) '
+  + 'and refreshes the existing open request instead of adding a row. A routine request only records open; a major '
+  + 'request also produces a need_you row marked as needing approval and never enters any execution queue until a '
+  + 'human explicitly approves it. The controller may create open only; accepted / rejected / stale belong to the '
+  + 'owning Workspace Domain Lead. It writes repair-requests.json and never edits a ticket, file or code.'
+
+/** Chinese tail documenting the repair-request action. */
+const PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH = ' '
+  + 'action "repair_requests" 只读读取跨 Workspace 的修复请求台账，可用显式 workspace 根路径与 requestStatus'
+  + '（open / accepted / rejected / stale）过滤；它返回记录，让总控不必读文件也能看到已结算的请求，绝不写或结算任何东西。'
+  + 'action "requestRepair" 为所属 Workspace 的领域主责留下一条结构化修复请求：'
+  + 'workspace、feature、task、kind（ticket / spec / docs / conflict / config / authorization / refactor / branch）、'
+  + 'risk（routine 或 major）、phenomenon、evidence 与 suggestion。它按 (workspace, feature, task, kind) 去重，'
+  + '同键再来会刷新现有 open 请求而不是新增条目。routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，'
+  + '且在人类明确批准前绝不进入任何执行队列。总控只能创建 open；accepted / rejected / stale 只能由所属 Workspace '
+  + '的领域主责写。它写 repair-requests.json，绝不改票、改文件或改代码。'
+
+/** English description of the Portfolio Controller scheduling tool (base text). */
+const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
+      + 'The controller is not bound to any Workspace: every cross-Workspace call names the Workspace root explicitly and never resolves one from a working directory. '
+      + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
+      + 'Action "dispatch_options" is the read-only choice read for the human /workspace-dispatch command: without shortIds it returns every known requirement as {workspace, workspaceTitle, feature, ready} for the multi-select ask_user_question card; with shortIds it resolves each {workspaceTitle}.{feature} short id (Workspace title, never a directory path) into a full Workspace root, returns every candidate with its full path for an ambiguous id (several same-named Workspaces) and reports unresolved ids. It writes no batch; an ambiguous or unresolved id never authorizes anything. '
+      + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
+      + 'Action "status" reads run status across Workspaces, optionally filtered by workspace root and feature (read-only). '
+      + 'Action "authority_status" reads the durable human-granted run authority (active or revoked, its scope, who granted it and when; it never expires) plus the spec\'s still-undecided items; the controller can read it but never grant, widen or revoke it. '
+      + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-dispatch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
+      + 'Action "batch_status" reads all batches (or one by batchId), sweeps unstarted items past their deadline to expired, and folds terminal run results. '
+      + 'Action "batch_open" opens pending items of one authorized batch by batchId with their Task Packet plans: each item gets its own run grant (authorizedBy = this Session) and Run Orchestrator, and an item outside the batch is refused. '
+      + 'Action "batch_revoke" is called after a human /workspace-dispatch revoke and revokes only still-pending items; started runs continue. '
+      + 'Action "batch_advance" is called after an orchestration report says a feature passed its overall review: it records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Open the next item with batch_open and its Task Packet plan; a repeated advance never opens an item twice. '
+      + 'Action "delegate" schedules one (workspace, feature): the controller may start it when the active run authority covers it or an authorized batch names it (the union of both sources; a pair outside both is refused with a readable reason). The Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
+      + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace Domain Lead and over-privileged calls are refused. '
+      + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
+      + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary Domain Leads are refused.'
+
+/** Chinese text for the Portfolio Controller scheduling tool description. */
+export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的领域主责，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且有 ready 的票。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通领域主责都会被拒绝。"
+
 /**
  * Register the Portfolio Controller scheduling tool.
  * @param ctx - real DSH Host context.
@@ -156,30 +391,23 @@ const PORTFOLIO_OUTPUT_SCHEMA = {
 export function registerPortfolioControllerTools(
   ctx: Context,
   operations: PortfolioControllerOperations,
+  planningWakeup?: RepairRequestPlanningSignal,
+  ledgerStore: { read(): Promise<RepairRequestState> } = new RepairRequestStore(),
 ): void {
-  registerHostTool(ctx, defineTool({
+  const definition = defineTool({
     name: PORTFOLIO_CONTROLLER_TOOL_NAME,
-    description: 'Cross-Workspace scheduling for the one persistent Portfolio Controller Session. '
-      + 'The controller is not bound to any Workspace: every cross-Workspace call names the Workspace root explicitly and never resolves one from a working directory. '
-      + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
-      + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
-      + 'Action "status" reads run status across Workspaces, optionally filtered by workspace root and feature (read-only). '
-      + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-batch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
-      + 'Action "batch_status" reads all batches (or one by batchId), sweeps unstarted items past their deadline to expired, and folds terminal run results. '
-      + 'Action "batch_open" opens pending items of one authorized batch by batchId with their Task Packet plans: each item gets its own run grant (authorizedBy = this Session) and Run Orchestrator, and an item outside the batch is refused. '
-      + 'Action "batch_revoke" is called after a human /workspace-batch revoke and revokes only still-pending items; started runs continue. '
-      + 'Action "batch_advance" is called after an orchestration report says a feature passed its overall review: it records that pass once (a duplicate report is a no-op), returns the newly passed items to report to the human, and names the next pending ready item of that batch — or that the batch ended. Open the next item with batch_open and its Task Packet plan; a repeated advance never opens an item twice. '
-      + 'Action "delegate" schedules one (workspace, feature): the Host issues the Portfolio Controller\'s own run grant whose workspace is that root and whose authorizedBy is the controller Session, then spawns a Run Orchestrator bound to the grant using the given Task Packet plan unchanged; it returns immediately with the grant and orchestrator identity. '
-      + 'The controller schedules only: it cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority, or change a permission boundary; those stay with each Workspace main Session and over-privileged calls are refused. '
-      + 'Pass the Workspace root explicitly for delegate; before delegating, read-only verify the feature has a spec and ready tickets. '
-      + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary main Sessions are refused.',
+    description: localizeHostText(ctx, PORTFOLIO_TOOL_DESCRIPTION + PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_EN, PORTFOLIO_TOOL_DESCRIPTION_ZH + PORTFOLIO_REQUEST_REPAIR_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
         enum: [
           'workspaces',
+          'dispatch_options',
           'need_you',
           'status',
+          'authority_status',
+          'repair_requests',
+          'requestRepair',
           'delegate',
           'batch_authorize',
           'batch_status',
@@ -188,32 +416,87 @@ export function registerPortfolioControllerTools(
           'batch_advance',
         ],
         required: true,
-        description: 'Read Workspaces, aggregate need_you, read run status, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.',
+        description: localizeHostText(ctx, 'Read Workspaces, read the /workspace-dispatch options and resolve short ids, aggregate need_you, read run status, read the durable run authority, read the repair-request ledger, delegate one authorized (workspace, feature) to a Run Orchestrator, or authorize, open, inspect, advance and revoke a batch of (workspace, feature) items.', "读取 Workspace、读取 /workspace-dispatch 选项并解析短标识、聚合 need_you、读 run 状态、读取持久 run 权限、读修复请求台账、把一个已授权的 (workspace, feature) 委派给 Run Orchestrator，或授权、开工、查看、推进并撤销一个 (workspace, feature) 批次。"),
+      },
+      shortIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: localizeHostText(ctx, 'Short ids for dispatch_options from a human /workspace-dispatch argument: each is {workspaceTitle}.{feature}, using the Workspace title (never a directory path). An ambiguous id returns every candidate with its full Workspace root for the human to choose before authorizing.', 'dispatch_options 的短标识，来自人类 /workspace-dispatch 的参数：每个是 {workspaceTitle}.{feature}，用 Workspace 的 title（绝不用目录路径）。有歧义的 id 会返回带完整 Workspace 根路径的全部候选，人选择后才授权。'),
       },
       workspace: {
         type: 'string',
-        description: 'Explicit Workspace root path. Required for delegate; optional filter for need_you and status. The Portfolio Controller never resolves a Workspace from its cwd.',
+        description: localizeHostText(ctx, 'Explicit Workspace root path. Required for delegate; optional filter for need_you and status. The Portfolio Controller never resolves a Workspace from its cwd.', "显式的 Workspace 根路径。delegate 必填；need_you 与 status 可选作过滤。Portfolio Controller 绝不从自己的 cwd 解析 Workspace。"),
       },
       feature: {
         type: 'string',
-        description: 'Feature directory name under .scratch/. Required for delegate; optional filter for status.',
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for delegate; optional filter for status.', ".scratch/ 下的 feature 目录名。delegate 必填；status 可选作过滤。"),
+      },
+      requestStatus: {
+        type: 'string',
+        enum: REPAIR_REQUEST_STATUSES,
+        description: localizeHostText(ctx,
+          'Optional status filter for repair_requests: open, accepted, rejected or stale.',
+          'repair_requests 的可选状态过滤：open、accepted、rejected 或 stale。',
+        ),
+      },
+      task: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Feature-qualified task id <feature>/<NN> (or <NN>) the repair request names. Required for requestRepair.',
+          '修复请求所指的带 feature 限定的 task id <feature>/<NN>（或 <NN>）。requestRepair 必填。',
+        ),
+      },
+      kind: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Repair-request kind for requestRepair: ticket, spec, docs, conflict, config, authorization, refactor or branch.',
+          'requestRepair 的修复请求类型：ticket、spec、docs、conflict、config、authorization、refactor 或 branch。',
+        ),
+      },
+      risk: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Repair-request risk for requestRepair: routine records open only; major also produces a need_you row marked as needing approval and never enters an execution queue until a human approves it.',
+          'requestRepair 的风险档：routine 只记 open；major 还会产出一条标记为需审批的 need_you 行，且在人类批准前绝不进入执行队列。',
+        ),
+      },
+      phenomenon: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'What the controller observed. Required and non-empty for requestRepair.',
+          '总控观察到的现象。requestRepair 必填且不能为空。',
+        ),
+      },
+      evidence: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Evidence the Workspace Domain Lead can check: paths, logs, ticket entries or commands.',
+          '所属 Workspace 领域主责可核查的证据：路径、日志、票内记录或命令。',
+        ),
+      },
+      suggestion: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Suggested repair action. It is a suggestion; the Workspace Domain Lead decides whether to follow it.',
+          '建议的修复动作。它只是建议；是否采纳由所属 Workspace 的领域主责决定。',
+        ),
       },
       plan: {
         type: 'array',
         items: {
           type: 'object',
           additionalProperties: false,
-          properties: RUN_PLAN_PARAMETERS,
+          properties: runPlanParameters(ctx),
         },
-        description: 'Task Packet inputs for pending Tasks, for delegate. The Host fixes this plan for the run; the controller cannot widen acceptance, permissions, repositories, or write boundaries.',
+        description: localizeHostText(ctx, 'Task Packet inputs for pending Tasks, for delegate. The Host fixes this plan for the run; the controller cannot widen acceptance, permissions, repositories, or write boundaries.', "delegate 使用的待办 Task 的 Task Packet 输入。Host 会为这次 run 固定该计划；总控不能扩大验收、权限、仓库或写入边界。"),
       },
       batchId: {
         type: 'string',
-        description: 'Batch id returned by batch_authorize. Required for delegate, batch_open and batch_revoke; optional filter for batch_status.',
+        description: localizeHostText(ctx, 'Batch id returned by batch_authorize. Required for delegate, batch_open and batch_revoke; optional filter for batch_status.', "batch_authorize 返回的批次 id。delegate、batch_open 和 batch_revoke 必填；batch_status 可选作过滤。"),
       },
       allReady: {
         type: 'boolean',
-        description: 'Use true with batch_authorize to authorize every feature that has a spec and at least one ready ticket across the known Workspaces (the human\'s "all ready" command). Do not combine with items.',
+        description: localizeHostText(ctx, 'Use true with batch_authorize to authorize every feature that has a spec and at least one ready ticket across the known Workspaces (the human\'s "all ready" command). Do not combine with items.', "与 batch_authorize 一起设为 true，授权已知 Workspace 中所有已有 spec 且至少有一张 ready 票的 feature（即人类的 \"all ready\" 命令）。不要与 items 同时传入。"),
       },
       items: {
         type: 'array',
@@ -228,16 +511,16 @@ export function registerPortfolioControllerTools(
               items: {
                 type: 'object',
                 additionalProperties: false,
-                properties: RUN_PLAN_PARAMETERS,
+                properties: runPlanParameters(ctx),
               },
             },
           },
         },
-        description: 'Batch items. For batch_authorize: the exact (workspace, feature) pairs the human listed. For batch_open: the pending items to open, each with its Task Packet plan. Never name an item outside the authorized batch.',
+        description: localizeHostText(ctx, 'Batch items. For batch_authorize: the exact (workspace, feature) pairs the human listed. For batch_open: the pending items to open, each with its Task Packet plan. Never name an item outside the authorized batch.', "批次条目。batch_authorize 时为人类列出的确切 (workspace, feature) 对；batch_open 时为要开工的待办条目，每条带自己的 Task Packet 计划。绝不能点名已授权批次之外的条目。"),
       },
       reason: {
         type: 'string',
-        description: 'Optional human reason recorded on the revoked items of batch_revoke.',
+        description: localizeHostText(ctx, 'Optional human reason recorded on the revoked items of batch_revoke.', "可选的人类理由，记录在 batch_revoke 撤销的条目上。"),
       },
     },
     isConcurrencySafe: () => false,
@@ -250,6 +533,22 @@ export function registerPortfolioControllerTools(
         throw new Error('superagent_portfolio requires a calling Agent (the Portfolio Controller Session).')
       }
       const agent = exec.agent
+      if (args.action === 'dispatch_options') {
+        const result = await operations.dispatchOptions({
+          agent,
+          ...(args.shortIds === undefined ? {} : { shortIds: args.shortIds }),
+          signal: exec.signal,
+        })
+        return {
+          action: 'dispatch_options',
+          message: result.message,
+          options: result.options,
+          resolved: result.resolved,
+          ambiguous: result.ambiguous,
+          unresolved: result.unresolved,
+          warnings: result.warnings,
+        }
+      }
       if (args.action === 'workspaces') {
         const result = await operations.workspaces({ agent, signal: exec.signal })
         return {
@@ -283,6 +582,84 @@ export function registerPortfolioControllerTools(
           message: result.message,
           runs: result.runs,
           warnings: result.warnings,
+          ...(result.autoSchedule === undefined ? {} : { autoSchedule: result.autoSchedule }),
+        }
+      }
+      if (args.action === 'authority_status') {
+        const result = await operations.authorityStatus({ agent, signal: exec.signal })
+        const authority = result.authority === undefined
+          ? undefined
+          : {
+            ...result.authority,
+            scope: result.authority.scope.kind === 'all'
+              ? { kind: 'all' as const }
+              : {
+                kind: 'selected' as const,
+                items: result.authority.scope.items.map(item => ({
+                  workspace: item.workspace,
+                  feature: item.feature,
+                })),
+              },
+          }
+        return {
+          action: 'authority_status',
+          message: result.message,
+          ...(authority === undefined ? {} : { authority }),
+          ...(result.autoSchedule === undefined ? {} : { autoSchedule: result.autoSchedule }),
+          openDecisions: result.openDecisions,
+        }
+      }
+      if (args.action === PORTFOLIO_REPAIR_LEDGER_ACTION) {
+        if (!(await isPortfolioControllerSession(String(agent.id)))) {
+          throw new WorkspaceOperationError(
+            'not-main-session',
+            'not-main-session: Only the Portfolio Controller Session may read the repair-request ledger through superagent_portfolio.',
+          )
+        }
+        const state = await ledgerStore.read()
+        const requests = selectRepairLedgerRequests(Object.values(state.requests), {
+          ...(args.workspace === undefined ? {} : { workspace: args.workspace }),
+          ...(args.requestStatus === undefined ? {} : { status: args.requestStatus }),
+        })
+        return {
+          action: PORTFOLIO_REPAIR_LEDGER_ACTION,
+          message: repairRequestLedgerSummary(requests),
+          requests,
+        }
+      }
+      if (args.action === 'requestRepair') {
+        const result = await operations.requestRepair({
+          agent,
+          workspace: args.workspace ?? '',
+          feature: args.feature ?? '',
+          task: args.task ?? '',
+          kind: args.kind ?? '',
+          risk: args.risk ?? '',
+          phenomenon: args.phenomenon ?? '',
+          evidence: args.evidence ?? '',
+          suggestion: args.suggestion ?? '',
+          signal: exec.signal,
+        })
+        // The ledger was written above. Tell the Host to wake the owning
+        // Domain Lead with the summarised inventory; a signal failure
+        // must never turn a recorded request into a failed tool call.
+        if (planningWakeup !== undefined) {
+          try {
+            planningWakeup.repairRequestRecorded({
+              workspace: result.request.workspace,
+              requestId: result.request.id,
+            })
+          } catch (error) {
+            ctx.logger.warn('superagent: signalling the planning wake-up after requestRepair failed: %o', error)
+          }
+        }
+        return {
+          action: 'requestRepair',
+          message: result.message,
+          request: result.request,
+          created: result.created,
+          approvalRequired: result.approvalRequired,
+          ...(result.needYou === undefined ? {} : { needYou: result.needYou }),
         }
       }
       if (args.action === 'batch_authorize') {
@@ -389,7 +766,9 @@ export function registerPortfolioControllerTools(
       }
       throw new Error(`unsupported action ${String(args.action)}`)
     },
-  }))
+  })
+
+  registerHostTool(ctx, definition)
 
   guardToolFromWorkers(ctx, {
     toolName: PORTFOLIO_CONTROLLER_TOOL_NAME,

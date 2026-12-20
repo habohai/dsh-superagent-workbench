@@ -54,7 +54,7 @@ async function createBoundWorkspace(label) {
   const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
     action: 'create',
     path: workspacePath,
-    title: 'Context Workspace',
+    title: `${label} Context Workspace`,
   })
   assert.equal(created.isError, false, created.text)
   return { agent, root: await realpath(workspacePath), base }
@@ -73,7 +73,7 @@ function record(overrides = {}) {
   }
 }
 
-test('the bound main Session appends a context record with all required fields', async () => {
+test('the bound Domain Lead appends a context record with all required fields', async () => {
   const { agent, root } = await createBoundWorkspace('context-append')
   const ledgerPath = join(root, 'docs', 'notes', 'context.md')
   await assert.rejects(stat(ledgerPath), { code: 'ENOENT' })
@@ -323,7 +323,7 @@ test('supersedes atomically updates older records while preserving history and u
   assert.equal(await readFile(ledgerPath, 'utf8'), beforeReject)
 })
 
-test('only the bound main Session may append; other Sessions and non-Workspace Sessions are rejected', async () => {
+test('only the bound Domain Lead may append; other Sessions and non-Workspace Sessions are rejected', async () => {
   const { agent: main, root, base } = await createBoundWorkspace('context-main-only')
   const ledgerPath = join(root, 'docs', 'notes', 'context.md')
   const other = await newAgent('context-other', root)
@@ -333,10 +333,10 @@ test('only the bound main Session may append; other Sessions and non-Workspace S
   )
   const rejected = await callTool(ctx, other, CONTEXT_TOOL, record({
     id: 'ctx-2026-12-15-010',
-    statement: 'Not the bound main Session.',
+    statement: 'Not the bound Domain Lead.',
   }))
   assert.equal(rejected.isError, true)
-  assert.match(rejected.text, /main Session|bound/i)
+  assert.match(rejected.text, /Domain Lead|bound/i)
   await assert.rejects(stat(ledgerPath), { code: 'ENOENT' })
 
   const outsider = await newAgent('context-outsider', base)
@@ -349,7 +349,7 @@ test('only the bound main Session may append; other Sessions and non-Workspace S
 
   const accepted = await callTool(ctx, main, CONTEXT_TOOL, record({
     id: 'ctx-2026-12-15-012',
-    statement: 'The bound main Session writes.',
+    statement: 'The bound Domain Lead writes.',
   }))
   assert.equal(accepted.isError, false, accepted.text)
   assert.match(await readFile(ledgerPath, 'utf8'), /ctx-2026-12-15-012/)
@@ -395,7 +395,7 @@ test('Workers do not see the context write tool and cannot append', async () => 
 
   assert.ok(
     ctx.tools.getAll(main).some(entry => entry.name === CONTEXT_TOOL),
-    'the main Session sees the context tool',
+    'the Domain Lead sees the context tool',
   )
   assert.equal(
     ctx.tools.getAll(worker).some(entry => entry.name === CONTEXT_TOOL),

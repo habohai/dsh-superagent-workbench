@@ -51,11 +51,12 @@ test('package metadata, locales, icon, detail and skill assets are shippable', (
     assert.ok(text.includes(readme === 'README.md' ? 'README.en.md' : 'README.md'), `${readme} language switch`)
   }
   assert.ok(existsSync(new URL('assets/skills/workspace-init.md', root)))
-  assert.ok(existsSync(new URL('assets/skills/workspace-run.md', root)))
+  assert.ok(existsSync(new URL('assets/skills/workspace-dispatch.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-grill-with-docs.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-to-spec.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-to-tickets.md', root)))
-  assert.ok(existsSync(new URL('assets/skills/workspace-implement-spec.md', root)))
   assert.ok(existsSync(new URL('assets/skills/workspace-report-bug.md', root)))
-  assert.ok(existsSync(new URL('assets/skills/workspace-batch.md', root)))
+  for (const removed of ['workspace-run.md', 'workspace-implement-spec.md', 'workspace-batch.md']) {
+    assert.equal(existsSync(new URL(`assets/skills/${removed}`, root)), false, `${removed} is removed`)
+  }
 })

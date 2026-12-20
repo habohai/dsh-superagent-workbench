@@ -30,15 +30,22 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.match(prompt, /permission/i)
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('need_you'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('status'))
+  assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('authority_status'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('delegate'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_authorize'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_status'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_open'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_revoke'))
   assert.ok(PORTFOLIO_CONTROLLER_ACTIONS.includes('batch_advance'))
-  assert.match(prompt, /workspace-batch/)
+  assert.match(prompt, /workspace-dispatch/)
   assert.match(prompt, /batch_authorize/)
+  assert.match(prompt, /authority_status/)
+  assert.match(prompt, /run authority/u)
+  assert.match(prompt, /SUPERAGENT_AUTO_SCHEDULE/u)
+  assert.match(prompt, /without waiting for a per-run human command/u)
   assert.match(prompt, /SUPERAGENT_REPORT <state>/u)
+  assert.match(prompt, /Host message/u)
+  assert.equal(prompt.includes('send_message'), false, 'the controller prompt no longer names a messaging tool')
   assert.match(prompt, /- "completed":/u)
   assert.match(prompt, /- "need-human":/u)
   assert.match(prompt, /- "failed":/u)
@@ -48,7 +55,7 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
 test('the Portfolio Controller whitelist allows only its own tool and read-only tools', () => {
   assert.deepEqual(
     [...PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST],
-    ['read', 'glob', 'grep', PORTFOLIO_CONTROLLER_TOOL_NAME],
+    ['read', 'glob', 'grep', 'ask_user_question', PORTFOLIO_CONTROLLER_TOOL_NAME],
   )
   assert.equal(PORTFOLIO_CONTROLLER_TOOL_NAME, 'superagent_portfolio')
 })
@@ -64,13 +71,16 @@ test('only the exact controller Session is subject to the controller role guard'
     assert.equal(portfolioControllerToolDenial('controller-session', 'read', {}), undefined)
     assert.equal(portfolioControllerToolDenial('controller-session', 'glob', {}), undefined)
     assert.equal(portfolioControllerToolDenial('controller-session', 'grep', {}), undefined)
+    assert.equal(portfolioControllerToolDenial('controller-session', 'ask_user_question', {}), undefined)
     assert.equal(
       portfolioControllerToolDenial('controller-session', 'superagent_portfolio', { action: 'workspaces' }),
       undefined,
     )
     for (const action of [
+      'dispatch_options',
       'need_you',
       'status',
+      'authority_status',
       'delegate',
       'batch_authorize',
       'batch_status',

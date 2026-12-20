@@ -99,6 +99,7 @@ test('honours the configured worker.maxConcurrent below the default', async () =
     },
   ])))
   registerAdapter(provider, scriptedMain({
+    ctx,
     mainRunArgs: {
       action: 'start',
       plan: ['01', '02', '03'].map(number => runPlan('demo', number)),
@@ -113,7 +114,7 @@ test('honours the configured worker.maxConcurrent below the default', async () =
   agent.followup({
     id: 'config-limit-user',
     role: 'user',
-    content: [{ type: 'text', text: '/workspace-run' }],
+    content: [{ type: 'text', text: 'run this feature' }],
     source: { kind: 'user' },
   })
   const idle = agent.whenIdle()

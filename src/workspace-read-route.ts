@@ -3,16 +3,25 @@
  *
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
- * read-only `overview`, `init-status`, and `need-you` reads, resolves the live
- * Agent from the request's current Session id, and calls the same
- * Workspace/Init/Task operations the panel session command uses. It never
+ * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`
+ * and `state` reads, resolves the live Agent from the request's current Session
+ * id, and calls the same Workspace/Init/Task operations the panel session
+ * command uses. `state` is the same feature-state projection the
+ * `superagent_status` tool returns; both call `createFeatureStateReader`
+ * (which wraps the one `feature-state.ts` derivation) and neither entry
+ * writes. `activity` is the Session panel's run activity read: it copies that
+ * same feature-state projection and adds the run's tickets and its real
+ * suspension wait from the run and integration queue records. The route never
  * creates an Agent, mutates Workspace state, or exposes a write action. When
  * WebServer is absent the plugin still loads and the Client keeps its
- * session-command fallback.
+ * session-command fallback (the `repositories` and `activity` reads have no
+ * command fallback).
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createGitRunner } from './git-runner.js'
+import type { GitRunner } from './git-runner.js'
 import type { InitOperations } from './init-operations.js'
 import {
   WORKSPACE_PANEL_READ_PATH,
@@ -23,6 +32,35 @@ import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
+import { createFeatureStateReader } from './feature-state-tools.js'
+import type { FeatureStateReader } from './feature-state-tools.js'
+import { createWorkspaceRepositoriesReader } from './repository-state.js'
+import type { WorkspaceRepositoriesReader } from './repository-state.js'
+import { createWorkspaceRunActivityReader } from './run-activity.js'
+import type { WorkspaceRunActivityReader } from './run-activity.js'
+
+/**
+ * Conservative Git limits for the direct `handleWorkspaceReadRequest` default.
+ * The plugin registration passes the shared runner configured by `Config.git`,
+ * so this default only applies to callers that invoke the handler without it.
+ */
+const DEFAULT_READ_GIT_LIMITS = { timeoutMs: 30_000, concurrency: 2 } as const
+
+/**
+ * The read actions this route accepts. They are the shared panel contract
+ * actions (including `activity`) plus `state`, which this route adds for the
+ * feature-state read and which the Client itself does not request directly.
+ */
+type WorkspaceReadRouteAction = WorkspacePanelReadQuery['action'] | 'state'
+
+/** One validated read query, including this route's `state` action. */
+type WorkspaceReadRouteQuery = Omit<WorkspacePanelReadQuery, 'action'> & {
+  action: WorkspaceReadRouteAction
+}
+
+function isWorkspaceReadRouteAction(value: unknown): value is WorkspaceReadRouteAction {
+  return value === 'state' || isWorkspacePanelReadAction(value)
+}
 
 /** Minimal WebServer face used here; the installed package remains the authority. */
 interface WorkspaceReadWebServer {
@@ -60,7 +98,7 @@ function invalidRequest(message: string): WorkspaceOperationError {
   return new WorkspaceOperationError('invalid-request', message)
 }
 
-function parseQuery(url: URL): WorkspacePanelReadQuery {
+function parseQuery(url: URL): WorkspaceReadRouteQuery {
   if (url.pathname !== WORKSPACE_PANEL_READ_PATH) {
     throw invalidRequest('Unknown Superagent Workbench read route.')
   }
@@ -76,7 +114,7 @@ function parseQuery(url: URL): WorkspacePanelReadQuery {
     throw invalidRequest('sessionId must be a non-empty string of at most 1024 characters.')
   }
   const action = url.searchParams.get('action')
-  if (!isWorkspacePanelReadAction(action)) {
+  if (!isWorkspaceReadRouteAction(action)) {
     throw invalidRequest(`Unsupported Workspace read action ${JSON.stringify(action)}.`)
   }
   const path = url.searchParams.get('path')
@@ -88,6 +126,15 @@ function parseQuery(url: URL): WorkspacePanelReadQuery {
   }
   if (action === 'need-you' && path !== null) {
     throw invalidRequest('The need-you read accepts no path.')
+  }
+  if (action === 'repositories' && path !== null) {
+    throw invalidRequest('The repositories read accepts no path.')
+  }
+  if (action === 'state' && path !== null) {
+    throw invalidRequest('The state read accepts no path.')
+  }
+  if (action === 'activity' && path !== null) {
+    throw invalidRequest('The activity read accepts no path.')
   }
   return {
     sessionId,
@@ -101,7 +148,10 @@ async function executeRead(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
-  query: WorkspacePanelReadQuery,
+  featureStates: FeatureStateReader,
+  repositories: WorkspaceRepositoriesReader,
+  runActivity: WorkspaceRunActivityReader,
+  query: WorkspaceReadRouteQuery,
   signal: AbortSignal,
 ): Promise<unknown> {
   const agent: Agent | undefined = ctx.agents.get(query.sessionId as Agent['id'])
@@ -121,6 +171,26 @@ async function executeRead(
   if (query.action === 'need-you') {
     return await taskOperations.needYou({ agent, signal })
   }
+  if (query.action === 'state') {
+    // Same admission as the other reads: the Agent came from the live Session
+    // id above, and the shared reader resolves the bound Workspace through
+    // WorkspaceOperations.requireBoundMain. The value is exactly the
+    // WorkspaceFeatureState the superagent_status tool returns without feature.
+    return await featureStates.read({ agent, signal })
+  }
+  if (query.action === 'repositories') {
+    // The Environment rows' read-only remote: the Workspace repository table
+    // plus local Git state. Unlike the overview/init reads it has no
+    // superagent-workspace command fallback; an unbound/unknown Workspace is
+    // the empty result, which the Client renders as no rows.
+    return await repositories.read({ agent, signal })
+  }
+  if (query.action === 'activity') {
+    // The Session panel's run activity section: one row per run related to
+    // this Session, carrying the shared feature-state projection (the same
+    // one `state` returns) with its tickets and the real suspension wait.
+    return await runActivity.read({ agent, sessionId: query.sessionId, signal })
+  }
   return await initOperations.status({
     agent,
     signal,
@@ -134,6 +204,7 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
     case 'session-not-live':
       return 404
     case 'workspace-exists':
+    case 'workspace-title-duplicate':
       return 409
     case 'worker-not-eligible':
     case 'user-action-required':
@@ -151,6 +222,12 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
  * @param request - admitted Fetch request from WebServer.
+ * @param featureStates - shared reader for the `state` action; defaults to the
+ *   same reader the tool registration uses.
+ * @param repositories - reader for the `repositories` action; defaults to a
+ *   reader over the configured operations with a conservative local Git runner.
+ * @param runActivity - reader for the `activity` action; defaults to the shared
+ *   feature-state read plus the plugin's run and integration queue stores.
  * @returns JSON success or a stable typed error envelope.
  */
 export async function handleWorkspaceReadRequest(
@@ -159,10 +236,24 @@ export async function handleWorkspaceReadRequest(
   initOperations: InitOperations,
   taskOperations: TaskOperations,
   request: Request,
+  featureStates: FeatureStateReader = createFeatureStateReader(ctx, {
+    workspace: operations,
+    tasks: taskOperations,
+  }),
+  repositories: WorkspaceRepositoriesReader = createWorkspaceRepositoriesReader(
+    operations,
+    createGitRunner(DEFAULT_READ_GIT_LIMITS),
+  ),
+  runActivity: WorkspaceRunActivityReader = createWorkspaceRunActivityReader({
+    features: featureStates,
+    tasks: taskOperations,
+  }),
 ): Promise<Response> {
   try {
     const query = parseQuery(new URL(request.url))
-    const value = await executeRead(ctx, operations, initOperations, taskOperations, query, request.signal)
+    const value = await executeRead(
+      ctx, operations, initOperations, taskOperations, featureStates, repositories, runActivity, query, request.signal,
+    )
     return successResponse(value)
   } catch (error) {
     if (error instanceof WorkspaceOperationError) {
@@ -182,23 +273,40 @@ export async function handleWorkspaceReadRequest(
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param git - shared local Git runner; defaults to a conservative runner when
+ *   the registration is called directly without the plugin's configured one.
  */
 export function registerWorkspaceReadRoute(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  git: GitRunner = createGitRunner(DEFAULT_READ_GIT_LIMITS),
 ): void {
   if (typeof ctx.inject !== 'function') return
   // A child fiber waits for the optional service; a base-only Host leaves it
   // inactive and the plugin's command path continues to work unchanged.
+  // One reader per route registration: the `state` action reads the same
+  // feature-state.ts derivation the tool registration uses.
+  const featureStates = createFeatureStateReader(ctx, { workspace: operations, tasks: taskOperations })
+  const repositories = createWorkspaceRepositoriesReader(operations, git)
+  const runActivity = createWorkspaceRunActivityReader({ features: featureStates, tasks: taskOperations })
   ctx.inject(['webServer'], (scope) => {
     const webServer = (scope as unknown as { webServer?: WorkspaceReadWebServer }).webServer
     if (webServer === undefined) return
     const route = {
       kind: 'prefix' as const,
       path: WORKSPACE_PANEL_READ_PATH,
-      resource: (request: Request) => handleWorkspaceReadRequest(ctx, operations, initOperations, taskOperations, request),
+      resource: (request: Request) => handleWorkspaceReadRequest(
+        ctx,
+        operations,
+        initOperations,
+        taskOperations,
+        request,
+        featureStates,
+        repositories,
+        runActivity,
+      ),
     }
     if (typeof scope.effect === 'function') {
       scope.effect(() => webServer.register(route), 'superagent-workbench: read-only panel route')

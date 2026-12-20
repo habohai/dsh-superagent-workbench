@@ -158,7 +158,7 @@ test('range 2 runs the same fixed interview, drafts missing PRD/design with TBD 
       && text.includes('Requirement source: requirements/source.md')
       && text.includes('workspace-init')
     )),
-    'the panel path sends the fixed range-2 prompt to the bound main Session',
+    'the panel path sends the fixed range-2 prompt to the bound Domain Lead',
   )
 
   const questions = []

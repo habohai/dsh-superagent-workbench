@@ -231,7 +231,7 @@ export interface InitWorkspaceInfo {
   title: string
   initEligible: boolean
   origin: string
-  mainSessionId?: string
+  planningSessionId?: string
   projectId?: string
   registered: boolean
 }
@@ -260,9 +260,9 @@ export interface InitSelectResult {
   range: InitRange
   requirementSource?: string
   selectedAt: string
-  /** Whether a fixed initialization prompt was sent to the main Session. */
+  /** Whether a fixed initialization prompt was sent to the Domain Lead. */
   prompted: boolean
-  mainSessionId?: string
+  planningSessionId?: string
   instruction?: string
   message: string
 }

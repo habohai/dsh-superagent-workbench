@@ -5,6 +5,8 @@ import {
   deriveTaskStage,
   executionStateForReportStatus,
   latestWorkerReportEntry,
+  runDispatchFailedNeedYouRow,
+  RUN_DISPATCH_FAILED_ROW_PREFIX,
 } from '../src/task-stage.js'
 import type { ExecutionEntry } from '../src/task-tickets.js'
 
@@ -60,15 +62,15 @@ test('needs-decision is person/answer from state or Report status without needs'
   )
 })
 
-test('review is person/review from state, status, or needs', () => {
-  assert.deepEqual(deriveTaskStage({ execution: 'review' }), { stage: 'person', waitsFor: 'review' })
+test('review (waiting for Host auto-integration) is working from state, status, or needs', () => {
+  assert.deepEqual(deriveTaskStage({ execution: 'review' }), { stage: 'working' })
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done' }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done', needs: ['review'] }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
 })
 
@@ -92,15 +94,21 @@ test('structured needs are consulted before the execution-state fallback in fixe
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'blocked', reportStatus: 'blocked', needs: ['review', 'blocked'] }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'person', waitsFor: 'blocked' },
+    'a leftover review need never outranks the blocked execution state',
+  )
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'blocked', reportStatus: 'done', needs: ['review'] }),
+    { stage: 'person', waitsFor: 'blocked' },
+    'a review need alone is not a person signal; the blocked state still is',
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done', needs: ['review'] }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
   assert.deepEqual(
     deriveTaskStage({ execution: 'review', reportStatus: 'done', needs: ['unknown'] as never }),
-    { stage: 'person', waitsFor: 'review' },
+    { stage: 'working' },
   )
 })
 
@@ -174,4 +182,18 @@ test('the latest Worker Report is chosen by execution number and ignores non-Wor
   ]
   assert.equal(latestWorkerReportEntry(entries)?.execution, 3)
   assert.equal(latestWorkerReportEntry([entries[1]!]), undefined)
+})
+
+test('a run that stopped before dispatch derives a blocked need-you row carrying its stopMessage', () => {
+  const row = runDispatchFailedNeedYouRow({
+    feature: 'demo',
+    message: 'Task demo/01 could not be prepared or dispatched: not clean: README.md',
+  })
+  assert.equal(row.id, `${RUN_DISPATCH_FAILED_ROW_PREFIX}demo`)
+  assert.equal(row.feature, 'demo')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.match(row.title, /README\.md/)
+  assert.match(row.message, /README\.md/)
+  const fallback = runDispatchFailedNeedYouRow({ feature: 'demo', message: '  ' })
+  assert.match(fallback.message, /stopped before dispatch/i)
 })

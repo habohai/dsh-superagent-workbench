@@ -19,6 +19,8 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { contextLedgerPath } from './context-record.js'
+import { parseRepositoryTable } from './repository-table.js'
+import type { RepositoryKind } from './repository-state-contract.js'
 import { parseTicketContent } from './task-tickets.js'
 
 /** Name of the directory that holds all per-ticket context subsets. */
@@ -71,9 +73,13 @@ export interface TaskContextFact {
   author: string
 }
 
-/** One repository-table row and its optional contract tag. */
+/** One repository-table row, its declared kind, and its optional contract tag. */
 export interface RepositoryContractRow {
   repo: string
+  /** Declared repository kind; a table without a type column defaults to `dev`. */
+  type: RepositoryKind
+  /** Branch declared by the table, when its branch column names one. */
+  branch?: string
   contract?: string
 }
 
@@ -85,6 +91,8 @@ export interface RepositoryContractTable {
   present: boolean
   /** Whether the table carries a contract column at all. */
   hasContractColumn: boolean
+  /** Whether the table carries a type column at all. */
+  hasTypeColumn: boolean
   rows: RepositoryContractRow[]
 }
 
@@ -472,90 +480,35 @@ function renderFactsMarkdown(
   return `${lines.join('\n').trimEnd()}\n`
 }
 
-function tableCells(line: string): string[] | undefined {
-  const trimmed = line.trim()
-  if (!trimmed.startsWith('|')) return undefined
-  const inner = trimmed.replace(/^\|/u, '').replace(/\|$/u, '')
-  const cells: string[] = []
-  let current = ''
-  for (let index = 0; index < inner.length; index += 1) {
-    const character = inner[index] ?? ''
-    if (character === '\\' && index + 1 < inner.length) {
-      current += inner[index + 1] ?? ''
-      index += 1
-      continue
-    }
-    if (character === '|') {
-      cells.push(current)
-      current = ''
-      continue
-    }
-    current += character
-  }
-  cells.push(current)
-  return cells.map(cell => cell.trim())
-}
-
-function unquoteCell(cell: string): string {
-  return cell.trim().replace(/^`+/u, '').replace(/`+$/u, '').replace(/^\*\*|\*\*$/gu, '').trim()
-}
-
-function isSeparatorRow(cells: readonly string[]): boolean {
-  return cells.length > 0 && cells.every(cell => /^:?-{2,}:?$/u.test(cell.trim()))
-}
-
-function placeholderContract(value: string): boolean {
-  return value === ''
-    || /^(?:[-–—]+|n\/?a|none|\(none\)|null|无|暂无|\(无\))$/iu.test(value)
-}
-
-/** Parsed repository table contract information without file-system facts. */
+/** Parsed repository table information without file-system facts. */
 export interface ParsedRepositoryContractTable {
   hasContractColumn: boolean
+  /** Whether the table has a `类型` / `Type` column; absent means every row is `dev`. */
+  hasTypeColumn: boolean
   rows: RepositoryContractRow[]
 }
 
 /**
- * Parse the Workspace repository table for its optional contract column.
- * Both the legacy four-column table and a table with an appended/extended
- * contract column (for example `契约 tag` or `Contract`) are accepted.
+ * Parse the Workspace repository table for its optional type, contract, and
+ * branch columns. Both the legacy four-column table and the v2 six-column
+ * table (version marker + 类型 / 契约 tag) are accepted; a missing type column
+ * or empty type cell is `dev`, a missing contract or branch cell stays absent,
+ * and an invalid non-empty type raises a clear RepositoryTableError.
  * @param content - WORKSPACE.md content.
- * @returns parsed rows and whether a contract column exists.
+ * @returns parsed rows, plus whether contract and type columns exist.
  */
 export function parseRepositoryContractTable(content: string): ParsedRepositoryContractTable {
-  const lines = content.replace(/\r\n?/gu, '\n').split('\n')
-  for (let index = 0; index < lines.length; index += 1) {
-    const header = tableCells(lines[index] ?? '')
-    if (header === undefined) continue
-    const headerNames = header.map(cell => unquoteCell(cell).toLocaleLowerCase())
-    const slotIndex = headerNames.findIndex(name => name.includes('worktree') || name === 'slot')
-    if (slotIndex === -1) continue
-    const separator = tableCells(lines[index + 1] ?? '')
-    if (separator === undefined || !isSeparatorRow(separator)) continue
-    const contractIndex = headerNames.findIndex(
-      name => name.includes('契约') || name.includes('contract'),
-    )
-    const rows: RepositoryContractRow[] = []
-    for (let rowIndex = index + 2; rowIndex < lines.length; rowIndex += 1) {
-      const cells = tableCells(lines[rowIndex] ?? '')
-      if (cells === undefined) break
-      if (isSeparatorRow(cells)) continue
-      const repo = unquoteCell(cells[slotIndex] ?? '')
-      if (repo === '' || repo === '—' || repo === '-') continue
-      if (contractIndex === -1) {
-        rows.push({ repo })
-        continue
-      }
-      const rawContract = unquoteCell(cells[contractIndex] ?? '')
-      if (placeholderContract(rawContract)) {
-        rows.push({ repo })
-      } else {
-        rows.push({ repo, contract: rawContract })
-      }
-    }
-    return { hasContractColumn: contractIndex !== -1, rows }
+  const parsed = parseRepositoryTable(content)
+  return {
+    hasContractColumn: parsed.hasContractColumn,
+    hasTypeColumn: parsed.hasTypeColumn,
+    rows: parsed.rows.map(row => ({
+      repo: row.slot,
+      type: row.type,
+      ...(row.branch === '' ? {} : { branch: row.branch }),
+      ...(row.contract === undefined ? {} : { contract: row.contract }),
+    })),
   }
-  return { hasContractColumn: false, rows: [] }
 }
 
 /**
@@ -567,7 +520,7 @@ export async function readRepositoryContractTable(workspaceRoot: string): Promis
   const path = join(workspaceRoot, 'WORKSPACE.md')
   const content = await optionalText(path)
   if (content === undefined) {
-    return { path, present: false, hasContractColumn: false, rows: [] }
+    return { path, present: false, hasContractColumn: false, hasTypeColumn: false, rows: [] }
   }
   const parsed = parseRepositoryContractTable(content)
   return { path, present: true, ...parsed }
@@ -594,7 +547,14 @@ function renderContractsMarkdown(
     ? [...table.rows]
     : assignedRepos.map((repo) => {
       const row = table.rows.find(candidate => candidate.repo === repo)
-      return row === undefined ? { repo } : { repo: row.repo, ...(row.contract === undefined ? {} : { contract: row.contract }) }
+      return row === undefined
+        ? { repo, type: 'dev' }
+        : {
+          repo: row.repo,
+          type: row.type,
+          ...(row.branch === undefined ? {} : { branch: row.branch }),
+          ...(row.contract === undefined ? {} : { contract: row.contract }),
+        }
     })
   if (rows.length === 0) {
     lines.push('The Workspace repository table has no rows; no contract tag is recorded for this Task.')

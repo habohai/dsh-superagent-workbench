@@ -101,6 +101,7 @@ test('obeys the DSH subagent capacity even when Config allows more Workers', asy
     },
   ])))
   registerAdapter(provider, scriptedMain({
+    ctx,
     mainRunArgs: {
       action: 'start',
       plan: ['01', '02', '03'].map(number => runPlan('demo', number)),
@@ -117,7 +118,7 @@ test('obeys the DSH subagent capacity even when Config allows more Workers', asy
   agent.followup({
     id: 'capacity-user',
     role: 'user',
-    content: [{ type: 'text', text: '/workspace-run' }],
+    content: [{ type: 'text', text: 'run this feature' }],
     source: { kind: 'user' },
   })
   const idle = agent.whenIdle()
