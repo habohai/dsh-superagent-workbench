@@ -789,3 +789,57 @@ test('a wake the controller does not act on is exposed as woken but not started'
     autoState.suppressAutoDelegation.delete(key)
   }
 })
+
+test('a draft-only feature is never auto-scheduled until set_execution pending finalises it', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-draft')
+  const feature = 'auto-draft'
+  const directory = join(target.workspace, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), `# ${feature} spec
+
+Build the widget.
+`, 'utf8')
+  await writeFile(
+    join(directory, 'issues', '01-build-widget.md'),
+    ticketBody('01', 'Build widget').replace('\n**Execution:** pending\n', '\n'),
+    'utf8',
+  )
+
+  const wakeBaseline = autoState.wakeStates.length
+  const granted = await callAuthority(target.agent, {
+    action: 'grant',
+    scope: { kind: 'selected', items: [{ workspace: target.workspace, feature }] },
+  })
+  assert.equal(granted.ok, true, granted.text)
+
+  await sleep(2500)
+  assert.equal(
+    autoState.wakeStates.slice(wakeBaseline).some(entry => entry.pairs.some(
+      pair => pair.workspace === target.workspace && pair.feature === feature,
+    )),
+    false,
+    'a draft-only feature is never named in an auto-schedule wake',
+  )
+  assert.equal(await runRecord(target.workspace, feature), undefined,
+    'no run was started for the draft-only feature')
+  assert.deepEqual(await grantRecords(target.workspace, feature), [],
+    'no run grant was issued for the draft-only feature')
+
+  const finalised = await callTool(ctx, target.agent, 'superagent_task', {
+    action: 'set_execution',
+    feature,
+    task: `${feature}/01`,
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  assert.equal(finalised.result.value.task.ready, true)
+
+  const completed = await waitForRun(
+    target.workspace,
+    feature,
+    'completed',
+    'the finalised draft feature to auto-start and complete',
+  )
+  assert.ok(completed.grantId, 'the finalized ticket is auto-scheduled after set_execution pending')
+})

@@ -66,7 +66,7 @@ async function writeTicket(workspace, feature, fileName, content) {
   const path = join(directory, fileName)
   await writeFile(
     path,
-    content ?? `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n`,
+    content ?? `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n`,
     'utf8',
   )
   return path
@@ -168,7 +168,7 @@ function markLegacyAgentSupersession(ledger, oldId, byId) {
 
 test('validates and builds a transient Task Packet with all five blocks from real resources', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-happy')
-  const ticket = '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n'
+  const ticket = '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n'
   const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticket)
   const ticketBefore = await readFile(ticketPath, 'utf8')
   const requirementHeads = {}
@@ -291,7 +291,7 @@ test('validates and builds a transient Task Packet with all five blocks from rea
 test('old-template full pnpm check wording is resolved to the Host gate for the Worker', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('packet-old-full-check')
   const ticketText = '# 01: Old template verification\n\n**What to build:** Keep the widget change.\n\n'
-    + '**Blocked by:** None\n\n**Status:** ready-for-agent\n\n'
+    + '**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n'
     + '- [ ] The widget renders.\n- [ ] pnpm check 通过。\n'
   const ticketPath = await writeTicket(workspace, 'demo', '01-old-template.md', ticketText)
   const ticketBefore = await readFile(ticketPath, 'utf8')
@@ -332,7 +332,7 @@ test('only confirmed human-origin context records can authorize Task Packet fact
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
@@ -439,7 +439,7 @@ test('a missing context ledger rejects fact references with an explanation', asy
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const result = await callPacket(agent, packetArgs({
     readOnly: true,
@@ -457,7 +457,7 @@ test('missing Task worktrees or repositories reject without creating resources o
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ticketBefore = await readFile(ticketPath, 'utf8')
   const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')
@@ -510,7 +510,7 @@ test('validates allowed write paths, test evidence, and resource completeness', 
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
@@ -585,7 +585,7 @@ test('read-only Tasks run at the Workspace root without task worktrees or writab
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ticketBefore = await readFile(ticketPath, 'utf8')
   const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')
@@ -633,7 +633,7 @@ test('rejects a Task worktree that is not on the Task branch', async () => {
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await createTaskWorktree(agent, 'demo', 'demo/01', ['repo-a'])
@@ -654,7 +654,7 @@ test('rejects invalid contract, task id, permission, model route, and tool list 
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const base = packetArgs({ readOnly: true, repos: [] })
 
@@ -729,7 +729,7 @@ test('only the bound Domain Lead can validate a Task Packet; Workers and other S
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ticketBefore = await readFile(ticketPath, 'utf8')
   await createTaskWorktree(mainAgent, 'demo', 'demo/01', ['repo-a'])
@@ -785,7 +785,7 @@ test('the exported Task Packet operation can be reused directly with real Host s
     workspaceRoot,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const git = createGitRunner({ timeoutMs: 120_000, concurrency: 4 })
   const taskOperations = createTaskOperations(ctx, workspaceOperations)
@@ -840,6 +840,8 @@ const regressionBugTicket = `# 02: Save button loses input
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 **Kind:** bug
 **Regression of:** demo/01
 
@@ -863,7 +865,7 @@ test('a Kind: bug Task Packet carries the diagnosis protocol and evidence requir
     'demo',
     '03-ordinary.md',
     '# 03: Ordinary task\n\n**What to build:** Keep the normal path unchanged.\n\n'
-      + '**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+      + '**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const ordinaryBefore = await readFile(ordinaryPath, 'utf8')
   await createTaskWorktree(agent, 'demo', 'demo/02', ['repo-a'])
@@ -957,6 +959,8 @@ test('materializes a per-ticket context subset for write and read-only Tasks, re
     '**Blocked by:** None',
     '',
     '**Status:** ready-for-agent',
+    '',
+    '**Execution:** pending',
     '',
   ].join('\n')
   await writeTicket(workspace, 'demo', '01-build-widget.md', ticketText)
@@ -1064,7 +1068,7 @@ test('materializes a per-ticket context subset for write and read-only Tasks, re
     workspace,
     'demo',
     '02-audit-widget.md',
-    '# 02: Audit widget\n\n**What to build:** Audit the widget documentation.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 02: Audit widget\n\n**What to build:** Audit the widget documentation.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   const readOnly = await callPacket(agent, packetArgs({
     task: 'demo/02',
@@ -1117,7 +1121,7 @@ test('a context path that cannot be materialized fails validation with a clear r
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Build widget\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   )
   await mkdir(join(workspace, '.scratch', 'demo', 'context'), { recursive: true })
   await writeFile(join(workspace, '.scratch', 'demo', 'context', '01'), 'occupied', 'utf8')

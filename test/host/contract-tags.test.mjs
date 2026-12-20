@@ -124,7 +124,7 @@ async function writeTicket(workspace, feature, fileName) {
   const path = join(directory, fileName)
   await writeFile(
     path,
-    `# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\n- [ ] Preserve this checklist item\n`,
+    `# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n- [ ] Preserve this checklist item\n`,
     'utf8',
   )
   return path

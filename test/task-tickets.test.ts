@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  DEFAULT_EXECUTION_STATE,
+  EXECUTION_STATES,
+  appendExecutionReport,
   bugTextSimilarity,
   isBugKind,
   isNoRegression,
@@ -93,7 +96,23 @@ test('ticketSlug keeps a stable usable name for English and Chinese titles', () 
   assert.equal(ticketSlug('!!!'), 'bug')
 })
 
-test('renderBugTicket writes a dispatchable ticket with the full bug body', () => {
+test('draft is a known execution state and the default for a ticket without an Execution field', () => {
+  assert.equal(EXECUTION_STATES[0], 'draft')
+  assert.equal(DEFAULT_EXECUTION_STATE, 'draft')
+  assert.equal(parseTicketContent(legacyTicket, '01-legacy.md').execution, undefined,
+    'the reader keeps the missing field absent instead of inventing a stored value')
+  const appended = appendExecutionReport(legacyTicket, {
+    status: 'blocked',
+    worker: 'worker-1',
+    summary: 'Blocked on a human.',
+    time: '2026-12-20T00:00:00.000Z',
+  })
+  assert.match(appended.content, /^\*\*Execution:\*\* draft$/m,
+    'writing a Report to a ticket without Execution records the draft default, not pending')
+  assert.equal(parseTicketContent(appended.content, '01-legacy.md').execution, 'draft')
+})
+
+test('renderBugTicket writes a draft ticket with the full bug body', () => {
   const content = renderBugTicket({
     number: '02',
     title: 'Save button loses input',
@@ -121,6 +140,8 @@ test('renderBugTicket writes a dispatchable ticket with the full bug body', () =
   assert.equal(parsed.kind, 'bug')
   assert.equal(parsed.regressionOf, 'demo/01')
   assert.equal(parsed.phenomenon, 'The save button clears the form.')
+  assert.equal(parsed.execution, undefined,
+    'a new bug ticket has no Execution field, so the Task operations read it as draft')
 })
 
 test('renderBugTicket records the discovery source for an untraceable origin', () => {

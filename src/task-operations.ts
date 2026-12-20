@@ -14,6 +14,7 @@ import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import {
+  DEFAULT_EXECUTION_STATE,
   EXECUTION_STATES,
   REPORT_STATUSES,
   RESOLUTION_DISPOSITIONS,
@@ -463,7 +464,7 @@ function blockerCandidates(tickets: LoadedTicket[], feature: string): BlockerCan
     numberKey: ticket.numberKey,
     title: ticket.parsed.title,
     ...(ticket.parsed.heading === undefined ? {} : { heading: ticket.parsed.heading }),
-    execution: ticket.parsed.execution ?? 'pending',
+    execution: ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE,
   }))
 }
 
@@ -577,7 +578,7 @@ function rankBugMatches(
       title: ticket.parsed.title,
       ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
       ...(ticket.parsed.regressionOf === undefined ? {} : { regressionOf: ticket.parsed.regressionOf }),
-      execution: ticket.parsed.execution ?? 'pending',
+      execution: ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE,
       score: Number(score.toFixed(3)),
       sameRegression,
       reasons,
@@ -715,9 +716,13 @@ function buildTaskView(
   allTickets: LoadedTicket[],
   feature: string,
 ): TaskView {
-  const execution = ticket.parsed.execution ?? 'pending'
+  const execution = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
   const executionValid = validStates.includes(execution)
-  const latestReport = latestWorkerReportEntry(ticket.parsed.executionEntries)
+  // A draft is not finalised yet and must never reach need_you, even when an
+  // older Worker Report on the ticket carried a person-stage `needs` value.
+  const latestReport = execution === 'draft'
+    ? undefined
+    : latestWorkerReportEntry(ticket.parsed.executionEntries)
   const stage = deriveTaskStage({
     execution,
     ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
@@ -763,7 +768,7 @@ function buildTaskView(
         } else if (targetMatches.length > 1) {
           errors.push(`Regression of target ${reference.id} is ambiguous in feature ${feature}`)
         } else {
-          const targetExecution = targetMatches[0]!.parsed.execution ?? 'pending'
+          const targetExecution = targetMatches[0]!.parsed.execution ?? DEFAULT_EXECUTION_STATE
           if (targetExecution !== 'done') {
             errors.push(`Regression of target ${reference.id} is ${targetExecution}, not done`)
           }
@@ -1034,6 +1039,9 @@ function resolveTicket(tickets: LoadedTicket[], feature: string, taskInput: stri
 function isLegalTransition(from: string, to: string): boolean {
   if (from === to) return true
   if (from === 'done') return false
+  // A draft is not dispatchable yet: the Domain Lead finalises it by moving
+  // it to pending; every other existing transition stays as it was.
+  if (from === 'draft') return to === 'pending'
   if (to === 'running') return true
   if (from === 'pending') return false
   if (from === 'running') {
@@ -1047,6 +1055,7 @@ function isLegalTransition(from: string, to: string): boolean {
 
 function allowedTargets(from: string): string[] {
   if (from === 'done') return []
+  if (from === 'draft') return ['pending']
   if (from === 'pending') return ['running']
   if (from === 'running') return ['review', 'blocked', 'needs-decision', 'failed']
   if (from === 'review') return ['done', 'blocked', 'needs-decision', 'failed']
@@ -1313,7 +1322,7 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
-        const current = ticket.parsed.execution ?? 'pending'
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
         const currentWorker = ticket.parsed.worker ?? 'none'
         if (!validStates.includes(current)) {
           throw new TaskOperationError(
@@ -1385,7 +1394,7 @@ export function createTaskOperations(
         // Judge the new state after the write and re-read, never from the
         // requested input: only a real transition into a person state wakes
         // the Workspace Domain Lead.
-        const nextExecution = updated.parsed.execution ?? 'pending'
+        const nextExecution = updated.parsed.execution ?? DEFAULT_EXECUTION_STATE
         if (changed
           && nextExecution !== current
           && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
@@ -1416,7 +1425,7 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
-        const current = ticket.parsed.execution ?? 'pending'
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
         if (!validStates.includes(current)) {
           throw new TaskOperationError(
             'invalid-execution-state',
@@ -1488,7 +1497,7 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
-        const current = ticket.parsed.execution ?? 'pending'
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
         if (!validStates.includes(current)) {
           throw new TaskOperationError(
             'invalid-execution-state',
@@ -1557,7 +1566,7 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
-        const current = ticket.parsed.execution ?? 'pending'
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
         if (!validStates.includes(current)) {
           throw new TaskOperationError(
             'invalid-execution-state',
@@ -1633,7 +1642,7 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
-        const currentExecution = ticket.parsed.execution ?? 'pending'
+        const currentExecution = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
         const currentWorker = ticket.parsed.worker ?? 'none'
         if (needs.length > 0) {
           const conflict = conflictingReportNeeds({
@@ -1768,7 +1777,7 @@ export function createTaskOperations(
               title: ticket.parsed.title,
               file: `.scratch/${feature}/issues/${ticket.fileName}`,
               ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
-              execution: ticket.parsed.execution ?? 'pending',
+              execution: ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE,
               external,
             })
           }
@@ -1883,7 +1892,7 @@ export function createTaskOperations(
             )
           }
           const target = targetMatches[0]!
-          const targetExecution = target.parsed.execution ?? 'pending'
+          const targetExecution = target.parsed.execution ?? DEFAULT_EXECUTION_STATE
           if (targetExecution !== 'done') {
             throw new TaskOperationError(
               'invalid-regression-of',

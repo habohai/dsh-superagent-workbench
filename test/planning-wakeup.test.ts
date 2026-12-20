@@ -37,6 +37,8 @@ const TICKET = `# 01: Build the widget
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 - [ ] Build it
 `
 

@@ -93,7 +93,7 @@ const legacyTicket = `# 01: Legacy task
 Keep this comment.
 `
 
-test('old tickets read as pending and write-back adds execution fields without changing triage status or blocked by', async () => {
+test('old tickets without Execution read as draft; set_execution pending finalises them into the ready frontier', async () => {
   const { workspace, agent } = await createBoundWorkspace('old-ticket')
   const ticketPath = await writeTicket(workspace, 'demo', '01-legacy.md', legacyTicket)
   const before = await readFile(ticketPath, 'utf8')
@@ -103,11 +103,43 @@ test('old tickets read as pending and write-back adds execution fields without c
   const task = listed.result.value.tasks[0]
   assert.equal(task.id, 'demo/01')
   assert.equal(task.title, 'Legacy task')
-  assert.equal(task.execution, 'pending')
+  assert.equal(task.execution, 'draft')
   assert.equal(task.worker, 'none')
   assert.equal(task.triageStatus, 'ready-for-agent')
-  assert.equal(task.ready, true)
+  assert.equal(task.ready, false)
+  assert.equal(task.eligibility, 'not-pending')
+  assert.equal(task.stage, 'idle')
   assert.equal(await readFile(ticketPath, 'utf8'), before, 'reading an old ticket is read-only')
+
+  const readinessBefore = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessBefore.isError, false, readinessBefore.text)
+  assert.deepEqual(readinessBefore.result.value.ready, [], 'a draft ticket is not on the dispatchable frontier')
+  const needYouBefore = await callTask(agent, { action: 'need_you' })
+  assert.equal(needYouBefore.isError, false, needYouBefore.text)
+  assert.deepEqual(needYouBefore.result.value.tasks, [], 'a draft ticket never produces a need_you row')
+
+  const runningFromDraft = await callTask(agent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'running',
+    worker: 'worker-1',
+  })
+  assert.equal(runningFromDraft.isError, true)
+  assert.match(runningFromDraft.text, /Illegal execution transition[\s\S]*draft -> running/)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'a refused draft -> running transition writes nothing')
+
+  const pending = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'pending',
+  })
+  assert.equal(pending.isError, false, pending.text)
+  assert.equal(pending.result.value.changed, true)
+  assert.equal(pending.result.value.task.execution, 'pending')
+  assert.equal(pending.result.value.task.ready, true)
+  assert.equal(pending.result.value.task.eligibility, 'ready')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* pending$/m)
+  const readinessAfter = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.deepEqual(readinessAfter.result.value.ready, ['demo/01'], 'the finalised ticket is on the ready frontier')
 
   const running = await callTask(agent, {
     action: 'set_execution',
@@ -138,7 +170,7 @@ test('old tickets read as pending and write-back adds execution fields without c
 
 test('enforces legal execution transitions, separates review from done, and keeps the Worker field invariant', async () => {
   const { workspace, agent } = await createBoundWorkspace('transitions')
-  const ticket = '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n\n- [ ] Build\n'
+  const ticket = '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n- [ ] Build\n'
   const ticketPath = await writeTicket(workspace, 'demo', '01-build.md', ticket)
 
   const illegalPendingDone = await callTask(agent, {
@@ -212,7 +244,7 @@ test('enforces legal execution transitions, separates review from done, and keep
   assert.equal(terminal.isError, true)
   assert.match(terminal.text, /Illegal execution transition[\s\S]*done -> running/)
 
-  const second = '# 02: Verify widget\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n'
+  const second = '# 02: Verify widget\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n'
   const secondPath = await writeTicket(workspace, 'demo', '02-verify.md', second)
   const secondRunning = await callTask(agent, {
     action: 'set_execution', feature: 'demo', task: 'demo/02', state: 'running', worker: 'worker-2',
@@ -253,13 +285,13 @@ test('enforces legal execution transitions, separates review from done, and keep
 test('resolves Blocked by numbers, qualified ids, and unique titles, and only all-done blockers make a task ready', async () => {
   const { workspace, agent } = await createBoundWorkspace('blocked-by')
   const tickets = {
-    '01-alpha.md': '# 01: Alpha\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n',
-    '02-beta.md': '# 02: Beta\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n',
-    '03-gamma.md': '# 03: Gamma\n\n**Blocked by:** demo/01\n\n**Status:** ready-for-agent\n',
-    '04-delta.md': '# 04: Delta\n\n**Blocked by:** Alpha\n\n**Status:** ready-for-agent\n',
-    '05-epsilon.md': '# 05: Epsilon\n\n**Blocked by:** 01 Alpha\n\n**Status:** ready-for-agent\n',
-    '06-zeta.md': '# 06: Zeta\n\n**Blocked by:** 01; 02\n\n**Status:** ready-for-agent\n',
-    '07-eta.md': '# 07: Eta\n\n**Blocked by:** None\n\n**Status:** wontfix\n',
+    '01-alpha.md': '# 01: Alpha\n\n**Blocked by:** None (can start immediately)\n\n**Status:** resolved\n**Execution:** pending\n\n',
+    '02-beta.md': '# 02: Beta\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '03-gamma.md': '# 03: Gamma\n\n**Blocked by:** demo/01\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '04-delta.md': '# 04: Delta\n\n**Blocked by:** Alpha\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '05-epsilon.md': '# 05: Epsilon\n\n**Blocked by:** 01 Alpha\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '06-zeta.md': '# 06: Zeta\n\n**Blocked by:** 01; 02\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '07-eta.md': '# 07: Eta\n\n**Blocked by:** None\n\n**Status:** wontfix\n**Execution:** pending\n\n',
   }
   for (const [fileName, content] of Object.entries(tickets)) {
     await writeTicket(workspace, 'demo', fileName, content)
@@ -322,14 +354,14 @@ test('resolves Blocked by numbers, qualified ids, and unique titles, and only al
 test('unresolved or ambiguous Blocked by entries make a task ineligible and are reported without guessing', async () => {
   const { workspace, agent } = await createBoundWorkspace('unresolved-blockers')
   const tickets = {
-    '01-alpha.md': '# 01: Alpha\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
-    '02-ghost.md': '# 02: Ghost\n\n**Blocked by:** 99\n\n**Status:** ready-for-agent\n',
-    '03-mystery.md': '# 03: Mystery\n\n**Blocked by:** No Such Title\n\n**Status:** ready-for-agent\n',
-    '04-twin.md': '# 04: Twin\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
-    '05-twin.md': '# 05: Twin\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
-    '06-ambiguous.md': '# 06: Ambiguous\n\n**Blocked by:** Twin\n\n**Status:** ready-for-agent\n',
-    '07-mixed.md': '# 07: Mixed\n\n**Blocked by:** 01; 99\n\n**Status:** ready-for-agent\n',
-    '08-foreign.md': '# 08: Foreign\n\n**Blocked by:** other/01\n\n**Status:** ready-for-agent\n',
+    '01-alpha.md': '# 01: Alpha\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '02-ghost.md': '# 02: Ghost\n\n**Blocked by:** 99\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '03-mystery.md': '# 03: Mystery\n\n**Blocked by:** No Such Title\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '04-twin.md': '# 04: Twin\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '05-twin.md': '# 05: Twin\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '06-ambiguous.md': '# 06: Ambiguous\n\n**Blocked by:** Twin\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '07-mixed.md': '# 07: Mixed\n\n**Blocked by:** 01; 99\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
+    '08-foreign.md': '# 08: Foreign\n\n**Blocked by:** other/01\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n',
   }
   const before = new Map()
   for (const [fileName, content] of Object.entries(tickets)) {
@@ -380,6 +412,8 @@ test('appends Report summaries and references under ## Executions without overwr
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
+
+**Execution:** pending
 
 - [ ] Checklist stays
 
@@ -479,7 +513,7 @@ Existing comment stays.
 
 test('only the bound Domain Lead can use Task tools; Worker and non-Domain Leads are rejected', async () => {
   const { workspace, agent: mainAgent } = await createBoundWorkspace('authorization')
-  const ticketPath = await writeTicket(workspace, 'demo', '01-owned.md', '# 01: Owned\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-owned.md', '# 01: Owned\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n')
   const before = await readFile(ticketPath, 'utf8')
 
   const worker = await newAgent('auth-worker', workspace, { origin: 'subagent' })
@@ -519,7 +553,7 @@ test('concurrent and repeated Task updates are serialized and idempotent', async
     workspace,
     'demo',
     '01-concurrent.md',
-    '# 01: Concurrent task\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\n- [ ] Body stays\n',
+    '# 01: Concurrent task\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n- [ ] Body stays\n',
   )
   const before = await readFile(ticketPath, 'utf8')
 
@@ -539,7 +573,7 @@ test('concurrent and repeated Task updates are serialized and idempotent', async
   assert.equal((runningContent.match(/^\*\*Worker:\*\* worker-1$/gm) ?? []).length, 1)
   assert.equal((runningContent.match(/^\*\*Reports:\*\* none$/gm) ?? []).length, 1)
   assert.equal((runningContent.match(/^## Executions$/gm) ?? []).length, 1)
-  assertLinesPreserved(before, runningContent, 'concurrent state update')
+  assertLinesPreserved(before, runningContent, 'concurrent state update', /^\*\*Execution:\*\*/)
 
   const repeatState = await callTask(agent, stateCall)
   assert.equal(repeatState.isError, false, repeatState.text)

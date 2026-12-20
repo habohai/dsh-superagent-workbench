@@ -79,7 +79,7 @@ const doneTicket = `# 01: Build save button
 <!-- Execution reports append below this line. -->
 `
 
-test('reports a bug into a dispatchable local ticket and lists near matches without blocking creation', async () => {
+test('reports a bug into a draft local ticket and lists near matches without blocking creation', async () => {
   const { workspace, agent } = await createBoundWorkspace('bug-report')
   const originalPath = await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
   const originalBefore = await readFile(originalPath, 'utf8')
@@ -163,10 +163,10 @@ test('reports a bug into a dispatchable local ticket and lists near matches with
   assert.equal(created.result.value.task.kind, 'bug')
   assert.equal(created.result.value.task.regressionOf, 'demo/01')
   assert.equal(created.result.value.task.triageStatus, 'ready-for-agent')
-  assert.equal(created.result.value.task.execution, 'pending')
+  assert.equal(created.result.value.task.execution, 'draft')
   assert.equal(created.result.value.task.blockedBy, 'None (can start immediately)')
-  assert.equal(created.result.value.task.ready, true, 'a new bug ticket is immediately dispatchable')
-  assert.equal(created.result.value.task.eligibility, 'ready')
+  assert.equal(created.result.value.task.ready, false, 'a new bug ticket starts as a draft, not dispatchable')
+  assert.equal(created.result.value.task.eligibility, 'not-pending')
   assert.ok(created.result.value.matches.some(match => match.id === 'demo/02'))
   assert.match(created.result.value.file, /^\.scratch\/demo\/issues\/05-.+\.md$/)
 
@@ -190,8 +190,21 @@ test('reports a bug into a dispatchable local ticket and lists near matches with
 
   const readiness = await callTask(agent, { action: 'readiness', feature: 'demo' })
   assert.equal(readiness.isError, false, readiness.text)
-  assert.ok(readiness.result.value.ready.includes(created.result.value.task.id),
-    'the new bug ticket enters the dispatchable frontier directly')
+  assert.equal(readiness.result.value.ready.includes(created.result.value.task.id), false,
+    'the new bug ticket is a draft and is not on the dispatchable frontier')
+
+  const finalised = await callTask(agent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: created.result.value.task.id,
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  assert.equal(finalised.result.value.task.execution, 'pending')
+  assert.equal(finalised.result.value.task.ready, true, 'set_execution pending finalises the draft ticket')
+  const readinessAfter = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.ok(readinessAfter.result.value.ready.includes(created.result.value.task.id),
+    'the finalised bug ticket enters the dispatchable frontier')
 
   const untraceable = await callTask(agent, {
     ...baseArgs,
@@ -205,7 +218,8 @@ test('reports a bug into a dispatchable local ticket and lists near matches with
   assert.match(untraceableTicket, /^\*\*Regression of:\*\* 无$/m)
   assert.match(untraceableTicket, /^\*\*Discovery source:\*\* User report on 2026-12-17 after the latest deploy\.$/m)
   assert.match(untraceableTicket, /^\*\*Originating Task:\*\* 无$/m)
-  assert.equal(untraceable.result.value.task.ready, true)
+  assert.equal(untraceable.result.value.task.execution, 'draft')
+  assert.equal(untraceable.result.value.task.ready, false)
 })
 
 test('push_issue names a missing credential and leaves the local ticket unchanged', async () => {
@@ -362,7 +376,7 @@ test('flags malformed bug tickets on read without breaking old tickets', async (
     workspace,
     'demo',
     '02-pending.md',
-    '# 02: Pending task\n\n**What to build:** Later.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 02: Pending task\n\n**What to build:** Later.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\n**Execution:** pending\n',
   )
   await writeTicket(
     workspace,
@@ -529,7 +543,9 @@ test('a human-confirmed import writes one local bug ticket and is idempotent', a
   assert.equal(applied.outcome, 'created')
   assert.equal(applied.task.kind, 'bug')
   assert.equal(applied.task.regressionOf, '无')
-  assert.equal(applied.task.ready, true)
+  assert.equal(applied.task.execution, 'draft')
+  assert.equal(applied.task.ready, false, 'an imported bug ticket is created as a draft')
+  assert.equal(applied.task.eligibility, 'not-pending')
   assert.match(applied.file, /^\.scratch\/demo\/issues\/02-/)
 
   const ticket = await readFile(join(workspace, applied.file), 'utf8')
@@ -547,8 +563,16 @@ test('a human-confirmed import writes one local bug ticket and is idempotent', a
 
   const readiness = await callTask(agent, { action: 'readiness', feature: 'demo' })
   assert.equal(readiness.isError, false, readiness.text)
-  assert.ok(readiness.result.value.ready.includes(applied.task.id),
-    'the imported bug ticket enters the dispatchable frontier directly')
+  assert.equal(readiness.result.value.ready.includes(applied.task.id), false,
+    'the imported draft bug ticket is not on the dispatchable frontier')
+  const finalised = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: applied.task.id, state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  assert.equal(finalised.result.value.task.ready, true)
+  const readinessAfter = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.ok(readinessAfter.result.value.ready.includes(applied.task.id),
+    'the finalised imported bug ticket enters the dispatchable frontier')
 
   const again = await importOperations.apply({
     agent,

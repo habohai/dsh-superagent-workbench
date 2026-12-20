@@ -289,7 +289,7 @@ async function pathExists(path) {
   }
 }
 
-const defaultTicket = '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n\n- [ ] Preserve this checklist item\n\n## Comments\n\nExisting comment stays.\n'
+const defaultTicket = '# 01: Build widget\n\n**What to build:** Build the header widget.\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n- [ ] Preserve this checklist item\n\n## Comments\n\nExisting comment stays.\n'
 
 async function prepareTask(label, provider, handler, options = {}) {
   const calls = registerAdapter(provider, handler)
@@ -337,6 +337,8 @@ test('dispatches a fresh spawn Worker at the task root with only the Task Packet
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
+
+**Execution:** pending
 
 - [ ] Preserve this checklist item
 
@@ -424,6 +426,7 @@ Existing comment stays.
   assert.match(afterTicket, /^- \*\*Continuation:\*\* Ready for Domain Lead verification and integration\.$/m)
   assert.ok(afterTicket.indexOf('<!-- Execution reports append below this line. -->') < afterTicket.indexOf('### Execution 1'))
   for (const line of ticketBefore.trimEnd().split('\n')) {
+    if (line.startsWith('**Execution:**')) continue
     assert.ok(afterTicket.includes(line), `original ticket line preserved: ${line}`)
   }
 
@@ -463,7 +466,7 @@ test('the Worker scope allows only Task Packet tools and skills; plugin tools an
     workspace,
     'demo',
     '01-build-widget.md',
-    '# 01: Build widget\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n\n- [ ] Keep this item\n',
+    '# 01: Build widget\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n- [ ] Keep this item\n',
   )
   await createTaskWorktree(main, 'demo', 'demo/01', ['repo-a'])
   await addContext(main)

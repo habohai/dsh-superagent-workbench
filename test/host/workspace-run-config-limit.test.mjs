@@ -124,8 +124,8 @@ test('honours the configured worker.maxConcurrent below the default', async () =
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.equal(starts.length, 2, 'Config worker.maxConcurrent=2 prevents a third Worker')
   assert.equal(maxActive, 2)
-  assert.equal(await readFile(join(workspace, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8')
-    .then(text => /\*\*Execution:\*\*/u.test(text)), false)
+  assert.match(await readFile(join(workspace, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8'),
+    /^\*\*Execution:\*\* pending$/m, 'the third ticket is still pending, not dispatched yet')
 
   gates['demo/01'].resolve()
   await waitFor(() => starts.includes('demo/03'), 'the third Worker after a slot frees')

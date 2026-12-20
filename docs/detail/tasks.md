@@ -75,8 +75,9 @@
 ### Task 与 Worker
 
 - Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports`、`## Executions` 区，以及人显式推送或导入时写入的 `External`。
-- 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 明确区分，`Worker` 字段在运行时指向活动 Worker、空闲时为 `none`。
-- 旧票缺少执行字段时按 `pending` 处理；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
+- 执行状态：`draft / pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 明确区分，`Worker` 字段在运行时指向活动 Worker、空闲时为 `none`。
+- 新建的票（缺 `**Execution:**` 字段）按 `draft` 处理：`draft` 是初始执行态，不是 `pending`。`draft` 不就绪（`TaskView.ready=false`、`eligibility=not-pending`），也不产生 `need_you`；`portfolio-auto-schedule` 复用 `TaskOperations.readiness().ready` 判定可调度前沿，所以不会为 `draft` 票（或只含 `draft` 票的 feature）开 run。领域主责定稿时用 `superagent_task` 的 `set_execution` 把 `draft -> pending`，票才进入就绪前沿。`set_execution` 从 `draft` 只允许到 `pending`（`draft -> running` 等仍被拒）；其它执行状态之间既有的合法转换不变（`pending` 仍然只能到 `running`，不能退回 `draft`）。
+- 旧票缺少执行字段时按 `draft` 处理（`src/task-tickets.ts` 的 `DEFAULT_EXECUTION_STATE` 是唯一默认值；读取不写回票面，后续写入时才补上 `**Execution:**`）；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立；已分配分支可 fetch / push、可创建 PR，但不 rebase 到需求分支（集成仍是非快进 merge；见 [仓库与主干](repos.md)）。
 - 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。拒绝的错误文本列出 `git status --porcelain` 的具体路径（每仓库至多前 5 个，其余给数量），区分未提交修改（uncommitted modifications）与未跟踪文件（untracked files），并提示常见原因是领域主责直接改了仓库文件；同一文本进入 run 的 `stopMessage` 与派生的 need_you 行。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；不建持久化文件，Worker Session log 是实际输入记录。
@@ -89,12 +90,12 @@
 - Report 可选的结构化 `needs`（`answer` / `review` / `blocked`）写在对应 `### Execution N` 的 `- **Needs:**` 行（缺省不写）；Host 校验 `needs` 与 `reportStatus` 的映射（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）以及当前执行状态（只能处于 `running` 或映射后的状态；`done` 票不重开），冲突时拒绝写入并说明原因。老票没有 `needs` 时按执行状态推导，不回填。
 - `needs-decision` 有一个显式人工出口：`superagent_task` 的 `answer` action 要求非空 `answer`（可选 `reference`），把答案作为新的 `### Execution N` 追加进 `## Executions`（`Status: answered`、`Worker: none`、`Summary` 为答案，可选 `Reference`），再把票头改回 `Execution: pending` / `Worker: none`，不删除任何历史；票随即重新进入就绪前沿，控制面可再次调度。`set_execution` 仍禁止 `needs-decision -> pending` 并提示改用 `answer`；`done` 票永不重开，其他执行状态也不接受 `answer`，因此重开不可能跳过已记录的人工回答。
 - `blocked` 也有一个显式人工出口：`superagent_task` 的 `resolve` action 要求 `disposition`（`done` / `needs-decision`）、非空 `resolution`（处置说明）与非空 `evidence`（merge commit、验证输出等）。它把处置追加为新的 `### Execution N`（`Status` 为目标状态、`Worker: none`、`Summary` 为处置说明、`Verification` 为证据），再把票头直接写到目标状态，不经过虚假的 `running` 中间态；`done` 记录的 `Reference` 为 `integration:<task>`，集成完整性门禁（`isIntegrated`）由此识别这张人工集成票。`set_execution` 仍禁止 `blocked -> done`（也禁止 `blocked -> needs-decision`）并提示改用 `resolve`；`done` 票永不重开，其他执行状态不接受 `resolve`；bug 票仍必须先有带回归证据的 done Worker Report。历史只追加，绝不记录从未存在的 Worker。
-- `need-you` 没有第二份存储：`src/task-stage.ts` 的纯函数从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序（`done` → ended；`pending` / `running` 先行排除出 person；再 `answer` → `blocked`）推导 `person / working / idle / ended`。`review`（Worker done 后待 Host 自动集成的中间态）不是 `person`，派生为 `working`：`done` Report 状态或 `needs: review` 都不再产生「等人验收」的 person 行；`need_you` 只列 `blocked` / `failed` / `needs-decision`、编排者失败与 `contract-tag-missing:<feature>`（run start 因契约 tag 缺失被拒时落下的行，见 [仓库与主干](repos.md)）。run 因其他原因停下时，finalize 把仍处 `review` 的票转 `blocked`（`Execution` 改写，Report 与现场保留），这些票随后进入 `need_you`。`superagent_task` 的 `need_you` action 只读遍历当前 Workspace 所有 feature，返回 `stage === 'person'` 的票（`id`、`title`、`feature`、`waitsFor`，以及 `execution`）且不改变任何状态。同一个查询也经只读 HTTP route 的 `need-you` action 和 `superagent-workspace` 会话命令的 `need-you` action 暴露给工作台页签，结果同为 `{ workspace, tasks }`；这些读取入口没有写路径。
+- `need-you` 没有第二份存储：`src/task-stage.ts` 的纯函数从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序（`done` → ended；`draft` / `pending` / `running` 先行排除出 person；再 `answer` → `blocked`）推导 `person / working / idle / ended`；`draft` 的 Task 视图不采用历史 Worker Report 的 `needs`，因此 `draft` 永不产生 `need_you` 行。`review`（Worker done 后待 Host 自动集成的中间态）不是 `person`，派生为 `working`：`done` Report 状态或 `needs: review` 都不再产生「等人验收」的 person 行；`need_you` 只列 `blocked` / `failed` / `needs-decision`、编排者失败与 `contract-tag-missing:<feature>`（run start 因契约 tag 缺失被拒时落下的行，见 [仓库与主干](repos.md)）。run 因其他原因停下时，finalize 把仍处 `review` 的票转 `blocked`（`Execution` 改写，Report 与现场保留），这些票随后进入 `need_you`。`superagent_task` 的 `need_you` action 只读遍历当前 Workspace 所有 feature，返回 `stage === 'person'` 的票（`id`、`title`、`feature`、`waitsFor`，以及 `execution`）且不改变任何状态。同一个查询也经只读 HTTP route 的 `need-you` action 和 `superagent-workspace` 会话命令的 `need-you` action 暴露给工作台页签，结果同为 `{ workspace, tasks }`；这些读取入口没有写路径。
 
 ### Feature 状态投影（`feature-state`）
 
 - `src/feature-state.ts` 是 feature 状态的唯一投影：纯派生、每次调用现算、不落盘、不缓存跨调用；`src/index.ts` 只再导出该模块。输入全部复用既有读取器——`TaskOperations.list` / `listForProjection` 的票视图、`WorkspaceRunStore.read()` 的 run 记录、`FinalReviewStore.read()` 的当前整体 review、`RepairRequestStore.read()` 的修复请求、`ctx.agents.get()` 的会话状态，以及 `.scratch/<feature>/spec.md` 是否存在；不新增持久字段或状态文件。
-- 每个 feature 的投影是 `{ feature, hasSpec, stage, flags, counts }`，`counts = { total, done, blocked, ready }`。`done` 只数 `Execution: done`，`blocked` 只数 `Execution: blocked`，`ready` 复用 `TaskView.ready`（与 `TaskOperations.readiness().ready` 同一谓词，`counts.ready` 即其条数，不等于 `stage === 'ready'`）。
+- 每个 feature 的投影是 `{ feature, hasSpec, stage, flags, counts }`，`counts = { total, done, blocked, ready }`。`done` 只数 `Execution: done`，`blocked` 只数 `Execution: blocked`，`ready` 只数 `Execution: pending` 且 `TaskView.ready` 的票（与 `TaskOperations.readiness().ready` 同一谓词，`counts.ready` 即其条数，不等于 `stage === 'ready'`）；`draft` 不计入 `ready`。
 - 8 个 stage 固定按下面的顺序判定，第一个命中即返回：`empty` → `done` → `unreviewed` → `running` → `waiting` → `ready` → `stalled` → `stopped`。
 
 | 顺序 | stage | 判据 |
@@ -104,10 +105,11 @@
 | 3 | `unreviewed` | 票全部 `Execution: done`，但没有当前的 `pass` 整体 review（含 run 停在 `waiting-review`） |
 | 4 | `running` | run 记录状态为 `running` |
 | 5 | `waiting` | run 记录状态为 `waiting-integration` |
-| 6 | `ready` | 存在 `execution=pending` 且 `Blocked by` 全部 done 的票（`TaskView.ready`） |
+| 6 | `ready` | 存在 `execution=pending` 且 `Blocked by` 全部 done 的票（`TaskView.ready`）；`draft` 不是 `pending`，不命中 |
 | 7 | `stalled` | 没有可推进的票、没有 run 在跑，且 run 不是以 `stopped` / `failed` 结束（典型：票全部 blocked） |
 | 8 | `stopped` | run 以 `stopped` / `failed` 结束，且之后没有新的 ready 票（顺序 6 会先命中） |
 
+- 只有 `draft` 票（没有 `pending` 就绪票）、也没有 run 在跑的 feature 落到 `stalled`，不是 `ready`。
 - 3 个 flag 独立判定、可与任意 stage 并存，固定按 `blocked` → `awaiting-human` → `repair-request` 输出：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（该 feature 有 `status=open` 的修复请求）。
 - 与既有判据的关系：`stage === 'ready'` ⇒ `TaskOperations.readiness().ready` 非空（同一 `TaskView.ready`，测试钉住）；反之 `TaskOperations.readiness().ready` 非空 ⇒ `stage === 'ready'` 只在没有 run 在飞时成立——有 run 在飞（`running` / `waiting-integration`）时按上面的判定顺序先命中 `running` / `waiting`，而 `readiness().ready` 仍非空。`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 是同一判据的两种表达；`done` 与 run 完成门禁共用「当前 review」——`reviewedTaskIds` 等于当前票 id 集合且 verdict 为 `pass`。`readiness` / `need_you` / 自动调度暂不改，仍各自计算。
 - Workspace 级聚合入口 `createFeatureStateOperations(ctx, { tasks, ...stores })` 的 `workspace()` 一次返回按 feature 名排序的全部投影，以及 Workspace 级（不按 feature 重复）的 `sessions` 段：`controller`（总控，id 来自 `portfolio-controller.json`）、`planning`（领域主责，id 来自 Workspace 记录的 `planningSessionId`）、`orchestrators`（run record 的 `owner`，旧记录缺 `owner` 时退回 `planningSessionId`）、`workers`（`execution=running` 票上非 `none` 的 Worker）。状态由 `ctx.agents.get(sessionId)` 现查：live 且 `status === 'idle'` 为 `idle`，live 且非 idle 为 `busy`，id 已记录但查不到为 `cold`，id 未记录为 `unrecorded`。feature 按 `.scratch/` 下非隐藏目录枚举（有 spec 但没有 `issues/` 目录也是 `empty`）。单测在 `test/feature-state.test.ts`。
