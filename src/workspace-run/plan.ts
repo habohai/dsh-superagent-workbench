@@ -75,6 +75,29 @@ export function isIntegratedTask(task: TaskView): boolean {
   ))
 }
 
+/**
+ * The ready pending Tasks this run may dispatch now.
+ *
+ * A Task dispatched earlier in this run can be back on the ready frontier: a
+ * human `answer` returns a needs-decision Task to `pending`, and the same run
+ * must then be able to dispatch it again. Only a Task still occupied — its
+ * Worker dispatch is in flight, or one of its queue requests is still pending
+ * — is excluded, so a Task is never dispatched twice at once.
+ * @param tasks - the current readiness Tasks.
+ * @param occupied - whether a Task has an in-flight dispatch or a pending queue request.
+ * @returns the dispatchable ready pending Tasks, in readiness order.
+ */
+export function dispatchablePendingTasks(
+  tasks: readonly TaskView[],
+  occupied: (taskId: string) => boolean,
+): TaskView[] {
+  return tasks.filter(task => (
+    task.ready
+    && task.execution === 'pending'
+    && !occupied(task.id)
+  ))
+}
+
 export function sameTaskIdSet(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length) return false
   const leftSorted = [...left].sort()

@@ -174,7 +174,12 @@ export interface TaskIntegrationResult {
   workspace: string
   feature: string
   taskId: string
-  outcome: 'integrated' | 'blocked'
+  /**
+   * `superseded`: the Task left `review` while the integration request was in
+   * flight (for example an `answer` returned it to `pending`). Nothing was
+   * recorded on the ticket and the stale result must not stop the run.
+   */
+  outcome: 'integrated' | 'blocked' | 'superseded'
   execution: ExecutionState
   integratedRepos: string[]
   notIntegratedRepos: string[]
@@ -370,7 +375,20 @@ export function createTaskIntegrationOperations(
       continuation: string
     },
     signal?: AbortSignal,
-  ): Promise<{ task: TaskView; execution?: number }> {
+  ): Promise<{ task: TaskView; execution?: number; superseded?: true }> {
+    // The Task may have left `review` while the merge and verification were
+    // running (a human `answer` returns it to `pending`). Re-read the ticket at
+    // the moment of the write: a stale integration result must never append
+    // its Report or write done/blocked over the newer execution state.
+    const current = (await tasks.read({
+      agent,
+      feature,
+      task: taskId,
+      ...(signal === undefined ? {} : { signal }),
+    })).task
+    if (current.execution !== 'review') {
+      return { task: current, superseded: true }
+    }
     const appended = await tasks.appendReport({
       agent,
       feature,
@@ -530,6 +548,22 @@ export function createTaskIntegrationOperations(
         message: gate.message,
         task: current.task,
       }
+    }
+    // Verification ran against a snapshot; the ticket may have been answered
+    // or otherwise changed meanwhile. Never record a stale verification
+    // verdict (and never write done) over the newer execution state.
+    const stillCurrent = await tasks.read({
+      agent,
+      feature,
+      task: task.id,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (stillCurrent.task.execution !== task.execution) {
+      throw new TaskIntegrationError(
+        'task-not-verifiable',
+        `Task ${task.id} execution changed from ${task.execution} to ${stillCurrent.task.execution} while verification was running; the stale verification result was not recorded.`,
+        { task: task.id, previous: task.execution, execution: stillCurrent.task.execution },
+      )
     }
     const failed = gate.outcome === 'failed'
     const appended = await tasks.appendReport({
@@ -789,6 +823,27 @@ export function createTaskIntegrationOperations(
       ...(packet.readOnly ? { reason: 'read-only Task has no task branch to merge' } : {}),
     }))
 
+    /**
+     * The Task left `review` while this integration request was in flight
+     * (for example `answer` returned it to `pending`). Nothing from the stale
+     * request is recorded on the ticket; the result tells the run to continue
+     * from the current execution state instead of writing done or blocked.
+     */
+    const superseded = (current: TaskView): TaskIntegrationResult => ({
+      workspace: root,
+      feature,
+      taskId: task.id,
+      outcome: 'superseded',
+      execution: current.execution as ExecutionState,
+      integratedRepos: repoResults.filter(repo => repo.status === 'integrated').map(repo => repo.repo),
+      notIntegratedRepos: repoResults.filter(repo => repo.status === 'not-integrated').map(repo => repo.repo),
+      repos: repoResults,
+      message: `Task ${task.id} left review while its integration was in flight (execution is now ${current.execution}); `
+        + 'the stale integration result was discarded without writing a Report or execution state. '
+        + 'The Task stays where it is and can be dispatched again.',
+      task: current,
+    })
+
     const blocked = async (
       reason: string,
       unresolved: string[] = [],
@@ -816,6 +871,7 @@ export function createTaskIntegrationOperations(
         },
         input.signal,
       )
+      if (recorded.superseded === true) return superseded(recorded.task)
       return {
         workspace: root,
         feature,
@@ -856,6 +912,9 @@ export function createTaskIntegrationOperations(
         },
         input.signal,
       )
+      // Do not clean up or write done when the review was withdrawn: the
+      // reopened Task is dispatched again and still needs its worktree.
+      if (recorded.superseded === true) return superseded(recorded.task)
       let cleanup: TaskIntegrationCleanupResult
       try {
         const cleaned = await worktrees.cleanup({

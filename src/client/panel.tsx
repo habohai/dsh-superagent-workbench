@@ -108,6 +108,42 @@ function authorityPairFromKey(key: string): PortfolioAuthorityItem {
   return { workspace: key.slice(0, index), feature: key.slice(index + 1) }
 }
 
+/**
+ * A feature is complete exactly when the projection says so: `done` (all
+ * tickets done and the overall review passed) or `unreviewed` (all tickets
+ * done, overall review not recorded yet). Both have no ready ticket and no
+ * remaining ticket work a run could start. No ticket is counted again here.
+ * Any other stage, an unknown stage, or an older Host response without a
+ * projection leaves the row selectable.
+ */
+function authorityFeatureCompleted(state: PortfolioAuthorityFeatureOption | undefined): boolean {
+  return state !== undefined && (state.stage === 'done' || state.stage === 'unreviewed')
+}
+
+/**
+ * A feature with no spec is exactly the projected `stage === 'empty'`: there
+ * is no ticket a run could start. It is folded into its own group and is not
+ * a control, like a completed row. Any other stage, an unknown stage, or an
+ * older Host response without a projection leaves the row selectable.
+ */
+function authorityFeatureEmpty(state: PortfolioAuthorityFeatureOption | undefined): boolean {
+  return state !== undefined && state.stage === 'empty'
+}
+
+/**
+ * A feature whose run is already in progress is exactly the projected
+ * `stage === 'running' | 'waiting'`. It is folded into its own collapsed
+ * group and is not a control: it cannot be newly selected. An existing scope
+ * entry is kept and marked. Any other stage, an unknown stage, or an older
+ * Host response without a projection leaves the row selectable.
+ */
+function authorityFeatureInProgress(state: PortfolioAuthorityFeatureOption | undefined): boolean {
+  return state !== undefined && (state.stage === 'running' || state.stage === 'waiting')
+}
+
+/** The four ways a known feature row is rendered in the authority options. */
+type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty' | 'in-progress'
+
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
   if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
     return t(`activity.flag.${flag}`)
@@ -658,6 +694,74 @@ export function WorkspacePanel({
       .join(' · ')
   }
 
+  const authorityFeatureRow = (
+    workspace: PortfolioAuthorityWorkspaceOption,
+    feature: string,
+    state: PortfolioAuthorityFeatureOption | undefined,
+    kind: AuthorityFeatureRowKind,
+  ): ReactNode => {
+    const key = authorityPairKey({ workspace: workspace.root, feature })
+    const inScope = authorityPairs.includes(key)
+    const rowStyle = { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } as const
+    // Completed, in-progress and empty rows are not controls: they have no
+    // checkbox and no checked state. A completed row's fixed mark says
+    // "completed"; the in-progress and empty groups show only the projected
+    // badges. A separate non-interactive badge tells that an existing
+    // selected-scope entry is being kept for any non-selectable kind.
+    const content = (
+      <>
+        {kind === 'completed'
+          ? (
+            <span data-authority-feature-completed-mark style={featureStateBadge}>
+              {t('authority.completedMark')}
+            </span>
+          )
+          : kind === 'selectable'
+            ? (
+              <input
+                type="checkbox"
+                data-authority-workspace={workspace.root}
+                data-authority-feature={feature}
+                checked={inScope}
+                aria-label={t('authority.pairAria', {
+                  workspace: workspace.title,
+                  feature,
+                })}
+                onChange={() => toggleAuthorityPair(key)}
+              />
+            )
+            : null}
+        <span>{feature}</span>
+        {state === undefined ? null : authorityFeatureStateBadges(state, t)}
+        {kind !== 'selectable' && inScope
+          ? (
+            <span data-authority-feature-in-scope style={featureStateBadge}>
+              {t('authority.inScope')}
+            </span>
+          )
+          : null}
+      </>
+    )
+    return kind === 'selectable'
+      ? (
+        <label key={key} data-authority-feature-row={feature} style={rowStyle}>
+          {content}
+        </label>
+      )
+      : (
+        <div
+          key={key}
+          data-authority-feature-row={feature}
+          data-authority-feature-completed-row={kind === 'completed' ? 'true' : undefined}
+          data-authority-feature-empty-row={kind === 'empty' ? 'true' : undefined}
+          data-authority-feature-in-progress-row={kind === 'in-progress' ? 'true' : undefined}
+          style={rowStyle}
+        >
+          {content}
+        </div>
+      )
+  }
+
   return (
     <div style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
       <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
@@ -765,48 +869,111 @@ export function WorkspacePanel({
                               {t('authority.noOptions')}
                             </div>
                           )
-                          : authorityOptions.map(workspace => (
-                            <fieldset
-                              key={workspace.root}
-                              data-authority-workspace={workspace.root}
-                              style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
-                            >
-                              <legend style={{ fontSize: 12, color: labelSecondary }}>
-                                {workspace.title} · {workspace.root}
-                              </legend>
-                              {workspace.features.length === 0
-                                ? (
-                                  <div style={{ fontSize: 11.5, color: labelSecondary }}>
-                                    {t('authority.noFeatures')}
-                                  </div>
-                                )
-                                : workspace.features.map((feature, index) => {
-                                  const key = authorityPairKey({ workspace: workspace.root, feature })
-                                  const state = authorityFeatureStateAt(workspace, feature, index)
-                                  return (
-                                    <label
-                                      key={key}
-                                      data-authority-feature-row={feature}
-                                      style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        data-authority-workspace={workspace.root}
-                                        data-authority-feature={feature}
-                                        checked={authorityPairs.includes(key)}
-                                        aria-label={t('authority.pairAria', {
-                                          workspace: workspace.title,
-                                          feature,
-                                        })}
-                                        onChange={() => toggleAuthorityPair(key)}
-                                      />
-                                      <span>{feature}</span>
-                                      {state === undefined ? null : authorityFeatureStateBadges(state, t)}
-                                    </label>
+                          : authorityOptions.map(workspace => {
+                            const rows = workspace.features.map((feature, index) => {
+                              const state = authorityFeatureStateAt(workspace, feature, index)
+                              const kind: AuthorityFeatureRowKind = authorityFeatureCompleted(state)
+                                ? 'completed'
+                                : authorityFeatureEmpty(state)
+                                  ? 'empty'
+                                  : authorityFeatureInProgress(state)
+                                    ? 'in-progress'
+                                    : 'selectable'
+                              return { feature, state, kind }
+                            })
+                            const selectableRows = rows.filter(row => row.kind === 'selectable')
+                            const inProgressRows = rows.filter(row => row.kind === 'in-progress')
+                            const emptyRows = rows.filter(row => row.kind === 'empty')
+                            const completedRows = rows.filter(row => row.kind === 'completed')
+                            return (
+                              <fieldset
+                                key={workspace.root}
+                                data-authority-workspace={workspace.root}
+                                style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
+                              >
+                                <legend style={{ fontSize: 12, color: labelSecondary }}>
+                                  {workspace.title} · {workspace.root}
+                                </legend>
+                                {workspace.features.length === 0
+                                  ? (
+                                    <div style={{ fontSize: 11.5, color: labelSecondary }}>
+                                      {t('authority.noFeatures')}
+                                    </div>
                                   )
-                                })}
-                            </fieldset>
-                          ))}
+                                  : (
+                                    <>
+                                      {selectableRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'selectable'))}
+                                      {inProgressRows.length === 0
+                                        ? null
+                                        : (
+                                          <details
+                                            data-authority-feature-in-progress
+                                            style={{ marginTop: 4 }}
+                                          >
+                                            <summary
+                                              data-authority-feature-in-progress-summary
+                                              style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                                            >
+                                              {t('authority.inProgress', { count: inProgressRows.length })}
+                                            </summary>
+                                            <div
+                                              data-authority-feature-in-progress-note
+                                              style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                                            >
+                                              {t('authority.inProgressNote')}
+                                            </div>
+                                            {inProgressRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'in-progress'))}
+                                          </details>
+                                        )}
+                                      {emptyRows.length === 0
+                                        ? null
+                                        : (
+                                          <details
+                                            data-authority-feature-empty
+                                            style={{ marginTop: 4 }}
+                                          >
+                                            <summary
+                                              data-authority-feature-empty-summary
+                                              style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                                            >
+                                              {t('authority.empty', { count: emptyRows.length })}
+                                            </summary>
+                                            <div
+                                              data-authority-feature-empty-note
+                                              style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                                            >
+                                              {t('authority.emptyNote')}
+                                            </div>
+                                            {emptyRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'empty'))}
+                                          </details>
+                                        )}
+                                      {completedRows.length === 0
+                                        ? null
+                                        : (
+                                          <details
+                                            data-authority-feature-completed
+                                            style={{ marginTop: 4 }}
+                                          >
+                                            <summary
+                                              data-authority-feature-completed-summary
+                                              style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                                            >
+                                              {t('authority.completed', { count: completedRows.length })}
+                                            </summary>
+                                            <div
+                                              data-authority-feature-completed-note
+                                              style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                                            >
+                                              {t('authority.completedNote')}
+                                            </div>
+                                            {completedRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'completed'))}
+                                          </details>
+                                        )}
+                                    </>
+                                  )}
+                              </fieldset>
+                            )
+                          })}
                       </div>
                     )
                     : null}

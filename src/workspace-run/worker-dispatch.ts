@@ -313,7 +313,9 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     retryResult?: NonNullable<WorkspaceRunPendingRequest['retryResult']>,
   ): Promise<void> => {
     attempts.set(taskId, (attempts.get(taskId) ?? 0) + 1)
-    if (!retry) dispatchedTaskIds.push(taskId)
+    // A Task answered back to pending is dispatched again in the same run;
+    // the run summary lists each dispatched Task once.
+    if (!retry && !dispatchedTaskIds.includes(taskId)) dispatchedTaskIds.push(taskId)
     if (plan.readOnly === true) {
       runWorker(taskId, plan, retry, retryResult)
       return

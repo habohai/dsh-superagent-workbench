@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
+import type { PortfolioAuthorityFeatureOption } from '../src/client/api.js'
 
 const require = createRequire(import.meta.url)
 
@@ -123,7 +124,7 @@ interface AuthorityHarness {
 
 function createAuthorityHarness(options: {
   initial?: AuthorityRecord
-  workspaces?: Array<{ root: string; title: string; features: string[] }>
+  workspaces?: Array<{ root: string; title: string; features: string[]; featureStates?: PortfolioAuthorityFeatureOption[] }>
 } = {}): AuthorityHarness {
   let record = options.initial === undefined ? undefined : structuredClone(options.initial)
   const requests: AuthorityRequest[] = []
@@ -325,6 +326,289 @@ test('the panel shows a scope chosen by the human command and revokes the active
     assert.match(after?.textContent ?? '', /Revoked/u)
     assert.match(after?.textContent ?? '', /only new starts are blocked/u)
     assert.equal(revokeButton.disabled, true, 'a revoked authority cannot be revoked again from the panel')
+  })
+})
+
+test('a completed pair already in the authority scope shows a kept-in-scope badge and stays in the next grant', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'done-one',
+      hasSpec: true,
+      stage: 'done',
+      flags: [],
+      counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    },
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    },
+  ]
+  const initial: AuthorityRecord = {
+    id: 'authority-done',
+    scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'done-one' }] },
+    grantedBy: 'human',
+    grantedAt: '2026-12-17T20:00:00.000Z',
+    updatedAt: '2026-12-17T20:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{ root: '/w/one', title: 'One', features: ['done-one', 'alpha'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.equal(selectedRadio?.checked, true)
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-completed]')
+    assert.ok(details, 'the completed pair is collapsed into the completed group')
+    assert.equal(details.open, false)
+
+    const doneRow = section.querySelector<HTMLElement>('[data-authority-feature-row="done-one"]')
+    assert.ok(doneRow, 'the completed pair is listed')
+    assert.equal(details.contains(doneRow), true)
+    assert.equal(doneRow.querySelector('input'), null, 'the completed pair has no checkbox (not even a disabled one)')
+    assert.equal(
+      section.querySelector('[data-authority-feature="done-one"]'),
+      null,
+      'no checkbox is addressed by the completed feature name',
+    )
+    assert.equal(
+      doneRow.querySelector<HTMLElement>('[data-authority-feature-completed-mark]')?.textContent,
+      '✓ Completed',
+    )
+
+    const kept = doneRow.querySelector<HTMLElement>('[data-authority-feature-in-scope]')
+    assert.ok(kept, 'the row discloses that the pair is already in the selected scope')
+    assert.equal(kept.textContent, 'Already in the selected scope (kept)')
+    assert.equal(kept.tagName, 'SPAN')
+
+    // Clicking the completed row cannot silently drop the existing scope entry.
+    await click(doneRow)
+    assert.ok(doneRow.querySelector('[data-authority-feature-in-scope]'), 'the scope entry is not cleared by a click')
+
+    const alpha = section.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
+    assert.ok(alpha, 'the unfinished pair is listed')
+    assert.equal(alpha.disabled, false, 'the unfinished pair stays selectable')
+    await click(alpha)
+    assert.equal(alpha.checked, true)
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'done-one' },
+        { workspace: '/w/one', feature: 'alpha' },
+      ],
+    })
+
+    // Reloading the granted record keeps showing the completed pair as kept.
+    const doneAfterGrant = section.querySelector<HTMLElement>('[data-authority-feature-row="done-one"]')
+    assert.ok(doneAfterGrant)
+    assert.equal(doneAfterGrant.querySelector('input'), null)
+    assert.ok(doneAfterGrant.querySelector('[data-authority-feature-in-scope]'))
+  })
+})
+
+test('an empty pair already in the authority scope shows a kept-in-scope badge and stays in the next grant', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'empty-one',
+      hasSpec: false,
+      stage: 'empty',
+      flags: [],
+      counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+    },
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    },
+  ]
+  const initial: AuthorityRecord = {
+    id: 'authority-empty',
+    scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'empty-one' }] },
+    grantedBy: 'human',
+    grantedAt: '2026-12-17T20:00:00.000Z',
+    updatedAt: '2026-12-17T20:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{ root: '/w/one', title: 'One', features: ['empty-one', 'alpha'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.equal(selectedRadio?.checked, true)
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-empty]')
+    assert.ok(details, 'the empty pair is collapsed into the no-spec group')
+    assert.equal(details.open, false)
+
+    const emptyRow = section.querySelector<HTMLElement>('[data-authority-feature-row="empty-one"]')
+    assert.ok(emptyRow, 'the empty pair is listed')
+    assert.equal(details.contains(emptyRow), true)
+    assert.equal(emptyRow.querySelector('input'), null, 'the empty pair has no checkbox (not even a disabled one)')
+    assert.equal(
+      section.querySelector('[data-authority-feature="empty-one"]'),
+      null,
+      'no checkbox is addressed by the empty feature name',
+    )
+    assert.equal(emptyRow.querySelector('[data-authority-feature-completed-mark]'), null)
+    assert.equal(emptyRow.querySelector<HTMLElement>('[data-authority-feature-stage]')?.textContent, 'empty')
+
+    const kept = emptyRow.querySelector<HTMLElement>('[data-authority-feature-in-scope]')
+    assert.ok(kept, 'the row discloses that the pair is already in the selected scope')
+    assert.equal(kept.textContent, 'Already in the selected scope (kept)')
+    assert.equal(kept.tagName, 'SPAN')
+
+    // Clicking the empty row cannot silently drop the existing scope entry.
+    await click(emptyRow)
+    assert.ok(emptyRow.querySelector('[data-authority-feature-in-scope]'), 'the scope entry is not cleared by a click')
+
+    const alpha = section.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
+    assert.ok(alpha, 'the unfinished pair is listed')
+    assert.equal(alpha.disabled, false, 'the unfinished pair stays selectable')
+    await click(alpha)
+    assert.equal(alpha.checked, true)
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'empty-one' },
+        { workspace: '/w/one', feature: 'alpha' },
+      ],
+    })
+
+    // Reloading the granted record keeps showing the empty pair as kept.
+    const emptyAfterGrant = section.querySelector<HTMLElement>('[data-authority-feature-row="empty-one"]')
+    assert.ok(emptyAfterGrant)
+    assert.equal(emptyAfterGrant.querySelector('input'), null)
+    assert.ok(emptyAfterGrant.querySelector('[data-authority-feature-in-scope]'))
+  })
+})
+
+test('running and waiting pairs already in the authority scope show a kept-in-scope badge and stay in the next grant', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'running-one',
+      hasSpec: true,
+      stage: 'running',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+    },
+    {
+      name: 'waiting-one',
+      hasSpec: true,
+      stage: 'waiting',
+      flags: [],
+      counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+    },
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    },
+  ]
+  const initial: AuthorityRecord = {
+    id: 'authority-in-progress',
+    scope: {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'running-one' },
+        { workspace: '/w/one', feature: 'waiting-one' },
+      ],
+    },
+    grantedBy: 'human',
+    grantedAt: '2026-12-17T20:00:00.000Z',
+    updatedAt: '2026-12-17T20:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: ['running-one', 'waiting-one', 'alpha'],
+      featureStates: states,
+    }],
+  })
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.equal(selectedRadio?.checked, true)
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-in-progress]')
+    assert.ok(details, 'the running/waiting pairs are collapsed into the in-progress group')
+    assert.equal(details.open, false)
+
+    for (const [feature, stage] of [['running-one', 'running'], ['waiting-one', 'waiting']] as const) {
+      const row = section.querySelector<HTMLElement>(`[data-authority-feature-row="${feature}"]`)
+      assert.ok(row, `${feature} is listed`)
+      assert.equal(details.contains(row), true)
+      assert.equal(row.querySelector('input'), null, `${feature} has no checkbox (not even a disabled one)`)
+      assert.equal(
+        section.querySelector(`[data-authority-feature="${feature}"]`),
+        null,
+        `no checkbox is addressed by the ${feature} name`,
+      )
+      assert.equal(
+        row.querySelector<HTMLElement>('[data-authority-feature-stage]')?.textContent,
+        stage,
+      )
+      assert.equal(row.querySelector('[data-authority-feature-completed-mark]'), null)
+
+      const kept = row.querySelector<HTMLElement>('[data-authority-feature-in-scope]')
+      assert.ok(kept, `${feature} discloses that the pair is already in the selected scope`)
+      assert.equal(kept.textContent, 'Already in the selected scope (kept)')
+      assert.equal(kept.tagName, 'SPAN')
+
+      // Clicking the row cannot silently drop the existing scope entry.
+      await click(row)
+      assert.ok(
+        row.querySelector('[data-authority-feature-in-scope]'),
+        `${feature} scope entry is not cleared by a click`,
+      )
+    }
+
+    const alpha = section.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
+    assert.ok(alpha, 'the ready pair is listed')
+    assert.equal(alpha.disabled, false, 'the ready pair stays selectable')
+    await click(alpha)
+    assert.equal(alpha.checked, true)
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'running-one' },
+        { workspace: '/w/one', feature: 'waiting-one' },
+        { workspace: '/w/one', feature: 'alpha' },
+      ],
+    })
+
+    // Reloading the granted record keeps showing both in-progress pairs as kept.
+    for (const feature of ['running-one', 'waiting-one'] as const) {
+      const after = section.querySelector<HTMLElement>(`[data-authority-feature-row="${feature}"]`)
+      assert.ok(after)
+      assert.equal(after.querySelector('input'), null)
+      assert.ok(after.querySelector('[data-authority-feature-in-scope]'))
+    }
   })
 })
 
