@@ -41,7 +41,30 @@ interface AuthorityRequest {
   reason?: string
 }
 
-function loadClient(): ClientModule {
+type PanelRole = 'controller' | 'domain-lead' | 'other'
+
+interface FakeResponse {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+interface ReadCall {
+  action: string
+  sessionId: string
+}
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
+function loadClient(options: { fetch?: FakeFetch } = {}): ClientModule {
   let factory: ((require: NodeRequire) => ClientModule) | undefined
   let id: string | undefined
   const window = {
@@ -51,9 +74,14 @@ function loadClient(): ClientModule {
         factory = entry.factory
       },
     },
+    ...(options.fetch === undefined ? {} : { location: { origin: 'http://localhost' } }),
   }
   const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
   assert.equal(id, 'dsh-superagent-workbench')
   assert.ok(factory)
   return factory(require)
@@ -120,6 +148,9 @@ interface AuthorityHarness {
   requests: AuthorityRequest[]
   record: () => AuthorityRecord | undefined
   authorityRun: (sessionId: string | undefined, request: AuthorityRequest) => Promise<unknown>
+  statusValue: () => unknown
+  optionsValue: () => unknown
+  workspaceOption: (root: string) => { root: string; title: string; features: string[]; featureStates?: PortfolioAuthorityFeatureOption[] } | undefined
 }
 
 function createAuthorityHarness(options: {
@@ -132,21 +163,19 @@ function createAuthorityHarness(options: {
     { root: '/w/one', title: 'One', features: ['alpha', 'beta'] },
     { root: '/w/two', title: 'Two', features: ['gamma'] },
   ]
+  const statusValue = (): unknown => ({
+    ...(record === undefined ? {} : { authority: record }),
+    openDecisions: ['command name', 'scope UI', 'granter'],
+    message: record === undefined ? 'no authority' : 'authority',
+  })
+  const optionsValue = (): unknown => ({ workspaces, message: 'options' })
   const authorityRun = async (
     _sessionId: string | undefined,
     request: AuthorityRequest,
   ): Promise<unknown> => {
     requests.push(structuredClone(request))
-    if (request.action === 'status') {
-      return {
-        ...(record === undefined ? {} : { authority: record }),
-        openDecisions: ['command name', 'scope UI', 'granter'],
-        message: record === undefined ? 'no authority' : 'authority',
-      }
-    }
-    if (request.action === 'options') {
-      return { workspaces, message: 'options' }
-    }
+    if (request.action === 'status') return statusValue()
+    if (request.action === 'options') return optionsValue()
     if (request.action === 'grant') {
       record = {
         id: 'authority-1',
@@ -168,19 +197,62 @@ function createAuthorityHarness(options: {
     }
     return { status: 'revoked', authority: record, message: 'revoked' }
   }
-  return { requests, record: () => record, authorityRun }
+  return {
+    requests,
+    record: () => record,
+    authorityRun,
+    statusValue,
+    optionsValue,
+    workspaceOption: root => workspaces.find(workspace => workspace.root === root),
+  }
+}
+
+interface PanelOptions {
+  t?: (key: string, params?: Record<string, string | number>) => string
+  /** Role the overview read reports for session-1; defaults to controller. */
+  role?: PanelRole
+  /** Workspace summaries the overview read returns. */
+  overviewWorkspaces?: unknown[]
+  /** Workspace the Domain Lead's own option is scoped to. */
+  domainWorkspaceRoot?: string
 }
 
 async function withPanel(
   harness: AuthorityHarness,
-  options: { t?: (key: string, params?: Record<string, string | number>) => string } = {},
+  options: PanelOptions = {},
   run: (context: {
     container: HTMLElement
     requests: AuthorityRequest[]
+    reads: ReadCall[]
     harness: AuthorityHarness
   }) => Promise<void>,
 ) {
-  const mod = loadClient()
+  const role: PanelRole = options.role ?? 'controller'
+  const reads: ReadCall[] = []
+  const fetch: FakeFetch = async (input) => {
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
+    // Only the authority read matters here; the other reads fall back to the
+    // command mock below, exactly as a base-only Host would.
+    if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
+    reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
+    if (role === 'controller') {
+      return jsonResponse({
+        role: 'controller',
+        status: harness.statusValue(),
+        options: harness.optionsValue(),
+      })
+    }
+    if (role === 'domain-lead') {
+      const workspace = harness.workspaceOption(options.domainWorkspaceRoot ?? '/w/one')
+      return jsonResponse({
+        role: 'domain-lead',
+        ...(workspace === undefined ? {} : { workspace }),
+      })
+    }
+    return jsonResponse({ role: 'other' })
+  }
+  const mod = loadClient({ fetch })
   const registrations: Registration[] = []
   const commandSuccess = (value: unknown) => ({
     ok: true,
@@ -213,7 +285,11 @@ async function withPanel(
           if (line.startsWith(WORKSPACE_PREFIX)) {
             const request = JSON.parse(line.slice(WORKSPACE_PREFIX.length)) as { action?: string }
             if (request.action === 'overview') {
-              return commandSuccess({ workspaces: [], init: { found: false } })
+              return commandSuccess({
+                workspaces: options.overviewWorkspaces ?? [],
+                init: { found: false },
+                role,
+              })
             }
             return commandSuccess({})
           }
@@ -241,7 +317,7 @@ async function withPanel(
       }))
     })
     await settle()
-    await run({ container, requests: harness.requests, harness })
+    await run({ container, requests: harness.requests, reads, harness })
   } finally {
     await act(async () => {
       root.unmount()
@@ -642,5 +718,72 @@ test('the run-authority panel text follows the Client zh and en dictionaries', a
     assert.match(section.textContent ?? '', /Grant run authority/u)
     assert.match(section.textContent ?? '', /Revoke run authority/u)
     assert.match(section.textContent ?? '', /still leaves the final command name/u)
+  })
+})
+
+test('the controller session reads status and options through the read route, not the command', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, { role: 'controller' }, async ({ container, requests, reads }) => {
+    const section = authoritySection(container)
+    assert.match(section.textContent ?? '', /No run authority is recorded/u)
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
+    assert.equal(requests.length, 0, 'the panel wrote no status or options command into the timeline')
+  })
+})
+
+test('the Domain Lead session sees only its own requirements and never the global authority block', async () => {
+  const workspaces = [
+    { root: '/w/one', title: 'One', features: ['alpha', 'beta'] },
+    { root: '/w/two', title: 'Two', features: ['gamma'] },
+  ]
+  const harness = createAuthorityHarness({ workspaces })
+  await withPanel(harness, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: [
+      {
+        root: '/w/one',
+        title: 'One',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: 'session-1',
+        registered: true,
+      },
+      {
+        root: '/w/two',
+        title: 'Two',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: 'another-lead',
+        registered: true,
+      },
+    ],
+  }, async ({ container, requests, reads }) => {
+    assert.equal(container.querySelector('[data-authority]'), null, 'no global authority block')
+    assert.equal(container.querySelector('[data-authority-grant]'), null, 'no grant control')
+    assert.equal(container.querySelector('[data-authority-revoke]'), null, 'no revoke control')
+    assert.equal(container.querySelector('[data-authority-options]'), null, 'no global scope options')
+    assert.equal(container.querySelector('[data-authority-status]'), null, 'no global authority status')
+
+    const requirement = container.querySelector<HTMLElement>('[data-run-requirement]')
+    assert.ok(requirement, 'the Domain Lead still sees its own Workspace requirements')
+    assert.equal(requirement.getAttribute('data-run-requirement-workspace'), '/w/one')
+    assert.match(requirement.textContent ?? '', /alpha/u)
+    assert.match(requirement.textContent ?? '', /beta/u)
+    assert.equal(requirement.textContent?.includes('gamma'), false, 'another Workspace is out of this scope')
+    assert.equal(requirement.textContent?.includes('/w/two'), false, 'another Workspace is out of this scope')
+
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }], 'only the scoped read route is used')
+    assert.equal(requests.length, 0, 'the Domain Lead panel wrote no authority command')
+  })
+})
+
+test('an ordinary session neither displays nor reads authority', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, { role: 'other' }, async ({ container, requests, reads }) => {
+    assert.equal(container.querySelector('[data-authority]'), null, 'no authority block')
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'no Domain Lead requirement block')
+    assert.equal(reads.length, 0, 'the ordinary session never requests the authority read')
+    assert.equal(requests.length, 0, 'the ordinary session never sends an authority command')
   })
 })

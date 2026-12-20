@@ -759,3 +759,40 @@ test('the authority command grammar is narrow and rejects a malformed grant', ()
   )
   assert.deepEqual([...PORTFOLIO_AUTHORITY_ACTIONS], ['status', 'options', 'grant', 'revoke'])
 })
+
+test('options narrows to one exact Workspace root for the Domain Lead read', async () => {
+  await withHome('authority-ops-options-root', async () => {
+    const rootA = await mkdtemp(join(tmpdir(), 'authority-options-root-a-'))
+    const rootB = await mkdtemp(join(tmpdir(), 'authority-options-root-b-'))
+    try {
+      await mkdir(join(rootA, '.scratch', 'alpha'), { recursive: true })
+      await mkdir(join(rootB, '.scratch', 'beta'), { recursive: true })
+      const summary = (root: string, title: string) => ({
+        root,
+        title,
+        initEligible: false,
+        origin: 'discovered' as const,
+        registered: true,
+      })
+      const operations = createPortfolioRunAuthorityOperations(contextWith([]), {
+        workspace: {
+          async list() {
+            return { workspaces: [summary(rootA, 'A'), summary(rootB, 'B')] }
+          },
+        },
+        store: new PortfolioRunAuthorityStore(),
+      })
+
+      const all = await operations.options()
+      assert.deepEqual(all.workspaces.map(workspace => workspace.root), [rootA, rootB])
+      const own = await operations.options({ workspaceRoot: rootA })
+      assert.deepEqual(own.workspaces.map(workspace => workspace.root), [rootA])
+      assert.deepEqual(own.workspaces[0].features, ['alpha'], 'only the own Workspace features are listed')
+      const unknown = await operations.options({ workspaceRoot: join(rootA, 'not-known') })
+      assert.deepEqual(unknown.workspaces, [], 'an unknown root narrows to an empty list')
+    } finally {
+      await rm(rootA, { recursive: true, force: true })
+      await rm(rootB, { recursive: true, force: true })
+    }
+  })
+})

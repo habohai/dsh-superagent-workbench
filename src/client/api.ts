@@ -22,6 +22,8 @@ import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
 import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js'
 import { isAddedRepository } from '../repository-add-contract.js'
 import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
+import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type { WorkspacePanelSessionRole } from '../panel-read-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -149,6 +151,12 @@ export interface WorkspaceListResult {
 export interface WorkspaceOverviewResult {
   workspaces: WorkspaceSummary[]
   init: InitStatusResult
+  /**
+   * Role of this Session for the panel's authority / requirement blocks.
+   * Absent in an older Host response and then treated as `other` (no
+   * authority is shown or read).
+   */
+  role?: WorkspacePanelSessionRole
 }
 
 export interface WorkspaceResult {
@@ -337,6 +345,8 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedAuthorityOptions'
   | 'unexpectedAuthorityGrant'
   | 'unexpectedAuthorityRevoke'
+  | 'unexpectedAuthorityRead'
+  | 'authorityUnavailable'
   | 'unexpectedAddRepositories'
   | 'unexpectedRequirementRun'
 
@@ -498,11 +508,12 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
  */
 export function readWorkspaceOverview(value: unknown): WorkspaceOverviewResult {
   if (value !== null && typeof value === 'object') {
-    const record = value as { workspaces?: unknown; init?: unknown }
+    const record = value as { workspaces?: unknown; init?: unknown; role?: unknown }
     try {
       return {
         workspaces: readWorkspaceList({ workspaces: record.workspaces }),
         init: readInitStatus(record.init),
+        ...(isWorkspacePanelSessionRole(record.role) ? { role: record.role } : {}),
       }
     } catch {
       // Report one stable overview error for either malformed half.
@@ -630,6 +641,17 @@ export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthority
   )
 }
 
+/** Whether a value is one Workspace option with its aligned feature projection. */
+function isPortfolioAuthorityWorkspaceOption(value: unknown): value is PortfolioAuthorityWorkspaceOption {
+  return isJsonRecord(value)
+    && typeof value.root === 'string' && value.root !== ''
+    && typeof value.title === 'string'
+    && Array.isArray(value.features)
+    && value.features.every(feature => typeof feature === 'string' && feature !== '')
+    && (value.featureStates === undefined
+      || isPortfolioAuthorityFeatureStateList(value.featureStates))
+}
+
 /**
  * Read the scope-option shape from one command result.
  *
@@ -641,18 +663,58 @@ export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthority
  */
 export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
   if (isJsonRecord(value) && Array.isArray(value.workspaces)
-    && value.workspaces.every(workspace => isJsonRecord(workspace)
-      && typeof workspace.root === 'string' && workspace.root !== ''
-      && typeof workspace.title === 'string'
-      && Array.isArray(workspace.features)
-      && workspace.features.every(feature => typeof feature === 'string' && feature !== '')
-      && (workspace.featureStates === undefined
-        || isPortfolioAuthorityFeatureStateList(workspace.featureStates)))) {
+    && value.workspaces.every(isPortfolioAuthorityWorkspaceOption)) {
     return value as unknown as PortfolioAuthorityOptionsResult
   }
   throw new WorkspaceClientError(
     'Unexpected response from the run authority option operation.',
     'unexpectedAuthorityOptions',
+  )
+}
+
+/**
+ * Result of the role-scoped `authority` read route.
+ *
+ * - `controller`: the authority status plus every Workspace's scope options.
+ * - `domain-lead`: only its own Workspace's projected options (no authority
+ *   status, no other Workspace).
+ * - `other`: the role marker alone; the Host reads no authority for it.
+ */
+export type WorkspacePanelAuthorityRead =
+  | {
+    role: 'controller'
+    status: PortfolioAuthorityStatusResult
+    options: PortfolioAuthorityOptionsResult
+  }
+  | { role: 'domain-lead'; workspace?: PortfolioAuthorityWorkspaceOption }
+  | { role: 'other' }
+
+/**
+ * Read the role-scoped authority response from the read route.
+ * @param value - parsed read-route JSON value.
+ * @returns the validated role-tagged payload.
+ */
+export function readWorkspacePanelAuthority(value: unknown): WorkspacePanelAuthorityRead {
+  if (isJsonRecord(value)) {
+    if (value.role === 'controller') {
+      return {
+        role: 'controller',
+        status: readPortfolioAuthorityStatus(value.status),
+        options: readPortfolioAuthorityOptions(value.options),
+      }
+    }
+    if (value.role === 'domain-lead') {
+      if (value.workspace === undefined || value.workspace === null) return { role: 'domain-lead' }
+      if (isPortfolioAuthorityWorkspaceOption(value.workspace)) {
+        return { role: 'domain-lead', workspace: value.workspace }
+      }
+    } else if (value.role === 'other') {
+      return { role: 'other' }
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority read.',
+    'unexpectedAuthorityRead',
   )
 }
 

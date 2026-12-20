@@ -131,14 +131,22 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
   // created by later domains, so their registration waits for all four.
   shared.afterDomains.push(() => {
     const tasks = requireTasksRegistration(shared)
-    registerWorkspaceReadRoute(ctx, workspaceOperations, initOperations, tasks.taskOperations, shared.git)
+    const portfolio = requirePortfolioRegistration(shared)
+    registerWorkspaceReadRoute(
+      ctx,
+      workspaceOperations,
+      initOperations,
+      tasks.taskOperations,
+      portfolio.portfolioRunAuthorityOperations,
+      shared.git,
+    )
     registerWorkspaceCommand(
       ctx,
       workspaceOperations,
       initOperations,
       tasks.taskOperations,
       tasks.repositoryRemovalOperations,
-      requirePortfolioRegistration(shared).portfolioControllerOperations,
+      portfolio.portfolioControllerOperations,
     )
   })
 

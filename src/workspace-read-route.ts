@@ -3,19 +3,23 @@
  *
  * The Web/Desktop Host may mount `@deepseek-ai/dsh-host-webserver`; this
  * module registers one prefix route on it when present. The route accepts only
- * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`
- * and `state` reads, resolves the live Agent from the request's current Session
- * id, and calls the same Workspace/Init/Task operations the panel session
+ * read-only `overview`, `init-status`, `need-you`, `repositories`, `activity`,
+ * `state` and `authority` reads, resolves the live Agent from the request's
+ * current Session id, and calls the same Workspace/Init/Task operations the panel session
  * command uses. `state` is the same feature-state projection the
  * `superagent_status` tool returns; both call `createFeatureStateReader`
  * (which wraps the one `feature-state.ts` derivation) and neither entry
  * writes. `activity` is the Session panel's run activity read: it copies that
  * same feature-state projection and adds the run's tickets and its real
- * suspension wait from the run and integration queue records. The route never
- * creates an Agent, mutates Workspace state, or exposes a write action. When
- * WebServer is absent the plugin still loads and the Client keeps its
- * session-command fallback (the `repositories` and `activity` reads have no
- * command fallback).
+ * suspension wait from the run and integration queue records. `authority` is
+ * the role-scoped run-authority read: only the recorded Portfolio Controller
+ * Session receives the authority status and all scope options, a Domain Lead
+ * receives only its own Workspace's projected options, and every other
+ * Session receives the role marker alone. The route never creates an Agent,
+ * mutates Workspace state, or exposes a write action. When WebServer is absent
+ * the plugin still loads and the Client keeps its session-command fallback
+ * (the `repositories`, `activity` and `authority` reads have no command
+ * fallback).
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -38,6 +42,8 @@ import { createWorkspaceRepositoriesReader } from './repository-state.js'
 import type { WorkspaceRepositoriesReader } from './repository-state.js'
 import { createWorkspaceRunActivityReader } from './run-activity.js'
 import type { WorkspaceRunActivityReader } from './run-activity.js'
+import type { PortfolioRunAuthorityOperations } from './portfolio-run-authority-operations.js'
+import { resolveWorkspacePanelSessionRole } from './panel-session-role.js'
 
 /**
  * Conservative Git limits for the direct `handleWorkspaceReadRequest` default.
@@ -136,11 +142,57 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
   if (action === 'activity' && path !== null) {
     throw invalidRequest('The activity read accepts no path.')
   }
+  if (action === 'authority' && path !== null) {
+    throw invalidRequest('The authority read accepts no path.')
+  }
   return {
     sessionId,
     action,
     ...(path === null ? {} : { path }),
   }
+}
+
+/**
+ * Answer the role-scoped run-authority read.
+ *
+ * The role is resolved from the Host's durable records first. Only the
+ * recorded Portfolio Controller Session receives the authority status and the
+ * complete scope options; a Domain Lead receives its own Workspace's options
+ * (projected with the same feature-state derivation as `superagent_status`)
+ * and never the authority status or any other Workspace; every other Session
+ * receives just the role marker. The authority store is read only on the
+ * controller path.
+ * @param operations - shared Workspace operations (for the Workspace listing).
+ * @param authority - the human-only authority operations, used read-only.
+ * @param agent - the live Agent of the requesting Session.
+ * @param sessionId - the requesting Session id.
+ * @param signal - abort signal of the read request.
+ * @returns the role-tagged payload the Client validates.
+ */
+async function readPanelAuthority(
+  operations: WorkspaceOperations,
+  authority: PortfolioRunAuthorityOperations,
+  agent: Agent,
+  sessionId: string,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const listing = await operations.list()
+  const role = await resolveWorkspacePanelSessionRole(sessionId, listing.workspaces)
+  if (role === 'controller') {
+    const [status, options] = await Promise.all([
+      authority.status({ signal }),
+      authority.options({ agent, signal }),
+    ])
+    return { role, status, options }
+  }
+  if (role === 'domain-lead') {
+    const workspace = listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+    if (workspace === undefined) return { role: 'other' }
+    const options = await authority.options({ agent, signal, workspaceRoot: workspace.root })
+    const own = options.workspaces.find(candidate => candidate.root === workspace.root)
+    return own === undefined ? { role } : { role, workspace: own }
+  }
+  return { role: 'other' }
 }
 
 async function executeRead(
@@ -151,6 +203,7 @@ async function executeRead(
   featureStates: FeatureStateReader,
   repositories: WorkspaceRepositoriesReader,
   runActivity: WorkspaceRunActivityReader,
+  authority: PortfolioRunAuthorityOperations,
   query: WorkspaceReadRouteQuery,
   signal: AbortSignal,
 ): Promise<unknown> {
@@ -166,7 +219,11 @@ async function executeRead(
       operations.list(),
       initOperations.status({ agent, signal }),
     ])
-    return { workspaces: listing.workspaces, init }
+    // The overview read also tells the panel which role this Session has, so
+    // the authority / requirement blocks are shown and read only where they
+    // belong without a separate role probe.
+    const role = await resolveWorkspacePanelSessionRole(query.sessionId, listing.workspaces)
+    return { workspaces: listing.workspaces, init, role }
   }
   if (query.action === 'need-you') {
     return await taskOperations.needYou({ agent, signal })
@@ -190,6 +247,11 @@ async function executeRead(
     // this Session, carrying the shared feature-state projection (the same
     // one `state` returns) with its tickets and the real suspension wait.
     return await runActivity.read({ agent, sessionId: query.sessionId, signal })
+  }
+  if (query.action === 'authority') {
+    // The role-scoped run-authority / requirement read: controller gets the
+    // status and all scope options, Domain Lead only its own Workspace.
+    return await readPanelAuthority(operations, authority, agent, query.sessionId, signal)
   }
   return await initOperations.status({
     agent,
@@ -221,6 +283,7 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param authority - the human-only authority operations, read only.
  * @param request - admitted Fetch request from WebServer.
  * @param featureStates - shared reader for the `state` action; defaults to the
  *   same reader the tool registration uses.
@@ -235,6 +298,7 @@ export async function handleWorkspaceReadRequest(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  authority: PortfolioRunAuthorityOperations,
   request: Request,
   featureStates: FeatureStateReader = createFeatureStateReader(ctx, {
     workspace: operations,
@@ -252,7 +316,7 @@ export async function handleWorkspaceReadRequest(
   try {
     const query = parseQuery(new URL(request.url))
     const value = await executeRead(
-      ctx, operations, initOperations, taskOperations, featureStates, repositories, runActivity, query, request.signal,
+      ctx, operations, initOperations, taskOperations, featureStates, repositories, runActivity, authority, query, request.signal,
     )
     return successResponse(value)
   } catch (error) {
@@ -273,6 +337,8 @@ export async function handleWorkspaceReadRequest(
  * @param operations - shared Workspace operations.
  * @param initOperations - shared initialization operations.
  * @param taskOperations - shared Task operations for the read-only need-you query.
+ * @param authority - the human-only authority operations; the route only calls
+ *   its read-only `status` / `options` and only for the allowed roles.
  * @param git - shared local Git runner; defaults to a conservative runner when
  *   the registration is called directly without the plugin's configured one.
  */
@@ -281,6 +347,7 @@ export function registerWorkspaceReadRoute(
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
+  authority: PortfolioRunAuthorityOperations,
   git: GitRunner = createGitRunner(DEFAULT_READ_GIT_LIMITS),
 ): void {
   if (typeof ctx.inject !== 'function') return
@@ -302,6 +369,7 @@ export function registerWorkspaceReadRoute(
         operations,
         initOperations,
         taskOperations,
+        authority,
         request,
         featureStates,
         repositories,
