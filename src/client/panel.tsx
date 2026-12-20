@@ -23,7 +23,6 @@ import {
   readPortfolioAuthorityGrant,
   readPortfolioAuthorityRevoke,
   readWorkspacePanelAuthority,
-  readPlanningRequirementRun,
 } from './api.js'
 import type {
   NeedYouResult,
@@ -33,7 +32,6 @@ import type {
   PortfolioAuthorityScope,
   PortfolioAuthorityStatusResult,
   PortfolioAuthorityWorkspaceOption,
-  PlanningRequirementRow,
   WorkspaceRequest,
   WorkspaceRunStopRequest,
   WorkspaceSummary,
@@ -170,33 +168,6 @@ function authorityFeatureInProgress(state: PortfolioAuthorityFeatureOption | und
 
 /** The four ways a known feature row is rendered in the authority options. */
 type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty' | 'in-progress'
-
-/**
- * How a requirement row is grouped in the "Run this requirement" block.
- * Completed, no-spec and in-progress features reuse the same projection
- * predicates as the run-authority selector and fold into the same style of
- * collapsed group. Every other stage (ready, stalled, stopped, an unknown
- * stage, or an older Host response without a projection) stays directly
- * listed; only a ready row renders a "Run this requirement" button.
- */
-type RequirementRowGroup = 'direct' | 'completed' | 'empty' | 'in-progress'
-
-function requirementRowGroup(state: PortfolioAuthorityFeatureOption | undefined): RequirementRowGroup {
-  return authorityFeatureCompleted(state)
-    ? 'completed'
-    : authorityFeatureEmpty(state)
-      ? 'empty'
-      : authorityFeatureInProgress(state)
-        ? 'in-progress'
-        : 'direct'
-}
-
-/** One row of the "Run this requirement" block together with its group. */
-interface RequirementListRow extends PlanningRequirementRow {
-  group: RequirementRowGroup
-  /** The projected stage when the Host returned a projection. */
-  stage?: PortfolioAuthorityFeatureOption['stage']
-}
 
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
   if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request' || flag === 'archived') {
@@ -420,9 +391,6 @@ export function WorkspacePanel({
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState<string | undefined>()
   const [controllerBusy, setControllerBusy] = useState(false)
-  const [requirementBusy, setRequirementBusy] = useState<string | undefined>()
-  const [requirementHanded, setRequirementHanded] = useState<string[]>([])
-  const [requirementError, setRequirementError] = useState<{ feature: string; error: PanelError } | undefined>()
   // The feature whose archive / restore command is in flight, and the last
   // archive failure (the readable Host message kept verbatim).
   const [archiveBusy, setArchiveBusy] = useState<string | undefined>()
@@ -456,9 +424,6 @@ export function WorkspacePanel({
   const [confirmRemoveRepository, setConfirmRemoveRepository] = useState<string | undefined>()
 
   useEffect(() => {
-    setRequirementBusy(undefined)
-    setRequirementHanded([])
-    setRequirementError(undefined)
     setArchiveBusy(undefined)
     setArchiveError(undefined)
     // Never show (or reuse) a previous Session's authority facts while the
@@ -743,23 +708,6 @@ export function WorkspacePanel({
     })
   }
 
-  const runRequirement = async (feature: string): Promise<void> => {
-    if (sessionId === undefined || sessionId === '') return
-    setRequirementBusy(feature)
-    setRequirementError(undefined)
-    try {
-      const value = await run(sessionId, { action: 'run-requirement', feature })
-      readPlanningRequirementRun(value)
-      setRequirementHanded(current => (
-        current.includes(feature) ? current : [...current, feature]
-      ))
-    } catch (caught) {
-      setRequirementError({ feature, error: errorOf(caught) })
-    } finally {
-      setRequirementBusy(undefined)
-    }
-  }
-
   /**
    * Archive or restore one feature through the shared `superagent-workspace`
    * command. On success both the role-scoped authority read (the requirement
@@ -982,50 +930,35 @@ export function WorkspacePanel({
             ticket: activeView?.kind === 'worker' ? activeView.ticket.id : '',
           })
           : t('panel.title')
-  // The requirement list reuses the feature-state projection the panel already
-  // loaded through the run-authority scope options, filtered to this Workspace.
-  // It adds no extra Host read and no extra command record.
-  // The Domain Lead's requirement list uses only the role-scoped read for
-  // its own Workspace; the controller's global scope options are a different
-  // state and are never consulted here.
+  // The Domain Lead's own role-scoped read carries the read-only archive list
+  // and the feature-state projection the independent archive section needs.
+  // It is a different state from the controller's global scope options and is
+  // never consulted there. It adds no extra Host read or command record.
   const boundAuthorityOption = boundWorkspace === undefined || activeRole !== 'domain-lead'
     ? undefined
     : requirementOption !== undefined && requirementOption.root === boundWorkspace.root
       ? requirementOption
       : undefined
-  const requirementRows: RequirementListRow[] = (boundAuthorityOption?.features ?? []).map((feature, index) => {
-    const state = boundAuthorityOption === undefined
-      ? undefined
-      : authorityFeatureStateAt(boundAuthorityOption, feature, index)
-    return {
-      feature,
-      // Only the projected stage decides runnability. A running / waiting
-      // feature can still have ready tickets (`counts.ready > 0`) without
-      // being a requirement the panel may start.
-      ready: state !== undefined && state.stage === 'ready' && state.hasSpec && state.counts.ready > 0,
-      group: requirementRowGroup(state),
-      ...(state === undefined ? {} : { hasSpec: state.hasSpec, stage: state.stage }),
-      ...(state?.degraded === undefined ? {} : { degraded: state.degraded }),
-    }
-  })
   // The read-only archive list of this role-scoped Workspace option. An older
-  // Host omits it entirely: the panel then shows no archive controls at all.
+  // Host omits it entirely: the panel then renders no archive control at all.
   const archivedRows = boundAuthorityOption?.archived
   const archiveSupported = archivedRows !== undefined
-  const directRequirementRows = requirementRows.filter(row => row.group === 'direct')
-  const inProgressRequirementRows = requirementRows.filter(row => row.group === 'in-progress')
-  const emptyRequirementRows = requirementRows.filter(row => row.group === 'empty')
-  const completedRequirementRows = requirementRows.filter(row => row.group === 'completed')
-  const requirementRowsReady = requirementRows.some(row => row.ready)
-  const requirementsLoading = !authorityLoaded
-  const requirementsUnavailable = authorityLoaded && boundAuthorityOption === undefined
-  const requirementDisabledReason = requirementsLoading || requirementsUnavailable
-    ? undefined
-    : requirementRows.length === 0
-      ? t('runRequirement.reason.empty')
-      : requirementRowsReady
+  // Every active feature whose projected stage is exactly `done` gets an
+  // Archive button in the independent requirement-archive section. The Client
+  // reads the Host projection verbatim and never counts tickets again.
+  const archivableRows: Array<{ feature: string; state: PortfolioAuthorityFeatureOption }> = []
+  if (archiveSupported) {
+    for (const [index, feature] of (boundAuthorityOption?.features ?? []).entries()) {
+      const state = boundAuthorityOption === undefined
         ? undefined
-        : t('runRequirement.reason.notReady')
+        : authorityFeatureStateAt(boundAuthorityOption, feature, index)
+      if (state !== undefined && state.stage === 'done') archivableRows.push({ feature, state })
+    }
+  }
+  const archiveLoading = !authorityLoaded
+  const archiveReadError = authorityLoaded && boundAuthorityOption === undefined && authorityError !== undefined
+    ? authorityError
+    : undefined
   const authorityRecord = authorityStatus?.authority
   const authorityScopeText = (scope: PortfolioAuthorityScope): string => {
     if (scope.kind === 'all') return t('authority.scopeAll')
@@ -1101,101 +1034,6 @@ export function WorkspacePanel({
           {content}
         </div>
       )
-  }
-
-  /**
-   * One row of the "Run this requirement" block. Only a ready row renders a
-   * button; completed, no-spec, in-progress and other not-runnable rows show
-   * the feature name and the runnable-state badge alone. A handed-over ready
-   * row keeps its button (disabled) with the submitted copy.
-   */
-  const requirementFeatureRow = (row: RequirementListRow): ReactNode => {
-    const busy = requirementBusy === row.feature
-    const handed = requirementHanded.includes(row.feature)
-    const failed = requirementError !== undefined && requirementError.feature === row.feature
-    return (
-      <div
-        key={row.feature}
-        data-run-requirement-row
-        data-run-requirement-feature={row.feature}
-        data-run-requirement-ready={row.ready ? 'true' : 'false'}
-        data-run-requirement-completed-row={row.group === 'completed' ? 'true' : undefined}
-        data-run-requirement-empty-row={row.group === 'empty' ? 'true' : undefined}
-        data-run-requirement-in-progress-row={row.group === 'in-progress' ? 'true' : undefined}
-        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
-      >
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span data-run-requirement-name style={{ fontWeight: 500 }}>{row.feature}</span>
-          <span
-            data-run-requirement-state={row.ready ? 'ready' : 'not-ready'}
-            style={featureStateBadge}
-          >
-            {row.ready ? t('runRequirement.state.ready') : t('runRequirement.state.notReady')}
-          </span>
-          {row.ready
-            ? (
-              <button
-                type="button"
-                data-run-requirement-button={row.feature}
-                aria-label={t('runRequirement.aria', { feature: row.feature })}
-                disabled={!row.ready || requirementBusy !== undefined || handed}
-                onClick={() => { void runRequirement(row.feature) }}
-                style={secondaryButton}
-              >
-                {handed
-                  ? t('runRequirement.submitted')
-                  : busy
-                    ? t('runRequirement.submitting')
-                    : t('runRequirement.action')}
-              </button>
-            )
-            : null}
-          {archiveSupported && row.stage === 'done'
-            ? (
-              <button
-                type="button"
-                data-feature-archive-button={row.feature}
-                aria-label={t('featureArchive.aria', { feature: row.feature })}
-                disabled={archiveBusy !== undefined}
-                onClick={() => { void changeFeatureArchive('archive', row.feature) }}
-                style={secondaryButton}
-              >
-                {archiveBusy === row.feature
-                  ? t('featureArchive.archiving')
-                  : t('featureArchive.action')}
-              </button>
-            )
-            : null}
-          {handed
-            ? (
-              <span
-                role="status"
-                data-run-requirement-status
-                style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}
-              >
-                {t('runRequirement.submitted')}
-              </span>
-            )
-            : null}
-        </div>
-        {row.degraded === undefined
-          ? null
-          : (
-            <div data-run-requirement-degraded style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
-              {t('runRequirement.degraded', { message: row.degraded })}
-            </div>
-          )}
-        {failed
-          ? (
-            <div role="alert" data-run-requirement-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
-              {'key' in requirementError.error
-                ? t(requirementError.error.key, requirementError.error.params)
-                : requirementError.error.text}
-            </div>
-          )
-          : null}
-      </div>
-    )
   }
 
   if (activeRole === 'orchestrator' || activeRole === 'worker') {
@@ -1580,175 +1418,130 @@ export function WorkspacePanel({
         ? null
         : (
           <section
-            data-run-requirement
-            data-run-requirement-workspace={boundWorkspace.root}
+            data-feature-archive-section
+            data-feature-archive-workspace={boundWorkspace.root}
             style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
           >
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('runRequirement.title')}</div>
-            <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 4 }}>{t('runRequirement.hint')}</div>
-            <div style={{ color: labelSecondary, fontSize: 11.5, marginBottom: 8 }}>{t('runRequirement.manualHint')}</div>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('featureArchive.title')}</div>
+            <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('featureArchive.hint')}</div>
 
-            {requirementsUnavailable && authorityError !== undefined
-              ? (
-                <div data-run-requirement-list-error style={{ color: danger, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}>
-                  {'key' in authorityError
-                    ? t(authorityError.key, authorityError.params)
-                    : authorityError.text}
-                </div>
-              )
-              : null}
-
-            {requirementsLoading
-              ? <div data-run-requirement-loading style={{ color: labelSecondary, fontSize: 12 }}>{t('runRequirement.loading')}</div>
-              : requirementsUnavailable
-                ? null
-                : requirementRows.length === 0
-                ? (
-                  <div data-run-requirement-empty style={{ color: labelSecondary, fontSize: 12 }}>
-                    {t('runRequirement.empty')}
-                  </div>
-                )
-                : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {directRequirementRows.map(requirementFeatureRow)}
-                    {inProgressRequirementRows.length === 0
-                      ? null
-                      : (
-                        <details
-                          data-run-requirement-in-progress
-                          style={{ marginTop: 4 }}
-                        >
-                          <summary
-                            data-run-requirement-in-progress-summary
-                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
-                          >
-                            {t('runRequirement.inProgress', { count: inProgressRequirementRows.length })}
-                          </summary>
-                          <div
-                            data-run-requirement-in-progress-note
-                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
-                          >
-                            {t('runRequirement.inProgressNote')}
-                          </div>
-                          {inProgressRequirementRows.map(requirementFeatureRow)}
-                        </details>
-                      )}
-                    {emptyRequirementRows.length === 0
-                      ? null
-                      : (
-                        <details
-                          data-run-requirement-empty-group
-                          style={{ marginTop: 4 }}
-                        >
-                          <summary
-                            data-run-requirement-empty-group-summary
-                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
-                          >
-                            {t('runRequirement.emptyGroup', { count: emptyRequirementRows.length })}
-                          </summary>
-                          <div
-                            data-run-requirement-empty-group-note
-                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
-                          >
-                            {t('runRequirement.emptyGroupNote')}
-                          </div>
-                          {emptyRequirementRows.map(requirementFeatureRow)}
-                        </details>
-                      )}
-                    {completedRequirementRows.length === 0
-                      ? null
-                      : (
-                        <details
-                          data-run-requirement-completed
-                          style={{ marginTop: 4 }}
-                        >
-                          <summary
-                            data-run-requirement-completed-summary
-                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
-                          >
-                            {t('runRequirement.completed', { count: completedRequirementRows.length })}
-                          </summary>
-                          <div
-                            data-run-requirement-completed-note
-                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
-                          >
-                            {t('runRequirement.completedNote')}
-                          </div>
-                          {completedRequirementRows.map(requirementFeatureRow)}
-                        </details>
-                      )}
-                  </div>
-                  )}
-
-            {archivedRows !== undefined && archivedRows.length > 0
-              ? (
-                <details
-                  data-feature-archive-archived
-                  style={{ marginTop: 8 }}
-                >
-                  <summary
-                    data-feature-archive-archived-summary
-                    style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
-                  >
-                    {t('featureArchive.archived', { count: archivedRows.length })}
-                  </summary>
-                  <div
-                    data-feature-archive-archived-note
-                    style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
-                  >
-                    {t('featureArchive.archivedNote')}
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    {archivedRows.map(state => (
-                      <div
-                        key={state.feature}
-                        data-feature-archive-archived-row={state.feature}
-                        style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
-                      >
-                        <span style={{ fontWeight: 500 }}>{state.feature}</span>
-                        {authorityFeatureStateBadges(state, t)}
-                        <button
-                          type="button"
-                          data-feature-archive-restore={state.feature}
-                          aria-label={t('featureArchive.restoreAria', { feature: state.feature })}
-                          disabled={archiveBusy !== undefined}
-                          onClick={() => { void changeFeatureArchive('restore', state.feature) }}
-                          style={secondaryButton}
-                        >
-                          {archiveBusy === state.feature
-                            ? t('featureArchive.restoring')
-                            : t('featureArchive.restore')}
-                        </button>
+            {archiveLoading
+              ? <div data-feature-archive-loading style={{ color: labelSecondary, fontSize: 12 }}>{t('featureArchive.loading')}</div>
+              : (
+                <>
+                  {archiveReadError === undefined
+                    ? null
+                    : (
+                      <div role="alert" data-feature-archive-load-error style={{ color: danger, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}>
+                        {'key' in archiveReadError
+                          ? t(archiveReadError.key, archiveReadError.params)
+                          : archiveReadError.text}
                       </div>
-                    ))}
-                  </div>
-                </details>
-              )
-              : null}
+                    )}
 
-            {archiveError === undefined
-              ? null
-              : (
-                <div
-                  role="alert"
-                  data-feature-archive-error={archiveError.feature}
-                  style={{ color: danger, fontSize: 12, marginTop: 6, overflowWrap: 'anywhere' }}
-                >
-                  {t(
-                    archiveError.action === 'archive'
-                      ? 'featureArchive.archiveFailed'
-                      : 'featureArchive.restoreFailed',
-                    { feature: archiveError.feature, message: archiveError.message },
-                  )}
-                </div>
-              )}
+                  {archiveSupported
+                    ? (
+                      <>
+                        {archivableRows.length === 0
+                          ? (
+                            <div data-feature-archive-empty style={{ color: labelSecondary, fontSize: 12 }}>
+                              {t('featureArchive.empty')}
+                            </div>
+                          )
+                          : (
+                            <div data-feature-archive-active style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              {archivableRows.map(({ feature, state }) => (
+                                <div
+                                  key={feature}
+                                  data-feature-archive-row={feature}
+                                  data-feature-archive-stage={state.stage}
+                                  style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                                >
+                                  <span style={{ fontWeight: 500 }}>{feature}</span>
+                                  {authorityFeatureStateBadges(state, t)}
+                                  <button
+                                    type="button"
+                                    data-feature-archive-button={feature}
+                                    aria-label={t('featureArchive.aria', { feature })}
+                                    disabled={archiveBusy !== undefined}
+                                    onClick={() => { void changeFeatureArchive('archive', feature) }}
+                                    style={secondaryButton}
+                                  >
+                                    {archiveBusy === feature
+                                      ? t('featureArchive.archiving')
+                                      : t('featureArchive.action')}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
 
-            {requirementDisabledReason === undefined
-              ? null
-              : (
-                <div data-run-requirement-disabled-reason style={{ color: labelSecondary, fontSize: 12, marginTop: 8 }}>
-                  {requirementDisabledReason}
-                </div>
+                        {archivedRows !== undefined && archivedRows.length > 0
+                          ? (
+                            <details
+                              data-feature-archive-archived
+                              style={{ marginTop: 8 }}
+                            >
+                              <summary
+                                data-feature-archive-archived-summary
+                                style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                              >
+                                {t('featureArchive.archived', { count: archivedRows.length })}
+                              </summary>
+                              <div
+                                data-feature-archive-archived-note
+                                style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                              >
+                                {t('featureArchive.archivedNote')}
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                {archivedRows.map(state => (
+                                  <div
+                                    key={state.feature}
+                                    data-feature-archive-archived-row={state.feature}
+                                    style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                                  >
+                                    <span style={{ fontWeight: 500 }}>{state.feature}</span>
+                                    {authorityFeatureStateBadges(state, t)}
+                                    <button
+                                      type="button"
+                                      data-feature-archive-restore={state.feature}
+                                      aria-label={t('featureArchive.restoreAria', { feature: state.feature })}
+                                      disabled={archiveBusy !== undefined}
+                                      onClick={() => { void changeFeatureArchive('restore', state.feature) }}
+                                      style={secondaryButton}
+                                    >
+                                      {archiveBusy === state.feature
+                                        ? t('featureArchive.restoring')
+                                        : t('featureArchive.restore')}
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          )
+                          : null}
+                      </>
+                    )
+                    : null}
+
+                  {archiveError === undefined
+                    ? null
+                    : (
+                      <div
+                        role="alert"
+                        data-feature-archive-error={archiveError.feature}
+                        style={{ color: danger, fontSize: 12, marginTop: 6, overflowWrap: 'anywhere' }}
+                      >
+                        {t(
+                          archiveError.action === 'archive'
+                            ? 'featureArchive.archiveFailed'
+                            : 'featureArchive.restoreFailed',
+                          { feature: archiveError.feature, message: archiveError.message },
+                        )}
+                      </div>
+                    )}
+                </>
               )}
           </section>
         )}
@@ -1849,7 +1642,7 @@ export function WorkspacePanel({
         : null}
 
       {sessionId === undefined || sessionId === '' || stopRun === undefined
-        || (activeRole !== 'controller' && activeRole !== 'domain-lead' && activeRole !== 'legacy')
+        || (activeRole !== 'controller' && activeRole !== 'legacy')
         ? null
         : (
           <div
@@ -1907,9 +1700,13 @@ export function WorkspacePanel({
           </div>
         )}
 
-      {activeRole === 'domain-lead' || activeRole === 'legacy'
+      {activeRole === 'controller' || activeRole === 'legacy'
         ? (
-          <>
+          <section
+            data-workspace-create-import
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('workspace.createTitle')}</div>
       {sessionId === undefined || sessionId === ''
         ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
         : (
@@ -1956,7 +1753,7 @@ export function WorkspacePanel({
             </div>
           </>
         )}
-          </>
+          </section>
         )
         : null}
 

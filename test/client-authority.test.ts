@@ -937,7 +937,7 @@ test('the Domain Lead summary is out of scope for a revoked or other-Workspace-o
   })
 })
 
-test('an older Host without a Domain Lead summary keeps the requirement block and renders no summary', async () => {
+test('an older Host without a Domain Lead summary renders no summary and no run-requirement block', async () => {
   await withPanel(createAuthorityHarness(), {
     role: 'domain-lead',
     domainWorkspaceRoot: '/w/one',
@@ -945,13 +945,13 @@ test('an older Host without a Domain Lead summary keeps the requirement block an
     domainLeadSummary: 'omit',
   }, async ({ container }) => {
     assert.equal(container.querySelector('[data-authority-summary]'), null)
-    const requirement = container.querySelector<HTMLElement>('[data-run-requirement]')
-    assert.ok(requirement, 'the Domain Lead requirement block still renders')
-    assert.match(requirement.textContent ?? '', /alpha/u)
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'the removed requirement block never returns')
+    assert.ok(container.querySelector('[data-feature-archive-section]'), 'the independent archive section still renders')
+    assert.equal(container.querySelector('[data-feature-archive-button]'), null, 'the harness has no archived projection')
   })
 })
 
-test('the Domain Lead session sees only its own requirements and never the global authority block', async () => {
+test('the Domain Lead session sees only its own role-scoped data and never the global authority block', async () => {
   const workspaces = [
     { root: '/w/one', title: 'One', features: ['alpha', 'beta'] },
     { root: '/w/two', title: 'Two', features: ['gamma'] },
@@ -984,14 +984,13 @@ test('the Domain Lead session sees only its own requirements and never the globa
     assert.equal(container.querySelector('[data-authority-revoke]'), null, 'no revoke control')
     assert.equal(container.querySelector('[data-authority-options]'), null, 'no global scope options')
     assert.equal(container.querySelector('[data-authority-status]'), null, 'no global authority status')
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'the removed requirement block is gone')
 
-    const requirement = container.querySelector<HTMLElement>('[data-run-requirement]')
-    assert.ok(requirement, 'the Domain Lead still sees its own Workspace requirements')
-    assert.equal(requirement.getAttribute('data-run-requirement-workspace'), '/w/one')
-    assert.match(requirement.textContent ?? '', /alpha/u)
-    assert.match(requirement.textContent ?? '', /beta/u)
-    assert.equal(requirement.textContent?.includes('gamma'), false, 'another Workspace is out of this scope')
-    assert.equal(requirement.textContent?.includes('/w/two'), false, 'another Workspace is out of this scope')
+    const archive = container.querySelector<HTMLElement>('[data-feature-archive-section]')
+    assert.ok(archive, 'the Domain Lead keeps only its own role-scoped archive section')
+    assert.equal(archive.getAttribute('data-feature-archive-workspace'), '/w/one')
+    assert.equal(archive.textContent?.includes('gamma'), false, 'another Workspace is out of this scope')
+    assert.equal(archive.textContent?.includes('/w/two'), false, 'another Workspace is out of this scope')
 
     assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }], 'only the scoped read route is used')
     assert.equal(requests.length, 0, 'the Domain Lead panel wrote no authority command')
@@ -1056,18 +1055,32 @@ test('the controller workbench shows only the cross-Workspace scheduling set and
     assert.ok(container.querySelector('[data-run-stop]'), 'the controller can stop the current run')
     assert.equal(container.querySelector('[data-controller-entry]'), null, 'no controller-session entry for the controller')
     assert.equal(container.querySelector('[data-run-requirement]'), null, 'no run-requirement block')
+    assert.equal(container.querySelector('[data-feature-archive-section]'), null, 'no Domain Lead archive section')
     assert.equal(container.querySelector('[data-authority-summary]'), null, 'no Domain Lead summary')
     assert.equal(container.querySelector('[data-repositories-section]'), null, 'no repository worktrees')
     assert.equal(container.querySelector('[data-init-section]'), null, 'no initialization block')
-    assert.equal(container.querySelector('input[aria-label="Workspace path"]'), null, 'no create/import form')
-    assert.equal(container.querySelector('input[aria-label="Workspace title"]'), null)
+    const createImport = container.querySelector<HTMLElement>('[data-workspace-create-import]')
+    assert.ok(createImport, 'the controller now has the create/import Workspace section')
+    assert.ok(
+      createImport!.querySelector(`input[aria-label="${zh('workspace.pathLabel')}"]`),
+      'the Workspace path input',
+    )
+    assert.ok(
+      createImport!.querySelector(`input[aria-label="${zh('workspace.titleAria')}"]`),
+      'the Workspace title input',
+    )
+    assert.deepEqual(
+      Array.from(createImport!.querySelectorAll('button')).map(button => button.textContent?.trim()),
+      [zh('action.create'), zh('action.import')],
+      'the create and import buttons are in the controller create/import section',
+    )
     assert.equal(container.querySelector('[data-workspace-root] button'), null, 'controller Workspace cards are read-only')
     assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
     assert.equal(requests.length, 0, 'the controller read writes no authority command')
   })
 })
 
-test('the Domain Lead workbench shows its own full local set and only its own Workspace cards', async () => {
+test('the Domain Lead workbench is trimmed to its own local set and only its own Workspace cards', async () => {
   const mod = loadClient()
   const zh = translator(mod.messages.zh)
   const harness = createAuthorityHarness()
@@ -1103,15 +1116,18 @@ test('the Domain Lead workbench shows its own full local set and only its own Wo
       'the Domain Lead title names its own Workspace',
     )
     assert.ok(container.querySelector('[data-controller-entry]'), 'the controller-session entry')
-    assert.ok(container.querySelector('[data-run-stop]'), 'the stop current run block')
-    assert.ok(
+    assert.equal(container.querySelector('[data-run-stop]'), null, 'the Domain Lead no longer renders stop current run')
+    assert.equal(
       container.querySelector(`input[aria-label="${zh('workspace.pathLabel')}"]`),
-      'create/import belong to the Domain Lead',
+      null,
+      'create/import moved to the controller workbench',
     )
-    assert.ok(container.querySelector(`input[aria-label="${zh('workspace.titleAria')}"]`))
+    assert.equal(container.querySelector(`input[aria-label="${zh('workspace.titleAria')}"]`), null)
+    assert.equal(container.querySelector('[data-workspace-create-import]'), null, 'no create/import section')
     assert.ok(container.querySelector('[data-init-section]'), 'the initialization block')
     assert.ok(container.querySelector('[data-repositories-section]'), 'the repository worktrees block')
-    assert.ok(container.querySelector('[data-run-requirement]'), 'the run-requirement block')
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'the run-requirement block is gone')
+    assert.ok(container.querySelector('[data-feature-archive-section]'), 'the independent requirement-archive section')
     assert.ok(container.querySelector('[data-authority-summary]'), 'the read-only run-authority summary')
     assert.equal(container.querySelector('[data-authority]'), null, 'no full controller authority block')
     const cards = Array.from(container.querySelectorAll<HTMLElement>('[data-workspace-root]'))
@@ -1165,6 +1181,8 @@ test('the orchestrator workbench is a read-only view of its own run with its own
       '[data-authority]',
       '[data-authority-summary]',
       '[data-run-requirement]',
+      '[data-feature-archive-section]',
+      '[data-workspace-create-import]',
       '[data-controller-entry]',
       '[data-run-stop]',
       '[data-repositories-section]',
@@ -1206,6 +1224,8 @@ test('the Worker workbench is a read-only view of its own ticket with its own ti
       '[data-authority]',
       '[data-authority-summary]',
       '[data-run-requirement]',
+      '[data-feature-archive-section]',
+      '[data-workspace-create-import]',
       '[data-controller-entry]',
       '[data-run-stop]',
       '[data-repositories-section]',
@@ -1236,6 +1256,8 @@ test('the other Session workbench is one hint plus Open Portfolio Controller and
       '[data-authority]',
       '[data-authority-summary]',
       '[data-run-requirement]',
+      '[data-feature-archive-section]',
+      '[data-workspace-create-import]',
       '[data-controller-entry]',
       '[data-run-stop]',
       '[data-repositories-section]',

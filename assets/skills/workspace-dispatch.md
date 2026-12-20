@@ -1,6 +1,6 @@
 ---
 name: workspace-dispatch
-description: The one human command for the Portfolio Controller that authorizes one or several (workspace, feature) items through the batch record — with no arguments via a multi-select ask_user_question card of known requirements, with arguments via {workspace}.{feature} short ids that use the Workspace title, not a directory path.
+description: The one human /workspace-dispatch command. In the Portfolio Controller Session it authorizes one or several (workspace, feature) items through the batch record — with no arguments via a multi-select ask_user_question card of known requirements, with arguments via {workspace}.{feature} short ids that use the Workspace title, not a directory path. In a bound Domain Lead Session it only hands one ready requirement to the controller and authorizes nothing.
 disable-model-invocation: true
 user-invocable: true
 ---
@@ -15,24 +15,63 @@ selecting one requirement writes a one-item batch record, selecting several
 writes a multi-item batch record. Both use the same Host-owned batch record,
 its 24 hour expiry and its revoke semantics.
 
-Only the Portfolio Controller Session may use this skill. It is
-human-invocable only (`disable-model-invocation: true`): the model cannot
-schedule anything by itself, and a Domain Lead, orchestrator or Worker
-cannot authorize a run. If the human invokes `/workspace-dispatch` in another
-Session, tell them to open the Portfolio Controller Session and issue
-`/workspace-dispatch` there.
+This skill is human-invocable only (`disable-model-invocation: true`): the
+model cannot schedule anything by itself. Who may use it, and what it does,
+depends on the Session:
 
-The human invocation of `/workspace-dispatch` is the authorization evidence.
-The Host validates it from this Session's log and consumes its sequence: a
-replayed, model-invented or already-consumed call without a fresh human
-invocation is refused with `human-invocation-required` /
-`human-invocation-consumed`. The numbers and names in the invocation are the
-human's words; never widen the list, add a pair the human did not choose, or
-guess a Workspace root.
+- In the Portfolio Controller Session it is the authorization evidence for the
+  batch flows below, and only the controller issues run grants.
+- In a Domain Lead Session bound to a Workspace, `/workspace-dispatch` never
+  authorizes a run: with one requirement argument it only hands that
+  requirement to the Portfolio Controller (see "Domain Lead Session: hand one
+  requirement to the controller" below). Authorization still belongs to the
+  controller.
+- Every other Session (an orchestrator, a Worker, an ordinary Session, or a
+  Domain Lead that is not bound to a Workspace) must not authorize or hand off
+  anything. Tell the human to open the Portfolio Controller Session, or the
+  Workspace's Domain Lead for a handoff.
 
-## No arguments: the multi-select card
+The human invocation of `/workspace-dispatch` in the Portfolio Controller
+Session is the authorization evidence. The Host validates it from the
+controller Session's log and consumes its sequence: a replayed, model-invented
+or already-consumed call without a fresh human invocation is refused with
+`human-invocation-required` / `human-invocation-consumed`. The numbers and
+names in the invocation are the human's words; never widen the list, add a
+pair the human did not choose, or guess a Workspace root. An invocation in a
+Domain Lead Session is not authorization evidence for anything; it can only
+request the one-requirement handoff below, and the controller still decides
+whether to authorize that requirement.
 
-When the human invokes `/workspace-dispatch` with nothing after the command:
+## Domain Lead Session: hand one requirement to the controller
+
+A Domain Lead Session is bound to one Workspace and has no run or batch
+authority. There `/workspace-dispatch <feature>` (or
+`/workspace-dispatch <workspaceTitle>.<feature>` for its own Workspace) does not
+authorize anything. It only calls the Host `superagent_workspace` tool with
+
+`{"action": "run-requirement", "feature": "<feature or workspaceTitle.feature>"}`.
+
+The Host validates that this Session is the bound Domain Lead and that the
+requirement exists and is runnable (`stage === "ready"`), then queues a
+`/workspace-dispatch <workspaceTitle>.<feature>` user message on the Portfolio
+Controller Session. The controller still authorizes it with the normal batch
+flow below; the Domain Lead issues no grant.
+
+- Pass the argument through unchanged: a bare feature directory name, or the
+  exact `<workspaceTitle>.<feature>` id for this Workspace. Never turn the
+  title into a directory path, and never invent a Workspace.
+- One requirement at a time. Do not use the multi-select card, `all ready`,
+  `revoke`, or `superagent_portfolio` from a Domain Lead Session: those are
+  Portfolio Controller flows. If no requirement is named, ask the human to
+  name one.
+- A successful `run-requirement` result says `handed-to-controller`. Report
+  that the requirement was handed to the Portfolio Controller; do not say it
+  was authorized or started. A refusal is final: report its readable reason
+  and do not retry through another tool.
+
+## Portfolio Controller Session: no arguments — the multi-select card
+
+In the Portfolio Controller Session, when the human invokes `/workspace-dispatch` with nothing after the command:
 
 1. Call `superagent_portfolio` with `{"action": "dispatch_options"}`. It is
    read-only and returns every known requirement as
@@ -65,9 +104,9 @@ If `dispatch_options` lists no requirement, say so and do not authorize
 anything. If the human's answer names something that was not on the card, ask
 again instead of authorizing it.
 
-## With arguments: `{workspace}.{feature}` short ids
+## Portfolio Controller Session: with arguments — `{workspace}.{feature}` short ids
 
-The text after `/workspace-dispatch` is one of three forms.
+In the Portfolio Controller Session the text after `/workspace-dispatch` is one of three forms.
 
 - `all ready` authorizes every feature that has a spec and at least one ready
   ticket across the known Workspaces. Call `superagent_portfolio` with

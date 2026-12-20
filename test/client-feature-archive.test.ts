@@ -465,6 +465,13 @@ test('a stage=done feature has the only archive button, which calls archive-feat
     features: DONE_FEATURES,
     archived: [ARCHIVED_ONE],
   }, async ({ container, parsedRequests, reads }) => {
+    assert.ok(container.querySelector('[data-feature-archive-section]'), 'the independent archive section renders')
+    assert.ok(container.querySelector('[data-feature-archive-row="done-one"]'), 'the done feature is listed in the archive section')
+    assert.equal(
+      container.querySelector('[data-run-requirement]'),
+      null,
+      'the archive section no longer depends on the removed Run this requirement block',
+    )
     assert.deepEqual(
       Array.from(container.querySelectorAll<HTMLButtonElement>('[data-feature-archive-button]'))
         .map(button => button.getAttribute('data-feature-archive-button')),
@@ -517,9 +524,9 @@ test('a stage=done feature has the only archive button, which calls archive-feat
       'the archived feature is no longer an active done-feature row',
     )
     assert.equal(
-      container.querySelector('[data-run-requirement-row][data-run-requirement-feature="done-one"]'),
+      container.querySelector('[data-feature-archive-row="done-one"]'),
       null,
-      'the completed requirement row left the active requirement list',
+      'the archived feature left the active done-feature archive list',
     )
     const after = archivedGroup(container)
     assert.ok(after)
@@ -588,11 +595,11 @@ test('the archived group is collapsed by default and Restore calls unarchive-fea
     assert.match(archivedGroup(container)?.querySelector('summary')?.textContent ?? '', /Archived \(1\)/u)
 
     const restoredRow = container.querySelector<HTMLElement>(
-      '[data-run-requirement-row][data-run-requirement-feature="archived-one"]',
+      '[data-feature-archive-row="archived-one"]',
     )
-    assert.ok(restoredRow, 'the restored feature is back in the unarchived requirement list')
-    assert.equal(restoredRow!.getAttribute('data-run-requirement-completed-row'), 'true')
-    assert.equal(restoredRow!.getAttribute('data-run-requirement-ready'), 'false')
+    assert.ok(restoredRow, 'the restored feature is back in the active done-feature archive list')
+    assert.equal(restoredRow!.getAttribute('data-feature-archive-stage'), 'done')
+    assert.equal(restoredRow!.querySelector('[data-authority-feature-stage="done"]') !== null, true)
     const archiveButton = archiveButtonOf(container, 'archived-one')
     assert.equal(archiveButton.textContent?.trim(), 'Archive', 'the restored done feature can be archived again')
   })
@@ -719,8 +726,8 @@ test('a failed archive shows the readable Host reason and leaves the button retr
     assert.equal(reads.length, 1, 'a failed archive does not refresh with a fake success')
     assert.equal(archiveButtonOf(container, 'done-one').disabled, false, 'the failed archive can be retried')
     assert.ok(
-      container.querySelector('[data-run-requirement-row][data-run-requirement-feature="done-one"]'),
-      'the failed archive leaves the feature in the active list',
+      container.querySelector('[data-feature-archive-row="done-one"]'),
+      'the failed archive leaves the feature in the active archive list',
     )
     assert.equal(archivedGroup(container), null, 'nothing was added to the archived list')
   })
