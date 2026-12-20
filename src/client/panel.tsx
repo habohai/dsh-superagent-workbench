@@ -120,6 +120,19 @@ function authorityFeatureCompleted(state: PortfolioAuthorityFeatureOption | unde
   return state !== undefined && (state.stage === 'done' || state.stage === 'unreviewed')
 }
 
+/**
+ * A feature with no spec is exactly the projected `stage === 'empty'`: there
+ * is no ticket a run could start. It is folded into its own group and is not
+ * a control, like a completed row. Any other stage, an unknown stage, or an
+ * older Host response without a projection leaves the row selectable.
+ */
+function authorityFeatureEmpty(state: PortfolioAuthorityFeatureOption | undefined): boolean {
+  return state !== undefined && state.stage === 'empty'
+}
+
+/** The three ways a known feature row is rendered in the authority options. */
+type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty'
+
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
   if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
     return t(`activity.flag.${flag}`)
@@ -674,38 +687,42 @@ export function WorkspacePanel({
     workspace: PortfolioAuthorityWorkspaceOption,
     feature: string,
     state: PortfolioAuthorityFeatureOption | undefined,
-    completed: boolean,
+    kind: AuthorityFeatureRowKind,
   ): ReactNode => {
     const key = authorityPairKey({ workspace: workspace.root, feature })
     const inScope = authorityPairs.includes(key)
     const rowStyle = { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } as const
-    // A completed row is not a control: it has no checkbox and no checked
-    // state. The fixed mark says "completed"; a separate non-interactive badge
-    // tells that an existing selected-scope entry is being kept.
+    // Completed and empty rows are not controls: they have no checkbox and no
+    // checked state. A completed row's fixed mark says "completed"; the empty
+    // group shows only the projected badges. A separate non-interactive badge
+    // tells that an existing selected-scope entry is being kept for either
+    // non-selectable kind.
     const content = (
       <>
-        {completed
+        {kind === 'completed'
           ? (
             <span data-authority-feature-completed-mark style={featureStateBadge}>
               {t('authority.completedMark')}
             </span>
           )
-          : (
-            <input
-              type="checkbox"
-              data-authority-workspace={workspace.root}
-              data-authority-feature={feature}
-              checked={inScope}
-              aria-label={t('authority.pairAria', {
-                workspace: workspace.title,
-                feature,
-              })}
-              onChange={() => toggleAuthorityPair(key)}
-            />
-          )}
+          : kind === 'empty'
+            ? null
+            : (
+              <input
+                type="checkbox"
+                data-authority-workspace={workspace.root}
+                data-authority-feature={feature}
+                checked={inScope}
+                aria-label={t('authority.pairAria', {
+                  workspace: workspace.title,
+                  feature,
+                })}
+                onChange={() => toggleAuthorityPair(key)}
+              />
+            )}
         <span>{feature}</span>
         {state === undefined ? null : authorityFeatureStateBadges(state, t)}
-        {completed && inScope
+        {kind !== 'selectable' && inScope
           ? (
             <span data-authority-feature-in-scope style={featureStateBadge}>
               {t('authority.inScope')}
@@ -714,21 +731,22 @@ export function WorkspacePanel({
           : null}
       </>
     )
-    return completed
+    return kind === 'selectable'
       ? (
+        <label key={key} data-authority-feature-row={feature} style={rowStyle}>
+          {content}
+        </label>
+      )
+      : (
         <div
           key={key}
           data-authority-feature-row={feature}
-          data-authority-feature-completed-row="true"
+          data-authority-feature-completed-row={kind === 'completed' ? 'true' : undefined}
+          data-authority-feature-empty-row={kind === 'empty' ? 'true' : undefined}
           style={rowStyle}
         >
           {content}
         </div>
-      )
-      : (
-        <label key={key} data-authority-feature-row={feature} style={rowStyle}>
-          {content}
-        </label>
       )
   }
 
@@ -842,10 +860,16 @@ export function WorkspacePanel({
                           : authorityOptions.map(workspace => {
                             const rows = workspace.features.map((feature, index) => {
                               const state = authorityFeatureStateAt(workspace, feature, index)
-                              return { feature, state, completed: authorityFeatureCompleted(state) }
+                              const kind: AuthorityFeatureRowKind = authorityFeatureCompleted(state)
+                                ? 'completed'
+                                : authorityFeatureEmpty(state)
+                                  ? 'empty'
+                                  : 'selectable'
+                              return { feature, state, kind }
                             })
-                            const selectableRows = rows.filter(row => !row.completed)
-                            const completedRows = rows.filter(row => row.completed)
+                            const selectableRows = rows.filter(row => row.kind === 'selectable')
+                            const emptyRows = rows.filter(row => row.kind === 'empty')
+                            const completedRows = rows.filter(row => row.kind === 'completed')
                             return (
                               <fieldset
                                 key={workspace.root}
@@ -863,7 +887,29 @@ export function WorkspacePanel({
                                   )
                                   : (
                                     <>
-                                      {selectableRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, false))}
+                                      {selectableRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'selectable'))}
+                                      {emptyRows.length === 0
+                                        ? null
+                                        : (
+                                          <details
+                                            data-authority-feature-empty
+                                            style={{ marginTop: 4 }}
+                                          >
+                                            <summary
+                                              data-authority-feature-empty-summary
+                                              style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                                            >
+                                              {t('authority.empty', { count: emptyRows.length })}
+                                            </summary>
+                                            <div
+                                              data-authority-feature-empty-note
+                                              style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                                            >
+                                              {t('authority.emptyNote')}
+                                            </div>
+                                            {emptyRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'empty'))}
+                                          </details>
+                                        )}
                                       {completedRows.length === 0
                                         ? null
                                         : (
@@ -883,7 +929,7 @@ export function WorkspacePanel({
                                             >
                                               {t('authority.completedNote')}
                                             </div>
-                                            {completedRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, true))}
+                                            {completedRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'completed'))}
                                           </details>
                                         )}
                                     </>
