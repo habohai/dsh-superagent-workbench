@@ -562,15 +562,110 @@ test('the authority read scopes status and options by Session role without writi
   const leadRead = await readRoute({ sessionId: lead.id, action: 'authority' })
   assert.equal(leadRead.status, 200, leadRead.text)
   assert.equal(leadRead.value.role, 'domain-lead')
-  assert.deepEqual(Object.keys(leadRead.value).sort(), ['role', 'workspace'])
+  assert.deepEqual(Object.keys(leadRead.value).sort(), ['role', 'summary', 'workspace'])
   assert.equal(leadRead.value.workspace.root, leadCanonical)
   assert.deepEqual(leadRead.value.workspace.features, ['lead-only'], 'only the own Workspace is listed')
   assert.equal(leadRead.value.status, undefined, 'a Domain Lead never gets the global authority status')
   assert.equal(leadRead.value.options, undefined, 'a Domain Lead never gets the global scope options')
+  assert.deepEqual(
+    leadRead.value.summary,
+    { inScope: false, features: [] },
+    'with no authority recorded no feature of this Workspace is in scope',
+  )
 
   const otherRead = await readRoute({ sessionId: other.id, action: 'authority' })
   assert.equal(otherRead.status, 200, otherRead.text)
   assert.deepEqual(otherRead.value, { role: 'other' }, 'an ordinary Session gets the role marker and no authority data')
+
+  const authorityPath = join(stateDir, 'portfolio-run-authority.json')
+  const grantedAt = '2026-12-20T03:00:00.000Z'
+  const writeAuthority = record => writeFile(authorityPath, JSON.stringify({ version: 1, authority: record }), 'utf8')
+  const activeRecord = (id, scope) => ({
+    id,
+    scope,
+    grantedBy: 'human',
+    grantedAt,
+    updatedAt: grantedAt,
+    status: 'active',
+  })
+
+  // A selected scope naming both Workspaces is projected onto the requesting
+  // Domain Lead's own Workspace only: the other Workspace's feature never
+  // appears in its read payload.
+  await writeAuthority(activeRecord('authority-read-selected', {
+    kind: 'selected',
+    items: [
+      { workspace: leadCanonical, feature: 'lead-only' },
+      { workspace: secondCanonical, feature: 'second-only' },
+    ],
+  }))
+  const leadSelected = await readRoute({ sessionId: lead.id, action: 'authority' })
+  assert.equal(leadSelected.status, 200, leadSelected.text)
+  assert.equal(leadSelected.value.role, 'domain-lead')
+  assert.deepEqual(leadSelected.value.summary, {
+    inScope: true,
+    features: ['lead-only'],
+    scope: 'selected',
+    grantedBy: 'human',
+    grantedAt,
+  })
+  assert.equal(
+    JSON.stringify(leadSelected.value).includes('second-only'),
+    false,
+    'the Domain Lead summary never names another Workspace feature',
+  )
+  assert.equal(leadSelected.value.status, undefined)
+  assert.equal(leadSelected.value.options, undefined)
+
+  const secondLeadRead = await readRoute({ sessionId: secondLead.id, action: 'authority' })
+  assert.equal(secondLeadRead.status, 200, secondLeadRead.text)
+  assert.equal(secondLeadRead.value.role, 'domain-lead')
+  assert.deepEqual(secondLeadRead.value.summary, {
+    inScope: true,
+    features: ['second-only'],
+    scope: 'selected',
+    grantedBy: 'human',
+    grantedAt,
+  })
+  assert.equal(JSON.stringify(secondLeadRead.value).includes('lead-only'), false)
+
+  // An `all` scope covers this Workspace's features only, from its own
+  // options; it still never leaks the other Workspace's feature.
+  await writeAuthority(activeRecord('authority-read-all', { kind: 'all' }))
+  const leadAll = await readRoute({ sessionId: lead.id, action: 'authority' })
+  assert.equal(leadAll.status, 200, leadAll.text)
+  assert.deepEqual(leadAll.value.summary, {
+    inScope: true,
+    features: ['lead-only'],
+    scope: 'all',
+    grantedBy: 'human',
+    grantedAt,
+  })
+  assert.equal(JSON.stringify(leadAll.value).includes('second-only'), false)
+
+  // A selected scope that only names another Workspace covers no feature of
+  // this Workspace: the summary is the empty, not-in-scope shape.
+  await writeAuthority(activeRecord('authority-read-other-workspace', {
+    kind: 'selected',
+    items: [{ workspace: secondCanonical, feature: 'second-only' }],
+  }))
+  const leadNotCovered = await readRoute({ sessionId: lead.id, action: 'authority' })
+  assert.equal(leadNotCovered.status, 200, leadNotCovered.text)
+  assert.deepEqual(leadNotCovered.value.summary, { inScope: false, features: [] })
+
+  // A revoked record only blocks new starts: it covers no feature.
+  await writeAuthority({
+    ...activeRecord('authority-read-revoked', {
+      kind: 'selected',
+      items: [{ workspace: leadCanonical, feature: 'lead-only' }],
+    }),
+    status: 'revoked',
+    revokedAt: '2026-12-20T04:00:00.000Z',
+    revokedBy: 'human',
+  })
+  const leadRevoked = await readRoute({ sessionId: lead.id, action: 'authority' })
+  assert.equal(leadRevoked.status, 200, leadRevoked.text)
+  assert.deepEqual(leadRevoked.value.summary, { inScope: false, features: [] })
 
   const authorityWithPath = await readRoute({
     sessionId: lead.id,
@@ -580,16 +675,18 @@ test('the authority read scopes status and options by Session role without writi
   assert.equal(authorityWithPath.status, 400)
   assert.match(authorityWithPath.value.error.message, /authority read accepts no path/)
 
-  // The Domain Lead and ordinary read paths must not even open the authority
-  // record: an invalid authority file leaves their role-scoped read intact.
-  await writeFile(join(stateDir, 'portfolio-run-authority.json'), '{ not json', 'utf8')
-  const leadAfter = await readRoute({ sessionId: lead.id, action: 'authority' })
-  assert.equal(leadAfter.status, 200, leadAfter.text)
-  assert.equal(leadAfter.value.role, 'domain-lead')
-  assert.deepEqual(leadAfter.value.workspace.features, ['lead-only'])
+  // The ordinary read path still never opens the authority record: an invalid
+  // authority file leaves its role marker intact. The Domain Lead summary is
+  // the one extra place that reads the durable record, so the same corrupt
+  // file surfaces there as a readable error rather than a false "not in scope".
+  await writeFile(authorityPath, '{ not json', 'utf8')
   const otherAfter = await readRoute({ sessionId: other.id, action: 'authority' })
   assert.equal(otherAfter.status, 200, otherAfter.text)
   assert.deepEqual(otherAfter.value, { role: 'other' })
+  const leadAfter = await readRoute({ sessionId: lead.id, action: 'authority' })
+  assert.equal(leadAfter.status, 500)
+  assert.equal(leadAfter.value.error.code, 'internal-error')
+  assert.match(leadAfter.value.error.message, /not valid JSON/)
 
   const after = await Promise.all(roleAgents.map(commandCount))
   assert.deepEqual(after, before, 'role-scoped reads write no command lines into any Session')
