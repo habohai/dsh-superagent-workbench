@@ -307,9 +307,10 @@ function projectedHarness(): AuthorityHarness {
 }
 
 /**
- * One feature per projection stage. Completed stages (`done` / `unreviewed`)
- * and the no-spec `empty` stage are folded into their own collapsed,
- * non-interactive groups; the remaining five stages stay selectable.
+ * One feature per projection stage. Completed stages (`done` / `unreviewed`),
+ * the in-progress stages (`running` / `waiting`) and the no-spec `empty`
+ * stage are folded into their own collapsed, non-interactive groups; only
+ * ready / stalled / stopped stay selectable.
  */
 const ALL_STAGE_STATES: PortfolioAuthorityFeatureOption[] = [
   {
@@ -370,7 +371,8 @@ const ALL_STAGE_STATES: PortfolioAuthorityFeatureOption[] = [
   },
 ]
 
-const SELECTABLE_STAGES = ['ready-one', 'running-one', 'waiting-one', 'stalled-one', 'stopped-one']
+const SELECTABLE_STAGES = ['ready-one', 'stalled-one', 'stopped-one']
+const IN_PROGRESS_STAGES = ['running-one', 'waiting-one']
 
 function allStagesHarness(): AuthorityHarness {
   return createAuthorityHarness([{
@@ -521,6 +523,14 @@ test('done and unreviewed rows collapse into a closed Completed group without an
       assert.equal(checkbox.checked, true, `${feature} can be checked`)
     }
 
+    // Running / waiting rows stay outside the completed group, in their own
+    // collapsed in-progress group, and are not selectable.
+    for (const feature of IN_PROGRESS_STAGES) {
+      const row = featureRow(container, feature)
+      assert.equal(details.contains(row), false, `${feature} is not collapsed into the completed group`)
+      assert.equal(row.querySelector('input'), null, `${feature} has no checkbox`)
+    }
+
     // Expanding the group reveals the verbatim projection badges again.
     await click(summary)
     assert.equal(details.open, true, 'the summary expands the completed group')
@@ -595,6 +605,12 @@ test('empty features fold into a closed No spec group with no checkbox and badge
       assert.equal(checkbox.checked, true, `${feature} can be checked`)
     }
 
+    for (const feature of IN_PROGRESS_STAGES) {
+      const row = featureRow(container, feature)
+      assert.equal(details.contains(row), false, `${feature} is not collapsed into the no-spec group`)
+      assert.equal(row.querySelector('input'), null, `${feature} has no checkbox`)
+    }
+
     await click(summary)
     assert.equal(details.open, true, 'the summary expands the no-spec group')
     assert.equal(stageText(empty), 'empty')
@@ -602,6 +618,92 @@ test('empty features fold into a closed No spec group with no checkbox and badge
 
     // The empty pair never enters the granted scope; no click can add it
     // because there is no checkbox to tick.
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: SELECTABLE_STAGES.map(feature => ({ workspace: '/w/one', feature })),
+    })
+  })
+})
+
+test('running and waiting features fold into a closed In progress group with no checkbox and badge-only rows', async () => {
+  const harness = allStagesHarness()
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = await showSelectedOptions(container)
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-in-progress]')
+    assert.ok(details, 'the in-progress group is rendered')
+    assert.equal(details.open, false, 'the in-progress group is collapsed by default')
+    const summary = details.querySelector('summary')
+    assert.ok(summary, 'the group has a native expandable summary')
+    assert.match(summary.textContent ?? '', /In progress \(2\)/u)
+    assert.match(
+      details.querySelector<HTMLElement>('[data-authority-feature-in-progress-note]')?.textContent ?? '',
+      /no checkbox/u,
+    )
+
+    for (const feature of IN_PROGRESS_STAGES) {
+      const row = featureRow(container, feature)
+      assert.ok(details.contains(row), `${feature} lives inside the in-progress group`)
+      assert.equal(row.getAttribute('data-authority-feature-in-progress-row'), 'true')
+      // Not a control at all: no checkbox and no extra mark, only the
+      // verbatim stage / flags / counts badges next to the name.
+      assert.equal(row.querySelector('input'), null, `${feature} renders no input, so no checkbox`)
+      assert.equal(row.querySelector('[data-authority-feature-completed-mark]'), null)
+      assert.equal(
+        section.querySelector(`[data-authority-feature="${feature}"]`),
+        null,
+        `no checkbox is addressed by the ${feature} name`,
+      )
+      assert.equal(stageText(row), feature === 'running-one' ? 'running' : 'waiting')
+      assert.equal(
+        row.querySelector('[data-authority-feature-in-scope]'),
+        null,
+        `${feature} is not in the scope, so there is no kept-in-scope badge`,
+      )
+      await click(row)
+      assert.equal(row.querySelector('input'), null, `${feature} stays non-selectable after a click`)
+    }
+
+    const running = featureRow(container, 'running-one')
+    assert.equal(countsText(running), '0/1 tickets done · 0 blocked · 0 ready')
+    assert.deepEqual(flagElements(running), [])
+    const waiting = featureRow(container, 'waiting-one')
+    assert.equal(countsText(waiting), '1/1 tickets done · 0 blocked · 0 ready')
+    assert.deepEqual(flagElements(waiting), [])
+
+    const completed = section.querySelector<HTMLDetailsElement>('[data-authority-feature-completed]')
+    assert.ok(completed, 'the completed group is rendered alongside it')
+    const empty = section.querySelector<HTMLDetailsElement>('[data-authority-feature-empty]')
+    assert.ok(empty, 'the no-spec group is rendered alongside it')
+    assert.equal(completed.contains(running), false, 'running is not folded into the completed group')
+    assert.equal(completed.contains(waiting), false, 'waiting is not folded into the completed group')
+    assert.equal(empty.contains(running), false, 'running is not folded into the no-spec group')
+    assert.equal(empty.contains(waiting), false, 'waiting is not folded into the no-spec group')
+
+    // Only ready / stalled / stopped stay outside every group and selectable.
+    for (const feature of SELECTABLE_STAGES) {
+      const row = featureRow(container, feature)
+      assert.equal(details.contains(row), false, `${feature} is not collapsed into the in-progress group`)
+      assert.equal(completed.contains(row), false, `${feature} is not collapsed into the completed group`)
+      assert.equal(empty.contains(row), false, `${feature} is not collapsed into the no-spec group`)
+      const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]')
+      assert.ok(checkbox, `${feature} renders a checkbox`)
+      assert.equal(checkbox.disabled, false, `${feature} stays selectable`)
+      assert.equal(checkbox.checked, false)
+      await click(checkbox)
+      assert.equal(checkbox.checked, true, `${feature} can be checked`)
+    }
+
+    await click(summary)
+    assert.equal(details.open, true, 'the summary expands the in-progress group')
+    assert.equal(stageText(running), 'running')
+    assert.equal(stageText(waiting), 'waiting')
+
+    // A click on any running / waiting row cannot add the pair: there is no
+    // checkbox to tick, so the granted scope is only the selectable stages.
     const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
     assert.ok(grantButton)
     await click(grantButton)
@@ -697,5 +799,28 @@ test('the no-spec group copy follows the Client zh dictionary', async () => {
     const emptyRow = featureRow(container, 'empty-one')
     assert.equal(stageText(emptyRow), 'empty')
     assert.equal(emptyRow.querySelector('input'), null)
+  })
+})
+
+test('the in-progress group copy follows the Client zh dictionary', async () => {
+  const mod = loadClient()
+  assert.equal(mod.messages.zh['authority.inProgress'], '进行中 ({count})')
+  assert.equal(mod.messages.en['authority.inProgress'], 'In progress ({count})')
+  assert.match(mod.messages.zh['authority.inProgressNote'] ?? '', /没有勾选框/u)
+  assert.match(mod.messages.en['authority.inProgressNote'] ?? '', /no checkbox/u)
+
+  const zh = translator(mod.messages.zh)
+  await withPanel(allStagesHarness(), { t: zh }, async ({ container }) => {
+    await showSelectedOptions(container)
+
+    const group = container.querySelector<HTMLElement>('[data-authority-feature-in-progress]')
+    assert.match(group?.querySelector('summary')?.textContent ?? '', /进行中 \(2\)/u)
+    assert.match(
+      group?.querySelector<HTMLElement>('[data-authority-feature-in-progress-note]')?.textContent ?? '',
+      /没有勾选框/u,
+    )
+    const runningRow = featureRow(container, 'running-one')
+    assert.equal(stageText(runningRow), 'running')
+    assert.equal(runningRow.querySelector('input'), null)
   })
 })
