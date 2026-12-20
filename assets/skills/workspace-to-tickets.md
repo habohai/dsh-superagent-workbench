@@ -99,7 +99,19 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    `baseline..taskBranch` 内的 commit SHA；只写在 Artifacts 或 Verification
    叙述里不算」 so every Worker sees the requirement without a per-ticket
    patch-up.
-7. Report the written ticket paths and the next step: the human opens the
+7. Finalise every ticket you just wrote before reporting any next step. A new
+   ticket has no `**Execution:**` field and therefore reads as `draft`: it is
+   not ready and is not dispatchable. Immediately after the confirmed writes,
+   call `superagent_task` once per new ticket with
+   `{"action": "set_execution", "feature": "<feature>",
+   "task": "<feature>/<NN>", "state": "pending"}`. This moves the ticket from
+   `draft` to `pending`; only then can it become ready. Never write
+   `**Execution:**` by hand, never change the execution state of an existing
+   ticket, and do not present `/workspace-dispatch` as the next step while any
+   newly created ticket is still `draft`. If a `set_execution` call fails,
+   report that ticket as still `draft` and not dispatchable.
+8. Report the written ticket paths and, only after every newly created ticket
+   is finalised to `pending`, the next step: the human opens the
    Portfolio Controller Session and issues `/workspace-dispatch` there. This
    skill does not create Task worktrees, dispatch Workers, or start a run; it
    does not change the spec.

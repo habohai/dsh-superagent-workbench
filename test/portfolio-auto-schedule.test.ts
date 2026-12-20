@@ -3,8 +3,11 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
+import { createTaskOperations } from '../src/task-operations.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import {
   PORTFOLIO_AUTO_SCHEDULE_MARKER,
   PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX,
@@ -283,6 +286,8 @@ test('the wake message names only the scanned candidates and restates the constr
   assert.match(text, /serial integration queue/u)
   assert.match(text, /Never name a pair outside this list/u)
   assert.match(text, /\/ws\/one alpha/u)
+  assert.match(text, /planRequired/u, 'the wake asks the controller to re-read the current plan frontier')
+  assert.match(text, /plan-stale/u, 'the wake names the pre-grant stale-plan refusal')
   const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
   assert.ok(line, 'the message carries a machine-readable pairs line')
   assert.deepEqual(JSON.parse(line.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
@@ -720,4 +725,55 @@ test('an idle sweep with no ready candidate also backs off', async () => {
     `ten idle seconds probed spec.md ${specProbes} times; without a backoff it is 11`,
   )
 })
+})
+
+test('a draft ticket makes a feature ready only after set_execution pending', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-draft-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo\n', 'utf8')
+  await writeFile(
+    join(issues, '01-draft.md'),
+    '# 01: Draft task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    'utf8',
+  )
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspace)
+  const deps = {
+    authority: authority({
+      kind: 'selected' as const,
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  }
+
+  const draftScan = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(draftScan.candidates, [], 'a draft ticket is not a schedulable candidate')
+  assert.equal(
+    draftScan.skipped.find(row => row.workspace === root && row.feature === 'demo')?.reason,
+    'no-ready-task',
+  )
+
+  const finalised = await tasks.setExecution({
+    agent: AGENT,
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+    workspace: root,
+  })
+  assert.equal(finalised.task.ready, true)
+
+  const readyScan = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(readyScan.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/01'] },
+  ], 'the same feature becomes a candidate only after draft -> pending')
 })

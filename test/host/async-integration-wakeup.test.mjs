@@ -1,11 +1,15 @@
 /**
- * Real Host acceptance for portfolio-control/02: integration is asynchronous.
+ * Real Host acceptance for environment-panel/12: integration is asynchronous
+ * and the delegated orchestrator's `superagent_run start` blocks.
  *
- * A delegated orchestrator run enqueues its integration without waiting, keeps
- * dispatching other ready work, suspends as `waiting-integration` when only
- * queue requests remain, is woken by a Host message to the orchestrator
- * Session, and continues under the SAME grant. Repeated wakes / repeated
- * starts must neither integrate nor dispatch twice.
+ * A delegated orchestrator run enqueues its integration without waiting,
+ * keeps dispatching other ready work, and then stays inside the same `start`
+ * call while only queue requests remain: the record is persisted as
+ * `waiting-integration`, the orchestrator Session turn stays open (so DSH's
+ * Subagents column still shows running), and no stale "still suspended, call
+ * start again" wake is sent while the in-process waiter owns the result. When
+ * the queue drains the same loop continues under the SAME grant; repeated
+ * starts cannot integrate or dispatch twice.
  */
 
 import assert from 'node:assert/strict'
@@ -225,7 +229,7 @@ function mergeCount(requirementPath) {
   return runGit(['rev-list', '--merges', '--count', 'HEAD'], requirementPath).trim()
 }
 
-test('a delegated run enqueues, keeps dispatching, suspends, wakes and resumes under the same grant, idempotently', async () => {
+test('a delegated run keeps its turn open in waiting-integration and resumes in the same start call, without a wake', async () => {
   const provider = nextProvider('orchestrated')
   const workerStarts = []
   const worker = scriptedWorker({
@@ -321,9 +325,9 @@ test('a delegated run enqueues, keeps dispatching, suspends, wakes and resumes u
   }, 'the run to suspend with demo/01 integration pending and demo/02 enqueued')
 
   const suspended = await readRecord()
-  assert.equal(suspended.status, 'waiting-integration', 'the suspended state is persisted in runs.json')
+  assert.equal(suspended.status, 'waiting-integration', 'the waiting state is persisted in runs.json')
   assert.equal((await readGrant(value.grantId))?.status, 'started',
-    'the grant is NOT terminal while the run is suspended')
+    'the grant is NOT terminal while the run is waiting')
   assert.deepEqual([...suspended.progress.dispatchedTaskIds].sort(), ['demo/01', 'demo/02'],
     'the run loop kept dispatching demo/02 after it enqueued demo/01 integration')
   assert.deepEqual(workerStarts, ['demo/01'], 'demo/02 waits on the serial queue behind the integration')
@@ -340,49 +344,29 @@ test('a delegated run enqueues, keeps dispatching, suspends, wakes and resumes u
   assert.equal(worktreeTwo[0].status, 'queued', 'the next worktree request is queued behind it')
   assert.equal(integrateOne[0].submitter, value.orchestrator,
     'the integration request records the submitting orchestrator Session')
-  assert.equal(handledWakes >= 1, true, 'the Host already woke the orchestrator for the first queue result')
 
-  // A duplicate wake / repeated run call while already suspended must not
-  // enqueue another integration or dispatch another Worker.
-  const wakeText = [
-    'The integration queue request duplicate-wake for Task demo/01 finished: duplicate wake.',
-    `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(value.grantId)}} to continue under that same grant.`,
-  ].join('\n')
-  await ctx.subagents.sendMessage(
-    controller,
-    value.orchestrator,
-    [{ type: 'text', text: wakeText }],
-    { signal: new AbortController().signal },
-  )
-  await waitUntil(() => orchestratorStarts.length >= 3 && orchestratorAcks >= orchestratorStarts.length,
-    'the repeated wake to make the orchestrator call superagent_run again and see its result')
-  await waitUntil(async () => (await readRecord())?.status === 'waiting-integration',
-    'the repeated start to suspend again without duplicating work')
+  // The start call is still blocked in-process: the orchestrator Session turn
+  // is open, so DSH keeps showing it as running rather than completed.
+  const orchestratorAgent = ctx.agents.get(value.orchestrator)
+  assert.ok(orchestratorAgent, 'the orchestrator Session is still live while its start call is blocked')
+  assert.equal(orchestratorAgent.status, 'running', 'the orchestrator turn has NOT ended in waiting-integration')
+  assert.equal(handledWakes, 0, 'no stale "call start again" wake is sent while the in-process waiter owns the result')
+  assert.deepEqual(suspended.progress.wokenRequestIds, [],
+    'the suppressed wake does not consume the one-wake-per-suspension claim')
+  assert.equal(orchestratorStarts.length, 1, 'only the original start call is running; no wake-driven start happened')
+  // Give a stray wake / terminal listener time to fire before the real release.
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(handledWakes, 0, 'the blocked waiter still suppresses the wake after a settle tick')
+  assert.equal((await readRecord())?.status, 'waiting-integration', 'the loop is still waiting in the same call')
 
-  const requestsAfterRepeat = await readQueue()
-  assert.equal(
-    requestsAfterRepeat.filter(request => request.kind === 'integrate' && request.task === 'demo/01').length,
-    1,
-    'the repeated start did not enqueue a second integration of demo/01',
-  )
-  assert.equal(
-    requestsAfterRepeat.filter(request => request.kind === 'worktree' && request.task === 'demo/02').length,
-    1,
-    'the repeated start did not enqueue a second demo/02 worktree request',
-  )
-  assert.deepEqual(workerStarts, ['demo/01'], 'the repeated start did not dispatch a Worker again')
-  assert.equal(mergeCount(requirement), '1', 'the repeated start did not merge again')
-  assert.equal((await readGrant(value.grantId))?.status, 'started',
-    'a repeated start under the suspended grant still does not revoke it')
-  assert.ok(orchestratorStarts.every(grantId => grantId === value.grantId),
-    'every wake-driven start used the SAME grant')
-  assert.equal(new Set(orchestratorStarts).size, 1)
-
-  // Release the gated verification: the queue drains, the Host wakes the
-  // orchestrator for each result, and the run continues to its terminal state.
+  // Release the gated verification: the same blocked start call observes the
+  // terminal requests, continues the loop under the SAME grant and reaches the
+  // terminal state with no wake message at all.
   await writeFile(join(workspace, '.verify-gate'), 'released', 'utf8')
   await waitUntil(async () => (await readRecord())?.status === 'completed'
-    && (await readGrant(value.grantId))?.status === 'revoked', 'the woken run to complete')
+    && (await readGrant(value.grantId))?.status === 'revoked', 'the blocked run to complete from its own start call')
+  assert.equal(handledWakes, 0, 'the run continued without any "call start again" wake')
+  assert.equal(orchestratorStarts.length, 1, 'no second start call was needed')
 
   const record = await readRecord()
   assert.equal(record.status, 'completed')

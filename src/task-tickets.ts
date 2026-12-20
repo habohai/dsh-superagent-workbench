@@ -12,6 +12,7 @@ import type { TrackerPlatform } from './issue-tracker.js'
 import { TRACKER_PLATFORMS } from './issue-tracker.js'
 
 export const EXECUTION_STATES = [
+  'draft',
   'pending',
   'running',
   'review',
@@ -23,6 +24,13 @@ export const EXECUTION_STATES = [
 
 /** Persistent execution state stored in `**Execution:**`. */
 export type ExecutionState = (typeof EXECUTION_STATES)[number]
+
+/**
+ * The state a ticket is read as when it has no `**Execution:**` field yet.
+ * A newly created ticket starts as a draft: it is not dispatchable until the
+ * Domain Lead finalises it with `set_execution` (draft -> pending).
+ */
+export const DEFAULT_EXECUTION_STATE: ExecutionState = 'draft'
 
 export const REPORT_STATUSES = ['done', 'blocked', 'needs-decision', 'failed'] as const
 
@@ -334,8 +342,10 @@ export interface ImportedBugVerdict {
 }
 
 /**
- * Render a new local bug Task ticket. The ticket is immediately dispatchable:
- * `Status: ready-for-agent` and an empty `Blocked by`.
+ * Render a new local bug Task ticket as a draft. The ticket carries
+ * `Status: ready-for-agent` and an empty `Blocked by`, but no `**Execution:**`
+ * field, so it reads as `draft` and is not dispatchable until the Domain Lead
+ * finalises it with `set_execution` (`draft -> pending`).
  * @param draft - normalized bug report fields.
  * @returns the whole ticket markdown.
  */
@@ -915,7 +925,7 @@ function appendExecutionEntry(
       .join('; ')
   const document = splitDocument(content)
   upsertExecutionFields(document.lines, {
-    Execution: parsed.execution ?? 'pending',
+    Execution: parsed.execution ?? DEFAULT_EXECUTION_STATE,
     Worker: parsed.worker ?? 'none',
     Reports: reports,
   })

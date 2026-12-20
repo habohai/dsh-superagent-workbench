@@ -90,6 +90,8 @@ export function ticketBody(number, title, blockedBy = 'None (can start immediate
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 - [ ] Preserve this checklist item
 `
 }

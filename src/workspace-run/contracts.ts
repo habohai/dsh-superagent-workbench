@@ -166,6 +166,13 @@ export type WorkspaceRunErrorCode =
   | 'run-in-progress'
   | 'workspace-busy'
   | 'plan-required'
+  /**
+   * A delegate plan was built from a readiness snapshot that no longer
+   * matches the current frontier: a pending Task has no Task Packet input.
+   * Refused before any grant or batch item is touched so the controller
+   * can re-read the frontier and submit a complete plan.
+   */
+  | 'plan-stale'
   | 'invalid-plan'
   | 'contract-tag-missing'
   | 'subagent-depth-insufficient'
@@ -273,6 +280,13 @@ export interface WorkspaceRunOperations {
   issueGrant(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult>
   delegate(input: WorkspaceRunDelegateInput): Promise<WorkspaceRunDelegateResult>
   stop(input: WorkspaceRunStopInput): Promise<WorkspaceRunStopResult>
+  /**
+   * Host startup inventory for runs left in `waiting-integration`: keep
+   * waiting while a pending request is still queued/running, otherwise
+   * re-send the wake. Called once when the run domain is registered and again
+   * when a Session is created after a restart.
+   */
+  recoverWaitingIntegrationRuns(options?: { initial?: boolean }): Promise<void>
 }
 
 export interface StopState {
@@ -285,7 +299,8 @@ export interface StopState {
  * In-process control block of one active run loop. The run loop and the stop
  * entry in the same Host share this object: a stop flips `stopMode` (and, for
  * a hard stop, aborts `hardStop`) so the loop observes it at its next
- * checkpoint instead of blocking inside a wait.
+ * checkpoint instead of blocking inside a wait. `stopInterrupt` is aborted for
+ * every accepted stop so a blocked integration wait is interrupted too.
  */
 export interface ActiveRunControl {
   workspace: string
@@ -298,6 +313,8 @@ export interface ActiveRunControl {
   stopRequestedBy?: string
   /** Aborted exactly once, when a hard stop is accepted. */
   readonly hardStop: AbortController
+  /** Aborted when a soft or hard stop is accepted; interrupts a blocked wait. */
+  readonly stopInterrupt: AbortController
   /** Worker Session ids whose dispatch has not settled yet. */
   readonly runningWorkers: Set<string>
 }
@@ -367,4 +384,11 @@ export interface WorkspaceRunRuntime {
   git: GitRunner
   /** One control block per Workspace feature while its run loop is active. */
   activeRuns: Map<string, ActiveRunControl>
+  /**
+   * Run keys whose `start` call is currently blocked in `waiting-integration`
+   * in this process. The Host wake-up suppresses its stale "still suspended,
+   * call start again" message while an in-process waiter exists; the marker
+   * is process memory only and an empty set after a restart.
+   */
+  blockedIntegrationWaits: Set<string>
 }

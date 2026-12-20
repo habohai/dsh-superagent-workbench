@@ -10,13 +10,18 @@ import {
   PORTFOLIO_CONTROLLER_TOOL_ALLOWLIST,
   PORTFOLIO_CONTROLLER_TOOL_NAME,
   PORTFOLIO_CONTROLLER_WORKSPACE_TITLE,
+  missingPlanTaskIds,
   portfolioControllerDshWorkspaceServices,
   portfolioControllerPrompt,
   portfolioControllerScopes,
   portfolioControllerStatePath,
   portfolioControllerToolDenial,
+  requiredPlanTaskIds,
   syncPortfolioControllerDshWorkspace,
 } from '../src/portfolio-controller.js'
+import { resolvePlanEntries } from '../src/workspace-run/plan.js'
+import type { TaskView } from '../src/task-operations.js'
+import type { WorkspaceRunTaskPlan } from '../src/workspace-run/contracts.js'
 
 test('the Portfolio Controller has one deterministic Session name and marker', () => {
   assert.equal(PORTFOLIO_CONTROLLER_SESSION_NAME, 'portfolio-controller')
@@ -50,6 +55,66 @@ test('the Portfolio Controller has one deterministic Session name and marker', (
   assert.match(prompt, /- "need-human":/u)
   assert.match(prompt, /- "failed":/u)
   assert.match(prompt, /batch_advance/u)
+  assert.match(prompt, /planRequired/u, 'the controller re-reads the current plan frontier before delegate')
+  assert.match(prompt, /plan-stale/u, 'the controller knows the Host refuses a stale plan before granting')
+})
+
+function taskForPlan(id: string, execution: string, eligibility: string): TaskView {
+  return {
+    id,
+    number: id.split('/')[1] ?? '',
+    execution,
+    eligibility,
+  } as unknown as TaskView
+}
+
+test('the delegate plan frontier mirrors the start gate: pending non-ineligible Tasks need an input', () => {
+  const tasks = [
+    taskForPlan('alpha/01', 'pending', 'ready'),
+    taskForPlan('alpha/02', 'pending', 'waiting'),
+    taskForPlan('alpha/03', 'pending', 'ineligible'),
+    taskForPlan('alpha/04', 'draft', 'not-pending'),
+    taskForPlan('alpha/05', 'running', 'not-pending'),
+    taskForPlan('alpha/06', 'done', 'not-pending'),
+  ]
+  assert.deepEqual(
+    requiredPlanTaskIds(tasks),
+    ['alpha/01', 'alpha/02'],
+    'ready and waiting pending Tasks both need a Task Packet input; ineligible and non-pending ones do not',
+  )
+  assert.deepEqual(
+    missingPlanTaskIds(tasks, new Map([['alpha/01', {}]])),
+    ['alpha/02'],
+  )
+})
+
+test('a snapshot-only plan is complete until 13 turns pending, then the current frontier reports it missing', () => {
+  // The auto-schedule wake snapshot saw only 14: 13 was still blocked (execution
+  // not pending), so the plan built from that snapshot was complete.
+  const snapshot = [taskForPlan('alpha/14', 'pending', 'ready')]
+  const snapshotPlan = resolvePlanEntries(
+    [{ task: 'alpha/14' } as WorkspaceRunTaskPlan],
+    'alpha',
+    snapshot,
+  )
+  assert.deepEqual(missingPlanTaskIds(snapshot, snapshotPlan), [])
+
+  // 13 becomes pending after the snapshot. The plan from the snapshot no
+  // longer covers the CURRENT readiness frontier.
+  const current = [
+    taskForPlan('alpha/13', 'pending', 'ready'),
+    taskForPlan('alpha/14', 'pending', 'ready'),
+  ]
+  assert.deepEqual(missingPlanTaskIds(current, snapshotPlan), ['alpha/13'])
+
+  // Rebuilding the plan from the current frontier (ticket-number form works
+  // through resolvePlanEntries) closes the gap.
+  const refreshed = resolvePlanEntries(
+    ([{ task: '13' }, { task: 'alpha/14' }] as WorkspaceRunTaskPlan[]),
+    'alpha',
+    current,
+  )
+  assert.deepEqual(missingPlanTaskIds(current, refreshed), [])
 })
 
 test('the Portfolio Controller whitelist allows only its own tool and read-only tools', () => {

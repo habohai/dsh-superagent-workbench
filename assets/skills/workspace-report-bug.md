@@ -72,6 +72,15 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    feature closeout. Do not write the ticket body by hand and do not
    write `docs/bugs/`: the Task ticket is the single source of truth for this
    bug.
+
+   The returned ticket has no `**Execution:**` field, so it reads as `draft`:
+   it is not ready and is not dispatchable. After adding the `**Docs domain:**`
+   line to the returned ticket, call `superagent_task` with
+   `{"action": "set_execution", "feature": "<feature>",
+   "task": "<feature>/<NN>", "state": "pending"}` to finalise it. Never write
+   `**Execution:**` by hand. Do not present `/workspace-dispatch` as the next
+   step while the new bug ticket is still `draft`; if the call fails, report
+   that it remains `draft` and is not dispatchable.
 7. Import an external issue only when the human explicitly asks to pull one in.
    Accept a Gitee (first), GitHub, or GitLab issue URL, or
    `<owner>/<repo>#<number>` for the repository worktree named with `repo`.
@@ -104,7 +113,12 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
       otherwise the ticket records `Regression of: 无` with the external issue as
       the discovery source. A `yes` writes one local bug ticket with
       `**Kind:** bug` and `**External:** <platform>:<owner>/<repo>#<number>
-      <url>` in the head, plus the verdict and references. A `no` writes one
+      <url>` in the head, plus the verdict and references. That ticket is also
+      created as `draft`: after `import_issue_apply` returns it, call
+      `superagent_task` with `{"action": "set_execution", "feature":
+      "<feature>", "task": "<feature>/<NN>", "state": "pending"}` to finalise
+      it, and do not present `/workspace-dispatch` as the next step until it is
+      `pending`. A `no` writes one
       local `.scratch/<feature>/wontfix/` decision record with the reasoning and
       references and creates no ticket. If the issue content changed since the
       preview, the Host refuses the stale token; preview and ask again.
@@ -137,8 +151,11 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    missing, report exactly which credential and permission are missing and do
    not claim success.
 9. Report the written ticket path, any external issue link or wontfix record,
-   and the next step: ask the Portfolio Controller to delegate the fix Task
-   through the existing loop (a Domain Lead cannot authorize a run). The
+   and, only after every newly created ticket is finalised to `pending` with
+   `superagent_task` `set_execution`, the next step: ask the Portfolio
+   Controller to delegate the fix Task through the existing loop (a Domain Lead
+   cannot authorize a run). Do not present `/workspace-dispatch` as the next
+   step while any newly created ticket is still `draft`. The
    original done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
    not dispatch a Worker, start a run, integrate, or close anything, and it

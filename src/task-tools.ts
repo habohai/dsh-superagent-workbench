@@ -8,6 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
+import { EXECUTION_STATES } from './task-tickets.js'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type {
   TaskBugMatchResult,
@@ -451,8 +452,8 @@ export function registerTaskTools(
       },
       state: {
         type: 'string',
-        enum: ['pending', 'running', 'review', 'done', 'blocked', 'needs-decision', 'failed'],
-        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only.', "set_execution 的目标执行状态。仅限合法转换。"),
+        enum: [...EXECUTION_STATES],
+        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only. draft is the initial state; setting a draft to pending finalises it onto the ready frontier.', "set_execution 的目标执行状态。仅限合法转换。draft 是初始状态；把 draft 设为 pending 即完成定稿，使其进入就绪前沿。"),
       },
       worker: {
         type: 'string',
@@ -746,6 +747,9 @@ export function registerTaskTools(
           action,
           message: `Created bug ticket ${result.task.id} (${result.file}) with Kind: bug and `
             + `Regression of: ${result.task.regressionOf ?? '无'}; Status: ready-for-agent and an empty Blocked by. `
+            + `The ticket is Execution: draft: as the Domain Lead, call superagent_task action set_execution with `
+            + `task ${result.task.id} and state pending to finalise it; do not present /workspace-dispatch as `
+            + `the next step until it is pending. `
             + matchNote,
           workspace: result.workspace,
           feature: result.feature,
@@ -855,7 +859,10 @@ export function registerTaskTools(
           case 'created':
             message = `Created local bug ticket ${result.task?.id ?? '(unknown)'} (${result.file ?? '(unknown)'}) `
               + `with Kind: bug and External ${result.external.platform}:${result.external.ownerRepo}`
-              + `#${result.external.number} ${result.external.url} after human confirmation.`
+              + `#${result.external.number} ${result.external.url} after human confirmation. `
+              + 'The ticket is Execution: draft: as the Domain Lead, call superagent_task action set_execution '
+              + `with task ${result.task?.id ?? '(unknown)'} and state pending to finalise it; do not present `
+              + '/workspace-dispatch as the next step until it is pending.'
             break
           case 'wontfix':
             message = `Recorded ${label} issue ${result.ownerRepo}#${result.number} as wontfix at `

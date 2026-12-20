@@ -12,6 +12,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
+import { isIntegrationQueueTerminal } from '../integration-queue.js'
 import type { IntegrationQueueRequest } from '../integration-queue.js'
 import { issueRunGrant, revokeRunGrant } from '../run-grant.js'
 import type { RunGrantRecord } from '../run-grant.js'
@@ -106,6 +107,70 @@ export function createOrchestratorOperations(
   }
 
   /**
+   * Persist the one-wake-per-suspension claim, re-register the suspended
+   * orchestrator scope, and deliver one wake message to the orchestrator
+   * Session. The caller has already decided that the record is
+   * waiting-integration under the same grant and that no in-process blocked
+   * waiter owns the terminal result.
+   *
+   * The claim is taken before sending so concurrent terminal notifications
+   * cannot both deliver one; it is rolled back when delivery fails. Returns
+   * false when the authorizing Session is not live (the wake is not claimed
+   * then, so a later scan / terminal notification can retry) or the claim was
+   * already taken by another wake.
+   */
+  async function deliverSuspendedWake(
+    key: string,
+    record: WorkspaceRunRecord,
+    grant: RunGrantRecord,
+    requestIds: string[],
+    text: string,
+  ): Promise<boolean> {
+    if (record.owner === undefined) return false
+    const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
+    if (mainAgent === undefined) {
+      ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing Domain Lead is not live', record.owner)
+      return false
+    }
+    const claimed = await store.run(async (runState) => {
+      const current = runState.runs[key]
+      if (current === undefined || current.status !== 'waiting-integration') return false
+      if (current.owner !== record.owner || current.grantId !== record.grantId) return false
+      if (current.progress === undefined) return false
+      const existing = new Set(current.progress.wokenRequestIds ?? [])
+      const before = existing.size
+      for (const id of requestIds) existing.add(id)
+      if (requestIds.length > 0 && existing.size === before) return false
+      current.progress.wokenRequestIds = [...existing]
+      current.updatedAt = new Date().toISOString()
+      return true
+    })
+    if (!claimed) return false
+    ensureSuspendedOrchestratorScope(record, grant)
+    try {
+      await ctx.subagents.sendMessage(
+        mainAgent,
+        SessionId(record.owner),
+        [{ type: 'text', text }],
+        { signal: new AbortController().signal },
+      )
+      return true
+    } catch (error) {
+      try {
+        await store.run(async (runState) => {
+          const current = runState.runs[key]
+          if (current?.progress === undefined) return
+          current.progress.wokenRequestIds = (current.progress.wokenRequestIds ?? [])
+            .filter(id => !requestIds.includes(id))
+        })
+      } catch {
+        // The original delivery error is already reported.
+      }
+      throw error
+    }
+  }
+
+  /**
    * The Host wake-up for a suspended orchestrator run.
    *
    * The submission of the integration queue request recorded the orchestrator
@@ -115,11 +180,15 @@ export function createOrchestratorOperations(
    * the SAME grant. The message is sent through the subagent tree (from the
    * live authorizing Session, the tree root) so a settled, cold orchestrator Session
    * is resumed as well.
+   *
+   * While an in-process blocked waiter exists it owns the terminal result;
+   * this stale "still suspended, call start again" wake is suppressed then.
    */
   async function wakeSuspendedRun(request: IntegrationQueueRequest): Promise<void> {
     try {
       const state = await store.read()
-      const record = state.runs[workspaceRunStateKey(request.workspace, request.feature)]
+      const key = workspaceRunStateKey(request.workspace, request.feature)
+      const record = state.runs[key]
       if (record === undefined || record.status !== 'waiting-integration') return
       if (record.owner !== request.submitter) return
       const progress = record.progress
@@ -127,6 +196,11 @@ export function createOrchestratorOperations(
       if (record.grantId === undefined) return
       const grant = (await grants.read()).grants[record.grantId]
       if (grant === undefined || grant.orchestrator === undefined || grant.orchestrator !== record.owner) return
+      // An in-process blocked waiter is still inside its start call: that loop
+      // will apply the terminal result itself, so the "still suspended, call
+      // start again" wake would be stale. The wake path stays available when
+      // no waiter exists (aborted wait / Host restart).
+      if (rt.blockedIntegrationWaits.has(key)) return
       // A wake is already on its way for this suspension; a second terminal
       // request must not send a second message.
       if ((progress.wokenRequestIds ?? []).length > 0) return
@@ -138,28 +212,7 @@ export function createOrchestratorOperations(
         `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(record.grantId)}} to continue under that same grant. Do not issue a new grant.`,
         'The queue result has already been applied to the Ticket; do not repeat the integration or dispatch a Worker again.',
       ].join('\n')
-      // Record the wake before sending, so concurrent terminal notifications
-      // cannot both deliver one. Clear it again if delivery itself failed.
-      await store.run(async (runState) => {
-        const current = runState.runs[workspaceRunStateKey(request.workspace, request.feature)]
-        if (current === undefined || current.status !== 'waiting-integration') return
-        if (current.owner !== request.submitter || current.grantId !== record.grantId) return
-        if (current.progress === undefined) return
-        current.progress.wokenRequestIds = [...new Set([...(current.progress.wokenRequestIds ?? []), request.id])]
-        current.updatedAt = new Date().toISOString()
-      })
-      ensureSuspendedOrchestratorScope(record, grant)
-      const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
-      if (mainAgent === undefined) {
-        ctx.logger.warn('superagent: cannot wake the suspended run orchestrator %s: the authorizing Domain Lead is not live', record.owner)
-        return
-      }
-      await ctx.subagents.sendMessage(
-        mainAgent,
-        SessionId(record.owner),
-        [{ type: 'text', text }],
-        { signal: new AbortController().signal },
-      )
+      await deliverSuspendedWake(key, record, grant, [request.id], text)
     } catch (error) {
       ctx.logger.warn('superagent: waking the suspended run orchestrator failed: %o', error)
       try {
@@ -182,6 +235,117 @@ export function createOrchestratorOperations(
   }
   const stopQueueWake = integration.onQueueTerminal(queueWake)
   ctx.effect(() => () => stopQueueWake(), 'superagent: integration queue wake')
+
+  /**
+   * Re-send the waiting-integration wake for one run after a Host restart.
+   * The in-process blocked waiter is gone, but the run record still says
+   * waiting-integration; every pending request is terminal (or gone), so no
+   * future queue terminal notification will ever arrive for it.
+   */
+  async function wakeSuspendedRunAfterRestart(key: string, record: WorkspaceRunRecord): Promise<void> {
+    if (record.grantId === undefined || record.owner === undefined) return
+    const grant = (await grants.read()).grants[record.grantId]
+    if (grant === undefined || grant.orchestrator === undefined || grant.orchestrator !== record.owner) return
+    const current = (await store.read()).runs[key]
+    if (current === undefined || current.status !== 'waiting-integration'
+      || current.grantId !== record.grantId || current.owner !== record.owner) return
+    if (rt.blockedIntegrationWaits.has(key)) return
+    const requestIds = (current.progress?.pending ?? []).map(op => op.requestId)
+    const text = [
+      `The Host restarted while the Superagent run for feature ${current.feature} was waiting-integration under the same run grant ${current.grantId}.`,
+      requestIds.length === 0
+        ? 'No integration queue request is pending for it any more.'
+        : `The integration queue request(s) it was waiting for are no longer pending: ${requestIds.join(', ')}.`,
+      `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(current.grantId)}} to continue under that same grant. Do not issue a new grant.`,
+      'Do not repeat the integration or dispatch a Worker again.',
+    ].join('\n')
+    await deliverSuspendedWake(key, current, grant, requestIds, text)
+  }
+
+  /**
+   * Host startup inventory for runs left in `waiting-integration`.
+   *
+   * A Host restart drops every in-process blocked waiter. For each
+   * waiting-integration run: while a pending request is still queued/running
+   * the Host queue consumer keeps draining it and the normal terminal
+   * notification wakes the Session when it finishes; otherwise (every
+   * pending request is terminal, or none remains) the wake is re-sent now.
+   * `initial` (the once-per-Host startup scan) also clears the old
+   * one-wake-per-suspension claim, because the process that made it is gone
+   * and must not suppress the fresh wake. Later scans triggered when a
+   * Session is created again respect a claim taken in this process.
+   */
+  async function recoverWaitingIntegrationRuns(options: { initial?: boolean } = {}): Promise<void> {
+    const initial = options.initial === true
+    let state
+    try {
+      state = await store.read()
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run state for the waiting-integration restart scan failed: %o', error)
+      return
+    }
+    for (const [key, record] of Object.entries(state.runs)) {
+      if (record.status !== 'waiting-integration') continue
+      if (record.owner === undefined || record.grantId === undefined) continue
+      if (rt.blockedIntegrationWaits.has(key)) continue
+      const pending = record.progress?.pending ?? []
+      let stillPending = false
+      try {
+        for (const op of pending) {
+          const request = await integration.queueRequest(op.requestId)
+          if (request !== undefined && !isIntegrationQueueTerminal(request.status)) {
+            stillPending = true
+            break
+          }
+        }
+      } catch (error) {
+        ctx.logger.warn('superagent: checking the pending integration queue requests during the startup scan failed: %o', error)
+        continue
+      }
+      if (initial) {
+        try {
+          await store.run(async (runState) => {
+            const current = runState.runs[key]
+            if (current === undefined || current.status !== 'waiting-integration') return
+            if (current.grantId !== record.grantId) return
+            if (current.progress !== undefined) current.progress.wokenRequestIds = []
+          })
+        } catch (error) {
+          ctx.logger.warn('superagent: clearing the stale wake claim during the startup scan failed: %o', error)
+        }
+      }
+      // The queue consumer is still draining a pending request: its terminal
+      // notification (the normal wake path) resumes the orchestrator.
+      if (stillPending) continue
+      if (!initial) {
+        // A later scan must not send a second wake while this process still
+        // holds the one-wake-per-suspension claim.
+        try {
+          const latest = (await store.read()).runs[key]
+          if (latest === undefined || latest.status !== 'waiting-integration') continue
+          if ((latest.progress?.wokenRequestIds ?? []).length > 0) continue
+        } catch (error) {
+          ctx.logger.warn('superagent: re-reading the wake claim during the startup scan failed: %o', error)
+          continue
+        }
+      }
+      try {
+        await wakeSuspendedRunAfterRestart(key, record)
+      } catch (error) {
+        ctx.logger.warn('superagent: re-sending the waiting-integration wake after the Host restart failed: %o', error)
+      }
+    }
+  }
+
+  // A restart usually repopulates Sessions lazily: the authorizing Session may
+  // not be live when the startup scan runs. Re-run the same idempotent scan
+  // when a Session appears so a waiting run gets its wake once it can be sent.
+  ctx.on('agent/created', () => {
+    void recoverWaitingIntegrationRuns().catch((error: unknown) => {
+      ctx.logger.warn('superagent: the waiting-integration recovery scan after a Session was created failed: %o', error)
+    })
+    return undefined
+  }, { global: true })
 
   async function issueGrantInternal(input: WorkspaceRunGrantIssueInput): Promise<WorkspaceRunGrantIssueResult> {
       input.signal?.throwIfAborted()
@@ -367,6 +531,8 @@ export function createOrchestratorOperations(
       // Abort before interrupting so a Worker whose activation is not
       // published yet observes the hard stop when it checks its start signal.
       control.hardStop.abort()
+      // A blocked waiting-integration start call observes this too.
+      control.stopInterrupt.abort()
       const failures: string[] = []
       for (const workerId of [...control.runningWorkers]) {
         try {
@@ -394,6 +560,9 @@ export function createOrchestratorOperations(
       control.stopRequestedAt = new Date().toISOString()
       control.stopRequestedBy = sessionId
     }
+    // Interrupt a start call blocked on the integration queue; the loop then
+    // observes the stop at its next checkpoint and finalizes as stopped.
+    control.stopInterrupt.abort()
     const effective = control.stopMode
     return {
       workspace: root,
@@ -885,5 +1054,6 @@ export function createOrchestratorOperations(
     issueGrant: issueGrantInternal,
     delegate,
     stop: stopInternal,
+    recoverWaitingIntegrationRuns,
   }
 }

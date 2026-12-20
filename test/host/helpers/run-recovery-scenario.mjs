@@ -162,7 +162,7 @@ export async function readRunState(host, workspace, feature) {
 
 export function crashTicketToRunning(original, workerId) {
   return original.replace(
-    '**Status:** ready-for-agent\n',
+    '**Status:** ready-for-agent\n\n**Execution:** pending\n',
     `**Status:** ready-for-agent\n\n**Execution:** running\n\n**Worker:** ${workerId}\n\n**Reports:** none\n\n## Executions\n\n<!-- Execution reports append below this line. -->\n\n`,
   )
 }

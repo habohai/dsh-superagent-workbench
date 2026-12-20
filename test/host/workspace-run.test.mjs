@@ -154,6 +154,8 @@ const defaultTicket = `# 01: Build widget
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 - [ ] Preserve this checklist item
 `
 
@@ -276,6 +278,8 @@ function ticketBody(number, title, blockedBy = 'None (can start immediately)') {
 **Blocked by:** ${blockedBy}
 
 **Status:** ready-for-agent
+
+**Execution:** pending
 
 - [ ] Preserve this checklist item
 `

@@ -344,6 +344,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           ownerSessionId: sessionId,
           grantId: runGrantId,
           hardStop: new AbortController(),
+          stopInterrupt: new AbortController(),
           runningWorkers: new Set<string>(),
         }
         activeRuns.set(key, runControl)
@@ -443,97 +444,135 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           }
         }
 
+        /** Text of the waiting-review prompt. `wake` selects the old post-turn marker. */
+        const reviewPromptText = (featureName: string, wake: boolean): string => [
+          ...(wake ? [`SUPERAGENT_REVIEW_REQUIRED: the run for feature ${featureName} is not complete.`] : []),
+          `Every Task of feature ${featureName} is done and integrated, but the feature has no current pass overall review.`,
+          wake ? 'Perform the overall review now, before anything else.' : 'Perform the overall review now, in this same turn, before anything else.',
+          `Call superagent_review action "status" for feature ${featureName}, then action "record" with verdict "pass" `
+            + '(or verdict "findings" with the findings text) or action "auxiliary" for the official read-only reviewer.',
+          'Do not final-reply while the run is waiting-review, and do not start a new run: the grant stays valid and the Host closes the run when the review is recorded.',
+          'A pass review completes the run; a findings verdict marks the run needs-decision and leaves the decision to the human (no Task ticket is created automatically).',
+        ].join('\n')
+
         /**
-         * Prompt the orchestrator to perform the overall review now, through
-         * the same tree message mechanism that wakes a suspended integration
-         * run. The run is persisted as `waiting-review` and its grant stays
-         * valid; recording the review (or `auxiliary`) closes the run on the
-         * Host side. At most one prompt is sent per suspension.
+         * Prompt the orchestrator to perform the overall review now, in the
+         * SAME turn of its `start` call.
+         *
+         * The waiting-review gate runs inside the orchestrator's own `start`
+         * tool call, so the prompt is delivered as steering to the running
+         * driver: it is consumed at the next step boundary of the same turn
+         * instead of waiting for the Host to wake the Session with a new turn.
+         * The model still has to do the review itself (the loop cannot judge
+         * it); recording the review (or `auxiliary`) closes the run on the
+         * Host side. At most one prompt is delivered per suspension:
+         * `progress.reviewWoken` survives the suspended state, so an
+         * already-woken run (for example one resumed after a Host restart)
+         * is never prompted again.
          */
-        const sendReviewWake = async (): Promise<boolean> => {
-          if (progress.reviewWoken === true) return true
+        const sendReviewPrompt = async (): Promise<'sent' | 'already-woken' | 'unavailable'> => {
+          if (progress.reviewWoken === true) return 'already-woken'
           let record: WorkspaceRunRecord | undefined
           try {
             record = (await store.read()).runs[key]
           } catch (error) {
             ctx.logger.warn('superagent: reading the run state for the overall-review prompt failed: %o', error)
-            return false
+            return 'unavailable'
           }
-          if (record === undefined || record.grantId !== runGrantId || record.owner === undefined) return false
+          if (record === undefined || record.grantId !== runGrantId || record.owner === undefined) return 'unavailable'
           let grant: RunGrantRecord | undefined
           try {
             grant = (await grants.read()).grants[runGrantId]
           } catch (error) {
             ctx.logger.warn('superagent: reading the run grant for the overall-review prompt failed: %o', error)
-            return false
+            return 'unavailable'
           }
-          if (grant === undefined || grant.orchestrator !== record.owner) return false
-          progress.reviewWoken = true
-          await persistProgress()
-          const text = [
-            `SUPERAGENT_REVIEW_REQUIRED: the run for feature ${record.feature} is not complete.`,
-            `Every Task of feature ${record.feature} is done and integrated, but the feature has no current pass overall review.`,
-            'Perform the overall review now, before anything else.',
-            `Call superagent_review action "status" for feature ${record.feature}, then action "record" with verdict "pass" `
-              + '(or verdict "findings" with the findings text) or action "auxiliary" for the official read-only reviewer.',
-            'Do not final-reply while the run is waiting-review, and do not start a new run: the grant stays valid and the Host closes the run when the review is recorded.',
-            'A pass review completes the run; a findings verdict marks the run needs-decision and leaves the decision to the human (no Task ticket is created automatically).',
-          ].join('\n')
+          if (grant === undefined || grant.orchestrator !== record.owner) return 'unavailable'
           const mainAgent = ctx.agents.get(SessionId(record.planningSessionId))
           const owner = record.owner
           if (mainAgent === undefined) {
-            progress.reviewWoken = false
-            try {
-              await persistProgress()
-            } catch {
-              // The run record is already persisted; a later start retries.
-            }
             ctx.logger.warn(
               'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing Domain Lead is not live',
               record.owner,
             )
-            return false
+            return 'unavailable'
           }
-          // Deliver the prompt as its own turn instead of steering the turn
-          // that is still inside this start call. The delayed send is what lets
-          // an orchestrator that final-replies right after start get a fresh
-          // turn from the Host; the delivery re-reads the run and skips when the
-          // review was already recorded in the meantime.
-          const timer = setTimeout(() => {
-            void (async () => {
-              try {
-                const current = (await store.read()).runs[key]
-                if (current === undefined
-                  || current.status !== 'waiting-review'
-                  || current.grantId !== runGrantId) {
-                  return
-                }
-                await ctx.subagents.sendMessage(
-                  mainAgent,
-                  SessionId(owner),
-                  [{ type: 'text', text }],
-                  { signal: new AbortController().signal },
+          progress.reviewWoken = true
+          await persistProgress()
+          try {
+            // The orchestrator is inside the start tool call that produced the
+            // waiting-review gate. `sendMessage` steers the running Session,
+            // so the prompt is announced at the next step of this turn —
+            // there is no delayed wake and no ended turn in between.
+            await ctx.subagents.sendMessage(
+              mainAgent,
+              SessionId(owner),
+              [{ type: 'text', text: reviewPromptText(record.feature, false) }],
+              { signal: new AbortController().signal },
+            )
+          } catch (error) {
+            progress.reviewWoken = false
+            try {
+              await persistProgress()
+            } catch {
+              // Preserve the original delivery failure.
+            }
+            ctx.logger.warn('superagent: prompting the run orchestrator for the overall review failed: %o', error)
+            return 'unavailable'
+          }
+          return 'sent'
+        }
+
+        /**
+         * Old waiting-review wake, kept only as a fallback for a model that
+         * ends its turn without recording the review after the same-turn
+         * prompt. It waits for the orchestrator's turn to end and re-reads the
+         * run: when the same-turn prompt worked (the review settled the run)
+         * nothing is sent, so the two paths never prompt twice. A run already
+         * woken before (reviewWoken) does not reach here.
+         */
+        const wakeReviewAfterTurn = (): void => {
+          void agent.whenIdle().then(async () => {
+            try {
+              const current = (await store.read()).runs[key]
+              if (current === undefined || current.status !== 'waiting-review'
+                || current.grantId !== runGrantId || current.owner !== sessionId) return
+              const mainAgent = ctx.agents.get(SessionId(current.planningSessionId))
+              if (mainAgent === undefined) {
+                ctx.logger.warn(
+                  'superagent: cannot prompt the run orchestrator %s for the overall review: the authorizing Domain Lead is not live',
+                  current.owner,
                 )
-              } catch (error) {
-                progress.reviewWoken = false
-                try {
-                  await persistProgress()
-                } catch {
-                  // Preserve the original delivery failure.
-                }
-                ctx.logger.warn('superagent: prompting the run orchestrator for the overall review failed: %o', error)
+                return
               }
-            })()
-          }, 250)
-          timer.unref?.()
-          return true
+              await ctx.subagents.sendMessage(
+                mainAgent,
+                SessionId(current.owner),
+                [{ type: 'text', text: reviewPromptText(current.feature, true) }],
+                { signal: new AbortController().signal },
+              )
+            } catch (error) {
+              ctx.logger.warn('superagent: re-prompting the run orchestrator for the overall review after its turn ended failed: %o', error)
+              try {
+                await store.run(async (runState) => {
+                  const current = runState.runs[key]
+                  if (current === undefined || current.grantId !== runGrantId) return
+                  if (current.progress !== undefined) current.progress.reviewWoken = false
+                })
+              } catch {
+                // Preserve the original delivery failure.
+              }
+            }
+          }, (error: unknown) => {
+            ctx.logger.warn('superagent: waiting for the run orchestrator turn to end for the overall-review fallback failed: %o', error)
+          })
         }
 
         const finalize = async (finalStop: StopState | undefined): Promise<WorkspaceRunResult> => {
           let status: WorkspaceRunStatus = finalStop === undefined ? 'completed' : 'stopped'
           let stopState: StopState | undefined = finalStop
           let waitingReview = false
-          let reviewWakeSent = false
+          let reviewPrompt: 'sent' | 'already-woken' | 'unavailable' = 'unavailable'
           if (finalStop === undefined && reviewGateApplies) {
             try {
               const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
@@ -595,19 +634,23 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             }
           }
           if (waitingReview) {
-            reviewWakeSent = await sendReviewWake()
+            reviewPrompt = await sendReviewPrompt()
             const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
             const lines: string[] = [
-              `Workspace run for feature ${feature} is suspended in waiting-review: every Task is done and integrated, `
+              `Workspace run for feature ${feature} is in waiting-review: every Task is done and integrated, `
                 + 'but the feature has no current pass overall review.',
               'The run is not complete. '
-                + (reviewWakeSent
-                  ? 'The Host prompted the run orchestrator to perform the overall review now.'
-                  : 'The Host could not deliver the prompt; the orchestrator must perform the overall review before the run can complete.'),
-              `Record it with superagent_review action "status" then action "record" (verdict pass or findings) or action "auxiliary" for feature ${feature}.`,
-              `The grant ${runGrantId} is still valid; the Host closes the run when the review is recorded.`,
+                + (reviewPrompt === 'sent'
+                  ? 'The Host steered the overall-review prompt into this same turn (it is delivered at your next step); do the review now, before anything else.'
+                  : reviewPrompt === 'already-woken'
+                    ? 'The Host already prompted the run orchestrator for the overall review for this suspension.'
+                    : 'The Host could not deliver the prompt; the orchestrator must perform the overall review before the run can complete.'),
+              `The review itself is the model's judgement: call superagent_review action "status" then action "record" `
+                + `(verdict pass or findings) or action "auxiliary" for feature ${feature}.`,
+              `The grant ${runGrantId} is still valid; the Host closes the run when the review is recorded. Do not start a new run.`,
             ]
             if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)
+            if (reviewPrompt === 'sent') wakeReviewAfterTurn()
             return {
               workspace: root,
               feature,
@@ -784,7 +827,16 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
 
             if (inFlight.size === 0) {
               if (pendingOps.length > 0) {
-                if (await suspendOrWait() === 'suspended') return await suspendedResult()
+                const waiting = await suspendOrWait()
+                if (waiting === 'suspended') return await suspendedResult()
+                if (waiting === 'stopped') {
+                  // A stop interrupted the blocked integration wait. Apply any
+                  // terminal queue results observed so far, then end the run
+                  // as stopped without waiting for the remaining requests.
+                  observeStop()
+                  await applyPendingResults()
+                  break
+                }
                 continue
               }
               if (run.stop !== undefined) break

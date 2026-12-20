@@ -879,3 +879,44 @@ test('a feature state has the stable { feature, hasSpec, stage, flags, counts } 
   assert.equal(typeof state.feature, 'string')
   assert.equal(typeof state.hasSpec, 'boolean')
 })
+
+test('a draft ticket is not a ready pending ticket until set_execution pending', async () => {
+  await withHome('feature-state-draft', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'draft' }])
+    const { agent, tasks, reader } = makeFixture(root)
+
+    const readiness = await tasks.readiness({ agent, workspace: root, feature: 'demo' })
+    assert.deepEqual(readiness.ready, [], 'a draft ticket is not on the dispatchable frontier')
+    assert.equal(readiness.tasks[0]?.execution, 'draft')
+    assert.equal(readiness.tasks[0]?.eligibility, 'not-pending')
+
+    const before = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(before.stage, 'stalled', 'a draft-only feature has no ready ticket and no run')
+    assert.deepEqual(before.counts, { total: 1, done: 0, blocked: 0, ready: 0 })
+    assert.equal(before.flags.includes('awaiting-human'), false, 'draft is never a need_you person row')
+    const needYou = await tasks.needYou({ agent, workspace: root })
+    assert.deepEqual(needYou.tasks, [])
+
+    const finalised = await tasks.setExecution({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      state: 'pending',
+    })
+    assert.equal(finalised.task.execution, 'pending')
+    assert.equal(finalised.task.ready, true)
+
+    const after = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(after.stage, 'ready')
+    assert.equal(after.counts.ready, 1)
+  })
+})
+
+test('counts.ready excludes a draft even when a TaskView fixture says ready', () => {
+  const state = deriveFeatureState(input({
+    tasks: [taskView({ number: '01', execution: 'draft', ready: true })],
+  }))
+  assert.equal(state.counts.total, 1)
+  assert.equal(state.counts.ready, 0, 'draft is never counted as a ready pending ticket')
+  assert.notEqual(state.stage, 'ready')
+})

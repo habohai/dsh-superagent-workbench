@@ -80,7 +80,7 @@ async function writeTicket(workspace, feature, fileName, content) {
   const path = join(directory, fileName)
   await writeFile(
     path,
-    content ?? `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n`,
+    content ?? `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n`,
     'utf8',
   )
   return path

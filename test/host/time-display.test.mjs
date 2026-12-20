@@ -65,6 +65,8 @@ const TICKET = `# 01: Build widget
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 - [ ] Preserve this checklist item
 `
 

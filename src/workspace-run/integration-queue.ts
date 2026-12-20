@@ -33,7 +33,8 @@ export function createIntegrationQueue(
   helpers: RunStateHelpers,
   dispatch: WorkerDispatch,
 ) {
-  const { store, tasks, integration, context, verifyTiming } = run.rt
+  const rt = run.rt
+  const { store, tasks, integration, context, verifyTiming } = rt
   const { applyWorktreeRequest } = dispatch
   const {
     agent,
@@ -41,11 +42,10 @@ export function createIntegrationQueue(
     input,
     key,
     root,
+    runControl,
     runGrantId,
     invocationSeq,
     maxConcurrent,
-    orchestratorScope,
-    grantOutcome,
     warnings,
     attempts,
     taskResults,
@@ -59,7 +59,6 @@ export function createIntegrationQueue(
     verificationTaskIds,
     closeoutVerifiedRepos,
     inFlight,
-    sessionId,
   } = run
   const { persistProgress, updateRunTask, recordTaskResult } = helpers
 
@@ -453,49 +452,44 @@ export function createIntegrationQueue(
   }
 
   /**
-   * Enter the persisted `waiting-integration` state.
+   * Wait until one pending integration queue request reaches a terminal
+   * status, or until a stop / abort interrupts the wait.
    *
-   * A delegated-orchestrator run returns to its Session: the Host sends
-   * that Session a wake message when a request finishes, and it calls
-   * `superagent_run` start again under the same grant. A run owned by
-   * the Domain Lead (the legacy direct path) waits here for the queue
-   * result inside the same call so no other Session has to be woken; the
-   * persisted suspended state is the same.
+   * Without `watchStop` (a stop was already observed at an earlier
+   * checkpoint) only the caller's abort signal can interrupt the wait: the
+   * loop keeps consuming the queue work it already submitted before it
+   * finalizes as stopped. With `watchStop`, a soft or hard stop accepted now
+   * interrupts the wait so the loop can end the run.
    */
-  const suspendOrWait = async (): Promise<'suspended' | 'continue'> => {
-    await persistProgress()
-    await store.run(async (state) => {
-      const record = state.runs[key]
-      if (record === undefined || record.grantId !== runGrantId) return
-      record.status = 'waiting-integration'
-      record.updatedAt = new Date().toISOString()
-    })
-    // Close the race with a request that terminated between the previous
-    // poll and the persisted suspended state: observe it without waiting.
-    const settledNow = await Promise.all(
-      pendingOps.map(op => integration.queueRequest(op.requestId)),
-    )
-    if (settledNow.some(request => request !== undefined && isIntegrationQueueTerminal(request.status))) {
-      await store.run(async (state) => {
-        const record = state.runs[key]
-        if (record !== undefined && record.grantId === runGrantId) {
-          record.status = 'running'
-          record.updatedAt = new Date().toISOString()
-        }
-      })
-      return 'continue'
+  const waitForPendingTerminal = async (
+    watchStop: boolean,
+  ): Promise<'terminal' | 'stopped' | 'aborted'> => {
+    const interrupt = new AbortController()
+    const onAbort = (): void => {
+      interrupt.abort()
     }
-    const orchestratorOwned = orchestratorScope !== undefined
-      || grantOutcome.grant.orchestrator === sessionId
-    // A stopping run does not return to its Session: it waits for the
-    // integration it already started, then finalizes as stopped.
-    if (run.stop === undefined && orchestratorOwned) return 'suspended'
-    // Legacy direct Domain Lead start: wait for one in-process terminal
-    // notification, then resume the same loop with the same grant.
-    await Promise.race(pendingOps.map(op => integration.waitQueueRequest(
-      op.requestId,
-      input.signal,
-    )))
+    const stopSignal = runControl.stopInterrupt.signal
+    if (watchStop) {
+      if (stopSignal.aborted) interrupt.abort()
+      else stopSignal.addEventListener('abort', onAbort, { once: true })
+    }
+    if (input.signal?.aborted === true) interrupt.abort()
+    else input.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      await Promise.race(pendingOps.map(op => integration.waitQueueRequest(op.requestId, interrupt.signal)))
+      return 'terminal'
+    } catch (error) {
+      if (!interrupt.signal.aborted) throw error
+      if (input.signal?.aborted === true) return 'aborted'
+      return 'stopped'
+    } finally {
+      stopSignal.removeEventListener('abort', onAbort)
+      input.signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  /** Persist the record back to `running` before the loop continues. */
+  const markRunning = async (): Promise<void> => {
     await store.run(async (state) => {
       const record = state.runs[key]
       if (record !== undefined && record.grantId === runGrantId) {
@@ -503,10 +497,65 @@ export function createIntegrationQueue(
         record.updatedAt = new Date().toISOString()
       }
     })
-    return 'continue'
   }
 
-  /** The result returned to the orchestrator when the run suspends. */
+  /**
+   * Enter the persisted `waiting-integration` state and keep waiting inside
+   * this same `start` call until a pending queue request finishes.
+   *
+   * The delegated orchestrator and the legacy direct owner share this path:
+   * the turn stays open while the Host drains the serial queue, so DSH keeps
+   * showing the orchestrator as running. The persisted record still says
+   * `waiting-integration` (the activity section shows the real wait and a
+   * Host restart can resume under the same grant). An in-process marker
+   * records the blocked waiter so the Host wake-up does not send a stale
+   * "still suspended, call start again" message to an orchestrator that is
+   * still inside its start call.
+   *
+   * There is no wait time limit: the wait relies on the queue request's own
+   * hard timeout. A stop request (soft or hard) interrupts the wait so the
+   * loop observes it; the caller's abort signal returns the run to the
+   * recoverable suspended state (waiting-integration, grant still valid)
+   * instead of failing it.
+   */
+  const suspendOrWait = async (): Promise<'suspended' | 'continue' | 'stopped'> => {
+    await persistProgress()
+    // The marker is in place before the record is persisted as
+    // waiting-integration: a terminal notification arriving between the two
+    // writes must already see the blocked waiter and stay quiet.
+    rt.blockedIntegrationWaits.add(key)
+    try {
+      await store.run(async (state) => {
+        const record = state.runs[key]
+        if (record === undefined || record.grantId !== runGrantId) return
+        record.status = 'waiting-integration'
+        record.updatedAt = new Date().toISOString()
+      })
+      if (input.signal?.aborted === true) return 'suspended'
+      // Close the race with a request that terminated between the previous
+      // poll and the persisted suspended state: observe it without waiting.
+      const settledNow = await Promise.all(
+        pendingOps.map(op => integration.queueRequest(op.requestId)),
+      )
+      if (settledNow.some(request => request !== undefined && isIntegrationQueueTerminal(request.status))) {
+        await markRunning()
+        return 'continue'
+      }
+      // A stop that was already observed before this wait (for example a soft
+      // stop let a running Worker finish and its integration is still queued)
+      // keeps waiting for the pending requests and applies their results, as
+      // before, then finalizes stopped.
+      const outcome = await waitForPendingTerminal(run.stop === undefined)
+      if (outcome === 'aborted') return 'suspended'
+      if (outcome === 'stopped' && run.stop === undefined) return 'stopped'
+      await markRunning()
+      return 'continue'
+    } finally {
+      rt.blockedIntegrationWaits.delete(key)
+    }
+  }
+
+  /** The result returned to the orchestrator when a blocked wait is aborted. */
   const suspendedResult = async (): Promise<WorkspaceRunResult> => {
     await persistProgress()
     const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
@@ -514,7 +563,8 @@ export function createIntegrationQueue(
     const lines: string[] = [
       `Workspace run for feature ${feature} is suspended in waiting-integration; the grant ${runGrantId} is still valid.`,
       `Pending integration queue requests: ${pendingIds.length === 0 ? 'none' : pendingIds.join(', ')}.`,
-      'The Host will send this Session a wake message when a request finishes. Call superagent_run with '
+      'The waiting start call was interrupted before the queue work finished; the run stays recoverable. '
+        + 'The Host will send this Session a wake message when a request finishes. Call superagent_run with '
         + `{"action": "start", "grantId": ${JSON.stringify(runGrantId)}} to continue under the same grant; do not issue a new grant.`,
     ]
     if (warnings.length > 0) lines.push(`Warnings: ${warnings.join(' ')}`)

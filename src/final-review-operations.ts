@@ -39,6 +39,7 @@ import type {
 import type { GitRunner } from './git-runner.js'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { isBugKind } from './task-tickets.js'
+import { clearOrchestratorFailures } from './orchestrator.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -809,9 +810,17 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   }
 
   const nextActions: string[] = []
+  const draftTasks = readiness.nonDone.filter(task => task.execution === 'draft')
   if (tasks.length === 0) {
     nextActions.push('Create Task tickets and complete them before requesting the overall review.')
   } else if (!readiness.allReady) {
+    if (draftTasks.length > 0) {
+      nextActions.push(
+        `Finalise the draft Tasks (${draftTasks.map(task => task.id).join(', ')}) first: the Domain Lead calls `
+          + 'superagent_task action set_execution with state pending for each one; a draft Task is not ready, '
+          + 'so /workspace-dispatch cannot pick it up until it is finalised.',
+      )
+    }
     nextActions.push(
       `Finish or follow up the unfinished Tasks (${readiness.nonDone.map(task => task.id).concat(readiness.notIntegrated.map(task => task.id)).join(', ')}); `
         + 'the overall review cannot be recorded until every Task is done and integrated.',
@@ -825,7 +834,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
     nextActions.push('Complete the new Tasks and record the next overall review cycle.')
   } else if (review.verdict === 'findings') {
     nextActions.push(review.findingTaskIds.length > 0
-      ? 'Follow up the new finding Tasks, complete them, and record the next overall review cycle before the final PR/merge.'
+      ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts: finalise each one with superagent_task action set_execution and state pending, then complete them and record the next overall review cycle before the final PR/merge.`
       : 'Decide how to resolve the review findings (create Tasks or accept/decline them) before the final PR/merge.')
   } else {
     nextActions.push('The overall review is recorded as pass; decide the final PR and merge yourself.')
@@ -984,6 +993,19 @@ export function createFinalReviewOperations(
     currentTaskIds: readonly string[],
   ): Promise<void> {
     const settled: { grantId?: string } = {}
+    const clearFailures = async (): Promise<void> => {
+      // A review-settled run (pass -> completed, findings -> needs-decision)
+      // is proof that its orchestrator did start and finish the granted run:
+      // a stale orchestrator-failure row recorded while it was in flight must
+      // not survive. With the blocking waiting-integration wait there is no
+      // later wake-driven `start` to perform this clear. It runs before the
+      // terminal status is written so a reader of "completed" sees it done.
+      try {
+        await clearOrchestratorFailures(root, feature)
+      } catch (error) {
+        ctx.logger.warn('superagent: clearing the orchestrator failure after a recorded review failed: %o', error)
+      }
+    }
     try {
       await runStore.run(async (state) => {
         const run = state.runs[workspaceRunStateKey(root, feature)]
@@ -997,6 +1019,7 @@ export function createFinalReviewOperations(
           if (run.stopReason !== 'review-findings') return
           if (record.verdict !== 'pass') return
           if (!sameIdSet(record.reviewedTaskIds, currentTaskIds)) return
+          await clearFailures()
           run.status = 'completed'
           run.updatedAt = at
           delete run.stoppedAt
@@ -1007,6 +1030,7 @@ export function createFinalReviewOperations(
           return
         }
         if (run.status !== 'waiting-review') return
+        await clearFailures()
         run.updatedAt = at
         if (record.verdict === 'pass') {
           run.status = 'completed'

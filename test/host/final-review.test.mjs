@@ -428,9 +428,13 @@ test('review findings create new Tasks and a human-readable closeout without tou
   for (const taskId of ['demo/02', 'demo/03']) {
     const task = tasks.find(candidate => candidate.id === taskId)
     assert.ok(task, `${taskId} is a real Task ticket`)
-    assert.equal(task.execution, 'pending')
+    assert.equal(task.execution, 'draft', 'a finding Task is created as a draft')
+    assert.equal(task.ready, false)
     assert.equal(task.triageStatus, 'ready-for-agent')
   }
+  const readyFindingTasks = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
+  assert.deepEqual(readyFindingTasks.result.value.ready, [],
+    'draft finding Tasks are not on the ready frontier until the Domain Lead finalises them')
 
   assert.ok(value.closeout.message.includes('Completed Tasks'))
   assert.ok(value.closeout.message.includes('demo/01'))
@@ -438,6 +442,15 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.ok(value.closeout.unresolved.some(item => item.includes(findings[1])))
   assert.ok(value.closeout.nextActions.some(action => /new Task|finding|review/i.test(action)))
   assert.ok(value.closeout.nextActions.some(action => /PR|merge/i.test(action)))
+  const finaliseAction = value.closeout.nextActions.find(action => action.includes('set_execution'))
+  assert.ok(finaliseAction, 'the finding-task nextActions tell the Domain Lead to finalise the draft Tasks')
+  assert.match(finaliseAction, /draft Tasks \(demo\/02, demo\/03\)/)
+  assert.match(finaliseAction, /state pending/)
+  assert.match(finaliseAction, /\/workspace-dispatch/)
+  assert.ok(
+    value.closeout.nextActions.some(action => /New Tasks exist since the last overall review/.test(action)),
+    'the closeout nextActions also point at the next overall review cycle',
+  )
   assert.match(value.closeout.message, /Final PR\/merge remains the human/i)
   assert.match(value.closeout.message, /no PR was created/i)
 
@@ -491,6 +504,25 @@ test('review findings create new Tasks and a human-readable closeout without tou
     'recording a review does not merge the trunk branch')
   assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '',
     'the Workspace remains clean after the review and finding Tasks')
+
+  for (const taskId of ['demo/02', 'demo/03']) {
+    const finalised = await callTool(ctx, agent, TASK_TOOL, {
+      action: 'set_execution',
+      feature: 'demo',
+      task: taskId,
+      state: 'pending',
+    })
+    assert.equal(finalised.isError, false, finalised.text)
+    assert.equal(finalised.result.value.task.execution, 'pending')
+    assert.equal(finalised.result.value.task.ready, true,
+      `${taskId} is ready only after the Domain Lead calls set_execution pending`)
+  }
+  const readyAfterFinalise = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
+  assert.equal(readyAfterFinalise.isError, false, readyAfterFinalise.text)
+  for (const taskId of ['demo/02', 'demo/03']) {
+    assert.ok(readyAfterFinalise.result.value.ready.includes(taskId),
+      `${taskId} enters the dispatchable frontier after finalisation`)
+  }
 })
 
 test('a new Task reopens the review and the next completed Task set gets its own cycle appended', async () => {
@@ -581,8 +613,16 @@ test('a main-session pass review settles a run left in needs-decision and remove
   assert.ok(staleRow, `need_you derives the needs-decision run row: ${before.text}`)
   assert.equal(staleRow.waitsFor, 'answer')
 
-  // Finish the finding Task without starting another run, so the run record
-  // still sits in needs-decision while the ticket set becomes complete again.
+  // Finalise the finding Task, then finish it without starting another run,
+  // so the run record still sits in needs-decision while the ticket set
+  // becomes complete again.
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/02',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
   for (const state of ['running', 'review', 'done']) {
     const moved = await callTool(ctx, agent, TASK_TOOL, {
       action: 'set_execution',
