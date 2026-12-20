@@ -39,6 +39,7 @@ import type {
 import type { GitRunner } from './git-runner.js'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { isBugKind } from './task-tickets.js'
+import { clearOrchestratorFailures } from './orchestrator.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -984,6 +985,19 @@ export function createFinalReviewOperations(
     currentTaskIds: readonly string[],
   ): Promise<void> {
     const settled: { grantId?: string } = {}
+    const clearFailures = async (): Promise<void> => {
+      // A review-settled run (pass -> completed, findings -> needs-decision)
+      // is proof that its orchestrator did start and finish the granted run:
+      // a stale orchestrator-failure row recorded while it was in flight must
+      // not survive. With the blocking waiting-integration wait there is no
+      // later wake-driven `start` to perform this clear. It runs before the
+      // terminal status is written so a reader of "completed" sees it done.
+      try {
+        await clearOrchestratorFailures(root, feature)
+      } catch (error) {
+        ctx.logger.warn('superagent: clearing the orchestrator failure after a recorded review failed: %o', error)
+      }
+    }
     try {
       await runStore.run(async (state) => {
         const run = state.runs[workspaceRunStateKey(root, feature)]
@@ -997,6 +1011,7 @@ export function createFinalReviewOperations(
           if (run.stopReason !== 'review-findings') return
           if (record.verdict !== 'pass') return
           if (!sameIdSet(record.reviewedTaskIds, currentTaskIds)) return
+          await clearFailures()
           run.status = 'completed'
           run.updatedAt = at
           delete run.stoppedAt
@@ -1007,6 +1022,7 @@ export function createFinalReviewOperations(
           return
         }
         if (run.status !== 'waiting-review') return
+        await clearFailures()
         run.updatedAt = at
         if (record.verdict === 'pass') {
           run.status = 'completed'

@@ -344,6 +344,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           ownerSessionId: sessionId,
           grantId: runGrantId,
           hardStop: new AbortController(),
+          stopInterrupt: new AbortController(),
           runningWorkers: new Set<string>(),
         }
         activeRuns.set(key, runControl)
@@ -784,7 +785,16 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
 
             if (inFlight.size === 0) {
               if (pendingOps.length > 0) {
-                if (await suspendOrWait() === 'suspended') return await suspendedResult()
+                const waiting = await suspendOrWait()
+                if (waiting === 'suspended') return await suspendedResult()
+                if (waiting === 'stopped') {
+                  // A stop interrupted the blocked integration wait. Apply any
+                  // terminal queue results observed so far, then end the run
+                  // as stopped without waiting for the remaining requests.
+                  observeStop()
+                  await applyPendingResults()
+                  break
+                }
                 continue
               }
               if (run.stop !== undefined) break

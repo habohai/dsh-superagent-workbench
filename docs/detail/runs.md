@@ -9,7 +9,7 @@
 - `/workspace-dispatch` 是仅人类可调用的唯一调度入口（总控会话里显式调用；旧的 `/workspace-implement-spec`、`/workspace-run`、`/workspace-batch` 已删除，旧名不再注册），run 授权只来自总控：总控凭 run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工；领域主责调用 `superagent_run` 会被拒为 `controller-authorization-required`。一次只处理一个 feature，多 feature 必须先选定。不带参数时用 `ask_user_question` 多选卡列出已知 Workspace 与需求（选 1 个 = 单条，多个 = 批次）；带参数时解析 `{workspaceTitle}.{feature}` 短标识（用 title，不用目录路径）；同名 Workspace 歧义展开各自完整路径、人选择后才执行。单条与批量都写批次记录（24 小时过期、可撤销）。
 - 面板的「运行此需求」是同一入口的 Host 转交：领域主责面板对绑定 Workspace 的 ready 需求调用 `superagent-workspace` 的 `run-requirement` action（不是领域主责发 grant）。Host 先校验调用者是该 Workspace 的绑定领域主责、该需求有 spec 且有 ready 票，再把首行是 `/workspace-dispatch {workspaceTitle}.{feature}` 的 user 消息（附精确 workspace root / feature 的 `SUPERAGENT_PANEL_RUN_REQUIREMENT` JSON 行）排入总控 Session 的 prompt 队列。DSH 为它注入 `workspace-dispatch` skill，`latestBatchInvocationSeq` 从总控日志认出这次人类 invocation 并消费其 seq：总控随后 `batch_authorize`（一条需求 = 一个 item 的批次）并 `batch_open`，用总控自己的 grant 派编排者。领域主责的日志里没有 run grant 的 `authorizedBy`，也没有 `superagent_run` 调用。常驻 `portfolio-run-authority` 的自动调度不变（只自动扫 ready）；面板按钮表达「现在就要跑这个」，直接点名一条需求，所以可以和自动调度并存。
 - 总控提交计划后由 Host 确定性循环：按票号顺序找就绪 frontier，默认并发 3，受 `worker.maxConcurrent` 与 DSH subagent 容量约束；本 Host 内跨所有 run 的活跃 Worker 总数还受 `worker.globalMaxConcurrent`（默认 6）约束，超过全局上限的派发进入 FIFO 队列（不报错），run 记录 `waitReason` 并在结果 `warnings` 写明等待原因；每个 Task 同时最多一个活动 Worker。
-- 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树（入 Workspace 串行集成队列）→ 生成并校验 Task Packet → 启动 Worker → 收 Report → 编排者验收/集成（入同一队列；提交后不等，无其它工作时 `waiting-integration` 挂起再由 Host 唤醒）→ 更新票和 Context record → 下一个。
+- 固定顺序：读任务图/就绪 → 检查需求 Worktree → 创建任务工作树（入 Workspace 串行集成队列）→ 生成并校验 Task Packet → 启动 Worker → 收 Report → 编排者验收/集成（入同一队列；提交后不等；无其它工作时在同一次 `superagent_run start` 调用里阻塞于 `waiting-integration`，队列请求终态后继续；stop 打断、abort 回可恢复挂起）→ 更新票和 Context record → 下一个。
 - run 循环的 done Report 约定：写任务的 done Report 必须在 `commits` 字段列出至少一个 commit SHA，且每个 SHA 都是某个已分配仓库 `baseline..taskBranch` 内的真实提交；只写在 Artifacts 或 Verification 叙述里不算（集成器只读 `commits`，缺失时拒绝并报 `the done Report lists no commits in commits`）。`workspace-to-tickets` 的票模板让新建写任务的验收带上同一条提醒，Task Packet delivery contract 也会重复该要求。
 - 集成重试的幂等边界：重复提交在 `queued` / `running` 时加入同一请求，已完成的 `integrate` 直接复用结果；但 Host 重启会把遗留的 `running` 请求放回 `queued`，下次认领时 `attempts + 1`，所以一次 `integrate` 可能在 merge 已经写进 requirement worktree 之后重新进入。重试时若 task branch 已是 requirement HEAD 的祖先（merge-base 即 `state.baseline` 等于 task commit），视为这次 merge 已完成：不报 baseline 不匹配、不再产生第二个 merge commit，继续同一流程的提交范围校验、集成后验证和 done 记录；从未 merge 的分支仍按记录的 baseline 校验并拒绝。
 - 非 `done` Report 后最多自动重派一次，且只在总控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
@@ -33,7 +33,8 @@
 ### 停止：柔和停与硬停
 
 - 人可随时停：`superagent_run` 的 action `stop`（参数 `mode: "soft" | "hard"`，省略即默认 `soft`），或面板中的停止区（柔和/硬两种模式显式可选，默认柔和）。面板命令 `superagent-run`（`{ action: "stop", mode?, feature? }`）与工具 action 调用同一个 `operations.stop`、同一套拥有者/祖先校验。同一 Workspace 有多个 feature 的 run 同时活跃时，stop 必须给出 `feature`；省略会以 `feature-required` 拒绝并列出活跃 feature（只停指定 feature，不影响其它 feature 的 run）。
-- 循环在**每轮和每次等待前**检查停止信号（显式 stop 请求或调用方 abort signal）；观察到后停止派发新 Task、结束循环并 `finalize`，`finally` 释放该 feature 的租约。
+- 循环在**每轮和每次等待前**检查停止信号（显式 stop 请求或调用方 abort signal）；观察到后停止派发新 Task、结束循环并 `finalize`，`finally` 释放该 feature 的租约。例外是 `waiting-integration` 的阻塞等待：调用方 abort（turn 被取消）时循环返回可恢复的 `waiting-integration`（记录不改、grant 不撤、不 finalize），下次终态唤醒或同 grant 的 `start` 继续；显式 stop 则经 `ActiveRunControl.stopInterrupt` 打断等待并照本节语义 finalize。
+- `waiting-integration` 阻塞等待期间 `activeRuns` 仍在：soft / hard stop 经 `ActiveRunControl.stopInterrupt` 打断等待，循环在 checkpoint 观察 stop 后先 `applyPendingResults` 应用已到的终态结果再 finalize 为 stopped（soft / hard 的 Worker 语义不变）。
 - 柔和停（默认）：不再派发新 Task；在跑的 Worker 不被打断、照常跑完并收 Report/集成，然后 run 以 `stopReason: "soft-stop"` 结束。
 - 硬停（显式）：对在跑的 Worker 用调用方 live Agent 的 `{ kind: "ancestor" }` 权限调用 `ctx.subagents.interrupt` 取消其 activation；每张在跑的票 `running -> blocked`，追加一条 blocked 执行记录，worktree、任务分支提交与现场保留，**不写 `failed`**。run 以 `stopReason: "hard-stop"` 结束。尚未发布的派发看到 hardStop signal 也记 `blocked`。
 - run 因其他原因停下（`stopped`：柔和停 / 硬停、另一张票 blocked / failed / needs-decision、容量耗尽、无就绪任务、集成失败等）时，finalize 把 feature 中仍处 `review` 的票转 `blocked`（Worker Report 与现场保留），在结果 `warnings` 里逐票写明；这些票随后进入 `need_you`，由人决定继续还是结束。
@@ -112,9 +113,9 @@
 - `run-control.ts`：停止检查点的判断，以及 run owner / 祖先链权限判断。
 - `run-state.ts`：单次 run 的可变状态，以及进度、Task 状态、结果与全局 Worker 容量 waitReason 的持久化辅助。
 - `worker-dispatch.ts`：Task Packet 校验、worktree 请求的发起/继续、Worker 派发、settled 结果处理与一次预授权 repair 重试。
-- `integration-queue.ts`：集成队列请求的提交/回收与结果应用（integrate / verify / closeout），以及 waiting-integration 挂起摘要。
+- `integration-queue.ts`：集成队列请求的提交/回收与结果应用（integrate / verify / closeout），以及 waiting-integration 的阻塞等待（`suspendOrWait` / `waitForPendingTerminal`）、中止返回的摘要与 stop 打断。
 - `run-lifecycle.ts`：`runStart` 的启动校验、状态初始化、主循环、整体 review 门禁与 finalize。
-- `orchestrator.ts`：grant 的 issue / status / stop / delegate、挂起 run 的唤醒消息与编排者终态 report 处理。
+- `orchestrator.ts`：grant 的 issue / status / stop / delegate、挂起 run 的唤醒消息（进程内阻塞等待时抑制；abort 后 / Host 重启后保留）、Host 重启的 `recoverWaitingIntegrationRuns` 扫描与编排者终态 report 处理。
 - `operations.ts`：解析 store 与心跳等默认配置、创建共享 runtime，并组装上述域。
 
 恢复逻辑仍由既有的 `src/run-recovery-operations.ts` 承担（该文件原本就不包含在这个 3506 行文件中；本次未改）。此次拆分只搬移代码与调整 import/scoping：判据、日志文本、错误码、状态转换与时序均未改变。

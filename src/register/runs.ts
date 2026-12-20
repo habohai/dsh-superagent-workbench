@@ -211,6 +211,17 @@ export function registerRuns(ctx: Context, shared: RegisterShared): void {
   })
   registerWorkspaceRunTools(ctx, workspaceRunOperations)
 
+  // One-shot Host startup inventory for runs left in waiting-integration: a
+  // Host restart dropped their in-process blocked waiter; re-send the wake
+  // when no pending request remains, otherwise let the queue terminal
+  // notification wake them.
+  ctx.effect(() => {
+    void workspaceRunOperations.recoverWaitingIntegrationRuns({ initial: true }).catch((error: unknown) => {
+      ctx.logger.warn('superagent: the waiting-integration restart scan failed: %o', error)
+    })
+    return () => undefined
+  }, 'superagent: waiting-integration restart recovery')
+
   const runRecoveryOperations = createRunRecoveryOperations(ctx, {
     workspace: workspaceOperations,
     tasks: taskOperations,
