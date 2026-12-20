@@ -182,8 +182,17 @@ export interface PortfolioRunAuthorityOperations {
    * derivation `superagent_status` returns there) rather than a misleading
    * `empty`. Without one every feature degrades to `stage: 'empty'` with a
    * readable `degraded` reason.
+   *
+   * `workspaceRoot`, when given, narrows the listing to that one exact known
+   * Workspace root. The panel's Domain Lead read uses it so only its own
+   * Workspace's feature options are computed and returned; the scheduler and
+   * the human command omit it and keep the full listing.
    */
-  options(input?: { signal?: AbortSignal; agent?: Agent }): Promise<PortfolioAuthorityOptionsResult>
+  options(input?: {
+    signal?: AbortSignal
+    agent?: Agent
+    workspaceRoot?: string
+  }): Promise<PortfolioAuthorityOptionsResult>
   /** Grant or replace the one record after a human command. */
   grant(input: {
     agent: Agent
@@ -562,8 +571,11 @@ export function createPortfolioRunAuthorityOperations(
     async options(input = {}) {
       input.signal?.throwIfAborted()
       const listing = await workspace.list()
+      const summaries = input.workspaceRoot === undefined
+        ? listing.workspaces
+        : listing.workspaces.filter(summary => summary.root === input.workspaceRoot)
       const workspaces: PortfolioAuthorityWorkspaceOption[] = []
-      for (const summary of listing.workspaces) {
+      for (const summary of summaries) {
         input.signal?.throwIfAborted()
         const features = await listAuthorityFeatureDirectories(summary.root)
         // Only build the projection when there is a calling Agent (the

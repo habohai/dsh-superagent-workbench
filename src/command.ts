@@ -21,6 +21,7 @@ import { isRepositoryKind } from './repository-state-contract.js'
 import { REPOSITORY_ADD_MAX_BATCH } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { RepositoryAddError } from './repository-add.js'
+import { resolveWorkspacePanelSessionRole } from './panel-session-role.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -264,7 +265,11 @@ async function executeRequest(
         operations.list(),
         initOperations.status({ agent, signal }),
       ])
-      return { workspaces: listing.workspaces, init }
+      // The command fallback reports the same Session role the read route
+      // includes, so the panel can scope its authority / requirement blocks
+      // on a base-only Host too.
+      const role = await resolveWorkspacePanelSessionRole(String(agent.id), listing.workspaces)
+      return { workspaces: listing.workspaces, init, role }
     }
     case 'inspect':
       return await operations.inspect({ path: request.path ?? '', agent, signal })

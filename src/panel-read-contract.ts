@@ -16,13 +16,33 @@
  * entry per run related to the Session, carrying the shared `feature-state`
  * projection plus the ticket rows and the real suspension waits. It has no
  * command fallback either.
+ *
+ * `authority` is the role-scoped run-authority read: the recorded Portfolio
+ * Controller Session receives the authority status plus all scope options,
+ * a Domain Lead receives only its own Workspace's options, and every other
+ * Session receives the role marker alone. It never falls back to the
+ * `superagent-authority` status / options command, because that command
+ * would add two command records to the Session timeline.
  */
+
+/**
+ * Role of a Session for the panel's run-authority and requirement reads.
+ * `controller` is the durable Portfolio Controller recorded in
+ * `portfolio-controller.json`, `domain-lead` is the Session named by a
+ * Workspace record's `planningSessionId`, and `other` is everything else.
+ */
+export type WorkspacePanelSessionRole = 'controller' | 'domain-lead' | 'other'
+
+/** Whether a value is one of the three panel Session roles. */
+export function isWorkspacePanelSessionRole(value: unknown): value is WorkspacePanelSessionRole {
+  return value === 'controller' || value === 'domain-lead' || value === 'other'
+}
 
 /** Prefix route the Host registers on the optional WebServer service. */
 export const WORKSPACE_PANEL_READ_PATH = '/superagent-workbench/api/read'
 
 /** Read actions the route accepts. */
-export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories', 'activity'] as const
+export const WORKSPACE_PANEL_READ_ACTIONS = ['overview', 'init-status', 'need-you', 'repositories', 'activity', 'authority'] as const
 
 /** One read the panel may make through the remote route. */
 export type WorkspacePanelReadAction = typeof WORKSPACE_PANEL_READ_ACTIONS[number]

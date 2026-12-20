@@ -43,7 +43,28 @@ interface CommandExecution {
 
 type Translator = (key: string, params?: Record<string, string | number>) => string
 
-function loadClient(): ClientModule {
+interface FakeResponse {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+interface ReadCall {
+  action: string
+  sessionId: string
+}
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
+function loadClient(options: { fetch?: FakeFetch } = {}): ClientModule {
   let factory: ((require: NodeRequire) => ClientModule) | undefined
   let id: string | undefined
   const window = {
@@ -53,9 +74,14 @@ function loadClient(): ClientModule {
         factory = entry.factory
       },
     },
+    ...(options.fetch === undefined ? {} : { location: { origin: 'http://localhost' } }),
   }
   const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
   assert.equal(id, 'dsh-superagent-workbench')
   assert.ok(factory)
   return factory(require)
@@ -166,36 +192,6 @@ function createHarness(scenario: Scenario) {
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
     assert.equal(attachments.length, 0)
     const workspacePrefix = '/superagent-workspace '
-    const authorityPrefix = '/superagent-authority '
-    if (line.startsWith(authorityPrefix)) {
-      const payload = JSON.parse(line.slice(authorityPrefix.length)) as Record<string, unknown>
-      requests.push({ agentId, command: 'superagent-authority', payload, line })
-      if (payload.action === 'status') {
-        return commandSuccess({ openDecisions: [], message: 'No run authority is recorded.' })
-      }
-      if (payload.action === 'options') {
-        if (scenario.requirementsError !== undefined) {
-          return commandFailure(scenario.requirementsError.code, scenario.requirementsError.message)
-        }
-        const rows = scenario.requirements ?? []
-        return commandSuccess({
-          workspaces: [{
-            root: workspace.root,
-            title: workspace.title,
-            features: rows.map(row => row.feature),
-            featureStates: rows.map(row => ({
-              name: row.feature,
-              hasSpec: row.hasSpec ?? true,
-              stage: row.ready ? 'ready' : 'empty',
-              flags: [],
-              counts: { total: 1, done: 0, blocked: 0, ready: row.ready ? 1 : 0 },
-            })),
-          }],
-          message: 'options',
-        })
-      }
-      return commandFailure('invalid-request', `unsupported authority action ${String(payload.action)}`)
-    }
     assert.ok(line.startsWith(workspacePrefix), `unexpected command line ${line}`)
     const payload = JSON.parse(line.slice(workspacePrefix.length)) as Record<string, unknown>
     requests.push({ agentId, command: 'superagent-workspace', payload, line })
@@ -203,6 +199,7 @@ function createHarness(scenario: Scenario) {
       return commandSuccess({
         workspaces: [workspace],
         init: { found: false },
+        role: workspace.planningSessionId === 'session-1' ? 'domain-lead' : 'other',
       })
     }
     if (payload.action === 'need-you') {
@@ -225,15 +222,48 @@ interface RenderOptions extends Scenario {
   t?: Translator
 }
 
+function workspaceOptionOf(options: RenderOptions) {
+  const workspace = options.workspace ?? WORKSPACE
+  const rows = options.requirements ?? []
+  return {
+    root: workspace.root,
+    title: workspace.title,
+    features: rows.map(row => row.feature),
+    featureStates: rows.map(row => ({
+      name: row.feature,
+      hasSpec: row.hasSpec ?? true,
+      stage: row.ready ? 'ready' : 'empty',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: row.ready ? 1 : 0 },
+    })),
+  }
+}
+
 async function withPanel(
   options: RenderOptions,
   run: (context: {
     container: HTMLElement
     rerender: (t: Translator) => Promise<void>
     parsedRequests: () => PanelRequest[]
+    reads: ReadCall[]
   }) => Promise<void>,
 ) {
-  const mod = loadClient()
+  const reads: ReadCall[] = []
+  const fetch: FakeFetch = async (input) => {
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
+    if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
+    reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
+    if (options.requirementsError !== undefined) {
+      return jsonResponse({
+        error: { code: options.requirementsError.code, message: options.requirementsError.message },
+      }, 403)
+    }
+    // The panel is the Domain Lead of session-1 in this suite: the Host
+    // returns only its own Workspace's feature options and no authority data.
+    return jsonResponse({ role: 'domain-lead', workspace: workspaceOptionOf(options) })
+  }
+  const mod = loadClient({ fetch })
   const harness = createHarness(options)
   const registrations: Registration[] = []
   const ctx = {
@@ -283,6 +313,7 @@ async function withPanel(
       container,
       rerender,
       parsedRequests: () => harness.requests,
+      reads,
     })
   } finally {
     await act(async () => {
@@ -311,7 +342,7 @@ const TWO_REQUIREMENTS: RequirementRow[] = [
 ]
 
 test('the planning panel lists this Workspace requirements with name and runnable state', async () => {
-  await withPanel({ requirements: TWO_REQUIREMENTS }, async ({ container, parsedRequests }) => {
+  await withPanel({ requirements: TWO_REQUIREMENTS }, async ({ container, parsedRequests, reads }) => {
     assert.ok(container.querySelector('[data-run-requirement]'), 'the requirement section is visible')
     const rendered = rows(container)
     assert.equal(rendered.length, 2)
@@ -328,10 +359,15 @@ test('the planning panel lists this Workspace requirements with name and runnabl
     assert.equal(buttonOf(container, 'alpha').disabled, false)
     assert.equal(buttonOf(container, 'beta').disabled, true, 'a not-ready requirement cannot be handed over')
     assert.equal(buttonOf(container, 'alpha').textContent?.trim(), 'Run this requirement')
-    assert.ok(
-      parsedRequests().some(request => request.command === 'superagent-authority'
-        && request.payload.action === 'options'),
-      'the requirement list comes from the Host\'s feature-state projection',
+    assert.deepEqual(
+      reads,
+      [{ action: 'authority', sessionId: 'session-1' }],
+      'the requirement list comes from the scoped read route, not an authority command',
+    )
+    assert.equal(
+      parsedRequests().some(request => request.command === 'superagent-authority'),
+      false,
+      'no authority status / options command was written into the Domain Lead timeline',
     )
     assert.equal(
       parsedRequests().some(request => request.payload.action === 'run-requirement'),

@@ -21,9 +21,8 @@ import {
   readInitStatus,
   readNeedYou,
   readPortfolioAuthorityGrant,
-  readPortfolioAuthorityOptions,
   readPortfolioAuthorityRevoke,
-  readPortfolioAuthorityStatus,
+  readWorkspacePanelAuthority,
   readPlanningRequirementRun,
 } from './api.js'
 import type {
@@ -42,6 +41,7 @@ import type {
 import { fallbackTranslator } from './messages.js'
 import { RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
+import type { WorkspacePanelSessionRole } from '../panel-read-contract.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -50,6 +50,13 @@ export interface WorkspacePanelProps {
   stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
   /** Optional human-only run-authority command bridge for the grant/revoke block. */
   authorityRun?: (sessionId: string | undefined, request: PortfolioAuthorityRequest) => Promise<unknown>
+  /**
+   * Optional read-only authority reader (the role-scoped authority read
+   * route, never a command). Only the recorded controller Session receives
+   * the authority status / options, a Domain Lead receives its own
+   * Workspace's options, and every other Session reads nothing.
+   */
+  readAuthority?: (sessionId: string) => Promise<unknown>
   /** Optional read-only repository reader (the repositories read route, never a command). */
   readRepositories?: (sessionId: string) => Promise<unknown>
   overview: WorkspaceOverviewStore
@@ -228,6 +235,7 @@ export function WorkspacePanel({
   run,
   stopRun,
   authorityRun,
+  readAuthority,
   readRepositories,
   overview,
   t: providedT,
@@ -262,6 +270,12 @@ export function WorkspacePanel({
   const [authorityNotice, setAuthorityNotice] = useState<string | undefined>()
   const [authorityError, setAuthorityError] = useState<PanelError | undefined>()
   const [authorityLoaded, setAuthorityLoaded] = useState(false)
+  // The role comes from the overview read the Host scopes to this Session.
+  // It is keyed by sessionId so a previous Session's role never leaks into
+  // the next Session while the new overview read is still in flight.
+  const [sessionRole, setSessionRole] = useState<{ sessionId: string; role: WorkspacePanelSessionRole } | undefined>()
+  // The Domain Lead's own Workspace option (role-scoped read only).
+  const [requirementOption, setRequirementOption] = useState<PortfolioAuthorityWorkspaceOption | undefined>()
   const [repositoryPanelOpen, setRepositoryPanelOpen] = useState(false)
   const [repositories, setRepositories] = useState<WorkspaceRepositoryState[]>([])
   const [repositoriesLoaded, setRepositoriesLoaded] = useState(false)
@@ -272,6 +286,18 @@ export function WorkspacePanel({
     setRequirementBusy(undefined)
     setRequirementHanded([])
     setRequirementError(undefined)
+    // Never show (or reuse) a previous Session's authority facts while the
+    // new Session's overview and role-scoped read are still in flight.
+    setSessionRole(undefined)
+    setAuthorityStatus(undefined)
+    setAuthorityOptions([])
+    setRequirementOption(undefined)
+    setAuthorityMode('all')
+    setAuthorityPairs([])
+    setAuthorityBusy(undefined)
+    setAuthorityNotice(undefined)
+    setAuthorityError(undefined)
+    setAuthorityLoaded(false)
   }, [sessionId])
 
   const resetForm = useCallback(() => {
@@ -297,6 +323,7 @@ export function WorkspacePanel({
     try {
       const value = await overview.load(sessionId, force)
       setWorkspaces(value.workspaces)
+      setSessionRole({ sessionId, role: value.role ?? 'other' })
       setError(undefined)
       const active = value.workspaces.find(workspace => workspace.planningSessionId === sessionId)
       if (active === undefined) {
@@ -359,41 +386,73 @@ export function WorkspacePanel({
     void refresh()
   }, [refresh])
 
-  const loadAuthority = useCallback(async () => {
-    if (authorityRun === undefined || sessionId === undefined || sessionId === '') {
+  const activeRole = sessionRole !== undefined && sessionRole.sessionId === sessionId
+    ? sessionRole.role
+    : undefined
+
+  const loadAuthority = useCallback(async (role: WorkspacePanelSessionRole) => {
+    // Other Sessions neither display nor read authority: not a single request.
+    if (role === 'other' || sessionId === undefined || sessionId === '') {
+      setAuthorityStatus(undefined)
+      setAuthorityOptions([])
+      setRequirementOption(undefined)
+      setAuthorityError(undefined)
+      setAuthorityLoaded(true)
+      return
+    }
+    if (readAuthority === undefined) {
+      setAuthorityStatus(undefined)
+      setAuthorityOptions([])
+      setRequirementOption(undefined)
+      setAuthorityError({ key: 'authority.unavailable' })
       setAuthorityLoaded(true)
       return
     }
     try {
-      const [statusValue, optionsValue] = await Promise.all([
-        authorityRun(sessionId, { action: 'status' }),
-        authorityRun(sessionId, { action: 'options' }),
-      ])
-      const status = readPortfolioAuthorityStatus(statusValue)
-      const options = readPortfolioAuthorityOptions(optionsValue)
-      setAuthorityStatus(status)
-      setAuthorityOptions(options.workspaces)
-      const record = status.authority
-      if (record === undefined) {
-        setAuthorityMode('all')
-        setAuthorityPairs([])
+      const read = readWorkspacePanelAuthority(await readAuthority(sessionId))
+      if (read.role !== role) {
+        // The Host re-resolves the role on every read; follow its answer so a
+        // Session that lost the role stops showing its block on the next render.
+        setSessionRole({ sessionId, role: read.role })
+      }
+      if (read.role === 'controller') {
+        setAuthorityStatus(read.status)
+        setAuthorityOptions(read.options.workspaces)
+        setRequirementOption(undefined)
+        const record = read.status.authority
+        if (record === undefined) {
+          setAuthorityMode('all')
+          setAuthorityPairs([])
+        } else {
+          setAuthorityMode(record.scope.kind)
+          setAuthorityPairs(record.scope.kind === 'selected'
+            ? record.scope.items.map(authorityPairKey)
+            : [])
+        }
+      } else if (read.role === 'domain-lead') {
+        setAuthorityStatus(undefined)
+        setAuthorityOptions([])
+        setRequirementOption(read.workspace)
       } else {
-        setAuthorityMode(record.scope.kind)
-        setAuthorityPairs(record.scope.kind === 'selected'
-          ? record.scope.items.map(authorityPairKey)
-          : [])
+        setAuthorityStatus(undefined)
+        setAuthorityOptions([])
+        setRequirementOption(undefined)
       }
       setAuthorityError(undefined)
     } catch (caught) {
+      setAuthorityStatus(undefined)
+      setAuthorityOptions([])
+      setRequirementOption(undefined)
       setAuthorityError(errorOf(caught))
     } finally {
       setAuthorityLoaded(true)
     }
-  }, [authorityRun, sessionId])
+  }, [readAuthority, sessionId])
 
   useEffect(() => {
-    void loadAuthority()
-  }, [loadAuthority])
+    if (activeRole === undefined) return
+    void loadAuthority(activeRole)
+  }, [activeRole, loadAuthority])
 
   const loadRepositories = useCallback(async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '') {
@@ -540,7 +599,7 @@ export function WorkspacePanel({
   )
 
   const grantAuthority = async (): Promise<void> => {
-    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '' || activeRole === undefined) return
     if (authorityMode === 'selected' && authorityPairs.length === 0) {
       setAuthorityError({ key: 'authority.error.chooseScope' })
       return
@@ -552,7 +611,7 @@ export function WorkspacePanel({
       const value = await authorityRun(sessionId, { action: 'grant', scope: authorityScope() })
       readPortfolioAuthorityGrant(value)
       setAuthorityNotice(t('authority.granted'))
-      await loadAuthority()
+      await loadAuthority(activeRole)
     } catch (caught) {
       setAuthorityError(errorOf(caught))
     } finally {
@@ -561,7 +620,7 @@ export function WorkspacePanel({
   }
 
   const revokeAuthority = async (): Promise<void> => {
-    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '' || activeRole === undefined) return
     setAuthorityBusy('revoke')
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
@@ -569,7 +628,7 @@ export function WorkspacePanel({
       const value = await authorityRun(sessionId, { action: 'revoke' })
       readPortfolioAuthorityRevoke(value)
       setAuthorityNotice(t('authority.revokedNotice'))
-      await loadAuthority()
+      await loadAuthority(activeRole)
     } catch (caught) {
       setAuthorityError(errorOf(caught))
     } finally {
@@ -661,9 +720,14 @@ export function WorkspacePanel({
   // The requirement list reuses the feature-state projection the panel already
   // loaded through the run-authority scope options, filtered to this Workspace.
   // It adds no extra Host read and no extra command record.
-  const boundAuthorityOption = boundWorkspace === undefined
+  // The Domain Lead's requirement list uses only the role-scoped read for
+  // its own Workspace; the controller's global scope options are a different
+  // state and are never consulted here.
+  const boundAuthorityOption = boundWorkspace === undefined || activeRole !== 'domain-lead'
     ? undefined
-    : authorityOptions.find(option => option.root === boundWorkspace.root)
+    : requirementOption !== undefined && requirementOption.root === boundWorkspace.root
+      ? requirementOption
+      : undefined
   const requirementRows: PlanningRequirementRow[] = (boundAuthorityOption?.features ?? []).map((feature, index) => {
     const state = boundAuthorityOption === undefined
       ? undefined
@@ -790,7 +854,7 @@ export function WorkspacePanel({
           )}
       </section>
 
-      {authorityRun === undefined || sessionId === undefined || sessionId === ''
+      {activeRole !== 'controller' || authorityRun === undefined || sessionId === undefined || sessionId === ''
         ? null
         : (
           <section
@@ -1030,7 +1094,7 @@ export function WorkspacePanel({
           </section>
         )}
 
-      {boundWorkspace === undefined
+      {boundWorkspace === undefined || activeRole !== 'domain-lead'
         ? null
         : (
           <section

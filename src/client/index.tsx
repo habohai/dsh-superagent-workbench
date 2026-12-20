@@ -350,6 +350,22 @@ export function apply(ctx: ClientContext): void {
       }
       return undefined
     }
+  // The role-scoped run-authority read is read-route only: a silent fallback
+  // to the `/superagent-authority status|options` command would write command
+  // lines into this Session's timeline. A missing route is an error instead.
+  const readAuthority = readTransport === undefined
+    ? undefined
+    : async (sessionId: string): Promise<unknown> => {
+      const outcome = await readWorkspacePanel(readTransport, sessionId, { action: 'authority' })
+      if (outcome.kind === 'value') return outcome.value
+      if (outcome.kind === 'error') {
+        throw new WorkspaceClientError(outcome.message, undefined, outcome.hostCode)
+      }
+      throw new WorkspaceClientError(
+        'The Superagent Workbench read route is unavailable.',
+        'authorityUnavailable',
+      )
+    }
   // Workspace navigation is an optional Client capability: resolve it without
   // an inject requirement (ctx.get) and re-check per render, so the need-you
   // rows show a hint instead of a dead action button when it is unavailable.
@@ -370,6 +386,7 @@ export function apply(ctx: ClientContext): void {
         run={run}
         stopRun={stopRun}
         authorityRun={authorityRun}
+        readAuthority={readAuthority}
         readRepositories={readRepositories}
         overview={overview}
         openSession={openSession}
