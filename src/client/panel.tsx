@@ -130,8 +130,19 @@ function authorityFeatureEmpty(state: PortfolioAuthorityFeatureOption | undefine
   return state !== undefined && state.stage === 'empty'
 }
 
-/** The three ways a known feature row is rendered in the authority options. */
-type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty'
+/**
+ * A feature whose run is already in progress is exactly the projected
+ * `stage === 'running' | 'waiting'`. It is folded into its own collapsed
+ * group and is not a control: it cannot be newly selected. An existing scope
+ * entry is kept and marked. Any other stage, an unknown stage, or an older
+ * Host response without a projection leaves the row selectable.
+ */
+function authorityFeatureInProgress(state: PortfolioAuthorityFeatureOption | undefined): boolean {
+  return state !== undefined && (state.stage === 'running' || state.stage === 'waiting')
+}
+
+/** The four ways a known feature row is rendered in the authority options. */
+type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty' | 'in-progress'
 
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
   if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
@@ -692,11 +703,11 @@ export function WorkspacePanel({
     const key = authorityPairKey({ workspace: workspace.root, feature })
     const inScope = authorityPairs.includes(key)
     const rowStyle = { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } as const
-    // Completed and empty rows are not controls: they have no checkbox and no
-    // checked state. A completed row's fixed mark says "completed"; the empty
-    // group shows only the projected badges. A separate non-interactive badge
-    // tells that an existing selected-scope entry is being kept for either
-    // non-selectable kind.
+    // Completed, in-progress and empty rows are not controls: they have no
+    // checkbox and no checked state. A completed row's fixed mark says
+    // "completed"; the in-progress and empty groups show only the projected
+    // badges. A separate non-interactive badge tells that an existing
+    // selected-scope entry is being kept for any non-selectable kind.
     const content = (
       <>
         {kind === 'completed'
@@ -705,9 +716,8 @@ export function WorkspacePanel({
               {t('authority.completedMark')}
             </span>
           )
-          : kind === 'empty'
-            ? null
-            : (
+          : kind === 'selectable'
+            ? (
               <input
                 type="checkbox"
                 data-authority-workspace={workspace.root}
@@ -719,7 +729,8 @@ export function WorkspacePanel({
                 })}
                 onChange={() => toggleAuthorityPair(key)}
               />
-            )}
+            )
+            : null}
         <span>{feature}</span>
         {state === undefined ? null : authorityFeatureStateBadges(state, t)}
         {kind !== 'selectable' && inScope
@@ -743,6 +754,7 @@ export function WorkspacePanel({
           data-authority-feature-row={feature}
           data-authority-feature-completed-row={kind === 'completed' ? 'true' : undefined}
           data-authority-feature-empty-row={kind === 'empty' ? 'true' : undefined}
+          data-authority-feature-in-progress-row={kind === 'in-progress' ? 'true' : undefined}
           style={rowStyle}
         >
           {content}
@@ -864,10 +876,13 @@ export function WorkspacePanel({
                                 ? 'completed'
                                 : authorityFeatureEmpty(state)
                                   ? 'empty'
-                                  : 'selectable'
+                                  : authorityFeatureInProgress(state)
+                                    ? 'in-progress'
+                                    : 'selectable'
                               return { feature, state, kind }
                             })
                             const selectableRows = rows.filter(row => row.kind === 'selectable')
+                            const inProgressRows = rows.filter(row => row.kind === 'in-progress')
                             const emptyRows = rows.filter(row => row.kind === 'empty')
                             const completedRows = rows.filter(row => row.kind === 'completed')
                             return (
@@ -888,6 +903,28 @@ export function WorkspacePanel({
                                   : (
                                     <>
                                       {selectableRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'selectable'))}
+                                      {inProgressRows.length === 0
+                                        ? null
+                                        : (
+                                          <details
+                                            data-authority-feature-in-progress
+                                            style={{ marginTop: 4 }}
+                                          >
+                                            <summary
+                                              data-authority-feature-in-progress-summary
+                                              style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                                            >
+                                              {t('authority.inProgress', { count: inProgressRows.length })}
+                                            </summary>
+                                            <div
+                                              data-authority-feature-in-progress-note
+                                              style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                                            >
+                                              {t('authority.inProgressNote')}
+                                            </div>
+                                            {inProgressRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, 'in-progress'))}
+                                          </details>
+                                        )}
                                       {emptyRows.length === 0
                                         ? null
                                         : (
