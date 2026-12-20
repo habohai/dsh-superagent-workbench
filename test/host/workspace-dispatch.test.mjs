@@ -29,6 +29,9 @@ const disposers = []
 let scenario = null
 let step = 0
 let controllerToolNames = []
+/** Domain Lead Session that scripts a /workspace-dispatch handoff; null outside that test. */
+let domainLeadDispatch = null
+let domainLeadToolNames = []
 
 function messageText(options) {
   return (options.messages ?? []).map((message) => {
@@ -95,6 +98,27 @@ function createDispatchAdapter() {
     const toolNames = (options.tools ?? []).map(tool => tool.name)
     if (toolNames.includes('structured_output')) {
       yield* emitText('dispatch Worker acknowledgement')
+      return
+    }
+    if (domainLeadDispatch !== null && String(options.sessionId) === domainLeadDispatch.sessionId) {
+      // The Domain Lead reads the injected /workspace-dispatch skill and hands
+      // the named requirement to the controller with the run-requirement
+      // action; it never calls the controller-only portfolio tool.
+      domainLeadToolNames = toolNames
+      const last = (options.messages ?? []).at(-1)
+      if (last?.role === 'user' && last.source?.kind === 'skill-invocation'
+        && last.source?.name === 'workspace-dispatch') {
+        yield* emitToolCall(WORKSPACE_TOOL, {
+          action: 'run-requirement',
+          feature: domainLeadDispatch.argument,
+        }, toolCallId())
+        return
+      }
+      if (last?.role === 'tool') {
+        yield* emitText('Handed the requirement to the Portfolio Controller.')
+        return
+      }
+      yield* emitText('acknowledged')
       return
     }
     if (String(options.sessionId) !== controllerSessionId) {
@@ -222,12 +246,33 @@ async function readBatchState() {
   }
 }
 
+async function readGrantState() {
+  const path = join(host.home, 'data', 'dsh-superagent-workbench', 'run-grants.json')
+  try {
+    return JSON.parse(await readFile(path, 'utf8'))
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return { version: 1, grants: {} }
+    }
+    throw error
+  }
+}
+
 async function waitIdle(agent, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs
   while (agent.status !== 'idle' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   await agent.whenIdle()
+}
+
+async function waitUntil(check, message, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.fail(message)
 }
 
 async function newAgent(sessionId, cwd) {
@@ -613,4 +658,201 @@ test('an ambiguous short id returns every candidate with its full path and autho
   const demoItem = batch.items.find(item => item.feature === 'demo')
   assert.equal(demoItem.workspace, first.workspace, 'only the chosen full-path candidate is authorized')
   assert.equal(batch.items.length, 1, 'the ambiguous choice produced a single-item batch')
+})
+
+/** Find one Domain Lead tool/call event by tool name and action. */
+function domainLeadHandoffCall(agent, action) {
+  return agent.session.snapshotEvents()
+    .filter(event => event.type === 'tool/call' && event.data.name === WORKSPACE_TOOL)
+    .map(event => {
+      let parsed = {}
+      try {
+        parsed = JSON.parse(event.data.arguments)
+      } catch {
+        parsed = {}
+      }
+      return { event, parsed }
+    })
+    .find(entry => entry.parsed.action === action)
+}
+
+test('a Domain Lead /workspace-dispatch <feature> hands the requirement to the controller without authorizing it', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('dispatch-domain-lead', 'domain lead dispatch workbench')
+  await writeFeature(target.workspace, 'demo')
+
+  scenario = {
+    kind: 'shortid',
+    shortIds: ['domain lead dispatch workbench.demo'],
+    questions: [],
+  }
+  step = 0
+  domainLeadToolNames = []
+  domainLeadDispatch = { sessionId: String(target.agent.id), argument: 'demo' }
+  try {
+    target.agent.followup({
+      id: 'domain-lead-dispatch-feature',
+      role: 'user',
+      content: [{ type: 'text', text: '/workspace-dispatch demo' }],
+      source: { kind: 'user' },
+    })
+    await waitIdle(target.agent)
+    await waitUntil(async () => {
+      const state = await readBatchState()
+      return Object.values(state.batches).some(batch => batch.items.some(item => (
+        item.workspace === target.workspace && item.feature === 'demo' && item.status === 'pending'
+      )))
+    }, 'the controller authorized the requirement handed over by the Domain Lead')
+    await waitIdle(controller)
+  } finally {
+    domainLeadDispatch = null
+  }
+
+  const events = target.agent.session.snapshotEvents()
+  assert.ok(
+    events.some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'skill-invocation'
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the real Host injected the workspace-dispatch skill in the Domain Lead Session',
+  )
+  const handoff = domainLeadHandoffCall(target.agent, 'run-requirement')
+  assert.ok(handoff, 'the Domain Lead called the superagent_workspace run-requirement action')
+  assert.deepEqual(handoff.parsed, { action: 'run-requirement', feature: 'demo' })
+  assert.ok(
+    domainLeadToolNames.includes(WORKSPACE_TOOL),
+    'the Domain Lead Session has the model-facing workspace handoff tool',
+  )
+  assert.equal(
+    events.some(event => event.type === 'tool/call' && event.data.name === PORTFOLIO_TOOL),
+    false,
+    'the Domain Lead never calls the controller-only portfolio tool',
+  )
+  assert.equal(
+    events.some(event => event.type === 'tool/call' && event.data.name === 'superagent_run'),
+    false,
+    'the Domain Lead never calls the run tool',
+  )
+  assert.ok(
+    JSON.stringify(events).includes('Handed requirement \\"demo\\"'),
+    'the Host returned the handed-to-controller result to the Domain Lead',
+  )
+
+  // The queued message the controller received is the normal human
+  // /workspace-dispatch line plus the exact handoff marker.
+  const controllerEvents = controller.session.snapshotEvents()
+  const handoffMessages = controllerEvents.filter(event => event.type === 'user/message'
+    && JSON.stringify(event.data.content ?? '').includes('SUPERAGENT_PANEL_RUN_REQUIREMENT'))
+  assert.ok(handoffMessages.length >= 1, 'the controller received the queued /workspace-dispatch handoff')
+  const handoffText = JSON.stringify(handoffMessages.at(-1).data.content ?? '')
+  assert.ok(handoffText.includes('domain lead dispatch workbench.demo'),
+    'the queued line names the bound Workspace title and the feature')
+  assert.ok(handoffText.includes('SUPERAGENT_PANEL_RUN_REQUIREMENT'),
+    'the queued message carries the exact workspace/feature marker')
+  assert.ok(
+    controllerEvents.some(event => event.type === 'user/message'
+      && event.data.source?.kind === 'skill-invocation'
+      && event.data.source?.name === 'workspace-dispatch'),
+    'the controller Session reads the relayed message as a fresh human workspace-dispatch invocation',
+  )
+
+  // Only the controller wrote the batch: the Domain Lead issued no grant and
+  // no batch, so the authorization evidence is consumed in the controller log.
+  const state = await readBatchState()
+  const batch = Object.values(state.batches).find(candidate => (
+    candidate.items.length === 1
+      && candidate.items[0].feature === 'demo'
+      && candidate.items[0].workspace === target.workspace
+  ))
+  assert.ok(batch, 'the controller wrote the one-item batch for the handed requirement')
+  assert.equal(batch.authorizedBy, controllerSessionId, 'the controller is the batch author')
+  assert.equal(batch.items[0].status, 'pending')
+  assert.ok(batch.invocationSeq > 0, 'the relayed invocation is the authorization evidence')
+  assert.equal(
+    Object.values(state.batches).some(candidate => candidate.authorizedBy === String(target.agent.id)),
+    false,
+    'the Domain Lead authored no batch',
+  )
+  const grants = Object.values((await readGrantState()).grants)
+  assert.equal(
+    grants.some(grant => grant.authorizedBy === String(target.agent.id)),
+    false,
+    'the Domain Lead authored no run grant',
+  )
+})
+
+test('a Domain Lead /workspace-dispatch {workspaceTitle}.{feature} resolves the qualified id against its own Workspace', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('dispatch-domain-lead-qualified', 'qualified dispatch workbench')
+  await writeFeature(target.workspace, 'demo')
+
+  scenario = {
+    kind: 'shortid',
+    shortIds: ['qualified dispatch workbench.demo'],
+    questions: [],
+  }
+  step = 0
+  domainLeadToolNames = []
+  domainLeadDispatch = {
+    sessionId: String(target.agent.id),
+    argument: 'qualified dispatch workbench.demo',
+  }
+  try {
+    target.agent.followup({
+      id: 'domain-lead-dispatch-qualified',
+      role: 'user',
+      content: [{ type: 'text', text: '/workspace-dispatch qualified dispatch workbench.demo' }],
+      source: { kind: 'user' },
+    })
+    await waitIdle(target.agent)
+    await waitUntil(async () => {
+      const state = await readBatchState()
+      return Object.values(state.batches).some(batch => batch.items.some(item => (
+        item.workspace === target.workspace && item.feature === 'demo' && item.status === 'pending'
+      )))
+    }, 'the controller authorized the qualified-id requirement handed over by the Domain Lead')
+    await waitIdle(controller)
+  } finally {
+    domainLeadDispatch = null
+  }
+
+  const handoff = domainLeadHandoffCall(target.agent, 'run-requirement')
+  assert.ok(handoff, 'the Domain Lead called the run-requirement action with the qualified id')
+  assert.deepEqual(handoff.parsed, {
+    action: 'run-requirement',
+    feature: 'qualified dispatch workbench.demo',
+  })
+  assert.ok(
+    JSON.stringify(target.agent.session.snapshotEvents()).includes('Handed requirement \\"demo\\"'),
+    'the Host resolved the qualified id to the feature and handed it over',
+  )
+  const state = await readBatchState()
+  const batch = Object.values(state.batches).find(candidate => (
+    candidate.items.some(item => item.workspace === target.workspace && item.feature === 'demo')
+  ))
+  assert.ok(batch, 'the controller authorized the resolved requirement')
+  assert.equal(batch.authorizedBy, controllerSessionId)
+})
+
+test('an unbound Session is refused by run-requirement and no handoff message is queued', async () => {
+  const controller = await ensureController()
+  const base = await freshDir('dispatch-unbound')
+  const agent = await newAgent('dispatch-unbound-main', base)
+  const before = controller.session.snapshotEvents().length
+
+  const refused = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'run-requirement',
+    feature: 'demo',
+  })
+  assert.equal(refused.isError, true, 'a Session that is not the bound Domain Lead is refused')
+  assert.match(refused.text, /Only the Domain Lead bound to a Workspace/i)
+  assert.equal(
+    controller.session.snapshotEvents().length,
+    before,
+    'the refused handoff queued no controller message',
+  )
+  assert.equal(
+    (await callTool(ctx, agent, PORTFOLIO_TOOL, { action: 'dispatch_options' })).isError,
+    true,
+    'an ordinary Session still cannot use the controller-only dispatch tool',
+  )
 })

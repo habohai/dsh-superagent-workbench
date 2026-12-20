@@ -8,6 +8,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { isRepositoryAddRequest } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -16,7 +17,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），或归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -97,6 +98,9 @@ const WORKSPACE_RESULT_SCHEMA = {
     archived: { type: 'boolean' },
     archivedAt: { type: 'string' },
     archivedBy: { type: 'string' },
+    status: { type: 'string' },
+    workspaceTitle: { type: 'string' },
+    controllerSessionId: { type: 'string' },
   },
 } as const
 
@@ -109,10 +113,11 @@ export function registerWorkspaceTools(
   ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
+  controller?: Pick<PortfolioControllerOperations, 'runRequirement'>,
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, or add repositories to a Superagent requirement Workspace, or archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one ready requirement to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -126,6 +131,7 @@ export function registerWorkspaceTools(
           'add-repositories',
           'archive-feature',
           'unarchive-feature',
+          'run-requirement',
         ],
         required: true,
         description: localizeHostText(ctx, 'Workspace operation to perform.', "要执行的 Workspace 操作。"),
@@ -145,7 +151,7 @@ export function registerWorkspaceTools(
       },
       feature: {
         type: 'string',
-        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for the archive-feature and unarchive-feature actions.', 'archive-feature 与 unarchive-feature 操作必填：.scratch/ 下的 feature 目录名。'),
+        description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for the archive-feature, unarchive-feature and run-requirement actions. run-requirement also accepts the bound Workspace qualified id {workspaceTitle}.{feature}.', 'archive-feature、unarchive-feature 与 run-requirement 操作必填：.scratch/ 下的 feature 目录名。run-requirement 也接受绑定 Workspace 的限定 id {workspaceTitle}.{feature}。'),
       },
     },
     output: {
@@ -172,6 +178,27 @@ export function registerWorkspaceTools(
         throw new Error('superagent_workspace requires a calling Agent for this action.')
       }
       const agent = exec.agent
+      if (action === 'run-requirement') {
+        if (controller === undefined) {
+          throw new Error('run-requirement is unavailable: the Portfolio Controller operations are not registered.')
+        }
+        if (feature === undefined || feature.trim() === '') {
+          throw new Error('feature is required for run-requirement')
+        }
+        const result = await controller.runRequirement({
+          agent,
+          feature,
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: result.message,
+          feature: result.feature,
+          workspaceTitle: result.workspaceTitle,
+          controllerSessionId: result.controllerSessionId,
+          status: result.status,
+        }
+      }
       if (action === 'archive-feature' || action === 'unarchive-feature') {
         if (feature === undefined || feature.trim() === '') {
           throw new Error(`feature is required for ${action}`)

@@ -103,7 +103,6 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
 
   const contextOperations = createContextOperations(workspaceOperations)
   const initOperations = createInitOperations(ctx, store, workspaceOperations, contextOperations)
-  registerWorkspaceTools(ctx, workspaceOperations, initOperations)
   registerInitTools(ctx, initOperations)
   const contractTagOperations = createContractTagOperations(ctx, {
     workspace: workspaceOperations,
@@ -127,11 +126,21 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
 
   // The client panel's read route belongs to the workspace domain (there is
   // no separate read-route module), but it reads TaskOperations. The workspace
-  // command additionally reads the Portfolio Controller. Both handle are
-  // created by later domains, so their registration waits for all four.
+  // command and the model-facing `run-requirement` action additionally read
+  // the Portfolio Controller. Those handles are created by later domains, so
+  // their registration waits for all four.
   shared.afterDomains.push(() => {
     const tasks = requireTasksRegistration(shared)
     const portfolio = requirePortfolioRegistration(shared)
+    // The one model-facing tool carries the same `run-requirement` handoff the
+    // panel command uses, so a Domain Lead Session can hand a requirement to
+    // the controller after a human /workspace-dispatch <feature> invocation.
+    registerWorkspaceTools(
+      ctx,
+      workspaceOperations,
+      initOperations,
+      portfolio.portfolioControllerOperations,
+    )
     registerWorkspaceReadRoute(
       ctx,
       workspaceOperations,

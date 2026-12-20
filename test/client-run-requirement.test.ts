@@ -157,6 +157,16 @@ async function click(element: HTMLElement) {
   await settle()
 }
 
+async function typeInto(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLInputElement value setter exists')
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+    input.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+  })
+}
+
 const WORKSPACE = {
   root: '/w/panel-run',
   title: 'Panel Run Workbench',
@@ -178,18 +188,27 @@ interface RequirementRow {
   counts?: { total: number; done: number; blocked: number; ready: number }
 }
 
+type PanelRole = 'controller' | 'domain-lead' | 'other'
+
 interface Scenario {
+  role?: PanelRole
   workspace?: typeof WORKSPACE
   requirements?: RequirementRow[]
-  requirementsError?: { code: string; message: string }
-  runRequirement?: (feature: string) => { ok: true; value: unknown } | { ok: false; code: string; message: string }
-  /** Simulate an older Host whose authority options carry no featureStates. */
-  omitFeatureStates?: boolean
+  /** The initialization status the overview read returns. */
+  overviewInit?: unknown
+  /** The need-you rows the command mock answers; defaults to an empty list. */
+  needYou?: unknown
+}
+
+function roleOf(options: Scenario): PanelRole {
+  return options.role
+    ?? ((options.workspace ?? WORKSPACE).planningSessionId === 'session-1' ? 'domain-lead' : 'other')
 }
 
 function createHarness(scenario: Scenario) {
   const requests: PanelRequest[] = []
   const workspace = scenario.workspace ?? WORKSPACE
+  const role = roleOf(scenario)
   const execute = async (
     agentId: string,
     line: string,
@@ -203,20 +222,24 @@ function createHarness(scenario: Scenario) {
     if (payload.action === 'overview') {
       return commandSuccess({
         workspaces: [workspace],
-        init: { found: false },
-        role: workspace.planningSessionId === 'session-1' ? 'domain-lead' : 'other',
+        init: scenario.overviewInit ?? { found: false },
+        role,
       })
     }
     if (payload.action === 'need-you') {
-      return commandSuccess({ workspace: workspace.root, tasks: [] })
+      return commandSuccess(scenario.needYou ?? { workspace: workspace.root, tasks: [] })
     }
-    if (payload.action === 'run-requirement') {
-      const outcome = scenario.runRequirement?.(String(payload.feature))
-      if (outcome === undefined) {
-        return commandFailure('invalid-request', 'run-requirement was not expected')
-      }
-      if (outcome.ok === false) return commandFailure(outcome.code, outcome.message)
-      return commandSuccess(outcome.value)
+    if (payload.action === 'create' || payload.action === 'import') {
+      return commandSuccess({
+        workspace: {
+          ...workspace,
+          root: String(payload.path),
+          title: payload.title === undefined ? workspace.title : String(payload.title),
+        },
+      })
+    }
+    if (payload.action === 'archive-feature' || payload.action === 'unarchive-feature') {
+      return commandFailure('invalid-request', 'archive is not expected in this suite')
     }
     return commandFailure('invalid-request', `Unsupported Workspace action ${String(payload.action)}`)
   }
@@ -234,20 +257,14 @@ function workspaceOptionOf(options: RenderOptions) {
     root: workspace.root,
     title: workspace.title,
     features: rows.map(row => row.feature),
-    // The current Host always returns the read-only archive list; this suite
-    // has no archived feature, so the archived group stays absent.
     archived: [],
-    ...(options.omitFeatureStates === true
-      ? {}
-      : {
-        featureStates: rows.map(row => ({
-          name: row.feature,
-          hasSpec: row.hasSpec ?? true,
-          stage: row.stage ?? (row.ready ? 'ready' : 'empty'),
-          flags: row.flags ?? [],
-          counts: row.counts ?? { total: 1, done: 0, blocked: 0, ready: row.ready ? 1 : 0 },
-        })),
-      }),
+    featureStates: rows.map(row => ({
+      name: row.feature,
+      hasSpec: row.hasSpec ?? true,
+      stage: row.stage ?? (row.ready ? 'ready' : 'empty'),
+      flags: row.flags ?? [],
+      counts: row.counts ?? { total: 1, done: 0, blocked: 0, ready: row.ready ? 1 : 0 },
+    })),
   }
 }
 
@@ -266,14 +283,22 @@ async function withPanel(
     const action = url.searchParams.get('action') ?? ''
     if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
     reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
-    if (options.requirementsError !== undefined) {
+    const role = roleOf(options)
+    if (role === 'controller') {
       return jsonResponse({
-        error: { code: options.requirementsError.code, message: options.requirementsError.message },
-      }, 403)
+        role: 'controller',
+        status: { openDecisions: [], message: 'no authority' },
+        options: { workspaces: [workspaceOptionOf(options)], message: 'options' },
+      })
     }
-    // The panel is the Domain Lead of session-1 in this suite: the Host
-    // returns only its own Workspace's feature options and no authority data.
-    return jsonResponse({ role: 'domain-lead', workspace: workspaceOptionOf(options) })
+    if (role === 'domain-lead') {
+      return jsonResponse({
+        role: 'domain-lead',
+        workspace: workspaceOptionOf(options),
+        summary: { inScope: false, features: [] },
+      })
+    }
+    return jsonResponse({ role: 'other' })
   }
   const mod = loadClient({ fetch })
   const harness = createHarness(options)
@@ -336,503 +361,190 @@ async function withPanel(
   }
 }
 
-function rows(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>('[data-run-requirement-row]'))
+function overviewInitState(): unknown {
+  return {
+    found: true,
+    workspace: WORKSPACE,
+    init: {
+      promptShown: true,
+      eligible: false,
+      autoPrompt: false,
+      pendingRecord: false,
+      source: 'none',
+    },
+  }
 }
 
-function buttonOf(container: HTMLElement, feature: string): HTMLButtonElement {
-  const button = container.querySelector<HTMLButtonElement>(
-    `[data-run-requirement-button="${feature}"]`,
-  )
-  assert.ok(button, `button for ${feature} is rendered`)
-  return button
-}
-
-function rowOf(container: HTMLElement, feature: string): HTMLElement {
-  const row = rows(container).find(entry => entry.getAttribute('data-run-requirement-feature') === feature)
-  assert.ok(row, `row for ${feature} is rendered`)
-  return row
-}
-
-function directRows(container: HTMLElement): HTMLElement[] {
-  return rows(container).filter(row => row.closest('details') === null)
-}
-
-const TWO_REQUIREMENTS: RequirementRow[] = [
-  { feature: 'alpha', hasSpec: true, ready: true, readyTasks: ['alpha/01'], stage: 'ready' },
-  { feature: 'beta', hasSpec: true, ready: false, readyTasks: [], stage: 'empty' },
-]
-
-/**
- * One requirement per feature-state projection stage: done / unreviewed are
- * completed, empty has no spec, running / waiting are in progress. Only the
- * ready row is runnable; stalled / stopped stay directly listed but have no
- * run button.
- */
-const ALL_STAGE_REQUIREMENTS: RequirementRow[] = [
-  {
-    feature: 'done-one',
-    ready: false,
-    stage: 'done',
-    flags: ['awaiting-human'],
-    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
-  },
-  {
-    feature: 'ready-one',
-    ready: true,
-    stage: 'ready',
-    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
-  },
-  {
-    feature: 'unreviewed-one',
-    ready: false,
-    stage: 'unreviewed',
-    flags: ['repair-request'],
-    counts: { total: 3, done: 3, blocked: 0, ready: 0 },
-  },
-  {
-    feature: 'running-one',
-    ready: false,
-    stage: 'running',
-    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
-  },
-  {
-    feature: 'waiting-one',
-    ready: false,
-    stage: 'waiting',
-    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
-  },
-  {
-    feature: 'stalled-one',
-    ready: false,
-    stage: 'stalled',
-    flags: ['blocked'],
-    counts: { total: 2, done: 0, blocked: 1, ready: 0 },
-  },
-  {
-    feature: 'stopped-one',
-    ready: false,
-    stage: 'stopped',
-    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
-  },
-  {
-    feature: 'empty-one',
-    ready: false,
-    hasSpec: false,
-    stage: 'empty',
-    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
-  },
-]
-
-/**
- * A running / waiting feature still counts its pending unblocked tickets in
- * `counts.ready` (`deriveFeatureState` does not clear the count for an
- * in-progress run). The stage alone decides runnability: these rows must stay
- * in the In progress group with no Runnable badge and no run button.
- */
-const IN_PROGRESS_WITH_READY_TICKETS: RequirementRow[] = [
-  {
-    feature: 'running-with-ready',
-    ready: true,
-    stage: 'running',
-    counts: { total: 2, done: 0, blocked: 0, ready: 1 },
-  },
-  {
-    feature: 'waiting-with-ready',
-    ready: true,
-    stage: 'waiting',
-    counts: { total: 2, done: 1, blocked: 0, ready: 1 },
-  },
-  {
-    feature: 'ready-one',
-    ready: true,
-    stage: 'ready',
-    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
-  },
-]
-
-test('the planning panel lists this Workspace requirements and only a ready row has a run button', async () => {
-  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container, parsedRequests, reads }) => {
-    assert.ok(container.querySelector('[data-run-requirement]'), 'the requirement section is visible')
-    assert.deepEqual(
-      directRows(container).map(row => row.getAttribute('data-run-requirement-feature')),
-      ['ready-one', 'stalled-one', 'stopped-one'],
-      'only ready / stalled / stopped stay directly listed; the other stages are folded',
-    )
-    assert.equal(rowOf(container, 'ready-one').getAttribute('data-run-requirement-ready'), 'true')
-    assert.match(rowOf(container, 'ready-one').textContent ?? '', /Runnable/)
-    for (const feature of ['stalled-one', 'stopped-one']) {
-      const row = rowOf(container, feature)
-      assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
-      assert.match(row.textContent ?? '', /Not runnable/)
-      assert.equal(row.querySelector('[data-run-requirement-button]'), null, `${feature} has no run button`)
-      assert.equal(row.querySelector('button'), null, `${feature} has no clickable control`)
-    }
-    assert.deepEqual(
-      Array.from(container.querySelectorAll('[data-run-requirement-button]'))
-        .map(button => button.getAttribute('data-run-requirement-button')),
-      ['ready-one'],
-      'only the ready row carries a run button',
-    )
-    const button = buttonOf(container, 'ready-one')
-    assert.equal(button.disabled, false)
-    assert.equal(button.textContent?.trim(), 'Run this requirement')
-    assert.deepEqual(
-      reads,
-      [{ action: 'authority', sessionId: 'session-1' }],
-      'the requirement list comes from the scoped read route, not an authority command',
-    )
-    assert.equal(
-      parsedRequests().some(request => request.command === 'superagent-authority'),
-      false,
-      'no authority status / options command was written into the Domain Lead timeline',
-    )
-    assert.equal(
-      parsedRequests().some(request => request.payload.action === 'run-requirement'),
-      false,
-      'listing a requirement does not hand it over',
-    )
-  })
-})
-
-test('completed requirements fold into a closed group with only the feature state and no run button', async () => {
-  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container, parsedRequests }) => {
-    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-completed]')
-    assert.ok(group, 'the completed requirement group is rendered')
-    assert.equal(group.open, false, 'the completed requirement group is collapsed by default')
-    const summary = group.querySelector('summary')
-    assert.ok(summary, 'the group has a native expandable summary')
-    assert.match(summary.textContent ?? '', /Completed \(2\)/u)
-    const note = group.querySelector<HTMLElement>('[data-run-requirement-completed-note]')
-    assert.ok(note, 'the group explains why there is no button')
-    assert.match(note.textContent ?? '', /no "Run this requirement" button/u)
-    for (const feature of ['done-one', 'unreviewed-one']) {
-      const row = rowOf(container, feature)
-      assert.ok(group.contains(row), `${feature} lives inside the completed group`)
-      assert.equal(row.getAttribute('data-run-requirement-completed-row'), 'true')
-      assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
-      assert.match(row.textContent ?? '', /Not runnable/u)
-      assert.equal(row.querySelector('input'), null, 'no checkbox is rendered')
-      assert.equal(row.querySelector('[data-run-requirement-button]'), null, 'no run button is rendered')
-    }
-    assert.equal(group.querySelectorAll('[data-run-requirement-button]').length, 0)
-    for (const feature of ['ready-one', 'running-one', 'empty-one']) {
-      assert.equal(group.contains(rowOf(container, feature)), false, `${feature} is not in the completed group`)
-    }
-    assert.equal(parsedRequests().some(request => request.payload.action === 'run-requirement'), false)
-    await click(summary)
-    assert.equal(group.open, true, 'the summary expands the completed group')
-  })
-})
-
-test('running and waiting requirements fold into a closed In progress group with no run button', async () => {
-  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container }) => {
-    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-in-progress]')
-    assert.ok(group, 'the in-progress requirement group is rendered')
-    assert.equal(group.open, false, 'the in-progress requirement group is collapsed by default')
-    const summary = group.querySelector('summary')
-    assert.ok(summary, 'the group has a native expandable summary')
-    assert.match(summary.textContent ?? '', /In progress \(2\)/u)
-    assert.match(
-      group.querySelector<HTMLElement>('[data-run-requirement-in-progress-note]')?.textContent ?? '',
-      /no "Run this requirement" button/u,
-    )
-    for (const feature of ['running-one', 'waiting-one']) {
-      const row = rowOf(container, feature)
-      assert.ok(group.contains(row), `${feature} lives inside the in-progress group`)
-      assert.equal(row.getAttribute('data-run-requirement-in-progress-row'), 'true')
-      assert.equal(row.querySelector('[data-run-requirement-button]'), null)
-      assert.equal(row.querySelector('button'), null)
-    }
-    assert.equal(group.querySelectorAll('[data-run-requirement-button]').length, 0)
-    for (const feature of ['done-one', 'ready-one', 'stalled-one', 'empty-one']) {
-      assert.equal(group.contains(rowOf(container, feature)), false, `${feature} is not in the in-progress group`)
-    }
-    await click(summary)
-    assert.equal(group.open, true, 'the summary expands the in-progress group')
-  })
-})
-
-test('a running or waiting row with counts.ready > 0 stays in the In progress group without a run button or Runnable badge', async () => {
-  await withPanel({ requirements: IN_PROGRESS_WITH_READY_TICKETS }, async ({ container, parsedRequests }) => {
-    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-in-progress]')
-    assert.ok(group, 'the in-progress requirement group is rendered')
-    assert.equal(group.open, false, 'the in-progress requirement group is collapsed by default')
-    assert.match(group.querySelector('summary')?.textContent ?? '', /In progress \(2\)/u)
-    for (const feature of ['running-with-ready', 'waiting-with-ready']) {
-      const row = rowOf(container, feature)
-      assert.ok(group.contains(row), `${feature} lives inside the in-progress group`)
-      assert.equal(row.getAttribute('data-run-requirement-in-progress-row'), 'true')
-      assert.equal(
-        row.getAttribute('data-run-requirement-ready'),
-        'false',
-        `${feature} is not runnable despite counts.ready > 0`,
-      )
-      assert.equal(
-        row.querySelector('[data-run-requirement-state]')?.getAttribute('data-run-requirement-state'),
-        'not-ready',
-      )
-      assert.match(row.textContent ?? '', /Not runnable/u)
-      assert.equal(
-        row.textContent?.includes('Runnable') ?? false,
-        false,
-        `${feature} has no Runnable badge`,
-      )
-      assert.equal(row.querySelector('[data-run-requirement-button]'), null, `${feature} has no run button`)
-      assert.equal(row.querySelector('button'), null, `${feature} has no clickable control`)
-    }
-    assert.equal(
-      group.querySelectorAll('[data-run-requirement-button]').length,
-      0,
-      'no button exists anywhere inside the in-progress group',
-    )
-    assert.equal(group.querySelector('[data-run-requirement-state="ready"]'), null)
-    const ready = rowOf(container, 'ready-one')
-    assert.equal(group.contains(ready), false, 'the stage=ready row stays directly listed')
-    assert.equal(ready.getAttribute('data-run-requirement-ready'), 'true')
-    assert.match(ready.textContent ?? '', /Runnable/u)
-    assert.deepEqual(
-      Array.from(container.querySelectorAll('[data-run-requirement-button]'))
-        .map(button => button.getAttribute('data-run-requirement-button')),
-      ['ready-one'],
-      'only the stage=ready row renders a run button',
-    )
-    assert.equal(buttonOf(container, 'ready-one').disabled, false)
-    assert.equal(parsedRequests().some(request => request.payload.action === 'run-requirement'), false)
-  })
-})
-
-test('no-spec requirements fold into a closed No spec group with no run button', async () => {
-  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container }) => {
-    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-empty-group]')
-    assert.ok(group, 'the no-spec requirement group is rendered')
-    assert.equal(group.open, false, 'the no-spec requirement group is collapsed by default')
-    const summary = group.querySelector('summary')
-    assert.ok(summary, 'the group has a native expandable summary')
-    assert.match(summary.textContent ?? '', /No spec \(1\)/u)
-    assert.match(
-      group.querySelector<HTMLElement>('[data-run-requirement-empty-group-note]')?.textContent ?? '',
-      /no "Run this requirement" button/u,
-    )
-    const row = rowOf(container, 'empty-one')
-    assert.ok(group.contains(row), 'empty-one lives inside the no-spec group')
-    assert.equal(row.getAttribute('data-run-requirement-empty-row'), 'true')
-    assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
-    assert.equal(row.querySelector('[data-run-requirement-button]'), null)
-    assert.equal(row.querySelector('button'), null)
-    assert.equal(group.querySelectorAll('[data-run-requirement-button]').length, 0)
-    for (const feature of ['done-one', 'ready-one', 'running-one', 'stalled-one']) {
-      assert.equal(group.contains(rowOf(container, feature)), false, `${feature} is not in the no-spec group`)
-    }
-    await click(summary)
-    assert.equal(group.open, true, 'the summary expands the no-spec group')
-  })
-})
-
-test('the requirement group copy follows the Client zh dictionary', async () => {
-  const mod = loadClient()
-  assert.equal(mod.messages.zh['runRequirement.completed'], '已完成 ({count})')
-  assert.equal(mod.messages.zh['runRequirement.emptyGroup'], '无 spec ({count})')
-  assert.equal(mod.messages.zh['runRequirement.inProgress'], '进行中 ({count})')
-  assert.equal(mod.messages.en['runRequirement.completed'], 'Completed ({count})')
-  assert.equal(mod.messages.en['runRequirement.emptyGroup'], 'No spec ({count})')
-  assert.equal(mod.messages.en['runRequirement.inProgress'], 'In progress ({count})')
-  assert.match(mod.messages.zh['runRequirement.completedNote'] ?? '', /没有「运行此需求」按钮/u)
-  assert.match(mod.messages.en['runRequirement.completedNote'] ?? '', /no "Run this requirement" button/u)
-
-  const zh = translator(mod.messages.zh)
-  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS, t: zh }, async ({ container }) => {
-    assert.match(
-      container.querySelector<HTMLElement>('[data-run-requirement-completed] summary')?.textContent ?? '',
-      /已完成 \(2\)/u,
-    )
-    assert.match(
-      container.querySelector<HTMLElement>('[data-run-requirement-empty-group] summary')?.textContent ?? '',
-      /无 spec \(1\)/u,
-    )
-    assert.match(
-      container.querySelector<HTMLElement>('[data-run-requirement-in-progress] summary')?.textContent ?? '',
-      /进行中 \(2\)/u,
-    )
-    for (const group of ['completed', 'empty-group', 'in-progress']) {
-      assert.match(
-        container.querySelector<HTMLElement>(`[data-run-requirement-${group}-note]`)?.textContent ?? '',
-        /没有「运行此需求」按钮/u,
-      )
-    }
-  })
-})
-
-test('clicking Run this requirement hands it to the Host controller and shows the submitted copy', async () => {
+test('the Domain Lead workbench drops run requirement, stop and create/import while keeping its local set', async () => {
   const mod = loadClient()
   const zh = translator(mod.messages.zh)
   await withPanel({
-    requirements: TWO_REQUIREMENTS,
+    role: 'domain-lead',
     t: zh,
-    runRequirement: (feature) => ({
-      ok: true,
-      value: {
-        status: 'handed-to-controller',
-        workspace: WORKSPACE.root,
-        workspaceTitle: WORKSPACE.title,
-        feature,
-        controllerSessionId: 'controller-1',
-        message: 'handed over',
+    requirements: [
+      {
+        feature: 'done-one',
+        ready: false,
+        stage: 'done',
+        counts: { total: 2, done: 2, blocked: 0, ready: 0 },
       },
-    }),
-  }, async ({ container, parsedRequests }) => {
-    assert.match(container.textContent ?? '', /运行此需求/)
-    await click(buttonOf(container, 'alpha'))
-
-    const runRequests = parsedRequests().filter(request => request.payload.action === 'run-requirement')
-    assert.equal(runRequests.length, 1)
-    assert.deepEqual(runRequests[0]!.payload, { action: 'run-requirement', feature: 'alpha' })
-    assert.equal(runRequests[0]!.agentId, 'session-1', 'the Domain Lead is the acting Session')
-
-    const alpha = rows(container)[0]!
-    assert.match(alpha.textContent ?? '', /已交给总控/)
-    assert.equal(buttonOf(container, 'alpha').textContent?.trim(), '已交给总控')
-    assert.equal(buttonOf(container, 'alpha').disabled, true, 'a handed-over requirement cannot be handed twice')
+    ],
+    overviewInit: overviewInitState(),
+  }, async ({ container, reads }) => {
+    // Removed from the Domain Lead workbench.
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'no Run this requirement section')
+    assert.equal(container.querySelector('[data-run-requirement-row]'), null)
+    assert.equal(container.querySelector('[data-run-requirement-button]'), null)
+    assert.equal(container.querySelector('[data-run-stop]'), null, 'no Stop the active run section')
     assert.equal(
-      container.querySelector('[data-run-requirement-status]')?.textContent?.trim(),
-      '已交给总控',
+      container.querySelector('[data-workspace-create-import]'),
+      null,
+      'no create/import Workspace section for the Domain Lead',
     )
+    assert.equal(container.querySelector(`input[aria-label="${zh('workspace.pathLabel')}"]`), null)
+    assert.equal(container.querySelector(`input[aria-label="${zh('workspace.titleAria')}"]`), null)
+    assert.equal(container.querySelector('input'), null, 'no create/import inputs remain')
+    assert.equal(container.textContent?.includes('运行需求') ?? false, false)
+
+    // Kept sections.
+    assert.ok(container.querySelector('[data-need-you]'), 'the needs-you section stays')
+    assert.ok(container.querySelector('[data-authority-summary]'), 'the read-only run-authority summary stays')
+    assert.ok(container.querySelector('[data-init-section]'), 'the initialization section stays')
+    assert.ok(container.querySelector('[data-repositories-section]'), 'the repository worktrees section stays')
+    assert.ok(container.querySelector('[data-workspace-root="/w/panel-run"]'), 'its own Workspace card stays')
+    assert.ok(container.querySelector('[data-controller-entry]'), 'the controller-session entry stays')
+    assert.equal(container.querySelector('[data-authority]'), null, 'no controller authority block')
+
+    // The independent archive section is not the run-requirement section.
+    const archive = container.querySelector<HTMLElement>('[data-feature-archive-section]')
+    assert.ok(archive, 'the requirement-archive section stays outside the removed run-requirement section')
+    assert.match(archive.textContent ?? '', /需求归档/u)
+    assert.ok(container.querySelector('[data-feature-archive-button="done-one"]'), 'the done feature has an Archive button')
+
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
   })
 })
 
-test('the zh and en dictionaries carry the button and submitted copy', async () => {
+test('the controller workbench owns the create/import Workspace section', async () => {
   const mod = loadClient()
-  assert.equal(mod.messages.zh['runRequirement.action'], '运行此需求')
-  assert.equal(mod.messages.zh['runRequirement.submitted'], '已交给总控')
-  assert.equal(mod.messages.en['runRequirement.action'], 'Run this requirement')
-  assert.equal(mod.messages.en['runRequirement.submitted'], 'Handed to the Portfolio Controller')
+  const zh = translator(mod.messages.zh)
+  await withPanel({ role: 'controller', t: zh }, async ({ container, parsedRequests }) => {
+    const section = container.querySelector<HTMLElement>('[data-workspace-create-import]')
+    assert.ok(section, 'the controller has the create/import Workspace section')
+    assert.match(section.querySelector('div')?.textContent ?? '', /创建 \/ 导入 Workspace/u)
+    const pathInput = section.querySelector<HTMLInputElement>(`input[aria-label="${zh('workspace.pathLabel')}"]`)
+    const titleInput = section.querySelector<HTMLInputElement>(`input[aria-label="${zh('workspace.titleAria')}"]`)
+    assert.ok(pathInput, 'the Workspace path input is present')
+    assert.ok(titleInput, 'the Workspace title input is present')
+    assert.deepEqual(
+      Array.from(section.querySelectorAll('button')).map(button => button.textContent?.trim()),
+      ['创建', '导入'],
+      'the create and import buttons are present',
+    )
+    assert.ok(container.querySelector('[data-run-stop]'), 'the controller keeps stop current run')
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'no removed run-requirement block')
+    assert.equal(container.querySelector('[data-feature-archive-section]'), null, 'no Domain Lead archive section')
+    assert.equal(container.querySelector('[data-authority-summary]'), null)
+
+    await typeInto(pathInput!, '/w/created')
+    await typeInto(titleInput!, 'Created Workbench')
+    const buttons = Array.from(section.querySelectorAll('button'))
+    await click(buttons[0]!)
+    let createRequest = parsedRequests().find(request => request.payload.action === 'create')
+    assert.ok(createRequest, 'clicking Create sends the create command')
+    assert.deepEqual(createRequest!.payload, {
+      action: 'create',
+      path: '/w/created',
+      title: 'Created Workbench',
+    })
+    assert.equal(createRequest!.agentId, 'session-1', 'the current Session is the actor')
+
+    const importPath = container.querySelector<HTMLInputElement>(
+      `input[aria-label="${zh('workspace.pathLabel')}"]`,
+    )
+    assert.ok(importPath, 'the form stays after the create refresh')
+    await typeInto(importPath!, '/w/imported')
+    const importTitle = container.querySelector<HTMLInputElement>(
+      `input[aria-label="${zh('workspace.titleAria')}"]`,
+    )
+    await typeInto(importTitle!, 'Imported Workbench')
+    const buttonsAfter = Array.from(
+      container.querySelector('[data-workspace-create-import]')!.querySelectorAll('button'),
+    )
+    await click(buttonsAfter[1]!)
+    const importRequest = parsedRequests().find(request => request.payload.action === 'import')
+    assert.ok(importRequest, 'clicking Import sends the import command')
+    assert.deepEqual(importRequest!.payload, {
+      action: 'import',
+      path: '/w/imported',
+      title: 'Imported Workbench',
+    })
+    createRequest = parsedRequests().find(
+      request => request.payload.action === 'create' && request.payload.path === '/w/imported',
+    )
+    assert.equal(createRequest, undefined, 'Import did not send a create command')
+  })
+})
+
+test('other Sessions keep the one-hint view and no trimmed management section leaks in', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  await withPanel({ role: 'other', t: zh }, async ({ container, reads }) => {
+    assert.ok(container.querySelector('[data-other-view]'), 'the other-Session view')
+    assert.equal(container.querySelector('[data-run-requirement]'), null)
+    assert.equal(container.querySelector('[data-run-stop]'), null)
+    assert.equal(container.querySelector('[data-workspace-create-import]'), null)
+    assert.equal(container.querySelector('[data-feature-archive-section]'), null)
+    assert.equal(container.querySelector('[data-controller-entry]'), null)
+    assert.equal(container.querySelectorAll('input, select, textarea').length, 0)
+    assert.deepEqual(reads, [], 'another Session reads no authority')
+  })
+})
+
+
+test('the archive section stays available when the removed run-requirement block is gone (zh/en copy)', async () => {
+  const mod = loadClient()
+  assert.equal(mod.messages.zh['featureArchive.title'], '需求归档')
+  assert.equal(mod.messages.en['featureArchive.title'], 'Requirement archive')
+  assert.match(mod.messages.zh['featureArchive.hint'] ?? '', /stage/u)
+  assert.match(mod.messages.en['featureArchive.hint'] ?? '', /stage/u)
 
   const zh = translator(mod.messages.zh)
   const en = translator(mod.messages.en)
   await withPanel({
-    requirements: TWO_REQUIREMENTS,
-    runRequirement: (feature) => ({
-      ok: true,
-      value: {
-        status: 'handed-to-controller',
-        workspace: WORKSPACE.root,
-        workspaceTitle: WORKSPACE.title,
-        feature,
-        controllerSessionId: 'controller-1',
-        message: 'handed over',
-      },
-    }),
-  }, async ({ container, rerender }) => {
-    assert.match(container.textContent ?? '', /Run this requirement/)
-    await rerender(zh)
-    assert.match(container.textContent ?? '', /运行此需求/)
-    await click(buttonOf(container, 'alpha'))
-    assert.match(container.textContent ?? '', /已交给总控/)
-    await rerender(en)
-    assert.match(container.textContent ?? '', /Handed to the Portfolio Controller/)
-    assert.equal(container.textContent?.includes('已交给总控'), false)
-    assert.match(container.textContent ?? '', /Run this requirement/)
-  })
-})
-
-test('a failed handoff shows the readable Host reason and leaves the button retryable', async () => {
-  const mod = loadClient()
-  const zh = translator(mod.messages.zh)
-  await withPanel({
-    requirements: TWO_REQUIREMENTS,
+    role: 'domain-lead',
     t: zh,
-    runRequirement: () => ({
-      ok: false,
-      code: 'requirement-not-runnable',
-      message: 'Requirement "alpha" cannot be run: it has no ready Task.',
-    }),
-  }, async ({ container, parsedRequests }) => {
-    await click(buttonOf(container, 'alpha'))
-    const alert = container.querySelector<HTMLElement>('[data-run-requirement-error]')
-    assert.ok(alert, 'the failure prompt is rendered')
-    assert.equal(alert.getAttribute('role'), 'alert')
-    assert.match(alert.textContent ?? '', /该需求当前不可运行/)
-    assert.match(alert.textContent ?? '', /no ready Task/)
-    assert.equal(parsedRequests().filter(request => request.payload.action === 'run-requirement').length, 1)
-    assert.equal(buttonOf(container, 'alpha').disabled, false, 'the failed handoff can be retried')
-    assert.equal(container.textContent?.includes('已交给总控'), false)
-  })
-})
-
-test('without any requirement the panel renders an empty line and the reason, but no dead run button', async () => {
-  await withPanel({ requirements: [] }, async ({ container }) => {
-    assert.ok(container.querySelector('[data-run-requirement]'))
-    assert.ok(container.querySelector('[data-run-requirement-empty]'))
-    assert.equal(container.querySelector('[data-run-requirement-button]'), null, 'no dead run button is rendered')
-    assert.equal(container.querySelector('[data-run-requirement] button'), null)
-    const reason = container.querySelector<HTMLElement>('[data-run-requirement-disabled-reason]')
-    assert.ok(reason)
-    assert.match(reason.textContent ?? '', /No requirement is selectable/)
-    assert.equal(rows(container).length, 0)
-  })
-})
-
-test('when no requirement is runnable the panel shows the reason and renders no run button', async () => {
-  await withPanel({
     requirements: [
-      {
-        feature: 'stalled-one',
-        ready: false,
-        stage: 'stalled',
-        counts: { total: 2, done: 0, blocked: 1, ready: 0 },
-      },
-      {
-        feature: 'empty-one',
-        ready: false,
-        hasSpec: false,
-        stage: 'empty',
-        counts: { total: 0, done: 0, blocked: 0, ready: 0 },
-      },
+      { feature: 'done-one', ready: false, stage: 'done' },
+      { feature: 'ready-one', ready: true, stage: 'ready' },
     ],
-  }, async ({ container }) => {
-    assert.equal(rows(container).length, 2)
-    assert.equal(container.querySelector('[data-run-requirement-button]'), null, 'no non-runnable row has a button')
-    assert.equal(rowOf(container, 'stalled-one').querySelector('button'), null)
-    const reason = container.querySelector<HTMLElement>('[data-run-requirement-disabled-reason]')
-    assert.ok(reason)
-    assert.match(reason.textContent ?? '', /No requirement is runnable now/)
-  })
-})
-
-test('an older Host without featureStates leaves the rows ungrouped and renders no run button', async () => {
-  await withPanel({
-    requirements: TWO_REQUIREMENTS,
-    omitFeatureStates: true,
-  }, async ({ container }) => {
-    assert.deepEqual(
-      rows(container).map(row => row.getAttribute('data-run-requirement-feature')),
-      ['alpha', 'beta'],
-    )
-    assert.equal(container.querySelector('[data-run-requirement] details'), null, 'no projection means no grouping')
-    assert.equal(container.querySelector('[data-run-requirement-button]'), null, 'no projection means no proven-ready row')
-    for (const row of rows(container)) {
-      assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
-      assert.match(row.textContent ?? '', /Not runnable/u)
-    }
-  })
-})
-
-test('the requirement section is hidden for a Session that is not the Workspace Domain Lead', async () => {
-  await withPanel({
-    workspace: { ...WORKSPACE, planningSessionId: 'some-other-session' },
-    requirements: TWO_REQUIREMENTS,
-  }, async ({ container, parsedRequests }) => {
+    overviewInit: overviewInitState(),
+  }, async ({ container, rerender }) => {
     assert.equal(container.querySelector('[data-run-requirement]'), null)
-    assert.equal(parsedRequests().some(request => request.payload.action === 'run-requirement'), false)
+    assert.match(
+      container.querySelector('[data-feature-archive-section]')?.textContent ?? '',
+      /需求归档/u,
+    )
+    assert.equal(container.querySelector('[data-feature-archive-button="done-one"]')?.textContent?.trim(), '归档')
+    assert.equal(container.querySelector('[data-feature-archive-button="ready-one"]'), null)
+
+    await rerender(en)
+    assert.match(
+      container.querySelector('[data-feature-archive-section]')?.textContent ?? '',
+      /Requirement archive/u,
+    )
+    assert.equal(container.querySelector('[data-feature-archive-button="done-one"]')?.textContent?.trim(), 'Archive')
   })
 })
 
-test('a requirement list failure is shown instead of a silent empty list', async () => {
-  await withPanel({
-    requirementsError: { code: 'not-main-session', message: 'Only the Domain Lead may list its requirements.' },
-  }, async ({ container }) => {
-    const alert = container.querySelector<HTMLElement>('[data-run-requirement-list-error]')
-    assert.ok(alert)
-    assert.match(alert.textContent ?? '', /Only the Domain Lead may list its requirements/)
-  })
+test('the remove copy is gone from the zh/en dictionary call sites, but the archive copy remains', async () => {
+  const mod = loadClient()
+  // The old run-requirement dictionary entries can remain for older Host
+  // compatibility text, but the panel no longer renders them.
+  assert.equal(mod.messages.zh['featureArchive.action'], '归档')
+  assert.equal(mod.messages.en['featureArchive.action'], 'Archive')
+  assert.equal(mod.messages.zh['featureArchive.restore'], '恢复')
+  assert.equal(mod.messages.en['featureArchive.restore'], 'Restore')
+  assert.match(mod.messages.zh['featureArchive.archived'] ?? '', /已归档 \(\{count\}\)/u)
+  assert.match(mod.messages.en['featureArchive.archived'] ?? '', /Archived \(\{count\}\)/u)
 })
