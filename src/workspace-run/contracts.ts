@@ -166,6 +166,13 @@ export type WorkspaceRunErrorCode =
   | 'run-in-progress'
   | 'workspace-busy'
   | 'plan-required'
+  /**
+   * A delegate plan was built from a readiness snapshot that no longer
+   * matches the current frontier: a pending Task has no Task Packet input.
+   * Refused before any grant or batch item is touched so the controller
+   * can re-read the frontier and submit a complete plan.
+   */
+  | 'plan-stale'
   | 'invalid-plan'
   | 'contract-tag-missing'
   | 'subagent-depth-insufficient'
