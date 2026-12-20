@@ -64,6 +64,25 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /workspace-dispatch/)
 })
 
+test('ticket-creation skills finalise a new draft with set_execution pending before naming /workspace-dispatch', () => {
+  for (const [name, body] of [
+    ['workspace-to-tickets', toTickets],
+    ['workspace-report-bug', reportBug],
+  ] as const) {
+    assert.match(body, /draft/, `${name} explains that a new ticket is a draft`)
+    assert.match(body, /"action": "set_execution"/, `${name} names the set_execution action`)
+    assert.match(body, /"state": "pending"/, `${name} names the pending target state`)
+    assert.match(body, /Do not present `\/workspace-dispatch` as the next step/i,
+      `${name} does not present /workspace-dispatch as the next step for a draft`)
+    assert.ok(
+      body.indexOf('set_execution') < body.indexOf('/workspace-dispatch'),
+      `${name} finalises the draft before it reports /workspace-dispatch as the next step`,
+    )
+  }
+  assert.match(toTickets, /Immediately after the confirmed writes/)
+  assert.match(reportBug, /after `import_issue_apply` returns it/)
+})
+
 test('ticket and spec guidance put the full pnpm check on the Host gate, not the Worker', () => {
   assert.match(toTickets, /never\s+require a full-suite command such as `pnpm check`/i)
   assert.match(toTickets, /old\s+template/i)

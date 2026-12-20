@@ -442,6 +442,15 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.ok(value.closeout.unresolved.some(item => item.includes(findings[1])))
   assert.ok(value.closeout.nextActions.some(action => /new Task|finding|review/i.test(action)))
   assert.ok(value.closeout.nextActions.some(action => /PR|merge/i.test(action)))
+  const finaliseAction = value.closeout.nextActions.find(action => action.includes('set_execution'))
+  assert.ok(finaliseAction, 'the finding-task nextActions tell the Domain Lead to finalise the draft Tasks')
+  assert.match(finaliseAction, /draft Tasks \(demo\/02, demo\/03\)/)
+  assert.match(finaliseAction, /state pending/)
+  assert.match(finaliseAction, /\/workspace-dispatch/)
+  assert.ok(
+    value.closeout.nextActions.some(action => /New Tasks exist since the last overall review/.test(action)),
+    'the closeout nextActions also point at the next overall review cycle',
+  )
   assert.match(value.closeout.message, /Final PR\/merge remains the human/i)
   assert.match(value.closeout.message, /no PR was created/i)
 
@@ -495,6 +504,25 @@ test('review findings create new Tasks and a human-readable closeout without tou
     'recording a review does not merge the trunk branch')
   assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '',
     'the Workspace remains clean after the review and finding Tasks')
+
+  for (const taskId of ['demo/02', 'demo/03']) {
+    const finalised = await callTool(ctx, agent, TASK_TOOL, {
+      action: 'set_execution',
+      feature: 'demo',
+      task: taskId,
+      state: 'pending',
+    })
+    assert.equal(finalised.isError, false, finalised.text)
+    assert.equal(finalised.result.value.task.execution, 'pending')
+    assert.equal(finalised.result.value.task.ready, true,
+      `${taskId} is ready only after the Domain Lead calls set_execution pending`)
+  }
+  const readyAfterFinalise = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
+  assert.equal(readyAfterFinalise.isError, false, readyAfterFinalise.text)
+  for (const taskId of ['demo/02', 'demo/03']) {
+    assert.ok(readyAfterFinalise.result.value.ready.includes(taskId),
+      `${taskId} enters the dispatchable frontier after finalisation`)
+  }
 })
 
 test('a new Task reopens the review and the next completed Task set gets its own cycle appended', async () => {

@@ -169,6 +169,12 @@ test('reports a bug into a draft local ticket and lists near matches without blo
   assert.equal(created.result.value.task.eligibility, 'not-pending')
   assert.ok(created.result.value.matches.some(match => match.id === 'demo/02'))
   assert.match(created.result.value.file, /^\.scratch\/demo\/issues\/05-.+\.md$/)
+  assert.match(created.result.value.message, /Execution: draft/,
+    'the report_bug success message says the new ticket is a draft')
+  assert.match(created.result.value.message, /superagent_task action set_execution/)
+  assert.ok(created.result.value.message.includes(`task ${created.result.value.task.id} and state pending`),
+    'the report_bug success message tells the Domain Lead which set_execution pending call finalises the ticket')
+  assert.match(created.result.value.message, /do not present \/workspace-dispatch as the next step until it is pending/)
 
   const ticketPath = join(workspace, created.result.value.file)
   const ticket = await readFile(ticketPath, 'utf8')

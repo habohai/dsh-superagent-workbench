@@ -168,6 +168,57 @@ test('old tickets without Execution read as draft; set_execution pending finalis
 })
 
 
+test('a workspace-to-tickets ticket is draft until set_execution pending makes it ready', async () => {
+  const { workspace, agent } = await createBoundWorkspace('to-tickets-workflow')
+  const ticket = `# 01: Ship the storefront
+
+**What to build:** Deliver a working storefront slice.
+
+**Docs domain:** tasks
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+- [ ] A checkable acceptance item
+`
+  const ticketPath = await writeTicket(workspace, 'demo', '01-ship-the-storefront.md', ticket)
+  const before = await readFile(ticketPath, 'utf8')
+  assert.equal(before.includes('**Execution:**'), false,
+    'the workspace-to-tickets format writes no Execution field, so the new ticket is a draft')
+
+  const created = await callTask(agent, { action: 'list', feature: 'demo' })
+  assert.equal(created.isError, false, created.text)
+  const task = created.result.value.tasks.find(candidate => candidate.id === 'demo/01')
+  assert.ok(task, 'the newly written ticket exists')
+  assert.equal(task.execution, 'draft')
+  assert.equal(task.ready, false)
+  assert.equal(task.eligibility, 'not-pending')
+  assert.equal(task.triageStatus, 'ready-for-agent')
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'listing the draft does not rewrite the ticket')
+
+  const readinessBefore = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessBefore.isError, false, readinessBefore.text)
+  assert.deepEqual(readinessBefore.result.value.ready, [],
+    'a draft-only feature has no ready Task for /workspace-dispatch')
+
+  const finalised = await callTask(agent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  assert.equal(finalised.result.value.task.execution, 'pending')
+  assert.equal(finalised.result.value.task.ready, true)
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* pending$/m)
+
+  const readinessAfter = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessAfter.isError, false, readinessAfter.text)
+  assert.deepEqual(readinessAfter.result.value.ready, ['demo/01'],
+    'set_execution pending finalises the created ticket into the ready frontier')
+})
+
 test('enforces legal execution transitions, separates review from done, and keeps the Worker field invariant', async () => {
   const { workspace, agent } = await createBoundWorkspace('transitions')
   const ticket = '# 01: Build widget\n\n**What to build:** Build it.\n\n**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n\n- [ ] Build\n'
