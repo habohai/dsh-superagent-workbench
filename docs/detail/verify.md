@@ -32,3 +32,20 @@
 - 重跑通过时，除了写 `verification:<task>` 条目，还会在它之后追加一条 `done` + `reference: integration:<task>` 的执行条目，summary 写明 merge 在更早时候已完成、这一条记录验证重跑通过。整体评审的 `isIntegrated()` 仍只认这种 `integration:<task>` done 条目，判定语义不变；一次就集成+验证通过的路径仍只写一条 `integration:` 条目，closeout 验证重跑这类票面已有该证据的情况不会重复追加。早于此规则、已经由验证重跑放行为 `done` 但缺少该条目的历史票不会自动补齐，需人工在票内 `## Executions` 追加一条同格式的 `done` + `reference: integration:<task>` 记录（其余历史条目保持原样）。
 - 成功集成并验证后任务转 `done`，清理干净的任务工作树/分支；有未提交内容或清理失败则保留现场。
 - `blocked` / `needs-decision` / `failed` 不做自动清理；不做每题独立 code review；集成流程本身不 git push、不创建 PR、不合并主干（push / PR / 合并到自己的 feat 分支走单独的 `superagent_git` 能力，主干推进一律被拒，见 [仓库与主干](repos.md)）。
+
+### 待决评估：`waiting-integration` 时是否让编排者保持 turn（environment-panel/12）
+
+> 评估记录，**不是已生效的行为**；结论待领域主责与用户确认后写回。
+
+- **现状（A，保持挂起）**：没有在飞 Worker、只剩集成队列请求时，`superagent_run start` 返回 `status: "waiting-integration"`，编排者的 turn 随之结束，DSH 结算并释放它的 active child 名额。队列请求到终态后 Host 发唤醒消息，编排者用同一 grant 再调 `start`。DSH 自带「子智能体」栏的完成态由 Session turn 是否结束推导（`dsh-client-ui-subagent` 的 `subagentActivities`：live session `running` 才是 running，否则 `lastTurnCompleted` 判 done）：挂起时它必然显示「完成」。这个「完成」只说明 turn 结束、不说明 run 完成；run 的真实状态看本插件的「运行」活动分栏（`waiting-integration` → `waiting`，并显示在等的队列请求）及本文语义。DSH 的 activation label 创建时固定、完成态文案由 DSH 推导，插件改不了（见 DETAIL 的已知限制）。
+- **用户提议（B，不等 turn 结束）**：让 `superagent_run start` 在 `waiting-integration` 处留在本次调用里等队列请求终态，再在同一次调用里继续循环。`integration-queue.ts` 的 `suspendOrWait` 对 legacy 直连路径已经这样等，B 相当于把编排者路径也改成它。这样 turn 不结束，DSH 子智能体栏显示 running，也省掉一次唤醒消息与冷恢复。
+- **B 的代价——active child 名额**：`maxActiveSubagents`（默认 8）是整棵 subagent 树共享的 `ActivationPool`，turn 未结束（没 idle 结算）的编排者一直占 1 个名额，挂起才是 0。`waiting-integration` 不是罕见状态：每次建 task worktree、每次 integrate/verify 都会进入它，所以 B 下每个 run 几乎整个生命周期都占着编排者名额。2026-12-19 同时 5 个 run 已经撞到 8 的 `subagent limit reached`；B 下 5 个等待中的编排者就占 5，只剩 3 给所有 run 的 Worker（`worker.maxConcurrent` 默认 3、`worker.globalMaxConcurrent` 默认 6 都兑现不了）；等待的 run 数到 8 就没有 Worker 名额。而且 `resolveRunCapacity` 只在每次 `start` 入口按 `min(config, limit, limit - running)` 采样一次：A 每次唤醒都会重采，B 的一次长调用会一直沿用开场时的上限；入口 `maxConcurrent === 0` 时循环直接以 `capacity-exhausted` 停住（`run-lifecycle.ts`）。名额满时新建 / 冷恢复直接 `ACTIVATION_LIMIT_REACHED`，不会排队。
+- **B 的代价——超时**：`superagent_run` 没有声明 `timeoutMs`，`dsh-tool-call-timeout-policy` 不给未声明限额的工具设超时；DSH 也没有 agent-loop / turn 的总超时（LLM 超时按请求计，工具执行期间不在请求上）。阻塞时长因此没有系统上限，只能等串行队列走完（验证本身有硬超时）。要设上限就变成候选 C。
+- **B 的代价——取消 / 停止**：阻塞等待用 `exec.signal`；turn 被取消（abort）时 `waitQueueRequest` 抛错会落入 run loop 的 catch，记为 `run-failed` → finalize `stopped` 并撤销 grant——B 必须把「abort 后回到可恢复的挂起态」单独处理。另外 `activeRuns` 在挂起时已删除，现在挂起态下 `superagent_run stop` 报「没有活跃 run」；B 下 run 仍 active、stop 能生效，但 soft / hard stop 不会唤醒阻塞中的等待，需要把 stop 信号并进等待。
+- **B 的代价——唤醒与幂等**：`wakeSuspendedRun` 在队列终态且 record 仍为 `waiting-integration` 时 `sendMessage`。对 running 的编排者这是 `steer`：消息进 `inbox.nextStep`，在这次 tool call 返回后的下一步才注入——正好是一条已经过时的「仍在挂起，请再调 start」指示，甚至可能在 run 已终态、grant 已撤销后诱导一次多余的 start。若改把持久状态写成 `running`：活动分栏的 waiting 展示（`run-activity.ts` 只认 `waiting-integration`）会消失，且 `runStart` 的恢复判定只认 `waiting-integration` / `waiting-review`，Host 重启后无法用同一 grant 恢复。B 需要在内存里标记「本进程内有阻塞等待者」以抑制过期唤醒，同时保留 Host 重启 / 等待被打断后的唤醒路径，不能破坏「一次挂起只发一次唤醒」（`progress.wokenRequestIds`）。
+- **B 的代价——Host 重启**：阻塞等待只存在于进程内，重启即消失；record 仍是 `waiting-integration`。`queue.start()` 只把 `running` 排回 `queued` 并继续消化，对重启前已终态但 wake 没送出（或按 B 被抑制）的请求不会补发通知（`onTerminal` 是进程内的）。今天的 A 也有「终态之后、wake 送达之前重启」的窗口；B 把窗口扩大为「没发过 wake 就丢失」。选 B 还要补启动恢复（例如挂载时扫 `waiting-integration` 的 run，对照 `progress.pending`，没有未决请求就补发唤醒）。
+- **B 的代价——文档与测试**：`async-integration-wakeup`、run-activity、feature-state 的 waiting 语义和这些文档都建立在「挂起会返回」上；B 要新增不挂起等待路径及超时 / 取消 / 重启 / 唤醒抑制的测试。
+- **折中（C，有限等待 N 秒再挂起）**：覆盖队列很快完成的情形（用户观感多半来自这里），但每个等待仍最多占 N 秒名额，并且同样需要「等待被打断 / 超时后回到挂起」的新状态机与 N 的实测依据。
+- **其它（D，label / 文案）**：subagent label 创建时固定、完成态文案改不了；静态 label 提示不是状态，不解决根因。
+- **评估建议（待用户确认）**：保持 **A**。run 的真实状态以活动分栏为准，DSH 子智能体栏的「完成」只是 turn 结束（DETAIL 的已知限制已写明）。B 会长期占用 DSH active child 名额、压低并行度，并要新增取消 / 停止 / 重启恢复 / 唤醒抑制语义，收益只是一个 DSH 自带分栏的显示，不建议无限阻塞。若必须消除观感，先考虑 C（实测等待分布后定 N，例如 10–30 秒）或在名额宽裕时启用。
+- **待用户回答**：接受 A（保持挂起，按活动分栏与文档看 run 状态），还是选 C（有限等待 N 秒；需给出 N 与名额预算），或明确接受 B 的容量与恢复代价？
