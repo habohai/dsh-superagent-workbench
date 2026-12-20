@@ -470,7 +470,7 @@ test('each authority feature row renders the projected stage, flags and counts v
   })
 })
 
-test('done and unreviewed rows collapse into a closed Completed group with disabled checkboxes', async () => {
+test('done and unreviewed rows collapse into a closed Completed group without any checkbox', async () => {
   const harness = allStagesHarness()
   await withPanel(harness, {}, async ({ container, requests }) => {
     const section = await showSelectedOptions(container)
@@ -481,6 +481,10 @@ test('done and unreviewed rows collapse into a closed Completed group with disab
     const summary = details.querySelector('summary')
     assert.ok(summary, 'the group has a native expandable summary')
     assert.match(summary.textContent ?? '', /Completed \(2\)/u)
+    assert.match(
+      details.querySelector<HTMLElement>('[data-authority-feature-completed-note]')?.textContent ?? '',
+      /no checkbox/u,
+    )
 
     const done = featureRow(container, 'done-one')
     const unreviewed = featureRow(container, 'unreviewed-one')
@@ -488,19 +492,27 @@ test('done and unreviewed rows collapse into a closed Completed group with disab
     assert.ok(details.contains(unreviewed), 'the unreviewed row lives inside the completed group')
 
     for (const [feature, row] of [['done-one', done], ['unreviewed-one', unreviewed]] as const) {
-      const checkbox = row.querySelector<HTMLInputElement>(`[data-authority-feature="${feature}"]`)
-      assert.ok(checkbox, `${feature} renders a checkbox`)
-      assert.equal(checkbox.checked, false, `${feature} starts unchecked`)
-      assert.equal(checkbox.disabled, true, `${feature} is disabled and cannot be checked`)
-      await click(checkbox)
-      assert.equal(checkbox.checked, false, `${feature} stays unchecked after a click`)
+      // The old disabled empty checkbox looked like an unticked box. A
+      // completed row is no longer a control at all.
+      assert.equal(row.querySelector('input'), null, `${feature} renders no input, so no checkbox`)
+      const mark = row.querySelector<HTMLElement>('[data-authority-feature-completed-mark]')
+      assert.ok(mark, `${feature} shows the fixed completed mark`)
+      assert.equal(mark.textContent, '✓ Completed')
+      assert.equal(mark.tagName, 'SPAN', 'the completed mark is not a checkbox')
+      assert.equal(
+        row.querySelector('[data-authority-feature-in-scope]'),
+        null,
+        `${feature} is not in the scope, so there is no kept-in-scope badge`,
+      )
+      await click(row)
+      assert.equal(row.querySelector('input'), null, `${feature} stays non-selectable after a click`)
     }
 
     // Every other stage stays outside the collapsed group and is selectable.
     for (const feature of SELECTABLE_STAGES) {
       const row = featureRow(container, feature)
       assert.equal(details.contains(row), false, `${feature} is not collapsed into the completed group`)
-      const checkbox = row.querySelector<HTMLInputElement>(`[data-authority-feature="${feature}"]`)
+      const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]')
       assert.ok(checkbox, `${feature} renders a checkbox`)
       assert.equal(checkbox.disabled, false, `${feature} stays selectable`)
       assert.equal(checkbox.checked, false)
@@ -519,7 +531,8 @@ test('done and unreviewed rows collapse into a closed Completed group with disab
     assert.deepEqual(flagElements(unreviewed).map(element => element.getAttribute('data-authority-feature-flag')), ['repair-request'])
     assert.equal(countsText(unreviewed), '3/3 tickets done · 0 blocked · 0 ready')
 
-    // The disabled pairs never enter the granted scope.
+    // The completed pairs never enter the granted scope; no click on them can
+    // add them because there is no checkbox to tick.
     const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
     assert.ok(grantButton)
     await click(grantButton)
@@ -582,5 +595,15 @@ test('the three projected flags and counts follow the Client zh dictionary', asy
 
     const completed = container.querySelector<HTMLElement>('[data-authority-feature-completed] summary')
     assert.match(completed?.textContent ?? '', /已完成 \(1\)/u)
+    assert.equal(
+      beta.querySelector<HTMLElement>('[data-authority-feature-completed-mark]')?.textContent,
+      '✓ 已完成',
+    )
+    assert.match(
+      container.querySelector<HTMLElement>('[data-authority-feature-completed-note]')?.textContent ?? '',
+      /没有勾选框/u,
+    )
+    assert.equal(mod.messages.zh['authority.inScope'], '已在所选范围中（保留）')
+    assert.equal(mod.messages.en['authority.inScope'], 'Already in the selected scope (kept)')
   })
 })
