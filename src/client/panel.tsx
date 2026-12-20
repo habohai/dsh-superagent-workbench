@@ -41,7 +41,7 @@ import type {
 import { fallbackTranslator } from './messages.js'
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
-import type { WorkspacePanelAuthoritySummary, WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -103,6 +103,25 @@ const featureStateBadge = {
 }
 
 type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
+
+/**
+ * The five durable Session roles plus the pre-role `legacy` panel used only
+ * when an older Host's overview carries no `role` field at all. `legacy`
+ * keeps the old full panel (minus authority, as before) and never reads
+ * authority.
+ */
+type PanelViewRole = WorkspacePanelSessionRole | 'legacy'
+
+/** Root scroll style shared by the role-specific panel returns. */
+const panelRootStyle = {
+  height: '100%',
+  overflowY: 'auto',
+  boxSizing: 'border-box',
+  padding: 16,
+  color: labelPrimary,
+  fontSize: 13,
+  lineHeight: 1.6,
+} as const
 
 /** Internal key separating a Workspace root from its feature name. */
 const AUTHORITY_PAIR_SEPARATOR = '\u0000'
@@ -252,6 +271,120 @@ function errorOf(error: unknown): PanelError {
 }
 
 /**
+ * The read-only workbench status of an orchestrator (its own run) or a Worker
+ * (its own ticket). It renders only returned facts: no input, no button and
+ * no command path. `view` is undefined when the Host could not build the
+ * status; the view degrades to one readable line instead of a blank panel.
+ */
+function RoleViewSection({
+  view,
+  t,
+}: {
+  view: WorkspacePanelRoleView | undefined
+  t: Translator
+}): ReactNode {
+  const sectionStyle = {
+    marginBottom: 14,
+    padding: 10,
+    background: 'var(--dsw-alias-bg-layer-2)',
+    border: '1px solid var(--dsw-alias-border-l2)',
+    borderRadius: 4,
+  } as const
+  if (view === undefined) {
+    return (
+      <div data-role-view-missing style={{ color: labelSecondary, fontSize: 12 }}>
+        {t('panel.roleView.unavailable')}
+      </div>
+    )
+  }
+  if (view.kind === 'orchestrator') {
+    return (
+      <section
+        data-role-view="orchestrator"
+        data-role-view-feature={view.feature}
+        data-role-view-run-status={view.runStatus}
+        data-role-readonly
+        style={sectionStyle}
+      >
+        <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+          {t('panel.roleView.readonly')}
+        </div>
+        <div data-role-view-feature-line style={{ fontSize: 12 }}>
+          <span style={{ color: labelSecondary }}>{t('panel.roleView.feature')}</span>
+          {': '}
+          <span style={{ fontWeight: 600 }}>{view.feature}</span>
+        </div>
+        <div data-role-view-run-status-line style={{ fontSize: 12 }}>
+          <span style={{ color: labelSecondary }}>{t('panel.roleView.runStatus')}</span>
+          {': '}
+          <span>{view.runStatus}</span>
+        </div>
+        {view.stopReason === undefined
+          ? null
+          : (
+            <div data-role-view-stop-reason style={{ color: labelSecondary, fontSize: 11.5 }}>
+              {view.stopReason}
+            </div>
+          )}
+        <div data-role-view-progress style={{ fontSize: 12, marginTop: 4 }}>
+          {t('panel.roleView.progress', { done: view.progress.done, total: view.progress.total })}
+        </div>
+        <div style={{ color: labelSecondary, fontSize: 12, marginTop: 8, marginBottom: 4 }}>
+          {t('panel.roleView.tickets')}
+        </div>
+        {view.tickets.length === 0
+          ? (
+            <div data-role-view-no-tickets style={{ color: labelSecondary, fontSize: 12 }}>
+              {t('panel.roleView.noTickets')}
+            </div>
+          )
+          : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {view.tickets.map(ticket => (
+                <div
+                  key={ticket.id}
+                  data-role-view-ticket={ticket.id}
+                  data-role-view-ticket-execution={ticket.execution}
+                  style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap', fontSize: 12 }}
+                >
+                  <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{ticket.id}</span>
+                  <span style={{ fontWeight: 500 }}>{ticket.title}</span>
+                  <span style={featureStateBadge}>{ticket.execution}</span>
+                </div>
+              ))}
+            </div>
+          )}
+      </section>
+    )
+  }
+  const ticket = view.ticket
+  return (
+    <section
+      data-role-view="worker"
+      data-role-view-ticket={ticket.id}
+      data-role-view-ticket-execution={ticket.execution}
+      data-role-readonly
+      style={sectionStyle}
+    >
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+        {t('panel.roleView.readonly')}
+      </div>
+      <div data-role-view-ticket-line style={{ fontSize: 12 }}>
+        <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontWeight: 600 }}>
+          {ticket.id}
+        </span>
+        <span style={{ fontWeight: 500 }}>{ticket.title}</span>
+      </div>
+      <div data-role-view-ticket-status={ticket.execution} style={{ fontSize: 12, marginTop: 4 }}>
+        <span style={{ color: labelSecondary }}>{t('panel.roleView.ticketStatus')}</span>
+        {': '}
+        <span style={featureStateBadge}>{ticket.execution}</span>
+      </div>
+    </section>
+  )
+}
+
+/**
  * Render the Workspace entry and initialization panel.
  * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
@@ -299,7 +432,10 @@ export function WorkspacePanel({
   // The role comes from the overview read the Host scopes to this Session.
   // It is keyed by sessionId so a previous Session's role never leaks into
   // the next Session while the new overview read is still in flight.
-  const [sessionRole, setSessionRole] = useState<{ sessionId: string; role: WorkspacePanelSessionRole } | undefined>()
+  const [sessionRole, setSessionRole] = useState<{ sessionId: string; role: PanelViewRole } | undefined>()
+  // The read-only run / ticket view of an orchestrator or Worker Session,
+  // keyed by sessionId for the same reason as the role.
+  const [roleView, setRoleView] = useState<{ sessionId: string; view?: WorkspacePanelRoleView } | undefined>()
   // The Domain Lead's own Workspace option (role-scoped read only).
   const [requirementOption, setRequirementOption] = useState<PortfolioAuthorityWorkspaceOption | undefined>()
   // The Domain Lead's read-only summary of the active run authority, already
@@ -318,6 +454,7 @@ export function WorkspacePanel({
     // Never show (or reuse) a previous Session's authority facts while the
     // new Session's overview and role-scoped read are still in flight.
     setSessionRole(undefined)
+    setRoleView(undefined)
     setAuthorityStatus(undefined)
     setAuthorityOptions([])
     setRequirementOption(undefined)
@@ -352,11 +489,20 @@ export function WorkspacePanel({
     }
     try {
       const value = await overview.load(sessionId, force)
+      // An older Host's overview has no `role`: keep the pre-role full panel
+      // (still with no authority read). Every current Host reports one of the
+      // five durable Session roles.
+      const role: PanelViewRole = value.role ?? 'legacy'
       setWorkspaces(value.workspaces)
-      setSessionRole({ sessionId, role: value.role ?? 'other' })
+      setSessionRole({ sessionId, role })
+      setRoleView({ sessionId, ...(value.view === undefined ? {} : { view: value.view }) })
       setError(undefined)
       const active = value.workspaces.find(workspace => workspace.planningSessionId === sessionId)
-      if (active === undefined) {
+      // The controller's "Needs you" is cross-Workspace; a Domain Lead's is
+      // its own bound Workspace only. Every other role reads no need-you.
+      const wantsNeedYou = role === 'controller'
+        || ((role === 'domain-lead' || role === 'legacy') && active !== undefined)
+      if (!wantsNeedYou) {
         setNeedYou(undefined)
         setNeedYouError(undefined)
       } else {
@@ -367,6 +513,12 @@ export function WorkspacePanel({
           setNeedYou(undefined)
           setNeedYouError(errorOf(caught))
         }
+      }
+      // Only the Domain Lead (and the pre-role legacy panel) has an
+      // initialization section, so only it reads init status.
+      if (role !== 'domain-lead' && role !== 'legacy') {
+        setInitState(undefined)
+        return
       }
       const target = initTarget !== undefined && value.workspaces.some(workspace => workspace.root === initTarget)
         ? initTarget
@@ -420,9 +572,10 @@ export function WorkspacePanel({
     ? sessionRole.role
     : undefined
 
-  const loadAuthority = useCallback(async (role: WorkspacePanelSessionRole) => {
-    // Other Sessions neither display nor read authority: not a single request.
-    if (role === 'other' || sessionId === undefined || sessionId === '') {
+  const loadAuthority = useCallback(async (role: PanelViewRole) => {
+    // Only the controller and a Domain Lead display or read authority. The
+    // orchestrator, Worker, other and legacy panels make not a single request.
+    if ((role !== 'controller' && role !== 'domain-lead') || sessionId === undefined || sessionId === '') {
       setAuthorityStatus(undefined)
       setAuthorityOptions([])
       setRequirementOption(undefined)
@@ -761,7 +914,32 @@ export function WorkspacePanel({
       : source
   )
 
-  const boundWorkspace = workspaces.find(workspace => workspace.planningSessionId === sessionId)
+  // The role-scoped Workspace cards: the controller sees every Workspace, a
+  // Domain Lead only its own, and the orchestrator / Worker / other views see
+  // none (the Host already scopes its overview the same way; the Client
+  // filters again so an older Host response can never leak another Workspace).
+  const visibleWorkspaces = activeRole === 'controller' || activeRole === 'legacy'
+    ? workspaces
+    : activeRole === 'domain-lead'
+      ? workspaces.filter(workspace => workspace.planningSessionId === sessionId)
+      : []
+  const boundWorkspace = activeRole === 'domain-lead' || activeRole === 'legacy'
+    ? visibleWorkspaces.find(workspace => workspace.planningSessionId === sessionId)
+    : undefined
+  const activeView = roleView !== undefined && roleView.sessionId === sessionId ? roleView.view : undefined
+  const roleTitle = activeRole === 'controller'
+    ? t('panel.title.controller')
+    : activeRole === 'domain-lead'
+      ? t('panel.title.domainLead', { workspace: boundWorkspace?.title ?? '' })
+      : activeRole === 'orchestrator'
+        ? t('panel.title.orchestrator', {
+          feature: activeView?.kind === 'orchestrator' ? activeView.feature : '',
+        })
+        : activeRole === 'worker'
+          ? t('panel.title.worker', {
+            ticket: activeView?.kind === 'worker' ? activeView.ticket.id : '',
+          })
+          : t('panel.title')
   // The requirement list reuses the feature-state projection the panel already
   // loaded through the run-authority scope options, filtered to this Workspace.
   // It adds no extra Host read and no extra command record.
@@ -955,13 +1133,82 @@ export function WorkspacePanel({
     )
   }
 
-  return (
-    <div style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
-      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
-      <div style={{ color: labelSecondary, marginBottom: 12 }}>
-        {t('panel.subtitle')}
+  if (activeRole === 'orchestrator' || activeRole === 'worker') {
+    return (
+      <div style={panelRootStyle}>
+        <div data-panel-title data-panel-role={activeRole} style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+          {roleTitle}
+        </div>
+        <RoleViewSection view={activeView} t={t} />
       </div>
+    )
+  }
 
+  if (activeRole === 'other') {
+    return (
+      <div style={panelRootStyle}>
+        <div data-panel-title data-panel-role="other" style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+          {roleTitle}
+        </div>
+        <section
+          data-other-view
+          style={{ padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+        >
+          <div data-other-hint style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+            {t('panel.otherHint')}
+          </div>
+          {openSession === undefined
+            ? <span data-controller-navigation-unavailable>{t('controller.navigationUnavailable')}</span>
+            : (
+              <button
+                type="button"
+                aria-label={t('controller.aria.open')}
+                disabled={controllerBusy || sessionId === undefined || sessionId === ''}
+                onClick={() => { void openController() }}
+                style={secondaryButton}
+              >
+                {controllerBusy ? t('controller.opening') : t('controller.open')}
+              </button>
+            )}
+        </section>
+      </div>
+    )
+  }
+
+  if (activeRole === undefined) {
+    return (
+      <div style={panelRootStyle}>
+        <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
+        {error === undefined
+          ? (
+            <div style={{ color: labelSecondary }}>
+              {sessionId === undefined || sessionId === '' ? t('session.openToManage') : t('workspace.loading')}
+            </div>
+          )
+          : (
+            <div role="alert" style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
+              {'key' in error ? t(error.key, error.params) : error.text}
+            </div>
+          )}
+      </div>
+    )
+  }
+
+  return (
+    <div style={panelRootStyle}>
+      <div data-panel-title data-panel-role={activeRole} style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+        {roleTitle}
+      </div>
+      {activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
+          <div style={{ color: labelSecondary, marginBottom: 12 }}>
+            {t('panel.subtitle')}
+          </div>
+        )
+        : null}
+
+      {activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
       <section
         data-controller-entry
         style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
@@ -982,6 +1229,8 @@ export function WorkspacePanel({
             </button>
           )}
       </section>
+        )
+        : null}
 
       {activeRole !== 'controller' || authorityRun === undefined || sessionId === undefined || sessionId === ''
         ? null
@@ -1376,6 +1625,9 @@ export function WorkspacePanel({
           </section>
         )}
 
+      {activeRole === 'controller' || activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
+          <>
       {needYouError !== undefined
         ? (
           <div role="alert" data-need-you-error style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
@@ -1407,9 +1659,13 @@ export function WorkspacePanel({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {needYou.tasks.map((task) => {
                     const kind = needYouKind(task)
+                    const rowWorkspace = task.workspace ?? needYou.workspace
                     const planningSessionId = workspaces.find(
-                      workspace => workspace.root === needYou.workspace,
+                      workspace => workspace.root === rowWorkspace,
                     )?.planningSessionId
+                    const rowWorkspaceTitle = task.workspace === undefined
+                      ? undefined
+                      : workspaces.find(workspace => workspace.root === task.workspace)?.title
                     return (
                       <div
                         key={`${task.feature}/${task.id}`}
@@ -1424,6 +1680,16 @@ export function WorkspacePanel({
                           </span>
                           <span style={{ fontWeight: 500 }}>{task.title}</span>
                         </div>
+                        {task.workspace === undefined
+                          ? null
+                          : (
+                            <div
+                              data-need-you-workspace={task.workspace}
+                              style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                            >
+                              {rowWorkspaceTitle ?? task.workspace}
+                            </div>
+                          )}
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
                           <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
                           <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
@@ -1450,8 +1716,12 @@ export function WorkspacePanel({
                 </div>
               </section>
             )}
+          </>
+        )
+        : null}
 
       {sessionId === undefined || sessionId === '' || stopRun === undefined
+        || (activeRole !== 'controller' && activeRole !== 'domain-lead' && activeRole !== 'legacy')
         ? null
         : (
           <div
@@ -1509,6 +1779,9 @@ export function WorkspacePanel({
           </div>
         )}
 
+      {activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
+          <>
       {sessionId === undefined || sessionId === ''
         ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
         : (
@@ -1555,6 +1828,9 @@ export function WorkspacePanel({
             </div>
           </>
         )}
+          </>
+        )
+        : null}
 
       {error === undefined ? null : (
         <div role="alert" style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
@@ -1563,6 +1839,7 @@ export function WorkspacePanel({
       )}
 
       {initWorkspace === undefined || init === undefined
+        || (activeRole !== 'domain-lead' && activeRole !== 'legacy')
         ? null
         : (
           <div
@@ -1916,10 +2193,10 @@ export function WorkspacePanel({
         )}
 
       <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 6 }}>
-        {loaded ? t('workspace.count', { count: workspaces.length }) : t('workspace.loading')}
+        {loaded ? t('workspace.count', { count: visibleWorkspaces.length }) : t('workspace.loading')}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {workspaces.map((workspace) => {
+        {visibleWorkspaces.map((workspace) => {
           const currentMain = sessionId !== undefined && workspace.planningSessionId === sessionId
           const otherMain = workspace.planningSessionId !== undefined && !currentMain
           const targetInitialized = initWorkspace?.root === workspace.root && initialized
@@ -1940,6 +2217,9 @@ export function WorkspacePanel({
                     ? t('workspace.planningSessionCurrent')
                     : t('workspace.planningSession', { sessionId: workspace.planningSessionId })}
               </div>
+              {activeRole === 'controller'
+                ? null
+                : (
               <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                 {otherMain
                   ? (
@@ -1990,6 +2270,7 @@ export function WorkspacePanel({
                   {targetInitialized ? t('action.reinitialize') : t('action.initialize')}
                 </button>
               </div>
+                )}
             </div>
           )
         })}

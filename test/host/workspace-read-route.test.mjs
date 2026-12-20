@@ -691,3 +691,224 @@ test('the authority read scopes status and options by Session role without writi
   const after = await Promise.all(roleAgents.map(commandCount))
   assert.deepEqual(after, before, 'role-scoped reads write no command lines into any Session')
 })
+
+test('the overview read scopes the five Session-role workbench views without leaking or writing', async () => {
+  const base = await freshDir('role-views')
+  const stateDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(stateDir, { recursive: true })
+
+  const controllerId = 'route-role-controller'
+  const orchestratorId = 'route-role-orchestrator'
+  const workerId = 'route-role-worker'
+  await writeFile(
+    join(stateDir, 'portfolio-controller.json'),
+    JSON.stringify({
+      version: 1,
+      controller: {
+        sessionId: controllerId,
+        name: 'portfolio-controller',
+        createdAt: '2026-12-20T00:00:00.000Z',
+        updatedAt: '2026-12-20T00:00:00.000Z',
+        promptedAt: '2026-12-20T00:00:00.000Z',
+      },
+    }),
+    'utf8',
+  )
+
+  const controller = await newAgent(controllerId, base)
+  const lead = await newAgent('route-role-lead', base)
+  const secondLead = await newAgent('route-role-second-lead', base)
+  const other = await newAgent('route-role-other', base)
+  const orchestrator = await newAgent(orchestratorId, base)
+  const worker = await newAgent(workerId, base)
+
+  const leadRoot = join(base, 'role-lead-workspace')
+  const secondRoot = join(base, 'role-second-workspace')
+  const leadCreated = await callTool(ctx, lead, TOOL, {
+    action: 'create',
+    path: leadRoot,
+    title: 'Role Lead Workspace',
+  })
+  assert.equal(leadCreated.isError, false, leadCreated.text)
+  const secondCreated = await callTool(ctx, secondLead, TOOL, {
+    action: 'create',
+    path: secondRoot,
+    title: 'Role Second Workspace',
+  })
+  assert.equal(secondCreated.isError, false, secondCreated.text)
+  const leadCanonical = await realpath(leadRoot)
+  const secondCanonical = await realpath(secondRoot)
+
+  const alphaIssues = join(leadCanonical, '.scratch', 'alpha', 'issues')
+  await mkdir(alphaIssues, { recursive: true })
+  await writeFile(join(alphaIssues, '01-done.md'), needYouTicket('01', 'Done ticket', 'done', workerId), 'utf8')
+  await writeFile(join(alphaIssues, '02-needs.md'), needYouTicket('02', 'Decision ticket', 'needs-decision', lead.id), 'utf8')
+  const gammaIssues = join(secondCanonical, '.scratch', 'gamma', 'issues')
+  await mkdir(gammaIssues, { recursive: true })
+  await writeFile(join(gammaIssues, '01-blocked.md'), needYouTicket('01', 'Other Workspace blocked', 'blocked'), 'utf8')
+
+  const issuedAt = '2026-12-20T00:00:00.000Z'
+  const expiresAt = '2099-01-01T00:00:00.000Z'
+  const grant = (id, workspace, feature, orchestratorSessionId) => ({
+    id,
+    workspace,
+    feature,
+    authorizedBy: lead.id,
+    orchestrator: orchestratorSessionId,
+    issuedAt,
+    expiresAt,
+    status: 'started',
+    startedAt: issuedAt,
+    startedBy: orchestratorSessionId,
+  })
+  await writeFile(
+    join(stateDir, 'run-grants.json'),
+    JSON.stringify({
+      version: 1,
+      grants: {
+        'grant-alpha': grant('grant-alpha', leadCanonical, 'alpha', orchestratorId),
+        // The controller and the Domain Lead are also named as orchestrators:
+        // their higher-precedence durable records must still win.
+        'grant-controller': grant('grant-controller', leadCanonical, 'beta', controllerId),
+        'grant-domain-lead': grant('grant-domain-lead', leadCanonical, 'beta', lead.id),
+      },
+    }),
+    'utf8',
+  )
+  await writeFile(
+    join(stateDir, 'runs.json'),
+    JSON.stringify({
+      version: 1,
+      sessions: {},
+      leases: {},
+      runs: {
+        [`${leadCanonical}\u0000alpha`]: {
+          workspace: leadCanonical,
+          feature: 'alpha',
+          planningSessionId: lead.id,
+          owner: orchestratorId,
+          grantId: 'grant-alpha',
+          status: 'running',
+          startedAt: issuedAt,
+          updatedAt: issuedAt,
+          maxConcurrent: 1,
+          tasks: {
+            'alpha/01': { taskId: 'alpha/01', attempts: 1, lastWorker: workerId, execution: 'done' },
+            // The Domain Lead is also a lastWorker here: domain-lead still wins.
+            'alpha/02': { taskId: 'alpha/02', attempts: 1, lastWorker: lead.id, execution: 'needs-decision' },
+          },
+        },
+      },
+    }),
+    'utf8',
+  )
+
+  const commandCount = async agent => (await agent.session.readEvents())
+    .filter(event => event.type === 'command/run').length
+  const roleAgents = [controller, lead, secondLead, other, orchestrator, worker]
+  const before = await Promise.all(roleAgents.map(commandCount))
+
+  // Five roles, each decided by its durable record. The controller record
+  // wins over the grant naming the same Session; the Workspace record wins
+  // over the grant / lastWorker naming the Domain Lead.
+  const controllerOverview = await readRoute({ sessionId: controllerId, action: 'overview' })
+  assert.equal(controllerOverview.status, 200, controllerOverview.text)
+  assert.equal(controllerOverview.value.role, 'controller')
+  assert.equal(controllerOverview.value.view, undefined, 'the controller has no run/ticket view')
+  assert.ok(
+    controllerOverview.value.workspaces.some(row => row.root === leadCanonical)
+      && controllerOverview.value.workspaces.some(row => row.root === secondCanonical),
+    'the controller keeps the cross-Workspace card list',
+  )
+
+  const leadOverview = await readRoute({ sessionId: lead.id, action: 'overview' })
+  assert.equal(leadOverview.status, 200, leadOverview.text)
+  assert.equal(leadOverview.value.role, 'domain-lead')
+  assert.equal(leadOverview.value.view, undefined)
+  assert.deepEqual(
+    leadOverview.value.workspaces.map(row => row.root),
+    [leadCanonical],
+    'a Domain Lead gets only its own Workspace row, never the other Workspace',
+  )
+  assert.equal(JSON.stringify(leadOverview.value).includes(secondCanonical), false)
+  assert.equal(JSON.stringify(leadOverview.value).includes('Other Workspace blocked'), false)
+
+  const orchestratorOverview = await readRoute({ sessionId: orchestratorId, action: 'overview' })
+  assert.equal(orchestratorOverview.status, 200, orchestratorOverview.text)
+  assert.equal(orchestratorOverview.value.role, 'orchestrator')
+  assert.deepEqual(orchestratorOverview.value.workspaces, [])
+  assert.equal(orchestratorOverview.value.view.kind, 'orchestrator')
+  assert.equal(orchestratorOverview.value.view.feature, 'alpha')
+  assert.equal(orchestratorOverview.value.view.runStatus, 'running')
+  assert.equal(orchestratorOverview.value.view.progress.total, 2)
+  assert.equal(orchestratorOverview.value.view.progress.done, 1)
+  assert.deepEqual(
+    orchestratorOverview.value.view.tickets.map(ticket => ticket.id),
+    ['alpha/01', 'alpha/02'],
+    'the orchestrator sees the ticket progress of its own run feature only',
+  )
+  assert.equal(JSON.stringify(orchestratorOverview.value).includes('gamma'), false)
+  assert.equal(JSON.stringify(orchestratorOverview.value).includes(secondCanonical), false)
+  assert.equal(orchestratorOverview.value.authority, undefined)
+  assert.equal(orchestratorOverview.value.status, undefined)
+
+  const workerOverview = await readRoute({ sessionId: workerId, action: 'overview' })
+  assert.equal(workerOverview.status, 200, workerOverview.text)
+  assert.equal(workerOverview.value.role, 'worker')
+  assert.deepEqual(workerOverview.value.workspaces, [])
+  assert.equal(workerOverview.value.view.kind, 'worker')
+  assert.equal(workerOverview.value.view.ticket.id, 'alpha/01')
+  assert.equal(workerOverview.value.view.ticket.execution, 'done')
+  assert.equal(JSON.stringify(workerOverview.value).includes('alpha/02'), false, 'a Worker sees only its own ticket')
+  assert.equal(JSON.stringify(workerOverview.value).includes('gamma'), false)
+  assert.equal(workerOverview.value.authority, undefined)
+
+  const otherOverview = await readRoute({ sessionId: other.id, action: 'overview' })
+  assert.equal(otherOverview.status, 200, otherOverview.text)
+  assert.deepEqual(otherOverview.value, {
+    role: 'other',
+    workspaces: [],
+    init: { found: false },
+  }, 'an ordinary Session gets the role marker alone: no Workspace, no run view and no authority')
+
+  // Need-you is role-scoped as well: the controller sees the cross-Workspace
+  // aggregate (each row carries its own Workspace root), a Domain Lead only
+  // its own Workspace, and every other role reads no ticket.
+  const controllerNeedYou = await readRoute({ sessionId: controllerId, action: 'need-you' })
+  assert.equal(controllerNeedYou.status, 200, controllerNeedYou.text)
+  const controllerRows = controllerNeedYou.value.tasks
+  const controllerPairs = controllerRows.map(row => `${row.workspace}|${row.id}`)
+  assert.ok(
+    controllerPairs.includes(`${leadCanonical}|alpha/02`),
+    'the controller need-you aggregate includes the first Workspace row with its Workspace root',
+  )
+  assert.ok(
+    controllerPairs.includes(`${secondCanonical}|gamma/01`),
+    'the controller need-you aggregate includes the second Workspace row with its Workspace root',
+  )
+  assert.equal(
+    controllerRows.every(row => typeof row.workspace === 'string' && row.workspace !== ''),
+    true,
+    'every controller need-you row names its own Workspace root',
+  )
+  const leadNeedYou = await readRoute({ sessionId: lead.id, action: 'need-you' })
+  assert.equal(leadNeedYou.status, 200, leadNeedYou.text)
+  assert.deepEqual(leadNeedYou.value.tasks.map(row => row.id), ['alpha/02'])
+  assert.equal(JSON.stringify(leadNeedYou.value).includes('gamma'), false)
+  const otherNeedYou = await readRoute({ sessionId: other.id, action: 'need-you' })
+  assert.equal(otherNeedYou.status, 200, otherNeedYou.text)
+  assert.deepEqual(otherNeedYou.value, { workspace: '', tasks: [] })
+  const workerNeedYou = await readRoute({ sessionId: workerId, action: 'need-you' })
+  assert.equal(workerNeedYou.status, 200, workerNeedYou.text)
+  assert.deepEqual(workerNeedYou.value, { workspace: '', tasks: [] })
+
+  // The orchestrator / Worker authority read still returns no authority data.
+  for (const sessionId of [orchestratorId, workerId, other.id]) {
+    const authorityRead = await readRoute({ sessionId, action: 'authority' })
+    assert.equal(authorityRead.status, 200, authorityRead.text)
+    assert.deepEqual(authorityRead.value, { role: 'other' })
+  }
+
+  const after = await Promise.all(roleAgents.map(commandCount))
+  assert.deepEqual(after, before, 'role-scoped overview and need-you reads write no command lines into any Session')
+})

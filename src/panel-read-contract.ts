@@ -27,17 +27,67 @@
  */
 
 /**
- * Role of a Session for the panel's run-authority and requirement reads.
- * `controller` is the durable Portfolio Controller recorded in
+ * Role of a Session for the panel's workbench view, run-authority read and
+ * requirement reads. Every role comes from the Host's durable records:
+ * `controller` is the Portfolio Controller recorded in
  * `portfolio-controller.json`, `domain-lead` is the Session named by a
- * Workspace record's `planningSessionId`, and `other` is everything else.
+ * Workspace record's `planningSessionId`, `orchestrator` is a Session named by
+ * a `run-grants.json` grant's `orchestrator`, `worker` is a Session named by a
+ * `runs.json` run task's `lastWorker`, and `other` is everything else. The
+ * precedence is controller, domain lead, orchestrator, worker, other, so the
+ * controller record always wins.
  */
-export type WorkspacePanelSessionRole = 'controller' | 'domain-lead' | 'other'
+export type WorkspacePanelSessionRole = 'controller' | 'domain-lead' | 'orchestrator' | 'worker' | 'other'
 
-/** Whether a value is one of the three panel Session roles. */
+/** Whether a value is one of the five panel Session roles. */
 export function isWorkspacePanelSessionRole(value: unknown): value is WorkspacePanelSessionRole {
-  return value === 'controller' || value === 'domain-lead' || value === 'other'
+  return value === 'controller' || value === 'domain-lead' || value === 'orchestrator'
+    || value === 'worker' || value === 'other'
 }
+
+/** One read-only ticket row of an orchestrator's run view or a Worker's own ticket view. */
+export interface WorkspacePanelTicketRow {
+  /** Ticket id `<feature>/<number>`, the same id the Task views use. */
+  id: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Ticket number as written in the ticket file (such as `01`). */
+  number: string
+  title: string
+  /** The ticket's recorded `**Execution:**` value. */
+  execution: string
+  /** Derived TaskView stage (`person` / `working` / `idle` / `ended`). */
+  stage: string
+}
+
+/**
+ * The read-only status a run orchestrator's workbench view shows: its own run
+ * only (feature, run status, and that feature's ticket progress). It carries
+ * no management control, no other Workspace and no authority record.
+ */
+export interface WorkspacePanelRunView {
+  kind: 'orchestrator'
+  feature: string
+  /** Durable run record status, or the grant status when no run record exists yet. */
+  runStatus: string
+  stopReason?: string
+  waitReason?: string
+  /** Host-derived ticket counts (never derived by the Client). */
+  progress: { total: number; done: number }
+  tickets: WorkspacePanelTicketRow[]
+}
+
+/**
+ * The read-only status a Worker's workbench view shows: its own ticket only
+ * (feature/number and its execution status).
+ */
+export interface WorkspacePanelTicketView {
+  kind: 'worker'
+  ticket: WorkspacePanelTicketRow
+}
+
+/** Role-specific read-only workbench view returned by the `overview` read. */
+export type WorkspacePanelRoleView = WorkspacePanelRunView | WorkspacePanelTicketView
 
 /**
  * One Workspace's read-only run-authority summary for its Domain Lead.

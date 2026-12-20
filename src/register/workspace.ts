@@ -138,6 +138,7 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
       initOperations,
       tasks.taskOperations,
       portfolio.portfolioRunAuthorityOperations,
+      portfolio.portfolioControllerOperations,
       shared.git,
     )
     registerWorkspaceCommand(
