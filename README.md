@@ -72,7 +72,7 @@
 三个命令由插件自带、仅人类可调用（`modelInvocable: false`），覆盖 spec → tickets → 派活的完整闭环；不需要安装外部 Matt Pocock skills，也不注册它的短名。全局 `grilling` / `domain-modeling` 仍可选复用。
 
 - `workspace-to-spec`：读取当前对话、工作区文档、已有 grill 结论和既有 spec/tickets，把缺失的 spec 章节补齐（Problem Statement / Solution / User Stories / Implementation Decisions / Testing Decisions / Out of Scope / Further Notes）；不重新访谈、不追加需求问题。保留已有「决策 / 非目标」「对既有文档的影响」「未决问题」，不覆盖已确认决定；无法从现有材料得出的写 `待补`/未决，不编造，不自动修改 PRD/design，不写问答过程或 `grill.md`；结束时给出 spec 路径和下一步 `workspace-to-tickets`。
-- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）；票面验收只要求与本次改动相关的测试 + build/typecheck，旧模板的 `pnpm check` 全量验收须改写成两层形式（全量属于集成后 Host 闸门）。该命令本身只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。
+- `workspace-to-tickets`：读 spec 与已有 tickets（spec 缺失时停止并提示先 `workspace-to-spec`）；先展示拆票方案（标题、Blocked by、交付范围/粒度，垂直切片，按依赖上游编号），经人明确确认后才写本地 `.scratch/<feature>/issues/NN-*.md`（Task 票格式：What to build / Blocked by / Status / 可勾选验收）；票面验收只要求与本次改动相关的测试 + build/typecheck，旧模板的 `pnpm check` 全量验收须改写成两层形式（全量属于集成后 Host 闸门）。该命令本身只看本地文件：不调用 Gitee API、不创建 Gitee 工作项/PR、不接外部 tracker，不建 Task worktree、不派 Worker、不启动 run。新票缺 `**Execution:**` 时按 `draft`（草稿）——写完后领域主责须用 `superagent_task` 的 `set_execution` 把每张票从 `draft` → `pending` 定稿，才进入就绪前沿、才会被调度。
 - `/workspace-dispatch`：唯一的人类调度入口，在总控会话里显式调用（`/workspace-implement-spec`、`/workspace-run`、`/workspace-batch` 已删除，旧名不再注册）。不带参数时总控先用只读的 `dispatch_options` 列出已知 Workspace 与需求，再用一张 `ask_user_question` 多选卡（`multi_select: true`）让人选：选 1 个 = 单条批次，选多个 = 批量批次；带参数时解析 `{workspace}.{feature}` 短标识（用 Workspace title，不用目录路径），短标识命中多个同名 Workspace 时不失败，展开带完整路径的候选、人选择后才执行。单条与批量都写同一份批次记录（24 小时过期、可撤销）。run 授权只来自总控（run 权限或已授权批次，经 `superagent_portfolio` 的 `delegate` / `batch_open` 开工）；领域主责调用 `superagent_run` 会被拒为 `controller-authorization-required`。
 - 未决问题：spec 的 `## 未决问题` 非空时，`workspace-to-tickets` 先列出未决项及其影响范围，由人明确确认后才继续（可拒绝或先回去 `workspace-grill-with-docs`），不是硬闸门，也不宣称达成共识。
 
@@ -81,7 +81,7 @@
 已完成 Task 之后发现 bug 时，由人显式输入 `/workspace-report-bug` 建一张本地 fix Task 票；模型和 Worker 都不能自建。新票进入 `.scratch/<feature>/issues/`，并让该 feature 的整体 review 按现有机制重新打开。默认只建本地票；只有人再明确要求推送时，才会把一个 bug 票推到外部 issue。
 
 - 票头带 `**Kind:** bug` 与 `**Regression of:** <feature>/<NN>`。原 Task 必须存在且 `execution` 为 `done`，否则拒绝并说明原因；追溯不到时可显式写「无」，但必须同时记录发现来源（谁、何时、何处）。
-- 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空，直接进入可派发前沿。
+- 票内写清现象、复现步骤、期望与实际、原 Task；新票固定为 `Status: ready-for-agent`、`Blocked by` 为空；但缺 `**Execution:**` 时按 `draft`（草稿）——不再直接进入可派发前沿，须由领域主责用 `superagent_task` 的 `set_execution` 把它从 `draft` → `pending` 定稿。
 - 建票前先列相近票：同 feature 且 `Regression of` 指向同一原 Task 的票优先，其次按标题与现象文本相似度；只提示由人决定新建或追加，不阻断建票。
 - 内置插件自己的精简诊断协议（复现 → 定位层级 → 根因假设 → 最小验证 → 定修复范围），建票与后续 fix Task 共用；不依赖也不引用外部诊断 skill，诊断不是硬闸门。
 - fix Task 的 Task Packet 自动带同一份诊断协议与回归验证要求；其 done Report 必须含 `reproduction:`（复现证据）和 `post-fix:`（修复后结果）两条 verification，否则不能进入 `done`：集成会拒绝并说明缺哪一条，同时保留 task worktree、task branch 与票面现场。普通 Task 的 Packet 与完成路径不变。
@@ -102,7 +102,7 @@
 ### Task 与 Worker
 
 - 复用 `.scratch/<feature>/issues` 的票；triage `Status` 保持不变，新增 `Execution` / `Worker` / `Reports` 和 `## Executions` 区，以及人显式推送或导入时写入的 `External`。
-- 执行状态：`pending / running / review / done / blocked / needs-decision / failed`；`review` 与 `done` 分开。
+- 执行状态：`draft / pending / running / review / done / blocked / needs-decision / failed`；新票缺 `**Execution:**` 时按 `draft`（草稿，不算就绪、不会被自动调度；领域主责 `set_execution` 走 `draft → pending` 定稿）；`review` 与 `done` 分开。
 - 按 `Blocked by` 与执行状态计算就绪 frontier；未解析的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，分支 `task/<feature>/<NN>-<slug>`，从需求 HEAD 建立；已分配分支可 fetch / push、可创建 PR，但不 rebase 到需求分支（集成仍是非快进 merge，见「主干边界」）。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；缺资源拒绝，不自动扩范围。
@@ -111,7 +111,7 @@
 - 验证分两层：Worker 只跑与本次改动相关的测试加 build/typecheck（不跑无关的全量套件），并在 Report 的 `verification` 写明实际执行的命令与结果；Host 不解析、也不重跑 Worker 的命令。集成成功后由 Host 在需求 worktree 上跑插件 Config 配置的全量验证（见「集成与清理」）。票面或 plan 里旧模板的「pnpm check 通过」属于 Host 闸门的要求，不是 Worker 要执行的全量命令；`testEnvironment` 只描述相关测试的环境/命令。
 - Report 可带可选结构化 `needs`：`answer`（等人回答）/ `review`（历史取值，保留兼容）/ `blocked`（等人处置）。Host 按 `reportStatus`（`done` → `review`、`needs-decision` → `answer`、`blocked`/`failed` → `blocked`）与票执行状态校验，冲突的组合被拒绝并说明原因；`needs: review` 与 `done` Report 都不再让票进入 `need_you`；老票没有 `needs` 时按执行状态推导，不回填。
 - `blocked` 票的人工出口：人手工解冲突/合并并验证后，领域主责用 `superagent_task` 的 `resolve` action 记录 `disposition`（`done` / `needs-decision`）、处置说明与证据（merge commit / 验证输出）；它追加一条 `Worker: none` 的 Execution 记录并直接把票推到目标状态，`done` 记录带 `Reference: integration:<task>` 供 `isIntegrated` 读取，不再需要伪造 Worker 或走 `running -> review -> done`。`set_execution` 仍拒绝 `blocked -> done` 并提示改用 `resolve`；`done` 票永不重开，bug 票仍须先有带回归证据的 done Worker Report。
-- `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`pending`（等依赖）、`running` 与 `review`（等 Host 自动集成的中间态）永远不是 `person`，`done` 是 `ended`。`need_you` 只列 `blocked` / `failed` / `needs-decision` 与编排者失败：`review` 的票派生为 `working`，`done` Report 或 `needs: review` 不再让票成为「等人验收」行。run 因其他原因停下时，仍处 `review` 的票转 `blocked` 后进入 `need_you`，由人决定继续还是结束。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
+- `need-you` 是纯派生查询（不建表）：`src/task-stage.ts` 从执行状态、最新 Worker Report 状态与 `needs` 按固定顺序推导 `person / working / idle / ended`；`draft`（草稿）最先派生为 `idle`（先于 Report 驱动的规则）；`pending`（等依赖）、`running` 与 `review`（等 Host 自动集成的中间态）永远不是 `person`，`done` 是 `ended`。`need_you` 只列 `blocked` / `failed` / `needs-decision` 与编排者失败：`review` 的票派生为 `working`，`done` Report 或 `needs: review` 不再让票成为「等人验收」行。run 因其他原因停下时，仍处 `review` 的票转 `blocked` 后进入 `need_you`，由人决定继续还是结束。`superagent_task` 的 `need_you` action 只读返回当前 Workspace 所有 `person` 票（id、标题、feature、在等什么），不修改状态。
 
 ### 集成与清理
 
