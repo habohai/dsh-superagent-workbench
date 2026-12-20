@@ -116,7 +116,7 @@
 ### 集成与清理
 
 - **Workspace 串行集成队列**：建 task worktree、集成 merge、集成后验证（含验证重跑与 closeout）都先提交到每 Workspace 一条的持久队列（`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`）；Host 后台消费者每 Workspace 一个、一次只消化一个请求，不创建也不占用模型 Session。请求记录 `id`、`workspace`、`feature`、`task`、`submitter`、`status`（`queued` / `running` / `done` / `blocked` / `failed`）、`attempts`、`result`，写入沿用串行读改写 + 临时文件 + rename。它是队列而不是锁：同一 `(kind, feature, task, repos, closeout)` 的重复提交加入现有请求（已完成的 `integrate` 结果直接复用，不会二次 merge）；一个请求失败/冲突记录可读原因并继续处理后面的请求；重启时把上次遗留的 `running` 请求重新排队。
-- **提交后不等、挂起与唤醒**：run loop 把 worktree / merge / verify 请求入队后立即继续派发其它就绪 Task；没有 in-flight Worker 且只剩队列请求时，run 记录 `status: waiting-integration`（持久化在 `runs.json`）并返回，grant 仍为 `started`、不当作终态。队列请求到达终态后 Host 给提交它的编排者 Session 发消息，编排者再调 `superagent_run action start`（**同一 grant**）继续；重复唤醒 / 重复 start 幂等，不重复 merge 也不重复派 Worker，grant 只在 run 真正 `completed` / `stopped` 时作废。领域主责不再有直连 `start` 路径；所有 start 都来自绑定 grant 的编排者。
+- **提交后不等、阻塞等待与唤醒**：run loop 把 worktree / merge / verify 请求入队后立即继续派发其它就绪 Task；没有 in-flight Worker 且只剩队列请求时，它在**同一次 `superagent_run start` 调用里阻塞等待**（run 记录 `status: waiting-integration`，持久化在 `runs.json`），队列请求终态后继续——turn 不结束，DSH「子智能体」栏显示 running。abort 返回可恢复的 `waiting-integration`（不记 run-failed）；stop 经 stopInterrupt 打断等待；Host 重启时扫 waiting-integration 的 run 补发唤醒；对阻塞中的编排者不发过期 wake；不设等待上限。grant 仍为 `started`、不当作终态。领域主责不再有直连 `start` 路径；所有 start 都来自绑定 grant 的编排者。
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
 - 合并前硬闸门（只读 Task 全部跳过）：
@@ -218,7 +218,7 @@
 ## 已知限制
 
 - **归档不能清理 subagent 列表**：`archiveSession` 对 subagent 只做 `installSubagentArchiveAdmission`（`dsh-subagent/src/archive-admission.ts`）登记的三件事：检查该会话下活跃的 subagent、归档时取消它们、阻止已归档祖先下的后续模型步骤；它不移除 `subagentCatalog` 条目（catalog 是父级拥有的投影，与归档集合是两套），所以归档清理不了子智能体列表。每个 subagent 是持久 session log，DSH 不会自动清理（`maxActiveSubagents` 默认 8 只限同时在线，不限累计历史）；这是已知边界，不是缺陷。列表长度靠本插件的「运行」活动分栏按 run 聚合（一条 run 一行，项数不随 Worker 数增长）和 DSH 自带的分栏折叠兜底：全部活动分栏合计超过 10 项时按被折叠项总权重从低到高折叠，每栏保留最多 4 条活跃项 + 展开 / 收起。本插件不实现归档 / 清理逻辑，也不改 `subagentCatalog`。
-- **「子智能体」栏的完成态不可改**：DSH「子智能体」栏的 activation `label` 是创建时固定的 durable creation label（`dsh-subagent/src/projection-types.ts`），结束态由 DSH 按 Session turn 是否结束推导；编排者挂起时 turn 必然已结束，所以那一栏必然显示「完成」。判断 run 的真实状态请看本插件的「运行」活动分栏（`waiting-integration` / `waiting-review` 会明确显示，挂起时绝不显示 done），不要看「子智能体」栏的完成态。
+- **「子智能体」栏的状态**：DSH 按 Session turn 是否结束推导——turn 结束显示「完成」，未结束显示 running。`waiting-integration` 时编排者在 start 内阻塞等待、turn 不结束 → 显示 running；`waiting-review` 时 start 返回、turn 结束，Host 的 review 唤醒前会短暂显示「完成」（已知残留）。run 的真实状态请看「运行」活动分栏（waiting 会明确显示，挂起时绝不显示 done）。
 
 ## Host 配置要求
 
