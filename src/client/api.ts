@@ -100,6 +100,28 @@ export interface PortfolioAuthorityFeatureOption {
   degraded?: string
 }
 
+/**
+ * One archived feature as the Host's read-only archive list returns it.
+ *
+ * These entries are copied verbatim from the Host's feature-state projection
+ * (`FeatureState`: the field is `feature`, not `name`) and carry the
+ * `archived` flag. `stage` stays `done`.
+ */
+export interface PortfolioAuthorityArchivedFeature {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether `.scratch/<feature>/spec.md` exists, from the projection. */
+  hasSpec: boolean
+  /** Derived feature stage; an archived feature stays `done`. */
+  stage: FeatureStage
+  /** Independent flags of the projection (including `archived`). */
+  flags: FeatureFlag[]
+  /** Ticket counts of the projection. */
+  counts: FeatureStateCounts
+  /** Readable reason when the projection could not be computed. */
+  degraded?: string
+}
+
 /** One Workspace and its known feature directories. */
 export interface PortfolioAuthorityWorkspaceOption {
   root: string
@@ -110,6 +132,13 @@ export interface PortfolioAuthorityWorkspaceOption {
    * Absent only in an older Host response; the panel then shows names only.
    */
   featureStates?: PortfolioAuthorityFeatureOption[]
+  /**
+   * The additive read-only archive list: every archived feature projection
+   * of this Workspace (with the `archived` flag). An archived feature is
+   * skipped from `features` / `featureStates` and appears only here. Absent
+   * in an older Host response; the panel then shows no archive controls.
+   */
+  archived?: PortfolioAuthorityArchivedFeature[]
 }
 
 /** Read-only result of the scope-option query. */
@@ -329,6 +358,8 @@ export interface WorkspaceRequest {
     | 'add-repositories'
     | 'remove-repository'
     | 'run-requirement'
+    | 'archive-feature'
+    | 'unarchive-feature'
   path?: string
   title?: string
   takeover?: boolean
@@ -338,7 +369,7 @@ export interface WorkspaceRequest {
   repositories?: RepositoryAddRequest[]
   /** Repository slot for remove-repository. */
   repo?: string
-  /** Requirement directory name for run-requirement. */
+  /** Feature directory name for run-requirement, archive-feature and unarchive-feature. */
   feature?: string
 }
 
@@ -632,10 +663,14 @@ function isNonNegativeCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
-function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAuthorityFeatureOption {
-  if (!isJsonRecord(value)
-    || typeof value.name !== 'string' || value.name === ''
-    || typeof value.hasSpec !== 'boolean'
+/**
+ * Whether a value carries the shared projected feature-state fields: `hasSpec`,
+ * `stage`, `flags`, `counts` and the optional `degraded` reason. The two Host
+ * list shapes differ only in the feature name field (`name` for the options,
+ * `feature` for the archive list), so the projection fields are checked once.
+ */
+function isFeatureStateProjectionFields(value: Record<string, unknown>): boolean {
+  if (typeof value.hasSpec !== 'boolean'
     || typeof value.stage !== 'string' || value.stage === ''
     || !Array.isArray(value.flags)
     || !value.flags.every(flag => typeof flag === 'string' && flag !== '')
@@ -649,8 +684,24 @@ function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAu
     && isNonNegativeCount(value.counts.ready)
 }
 
+function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAuthorityFeatureOption {
+  return isJsonRecord(value)
+    && typeof value.name === 'string' && value.name !== ''
+    && isFeatureStateProjectionFields(value)
+}
+
+function isPortfolioAuthorityArchivedFeature(value: unknown): value is PortfolioAuthorityArchivedFeature {
+  return isJsonRecord(value)
+    && typeof value.feature === 'string' && value.feature !== ''
+    && isFeatureStateProjectionFields(value)
+}
+
 function isPortfolioAuthorityFeatureStateList(value: unknown): value is PortfolioAuthorityFeatureOption[] {
   return Array.isArray(value) && value.every(isPortfolioAuthorityFeatureOption)
+}
+
+function isPortfolioAuthorityArchivedFeatureList(value: unknown): value is PortfolioAuthorityArchivedFeature[] {
+  return Array.isArray(value) && value.every(isPortfolioAuthorityArchivedFeature)
 }
 
 function isPortfolioAuthorityRecord(value: unknown): value is PortfolioAuthorityRecord {
@@ -694,14 +745,17 @@ function isPortfolioAuthorityWorkspaceOption(value: unknown): value is Portfolio
     && value.features.every(feature => typeof feature === 'string' && feature !== '')
     && (value.featureStates === undefined
       || isPortfolioAuthorityFeatureStateList(value.featureStates))
+    && (value.archived === undefined
+      || isPortfolioAuthorityArchivedFeatureList(value.archived))
 }
 
 /**
  * Read the scope-option shape from one command result.
  *
- * `featureStates` is additive: an older Host response without it is still a
- * valid options result, so the panel keeps showing the plain feature names.
- * When present, each entry must carry the whole projection shape.
+ * `featureStates` and `archived` are additive: an older Host response
+ * without them is still a valid options result, so the panel keeps showing
+ * the plain feature names and no archive controls. When present, each entry
+ * must carry the whole projection shape.
  * @param value - parsed command result.
  * @returns Workspaces and their feature directories with the optional projection.
  */
