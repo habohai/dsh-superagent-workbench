@@ -121,7 +121,7 @@ verify:
 
 ## 已知限制
 
-- 重派与集成都经集成队列异步进行：没有 in-flight Worker 时 run 挂起为 `waiting-integration`，由 Host 唤醒编排者 Session 继续；领域主责没有直连 `start` 的路径，所有 start 都来自绑定 grant 的编排者。并发上限、重复与重试次数仍被约束。
+- 重派与集成都经集成队列异步进行：没有 in-flight Worker、只剩队列请求时，编排者同一次 `superagent_run start` 调用阻塞在 `waiting-integration`（run 记录仍持久化为 `waiting-integration`），直到某个队列请求终态再继续；turn 不结束，DSH「子智能体」栏显示 running。等待可被 stop 打断、被 abort 回到可恢复的 `waiting-integration`；Host 重启扫描对有未决请求的 run 续等、否则补发 wake（见 [验证与集成](detail/verify.md) 的 environment-panel/12 决定）。领域主责没有直连 `start` 的路径，所有 start 都来自绑定 grant 的编排者。并发上限、重复与重试次数仍被约束。
 - DSH subagent 容量在启动时采样一次，之后由 Host 准入控制。
 - Task Packet 在 run 与 Worker 派发两处各校验一次。
 - 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由领域主责或编排者自己 review。
@@ -134,4 +134,4 @@ verify:
 - 工具/skill 描述的语言在插件加载时确定，切换 DSH 语言后需重启 DSH；Host 描述只认 DSH 已保存的 `locale.preference`，未保存时回退英文；skill 正文、工具结果/错误与非面板 Host 错误仍为英文。
 - 只读远程通道依赖 profile 提供 `webServer` 且已注册该路由；Client 只在 HTTP(S) origin 或 DSH Desktop 应用 origin `dsh-app://app` 上使用该路由（Desktop 经 `dsh-app` 协议桥）。`webServer` 不可用、旧 Host 未提供路由、传输失败或页面 origin 不受支持（如 `file:`、`data:`）时，Client 回退到 `superagent-workspace` 会话命令，此时只读 `overview` / `init-status` / `need-you` 仍会出现在会话时间线。写操作与 `init-claim`/`init-select` 无论是否启用远程通道都仍会留下命令记录。全局 Workspace 列表仍对所有 Session 可见，未按当前 Session 作用域过滤。环境仓库行用的 `repositories` 与运行活动分栏用的 `activity` 只走这条只读路由，没有 `superagent-workspace` 命令回退：路由不可用或页面 origin 不受支持时不渲染仓库行 / 活动分栏。
 - **归档不能清理 subagent 列表**：`archiveSession` 对 subagent 只做 `installSubagentArchiveAdmission`（`dsh-subagent/src/archive-admission.ts`）登记的三件事：检查该会话下仍在运行的活跃 subagent、归档时取消它们、阻止已归档祖先下的后续模型步骤；它**不移除** `subagentCatalog` 条目（catalog 是父级拥有的投影，与归档集合是两套），所以归档清理不了子智能体列表。每个 subagent 都是持久 session log，DSH 不会自动清理：`listDescendants()` 递归发现历史成员，`maxActiveSubagents`（默认 8）只限同时在线的容量，不限累计历史；这是已知边界，不是缺陷。列表长度由本插件的「运行」活动分栏按 run 聚合（一条 run 一行，项数不随 Worker 数增长）与 DSH 自带的分栏折叠兜底：全部活动分栏合计超过 10 项时按被折叠项总权重从低到高折叠，每栏保留最多 4 条活跃项，并提供展开 / 收起。本插件不实现任何归档 / 清理逻辑，也不改 `subagentCatalog`。
-- **「子智能体」栏的完成态不可改**：DSH「子智能体」栏的 activation `label` 是创建时固定的 durable creation label（`dsh-subagent/src/projection-types.ts`）；结束态由 DSH 按 **Session turn 是否结束** 推导，插件改不了。编排者挂起（run 停在 `waiting-integration` / `waiting-review`）时它的 turn 必然已结束，所以那一栏必然显示「完成」；判断 run 的真实状态请看本插件的「运行」活动分栏（这两种挂起会明确显示，挂起时绝不显示 done），不要看「子智能体」栏的完成态。
+- **「子智能体」栏的完成态不可改**：DSH「子智能体」栏的 activation `label` 是创建时固定的 durable creation label（`dsh-subagent/src/projection-types.ts`）；结束态由 DSH 按 **Session turn 是否结束** 推导，插件改不了。`waiting-integration` 现在保持 turn 不结束（`superagent_run start` 在同一次调用里阻塞等队列，见 [验证与集成](detail/verify.md)），所以这一栏在该阶段显示 running；`waiting-review` 仍以返回 `waiting-review` 结束当前 start 调用并等 Host 消息催整体验收，因此那一阶段的编排者 turn 可能已结束、这一栏会显示「完成」。判断 run 的真实状态请看本插件的「运行」活动分栏（两种等待都明确显示，绝不显示 done），不要只看「子智能体」栏的完成态。

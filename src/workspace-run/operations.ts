@@ -53,6 +53,8 @@ export function createWorkspaceRunOperationsImpl(
     ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
   /** One control block per Workspace feature while its run loop is active. */
   const activeRuns = new Map<string, ActiveRunControl>()
+  /** Run keys whose start call currently blocks in waiting-integration. */
+  const blockedIntegrationWaits = new Set<string>()
   const rt: WorkspaceRunRuntime = {
     ctx,
     workspace,
@@ -72,6 +74,7 @@ export function createWorkspaceRunOperationsImpl(
     batches,
     git,
     activeRuns,
+    blockedIntegrationWaits,
   }
   const authority = createGrantAuthority(rt)
   const lifecycle = createRunLifecycle(rt, authority)
