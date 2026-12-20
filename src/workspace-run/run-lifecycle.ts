@@ -37,6 +37,7 @@ import {
 import type { WorkspaceRunStartInput, WorkspaceRunResult, WorkspaceRunTaskResult, WorkspaceRunRuntime, ActiveRunControl, StopState, SettledDispatch } from './contracts.js'
 import { WorkspaceRunError } from './contracts.js'
 import {
+  dispatchablePendingTasks,
   emptyRunProgress,
   errorText,
   isIntegratedTask,
@@ -758,10 +759,13 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               const slots = maxConcurrent - inFlight.size - pendingWorktreeCount
               if (slots > 0) {
                 const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
-                const ready = readiness.tasks
-                  .filter(task => task.ready && task.execution === 'pending'
-                    && !inFlight.has(task.id) && !launched.has(task.id))
-                  .slice(0, slots)
+                // `launched` is not a permanent blocker: `answer` returns a
+                // Task to pending so the same run can dispatch it again. Only
+                // a Task with a dispatch/queue request still outstanding is
+                // excluded, never a reopened pending Task.
+                const occupied = (taskId: string): boolean => inFlight.has(taskId)
+                  || pendingOps.some(op => op.taskId === taskId)
+                const ready = dispatchablePendingTasks(readiness.tasks, occupied).slice(0, slots)
                 for (const task of ready) {
                   const plan = plans.get(task.id)
                   if (plan === undefined) {
@@ -785,8 +789,10 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               }
               if (run.stop !== undefined) break
               const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
-              const stillReady = readiness.tasks.some(task => task.ready && task.execution === 'pending'
-                && !inFlight.has(task.id) && !launched.has(task.id))
+              const stillReady = dispatchablePendingTasks(
+                readiness.tasks,
+                taskId => inFlight.has(taskId) || pendingOps.some(op => op.taskId === taskId),
+              ).length > 0
               if (stillReady) continue
               const unfinished = readiness.tasks.filter(task => task.execution !== 'done')
               if (unfinished.length > 0) {
