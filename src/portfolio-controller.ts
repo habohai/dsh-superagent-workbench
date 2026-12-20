@@ -74,6 +74,8 @@ import type {
   WorkspaceRunTaskPlan,
 } from './workspace-run-operations.js'
 import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
+import { createFeatureStateOperations } from './feature-state.js'
+import type { FeatureStage, FeatureStateOperations } from './feature-state.js'
 
 /** Model-facing tool reserved for the one Portfolio Controller Session. */
 export const PORTFOLIO_CONTROLLER_TOOL_NAME = 'superagent_portfolio'
@@ -779,8 +781,10 @@ export interface PlanningRequirementRow {
   feature: string
   /** Whether the requirement has a spec file. */
   hasSpec: boolean
-  /** Whether the requirement has a spec and at least one ready Task. */
+  /** Whether the feature-state projection's stage is `ready`. */
   ready: boolean
+  /** The feature-state projection's stage, when it could be derived. */
+  stage?: FeatureStage
   /** Ready Task ids (the same predicate `dispatch_options` uses). */
   readyTasks: string[]
   /** Readable reason when this requirement could not be evaluated. */
@@ -1073,6 +1077,12 @@ export function createPortfolioControllerOperations(
     reviews?: FinalReviewStore
     /** Durable repair-request ledger shared by requestRepair and need_you. */
     repairRequests?: RepairRequestStore
+    /**
+     * Feature-state projection used by the run-requirement validation. When
+     * omitted it is built lazily from the same `tasks` reader and the stores
+     * above, so the stage is the shared derivation the panel also reads.
+     */
+    featureStates?: FeatureStateOperations
     /** Read the Host auto-scheduler's readable wake state for status surfaces. */
     autoSchedule?: () => PortfolioAutoScheduleState | undefined
   },
@@ -1084,6 +1094,19 @@ export function createPortfolioControllerOperations(
   const repairRequests = deps.repairRequests ?? repairRequestStore
   const runStore = deps.runStore
   let priming: Promise<boolean> | undefined
+  let planningFeatureStates: FeatureStateOperations | undefined
+
+  function planningFeatureStateOperations(): FeatureStateOperations {
+    if (planningFeatureStates === undefined) {
+      planningFeatureStates = deps.featureStates ?? createFeatureStateOperations(ctx, {
+        tasks,
+        ...(deps.runStore === undefined ? {} : { runs: deps.runStore }),
+        ...(deps.reviews === undefined ? {} : { reviews: deps.reviews }),
+        ...(deps.repairRequests === undefined ? {} : { repairs: deps.repairRequests }),
+      })
+    }
+    return planningFeatureStates
+  }
 
   /**
    * The Workspace bound to this Domain Lead, from the plugin's stored
@@ -1097,9 +1120,11 @@ export function createPortfolioControllerOperations(
   }
 
   /**
-   * The requirements under one Workspace root, with the same ready predicate
-   * `/workspace-dispatch` uses: a spec file and at least one ready Task. A
-   * feature whose readiness cannot be read is still listed, marked degraded.
+   * The requirements under one Workspace root. A row is runnable only when the
+   * shared feature-state projection says `stage === 'ready'`: a spec and at
+   * least one ready Task are necessary, but a running / waiting feature is not
+   * runnable even while it still has ready tickets. A feature whose readiness
+   * cannot be read is still listed, marked degraded.
    */
   async function planningRequirementRows(
     root: string,
@@ -1122,10 +1147,21 @@ export function createPortfolioControllerOperations(
             ...signalOption(signal),
           })
           row.readyTasks = [...readiness.ready]
-          row.ready = row.readyTasks.length > 0
+          // The same projection the panel reads decides runnability: a
+          // running / waiting feature can carry ready tickets and still must
+          // not be started from the panel.
+          const state = await planningFeatureStateOperations().feature({
+            agent,
+            workspace: root,
+            feature,
+            ...signalOption(signal),
+          })
+          row.stage = state.stage
+          row.ready = state.stage === 'ready'
         }
       } catch (error) {
         row.degraded = errorText(error)
+        row.ready = false
       }
       rows.push(row)
     }
@@ -1892,13 +1928,18 @@ export function createPortfolioControllerOperations(
         )
       }
       if (!row.ready) {
+        const inProgressWithReadyTickets = row.stage !== undefined
+          && row.stage !== 'ready'
+          && row.readyTasks.length > 0
         throw new WorkspaceOperationError(
           'requirement-not-runnable',
           row.degraded !== undefined
             ? `Requirement ${JSON.stringify(feature)} cannot be run because its readiness could not be read: ${row.degraded}`
-            : row.hasSpec
-              ? `Requirement ${JSON.stringify(feature)} cannot be run: it has no ready Task (a spec and at least one ready ticket are required).`
-              : `Requirement ${JSON.stringify(feature)} cannot be run: it has no spec at .scratch/${feature}/spec.md.`,
+            : !row.hasSpec
+              ? `Requirement ${JSON.stringify(feature)} cannot be run: it has no spec at .scratch/${feature}/spec.md.`
+              : inProgressWithReadyTickets
+                ? `Requirement ${JSON.stringify(feature)} cannot be run: its stage is ${row.stage}, not ready. A running or waiting feature cannot be started again from the panel even while it still has ready tickets.`
+                : `Requirement ${JSON.stringify(feature)} cannot be run: it has no ready Task (a spec and at least one ready ticket are required).`,
         )
       }
       let controller: PortfolioControllerSessionResult

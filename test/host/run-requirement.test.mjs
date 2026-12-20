@@ -244,6 +244,43 @@ async function writeReadyFeature(workspace, feature) {
   await writeTicket(workspace, feature)
 }
 
+/**
+ * Seed one run record with the requested status without clobbering other
+ * records in the shared Host state. `running` / `waiting-integration` project
+ * to the `running` / `waiting` stages while the pending ticket keeps
+ * `counts.ready === 1`.
+ */
+async function writeRunRecord(agent, workspace, feature, status) {
+  const directory = join(host.home, 'data', STATE_DIR)
+  await mkdir(directory, { recursive: true })
+  const path = join(directory, 'runs.json')
+  let state
+  try {
+    state = JSON.parse(await readFile(path, 'utf8'))
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      state = { version: 1, sessions: {}, runs: {}, leases: {} }
+    } else {
+      throw error
+    }
+  }
+  const now = new Date().toISOString()
+  state.runs ??= {}
+  state.runs[`${workspace}\u0000${feature}`] = {
+    workspace,
+    feature,
+    planningSessionId: agent.id,
+    owner: agent.id,
+    grantId: `grant-panel-run-${feature}`,
+    status,
+    startedAt: now,
+    updatedAt: now,
+    maxConcurrent: 1,
+    tasks: {},
+  }
+  await writeFile(path, JSON.stringify(state, null, 2), 'utf8')
+}
+
 async function ensureController() {
   if (controllerSessionId !== undefined) return ctx.agents.get(controllerSessionId)
   const base = await freshDir('panel-run-anchor')
@@ -425,4 +462,49 @@ test('a not-ready or unknown requirement is refused with a readable reason and w
   assert.equal(controllerPanelPromptEvents(controller).length, 1,
     'only the earlier successful handoff reached the controller')
   assert.equal(await runRecord(target.workspace, 'no-ready'), undefined)
+})
+
+test('a running or waiting requirement with ready tickets is refused by the Host and writes nothing', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('panel-run-in-progress')
+  await writeReadyFeature(target.workspace, 'running-demo')
+  await writeReadyFeature(target.workspace, 'waiting-demo')
+  await writeRunRecord(target.agent, target.workspace, 'running-demo', 'running')
+  await writeRunRecord(target.agent, target.workspace, 'waiting-demo', 'waiting-integration')
+
+  // The projection really shows this cycle-10 combination: the stage is in
+  // progress while counts.ready is still 1.
+  const listed = await callAuthority(target.agent, { action: 'options' })
+  assert.equal(listed.ok, true, listed.text)
+  const row = listed.value.workspaces.find(workspace => workspace.root === target.workspace)
+  assert.ok(row, 'the bound Workspace is among the option rows the panel filters')
+  const expected = [['running-demo', 'running'], ['waiting-demo', 'waiting']]
+  for (const [feature, stage] of expected) {
+    const index = row.features.indexOf(feature)
+    assert.notEqual(index, -1)
+    assert.equal(row.featureStates[index].stage, stage)
+    assert.equal(row.featureStates[index].hasSpec, true)
+    assert.equal(row.featureStates[index].counts.ready, 1)
+  }
+
+  const promptsBefore = handoff.prompts
+  const grantsBefore = Object.keys((await readJson('run-grants.json', { grants: {} })).grants ?? {}).length
+
+  for (const [feature, stage] of expected) {
+    const refused = await callPanel(ctx, target.agent, { action: 'run-requirement', feature })
+    assert.equal(refused.ok, false, `${feature} must be refused`)
+    const error = JSON.parse(refused.text).error
+    assert.equal(error.code, 'requirement-not-runnable')
+    assert.match(error.message, new RegExp(`stage is ${stage}`, 'u'))
+    assert.match(error.message, /not ready/u)
+    assert.match(error.message, new RegExp(feature, 'u'))
+  }
+
+  // Neither refused click queued a controller prompt nor wrote a grant.
+  assert.equal(handoff.prompts, promptsBefore)
+  const grantsAfter = Object.keys((await readJson('run-grants.json', { grants: {} })).grants ?? {}).length
+  assert.equal(grantsAfter, grantsBefore)
+  // The seeded run records were not rewritten by the refused clicks.
+  assert.equal((await runRecord(target.workspace, 'running-demo'))?.status, 'running')
+  assert.equal((await runRecord(target.workspace, 'waiting-demo'))?.status, 'waiting-integration')
 })

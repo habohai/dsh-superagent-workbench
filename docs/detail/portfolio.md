@@ -95,3 +95,9 @@
 3. **领域主责看本领域。** `authority` read route 对 `role === 'domain-lead'` 调 `options({ workspaceRoot: 该 Workspace root })`，只返回 `{ role: 'domain-lead', workspace }`（自己的 Workspace option）；不返回 authority status / 全局 options。面板的「运行此需求」区只在该角色与 `planningSessionId === sessionId` 同时成立时渲染，数据只能来自这个 role-scoped option。Host 每次读都从持久记录重新判角色。
 4. **其它会话不读不显示。** `role === 'other'` 时面板不发 authority 读、没有相关区块，`authority` read route 对其它会话只回 `{ role: 'other' }` 且不触碰 authority store。
 5. **不改数据模型与授权语义。** `portfolio-run-authority.ts` 的记录、`grant` / `revoke`、覆盖判定与调度均未改；只给 `PortfolioRunAuthorityOperations.options` 增加可选的 `workspaceRoot` 过滤（不传时行为不变），并新增只读 read route action。测试见 `test/client-authority.test.ts`、`test/panel-authority-options.test.ts`、`test/client-run-requirement.test.ts` 与 `test/host/workspace-read-route.test.mjs`。
+
+
+#### 决策记录：run-requirement 只接受 stage=ready（environment-panel/22）
+
+1. **Host 校验改为共享 feature-state 投影的 `stage === 'ready'`。** `PortfolioControllerOperations.runRequirement` 的 `planningRequirementRows` 为每个有 spec 的 feature 调 `createFeatureStateOperations().feature(...)`（与面板 `options.featureStates` 同一投影），只有 `stage === 'ready'` 的行才 `ready`；`running` / `waiting` 即使 `counts.ready > 0` 也以 `requirement-not-runnable` 拒绝，错误信息点名 `stage is <stage>, not ready`，不排总控消息、不写 grant。`PlanningRequirementRow` 新增可选 `stage`；`createPortfolioControllerOperations` deps 新增可选 `featureStates`（缺省从现有 `tasks` / `runStore` / `reviews` / `repairRequests` 懒创建）。
+2. **不改 stage 顺序、`counts.ready` 语义、`dispatch_options` / `batch_authorize` / 自动调度。** Client 侧与文档见 `docs/detail/client.md` 的 environment-panel/22 记录；真实 Host 测试见 `test/host/run-requirement.test.mjs`。
