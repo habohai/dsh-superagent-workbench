@@ -47,6 +47,26 @@ export interface GlobalWorkerCapacity {
   tryAcquire(): WorkerCapacitySlot | undefined
 }
 
+/**
+ * The Host-wide Worker limiter most recently created in this process.
+ *
+ * The Host constructs exactly one `GlobalWorkerCapacityLimiter` per plugin
+ * mount and shares it with every Worker dispatch. The run-domain capacity
+ * calculation needs the same limiter's live `active` count and `limit` but is
+ * assembled without the limiter handle, so the limiter publishes itself here.
+ * A later mount (a test Host or a reload) replaces the reference; a fresh
+ * limiter starts with `active = 0`.
+ */
+let hostLimiter: GlobalWorkerCapacityLimiter | undefined
+
+/**
+ * The Host-wide Worker limiter whose live state the run capacity observes.
+ * @returns the current limiter, or undefined before one has been created.
+ */
+export function hostWorkerCapacity(): GlobalWorkerCapacity | undefined {
+  return hostLimiter
+}
+
 /** Create the Host-wide Worker capacity limiter for the configured global cap. */
 export class GlobalWorkerCapacityLimiter implements GlobalWorkerCapacity {
   private activeCount = 0
@@ -59,6 +79,7 @@ export class GlobalWorkerCapacityLimiter implements GlobalWorkerCapacity {
     if (!Number.isFinite(limit) || !Number.isInteger(limit) || limit < 1) {
       throw new Error(`worker.globalMaxConcurrent must be a positive integer, got ${String(limit)}.`)
     }
+    hostLimiter = this
   }
 
   get active(): number {

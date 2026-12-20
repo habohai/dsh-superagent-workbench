@@ -2,18 +2,24 @@
  * Feature lease, Worker capacity and run heartbeat.
  *
  * Responsibility: acquiring/reclaiming the feature-level run lease (with the
- * same stale-lease refusal text), reading the configured + DSH subagent
- * capacity for a run, and the periodic timer that refreshes both the durable
- * lease heartbeat and the run record heartbeat while the loop is live.
+ * same stale-lease refusal text), computing the Worker capacity of a run from
+ * the configured cap, the Host-wide Worker limiter and the separately counted
+ * DSH subagent occupants (orchestrators, Workers, other subagents), and the
+ * periodic timer that refreshes both the durable lease heartbeat and the run
+ * record heartbeat while the loop is live.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkspaceRunStore } from '../workspace-run.js'
 import type {
   WorkspaceRunActivity,
   WorkspaceRunActivityLease,
 } from '../workspace-run-activity.js'
+import { orchestratorScopes } from '../orchestrator.js'
+import { hostWorkerCapacity } from '../worker-capacity.js'
+import type { GlobalWorkerCapacity } from '../worker-capacity.js'
 import { WorkspaceRunError } from './contracts.js'
 
 /**
@@ -65,23 +71,94 @@ export async function acquireRunLease(
 }
 
 /**
- * The number of Worker slots this run may use: the configured feature cap,
- * the Host subagent limit and the currently free subagent capacity.
+ * Count the live orchestrator Sessions that occupy a DSH subagent slot in the
+ * same tree as the calling Agent.
+ *
+ * Orchestrator identity is durable in `orchestratorScopes` (a restored Session
+ * is re-registered from its run grant); only a Session that is live in
+ * `ctx.agents` still holds a subagent slot. The tree root is never counted:
+ * it is an ordinary Session and is excluded from `capacityOf().running` too.
+ * Scoping by the shared tree root keeps orchestrators of another tree out of
+ * this tree's accounting.
  */
-export function resolveRunCapacity(ctx: Context, configured: number, agent: Agent): number {
-  let capacityLimit = configured
-  let capacityRunning = 0
+function countActiveOrchestrators(ctx: Context, agent: Agent): number {
+  let rootId: string | undefined
+  try {
+    rootId = String(ctx.subagents.rootOf(agent).id)
+  } catch {
+    rootId = undefined
+  }
+  const selfId = String(agent.id)
+  let count = 0
+  for (const scope of orchestratorScopes.list()) {
+    const candidate = scope.sessionId === selfId
+      ? agent
+      : ctx.agents.get(SessionId(scope.sessionId))
+    if (candidate === undefined) continue
+    try {
+      const candidateRoot = ctx.subagents.rootOf(candidate)
+      // The tree root is a normal Session, not an orchestrator, and DSH does
+      // not count it as an occupied slot.
+      if (String(candidateRoot.id) === String(candidate.id)) continue
+      if (rootId !== undefined && String(candidateRoot.id) !== rootId) continue
+    } catch {
+      continue
+    }
+    count += 1
+  }
+  return count
+}
+
+/**
+ * The number of Worker slots this run may use.
+ *
+ * The three currently occupied categories are counted separately instead of
+ * deducting DSH's `limit - running` from the Worker budget (its `running`
+ * includes orchestrators and other subagents):
+ *
+ * - `activeWorkers` comes from the Host-wide Worker limiter
+ *   (`GlobalWorkerCapacity.active`), so it excludes orchestrators.
+ * - `activeOrchestrators` counts the live orchestrator Sessions in the
+ *   caller's DSH subagent tree.
+ * - `otherSubagents` is what remains of `capacityOf(agent).running` after
+ *   subtracting those two (auxiliary reviewers and any other child).
+ *
+ * `worker.globalMaxConcurrent - activeWorkers` bounds the Host-wide Worker
+ * pool, and `maxActiveSubagents - activeWorkers - activeOrchestrators -
+ * otherSubagents` bounds what the shared DSH subagent pool has left for this
+ * tree's Workers. A failed DSH capacity read falls back to the configured
+ * Worker caps only.
+ *
+ * @param ctx - Host context carrying the DSH subagent service.
+ * @param configured - `worker.maxConcurrent` for one run.
+ * @param agent - the Agent starting the run.
+ * @param workerCapacity - Host-wide Worker limiter snapshot; defaults to the
+ *   limiter published by `hostWorkerCapacity()`.
+ * @returns the non-negative Worker slots this run may use.
+ */
+export function resolveRunCapacity(
+  ctx: Context,
+  configured: number,
+  agent: Agent,
+  workerCapacity: Pick<GlobalWorkerCapacity, 'active' | 'limit'> | undefined = hostWorkerCapacity(),
+): number {
+  let maxActiveSubagents = Number.POSITIVE_INFINITY
+  let activeSubagents = 0
   try {
     const capacity = ctx.subagents.capacityOf(agent)
-    capacityLimit = capacity.limit
-    capacityRunning = capacity.running
+    maxActiveSubagents = capacity.limit
+    activeSubagents = capacity.running
   } catch (error) {
     ctx.logger.warn('superagent: reading DSH subagent capacity failed: %o', error)
   }
+  const activeWorkers = workerCapacity?.active ?? 0
+  const globalMaxConcurrent = workerCapacity?.limit ?? Number.POSITIVE_INFINITY
+  const activeOrchestrators = countActiveOrchestrators(ctx, agent)
+  const otherSubagents = Math.max(0, activeSubagents - activeWorkers - activeOrchestrators)
   return Math.max(0, Math.min(
     configured,
-    capacityLimit,
-    Math.max(0, capacityLimit - capacityRunning),
+    Math.max(0, globalMaxConcurrent - activeWorkers),
+    Math.max(0, maxActiveSubagents - activeWorkers - activeOrchestrators - otherSubagents),
   ))
 }
 

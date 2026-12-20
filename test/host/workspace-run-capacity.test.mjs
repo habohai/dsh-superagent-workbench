@@ -7,6 +7,7 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace } from './helpers/workspace-fixture.mjs'
 import {
   deferred,
+  emitText,
   runPlan,
   scriptedMain,
   scriptedWorker,
@@ -134,4 +135,166 @@ test('obeys the DSH subagent capacity even when Config allows more Workers', asy
   gates['demo/02'].resolve()
   gates['demo/03'].resolve()
   await idle
+})
+
+test('a blocked orchestrator holds a DSH slot without squeezing Worker capacity', async () => {
+  // DSH maxActiveSubagents 5 leaves room for one blocked orchestrator, the
+  // calling orchestrator and worker.maxConcurrent 3 Workers.
+  const capacityHost = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+    maxActiveSubagents: 5
+`,
+  })
+  const adapters = []
+  let activation
+  let mainHandle
+  let orchestratorScopes
+  let blockedGate
+  let blockedId
+  try {
+    const capacityCtx = capacityHost.ctx
+    const pluginModule = await import(pathToFileURL(join(capacityHost.workspace, 'lib', 'index.js')).href)
+    await capacityCtx.plugin(pluginModule, pluginModule.Config({}))
+    const { LlmAdapter: CapacityLlmAdapter } = await import(
+      pathToFileURL(join(capacityHost.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+    )
+    ;({ orchestratorScopes } = await import(
+      pathToFileURL(join(capacityHost.workspace, 'lib', 'orchestrator.js')).href
+    ))
+
+    const registerOn = (provider, handler) => {
+      class ScriptedAdapter extends CapacityLlmAdapter {
+        async *stream(options) {
+          yield* handler(options)
+        }
+      }
+      adapters.push(capacityCtx.llm.registerAdapter([provider], new ScriptedAdapter()))
+    }
+
+    const gates = {
+      'demo/01': deferred(),
+      'demo/02': deferred(),
+      'demo/03': deferred(),
+    }
+    const starts = []
+    const worker = scriptedWorker(Object.fromEntries(['01', '02', '03'].map(number => [
+      `demo/${number}`,
+      {
+        gates: [gates[`demo/${number}`].promise],
+        onStart(info) {
+          starts.push(info.taskId)
+        },
+      },
+    ])))
+    registerOn('run-capacity-blocked', scriptedMain({
+      ctx: capacityCtx,
+      mainRunArgs: {
+        action: 'start',
+        plan: ['01', '02', '03'].map(number => runPlan('demo', number)),
+      },
+      worker,
+    }))
+
+    // A second scripted provider blocks one orchestrator child's model turn
+    // behind this gate, keeping its DSH subagent slot occupied.
+    blockedGate = deferred()
+    registerOn('run-capacity-blocked-orchestrator', async function* blockedOrchestrator() {
+      await blockedGate.promise
+      yield* emitText('blocked orchestrator released')
+    })
+
+    const base = await mkdtemp(join(capacityHost.home, 'run-capacity-blocked-'))
+    const workspace = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspace, {
+      title: 'run-capacity-blocked workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/run-capacity' }],
+    })
+    mainHandle = await capacityCtx.agents.create({
+      sessionId: 'run-capacity-blocked-main',
+      meta: { cwd: base },
+      agentOptions: { provider: 'run-capacity-blocked', model: 'fake-model' },
+    })
+    const agent = mainHandle.agent
+    const entered = await callTool(capacityCtx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+    await writeTicket(workspace, '01', 'First')
+    await writeTicket(workspace, '02', 'Second')
+    await writeTicket(workspace, '03', 'Third')
+
+    const blockedDir = await mkdtemp(join(capacityHost.home, 'run-capacity-blocked-child-'))
+    activation = await capacityCtx.subagents.startActivation({
+      provider: 'spawn',
+      label: 'Blocked orchestrator',
+      name: 'blocked-orchestrator',
+      parent: agent,
+      signal: new AbortController().signal,
+      cwd: blockedDir,
+      prompt: [{ type: 'text', text: 'hold a DSH subagent slot while blocked' }],
+      delivery: 'caller',
+      agentOptions: { provider: 'run-capacity-blocked-orchestrator', model: 'fake-model' },
+    })
+    blockedId = String(activation.childId)
+    orchestratorScopes.register({
+      sessionId: blockedId,
+      workspace,
+      feature: 'demo',
+      grantId: 'blocked-orchestrator-grant',
+      authorizedBy: String(agent.id),
+      name: 'blocked-orchestrator',
+      plan: [],
+      startedAt: new Date().toISOString(),
+      started: false,
+    })
+    assert.ok(capacityCtx.agents.get(blockedId), 'the blocked orchestrator Session is live')
+    assert.equal(capacityCtx.subagents.capacityOf(agent).limit, 5)
+    assert.equal(capacityCtx.subagents.capacityOf(agent).running, 1,
+      'the blocked orchestrator occupies one DSH subagent slot')
+
+    agent.followup({
+      id: 'capacity-blocked-user',
+      role: 'user',
+      content: [{ type: 'text', text: 'run this feature beside the blocked orchestrator' }],
+      source: { kind: 'user' },
+    })
+    const idle = agent.whenIdle()
+
+    await waitFor(() => starts.length === 3, 'all worker.maxConcurrent Workers beside the blocked orchestrator')
+    assert.deepEqual([...starts].sort(), ['demo/01', 'demo/02', 'demo/03'])
+    assert.equal(capacityCtx.subagents.capacityOf(agent).running, 4,
+      'blocked orchestrator + three Workers share the five-slot pool')
+
+    for (const number of ['01', '02', '03']) gates[`demo/${number}`].resolve()
+    await idle
+
+    const status = await callTool(capacityCtx, agent, 'superagent_run', { action: 'status' })
+    assert.equal(status.isError, false, status.text)
+    assert.equal(status.result.value.run.maxConcurrent, 3,
+      'a blocked orchestrator does not reduce the sampled Worker capacity')
+    assert.equal(status.result.value.status, 'completed')
+
+    blockedGate.resolve()
+    await activation.result
+  } finally {
+    blockedGate?.resolve()
+    if (orchestratorScopes !== undefined) {
+      if (blockedId !== undefined) orchestratorScopes.release(blockedId)
+      if (mainHandle !== undefined) orchestratorScopes.release(String(mainHandle.agent.id))
+    }
+    for (const dispose of adapters.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Host may already have disposed the adapter registration.
+      }
+    }
+    try {
+      await activation?.dispose()
+    } catch {
+      // The activation may already have settled.
+    }
+    await mainHandle?.dispose()
+    await capacityHost.close()
+  }
 })
