@@ -208,6 +208,11 @@ function autoStateFrom(text) {
   return line === undefined ? undefined : JSON.parse(line.slice(AUTO_STATE_PREFIX.length))
 }
 
+function errorCode(result) {
+  return result.result.error?.info?.code
+    ?? /\[([a-z-]+)\]\s*$/u.exec(result.text)?.[1]
+}
+
 const reviewedGrants = new Set()
 
 function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
@@ -396,6 +401,130 @@ test('the auto-schedule wake carries a comparable state version and the time the
       'the version recomputes from the pairs snapshot the message names',
     )
     assert.ok(Number.isFinite(Date.parse(state.capturedAt)), 'the state line names when the values were read')
+  } finally {
+    await callAuthority(target.agent, { action: 'revoke' })
+    autoState.suppressAutoDelegation.delete(key)
+  }
+})
+
+test('a stale ready snapshot (only 14, then 13 turns pending) is refused before any grant and delegate succeeds after re-reading the current frontier', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('auto-stale-plan')
+  const feature = 'auto-stale-plan'
+  const directory = join(target.workspace, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\nBuild the widget.\n`, 'utf8')
+  // 14 is ready when the wake snapshot is taken; 13 is still a draft and only
+  // turns pending after that snapshot.
+  await writeFile(join(directory, 'issues', '14-build-widget.md'), ticketBody('14', 'Build widget'), 'utf8')
+  await writeFile(
+    join(directory, 'issues', '13-build-widget.md'),
+    ticketBody('13', 'Build widget again').replace('\n**Execution:** pending\n', '\n'),
+    'utf8',
+  )
+
+  const key = `${target.workspace}\u0000${feature}`
+  autoState.suppressAutoDelegation.add(key)
+  const wakeBaseline = autoState.wakeStates.length
+  try {
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: target.workspace, feature }] },
+    })
+    assert.equal(granted.ok, true, granted.text)
+    const namesFeature = entry => entry.pairs.some(
+      pair => pair.workspace === target.workspace && pair.feature === feature,
+    )
+    await waitUntil(
+      () => autoState.wakeStates.slice(wakeBaseline).some(namesFeature),
+      'the auto-schedule wake for the initial ready snapshot',
+    )
+    const snapshot = autoState.wakeStates.slice(wakeBaseline).find(namesFeature)
+    assert.ok(snapshot, 'the Host wake for the granted feature was observed')
+    assert.deepEqual(snapshot.pairs, [
+      { workspace: target.workspace, feature, ready: [`${feature}/14`] },
+    ], 'the wake snapshot saw only 14 because 13 was still a draft')
+
+    // 13 becomes pending AFTER the snapshot (draft -> pending).
+    const finalised = await callTool(ctx, target.agent, 'superagent_task', {
+      action: 'set_execution',
+      feature,
+      task: `${feature}/13`,
+      state: 'pending',
+    })
+    assert.equal(finalised.isError, false, finalised.text)
+    assert.equal(finalised.result.value.task.ready, true)
+    await waitIdle(controller)
+
+    // Reading status now names the CURRENT plan frontier, not the wake snapshot.
+    const status = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+      action: 'status',
+      workspace: target.workspace,
+      feature,
+    })
+    assert.equal(status.isError, false, status.text)
+    const row = status.result.value.runs.find(candidate => candidate.feature === feature)
+    assert.ok(row, 'status has a row for the feature')
+    assert.deepEqual(
+      [...row.planRequired].sort(),
+      [`${feature}/13`, `${feature}/14`],
+      'status.planRequired is the current frontier every delegate plan must cover',
+    )
+    assert.deepEqual([...row.ready].sort(), [`${feature}/13`, `${feature}/14`])
+
+    // A plan built from the stale snapshot (only 14) is refused BEFORE any
+    // grant/run/orchestrator-failure is recorded.
+    const stale = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+      action: 'delegate',
+      workspace: target.workspace,
+      feature,
+      plan: [runPlan(feature, '14')],
+    })
+    assert.equal(stale.isError, true, 'the stale plan is refused')
+    assert.equal(errorCode(stale), 'plan-stale')
+    assert.match(stale.text, /current readiness frontier/u)
+    assert.match(stale.text, new RegExp(`${feature}/13`, 'u'))
+    assert.match(stale.text, /No run grant was issued/u)
+    assert.deepEqual(await grantRecords(target.workspace, feature), [], 'the stale plan issued no grant')
+    assert.equal(await runRecord(target.workspace, feature), undefined, 'the stale plan started no run')
+    const failures = await readJson('orchestrator-failures.json', { version: 1, failures: {} })
+    assert.equal(
+      Object.values(failures.failures ?? {}).some(candidate => candidate?.feature === feature),
+      false,
+      'no run-start-failed row was recorded for the stale plan',
+    )
+
+    // Re-reading status (the CURRENT frontier) and delegating again with the
+    // completed plan succeeds: the run auto-completes both Tasks.
+    const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+      action: 'delegate',
+      workspace: target.workspace,
+      feature,
+      plan: [runPlan(feature, '13'), runPlan(feature, '14')],
+    })
+    assert.equal(delegated.isError, false, delegated.text)
+    assert.ok(delegated.result.value.grantId)
+    const completed = await waitForRun(
+      target.workspace,
+      feature,
+      'completed',
+      'the refreshed delegate to auto-complete both pending Tasks',
+    )
+    assert.deepEqual(
+      [...(completed.progress?.completedTaskIds ?? [])].sort(),
+      [`${feature}/13`, `${feature}/14`],
+      'the refreshed delegate auto-completed both pending Tasks',
+    )
+    assert.deepEqual(
+      (completed.plan ?? []).map(entry => entry.task).sort(),
+      [`${feature}/13`, `${feature}/14`],
+      'the run was fixed to the plan rebuilt from the current frontier',
+    )
+    assert.equal(
+      (await grantRecords(target.workspace, feature)).length,
+      1,
+      'only the refreshed delegate issued a grant',
+    )
   } finally {
     await callAuthority(target.agent, { action: 'revoke' })
     autoState.suppressAutoDelegation.delete(key)

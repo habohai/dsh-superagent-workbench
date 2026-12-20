@@ -34,6 +34,8 @@ import { WORKSPACE_DISPATCH_SKILL_NAME } from './skills.js'
 import { readOrchestratorFailures } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
+import { WorkspaceRunError } from './workspace-run/contracts.js'
+import { resolvePlanEntries } from './workspace-run/plan.js'
 import { workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunStore } from './workspace-run.js'
 import {
@@ -142,7 +144,7 @@ export function portfolioControllerPrompt(): string {
     'A batch exists only after a human `/workspace-dispatch` invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
     'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
     '',
-    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
+    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. Before calling delegate for a named pair, re-read its CURRENT readiness with superagent_portfolio action "status": the row carries ready plus planRequired (every pending Task that needs a Task Packet input). The ready list in the wake message is a snapshot and may be stale — a Task can turn pending after that scan — so build the plan for every Task in planRequired, not only the Tasks the wake named as ready. delegate re-reads that frontier and refuses a plan that misses a pending Task with plan-stale before issuing any grant; on that refusal re-read status and call delegate again with Task Packet inputs for the missing Tasks. Never invent missing acceptance, permissions, repositories or write boundaries. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
     '',
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace Domain Lead, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
@@ -552,6 +554,43 @@ export interface PortfolioControllerNeedYouRow {
   approvalRequired?: boolean
 }
 
+/** The fields the plan-frontier check reads from a Task view or run-status summary. */
+export interface PlanFrontierTask {
+  id: string
+  execution: string
+  eligibility: string
+}
+
+/** A pending Task id of the current readiness frontier that needs a Task Packet input. */
+export function requiredPlanTaskIds(
+  tasks: readonly PlanFrontierTask[],
+): string[] {
+  return tasks
+    .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible')
+    .map(task => task.id)
+}
+
+/**
+ * Pending Tasks the delegated plan has no Task Packet input for.
+ *
+ * Uses the exact predicate of the run-start `plan-required` gate: a Task needs
+ * a plan entry while its execution is `pending` and eligibility is not
+ * `ineligible` (this includes Tasks still `waiting` on a blocker — they may
+ * become ready during the run). The delegate path re-reads the current
+ * frontier and refuses a stale plan with `plan-stale` before any grant is
+ * issued, so a ticket that turned pending after the controller's readiness
+ * snapshot cannot reach the start gate unplanned.
+ * @param tasks - the current readiness Task views.
+ * @param planEntries - the resolved plan, keyed by canonical Task id.
+ * @returns the missing Task ids, in readiness order.
+ */
+export function missingPlanTaskIds(
+  tasks: readonly PlanFrontierTask[],
+  planEntries: ReadonlyMap<string, unknown>,
+): string[] {
+  return requiredPlanTaskIds(tasks).filter(id => !planEntries.has(id))
+}
+
 /** One run-status row the controller reads across Workspaces. */
 export interface PortfolioControllerRunRow {
   workspace: string
@@ -564,6 +603,12 @@ export interface PortfolioControllerRunRow {
   running: string[]
   review: string[]
   unfinished: string[]
+  /**
+   * The current `requiredPlanTaskIds` frontier: every pending Task that needs a
+   * Task Packet input in a delegate plan. Re-read through `status` before
+   * calling `delegate`; the wake message's ready list is only a snapshot.
+   */
+  planRequired: string[]
   message: string
 }
 
@@ -1308,6 +1353,55 @@ export function createPortfolioControllerOperations(
   }
 
   /**
+   * Re-read the CURRENT readiness frontier and refuse a delegate plan built
+   * from a stale snapshot before any grant is issued or any batch item is
+   * claimed.
+   *
+   * The controller builds its Task Packet plan from a readiness read (the
+   * auto-schedule wake names the ready Tasks at scan time). Between that read
+   * and `delegate` a Task can turn pending again — for example a blocked
+   * ticket is set back to pending — and is absent from the old ready list.
+   * The plan then has no Task Packet input for it, and `start` would refuse
+   * the freshly issued grant with `plan-required` and leave a run-start-failed
+   * orchestrator behind. Re-reading here turns that stuck outcome into an
+   * actionable, side-effect-free refusal: no grant, no run record and no
+   * batch item change. The controller re-reads `status.planRequired` and calls
+   * `delegate` again with Task Packet inputs for the missing Tasks. The Host
+   * never fills plan entries itself and never widens acceptance or
+   * permissions.
+   */
+  async function requirePlanCoversCurrentFrontier(
+    agent: Agent,
+    workspace: string,
+    feature: string,
+    plan: readonly WorkspaceRunTaskPlan[],
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const readiness = await tasks.readiness({
+      agent,
+      feature,
+      workspace,
+      ...signalOption(signal),
+    })
+    const planEntries = resolvePlanEntries(plan, feature, readiness.tasks)
+    const missing = missingPlanTaskIds(readiness.tasks, planEntries)
+    if (missing.length === 0) return
+    throw new WorkspaceRunError(
+      'plan-stale',
+      `The delegate plan is stale against the current readiness frontier: pending Task(s) `
+        + `${missing.join(', ')} have no Task Packet input. No run grant was issued and no batch item was changed. `
+        + 'Re-read the current readiness with superagent_portfolio action "status" (the planRequired list of the pair) '
+        + 'and call delegate again with Task Packet inputs for every pending Task; never invent acceptance, '
+        + 'permissions, repositories or write boundaries.',
+      {
+        missing,
+        ready: [...readiness.ready],
+        planRequired: requiredPlanTaskIds(readiness.tasks),
+      },
+    )
+  }
+
+  /**
    * Resolve the human's "all ready" command: every known Workspace feature
    * that has a spec and at least one ready ticket. Features already named by
    * a pending or started batch item are excluded when the batch is written.
@@ -2042,6 +2136,7 @@ export function createPortfolioControllerOperations(
               running: result.running,
               review: result.review,
               unfinished: result.unfinished,
+              planRequired: requiredPlanTaskIds(result.taskSummaries),
               message: result.message,
             })
           } catch (error) {
@@ -2476,6 +2571,13 @@ export function createPortfolioControllerOperations(
         input.agent,
         input.workspace,
         input.feature,
+        input.signal,
+      )
+      await requirePlanCoversCurrentFrontier(
+        input.agent,
+        ready.workspace,
+        ready.feature,
+        input.plan,
         input.signal,
       )
       const batchIdInput = typeof input.batchId === 'string' ? input.batchId.trim() : ''

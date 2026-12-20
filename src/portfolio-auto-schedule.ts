@@ -446,10 +446,16 @@ export function buildPortfolioAutoSchedulePrompt(input: {
     ...candidates.map(candidate => (
       `- ${candidate.workspace} ${candidate.feature} (ready Tasks: ${candidate.ready.join(', ')})`
     )),
-    'Start them now: for each pair, read its Task tickets and Workspace documents, then call '
-      + 'superagent_portfolio with {"action":"delegate","workspace":"<root>","feature":"<feature>","plan":[...]}. '
-      + 'Build the same Task Packet plan the Host run loop uses and never invent repositories, acceptance criteria, '
-      + 'permissions or write boundaries.',
+    'Start them now: for each pair, re-read its CURRENT readiness with '
+      + 'superagent_portfolio {"action":"status","workspace":"<root>","feature":"<feature>"} and use its '
+      + 'planRequired list (every pending Task that needs a Task Packet input), read its Task tickets and Workspace '
+      + 'documents, then call superagent_portfolio with '
+      + '{"action":"delegate","workspace":"<root>","feature":"<feature>","plan":[...]}. '
+      + 'The ready list and the SUPERAGENT_AUTO_SCHEDULE_STATE version describe only the snapshot this message was '
+      + 'built from; a Task can turn pending after that scan. Build the same Task Packet plan the Host run loop uses '
+      + 'for every Task in the current planRequired list and never invent repositories, acceptance criteria, '
+      + 'permissions or write boundaries. If delegate refuses the plan with plan-stale it issued no grant and changed '
+      + 'no batch item: re-read status and delegate again with Task Packet inputs for the missing Tasks.',
     'Never name a pair outside this list. The Host refuses an out-of-scope pair, and it never starts a second '
       + 'run for a feature that already has an active grant or run.',
     'worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease and the serial '

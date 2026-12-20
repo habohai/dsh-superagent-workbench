@@ -286,6 +286,8 @@ test('the wake message names only the scanned candidates and restates the constr
   assert.match(text, /serial integration queue/u)
   assert.match(text, /Never name a pair outside this list/u)
   assert.match(text, /\/ws\/one alpha/u)
+  assert.match(text, /planRequired/u, 'the wake asks the controller to re-read the current plan frontier')
+  assert.match(text, /plan-stale/u, 'the wake names the pre-grant stale-plan refusal')
   const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
   assert.ok(line, 'the message carries a machine-readable pairs line')
   assert.deepEqual(JSON.parse(line.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
