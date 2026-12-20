@@ -9,6 +9,7 @@
  *
  * Rule order (fixed):
  *   ended   -> execution === done (a terminal ticket is never reopened)
+ *   idle    -> execution === draft (not finalised yet; never a person)
  *   idle    -> execution === pending (waiting for dependencies; never a person)
  *   working -> execution === running (a live Worker owns it; never a person)
  *   person / answer  -> needs answer, status needs-decision, or state needs-decision
@@ -16,8 +17,9 @@
  *   working -> execution === review (waiting for Host auto-integration; never a person)
  *   idle    -> any other (invalid or legacy) execution state
  *
- * `pending` and `running` are checked before any Report-driven rule so they are
- * never classified as `person`. `review` is the intermediate state after a
+ * `draft`, `pending`, and `running` are checked before any Report-driven rule
+ * so they are never classified as `person`; a draft also ignores any legacy
+ * Report status or needs left on it. `review` is the intermediate state after a
  * Worker's done Report, while the Host still has to integrate it: the confirmed
  * decision need-you-review-removed-20261217 keeps it out of `need_you`, so a
  * `review` state, a done Report status, or a `needs: review` declaration never
@@ -123,16 +125,18 @@ function declaredNeeds(needs: readonly string[] | undefined): Set<ReportNeed> {
  * Derive one Task stage from its execution state, latest Report status, and
  * structured needs.
  *
- * `pending` (waiting on dependencies) and `running` are never `person`. A
- * `done` ticket is always `ended`. A Report without structured `needs` falls
- * back to the execution state / Report status so old tickets need no
- * backfill.
+ * `draft` (not finalised yet), `pending` (waiting on dependencies), and
+ * `running` are never `person`. A `done` ticket is always `ended`. A Report
+ * without structured `needs` falls back to the execution state / Report status
+ * so old tickets need no backfill.
  * @param input - the three derivation inputs.
  * @returns the stage and, for `person`, the human action it waits for.
  */
 export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   const execution = typeof input.execution === 'string' ? input.execution : ''
   if (execution === 'done') return { stage: 'ended' }
+  // A draft is not finalised yet: legacy Report status/needs cannot make it person.
+  if (execution === 'draft') return { stage: 'idle' }
   if (execution === 'pending') return { stage: 'idle' }
   if (execution === 'running') return { stage: 'working' }
   // An invalid/unknown execution state is not a trustworthy person signal.
