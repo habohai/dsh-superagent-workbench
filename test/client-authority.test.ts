@@ -329,7 +329,7 @@ test('the panel shows a scope chosen by the human command and revokes the active
   })
 })
 
-test('a completed pair already in the authority scope stays checked but is disabled', async () => {
+test('a completed pair already in the authority scope shows a kept-in-scope badge and stays in the next grant', async () => {
   const states: PortfolioAuthorityFeatureOption[] = [
     {
       name: 'done-one',
@@ -363,18 +363,32 @@ test('a completed pair already in the authority scope stays checked but is disab
     const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
     assert.equal(selectedRadio?.checked, true)
 
-    const done = section.querySelector<HTMLInputElement>('[data-authority-feature="done-one"]')
-    assert.ok(done, 'the completed pair is listed')
-    assert.equal(done.checked, true, 'the existing scope entry stays checked')
-    assert.equal(done.disabled, true, 'the completed pair cannot be edited any more')
-
     const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-completed]')
     assert.ok(details, 'the completed pair is collapsed into the completed group')
     assert.equal(details.open, false)
-    assert.equal(details.contains(done), true)
 
-    await click(done)
-    assert.equal(done.checked, true, 'a click cannot silently clear the existing scope entry')
+    const doneRow = section.querySelector<HTMLElement>('[data-authority-feature-row="done-one"]')
+    assert.ok(doneRow, 'the completed pair is listed')
+    assert.equal(details.contains(doneRow), true)
+    assert.equal(doneRow.querySelector('input'), null, 'the completed pair has no checkbox (not even a disabled one)')
+    assert.equal(
+      section.querySelector('[data-authority-feature="done-one"]'),
+      null,
+      'no checkbox is addressed by the completed feature name',
+    )
+    assert.equal(
+      doneRow.querySelector<HTMLElement>('[data-authority-feature-completed-mark]')?.textContent,
+      '✓ Completed',
+    )
+
+    const kept = doneRow.querySelector<HTMLElement>('[data-authority-feature-in-scope]')
+    assert.ok(kept, 'the row discloses that the pair is already in the selected scope')
+    assert.equal(kept.textContent, 'Already in the selected scope (kept)')
+    assert.equal(kept.tagName, 'SPAN')
+
+    // Clicking the completed row cannot silently drop the existing scope entry.
+    await click(doneRow)
+    assert.ok(doneRow.querySelector('[data-authority-feature-in-scope]'), 'the scope entry is not cleared by a click')
 
     const alpha = section.querySelector<HTMLInputElement>('[data-authority-feature="alpha"]')
     assert.ok(alpha, 'the unfinished pair is listed')
@@ -392,6 +406,12 @@ test('a completed pair already in the authority scope stays checked but is disab
         { workspace: '/w/one', feature: 'alpha' },
       ],
     })
+
+    // Reloading the granted record keeps showing the completed pair as kept.
+    const doneAfterGrant = section.querySelector<HTMLElement>('[data-authority-feature-row="done-one"]')
+    assert.ok(doneAfterGrant)
+    assert.equal(doneAfterGrant.querySelector('input'), null)
+    assert.ok(doneAfterGrant.querySelector('[data-authority-feature-in-scope]'))
   })
 })
 

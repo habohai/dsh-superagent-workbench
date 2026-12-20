@@ -111,7 +111,8 @@ function authorityPairFromKey(key: string): PortfolioAuthorityItem {
 /**
  * A feature is complete exactly when the projection says so: `done` (all
  * tickets done and the overall review passed) or `unreviewed` (all tickets
- * done, overall review not recorded yet). No ticket is counted again here.
+ * done, overall review not recorded yet). Both have no ready ticket and no
+ * remaining ticket work a run could start. No ticket is counted again here.
  * Any other stage, an unknown stage, or an older Host response without a
  * projection leaves the row selectable.
  */
@@ -676,30 +677,59 @@ export function WorkspacePanel({
     completed: boolean,
   ): ReactNode => {
     const key = authorityPairKey({ workspace: workspace.root, feature })
-    return (
-      <label
-        key={key}
-        data-authority-feature-row={feature}
-        style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}
-      >
-        <input
-          type="checkbox"
-          data-authority-workspace={workspace.root}
-          data-authority-feature={feature}
-          checked={authorityPairs.includes(key)}
-          disabled={completed}
-          aria-label={t('authority.pairAria', {
-            workspace: workspace.title,
-            feature,
-          })}
-          onChange={() => {
-            if (!completed) toggleAuthorityPair(key)
-          }}
-        />
+    const inScope = authorityPairs.includes(key)
+    const rowStyle = { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } as const
+    // A completed row is not a control: it has no checkbox and no checked
+    // state. The fixed mark says "completed"; a separate non-interactive badge
+    // tells that an existing selected-scope entry is being kept.
+    const content = (
+      <>
+        {completed
+          ? (
+            <span data-authority-feature-completed-mark style={featureStateBadge}>
+              {t('authority.completedMark')}
+            </span>
+          )
+          : (
+            <input
+              type="checkbox"
+              data-authority-workspace={workspace.root}
+              data-authority-feature={feature}
+              checked={inScope}
+              aria-label={t('authority.pairAria', {
+                workspace: workspace.title,
+                feature,
+              })}
+              onChange={() => toggleAuthorityPair(key)}
+            />
+          )}
         <span>{feature}</span>
         {state === undefined ? null : authorityFeatureStateBadges(state, t)}
-      </label>
+        {completed && inScope
+          ? (
+            <span data-authority-feature-in-scope style={featureStateBadge}>
+              {t('authority.inScope')}
+            </span>
+          )
+          : null}
+      </>
     )
+    return completed
+      ? (
+        <div
+          key={key}
+          data-authority-feature-row={feature}
+          data-authority-feature-completed-row="true"
+          style={rowStyle}
+        >
+          {content}
+        </div>
+      )
+      : (
+        <label key={key} data-authority-feature-row={feature} style={rowStyle}>
+          {content}
+        </label>
+      )
   }
 
   return (
@@ -847,6 +877,12 @@ export function WorkspacePanel({
                                             >
                                               {t('authority.completed', { count: completedRows.length })}
                                             </summary>
+                                            <div
+                                              data-authority-feature-completed-note
+                                              style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                                            >
+                                              {t('authority.completedNote')}
+                                            </div>
                                             {completedRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, true))}
                                           </details>
                                         )}
