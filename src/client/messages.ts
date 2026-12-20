@@ -313,6 +313,7 @@ export const en = {
   'activity.flag.blocked': 'blocked',
   'activity.flag.awaiting-human': 'awaiting human',
   'activity.flag.repair-request': 'repair request',
+  'activity.flag.archived': 'archived',
   'activity.wait.integrate': 'waiting for {kind} {task} · running {seconds}s',
   'activity.wait.integrateQueued': 'waiting for {kind} {task} · queued',
   'activity.wait.review': 'waiting for overall review · waited {seconds}s',
@@ -362,6 +363,16 @@ export const en = {
   'error.host.requirement-handoff-failed': '{message}',
   'command.summary.runRequirement': 'Handed requirement {feature} to the Portfolio Controller',
   'command.detail.runRequirement': 'Hands one ready requirement to the Portfolio Controller via the Host; the Domain Lead issues no run grant.',
+  'featureArchive.action': 'Archive',
+  'featureArchive.archiving': 'Archiving…',
+  'featureArchive.aria': 'Archive feature {feature}',
+  'featureArchive.archived': 'Archived ({count})',
+  'featureArchive.archivedNote': 'Archived features are skipped by full reads and automatic scheduling. Restore one to put it back.',
+  'featureArchive.restore': 'Restore',
+  'featureArchive.restoring': 'Restoring…',
+  'featureArchive.restoreAria': 'Restore feature {feature}',
+  'featureArchive.archiveFailed': 'Could not archive {feature}: {message}',
+  'featureArchive.restoreFailed': 'Could not restore {feature}: {message}',
 } as const
 
 export type MessageKey = keyof typeof en
@@ -668,6 +679,7 @@ export const zh: Record<MessageKey, string> = {
   'activity.flag.blocked': '阻塞',
   'activity.flag.awaiting-human': '等待人工',
   'activity.flag.repair-request': '修复请求',
+  'activity.flag.archived': '已归档',
   'activity.wait.integrate': '等 {kind} {task} · 已运行 {seconds}s',
   'activity.wait.integrateQueued': '等 {kind} {task} · 排队中',
   'activity.wait.review': '等整体验收 · 已等待 {seconds}s',
@@ -717,6 +729,16 @@ export const zh: Record<MessageKey, string> = {
   'error.host.requirement-handoff-failed': '交给总控失败：{message}',
   'command.summary.runRequirement': '已把需求 {feature} 交给总控',
   'command.detail.runRequirement': '经 Host 把一条可运行需求交给总控；领域主责自身不出 grant。',
+  'featureArchive.action': '归档',
+  'featureArchive.archiving': '归档中…',
+  'featureArchive.aria': '归档 feature {feature}',
+  'featureArchive.archived': '已归档 ({count})',
+  'featureArchive.archivedNote': '已归档的 feature 不参与全量读取与自动调度；恢复后会重新出现在需求列表中。',
+  'featureArchive.restore': '恢复',
+  'featureArchive.restoring': '恢复中…',
+  'featureArchive.restoreAria': '恢复 feature {feature}',
+  'featureArchive.archiveFailed': '无法归档 {feature}：{message}',
+  'featureArchive.restoreFailed': '无法恢复 {feature}：{message}',
 }
 
 /** Locale bundles handed to the DSH locale runtime. */

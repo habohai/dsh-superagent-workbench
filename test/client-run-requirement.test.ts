@@ -234,6 +234,9 @@ function workspaceOptionOf(options: RenderOptions) {
     root: workspace.root,
     title: workspace.title,
     features: rows.map(row => row.feature),
+    // The current Host always returns the read-only archive list; this suite
+    // has no archived feature, so the archived group stays absent.
+    archived: [],
     ...(options.omitFeatureStates === true
       ? {}
       : {

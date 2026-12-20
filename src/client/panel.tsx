@@ -194,10 +194,12 @@ function requirementRowGroup(state: PortfolioAuthorityFeatureOption | undefined)
 /** One row of the "Run this requirement" block together with its group. */
 interface RequirementListRow extends PlanningRequirementRow {
   group: RequirementRowGroup
+  /** The projected stage when the Host returned a projection. */
+  stage?: PortfolioAuthorityFeatureOption['stage']
 }
 
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
-  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
+  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request' || flag === 'archived') {
     return t(`activity.flag.${flag}`)
   }
   return flag
@@ -221,7 +223,7 @@ function authorityFeatureStateAt(
  * projection. Nothing is counted or derived again here.
  */
 function authorityFeatureStateBadges(
-  state: PortfolioAuthorityFeatureOption,
+  state: Pick<PortfolioAuthorityFeatureOption, 'stage' | 'flags' | 'counts' | 'degraded'>,
   t: Translator,
 ): ReactNode {
   return (
@@ -421,6 +423,12 @@ export function WorkspacePanel({
   const [requirementBusy, setRequirementBusy] = useState<string | undefined>()
   const [requirementHanded, setRequirementHanded] = useState<string[]>([])
   const [requirementError, setRequirementError] = useState<{ feature: string; error: PanelError } | undefined>()
+  // The feature whose archive / restore command is in flight, and the last
+  // archive failure (the readable Host message kept verbatim).
+  const [archiveBusy, setArchiveBusy] = useState<string | undefined>()
+  const [archiveError, setArchiveError] = useState<
+    { feature: string; action: 'archive' | 'restore'; message: string } | undefined
+  >()
   const [authorityStatus, setAuthorityStatus] = useState<PortfolioAuthorityStatusResult | undefined>()
   const [authorityOptions, setAuthorityOptions] = useState<PortfolioAuthorityWorkspaceOption[]>([])
   const [authorityMode, setAuthorityMode] = useState<'all' | 'selected'>('all')
@@ -451,6 +459,8 @@ export function WorkspacePanel({
     setRequirementBusy(undefined)
     setRequirementHanded([])
     setRequirementError(undefined)
+    setArchiveBusy(undefined)
+    setArchiveError(undefined)
     // Never show (or reuse) a previous Session's authority facts while the
     // new Session's overview and role-scoped read are still in flight.
     setSessionRole(undefined)
@@ -750,6 +760,38 @@ export function WorkspacePanel({
     }
   }
 
+  /**
+   * Archive or restore one feature through the shared `superagent-workspace`
+   * command. On success both the role-scoped authority read (the requirement
+   * rows and the `已归档 (N)` list) and the overview are refreshed, so the
+   * lists agree with what the Host now records. A failure keeps the lists and
+   * shows the readable Host reason.
+   */
+  const changeFeatureArchive = async (
+    action: 'archive' | 'restore',
+    feature: string,
+  ): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || activeRole !== 'domain-lead') return
+    setArchiveBusy(feature)
+    setArchiveError(undefined)
+    try {
+      await run(sessionId, {
+        action: action === 'archive' ? 'archive-feature' : 'unarchive-feature',
+        feature,
+      })
+      await loadAuthority(activeRole)
+      await refresh(true)
+    } catch (caught) {
+      setArchiveError({
+        feature,
+        action,
+        message: caught instanceof Error ? caught.message : String(caught),
+      })
+    } finally {
+      setArchiveBusy(undefined)
+    }
+  }
+
   const stopActiveRun = async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '' || stopRun === undefined) return
     setStopBusy(true)
@@ -962,10 +1004,14 @@ export function WorkspacePanel({
       // being a requirement the panel may start.
       ready: state !== undefined && state.stage === 'ready' && state.hasSpec && state.counts.ready > 0,
       group: requirementRowGroup(state),
-      ...(state === undefined ? {} : { hasSpec: state.hasSpec }),
+      ...(state === undefined ? {} : { hasSpec: state.hasSpec, stage: state.stage }),
       ...(state?.degraded === undefined ? {} : { degraded: state.degraded }),
     }
   })
+  // The read-only archive list of this role-scoped Workspace option. An older
+  // Host omits it entirely: the panel then shows no archive controls at all.
+  const archivedRows = boundAuthorityOption?.archived
+  const archiveSupported = archivedRows !== undefined
   const directRequirementRows = requirementRows.filter(row => row.group === 'direct')
   const inProgressRequirementRows = requirementRows.filter(row => row.group === 'in-progress')
   const emptyRequirementRows = requirementRows.filter(row => row.group === 'empty')
@@ -1101,6 +1147,22 @@ export function WorkspacePanel({
                   : busy
                     ? t('runRequirement.submitting')
                     : t('runRequirement.action')}
+              </button>
+            )
+            : null}
+          {archiveSupported && row.stage === 'done'
+            ? (
+              <button
+                type="button"
+                data-feature-archive-button={row.feature}
+                aria-label={t('featureArchive.aria', { feature: row.feature })}
+                disabled={archiveBusy !== undefined}
+                onClick={() => { void changeFeatureArchive('archive', row.feature) }}
+                style={secondaryButton}
+              >
+                {archiveBusy === row.feature
+                  ? t('featureArchive.archiving')
+                  : t('featureArchive.action')}
               </button>
             )
             : null}
@@ -1617,6 +1679,69 @@ export function WorkspacePanel({
                       )}
                   </div>
                   )}
+
+            {archivedRows !== undefined && archivedRows.length > 0
+              ? (
+                <details
+                  data-feature-archive-archived
+                  style={{ marginTop: 8 }}
+                >
+                  <summary
+                    data-feature-archive-archived-summary
+                    style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                  >
+                    {t('featureArchive.archived', { count: archivedRows.length })}
+                  </summary>
+                  <div
+                    data-feature-archive-archived-note
+                    style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                  >
+                    {t('featureArchive.archivedNote')}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {archivedRows.map(state => (
+                      <div
+                        key={state.feature}
+                        data-feature-archive-archived-row={state.feature}
+                        style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                      >
+                        <span style={{ fontWeight: 500 }}>{state.feature}</span>
+                        {authorityFeatureStateBadges(state, t)}
+                        <button
+                          type="button"
+                          data-feature-archive-restore={state.feature}
+                          aria-label={t('featureArchive.restoreAria', { feature: state.feature })}
+                          disabled={archiveBusy !== undefined}
+                          onClick={() => { void changeFeatureArchive('restore', state.feature) }}
+                          style={secondaryButton}
+                        >
+                          {archiveBusy === state.feature
+                            ? t('featureArchive.restoring')
+                            : t('featureArchive.restore')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )
+              : null}
+
+            {archiveError === undefined
+              ? null
+              : (
+                <div
+                  role="alert"
+                  data-feature-archive-error={archiveError.feature}
+                  style={{ color: danger, fontSize: 12, marginTop: 6, overflowWrap: 'anywhere' }}
+                >
+                  {t(
+                    archiveError.action === 'archive'
+                      ? 'featureArchive.archiveFailed'
+                      : 'featureArchive.restoreFailed',
+                    { feature: archiveError.feature, message: archiveError.message },
+                  )}
+                </div>
+              )}
 
             {requirementDisabledReason === undefined
               ? null
