@@ -80,6 +80,7 @@
 - 旧票缺少执行字段时按 `draft` 处理（`src/task-tickets.ts` 的 `DEFAULT_EXECUTION_STATE` 是唯一默认值；读取不写回票面，后续写入时才补上 `**Execution:**`）；`Blocked by` 支持票号、feature 限定 id 或唯一标题，未解析/歧义的阻塞项使任务不适格并报告。
 - Task worktree：`<workspace>/.scratch/<feature>/worktrees/<NN>-<slug>/<repo>`，每仓库一棵，分支 `task/<feature>/<NN>-<slug>`，从创建时需求 HEAD 建立；已分配分支可 fetch / push、可创建 PR，但不 rebase 到需求分支（集成仍是非快进 merge；见 [仓库与主干](repos.md)）。
 - 创建前检查需求 Worktree 干净（含未跟踪，忽略规则除外）；不干净就拒绝，不 stash/提交/reset。拒绝的错误文本列出 `git status --porcelain` 的具体路径（每仓库至多前 5 个，其余给数量），区分未提交修改（uncommitted modifications）与未跟踪文件（untracked files），并提示常见原因是领域主责直接改了仓库文件；同一文本进入 run 的 `stopMessage` 与派生的 need_you 行。
+- `superagent_task` 的 `set_execution` 成功把票转为 `done` 后，自动对该票尝试一次与 `cleanup_worktree` 相同的 cleanup；`integrate` 成功后既有的自动 cleanup 行为不变（已清过的再尝试是 no-op）。守卫不变：只有 `execution=done` 才清，任务分支有未合并提交不删，任务 worktree 脏（含未跟踪文件）时保留现场，外来路径/分支拒绝清理。清理成功会移除干净的任务 worktree 与任务分支；清理失败不回滚成功的 `done`，现场保留，结果里以 `cleanup.error` 和 `message` 给出可读原因。
 - Task Packet 五块校验：任务契约、逐 repo 资源、仅人确认的事实、权限与工具、交付契约；不建持久化文件，Worker Session log 是实际输入记录。
 - Worker 通过官方 subagent `spawn` 非继承启动，cwd 为任务根目录（只读 Task 为 Workspace 根）；初始输入只含 Task Packet。Worker 的 cwd 不变：任务根目录位于 feature 目录之下，DSH 的 AGENTS.md 链（项目根到 cwd 之间）也会带上 `.scratch/<feature>/AGENTS.md`；编排者自己的 cwd 是 `.scratch/<feature>/`（见 runs 域文档）。
 - Worker 的 `startActivation` label 是 `Worker · <taskId>`，spawn `name` 是 `worker-<taskId 的 slug>-<workerId 前 8 位>`；与编排者的 `编排者 · <feature>` / `Orchestrator · <feature>` label 和 `orchestrator-` name 一起，让 DSH 自带「子智能体」分栏可区分角色、`path` 与悬停「来自：…」显示层级（DSH 的分栏本身不改）。
