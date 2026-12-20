@@ -43,7 +43,28 @@ interface CommandExecution {
 
 type Translator = (key: string, params?: Record<string, string | number>) => string
 
-function loadClient(): ClientModule {
+interface FakeResponse {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+interface ReadCall {
+  action: string
+  sessionId: string
+}
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
+function loadClient(options: { fetch?: FakeFetch } = {}): ClientModule {
   let factory: ((require: NodeRequire) => ClientModule) | undefined
   let id: string | undefined
   const window = {
@@ -53,9 +74,14 @@ function loadClient(): ClientModule {
         factory = entry.factory
       },
     },
+    ...(options.fetch === undefined ? {} : { location: { origin: 'http://localhost' } }),
   }
   const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
   assert.equal(id, 'dsh-superagent-workbench')
   assert.ok(factory)
   return factory(require)
@@ -147,6 +173,9 @@ interface RequirementRow {
   hasSpec?: boolean
   readyTasks?: string[]
   degraded?: string
+  stage?: string
+  flags?: string[]
+  counts?: { total: number; done: number; blocked: number; ready: number }
 }
 
 interface Scenario {
@@ -154,6 +183,8 @@ interface Scenario {
   requirements?: RequirementRow[]
   requirementsError?: { code: string; message: string }
   runRequirement?: (feature: string) => { ok: true; value: unknown } | { ok: false; code: string; message: string }
+  /** Simulate an older Host whose authority options carry no featureStates. */
+  omitFeatureStates?: boolean
 }
 
 function createHarness(scenario: Scenario) {
@@ -166,36 +197,6 @@ function createHarness(scenario: Scenario) {
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
     assert.equal(attachments.length, 0)
     const workspacePrefix = '/superagent-workspace '
-    const authorityPrefix = '/superagent-authority '
-    if (line.startsWith(authorityPrefix)) {
-      const payload = JSON.parse(line.slice(authorityPrefix.length)) as Record<string, unknown>
-      requests.push({ agentId, command: 'superagent-authority', payload, line })
-      if (payload.action === 'status') {
-        return commandSuccess({ openDecisions: [], message: 'No run authority is recorded.' })
-      }
-      if (payload.action === 'options') {
-        if (scenario.requirementsError !== undefined) {
-          return commandFailure(scenario.requirementsError.code, scenario.requirementsError.message)
-        }
-        const rows = scenario.requirements ?? []
-        return commandSuccess({
-          workspaces: [{
-            root: workspace.root,
-            title: workspace.title,
-            features: rows.map(row => row.feature),
-            featureStates: rows.map(row => ({
-              name: row.feature,
-              hasSpec: row.hasSpec ?? true,
-              stage: row.ready ? 'ready' : 'empty',
-              flags: [],
-              counts: { total: 1, done: 0, blocked: 0, ready: row.ready ? 1 : 0 },
-            })),
-          }],
-          message: 'options',
-        })
-      }
-      return commandFailure('invalid-request', `unsupported authority action ${String(payload.action)}`)
-    }
     assert.ok(line.startsWith(workspacePrefix), `unexpected command line ${line}`)
     const payload = JSON.parse(line.slice(workspacePrefix.length)) as Record<string, unknown>
     requests.push({ agentId, command: 'superagent-workspace', payload, line })
@@ -203,6 +204,7 @@ function createHarness(scenario: Scenario) {
       return commandSuccess({
         workspaces: [workspace],
         init: { found: false },
+        role: workspace.planningSessionId === 'session-1' ? 'domain-lead' : 'other',
       })
     }
     if (payload.action === 'need-you') {
@@ -225,15 +227,55 @@ interface RenderOptions extends Scenario {
   t?: Translator
 }
 
+function workspaceOptionOf(options: RenderOptions) {
+  const workspace = options.workspace ?? WORKSPACE
+  const rows = options.requirements ?? []
+  return {
+    root: workspace.root,
+    title: workspace.title,
+    features: rows.map(row => row.feature),
+    // The current Host always returns the read-only archive list; this suite
+    // has no archived feature, so the archived group stays absent.
+    archived: [],
+    ...(options.omitFeatureStates === true
+      ? {}
+      : {
+        featureStates: rows.map(row => ({
+          name: row.feature,
+          hasSpec: row.hasSpec ?? true,
+          stage: row.stage ?? (row.ready ? 'ready' : 'empty'),
+          flags: row.flags ?? [],
+          counts: row.counts ?? { total: 1, done: 0, blocked: 0, ready: row.ready ? 1 : 0 },
+        })),
+      }),
+  }
+}
+
 async function withPanel(
   options: RenderOptions,
   run: (context: {
     container: HTMLElement
     rerender: (t: Translator) => Promise<void>
     parsedRequests: () => PanelRequest[]
+    reads: ReadCall[]
   }) => Promise<void>,
 ) {
-  const mod = loadClient()
+  const reads: ReadCall[] = []
+  const fetch: FakeFetch = async (input) => {
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
+    if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
+    reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
+    if (options.requirementsError !== undefined) {
+      return jsonResponse({
+        error: { code: options.requirementsError.code, message: options.requirementsError.message },
+      }, 403)
+    }
+    // The panel is the Domain Lead of session-1 in this suite: the Host
+    // returns only its own Workspace's feature options and no authority data.
+    return jsonResponse({ role: 'domain-lead', workspace: workspaceOptionOf(options) })
+  }
+  const mod = loadClient({ fetch })
   const harness = createHarness(options)
   const registrations: Registration[] = []
   const ctx = {
@@ -283,6 +325,7 @@ async function withPanel(
       container,
       rerender,
       parsedRequests: () => harness.requests,
+      reads,
     })
   } finally {
     await act(async () => {
@@ -305,39 +348,318 @@ function buttonOf(container: HTMLElement, feature: string): HTMLButtonElement {
   return button
 }
 
+function rowOf(container: HTMLElement, feature: string): HTMLElement {
+  const row = rows(container).find(entry => entry.getAttribute('data-run-requirement-feature') === feature)
+  assert.ok(row, `row for ${feature} is rendered`)
+  return row
+}
+
+function directRows(container: HTMLElement): HTMLElement[] {
+  return rows(container).filter(row => row.closest('details') === null)
+}
+
 const TWO_REQUIREMENTS: RequirementRow[] = [
-  { feature: 'alpha', hasSpec: true, ready: true, readyTasks: ['alpha/01'] },
-  { feature: 'beta', hasSpec: true, ready: false, readyTasks: [] },
+  { feature: 'alpha', hasSpec: true, ready: true, readyTasks: ['alpha/01'], stage: 'ready' },
+  { feature: 'beta', hasSpec: true, ready: false, readyTasks: [], stage: 'empty' },
 ]
 
-test('the planning panel lists this Workspace requirements with name and runnable state', async () => {
-  await withPanel({ requirements: TWO_REQUIREMENTS }, async ({ container, parsedRequests }) => {
+/**
+ * One requirement per feature-state projection stage: done / unreviewed are
+ * completed, empty has no spec, running / waiting are in progress. Only the
+ * ready row is runnable; stalled / stopped stay directly listed but have no
+ * run button.
+ */
+const ALL_STAGE_REQUIREMENTS: RequirementRow[] = [
+  {
+    feature: 'done-one',
+    ready: false,
+    stage: 'done',
+    flags: ['awaiting-human'],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+  },
+  {
+    feature: 'ready-one',
+    ready: true,
+    stage: 'ready',
+    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+  },
+  {
+    feature: 'unreviewed-one',
+    ready: false,
+    stage: 'unreviewed',
+    flags: ['repair-request'],
+    counts: { total: 3, done: 3, blocked: 0, ready: 0 },
+  },
+  {
+    feature: 'running-one',
+    ready: false,
+    stage: 'running',
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+  },
+  {
+    feature: 'waiting-one',
+    ready: false,
+    stage: 'waiting',
+    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+  },
+  {
+    feature: 'stalled-one',
+    ready: false,
+    stage: 'stalled',
+    flags: ['blocked'],
+    counts: { total: 2, done: 0, blocked: 1, ready: 0 },
+  },
+  {
+    feature: 'stopped-one',
+    ready: false,
+    stage: 'stopped',
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+  },
+  {
+    feature: 'empty-one',
+    ready: false,
+    hasSpec: false,
+    stage: 'empty',
+    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+  },
+]
+
+/**
+ * A running / waiting feature still counts its pending unblocked tickets in
+ * `counts.ready` (`deriveFeatureState` does not clear the count for an
+ * in-progress run). The stage alone decides runnability: these rows must stay
+ * in the In progress group with no Runnable badge and no run button.
+ */
+const IN_PROGRESS_WITH_READY_TICKETS: RequirementRow[] = [
+  {
+    feature: 'running-with-ready',
+    ready: true,
+    stage: 'running',
+    counts: { total: 2, done: 0, blocked: 0, ready: 1 },
+  },
+  {
+    feature: 'waiting-with-ready',
+    ready: true,
+    stage: 'waiting',
+    counts: { total: 2, done: 1, blocked: 0, ready: 1 },
+  },
+  {
+    feature: 'ready-one',
+    ready: true,
+    stage: 'ready',
+    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+  },
+]
+
+test('the planning panel lists this Workspace requirements and only a ready row has a run button', async () => {
+  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container, parsedRequests, reads }) => {
     assert.ok(container.querySelector('[data-run-requirement]'), 'the requirement section is visible')
-    const rendered = rows(container)
-    assert.equal(rendered.length, 2)
     assert.deepEqual(
-      rendered.map(row => row.getAttribute('data-run-requirement-feature')),
-      ['alpha', 'beta'],
+      directRows(container).map(row => row.getAttribute('data-run-requirement-feature')),
+      ['ready-one', 'stalled-one', 'stopped-one'],
+      'only ready / stalled / stopped stay directly listed; the other stages are folded',
     )
-    assert.equal(rendered[0]!.getAttribute('data-run-requirement-ready'), 'true')
-    assert.equal(rendered[1]!.getAttribute('data-run-requirement-ready'), 'false')
-    assert.match(rendered[0]!.textContent ?? '', /alpha/)
-    assert.match(rendered[0]!.textContent ?? '', /Runnable/)
-    assert.match(rendered[1]!.textContent ?? '', /beta/)
-    assert.match(rendered[1]!.textContent ?? '', /Not runnable/)
-    assert.equal(buttonOf(container, 'alpha').disabled, false)
-    assert.equal(buttonOf(container, 'beta').disabled, true, 'a not-ready requirement cannot be handed over')
-    assert.equal(buttonOf(container, 'alpha').textContent?.trim(), 'Run this requirement')
-    assert.ok(
-      parsedRequests().some(request => request.command === 'superagent-authority'
-        && request.payload.action === 'options'),
-      'the requirement list comes from the Host\'s feature-state projection',
+    assert.equal(rowOf(container, 'ready-one').getAttribute('data-run-requirement-ready'), 'true')
+    assert.match(rowOf(container, 'ready-one').textContent ?? '', /Runnable/)
+    for (const feature of ['stalled-one', 'stopped-one']) {
+      const row = rowOf(container, feature)
+      assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
+      assert.match(row.textContent ?? '', /Not runnable/)
+      assert.equal(row.querySelector('[data-run-requirement-button]'), null, `${feature} has no run button`)
+      assert.equal(row.querySelector('button'), null, `${feature} has no clickable control`)
+    }
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-run-requirement-button]'))
+        .map(button => button.getAttribute('data-run-requirement-button')),
+      ['ready-one'],
+      'only the ready row carries a run button',
+    )
+    const button = buttonOf(container, 'ready-one')
+    assert.equal(button.disabled, false)
+    assert.equal(button.textContent?.trim(), 'Run this requirement')
+    assert.deepEqual(
+      reads,
+      [{ action: 'authority', sessionId: 'session-1' }],
+      'the requirement list comes from the scoped read route, not an authority command',
+    )
+    assert.equal(
+      parsedRequests().some(request => request.command === 'superagent-authority'),
+      false,
+      'no authority status / options command was written into the Domain Lead timeline',
     )
     assert.equal(
       parsedRequests().some(request => request.payload.action === 'run-requirement'),
       false,
       'listing a requirement does not hand it over',
     )
+  })
+})
+
+test('completed requirements fold into a closed group with only the feature state and no run button', async () => {
+  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container, parsedRequests }) => {
+    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-completed]')
+    assert.ok(group, 'the completed requirement group is rendered')
+    assert.equal(group.open, false, 'the completed requirement group is collapsed by default')
+    const summary = group.querySelector('summary')
+    assert.ok(summary, 'the group has a native expandable summary')
+    assert.match(summary.textContent ?? '', /Completed \(2\)/u)
+    const note = group.querySelector<HTMLElement>('[data-run-requirement-completed-note]')
+    assert.ok(note, 'the group explains why there is no button')
+    assert.match(note.textContent ?? '', /no "Run this requirement" button/u)
+    for (const feature of ['done-one', 'unreviewed-one']) {
+      const row = rowOf(container, feature)
+      assert.ok(group.contains(row), `${feature} lives inside the completed group`)
+      assert.equal(row.getAttribute('data-run-requirement-completed-row'), 'true')
+      assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
+      assert.match(row.textContent ?? '', /Not runnable/u)
+      assert.equal(row.querySelector('input'), null, 'no checkbox is rendered')
+      assert.equal(row.querySelector('[data-run-requirement-button]'), null, 'no run button is rendered')
+    }
+    assert.equal(group.querySelectorAll('[data-run-requirement-button]').length, 0)
+    for (const feature of ['ready-one', 'running-one', 'empty-one']) {
+      assert.equal(group.contains(rowOf(container, feature)), false, `${feature} is not in the completed group`)
+    }
+    assert.equal(parsedRequests().some(request => request.payload.action === 'run-requirement'), false)
+    await click(summary)
+    assert.equal(group.open, true, 'the summary expands the completed group')
+  })
+})
+
+test('running and waiting requirements fold into a closed In progress group with no run button', async () => {
+  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container }) => {
+    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-in-progress]')
+    assert.ok(group, 'the in-progress requirement group is rendered')
+    assert.equal(group.open, false, 'the in-progress requirement group is collapsed by default')
+    const summary = group.querySelector('summary')
+    assert.ok(summary, 'the group has a native expandable summary')
+    assert.match(summary.textContent ?? '', /In progress \(2\)/u)
+    assert.match(
+      group.querySelector<HTMLElement>('[data-run-requirement-in-progress-note]')?.textContent ?? '',
+      /no "Run this requirement" button/u,
+    )
+    for (const feature of ['running-one', 'waiting-one']) {
+      const row = rowOf(container, feature)
+      assert.ok(group.contains(row), `${feature} lives inside the in-progress group`)
+      assert.equal(row.getAttribute('data-run-requirement-in-progress-row'), 'true')
+      assert.equal(row.querySelector('[data-run-requirement-button]'), null)
+      assert.equal(row.querySelector('button'), null)
+    }
+    assert.equal(group.querySelectorAll('[data-run-requirement-button]').length, 0)
+    for (const feature of ['done-one', 'ready-one', 'stalled-one', 'empty-one']) {
+      assert.equal(group.contains(rowOf(container, feature)), false, `${feature} is not in the in-progress group`)
+    }
+    await click(summary)
+    assert.equal(group.open, true, 'the summary expands the in-progress group')
+  })
+})
+
+test('a running or waiting row with counts.ready > 0 stays in the In progress group without a run button or Runnable badge', async () => {
+  await withPanel({ requirements: IN_PROGRESS_WITH_READY_TICKETS }, async ({ container, parsedRequests }) => {
+    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-in-progress]')
+    assert.ok(group, 'the in-progress requirement group is rendered')
+    assert.equal(group.open, false, 'the in-progress requirement group is collapsed by default')
+    assert.match(group.querySelector('summary')?.textContent ?? '', /In progress \(2\)/u)
+    for (const feature of ['running-with-ready', 'waiting-with-ready']) {
+      const row = rowOf(container, feature)
+      assert.ok(group.contains(row), `${feature} lives inside the in-progress group`)
+      assert.equal(row.getAttribute('data-run-requirement-in-progress-row'), 'true')
+      assert.equal(
+        row.getAttribute('data-run-requirement-ready'),
+        'false',
+        `${feature} is not runnable despite counts.ready > 0`,
+      )
+      assert.equal(
+        row.querySelector('[data-run-requirement-state]')?.getAttribute('data-run-requirement-state'),
+        'not-ready',
+      )
+      assert.match(row.textContent ?? '', /Not runnable/u)
+      assert.equal(
+        row.textContent?.includes('Runnable') ?? false,
+        false,
+        `${feature} has no Runnable badge`,
+      )
+      assert.equal(row.querySelector('[data-run-requirement-button]'), null, `${feature} has no run button`)
+      assert.equal(row.querySelector('button'), null, `${feature} has no clickable control`)
+    }
+    assert.equal(
+      group.querySelectorAll('[data-run-requirement-button]').length,
+      0,
+      'no button exists anywhere inside the in-progress group',
+    )
+    assert.equal(group.querySelector('[data-run-requirement-state="ready"]'), null)
+    const ready = rowOf(container, 'ready-one')
+    assert.equal(group.contains(ready), false, 'the stage=ready row stays directly listed')
+    assert.equal(ready.getAttribute('data-run-requirement-ready'), 'true')
+    assert.match(ready.textContent ?? '', /Runnable/u)
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-run-requirement-button]'))
+        .map(button => button.getAttribute('data-run-requirement-button')),
+      ['ready-one'],
+      'only the stage=ready row renders a run button',
+    )
+    assert.equal(buttonOf(container, 'ready-one').disabled, false)
+    assert.equal(parsedRequests().some(request => request.payload.action === 'run-requirement'), false)
+  })
+})
+
+test('no-spec requirements fold into a closed No spec group with no run button', async () => {
+  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container }) => {
+    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-empty-group]')
+    assert.ok(group, 'the no-spec requirement group is rendered')
+    assert.equal(group.open, false, 'the no-spec requirement group is collapsed by default')
+    const summary = group.querySelector('summary')
+    assert.ok(summary, 'the group has a native expandable summary')
+    assert.match(summary.textContent ?? '', /No spec \(1\)/u)
+    assert.match(
+      group.querySelector<HTMLElement>('[data-run-requirement-empty-group-note]')?.textContent ?? '',
+      /no "Run this requirement" button/u,
+    )
+    const row = rowOf(container, 'empty-one')
+    assert.ok(group.contains(row), 'empty-one lives inside the no-spec group')
+    assert.equal(row.getAttribute('data-run-requirement-empty-row'), 'true')
+    assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
+    assert.equal(row.querySelector('[data-run-requirement-button]'), null)
+    assert.equal(row.querySelector('button'), null)
+    assert.equal(group.querySelectorAll('[data-run-requirement-button]').length, 0)
+    for (const feature of ['done-one', 'ready-one', 'running-one', 'stalled-one']) {
+      assert.equal(group.contains(rowOf(container, feature)), false, `${feature} is not in the no-spec group`)
+    }
+    await click(summary)
+    assert.equal(group.open, true, 'the summary expands the no-spec group')
+  })
+})
+
+test('the requirement group copy follows the Client zh dictionary', async () => {
+  const mod = loadClient()
+  assert.equal(mod.messages.zh['runRequirement.completed'], '已完成 ({count})')
+  assert.equal(mod.messages.zh['runRequirement.emptyGroup'], '无 spec ({count})')
+  assert.equal(mod.messages.zh['runRequirement.inProgress'], '进行中 ({count})')
+  assert.equal(mod.messages.en['runRequirement.completed'], 'Completed ({count})')
+  assert.equal(mod.messages.en['runRequirement.emptyGroup'], 'No spec ({count})')
+  assert.equal(mod.messages.en['runRequirement.inProgress'], 'In progress ({count})')
+  assert.match(mod.messages.zh['runRequirement.completedNote'] ?? '', /没有「运行此需求」按钮/u)
+  assert.match(mod.messages.en['runRequirement.completedNote'] ?? '', /no "Run this requirement" button/u)
+
+  const zh = translator(mod.messages.zh)
+  await withPanel({ requirements: ALL_STAGE_REQUIREMENTS, t: zh }, async ({ container }) => {
+    assert.match(
+      container.querySelector<HTMLElement>('[data-run-requirement-completed] summary')?.textContent ?? '',
+      /已完成 \(2\)/u,
+    )
+    assert.match(
+      container.querySelector<HTMLElement>('[data-run-requirement-empty-group] summary')?.textContent ?? '',
+      /无 spec \(1\)/u,
+    )
+    assert.match(
+      container.querySelector<HTMLElement>('[data-run-requirement-in-progress] summary')?.textContent ?? '',
+      /进行中 \(2\)/u,
+    )
+    for (const group of ['completed', 'empty-group', 'in-progress']) {
+      assert.match(
+        container.querySelector<HTMLElement>(`[data-run-requirement-${group}-note]`)?.textContent ?? '',
+        /没有「运行此需求」按钮/u,
+      )
+    }
   })
 })
 
@@ -437,14 +759,12 @@ test('a failed handoff shows the readable Host reason and leaves the button retr
   })
 })
 
-test('without any requirement the panel renders a disabled button with the reason', async () => {
+test('without any requirement the panel renders an empty line and the reason, but no dead run button', async () => {
   await withPanel({ requirements: [] }, async ({ container }) => {
     assert.ok(container.querySelector('[data-run-requirement]'))
     assert.ok(container.querySelector('[data-run-requirement-empty]'))
-    const button = container.querySelector<HTMLButtonElement>('[data-run-requirement-button]')
-    assert.ok(button, 'the disabled button is rendered')
-    assert.equal(button.disabled, true)
-    assert.equal(button.textContent?.trim(), 'Run this requirement')
+    assert.equal(container.querySelector('[data-run-requirement-button]'), null, 'no dead run button is rendered')
+    assert.equal(container.querySelector('[data-run-requirement] button'), null)
     const reason = container.querySelector<HTMLElement>('[data-run-requirement-disabled-reason]')
     assert.ok(reason)
     assert.match(reason.textContent ?? '', /No requirement is selectable/)
@@ -452,15 +772,48 @@ test('without any requirement the panel renders a disabled button with the reaso
   })
 })
 
-test('when no requirement is runnable every button is disabled with a reason', async () => {
+test('when no requirement is runnable the panel shows the reason and renders no run button', async () => {
   await withPanel({
-    requirements: [{ feature: 'beta', hasSpec: true, ready: false, readyTasks: [] }],
+    requirements: [
+      {
+        feature: 'stalled-one',
+        ready: false,
+        stage: 'stalled',
+        counts: { total: 2, done: 0, blocked: 1, ready: 0 },
+      },
+      {
+        feature: 'empty-one',
+        ready: false,
+        hasSpec: false,
+        stage: 'empty',
+        counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+      },
+    ],
   }, async ({ container }) => {
-    assert.equal(rows(container).length, 1)
-    assert.equal(buttonOf(container, 'beta').disabled, true)
+    assert.equal(rows(container).length, 2)
+    assert.equal(container.querySelector('[data-run-requirement-button]'), null, 'no non-runnable row has a button')
+    assert.equal(rowOf(container, 'stalled-one').querySelector('button'), null)
     const reason = container.querySelector<HTMLElement>('[data-run-requirement-disabled-reason]')
     assert.ok(reason)
     assert.match(reason.textContent ?? '', /No requirement is runnable now/)
+  })
+})
+
+test('an older Host without featureStates leaves the rows ungrouped and renders no run button', async () => {
+  await withPanel({
+    requirements: TWO_REQUIREMENTS,
+    omitFeatureStates: true,
+  }, async ({ container }) => {
+    assert.deepEqual(
+      rows(container).map(row => row.getAttribute('data-run-requirement-feature')),
+      ['alpha', 'beta'],
+    )
+    assert.equal(container.querySelector('[data-run-requirement] details'), null, 'no projection means no grouping')
+    assert.equal(container.querySelector('[data-run-requirement-button]'), null, 'no projection means no proven-ready row')
+    for (const row of rows(container)) {
+      assert.equal(row.getAttribute('data-run-requirement-ready'), 'false')
+      assert.match(row.textContent ?? '', /Not runnable/u)
+    }
   })
 })
 

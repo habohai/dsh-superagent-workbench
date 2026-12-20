@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
 import type { PortfolioAuthorityFeatureOption } from '../src/client/api.js'
+import type { WorkspacePanelAuthoritySummary } from '../src/panel-read-contract.js'
 
 const require = createRequire(import.meta.url)
 
@@ -41,7 +42,30 @@ interface AuthorityRequest {
   reason?: string
 }
 
-function loadClient(): ClientModule {
+type PanelRole = 'controller' | 'domain-lead' | 'orchestrator' | 'worker' | 'other'
+
+interface FakeResponse {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+interface ReadCall {
+  action: string
+  sessionId: string
+}
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
+function loadClient(options: { fetch?: FakeFetch } = {}): ClientModule {
   let factory: ((require: NodeRequire) => ClientModule) | undefined
   let id: string | undefined
   const window = {
@@ -51,9 +75,14 @@ function loadClient(): ClientModule {
         factory = entry.factory
       },
     },
+    ...(options.fetch === undefined ? {} : { location: { origin: 'http://localhost' } }),
   }
   const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
   assert.equal(id, 'dsh-superagent-workbench')
   assert.ok(factory)
   return factory(require)
@@ -120,6 +149,9 @@ interface AuthorityHarness {
   requests: AuthorityRequest[]
   record: () => AuthorityRecord | undefined
   authorityRun: (sessionId: string | undefined, request: AuthorityRequest) => Promise<unknown>
+  statusValue: () => unknown
+  optionsValue: () => unknown
+  workspaceOption: (root: string) => { root: string; title: string; features: string[]; featureStates?: PortfolioAuthorityFeatureOption[] } | undefined
 }
 
 function createAuthorityHarness(options: {
@@ -132,21 +164,19 @@ function createAuthorityHarness(options: {
     { root: '/w/one', title: 'One', features: ['alpha', 'beta'] },
     { root: '/w/two', title: 'Two', features: ['gamma'] },
   ]
+  const statusValue = (): unknown => ({
+    ...(record === undefined ? {} : { authority: record }),
+    openDecisions: ['command name', 'scope UI', 'granter'],
+    message: record === undefined ? 'no authority' : 'authority',
+  })
+  const optionsValue = (): unknown => ({ workspaces, message: 'options' })
   const authorityRun = async (
     _sessionId: string | undefined,
     request: AuthorityRequest,
   ): Promise<unknown> => {
     requests.push(structuredClone(request))
-    if (request.action === 'status') {
-      return {
-        ...(record === undefined ? {} : { authority: record }),
-        openDecisions: ['command name', 'scope UI', 'granter'],
-        message: record === undefined ? 'no authority' : 'authority',
-      }
-    }
-    if (request.action === 'options') {
-      return { workspaces, message: 'options' }
-    }
+    if (request.action === 'status') return statusValue()
+    if (request.action === 'options') return optionsValue()
     if (request.action === 'grant') {
       record = {
         id: 'authority-1',
@@ -168,19 +198,107 @@ function createAuthorityHarness(options: {
     }
     return { status: 'revoked', authority: record, message: 'revoked' }
   }
-  return { requests, record: () => record, authorityRun }
+  return {
+    requests,
+    record: () => record,
+    authorityRun,
+    statusValue,
+    optionsValue,
+    workspaceOption: root => workspaces.find(workspace => workspace.root === root),
+  }
+}
+
+/** The read-only summary the real Host projects onto one Domain Lead Workspace. */
+function summarizeForDomainLead(
+  record: AuthorityRecord | undefined,
+  workspace: { root: string; features: string[] },
+): WorkspacePanelAuthoritySummary {
+  if (record === undefined || record.status !== 'active') return { inScope: false, features: [] }
+  if (record.scope.kind === 'all') {
+    return {
+      inScope: true,
+      features: [...workspace.features],
+      scope: 'all',
+      grantedBy: record.grantedBy,
+      grantedAt: record.grantedAt,
+    }
+  }
+  const features = [...new Set(record.scope.items
+    .filter(item => item.workspace === workspace.root)
+    .map(item => item.feature))]
+  if (features.length === 0) return { inScope: false, features: [] }
+  return {
+    inScope: true,
+    features,
+    scope: 'selected',
+    grantedBy: record.grantedBy,
+    grantedAt: record.grantedAt,
+  }
+}
+
+interface PanelOptions {
+  t?: (key: string, params?: Record<string, string | number>) => string
+  /** Role the overview read reports for session-1; defaults to controller. */
+  role?: PanelRole
+  /** Workspace summaries the overview read returns. */
+  overviewWorkspaces?: unknown[]
+  /** Workspace the Domain Lead's own option is scoped to. */
+  domainWorkspaceRoot?: string
+  /**
+   * The Domain Lead read's `summary` field. By default the fake Host derives
+   * the same read-only summary as the real one from the harness record; pass
+   * a value to override it, or `'omit'` to simulate an older Host that does
+   * not send a summary at all.
+   */
+  domainLeadSummary?: WorkspacePanelAuthoritySummary | 'omit'
+  /** The read-only run / ticket view the overview read returns for orchestrator / Worker. */
+  view?: unknown
+  /** The overview init status; defaults to `{ found: false }`. */
+  overviewInit?: unknown
+  /** The need-you rows the command mock answers; defaults to an empty list. */
+  needYou?: unknown
 }
 
 async function withPanel(
   harness: AuthorityHarness,
-  options: { t?: (key: string, params?: Record<string, string | number>) => string } = {},
+  options: PanelOptions = {},
   run: (context: {
     container: HTMLElement
     requests: AuthorityRequest[]
+    reads: ReadCall[]
     harness: AuthorityHarness
   }) => Promise<void>,
 ) {
-  const mod = loadClient()
+  const role: PanelRole = options.role ?? 'controller'
+  const reads: ReadCall[] = []
+  const fetch: FakeFetch = async (input) => {
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
+    // Only the authority read matters here; the other reads fall back to the
+    // command mock below, exactly as a base-only Host would.
+    if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
+    reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
+    if (role === 'controller') {
+      return jsonResponse({
+        role: 'controller',
+        status: harness.statusValue(),
+        options: harness.optionsValue(),
+      })
+    }
+    if (role === 'domain-lead') {
+      const workspace = harness.workspaceOption(options.domainWorkspaceRoot ?? '/w/one')
+      const summary = options.domainLeadSummary === 'omit' || workspace === undefined
+        ? undefined
+        : options.domainLeadSummary ?? summarizeForDomainLead(harness.record(), workspace)
+      return jsonResponse({
+        role: 'domain-lead',
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(summary === undefined ? {} : { summary }),
+      })
+    }
+    return jsonResponse({ role: 'other' })
+  }
+  const mod = loadClient({ fetch })
   const registrations: Registration[] = []
   const commandSuccess = (value: unknown) => ({
     ok: true,
@@ -201,6 +319,9 @@ async function withPanel(
         return () => {}
       },
     },
+    uiWorkspace: {
+      openSession() {},
+    },
     remote: {
       commands: {
         async execute(agentId: string, line: string) {
@@ -213,7 +334,15 @@ async function withPanel(
           if (line.startsWith(WORKSPACE_PREFIX)) {
             const request = JSON.parse(line.slice(WORKSPACE_PREFIX.length)) as { action?: string }
             if (request.action === 'overview') {
-              return commandSuccess({ workspaces: [], init: { found: false } })
+              return commandSuccess({
+                workspaces: options.overviewWorkspaces ?? [],
+                init: options.overviewInit ?? { found: false },
+                role,
+                ...(options.view === undefined ? {} : { view: options.view }),
+              })
+            }
+            if (request.action === 'need-you') {
+              return commandSuccess(options.needYou ?? { workspace: '', tasks: [] })
             }
             return commandSuccess({})
           }
@@ -241,7 +370,7 @@ async function withPanel(
       }))
     })
     await settle()
-    await run({ container, requests: harness.requests, harness })
+    await run({ container, requests: harness.requests, reads, harness })
   } finally {
     await act(async () => {
       root.unmount()
@@ -642,5 +771,482 @@ test('the run-authority panel text follows the Client zh and en dictionaries', a
     assert.match(section.textContent ?? '', /Grant run authority/u)
     assert.match(section.textContent ?? '', /Revoke run authority/u)
     assert.match(section.textContent ?? '', /still leaves the final command name/u)
+  })
+})
+
+test('the controller session reads status and options through the read route, not the command', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, { role: 'controller' }, async ({ container, requests, reads }) => {
+    const section = authoritySection(container)
+    assert.match(section.textContent ?? '', /No run authority is recorded/u)
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
+    assert.equal(requests.length, 0, 'the panel wrote no status or options command into the timeline')
+    assert.equal(container.querySelector('[data-authority-summary]'), null, 'the controller never sees the Domain Lead summary')
+  })
+})
+
+/** The two Workspace overview rows the Domain Lead tests bind Session 1 to /w/one. */
+function domainLeadOverviewWorkspaces(): unknown[] {
+  return [
+    {
+      root: '/w/one',
+      title: 'One',
+      initEligible: false,
+      origin: 'imported',
+      planningSessionId: 'session-1',
+      registered: true,
+    },
+    {
+      root: '/w/two',
+      title: 'Two',
+      initEligible: false,
+      origin: 'imported',
+      planningSessionId: 'another-lead',
+      registered: true,
+    },
+  ]
+}
+
+function activeSelectedRecord(items: Array<{ workspace: string; feature: string }>): AuthorityRecord {
+  return {
+    id: 'authority-lead',
+    scope: { kind: 'selected', items },
+    grantedBy: 'human',
+    grantedAt: '2026-12-20T03:00:00.000Z',
+    updatedAt: '2026-12-20T03:00:00.000Z',
+    status: 'active',
+  }
+}
+
+test('the Domain Lead sees a read-only run-authority summary for only its own Workspace features', async () => {
+  const harness = createAuthorityHarness({
+    initial: activeSelectedRecord([
+      { workspace: '/w/one', feature: 'alpha' },
+      { workspace: '/w/two', feature: 'gamma' },
+    ]),
+  })
+  await withPanel(harness, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+  }, async ({ container, requests, reads }) => {
+    const summary = container.querySelector<HTMLElement>('[data-authority-summary]')
+    assert.ok(summary, 'the Domain Lead sees the read-only run-authority summary')
+    assert.equal(summary.getAttribute('data-authority-summary-state'), 'in-scope')
+    assert.equal(summary.getAttribute('data-authority-summary-workspace'), '/w/one')
+    const line = summary.querySelector<HTMLElement>('[data-authority-summary-line]')
+    assert.ok(line)
+    assert.match(line.textContent ?? '', /scope selected/u)
+    assert.match(line.textContent ?? '', /alpha/u)
+    assert.match(line.textContent ?? '', /human/u)
+    assert.match(line.textContent ?? '', /2026-12-20T03:00:00\.000Z/u)
+    assert.equal(line.textContent?.includes('beta'), false, 'an ungranted feature of this Workspace is not listed as authorised')
+    assert.equal(summary.textContent?.includes('gamma'), false, 'another Workspace feature is never shown')
+    assert.equal(summary.textContent?.includes('/w/two'), false, 'another Workspace is never named')
+    assert.equal(summary.querySelectorAll('input, button, [role="button"]').length, 0, 'the summary has no control')
+    assert.equal(container.querySelector('[data-authority]'), null, 'the controller authority block is not shown')
+    assert.equal(container.querySelector('[data-authority-grant]'), null, 'no grant control')
+    assert.equal(container.querySelector('[data-authority-revoke]'), null, 'no revoke control')
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }], 'the summary comes from the read route only')
+    assert.equal(requests.length, 0, 'the Domain Lead summary writes no authority command')
+  })
+})
+
+test('the Domain Lead summary names every own Workspace feature for an all-features scope', async () => {
+  const harness = createAuthorityHarness({
+    initial: {
+      ...activeSelectedRecord([]),
+      scope: { kind: 'all' },
+    },
+  })
+  await withPanel(harness, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+  }, async ({ container }) => {
+    const summary = container.querySelector<HTMLElement>('[data-authority-summary]')
+    assert.ok(summary)
+    assert.equal(summary.getAttribute('data-authority-summary-state'), 'in-scope')
+    const line = summary.querySelector<HTMLElement>('[data-authority-summary-line]')
+    assert.ok(line)
+    assert.match(line.textContent ?? '', /scope all/u)
+    assert.match(line.textContent ?? '', /alpha/u)
+    assert.match(line.textContent ?? '', /beta/u)
+    assert.equal(summary.textContent?.includes('gamma'), false, 'another Workspace feature is never shown')
+  })
+})
+
+test('the Domain Lead summary says in zh when no feature of its Workspace is in the run-authority scope', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  await withPanel(createAuthorityHarness(), {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    t: zh,
+  }, async ({ container, requests, reads }) => {
+    const summary = container.querySelector<HTMLElement>('[data-authority-summary]')
+    assert.ok(summary, 'the Domain Lead sees the read-only run-authority summary')
+    assert.equal(summary.getAttribute('data-authority-summary-state'), 'none')
+    assert.equal(
+      summary.querySelector<HTMLElement>('[data-authority-summary-line]')?.textContent,
+      '本 Workspace 当前没有 feature 在 run 权限范围内。',
+    )
+    assert.equal(summary.querySelectorAll('input, button, [role="button"]').length, 0, 'the summary has no control')
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
+    assert.equal(requests.length, 0, 'the Domain Lead summary writes no authority command')
+  })
+})
+
+test('the Domain Lead summary is out of scope for a revoked or other-Workspace-only authority', async () => {
+  const revoked = createAuthorityHarness({
+    initial: {
+      ...activeSelectedRecord([{ workspace: '/w/one', feature: 'alpha' }]),
+      status: 'revoked',
+      revokedAt: '2026-12-20T04:00:00.000Z',
+      revokedBy: 'human',
+    },
+  })
+  await withPanel(revoked, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+  }, async ({ container }) => {
+    const summary = container.querySelector<HTMLElement>('[data-authority-summary]')
+    assert.ok(summary)
+    assert.equal(summary.getAttribute('data-authority-summary-state'), 'none', 'a revoked authority covers no feature')
+    assert.match(
+      summary.querySelector<HTMLElement>('[data-authority-summary-line]')?.textContent ?? '',
+      /No feature of this Workspace is currently in the run-authority scope/u,
+    )
+  })
+
+  const otherWorkspaceOnly = createAuthorityHarness({
+    initial: activeSelectedRecord([{ workspace: '/w/two', feature: 'gamma' }]),
+  })
+  await withPanel(otherWorkspaceOnly, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+  }, async ({ container }) => {
+    const summary = container.querySelector<HTMLElement>('[data-authority-summary]')
+    assert.ok(summary)
+    assert.equal(summary.getAttribute('data-authority-summary-state'), 'none')
+    assert.equal(summary.textContent?.includes('gamma'), false, 'another Workspace feature is never shown')
+    assert.equal(summary.textContent?.includes('alpha'), false, 'no own feature is authorised by that scope')
+  })
+})
+
+test('an older Host without a Domain Lead summary keeps the requirement block and renders no summary', async () => {
+  await withPanel(createAuthorityHarness(), {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    domainLeadSummary: 'omit',
+  }, async ({ container }) => {
+    assert.equal(container.querySelector('[data-authority-summary]'), null)
+    const requirement = container.querySelector<HTMLElement>('[data-run-requirement]')
+    assert.ok(requirement, 'the Domain Lead requirement block still renders')
+    assert.match(requirement.textContent ?? '', /alpha/u)
+  })
+})
+
+test('the Domain Lead session sees only its own requirements and never the global authority block', async () => {
+  const workspaces = [
+    { root: '/w/one', title: 'One', features: ['alpha', 'beta'] },
+    { root: '/w/two', title: 'Two', features: ['gamma'] },
+  ]
+  const harness = createAuthorityHarness({ workspaces })
+  await withPanel(harness, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: [
+      {
+        root: '/w/one',
+        title: 'One',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: 'session-1',
+        registered: true,
+      },
+      {
+        root: '/w/two',
+        title: 'Two',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: 'another-lead',
+        registered: true,
+      },
+    ],
+  }, async ({ container, requests, reads }) => {
+    assert.equal(container.querySelector('[data-authority]'), null, 'no global authority block')
+    assert.equal(container.querySelector('[data-authority-grant]'), null, 'no grant control')
+    assert.equal(container.querySelector('[data-authority-revoke]'), null, 'no revoke control')
+    assert.equal(container.querySelector('[data-authority-options]'), null, 'no global scope options')
+    assert.equal(container.querySelector('[data-authority-status]'), null, 'no global authority status')
+
+    const requirement = container.querySelector<HTMLElement>('[data-run-requirement]')
+    assert.ok(requirement, 'the Domain Lead still sees its own Workspace requirements')
+    assert.equal(requirement.getAttribute('data-run-requirement-workspace'), '/w/one')
+    assert.match(requirement.textContent ?? '', /alpha/u)
+    assert.match(requirement.textContent ?? '', /beta/u)
+    assert.equal(requirement.textContent?.includes('gamma'), false, 'another Workspace is out of this scope')
+    assert.equal(requirement.textContent?.includes('/w/two'), false, 'another Workspace is out of this scope')
+
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }], 'only the scoped read route is used')
+    assert.equal(requests.length, 0, 'the Domain Lead panel wrote no authority command')
+  })
+})
+
+test('an ordinary session neither displays nor reads authority', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, { role: 'other' }, async ({ container, requests, reads }) => {
+    assert.equal(container.querySelector('[data-authority]'), null, 'no authority block')
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'no Domain Lead requirement block')
+    assert.equal(reads.length, 0, 'the ordinary session never requests the authority read')
+    assert.equal(requests.length, 0, 'the ordinary session never sends an authority command')
+  })
+})
+
+
+function roleViewTicket(id: string, execution: string, stage: string) {
+  const [feature, number] = id.split('/')
+  return { id, feature, number, title: `Ticket ${number}`, execution, stage }
+}
+
+test('the controller workbench shows only the cross-Workspace scheduling set and its own title', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {
+    role: 'controller',
+    t: zh,
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    needYou: {
+      workspace: '',
+      tasks: [
+        {
+          id: 'demo/02',
+          feature: 'demo',
+          title: 'Blocked ticket',
+          waitsFor: 'blocked',
+          execution: 'blocked',
+          workspace: '/w/two',
+        },
+      ],
+    },
+  }, async ({ container, reads, requests }) => {
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-panel-title]')?.textContent,
+      '总控工作台',
+      'the controller has its own title',
+    )
+    assert.ok(container.querySelector('[data-authority]'), 'the full controller run-authority block')
+    assert.ok(container.querySelector('[data-need-you-row]'), 'the cross-Workspace need-you list')
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-need-you-workspace="/w/two"]')?.textContent,
+      'Two',
+      'a cross-Workspace need-you row names its own Workspace',
+    )
+    assert.equal(
+      container.querySelectorAll('[data-workspace-root]').length,
+      2,
+      'the controller sees the cross-Workspace card list',
+    )
+    assert.ok(container.querySelector('[data-run-stop]'), 'the controller can stop the current run')
+    assert.equal(container.querySelector('[data-controller-entry]'), null, 'no controller-session entry for the controller')
+    assert.equal(container.querySelector('[data-run-requirement]'), null, 'no run-requirement block')
+    assert.equal(container.querySelector('[data-authority-summary]'), null, 'no Domain Lead summary')
+    assert.equal(container.querySelector('[data-repositories-section]'), null, 'no repository worktrees')
+    assert.equal(container.querySelector('[data-init-section]'), null, 'no initialization block')
+    assert.equal(container.querySelector('input[aria-label="Workspace path"]'), null, 'no create/import form')
+    assert.equal(container.querySelector('input[aria-label="Workspace title"]'), null)
+    assert.equal(container.querySelector('[data-workspace-root] button'), null, 'controller Workspace cards are read-only')
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
+    assert.equal(requests.length, 0, 'the controller read writes no authority command')
+  })
+})
+
+test('the Domain Lead workbench shows its own full local set and only its own Workspace cards', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  const overviewInit = {
+    found: true,
+    workspace: {
+      root: '/w/one',
+      title: 'One',
+      initEligible: false,
+      origin: 'imported',
+      planningSessionId: 'session-1',
+      registered: true,
+    },
+    init: {
+      promptShown: true,
+      eligible: false,
+      autoPrompt: false,
+      pendingRecord: false,
+      source: 'none',
+    },
+  }
+  await withPanel(harness, {
+    role: 'domain-lead',
+    t: zh,
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    overviewInit,
+    needYou: { workspace: '/w/one', tasks: [] },
+  }, async ({ container, reads, requests }) => {
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-panel-title]')?.textContent,
+      '领域主责工作台 · One',
+      'the Domain Lead title names its own Workspace',
+    )
+    assert.ok(container.querySelector('[data-controller-entry]'), 'the controller-session entry')
+    assert.ok(container.querySelector('[data-run-stop]'), 'the stop current run block')
+    assert.ok(
+      container.querySelector(`input[aria-label="${zh('workspace.pathLabel')}"]`),
+      'create/import belong to the Domain Lead',
+    )
+    assert.ok(container.querySelector(`input[aria-label="${zh('workspace.titleAria')}"]`))
+    assert.ok(container.querySelector('[data-init-section]'), 'the initialization block')
+    assert.ok(container.querySelector('[data-repositories-section]'), 'the repository worktrees block')
+    assert.ok(container.querySelector('[data-run-requirement]'), 'the run-requirement block')
+    assert.ok(container.querySelector('[data-authority-summary]'), 'the read-only run-authority summary')
+    assert.equal(container.querySelector('[data-authority]'), null, 'no full controller authority block')
+    const cards = Array.from(container.querySelectorAll<HTMLElement>('[data-workspace-root]'))
+    assert.deepEqual(
+      cards.map(card => card.getAttribute('data-workspace-root')),
+      ['/w/one'],
+      'only the Domain Lead own Workspace card is listed',
+    )
+    assert.equal(container.textContent?.includes('/w/two') ?? false, false, 'another Workspace never reaches this view')
+    assert.equal(container.textContent?.includes('gamma') ?? false, false, 'another Workspace feature never reaches this view')
+    assert.ok(container.querySelector('[data-workspace-root] button'), 'the own Workspace card keeps its controls')
+    assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
+    assert.equal(requests.length, 0, 'the Domain Lead read writes no authority command')
+  })
+})
+
+test('the orchestrator workbench is a read-only view of its own run with its own title', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  const view = {
+    kind: 'orchestrator',
+    feature: 'demo',
+    runStatus: 'running',
+    progress: { done: 1, total: 2 },
+    tickets: [
+      roleViewTicket('demo/01', 'done', 'ended'),
+      roleViewTicket('demo/02', 'running', 'working'),
+    ],
+  }
+  await withPanel(harness, { role: 'orchestrator', t: zh, view }, async ({ container, reads, requests }) => {
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-panel-title]')?.textContent,
+      'Run · demo',
+      'the orchestrator title names its feature',
+    )
+    const section = container.querySelector<HTMLElement>('[data-role-view="orchestrator"]')
+    assert.ok(section, 'the read-only orchestrator view')
+    assert.equal(section.getAttribute('data-role-view-feature'), 'demo')
+    assert.equal(section.getAttribute('data-role-view-run-status'), 'running')
+    assert.match(section.textContent ?? '', /demo\/01/u)
+    assert.match(section.textContent ?? '', /demo\/02/u)
+    assert.match(section.textContent ?? '', /Ticket progress: 1\/2|票进度：1\/2/u)
+    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 2)
+    assert.equal(
+      container.querySelectorAll('button, input, select, textarea').length,
+      0,
+      'the orchestrator view has no management control',
+    )
+    for (const selector of [
+      '[data-authority]',
+      '[data-authority-summary]',
+      '[data-run-requirement]',
+      '[data-controller-entry]',
+      '[data-run-stop]',
+      '[data-repositories-section]',
+      '[data-init-section]',
+      '[data-workspace-root]',
+      '[data-need-you]',
+    ]) {
+      assert.equal(container.querySelector(selector), null, `the orchestrator never renders ${selector}`)
+    }
+    assert.deepEqual(reads, [], 'the orchestrator never reads authority')
+    assert.equal(requests.length, 0, 'the orchestrator view writes no command')
+  })
+})
+
+test('the Worker workbench is a read-only view of its own ticket with its own title', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  const view = { kind: 'worker', ticket: roleViewTicket('demo/03', 'running', 'working') }
+  await withPanel(harness, { role: 'worker', t: zh, view }, async ({ container, reads, requests }) => {
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-panel-title]')?.textContent,
+      '票 · demo/03',
+      'the Worker title names its own feature/number',
+    )
+    const section = container.querySelector<HTMLElement>('[data-role-view="worker"]')
+    assert.ok(section, 'the read-only Worker view')
+    assert.equal(section.getAttribute('data-role-view-ticket'), 'demo/03')
+    assert.equal(section.getAttribute('data-role-view-ticket-execution'), 'running')
+    assert.match(section.textContent ?? '', /demo\/03/u)
+    assert.match(section.textContent ?? '', /running/u)
+    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 1, 'only the Worker own ticket')
+    assert.equal(
+      container.querySelectorAll('button, input, select, textarea').length,
+      0,
+      'the Worker view has no management control',
+    )
+    for (const selector of [
+      '[data-authority]',
+      '[data-authority-summary]',
+      '[data-run-requirement]',
+      '[data-controller-entry]',
+      '[data-run-stop]',
+      '[data-repositories-section]',
+      '[data-init-section]',
+      '[data-workspace-root]',
+      '[data-need-you]',
+    ]) {
+      assert.equal(container.querySelector(selector), null, `a Worker never renders ${selector}`)
+    }
+    assert.deepEqual(reads, [], 'a Worker never reads authority')
+    assert.equal(requests.length, 0, 'the Worker view writes no command')
+  })
+})
+
+test('the other Session workbench is one hint plus Open Portfolio Controller and nothing else', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const harness = createAuthorityHarness()
+  await withPanel(harness, { role: 'other', t: zh }, async ({ container, reads, requests }) => {
+    assert.equal(container.querySelector<HTMLElement>('[data-panel-title]')?.textContent, 'Superagent 工作台')
+    assert.ok(container.querySelector('[data-other-view]'), 'the one-hint other view')
+    assert.match(container.querySelector<HTMLElement>('[data-other-hint]')?.textContent ?? '', /总控会话/u)
+    const button = container.querySelector<HTMLButtonElement>('button[aria-label="打开总控会话"]')
+    assert.ok(button, 'Open Portfolio Controller is the only action')
+    assert.equal(container.querySelectorAll('button').length, 1)
+    assert.equal(container.querySelectorAll('input, select, textarea').length, 0)
+    for (const selector of [
+      '[data-authority]',
+      '[data-authority-summary]',
+      '[data-run-requirement]',
+      '[data-controller-entry]',
+      '[data-run-stop]',
+      '[data-repositories-section]',
+      '[data-init-section]',
+      '[data-workspace-root]',
+      '[data-need-you]',
+      '[data-role-view]',
+    ]) {
+      assert.equal(container.querySelector(selector), null, `an ordinary Session never renders ${selector}`)
+    }
+    assert.deepEqual(reads, [], 'an ordinary Session never reads authority')
+    assert.equal(requests.length, 0, 'an ordinary Session writes no authority command')
   })
 })

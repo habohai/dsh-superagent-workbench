@@ -22,6 +22,13 @@ import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
 import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js'
 import { isAddedRepository } from '../repository-add-contract.js'
 import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
+import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type {
+  WorkspacePanelAuthoritySummary,
+  WorkspacePanelRoleView,
+  WorkspacePanelSessionRole,
+  WorkspacePanelTicketRow,
+} from '../panel-read-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -93,6 +100,28 @@ export interface PortfolioAuthorityFeatureOption {
   degraded?: string
 }
 
+/**
+ * One archived feature as the Host's read-only archive list returns it.
+ *
+ * These entries are copied verbatim from the Host's feature-state projection
+ * (`FeatureState`: the field is `feature`, not `name`) and carry the
+ * `archived` flag. `stage` stays `done`.
+ */
+export interface PortfolioAuthorityArchivedFeature {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Whether `.scratch/<feature>/spec.md` exists, from the projection. */
+  hasSpec: boolean
+  /** Derived feature stage; an archived feature stays `done`. */
+  stage: FeatureStage
+  /** Independent flags of the projection (including `archived`). */
+  flags: FeatureFlag[]
+  /** Ticket counts of the projection. */
+  counts: FeatureStateCounts
+  /** Readable reason when the projection could not be computed. */
+  degraded?: string
+}
+
 /** One Workspace and its known feature directories. */
 export interface PortfolioAuthorityWorkspaceOption {
   root: string
@@ -103,6 +132,13 @@ export interface PortfolioAuthorityWorkspaceOption {
    * Absent only in an older Host response; the panel then shows names only.
    */
   featureStates?: PortfolioAuthorityFeatureOption[]
+  /**
+   * The additive read-only archive list: every archived feature projection
+   * of this Workspace (with the `archived` flag). An archived feature is
+   * skipped from `features` / `featureStates` and appears only here. Absent
+   * in an older Host response; the panel then shows no archive controls.
+   */
+  archived?: PortfolioAuthorityArchivedFeature[]
 }
 
 /** Read-only result of the scope-option query. */
@@ -149,6 +185,18 @@ export interface WorkspaceListResult {
 export interface WorkspaceOverviewResult {
   workspaces: WorkspaceSummary[]
   init: InitStatusResult
+  /**
+   * Role of this Session for the five-role workbench view. Absent in an older
+   * Host response; the Client then keeps the pre-role full panel (with no
+   * authority read, as before).
+   */
+  role?: WorkspacePanelSessionRole
+  /**
+   * Read-only run / ticket view of an orchestrator or Worker Session. The Host
+   * scopes it to this Session's own run or own ticket; absent for every other
+   * role.
+   */
+  view?: WorkspacePanelRoleView
 }
 
 export interface WorkspaceResult {
@@ -165,6 +213,8 @@ export interface NeedYouTaskRow {
   title: string
   waitsFor: NeedYouWaitingFor
   execution: string
+  /** Workspace root of a controller's cross-Workspace row. Absent for the Domain Lead read. */
+  workspace?: string
 }
 
 /** Result of the read-only need-you action. */
@@ -308,6 +358,8 @@ export interface WorkspaceRequest {
     | 'add-repositories'
     | 'remove-repository'
     | 'run-requirement'
+    | 'archive-feature'
+    | 'unarchive-feature'
   path?: string
   title?: string
   takeover?: boolean
@@ -317,7 +369,7 @@ export interface WorkspaceRequest {
   repositories?: RepositoryAddRequest[]
   /** Repository slot for remove-repository. */
   repo?: string
-  /** Requirement directory name for run-requirement. */
+  /** Feature directory name for run-requirement, archive-feature and unarchive-feature. */
   feature?: string
 }
 
@@ -337,6 +389,8 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedAuthorityOptions'
   | 'unexpectedAuthorityGrant'
   | 'unexpectedAuthorityRevoke'
+  | 'unexpectedAuthorityRead'
+  | 'authorityUnavailable'
   | 'unexpectedAddRepositories'
   | 'unexpectedRequirementRun'
 
@@ -490,6 +544,36 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
   throw new WorkspaceClientError('Unexpected response from the Workspace list operation.', 'unexpectedList')
 }
 
+function isWorkspacePanelTicketRow(value: unknown): value is WorkspacePanelTicketRow {
+  return isJsonRecord(value)
+    && typeof value.id === 'string' && value.id !== ''
+    && typeof value.feature === 'string' && value.feature !== ''
+    && typeof value.number === 'string' && value.number !== ''
+    && typeof value.title === 'string'
+    && typeof value.execution === 'string'
+    && typeof value.stage === 'string'
+}
+
+/**
+ * Whether a value is the role-specific read-only workbench view the Host
+ * returns for an orchestrator (its own run) or a Worker (its own ticket).
+ */
+export function isWorkspacePanelRoleView(value: unknown): value is WorkspacePanelRoleView {
+  if (!isJsonRecord(value)) return false
+  if (value.kind === 'orchestrator') {
+    return typeof value.feature === 'string' && value.feature !== ''
+      && typeof value.runStatus === 'string'
+      && Array.isArray(value.tickets) && value.tickets.every(isWorkspacePanelTicketRow)
+      && isJsonRecord(value.progress)
+      && isNonNegativeCount(value.progress.total)
+      && isNonNegativeCount(value.progress.done)
+      && (value.stopReason === undefined || typeof value.stopReason === 'string')
+      && (value.waitReason === undefined || typeof value.waitReason === 'string')
+  }
+  if (value.kind === 'worker') return isWorkspacePanelTicketRow(value.ticket)
+  return false
+}
+
 /**
  * Read the combined Workspace list and bound-init status shape from one
  * command result.
@@ -498,11 +582,13 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
  */
 export function readWorkspaceOverview(value: unknown): WorkspaceOverviewResult {
   if (value !== null && typeof value === 'object') {
-    const record = value as { workspaces?: unknown; init?: unknown }
+    const record = value as { workspaces?: unknown; init?: unknown; role?: unknown; view?: unknown }
     try {
       return {
         workspaces: readWorkspaceList({ workspaces: record.workspaces }),
         init: readInitStatus(record.init),
+        ...(isWorkspacePanelSessionRole(record.role) ? { role: record.role } : {}),
+        ...(isWorkspacePanelRoleView(record.view) ? { view: record.view } : {}),
       }
     } catch {
       // Report one stable overview error for either malformed half.
@@ -577,10 +663,14 @@ function isNonNegativeCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
-function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAuthorityFeatureOption {
-  if (!isJsonRecord(value)
-    || typeof value.name !== 'string' || value.name === ''
-    || typeof value.hasSpec !== 'boolean'
+/**
+ * Whether a value carries the shared projected feature-state fields: `hasSpec`,
+ * `stage`, `flags`, `counts` and the optional `degraded` reason. The two Host
+ * list shapes differ only in the feature name field (`name` for the options,
+ * `feature` for the archive list), so the projection fields are checked once.
+ */
+function isFeatureStateProjectionFields(value: Record<string, unknown>): boolean {
+  if (typeof value.hasSpec !== 'boolean'
     || typeof value.stage !== 'string' || value.stage === ''
     || !Array.isArray(value.flags)
     || !value.flags.every(flag => typeof flag === 'string' && flag !== '')
@@ -594,8 +684,24 @@ function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAu
     && isNonNegativeCount(value.counts.ready)
 }
 
+function isPortfolioAuthorityFeatureOption(value: unknown): value is PortfolioAuthorityFeatureOption {
+  return isJsonRecord(value)
+    && typeof value.name === 'string' && value.name !== ''
+    && isFeatureStateProjectionFields(value)
+}
+
+function isPortfolioAuthorityArchivedFeature(value: unknown): value is PortfolioAuthorityArchivedFeature {
+  return isJsonRecord(value)
+    && typeof value.feature === 'string' && value.feature !== ''
+    && isFeatureStateProjectionFields(value)
+}
+
 function isPortfolioAuthorityFeatureStateList(value: unknown): value is PortfolioAuthorityFeatureOption[] {
   return Array.isArray(value) && value.every(isPortfolioAuthorityFeatureOption)
+}
+
+function isPortfolioAuthorityArchivedFeatureList(value: unknown): value is PortfolioAuthorityArchivedFeature[] {
+  return Array.isArray(value) && value.every(isPortfolioAuthorityArchivedFeature)
 }
 
 function isPortfolioAuthorityRecord(value: unknown): value is PortfolioAuthorityRecord {
@@ -630,29 +736,122 @@ export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthority
   )
 }
 
+/** Whether a value is one Workspace option with its aligned feature projection. */
+function isPortfolioAuthorityWorkspaceOption(value: unknown): value is PortfolioAuthorityWorkspaceOption {
+  return isJsonRecord(value)
+    && typeof value.root === 'string' && value.root !== ''
+    && typeof value.title === 'string'
+    && Array.isArray(value.features)
+    && value.features.every(feature => typeof feature === 'string' && feature !== '')
+    && (value.featureStates === undefined
+      || isPortfolioAuthorityFeatureStateList(value.featureStates))
+    && (value.archived === undefined
+      || isPortfolioAuthorityArchivedFeatureList(value.archived))
+}
+
 /**
  * Read the scope-option shape from one command result.
  *
- * `featureStates` is additive: an older Host response without it is still a
- * valid options result, so the panel keeps showing the plain feature names.
- * When present, each entry must carry the whole projection shape.
+ * `featureStates` and `archived` are additive: an older Host response
+ * without them is still a valid options result, so the panel keeps showing
+ * the plain feature names and no archive controls. When present, each entry
+ * must carry the whole projection shape.
  * @param value - parsed command result.
  * @returns Workspaces and their feature directories with the optional projection.
  */
 export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
   if (isJsonRecord(value) && Array.isArray(value.workspaces)
-    && value.workspaces.every(workspace => isJsonRecord(workspace)
-      && typeof workspace.root === 'string' && workspace.root !== ''
-      && typeof workspace.title === 'string'
-      && Array.isArray(workspace.features)
-      && workspace.features.every(feature => typeof feature === 'string' && feature !== '')
-      && (workspace.featureStates === undefined
-        || isPortfolioAuthorityFeatureStateList(workspace.featureStates)))) {
+    && value.workspaces.every(isPortfolioAuthorityWorkspaceOption)) {
     return value as unknown as PortfolioAuthorityOptionsResult
   }
   throw new WorkspaceClientError(
     'Unexpected response from the run authority option operation.',
     'unexpectedAuthorityOptions',
+  )
+}
+
+/**
+ * Result of the role-scoped `authority` read route.
+ *
+ * - `controller`: the authority status plus every Workspace's scope options.
+ * - `domain-lead`: its own Workspace's projected options plus the additive
+ *   read-only summary of the active run authority projected onto that
+ *   Workspace (no full authority status, no other Workspace). An older Host
+ *   omits `summary`; the Client then renders no summary line.
+ * - `other`: the role marker alone; the Host reads no authority for it.
+ */
+export type WorkspacePanelAuthorityRead =
+  | {
+    role: 'controller'
+    status: PortfolioAuthorityStatusResult
+    options: PortfolioAuthorityOptionsResult
+  }
+  | {
+    role: 'domain-lead'
+    workspace?: PortfolioAuthorityWorkspaceOption
+    summary?: WorkspacePanelAuthoritySummary
+  }
+  | { role: 'other' }
+
+/** Whether a value is the Domain Lead's read-only run-authority summary. */
+function isWorkspacePanelAuthoritySummary(value: unknown): value is WorkspacePanelAuthoritySummary {
+  if (!isJsonRecord(value)
+    || typeof value.inScope !== 'boolean'
+    || !Array.isArray(value.features)
+    || !value.features.every(feature => typeof feature === 'string' && feature !== '')) {
+    return false
+  }
+  if (value.scope !== undefined && value.scope !== 'all' && value.scope !== 'selected') return false
+  if (value.grantedBy !== undefined && typeof value.grantedBy !== 'string') return false
+  if (value.grantedAt !== undefined && typeof value.grantedAt !== 'string') return false
+  if (!value.inScope) return value.features.length === 0
+  return (value.scope === 'all' || (value.scope === 'selected' && value.features.length > 0))
+    && typeof value.grantedBy === 'string'
+    && typeof value.grantedAt === 'string'
+}
+
+/**
+ * Read the role-scoped authority response from the read route.
+ * @param value - parsed read-route JSON value.
+ * @returns the validated role-tagged payload.
+ */
+export function readWorkspacePanelAuthority(value: unknown): WorkspacePanelAuthorityRead {
+  if (isJsonRecord(value)) {
+    if (value.role === 'controller') {
+      return {
+        role: 'controller',
+        status: readPortfolioAuthorityStatus(value.status),
+        options: readPortfolioAuthorityOptions(value.options),
+      }
+    }
+    if (value.role === 'domain-lead') {
+      let summary: WorkspacePanelAuthoritySummary | undefined
+      if (value.summary !== undefined && value.summary !== null) {
+        if (!isWorkspacePanelAuthoritySummary(value.summary)) {
+          throw new WorkspaceClientError(
+            'Unexpected response from the run authority read.',
+            'unexpectedAuthorityRead',
+          )
+        }
+        summary = value.summary
+      }
+      if (value.workspace === undefined || value.workspace === null) {
+        return { role: 'domain-lead', ...(summary === undefined ? {} : { summary }) }
+      }
+      if (isPortfolioAuthorityWorkspaceOption(value.workspace)) {
+        return {
+          role: 'domain-lead',
+          workspace: value.workspace,
+          ...(summary === undefined ? {} : { summary }),
+        }
+      }
+    } else if (value.role === 'other') {
+      return { role: 'other' }
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority read.',
+    'unexpectedAuthorityRead',
   )
 }
 

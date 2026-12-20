@@ -21,9 +21,8 @@ import {
   readInitStatus,
   readNeedYou,
   readPortfolioAuthorityGrant,
-  readPortfolioAuthorityOptions,
   readPortfolioAuthorityRevoke,
-  readPortfolioAuthorityStatus,
+  readWorkspacePanelAuthority,
   readPlanningRequirementRun,
 } from './api.js'
 import type {
@@ -40,8 +39,9 @@ import type {
   WorkspaceSummary,
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
-import { RepositoryAddForm } from './repository-add-form.js'
+import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
+import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -50,6 +50,14 @@ export interface WorkspacePanelProps {
   stopRun?: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
   /** Optional human-only run-authority command bridge for the grant/revoke block. */
   authorityRun?: (sessionId: string | undefined, request: PortfolioAuthorityRequest) => Promise<unknown>
+  /**
+   * Optional read-only authority reader (the role-scoped authority read
+   * route, never a command). Only the recorded controller Session receives
+   * the authority status / options, a Domain Lead receives its own
+   * Workspace's options plus the read-only run-authority summary for that
+   * Workspace, and every other Session reads nothing.
+   */
+  readAuthority?: (sessionId: string) => Promise<unknown>
   /** Optional read-only repository reader (the repositories read route, never a command). */
   readRepositories?: (sessionId: string) => Promise<unknown>
   overview: WorkspaceOverviewStore
@@ -95,6 +103,25 @@ const featureStateBadge = {
 }
 
 type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
+
+/**
+ * The five durable Session roles plus the pre-role `legacy` panel used only
+ * when an older Host's overview carries no `role` field at all. `legacy`
+ * keeps the old full panel (minus authority, as before) and never reads
+ * authority.
+ */
+type PanelViewRole = WorkspacePanelSessionRole | 'legacy'
+
+/** Root scroll style shared by the role-specific panel returns. */
+const panelRootStyle = {
+  height: '100%',
+  overflowY: 'auto',
+  boxSizing: 'border-box',
+  padding: 16,
+  color: labelPrimary,
+  fontSize: 13,
+  lineHeight: 1.6,
+} as const
 
 /** Internal key separating a Workspace root from its feature name. */
 const AUTHORITY_PAIR_SEPARATOR = '\u0000'
@@ -144,8 +171,35 @@ function authorityFeatureInProgress(state: PortfolioAuthorityFeatureOption | und
 /** The four ways a known feature row is rendered in the authority options. */
 type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty' | 'in-progress'
 
+/**
+ * How a requirement row is grouped in the "Run this requirement" block.
+ * Completed, no-spec and in-progress features reuse the same projection
+ * predicates as the run-authority selector and fold into the same style of
+ * collapsed group. Every other stage (ready, stalled, stopped, an unknown
+ * stage, or an older Host response without a projection) stays directly
+ * listed; only a ready row renders a "Run this requirement" button.
+ */
+type RequirementRowGroup = 'direct' | 'completed' | 'empty' | 'in-progress'
+
+function requirementRowGroup(state: PortfolioAuthorityFeatureOption | undefined): RequirementRowGroup {
+  return authorityFeatureCompleted(state)
+    ? 'completed'
+    : authorityFeatureEmpty(state)
+      ? 'empty'
+      : authorityFeatureInProgress(state)
+        ? 'in-progress'
+        : 'direct'
+}
+
+/** One row of the "Run this requirement" block together with its group. */
+interface RequirementListRow extends PlanningRequirementRow {
+  group: RequirementRowGroup
+  /** The projected stage when the Host returned a projection. */
+  stage?: PortfolioAuthorityFeatureOption['stage']
+}
+
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
-  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
+  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request' || flag === 'archived') {
     return t(`activity.flag.${flag}`)
   }
   return flag
@@ -169,7 +223,7 @@ function authorityFeatureStateAt(
  * projection. Nothing is counted or derived again here.
  */
 function authorityFeatureStateBadges(
-  state: PortfolioAuthorityFeatureOption,
+  state: Pick<PortfolioAuthorityFeatureOption, 'stage' | 'flags' | 'counts' | 'degraded'>,
   t: Translator,
 ): ReactNode {
   return (
@@ -219,6 +273,120 @@ function errorOf(error: unknown): PanelError {
 }
 
 /**
+ * The read-only workbench status of an orchestrator (its own run) or a Worker
+ * (its own ticket). It renders only returned facts: no input, no button and
+ * no command path. `view` is undefined when the Host could not build the
+ * status; the view degrades to one readable line instead of a blank panel.
+ */
+function RoleViewSection({
+  view,
+  t,
+}: {
+  view: WorkspacePanelRoleView | undefined
+  t: Translator
+}): ReactNode {
+  const sectionStyle = {
+    marginBottom: 14,
+    padding: 10,
+    background: 'var(--dsw-alias-bg-layer-2)',
+    border: '1px solid var(--dsw-alias-border-l2)',
+    borderRadius: 4,
+  } as const
+  if (view === undefined) {
+    return (
+      <div data-role-view-missing style={{ color: labelSecondary, fontSize: 12 }}>
+        {t('panel.roleView.unavailable')}
+      </div>
+    )
+  }
+  if (view.kind === 'orchestrator') {
+    return (
+      <section
+        data-role-view="orchestrator"
+        data-role-view-feature={view.feature}
+        data-role-view-run-status={view.runStatus}
+        data-role-readonly
+        style={sectionStyle}
+      >
+        <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+          {t('panel.roleView.readonly')}
+        </div>
+        <div data-role-view-feature-line style={{ fontSize: 12 }}>
+          <span style={{ color: labelSecondary }}>{t('panel.roleView.feature')}</span>
+          {': '}
+          <span style={{ fontWeight: 600 }}>{view.feature}</span>
+        </div>
+        <div data-role-view-run-status-line style={{ fontSize: 12 }}>
+          <span style={{ color: labelSecondary }}>{t('panel.roleView.runStatus')}</span>
+          {': '}
+          <span>{view.runStatus}</span>
+        </div>
+        {view.stopReason === undefined
+          ? null
+          : (
+            <div data-role-view-stop-reason style={{ color: labelSecondary, fontSize: 11.5 }}>
+              {view.stopReason}
+            </div>
+          )}
+        <div data-role-view-progress style={{ fontSize: 12, marginTop: 4 }}>
+          {t('panel.roleView.progress', { done: view.progress.done, total: view.progress.total })}
+        </div>
+        <div style={{ color: labelSecondary, fontSize: 12, marginTop: 8, marginBottom: 4 }}>
+          {t('panel.roleView.tickets')}
+        </div>
+        {view.tickets.length === 0
+          ? (
+            <div data-role-view-no-tickets style={{ color: labelSecondary, fontSize: 12 }}>
+              {t('panel.roleView.noTickets')}
+            </div>
+          )
+          : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {view.tickets.map(ticket => (
+                <div
+                  key={ticket.id}
+                  data-role-view-ticket={ticket.id}
+                  data-role-view-ticket-execution={ticket.execution}
+                  style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap', fontSize: 12 }}
+                >
+                  <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{ticket.id}</span>
+                  <span style={{ fontWeight: 500 }}>{ticket.title}</span>
+                  <span style={featureStateBadge}>{ticket.execution}</span>
+                </div>
+              ))}
+            </div>
+          )}
+      </section>
+    )
+  }
+  const ticket = view.ticket
+  return (
+    <section
+      data-role-view="worker"
+      data-role-view-ticket={ticket.id}
+      data-role-view-ticket-execution={ticket.execution}
+      data-role-readonly
+      style={sectionStyle}
+    >
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+        {t('panel.roleView.readonly')}
+      </div>
+      <div data-role-view-ticket-line style={{ fontSize: 12 }}>
+        <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontWeight: 600 }}>
+          {ticket.id}
+        </span>
+        <span style={{ fontWeight: 500 }}>{ticket.title}</span>
+      </div>
+      <div data-role-view-ticket-status={ticket.execution} style={{ fontSize: 12, marginTop: 4 }}>
+        <span style={{ color: labelSecondary }}>{t('panel.roleView.ticketStatus')}</span>
+        {': '}
+        <span style={featureStateBadge}>{ticket.execution}</span>
+      </div>
+    </section>
+  )
+}
+
+/**
  * Render the Workspace entry and initialization panel.
  * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
@@ -228,6 +396,7 @@ export function WorkspacePanel({
   run,
   stopRun,
   authorityRun,
+  readAuthority,
   readRepositories,
   overview,
   t: providedT,
@@ -254,6 +423,12 @@ export function WorkspacePanel({
   const [requirementBusy, setRequirementBusy] = useState<string | undefined>()
   const [requirementHanded, setRequirementHanded] = useState<string[]>([])
   const [requirementError, setRequirementError] = useState<{ feature: string; error: PanelError } | undefined>()
+  // The feature whose archive / restore command is in flight, and the last
+  // archive failure (the readable Host message kept verbatim).
+  const [archiveBusy, setArchiveBusy] = useState<string | undefined>()
+  const [archiveError, setArchiveError] = useState<
+    { feature: string; action: 'archive' | 'restore'; message: string } | undefined
+  >()
   const [authorityStatus, setAuthorityStatus] = useState<PortfolioAuthorityStatusResult | undefined>()
   const [authorityOptions, setAuthorityOptions] = useState<PortfolioAuthorityWorkspaceOption[]>([])
   const [authorityMode, setAuthorityMode] = useState<'all' | 'selected'>('all')
@@ -262,6 +437,18 @@ export function WorkspacePanel({
   const [authorityNotice, setAuthorityNotice] = useState<string | undefined>()
   const [authorityError, setAuthorityError] = useState<PanelError | undefined>()
   const [authorityLoaded, setAuthorityLoaded] = useState(false)
+  // The role comes from the overview read the Host scopes to this Session.
+  // It is keyed by sessionId so a previous Session's role never leaks into
+  // the next Session while the new overview read is still in flight.
+  const [sessionRole, setSessionRole] = useState<{ sessionId: string; role: PanelViewRole } | undefined>()
+  // The read-only run / ticket view of an orchestrator or Worker Session,
+  // keyed by sessionId for the same reason as the role.
+  const [roleView, setRoleView] = useState<{ sessionId: string; view?: WorkspacePanelRoleView } | undefined>()
+  // The Domain Lead's own Workspace option (role-scoped read only).
+  const [requirementOption, setRequirementOption] = useState<PortfolioAuthorityWorkspaceOption | undefined>()
+  // The Domain Lead's read-only summary of the active run authority, already
+  // projected onto its own Workspace by the Host. Never shown to the controller.
+  const [authoritySummary, setAuthoritySummary] = useState<WorkspacePanelAuthoritySummary | undefined>()
   const [repositoryPanelOpen, setRepositoryPanelOpen] = useState(false)
   const [repositories, setRepositories] = useState<WorkspaceRepositoryState[]>([])
   const [repositoriesLoaded, setRepositoriesLoaded] = useState(false)
@@ -272,6 +459,22 @@ export function WorkspacePanel({
     setRequirementBusy(undefined)
     setRequirementHanded([])
     setRequirementError(undefined)
+    setArchiveBusy(undefined)
+    setArchiveError(undefined)
+    // Never show (or reuse) a previous Session's authority facts while the
+    // new Session's overview and role-scoped read are still in flight.
+    setSessionRole(undefined)
+    setRoleView(undefined)
+    setAuthorityStatus(undefined)
+    setAuthorityOptions([])
+    setRequirementOption(undefined)
+    setAuthoritySummary(undefined)
+    setAuthorityMode('all')
+    setAuthorityPairs([])
+    setAuthorityBusy(undefined)
+    setAuthorityNotice(undefined)
+    setAuthorityError(undefined)
+    setAuthorityLoaded(false)
   }, [sessionId])
 
   const resetForm = useCallback(() => {
@@ -296,10 +499,20 @@ export function WorkspacePanel({
     }
     try {
       const value = await overview.load(sessionId, force)
+      // An older Host's overview has no `role`: keep the pre-role full panel
+      // (still with no authority read). Every current Host reports one of the
+      // five durable Session roles.
+      const role: PanelViewRole = value.role ?? 'legacy'
       setWorkspaces(value.workspaces)
+      setSessionRole({ sessionId, role })
+      setRoleView({ sessionId, ...(value.view === undefined ? {} : { view: value.view }) })
       setError(undefined)
       const active = value.workspaces.find(workspace => workspace.planningSessionId === sessionId)
-      if (active === undefined) {
+      // The controller's "Needs you" is cross-Workspace; a Domain Lead's is
+      // its own bound Workspace only. Every other role reads no need-you.
+      const wantsNeedYou = role === 'controller'
+        || ((role === 'domain-lead' || role === 'legacy') && active !== undefined)
+      if (!wantsNeedYou) {
         setNeedYou(undefined)
         setNeedYouError(undefined)
       } else {
@@ -310,6 +523,12 @@ export function WorkspacePanel({
           setNeedYou(undefined)
           setNeedYouError(errorOf(caught))
         }
+      }
+      // Only the Domain Lead (and the pre-role legacy panel) has an
+      // initialization section, so only it reads init status.
+      if (role !== 'domain-lead' && role !== 'legacy') {
+        setInitState(undefined)
+        return
       }
       const target = initTarget !== undefined && value.workspaces.some(workspace => workspace.root === initTarget)
         ? initTarget
@@ -359,41 +578,80 @@ export function WorkspacePanel({
     void refresh()
   }, [refresh])
 
-  const loadAuthority = useCallback(async () => {
-    if (authorityRun === undefined || sessionId === undefined || sessionId === '') {
+  const activeRole = sessionRole !== undefined && sessionRole.sessionId === sessionId
+    ? sessionRole.role
+    : undefined
+
+  const loadAuthority = useCallback(async (role: PanelViewRole) => {
+    // Only the controller and a Domain Lead display or read authority. The
+    // orchestrator, Worker, other and legacy panels make not a single request.
+    if ((role !== 'controller' && role !== 'domain-lead') || sessionId === undefined || sessionId === '') {
+      setAuthorityStatus(undefined)
+      setAuthorityOptions([])
+      setRequirementOption(undefined)
+      setAuthoritySummary(undefined)
+      setAuthorityError(undefined)
+      setAuthorityLoaded(true)
+      return
+    }
+    if (readAuthority === undefined) {
+      setAuthorityStatus(undefined)
+      setAuthorityOptions([])
+      setRequirementOption(undefined)
+      setAuthoritySummary(undefined)
+      setAuthorityError({ key: 'authority.unavailable' })
       setAuthorityLoaded(true)
       return
     }
     try {
-      const [statusValue, optionsValue] = await Promise.all([
-        authorityRun(sessionId, { action: 'status' }),
-        authorityRun(sessionId, { action: 'options' }),
-      ])
-      const status = readPortfolioAuthorityStatus(statusValue)
-      const options = readPortfolioAuthorityOptions(optionsValue)
-      setAuthorityStatus(status)
-      setAuthorityOptions(options.workspaces)
-      const record = status.authority
-      if (record === undefined) {
-        setAuthorityMode('all')
-        setAuthorityPairs([])
+      const read = readWorkspacePanelAuthority(await readAuthority(sessionId))
+      if (read.role !== role) {
+        // The Host re-resolves the role on every read; follow its answer so a
+        // Session that lost the role stops showing its block on the next render.
+        setSessionRole({ sessionId, role: read.role })
+      }
+      if (read.role === 'controller') {
+        setAuthorityStatus(read.status)
+        setAuthorityOptions(read.options.workspaces)
+        setRequirementOption(undefined)
+        setAuthoritySummary(undefined)
+        const record = read.status.authority
+        if (record === undefined) {
+          setAuthorityMode('all')
+          setAuthorityPairs([])
+        } else {
+          setAuthorityMode(record.scope.kind)
+          setAuthorityPairs(record.scope.kind === 'selected'
+            ? record.scope.items.map(authorityPairKey)
+            : [])
+        }
+      } else if (read.role === 'domain-lead') {
+        setAuthorityStatus(undefined)
+        setAuthorityOptions([])
+        setRequirementOption(read.workspace)
+        setAuthoritySummary(read.summary)
       } else {
-        setAuthorityMode(record.scope.kind)
-        setAuthorityPairs(record.scope.kind === 'selected'
-          ? record.scope.items.map(authorityPairKey)
-          : [])
+        setAuthorityStatus(undefined)
+        setAuthorityOptions([])
+        setRequirementOption(undefined)
+        setAuthoritySummary(undefined)
       }
       setAuthorityError(undefined)
     } catch (caught) {
+      setAuthorityStatus(undefined)
+      setAuthorityOptions([])
+      setRequirementOption(undefined)
+      setAuthoritySummary(undefined)
       setAuthorityError(errorOf(caught))
     } finally {
       setAuthorityLoaded(true)
     }
-  }, [authorityRun, sessionId])
+  }, [readAuthority, sessionId])
 
   useEffect(() => {
-    void loadAuthority()
-  }, [loadAuthority])
+    if (activeRole === undefined) return
+    void loadAuthority(activeRole)
+  }, [activeRole, loadAuthority])
 
   const loadRepositories = useCallback(async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '') {
@@ -418,6 +676,15 @@ export function WorkspacePanel({
       setRepositoriesLoaded(true)
     }
   }, [readRepositories, sessionId])
+
+  const repositoryAdded = useCallback(async (): Promise<void> => {
+    await refresh(true)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function'
+      && typeof window.Event === 'function') {
+      window.dispatchEvent(new window.Event(WORKSPACE_REPOSITORIES_CHANGED_EVENT))
+    }
+    await loadRepositories()
+  }, [loadRepositories, refresh])
 
   const toggleRepositories = (): void => {
     if (repositoryPanelOpen) {
@@ -493,6 +760,38 @@ export function WorkspacePanel({
     }
   }
 
+  /**
+   * Archive or restore one feature through the shared `superagent-workspace`
+   * command. On success both the role-scoped authority read (the requirement
+   * rows and the `已归档 (N)` list) and the overview are refreshed, so the
+   * lists agree with what the Host now records. A failure keeps the lists and
+   * shows the readable Host reason.
+   */
+  const changeFeatureArchive = async (
+    action: 'archive' | 'restore',
+    feature: string,
+  ): Promise<void> => {
+    if (sessionId === undefined || sessionId === '' || activeRole !== 'domain-lead') return
+    setArchiveBusy(feature)
+    setArchiveError(undefined)
+    try {
+      await run(sessionId, {
+        action: action === 'archive' ? 'archive-feature' : 'unarchive-feature',
+        feature,
+      })
+      await loadAuthority(activeRole)
+      await refresh(true)
+    } catch (caught) {
+      setArchiveError({
+        feature,
+        action,
+        message: caught instanceof Error ? caught.message : String(caught),
+      })
+    } finally {
+      setArchiveBusy(undefined)
+    }
+  }
+
   const stopActiveRun = async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '' || stopRun === undefined) return
     setStopBusy(true)
@@ -540,7 +839,7 @@ export function WorkspacePanel({
   )
 
   const grantAuthority = async (): Promise<void> => {
-    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '' || activeRole === undefined) return
     if (authorityMode === 'selected' && authorityPairs.length === 0) {
       setAuthorityError({ key: 'authority.error.chooseScope' })
       return
@@ -552,7 +851,7 @@ export function WorkspacePanel({
       const value = await authorityRun(sessionId, { action: 'grant', scope: authorityScope() })
       readPortfolioAuthorityGrant(value)
       setAuthorityNotice(t('authority.granted'))
-      await loadAuthority()
+      await loadAuthority(activeRole)
     } catch (caught) {
       setAuthorityError(errorOf(caught))
     } finally {
@@ -561,7 +860,7 @@ export function WorkspacePanel({
   }
 
   const revokeAuthority = async (): Promise<void> => {
-    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '' || activeRole === undefined) return
     setAuthorityBusy('revoke')
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
@@ -569,7 +868,7 @@ export function WorkspacePanel({
       const value = await authorityRun(sessionId, { action: 'revoke' })
       readPortfolioAuthorityRevoke(value)
       setAuthorityNotice(t('authority.revokedNotice'))
-      await loadAuthority()
+      await loadAuthority(activeRole)
     } catch (caught) {
       setAuthorityError(errorOf(caught))
     } finally {
@@ -657,24 +956,66 @@ export function WorkspacePanel({
       : source
   )
 
-  const boundWorkspace = workspaces.find(workspace => workspace.planningSessionId === sessionId)
+  // The role-scoped Workspace cards: the controller sees every Workspace, a
+  // Domain Lead only its own, and the orchestrator / Worker / other views see
+  // none (the Host already scopes its overview the same way; the Client
+  // filters again so an older Host response can never leak another Workspace).
+  const visibleWorkspaces = activeRole === 'controller' || activeRole === 'legacy'
+    ? workspaces
+    : activeRole === 'domain-lead'
+      ? workspaces.filter(workspace => workspace.planningSessionId === sessionId)
+      : []
+  const boundWorkspace = activeRole === 'domain-lead' || activeRole === 'legacy'
+    ? visibleWorkspaces.find(workspace => workspace.planningSessionId === sessionId)
+    : undefined
+  const activeView = roleView !== undefined && roleView.sessionId === sessionId ? roleView.view : undefined
+  const roleTitle = activeRole === 'controller'
+    ? t('panel.title.controller')
+    : activeRole === 'domain-lead'
+      ? t('panel.title.domainLead', { workspace: boundWorkspace?.title ?? '' })
+      : activeRole === 'orchestrator'
+        ? t('panel.title.orchestrator', {
+          feature: activeView?.kind === 'orchestrator' ? activeView.feature : '',
+        })
+        : activeRole === 'worker'
+          ? t('panel.title.worker', {
+            ticket: activeView?.kind === 'worker' ? activeView.ticket.id : '',
+          })
+          : t('panel.title')
   // The requirement list reuses the feature-state projection the panel already
   // loaded through the run-authority scope options, filtered to this Workspace.
   // It adds no extra Host read and no extra command record.
-  const boundAuthorityOption = boundWorkspace === undefined
+  // The Domain Lead's requirement list uses only the role-scoped read for
+  // its own Workspace; the controller's global scope options are a different
+  // state and are never consulted here.
+  const boundAuthorityOption = boundWorkspace === undefined || activeRole !== 'domain-lead'
     ? undefined
-    : authorityOptions.find(option => option.root === boundWorkspace.root)
-  const requirementRows: PlanningRequirementRow[] = (boundAuthorityOption?.features ?? []).map((feature, index) => {
+    : requirementOption !== undefined && requirementOption.root === boundWorkspace.root
+      ? requirementOption
+      : undefined
+  const requirementRows: RequirementListRow[] = (boundAuthorityOption?.features ?? []).map((feature, index) => {
     const state = boundAuthorityOption === undefined
       ? undefined
       : authorityFeatureStateAt(boundAuthorityOption, feature, index)
     return {
       feature,
-      ready: state !== undefined && state.hasSpec && state.counts.ready > 0,
-      ...(state === undefined ? {} : { hasSpec: state.hasSpec }),
+      // Only the projected stage decides runnability. A running / waiting
+      // feature can still have ready tickets (`counts.ready > 0`) without
+      // being a requirement the panel may start.
+      ready: state !== undefined && state.stage === 'ready' && state.hasSpec && state.counts.ready > 0,
+      group: requirementRowGroup(state),
+      ...(state === undefined ? {} : { hasSpec: state.hasSpec, stage: state.stage }),
       ...(state?.degraded === undefined ? {} : { degraded: state.degraded }),
     }
   })
+  // The read-only archive list of this role-scoped Workspace option. An older
+  // Host omits it entirely: the panel then shows no archive controls at all.
+  const archivedRows = boundAuthorityOption?.archived
+  const archiveSupported = archivedRows !== undefined
+  const directRequirementRows = requirementRows.filter(row => row.group === 'direct')
+  const inProgressRequirementRows = requirementRows.filter(row => row.group === 'in-progress')
+  const emptyRequirementRows = requirementRows.filter(row => row.group === 'empty')
+  const completedRequirementRows = requirementRows.filter(row => row.group === 'completed')
   const requirementRowsReady = requirementRows.some(row => row.ready)
   const requirementsLoading = !authorityLoaded
   const requirementsUnavailable = authorityLoaded && boundAuthorityOption === undefined
@@ -762,13 +1103,177 @@ export function WorkspacePanel({
       )
   }
 
-  return (
-    <div style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
-      <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
-      <div style={{ color: labelSecondary, marginBottom: 12 }}>
-        {t('panel.subtitle')}
+  /**
+   * One row of the "Run this requirement" block. Only a ready row renders a
+   * button; completed, no-spec, in-progress and other not-runnable rows show
+   * the feature name and the runnable-state badge alone. A handed-over ready
+   * row keeps its button (disabled) with the submitted copy.
+   */
+  const requirementFeatureRow = (row: RequirementListRow): ReactNode => {
+    const busy = requirementBusy === row.feature
+    const handed = requirementHanded.includes(row.feature)
+    const failed = requirementError !== undefined && requirementError.feature === row.feature
+    return (
+      <div
+        key={row.feature}
+        data-run-requirement-row
+        data-run-requirement-feature={row.feature}
+        data-run-requirement-ready={row.ready ? 'true' : 'false'}
+        data-run-requirement-completed-row={row.group === 'completed' ? 'true' : undefined}
+        data-run-requirement-empty-row={row.group === 'empty' ? 'true' : undefined}
+        data-run-requirement-in-progress-row={row.group === 'in-progress' ? 'true' : undefined}
+        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+      >
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span data-run-requirement-name style={{ fontWeight: 500 }}>{row.feature}</span>
+          <span
+            data-run-requirement-state={row.ready ? 'ready' : 'not-ready'}
+            style={featureStateBadge}
+          >
+            {row.ready ? t('runRequirement.state.ready') : t('runRequirement.state.notReady')}
+          </span>
+          {row.ready
+            ? (
+              <button
+                type="button"
+                data-run-requirement-button={row.feature}
+                aria-label={t('runRequirement.aria', { feature: row.feature })}
+                disabled={!row.ready || requirementBusy !== undefined || handed}
+                onClick={() => { void runRequirement(row.feature) }}
+                style={secondaryButton}
+              >
+                {handed
+                  ? t('runRequirement.submitted')
+                  : busy
+                    ? t('runRequirement.submitting')
+                    : t('runRequirement.action')}
+              </button>
+            )
+            : null}
+          {archiveSupported && row.stage === 'done'
+            ? (
+              <button
+                type="button"
+                data-feature-archive-button={row.feature}
+                aria-label={t('featureArchive.aria', { feature: row.feature })}
+                disabled={archiveBusy !== undefined}
+                onClick={() => { void changeFeatureArchive('archive', row.feature) }}
+                style={secondaryButton}
+              >
+                {archiveBusy === row.feature
+                  ? t('featureArchive.archiving')
+                  : t('featureArchive.action')}
+              </button>
+            )
+            : null}
+          {handed
+            ? (
+              <span
+                role="status"
+                data-run-requirement-status
+                style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}
+              >
+                {t('runRequirement.submitted')}
+              </span>
+            )
+            : null}
+        </div>
+        {row.degraded === undefined
+          ? null
+          : (
+            <div data-run-requirement-degraded style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
+              {t('runRequirement.degraded', { message: row.degraded })}
+            </div>
+          )}
+        {failed
+          ? (
+            <div role="alert" data-run-requirement-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
+              {'key' in requirementError.error
+                ? t(requirementError.error.key, requirementError.error.params)
+                : requirementError.error.text}
+            </div>
+          )
+          : null}
       </div>
+    )
+  }
 
+  if (activeRole === 'orchestrator' || activeRole === 'worker') {
+    return (
+      <div style={panelRootStyle}>
+        <div data-panel-title data-panel-role={activeRole} style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+          {roleTitle}
+        </div>
+        <RoleViewSection view={activeView} t={t} />
+      </div>
+    )
+  }
+
+  if (activeRole === 'other') {
+    return (
+      <div style={panelRootStyle}>
+        <div data-panel-title data-panel-role="other" style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+          {roleTitle}
+        </div>
+        <section
+          data-other-view
+          style={{ padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+        >
+          <div data-other-hint style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+            {t('panel.otherHint')}
+          </div>
+          {openSession === undefined
+            ? <span data-controller-navigation-unavailable>{t('controller.navigationUnavailable')}</span>
+            : (
+              <button
+                type="button"
+                aria-label={t('controller.aria.open')}
+                disabled={controllerBusy || sessionId === undefined || sessionId === ''}
+                onClick={() => { void openController() }}
+                style={secondaryButton}
+              >
+                {controllerBusy ? t('controller.opening') : t('controller.open')}
+              </button>
+            )}
+        </section>
+      </div>
+    )
+  }
+
+  if (activeRole === undefined) {
+    return (
+      <div style={panelRootStyle}>
+        <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
+        {error === undefined
+          ? (
+            <div style={{ color: labelSecondary }}>
+              {sessionId === undefined || sessionId === '' ? t('session.openToManage') : t('workspace.loading')}
+            </div>
+          )
+          : (
+            <div role="alert" style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
+              {'key' in error ? t(error.key, error.params) : error.text}
+            </div>
+          )}
+      </div>
+    )
+  }
+
+  return (
+    <div style={panelRootStyle}>
+      <div data-panel-title data-panel-role={activeRole} style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>
+        {roleTitle}
+      </div>
+      {activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
+          <div style={{ color: labelSecondary, marginBottom: 12 }}>
+            {t('panel.subtitle')}
+          </div>
+        )
+        : null}
+
+      {activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
       <section
         data-controller-entry
         style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
@@ -789,8 +1294,10 @@ export function WorkspacePanel({
             </button>
           )}
       </section>
+        )
+        : null}
 
-      {authorityRun === undefined || sessionId === undefined || sessionId === ''
+      {activeRole !== 'controller' || authorityRun === undefined || sessionId === undefined || sessionId === ''
         ? null
         : (
           <section
@@ -1030,7 +1537,46 @@ export function WorkspacePanel({
           </section>
         )}
 
-      {boundWorkspace === undefined
+      {boundWorkspace === undefined || activeRole !== 'domain-lead'
+        || (authorityLoaded && authoritySummary === undefined)
+        ? null
+        : (
+          <section
+            data-authority-summary
+            data-authority-summary-workspace={boundWorkspace.root}
+            data-authority-summary-state={authoritySummary === undefined
+              ? 'loading'
+              : authoritySummary.inScope ? 'in-scope' : 'none'}
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            {authoritySummary === undefined
+              ? (
+                <div data-authority-summary-loading style={{ color: labelSecondary, fontSize: 12 }}>
+                  {t('authority.domainLead.loading')}
+                </div>
+              )
+              : (
+                <div
+                  data-authority-summary-line
+                  data-authority-summary-in-scope={authoritySummary.inScope ? 'true' : 'false'}
+                  style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                >
+                  {authoritySummary.inScope
+                    ? t('authority.domainLead.line', {
+                      scope: authoritySummary.scope ?? 'all',
+                      features: authoritySummary.features.length === 0
+                        ? t('authority.domainLead.allFeatures')
+                        : authoritySummary.features.join(t('authority.domainLead.featureSeparator')),
+                      by: authoritySummary.grantedBy ?? '',
+                      at: authoritySummary.grantedAt ?? '',
+                    })
+                    : t('authority.domainLead.none')}
+                </div>
+              )}
+          </section>
+        )}
+
+      {boundWorkspace === undefined || activeRole !== 'domain-lead'
         ? null
         : (
           <section
@@ -1064,101 +1610,152 @@ export function WorkspacePanel({
                 )
                 : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {requirementRows.map((row) => {
-                      const busy = requirementBusy === row.feature
-                      const handed = requirementHanded.includes(row.feature)
-                      const failed = requirementError !== undefined && requirementError.feature === row.feature
-                      return (
-                        <div
-                          key={row.feature}
-                          data-run-requirement-row
-                          data-run-requirement-feature={row.feature}
-                          data-run-requirement-ready={row.ready ? 'true' : 'false'}
-                          style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                    {directRequirementRows.map(requirementFeatureRow)}
+                    {inProgressRequirementRows.length === 0
+                      ? null
+                      : (
+                        <details
+                          data-run-requirement-in-progress
+                          style={{ marginTop: 4 }}
                         >
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                            <span data-run-requirement-name style={{ fontWeight: 500 }}>{row.feature}</span>
-                            <span
-                              data-run-requirement-state={row.ready ? 'ready' : 'not-ready'}
-                              style={featureStateBadge}
-                            >
-                              {row.ready ? t('runRequirement.state.ready') : t('runRequirement.state.notReady')}
-                            </span>
-                            <button
-                              type="button"
-                              data-run-requirement-button={row.feature}
-                              aria-label={t('runRequirement.aria', { feature: row.feature })}
-                              disabled={!row.ready || requirementBusy !== undefined || handed}
-                              onClick={() => { void runRequirement(row.feature) }}
-                              style={secondaryButton}
-                            >
-                              {handed
-                                ? t('runRequirement.submitted')
-                                : busy
-                                  ? t('runRequirement.submitting')
-                                  : t('runRequirement.action')}
-                            </button>
-                            {handed
-                              ? (
-                                <span
-                                  role="status"
-                                  data-run-requirement-status
-                                  style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}
-                                >
-                                  {t('runRequirement.submitted')}
-                                </span>
-                              )
-                              : null}
+                          <summary
+                            data-run-requirement-in-progress-summary
+                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                          >
+                            {t('runRequirement.inProgress', { count: inProgressRequirementRows.length })}
+                          </summary>
+                          <div
+                            data-run-requirement-in-progress-note
+                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                          >
+                            {t('runRequirement.inProgressNote')}
                           </div>
-                          {row.degraded === undefined
-                            ? null
-                            : (
-                              <div data-run-requirement-degraded style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
-                                {t('runRequirement.degraded', { message: row.degraded })}
-                              </div>
-                            )}
-                          {failed
-                            ? (
-                              <div role="alert" data-run-requirement-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
-                                {'key' in requirementError.error
-                                  ? t(requirementError.error.key, requirementError.error.params)
-                                  : requirementError.error.text}
-                              </div>
-                            )
-                            : null}
-                        </div>
-                      )
-                    })}
+                          {inProgressRequirementRows.map(requirementFeatureRow)}
+                        </details>
+                      )}
+                    {emptyRequirementRows.length === 0
+                      ? null
+                      : (
+                        <details
+                          data-run-requirement-empty-group
+                          style={{ marginTop: 4 }}
+                        >
+                          <summary
+                            data-run-requirement-empty-group-summary
+                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                          >
+                            {t('runRequirement.emptyGroup', { count: emptyRequirementRows.length })}
+                          </summary>
+                          <div
+                            data-run-requirement-empty-group-note
+                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                          >
+                            {t('runRequirement.emptyGroupNote')}
+                          </div>
+                          {emptyRequirementRows.map(requirementFeatureRow)}
+                        </details>
+                      )}
+                    {completedRequirementRows.length === 0
+                      ? null
+                      : (
+                        <details
+                          data-run-requirement-completed
+                          style={{ marginTop: 4 }}
+                        >
+                          <summary
+                            data-run-requirement-completed-summary
+                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                          >
+                            {t('runRequirement.completed', { count: completedRequirementRows.length })}
+                          </summary>
+                          <div
+                            data-run-requirement-completed-note
+                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                          >
+                            {t('runRequirement.completedNote')}
+                          </div>
+                          {completedRequirementRows.map(requirementFeatureRow)}
+                        </details>
+                      )}
                   </div>
                   )}
+
+            {archivedRows !== undefined && archivedRows.length > 0
+              ? (
+                <details
+                  data-feature-archive-archived
+                  style={{ marginTop: 8 }}
+                >
+                  <summary
+                    data-feature-archive-archived-summary
+                    style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                  >
+                    {t('featureArchive.archived', { count: archivedRows.length })}
+                  </summary>
+                  <div
+                    data-feature-archive-archived-note
+                    style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                  >
+                    {t('featureArchive.archivedNote')}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {archivedRows.map(state => (
+                      <div
+                        key={state.feature}
+                        data-feature-archive-archived-row={state.feature}
+                        style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                      >
+                        <span style={{ fontWeight: 500 }}>{state.feature}</span>
+                        {authorityFeatureStateBadges(state, t)}
+                        <button
+                          type="button"
+                          data-feature-archive-restore={state.feature}
+                          aria-label={t('featureArchive.restoreAria', { feature: state.feature })}
+                          disabled={archiveBusy !== undefined}
+                          onClick={() => { void changeFeatureArchive('restore', state.feature) }}
+                          style={secondaryButton}
+                        >
+                          {archiveBusy === state.feature
+                            ? t('featureArchive.restoring')
+                            : t('featureArchive.restore')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )
+              : null}
+
+            {archiveError === undefined
+              ? null
+              : (
+                <div
+                  role="alert"
+                  data-feature-archive-error={archiveError.feature}
+                  style={{ color: danger, fontSize: 12, marginTop: 6, overflowWrap: 'anywhere' }}
+                >
+                  {t(
+                    archiveError.action === 'archive'
+                      ? 'featureArchive.archiveFailed'
+                      : 'featureArchive.restoreFailed',
+                    { feature: archiveError.feature, message: archiveError.message },
+                  )}
+                </div>
+              )}
 
             {requirementDisabledReason === undefined
               ? null
               : (
-                <div style={{ marginTop: 8 }}>
-                  {requirementRows.length === 0
-                    ? (
-                      <div style={{ marginBottom: 4 }}>
-                        <button
-                          type="button"
-                          data-run-requirement-button=""
-                          disabled
-                          aria-label={t('runRequirement.action')}
-                          style={secondaryButton}
-                        >
-                          {t('runRequirement.action')}
-                        </button>
-                      </div>
-                    )
-                    : null}
-                  <div data-run-requirement-disabled-reason style={{ color: labelSecondary, fontSize: 12 }}>
-                    {requirementDisabledReason}
-                  </div>
+                <div data-run-requirement-disabled-reason style={{ color: labelSecondary, fontSize: 12, marginTop: 8 }}>
+                  {requirementDisabledReason}
                 </div>
               )}
           </section>
         )}
 
+      {activeRole === 'controller' || activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
+          <>
       {needYouError !== undefined
         ? (
           <div role="alert" data-need-you-error style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
@@ -1190,9 +1787,13 @@ export function WorkspacePanel({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {needYou.tasks.map((task) => {
                     const kind = needYouKind(task)
+                    const rowWorkspace = task.workspace ?? needYou.workspace
                     const planningSessionId = workspaces.find(
-                      workspace => workspace.root === needYou.workspace,
+                      workspace => workspace.root === rowWorkspace,
                     )?.planningSessionId
+                    const rowWorkspaceTitle = task.workspace === undefined
+                      ? undefined
+                      : workspaces.find(workspace => workspace.root === task.workspace)?.title
                     return (
                       <div
                         key={`${task.feature}/${task.id}`}
@@ -1207,6 +1808,16 @@ export function WorkspacePanel({
                           </span>
                           <span style={{ fontWeight: 500 }}>{task.title}</span>
                         </div>
+                        {task.workspace === undefined
+                          ? null
+                          : (
+                            <div
+                              data-need-you-workspace={task.workspace}
+                              style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                            >
+                              {rowWorkspaceTitle ?? task.workspace}
+                            </div>
+                          )}
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
                           <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
                           <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
@@ -1233,8 +1844,12 @@ export function WorkspacePanel({
                 </div>
               </section>
             )}
+          </>
+        )
+        : null}
 
       {sessionId === undefined || sessionId === '' || stopRun === undefined
+        || (activeRole !== 'controller' && activeRole !== 'domain-lead' && activeRole !== 'legacy')
         ? null
         : (
           <div
@@ -1292,6 +1907,9 @@ export function WorkspacePanel({
           </div>
         )}
 
+      {activeRole === 'domain-lead' || activeRole === 'legacy'
+        ? (
+          <>
       {sessionId === undefined || sessionId === ''
         ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
         : (
@@ -1338,6 +1956,9 @@ export function WorkspacePanel({
             </div>
           </>
         )}
+          </>
+        )
+        : null}
 
       {error === undefined ? null : (
         <div role="alert" style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>
@@ -1346,6 +1967,7 @@ export function WorkspacePanel({
       )}
 
       {initWorkspace === undefined || init === undefined
+        || (activeRole !== 'domain-lead' && activeRole !== 'legacy')
         ? null
         : (
           <div
@@ -1555,90 +2177,143 @@ export function WorkspacePanel({
                     )}
                   {!repositoriesLoaded
                     ? null
-                    : repositories.length === 0
-                      ? (
-                        <div data-repositories-empty style={{ color: labelSecondary, fontSize: 12 }}>
-                          {t('repository.empty')}
-                        </div>
-                      )
-                      : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          {repositories.map((repository) => {
-                            const confirming = confirmRemoveRepository === repository.repo
-                            const working = busy === `repository:${repository.repo}`
-                            const meta: string[] = [repository.type]
-                            if (repository.branch !== undefined && repository.branch !== '') {
-                              meta.push(t('repository.branch', { value: repository.branch }))
-                            }
-                            if (repository.contract !== undefined && repository.contract !== '') {
-                              meta.push(t('repository.contract', { value: repository.contract }))
-                            }
-                            if (repository.type === 'dev') {
-                              meta.push(repository.clean === true
-                                ? t('environment.repo.clean')
-                                : repository.clean === false
-                                  ? t('environment.repo.dirty')
-                                  : t('environment.repo.unknownState'))
-                            }
+                    : (
+                      <>
+                        {repositories.length === 0
+                          ? (
+                            <div
+                              data-repositories-empty
+                              style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}
+                            >
+                              {t('repository.empty')}
+                            </div>
+                          )
+                          : null}
+                        <div data-repositories-groups style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          {REPOSITORY_TYPE_GROUPS.map((group) => {
+                            const matching = repositories.filter(repository => repository.type === group.kind)
                             return (
-                              <div
-                                key={repository.repo}
-                                data-repository-row={repository.repo}
-                                data-repository-type={repository.type}
-                                style={{ padding: 6, background: 'var(--dsw-alias-bg-layer-3)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
-                              >
-                                <div style={{ fontWeight: 600 }}>{repository.repo}</div>
-                                <div style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
-                                  {meta.join(' · ')}
+                              <div key={group.kind} data-repository-group={group.kind}>
+                                <div data-repository-group-title={group.kind} style={{ fontWeight: 600, fontSize: 12 }}>
+                                  {t(group.labelKey)}
                                 </div>
-                                {confirming
+                                <div
+                                  data-repository-group-hint={group.kind}
+                                  style={{ color: labelSecondary, fontSize: 11.5, marginBottom: 4 }}
+                                >
+                                  {t(group.hintKey)}
+                                </div>
+                                {matching.length === 0
                                   ? (
-                                    <div data-repository-remove-confirm={repository.repo} style={{ marginTop: 4 }}>
-                                      <div style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
-                                        {t('repository.removeConfirm', { repo: repository.repo })}
-                                      </div>
-                                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                        <button
-                                          type="button"
-                                          data-repository-remove-confirm-button={repository.repo}
-                                          aria-label={t('repository.removeConfirmAria', { repo: repository.repo })}
-                                          disabled={busy !== undefined}
-                                          onClick={() => { void removeRepository(repository.repo) }}
-                                          style={secondaryButton}
-                                        >
-                                          {working ? t('repository.removing') : t('repository.confirmButton')}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          data-repository-remove-cancel={repository.repo}
-                                          disabled={busy !== undefined}
-                                          onClick={() => setConfirmRemoveRepository(undefined)}
-                                          style={quietButton}
-                                        >
-                                          {t('repository.cancel')}
-                                        </button>
-                                      </div>
+                                    <div
+                                      data-repository-group-empty={group.kind}
+                                      style={{ color: labelSecondary, fontSize: 12 }}
+                                    >
+                                      {t('repository.group.empty')}
                                     </div>
                                   )
                                   : (
-                                    <div style={{ marginTop: 4 }}>
-                                      <button
-                                        type="button"
-                                        data-repository-remove={repository.repo}
-                                        aria-label={t('repository.removeAria', { repo: repository.repo })}
-                                        disabled={busy !== undefined}
-                                        onClick={() => setConfirmRemoveRepository(repository.repo)}
-                                        style={quietButton}
-                                      >
-                                        {t('repository.remove')}
-                                      </button>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                      {matching.map((repository) => {
+                                        const confirming = confirmRemoveRepository === repository.repo
+                                        const working = busy === `repository:${repository.repo}`
+                                        // The group title carries the type; only reference rows are name-only.
+                                        const meta: string[] = []
+                                        if (repository.type !== 'reference') {
+                                          if (repository.branch !== undefined && repository.branch !== '') {
+                                            meta.push(t('repository.branch', { value: repository.branch }))
+                                          }
+                                          if (repository.contract !== undefined && repository.contract !== '') {
+                                            meta.push(t('repository.contract', { value: repository.contract }))
+                                          }
+                                        }
+                                        if (repository.type === 'dev') {
+                                          meta.push(repository.clean === true
+                                            ? t('environment.repo.clean')
+                                            : repository.clean === false
+                                              ? t('environment.repo.dirty')
+                                              : t('environment.repo.unknownState'))
+                                        }
+                                        return (
+                                          <div
+                                            key={repository.repo}
+                                            data-repository-row={repository.repo}
+                                            data-repository-type={repository.type}
+                                            style={{ padding: 6, background: 'var(--dsw-alias-bg-layer-3)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+                                          >
+                                            <div style={{ fontWeight: 600 }}>{repository.repo}</div>
+                                            {meta.length === 0
+                                              ? null
+                                              : (
+                                                <div style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
+                                                  {meta.join(' · ')}
+                                                </div>
+                                              )}
+                                            {confirming
+                                              ? (
+                                                <div data-repository-remove-confirm={repository.repo} style={{ marginTop: 4 }}>
+                                                  <div style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
+                                                    {t('repository.removeConfirm', { repo: repository.repo })}
+                                                  </div>
+                                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                                    <button
+                                                      type="button"
+                                                      data-repository-remove-confirm-button={repository.repo}
+                                                      aria-label={t('repository.removeConfirmAria', { repo: repository.repo })}
+                                                      disabled={busy !== undefined}
+                                                      onClick={() => { void removeRepository(repository.repo) }}
+                                                      style={secondaryButton}
+                                                    >
+                                                      {working ? t('repository.removing') : t('repository.confirmButton')}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      data-repository-remove-cancel={repository.repo}
+                                                      disabled={busy !== undefined}
+                                                      onClick={() => setConfirmRemoveRepository(undefined)}
+                                                      style={quietButton}
+                                                    >
+                                                      {t('repository.cancel')}
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                              )
+                                              : (
+                                                <div style={{ marginTop: 4 }}>
+                                                  <button
+                                                    type="button"
+                                                    data-repository-remove={repository.repo}
+                                                    aria-label={t('repository.removeAria', { repo: repository.repo })}
+                                                    disabled={busy !== undefined}
+                                                    onClick={() => setConfirmRemoveRepository(repository.repo)}
+                                                    style={quietButton}
+                                                  >
+                                                    {t('repository.remove')}
+                                                  </button>
+                                                </div>
+                                              )}
+                                          </div>
+                                        )
+                                      })}
                                     </div>
                                   )}
                               </div>
                             )
                           })}
                         </div>
-                      )}
+                      </>
+                    )}
+                  {sessionId === undefined || boundWorkspace === undefined
+                    ? null
+                    : (
+                      <RepositoryAddForm
+                        sessionId={sessionId}
+                        workspaceRoot={boundWorkspace.root}
+                        run={run}
+                        t={t}
+                        onAdded={repositoryAdded}
+                      />
+                    )}
                 </div>
               )
               : null}
@@ -1646,10 +2321,10 @@ export function WorkspacePanel({
         )}
 
       <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 6 }}>
-        {loaded ? t('workspace.count', { count: workspaces.length }) : t('workspace.loading')}
+        {loaded ? t('workspace.count', { count: visibleWorkspaces.length }) : t('workspace.loading')}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {workspaces.map((workspace) => {
+        {visibleWorkspaces.map((workspace) => {
           const currentMain = sessionId !== undefined && workspace.planningSessionId === sessionId
           const otherMain = workspace.planningSessionId !== undefined && !currentMain
           const targetInitialized = initWorkspace?.root === workspace.root && initialized
@@ -1670,6 +2345,9 @@ export function WorkspacePanel({
                     ? t('workspace.planningSessionCurrent')
                     : t('workspace.planningSession', { sessionId: workspace.planningSessionId })}
               </div>
+              {activeRole === 'controller'
+                ? null
+                : (
               <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                 {otherMain
                   ? (
@@ -1720,17 +2398,7 @@ export function WorkspacePanel({
                   {targetInitialized ? t('action.reinitialize') : t('action.initialize')}
                 </button>
               </div>
-              {currentMain && sessionId !== undefined
-                ? (
-                  <RepositoryAddForm
-                    sessionId={sessionId}
-                    workspaceRoot={workspace.root}
-                    run={run}
-                    t={t}
-                    onAdded={() => { void refresh(true) }}
-                  />
-                )
-                : null}
+                )}
             </div>
           )
         })}

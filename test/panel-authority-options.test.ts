@@ -38,6 +38,22 @@ interface AuthorityRequest {
   scope?: AuthorityRecord['scope']
 }
 
+interface FakeResponse {
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}
+
+type FakeFetch = (input: string, init?: RequestInit) => Promise<FakeResponse>
+
+function jsonResponse(value: unknown, status = 200): FakeResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(value),
+  }
+}
+
 interface WorkspaceOption {
   root: string
   title: string
@@ -45,7 +61,7 @@ interface WorkspaceOption {
   featureStates?: PortfolioAuthorityFeatureOption[]
 }
 
-function loadClient(): ClientModule {
+function loadClient(options: { fetch?: FakeFetch } = {}): ClientModule {
   let factory: ((require: NodeRequire) => ClientModule) | undefined
   let id: string | undefined
   const window = {
@@ -55,9 +71,14 @@ function loadClient(): ClientModule {
         factory = entry.factory
       },
     },
+    ...(options.fetch === undefined ? {} : { location: { origin: 'http://localhost' } }),
   }
   const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
   assert.equal(id, 'dsh-superagent-workbench')
   assert.ok(factory, 'the module loader factory is registered')
   return factory(require)
@@ -123,26 +144,26 @@ function translator(dictionary: Record<string, string>) {
 interface AuthorityHarness {
   requests: AuthorityRequest[]
   authorityRun: (sessionId: string | undefined, request: AuthorityRequest) => Promise<unknown>
+  statusValue: () => unknown
+  optionsValue: () => unknown
 }
 
 function createAuthorityHarness(workspaces: WorkspaceOption[]): AuthorityHarness {
   const requests: AuthorityRequest[] = []
   let record: AuthorityRecord | undefined
+  const statusValue = (): unknown => ({
+    ...(record === undefined ? {} : { authority: record }),
+    openDecisions: [],
+    message: record === undefined ? 'no run authority' : 'run authority',
+  })
+  const optionsValue = (): unknown => ({ workspaces, message: 'options' })
   const authorityRun = async (
     _sessionId: string | undefined,
     request: AuthorityRequest,
   ): Promise<unknown> => {
     requests.push(structuredClone(request))
-    if (request.action === 'status') {
-      return {
-        ...(record === undefined ? {} : { authority: record }),
-        openDecisions: [],
-        message: record === undefined ? 'no run authority' : 'run authority',
-      }
-    }
-    if (request.action === 'options') {
-      return { workspaces, message: 'options' }
-    }
+    if (request.action === 'status') return statusValue()
+    if (request.action === 'options') return optionsValue()
     if (request.action === 'grant') {
       record = {
         id: 'authority-1',
@@ -158,7 +179,7 @@ function createAuthorityHarness(workspaces: WorkspaceOption[]): AuthorityHarness
     record = { ...record, status: 'revoked' }
     return { status: 'revoked', authority: record, message: 'revoked' }
   }
-  return { requests, authorityRun }
+  return { requests, authorityRun, statusValue, optionsValue }
 }
 
 async function withPanel(
@@ -166,7 +187,20 @@ async function withPanel(
   options: { t?: (key: string, params?: Record<string, string | number>) => string },
   run: (context: { container: HTMLElement; requests: AuthorityRequest[] }) => Promise<void>,
 ) {
-  const mod = loadClient()
+  const reads: Array<{ action: string; sessionId: string }> = []
+  const fetch: FakeFetch = async (input) => {
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
+    if (action !== 'authority') return { ok: false, status: 404, text: async () => '' }
+    reads.push({ action, sessionId: url.searchParams.get('sessionId') ?? '' })
+    // Every panel in this suite is the controller session.
+    return jsonResponse({
+      role: 'controller',
+      status: harness.statusValue(),
+      options: harness.optionsValue(),
+    })
+  }
+  const mod = loadClient({ fetch })
   const registrations: Registration[] = []
   const commandSuccess = (value: unknown) => ({
     ok: true,
@@ -199,7 +233,7 @@ async function withPanel(
           if (line.startsWith(WORKSPACE_PREFIX)) {
             const request = JSON.parse(line.slice(WORKSPACE_PREFIX.length)) as { action?: string }
             if (request.action === 'overview') {
-              return commandSuccess({ workspaces: [], init: { found: false } })
+              return commandSuccess({ workspaces: [], init: { found: false }, role: 'controller' })
             }
             return commandSuccess({})
           }

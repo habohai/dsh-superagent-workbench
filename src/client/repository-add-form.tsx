@@ -8,12 +8,29 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { REPOSITORY_KINDS } from '../repository-state-contract.js'
 import type { RepositoryKind } from '../repository-state-contract.js'
 import type { RepositoryAddRequest } from '../repository-add-contract.js'
 import { WorkspaceClientError, readAddedRepositories } from './api.js'
 import type { WorkspaceRequest } from './api.js'
 import type { Translator } from './types.js'
+
+/** One repository type in the shared group order, with its localized copy keys. */
+export interface RepositoryTypeGroup {
+  readonly kind: RepositoryKind
+  readonly labelKey: string
+  readonly hintKey: string
+}
+
+/**
+ * The three repository types in display order. The repository worktree
+ * section and the add form's type select both read this list so the labels
+ * and their purpose explanations stay in one place.
+ */
+export const REPOSITORY_TYPE_GROUPS: readonly RepositoryTypeGroup[] = [
+  { kind: 'dev', labelKey: 'environment.group.dev', hintKey: 'repository.group.devHint' },
+  { kind: 'contract', labelKey: 'environment.group.contract', hintKey: 'repository.group.contractHint' },
+  { kind: 'reference', labelKey: 'environment.group.reference', hintKey: 'repository.group.referenceHint' },
+]
 
 export interface RepositoryAddFormProps {
   sessionId: string
@@ -220,8 +237,10 @@ export function RepositoryAddForm({
                     onChange={event => updateRow(row.id, { type: event.target.value as RepositoryKind })}
                     style={inputStyle}
                   >
-                    {REPOSITORY_KINDS.map(kind => (
-                      <option key={kind} value={kind}>{kind}</option>
+                    {REPOSITORY_TYPE_GROUPS.map(group => (
+                      <option key={group.kind} value={group.kind}>
+                        {`${t(group.labelKey)}: ${t(group.hintKey)}`}
+                      </option>
                     ))}
                   </select>
                 </label>

@@ -25,10 +25,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { localizeHostText } from './host-i18n.js'
+import { isFeatureArchived } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import type {
   FeatureFlag,
   FeatureStage,
+  FeatureState,
   FeatureStateCounts,
   FeatureStateOperations,
 } from './feature-state.js'
@@ -143,10 +145,17 @@ export interface PortfolioAuthorityFeatureOption {
 export interface PortfolioAuthorityWorkspaceOption {
   root: string
   title: string
-  /** Backwards-compatible sorted feature directory names. */
+  /** Backwards-compatible sorted feature directory names (archived features skipped). */
   features: string[]
   /** The feature-state projection of each name in `features`, in the same order. */
   featureStates: PortfolioAuthorityFeatureOption[]
+  /**
+   * Read-only archived list of this Workspace: archived features are skipped
+   * from `features` and `featureStates` like every full read, and appear only
+   * here as their full feature-state projection (with the `archived` flag).
+   * This is the Domain Lead panel's data source for its archived group.
+   */
+  archived: FeatureState[]
 }
 
 /** Read-only scope options the panel renders as checkboxes. */
@@ -182,8 +191,17 @@ export interface PortfolioRunAuthorityOperations {
    * derivation `superagent_status` returns there) rather than a misleading
    * `empty`. Without one every feature degrades to `stage: 'empty'` with a
    * readable `degraded` reason.
+   *
+   * `workspaceRoot`, when given, narrows the listing to that one exact known
+   * Workspace root. The panel's Domain Lead read uses it so only its own
+   * Workspace's feature options are computed and returned; the scheduler and
+   * the human command omit it and keep the full listing.
    */
-  options(input?: { signal?: AbortSignal; agent?: Agent }): Promise<PortfolioAuthorityOptionsResult>
+  options(input?: {
+    signal?: AbortSignal
+    agent?: Agent
+    workspaceRoot?: string
+  }): Promise<PortfolioAuthorityOptionsResult>
   /** Grant or replace the one record after a human command. */
   grant(input: {
     agent: Agent
@@ -326,6 +344,24 @@ function degradedAuthorityFeatureOption(name: string, reason: string): Portfolio
     flags: [],
     counts: { total: 0, done: 0, blocked: 0, ready: 0 },
     degraded: reason,
+  }
+}
+
+/**
+ * The archive-only fallback when that feature's projection cannot be computed
+ * (no calling Agent, or an unreadable ticket). The marker existence still
+ * determines archive state, so the feature stays on the archived list with
+ * the `archived` flag rather than returning to the active options.
+ * @param feature - feature directory name.
+ * @returns a minimal archived feature-state projection.
+ */
+function archivedAuthorityFeatureState(feature: string): FeatureState {
+  return {
+    feature,
+    hasSpec: false,
+    stage: 'empty',
+    flags: ['archived'],
+    counts: { total: 0, done: 0, blocked: 0, ready: 0 },
   }
 }
 
@@ -562,18 +598,47 @@ export function createPortfolioRunAuthorityOperations(
     async options(input = {}) {
       input.signal?.throwIfAborted()
       const listing = await workspace.list()
+      const summaries = input.workspaceRoot === undefined
+        ? listing.workspaces
+        : listing.workspaces.filter(summary => summary.root === input.workspaceRoot)
       const workspaces: PortfolioAuthorityWorkspaceOption[] = []
-      for (const summary of listing.workspaces) {
+      for (const summary of summaries) {
         input.signal?.throwIfAborted()
-        const features = await listAuthorityFeatureDirectories(summary.root)
+        const names = await listAuthorityFeatureDirectories(summary.root)
         // Only build the projection when there is a calling Agent (the
         // command always passes one); otherwise every feature keeps the
         // readable fallback. With one, every Workspace is projected through
         // the read-only cross-Workspace path, not only the bound one.
         const states = input.agent === undefined ? undefined : featureStateOperations()
+        const features: string[] = []
         const featureStates: PortfolioAuthorityFeatureOption[] = []
-        for (const feature of features) {
+        const archived: FeatureState[] = []
+        for (const feature of names) {
           input.signal?.throwIfAborted()
+          // Full read: an archived feature never becomes a run-authority
+          // scope option. It is still read back in the separate archived list.
+          if (await isFeatureArchived(summary.root, feature)) {
+            let state: FeatureState
+            if (states === undefined || input.agent === undefined) {
+              state = archivedAuthorityFeatureState(feature)
+            } else {
+              try {
+                state = await states.feature({
+                  agent: input.agent,
+                  workspace: summary.root,
+                  feature,
+                  crossWorkspace: true,
+                  ...(input.signal === undefined ? {} : { signal: input.signal }),
+                })
+              } catch {
+                input.signal?.throwIfAborted()
+                state = archivedAuthorityFeatureState(feature)
+              }
+            }
+            archived.push(state)
+            continue
+          }
+          features.push(feature)
           featureStates.push(states === undefined || input.agent === undefined
             ? degradedAuthorityFeatureOption(
               feature,
@@ -586,6 +651,7 @@ export function createPortfolioRunAuthorityOperations(
           title: summary.title,
           features,
           featureStates,
+          archived,
         })
       }
       return {

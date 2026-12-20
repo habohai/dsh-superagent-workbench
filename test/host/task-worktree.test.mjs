@@ -480,7 +480,7 @@ test('a failed creation preserves existing task worktrees and branches', async (
   assert.equal(await readFile(join(worktreeA, 'widget.txt'), 'utf8'), 'work in progress\n')
 })
 
-test('cleans up clean task worktrees and task branches only after the Task is integrated as done', async () => {
+test('set_execution done automatically cleans up clean task worktrees and task branches', async () => {
   const { workspace, agent } = await createBoundWorkspaceWithRepos('cleanup')
   const ticketPath = await writeTicket(workspace, 'demo', '10-build-widget.md')
   const taskRoot = join(workspace, '.scratch', 'demo', 'worktrees', '10-build-widget')
@@ -529,7 +529,7 @@ test('cleans up clean task worktrees and task branches only after the Task is in
   assert.equal(await pathExists(worktreeA), true)
   assert.equal(await pathExists(worktreeB), true)
 
-  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined], ['done', undefined]]) {
+  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined]]) {
     const updated = await callTask(agent, {
       action: 'set_execution',
       feature: 'demo',
@@ -538,16 +538,30 @@ test('cleans up clean task worktrees and task branches only after the Task is in
       ...(worker === undefined ? {} : { worker }),
     })
     assert.equal(updated.isError, false, updated.text)
+    assert.equal(updated.result.value.cleanup, undefined, 'non-done states never attempt cleanup')
   }
+  assert.equal(await pathExists(worktreeA), true, 'running and review keep the task worktree')
+  assert.equal(await pathExists(worktreeB), true)
 
-  const cleaned = await callTask(agent, {
-    action: 'cleanup_worktree',
+  // set_execution -> done is the manual integration path's last step, so it
+  // attempts the same cleanup as a successful integrate without a separate
+  // cleanup_worktree call.
+  const done = await callTask(agent, {
+    action: 'set_execution',
     feature: 'demo',
     task: 'demo/10',
+    state: 'done',
   })
-  assert.equal(cleaned.isError, false, cleaned.text)
-  assert.equal(cleaned.result.value.changed, true)
-  assert.deepEqual(cleaned.result.value.worktree.repos.map(repo => repo.status), ['removed', 'removed'])
+  assert.equal(done.isError, false, done.text)
+  assert.equal(done.result.value.task.execution, 'done')
+  assert.equal(done.result.value.changed, true)
+  const autoCleanup = done.result.value.cleanup
+  assert.ok(autoCleanup !== undefined, 'set_execution done reports the automatic cleanup attempt')
+  assert.equal(autoCleanup.error, undefined, autoCleanup.error)
+  assert.equal(autoCleanup.changed, true)
+  assert.deepEqual(autoCleanup.repos.map(repo => repo.status), ['removed', 'removed'])
+  assert.equal(autoCleanup.taskRoot, taskRoot)
+  assert.equal(autoCleanup.branch, taskBranch)
   assert.equal(await pathExists(taskRoot), false)
   assert.equal(await pathExists(worktreeA), false)
   assert.equal(await pathExists(worktreeB), false)
@@ -574,6 +588,20 @@ test('cleans up clean task worktrees and task branches only after the Task is in
   assert.equal(repeated.isError, false, repeated.text)
   assert.equal(repeated.result.value.changed, false)
   assert.deepEqual(repeated.result.value.worktree.repos.map(repo => repo.status), ['absent', 'absent'])
+
+  // A repeated set_execution done is still a successful no-op: its cleanup
+  // attempt finds nothing left and reports that without error.
+  const doneAgain = await callTask(agent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/10',
+    state: 'done',
+  })
+  assert.equal(doneAgain.isError, false, doneAgain.text)
+  assert.equal(doneAgain.result.value.changed, false)
+  assert.equal(doneAgain.result.value.cleanup?.changed, false)
+  assert.equal(doneAgain.result.value.cleanup?.error, undefined, doneAgain.text)
+  assert.match(doneAgain.text, /No task worktree or branch needed cleanup/)
 })
 
 test('cleanup refuses to delete a task branch with unmerged commits and preserves the scene', async () => {
@@ -594,7 +622,7 @@ test('cleanup refuses to delete a task branch with unmerged commits and preserve
   runGit(['add', 'widget.txt'], worktree)
   runGit(['commit', '-q', '-m', 'worker commit'], worktree)
   const requirementHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
-  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined], ['done', undefined]]) {
+  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined]]) {
     const updated = await callTask(agent, {
       action: 'set_execution',
       feature: 'demo',
@@ -604,6 +632,24 @@ test('cleanup refuses to delete a task branch with unmerged commits and preserve
     })
     assert.equal(updated.isError, false, updated.text)
   }
+
+  // The done transition still succeeds, but its automatic cleanup attempt hits
+  // the existing unmerged guard and preserves the whole scene.
+  const done = await callTask(agent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/10',
+    state: 'done',
+  })
+  assert.equal(done.isError, false, done.text)
+  assert.equal(done.result.value.task.execution, 'done')
+  assert.equal(done.result.value.changed, true)
+  const autoCleanup = done.result.value.cleanup
+  assert.ok(autoCleanup !== undefined, 'set_execution done reports the refused cleanup')
+  assert.equal(autoCleanup.changed, false)
+  assert.match(autoCleanup.error ?? '', /unmerged|not contained|not merged/i)
+  assert.match(done.text, /Cleanup did not remove the scene/)
+  assert.match(done.text, /unmerged|not contained|not merged/i)
 
   const refused = await callTask(agent, {
     action: 'cleanup_worktree',
@@ -709,7 +755,7 @@ test('refuses cleanup of dirty task worktrees, preserves the scene, and allows c
     repos: ['repo-a', 'repo-b'],
   })
   assert.equal(created.isError, false, created.text)
-  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined], ['done', undefined]]) {
+  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined]]) {
     const updated = await callTask(agent, {
       action: 'set_execution',
       feature: 'demo',
@@ -727,14 +773,23 @@ test('refuses cleanup of dirty task worktrees, preserves the scene, and allows c
   const beforeHeadA = runGit(['rev-parse', 'HEAD'], worktreeA).trim()
   const beforeHeadB = runGit(['rev-parse', 'HEAD'], worktreeB).trim()
 
-  const refused = await callTask(agent, {
-    action: 'cleanup_worktree',
+  // The dirty worktree is already in place when the ticket reaches done, so
+  // the automatic cleanup attempt must hit the existing cleanliness guard.
+  const done = await callTask(agent, {
+    action: 'set_execution',
     feature: 'demo',
     task: 'demo/10',
+    state: 'done',
   })
-  assert.equal(refused.isError, true)
-  assert.match(refused.text, /not clean/i)
-  assert.match(refused.text, /repo-a/)
+  assert.equal(done.isError, false, done.text)
+  assert.equal(done.result.value.task.execution, 'done')
+  assert.equal(done.result.value.changed, true)
+  const autoCleanup = done.result.value.cleanup
+  assert.ok(autoCleanup !== undefined, 'set_execution done reports the refused cleanup')
+  assert.equal(autoCleanup.changed, false)
+  assert.match(autoCleanup.error ?? '', /not clean/i)
+  assert.match(autoCleanup.error ?? '', /repo-a/)
+  assert.match(done.text, /Cleanup did not remove the scene/)
   assert.equal(await pathExists(worktreeA), true)
   assert.equal(await pathExists(worktreeB), true, 'clean sibling worktrees are preserved too')
   assert.equal(branchExists(requirementA, taskBranch), true)
@@ -746,6 +801,17 @@ test('refuses cleanup of dirty task worktrees, preserves the scene, and allows c
   assert.equal(await readFile(join(worktreeB, 'ignored.log'), 'utf8'), 'ignored log\n')
   assert.equal(runGit(['status', '--porcelain'], requirementA).trim(), '',
     'requirement worktrees are never touched by a refused cleanup')
+
+  const refused = await callTask(agent, {
+    action: 'cleanup_worktree',
+    feature: 'demo',
+    task: 'demo/10',
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /not clean/i)
+  assert.match(refused.text, /repo-a/)
+  assert.equal(await pathExists(worktreeA), true)
+  assert.equal(await pathExists(worktreeB), true, 'clean sibling worktrees are preserved too')
 
   runGit(['checkout', '--', 'README.md'], worktreeA)
   await rm(join(worktreeA, 'scratch.txt'))
@@ -776,7 +842,7 @@ test('cleanup refuses foreign task-root paths and preserves a leftover task bran
     repos: ['repo-a'],
   })
   assert.equal(created.isError, false, created.text)
-  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined], ['done', undefined]]) {
+  for (const [state, worker] of [['running', 'worker-1'], ['review', undefined]]) {
     const updated = await callTask(agent, {
       action: 'set_execution',
       feature: 'demo',
@@ -790,6 +856,22 @@ test('cleanup refuses foreign task-root paths and preserves a leftover task bran
   runGit(['worktree', 'remove', worktreePath], requirement)
   await mkdir(worktreePath, { recursive: true })
   await writeFile(join(worktreePath, 'keep.txt'), 'foreign\n', 'utf8')
+
+  const done = await callTask(agent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/10',
+    state: 'done',
+  })
+  assert.equal(done.isError, false, done.text)
+  assert.equal(done.result.value.task.execution, 'done')
+  const autoCleanup = done.result.value.cleanup
+  assert.ok(autoCleanup !== undefined, 'set_execution done reports the refused cleanup')
+  assert.equal(autoCleanup.changed, false)
+  assert.match(autoCleanup.error ?? '', /not a worktree/i)
+  assert.match(done.text, /Cleanup did not remove the scene/)
+  assert.equal(await readFile(join(worktreePath, 'keep.txt'), 'utf8'), 'foreign\n')
+  assert.equal(branchExists(requirement, taskBranch), true)
 
   const refused = await callTask(agent, {
     action: 'cleanup_worktree',
@@ -871,7 +953,7 @@ test('only the bound Domain Lead can create or clean Task worktrees', async () =
     repos: ['repo-a'],
   })
   assert.equal(created.isError, false, created.text)
-  for (const [state, workerName] of [['running', 'worker-1'], ['review', undefined], ['done', undefined]]) {
+  for (const [state, workerName] of [['running', 'worker-1'], ['review', undefined]]) {
     const updated = await callTask(mainAgent, {
       action: 'set_execution',
       feature: 'demo',
@@ -892,10 +974,22 @@ test('only the bound Domain Lead can create or clean Task worktrees', async () =
   }
   assert.equal(await pathExists(join(taskRoot, 'repo-a')), true)
   assert.equal(branchExists(requirement, taskBranch), true)
+  const done = await callTask(mainAgent, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/10',
+    state: 'done',
+  })
+  assert.equal(done.isError, false, done.text)
+  assert.equal(done.result.value.cleanup?.error, undefined, done.text)
+  assert.equal(done.result.value.cleanup?.changed, true)
+  assert.equal(await pathExists(join(taskRoot, 'repo-a')), false)
+  assert.equal(branchExists(requirement, taskBranch), false)
   const cleaned = await callTask(mainAgent, {
     action: 'cleanup_worktree',
     feature: 'demo',
     task: 'demo/10',
   })
   assert.equal(cleaned.isError, false, cleaned.text)
+  assert.equal(cleaned.result.value.changed, false)
 })

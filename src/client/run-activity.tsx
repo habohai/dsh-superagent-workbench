@@ -376,7 +376,7 @@ function runDescriptionOf(run: RunActivityRun, t: Translator): readonly string[]
 }
 
 function flagLabel(flag: string, t: Translator): string {
-  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
+  if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request' || flag === 'archived') {
     return t(`activity.flag.${flag}`)
   }
   return flag

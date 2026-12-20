@@ -13,6 +13,15 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js'
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
+import {
+  FEATURE_ARCHIVE_MARKER_NAME,
+  readFeatureArchiveMarker,
+  removeFeatureArchiveMarker,
+  writeFeatureArchiveMarker,
+} from './feature-archive.js'
+import { createFeatureStateOperations } from './feature-state.js'
+import type { FeatureStateOperations } from './feature-state.js'
+import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
@@ -73,6 +82,29 @@ export interface WorkspaceResult {
   workspace: WorkspaceSummary
 }
 
+/** Input for archiving or restoring one feature of the bound Workspace. */
+export interface FeatureArchiveInput {
+  agent: Agent
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Optional explicit Workspace root; must equal the Session's bound root. */
+  path?: string
+  signal?: AbortSignal
+}
+
+/** Result of archiving or restoring one feature. */
+export interface FeatureArchiveResult {
+  workspace: WorkspaceSummary
+  feature: string
+  /** Whether the feature now carries the archive marker. */
+  archived: boolean
+  /** ISO 8601 archive time from the marker, when one exists. */
+  archivedAt?: string
+  /** The bound Domain Lead Session id recorded in the marker, when one exists. */
+  archivedBy?: string
+  message: string
+}
+
 /** Input for creating one new Workspace. */
 export interface WorkspaceCreateInput {
   path: string
@@ -127,6 +159,19 @@ export interface WorkspaceOperations {
    * leaves the table unchanged and removes every fetched worktree.
    */
   addRepositories(input: AddRepositoriesInput): Promise<AddRepositoriesResult>
+  /**
+   * Archive one feature of the bound Workspace: write the archive marker
+   * inside its `.scratch/<feature>/` directory (time + operator). Only the
+   * bound Domain Lead may call it, and only a projection with
+   * `stage === 'done'` can be archived. Existing directories and files are
+   * left where they are.
+   */
+  archiveFeature(input: FeatureArchiveInput): Promise<FeatureArchiveResult>
+  /**
+   * Restore one archived feature: remove its archive marker. Only the bound
+   * Domain Lead may call it. The feature directory is untouched.
+   */
+  unarchiveFeature(input: FeatureArchiveInput): Promise<FeatureArchiveResult>
   /**
    * Observe successful Workspace binding changes (create and enter) after the
    * binding is durable. The returned function removes the listener.
@@ -289,7 +334,32 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     return { workspace: summarize(ctx, record) }
   }
 
-  return {
+  let featureStates: FeatureStateOperations | undefined
+
+  /**
+   * The shared feature-state projection, built lazily only when archive needs
+   * the `stage === 'done'` gate. It uses the same derivation (and the same
+   * ticket reader) as `superagent_status`, so the gate cannot drift.
+   */
+  function archiveFeatureStates(self: WorkspaceOperations): FeatureStateOperations {
+    if (featureStates === undefined) {
+      featureStates = createFeatureStateOperations(ctx, { tasks: createTaskOperations(ctx, self) })
+    }
+    return featureStates
+  }
+
+  function archiveFeatureName(input: string): string {
+    try {
+      return normalizeTaskFeature(input)
+    } catch (error) {
+      throw new WorkspaceOperationError(
+        'invalid-request',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
+  const operations: WorkspaceOperations = {
     async list() {
       const state = await store.read()
       const workspaces = Object.values(state.workspaces)
@@ -493,6 +563,72 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       }
     },
 
+    async archiveFeature(input) {
+      const binding = await requireBoundMainImpl({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.path === undefined ? {} : { workspace: input.path }),
+      })
+      const root = binding.workspace.root
+      const feature = archiveFeatureName(input.feature)
+      const state = await archiveFeatureStates(operations).feature({
+        agent: input.agent,
+        workspace: root,
+        feature,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (state.stage !== 'done') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Cannot archive feature ${JSON.stringify(feature)}: only a feature in stage "done" can be archived `
+            + `(its current stage is ${JSON.stringify(state.stage)}). `
+            + 'Archiving is for stable features whose tickets are all done with a current pass overall review.',
+        )
+      }
+      const existing = await readFeatureArchiveMarker(root, feature)
+      if (existing !== undefined) {
+        return {
+          workspace: binding.workspace,
+          feature,
+          archived: true,
+          ...(existing.archivedAt === undefined ? {} : { archivedAt: existing.archivedAt }),
+          ...(existing.archivedBy === undefined ? {} : { archivedBy: existing.archivedBy }),
+          message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker was left unchanged.`,
+        }
+      }
+      const marker = await writeFeatureArchiveMarker(root, feature, {
+        archivedBy: String(input.agent.session.header.id),
+      })
+      return {
+        workspace: binding.workspace,
+        feature,
+        archived: true,
+        archivedAt: marker.archivedAt,
+        archivedBy: marker.archivedBy,
+        message: `Archived feature ${JSON.stringify(feature)}: wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
+          + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). The feature directory was not moved.`,
+      }
+    },
+
+    async unarchiveFeature(input) {
+      const binding = await requireBoundMainImpl({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.path === undefined ? {} : { workspace: input.path }),
+      })
+      const root = binding.workspace.root
+      const feature = archiveFeatureName(input.feature)
+      const existed = await removeFeatureArchiveMarker(root, feature)
+      return {
+        workspace: binding.workspace,
+        feature,
+        archived: false,
+        message: existed
+          ? `Unarchived feature ${JSON.stringify(feature)}: removed its archive marker; the feature directory was not moved.`
+          : `Feature ${JSON.stringify(feature)} was not archived; no archive marker was present.`,
+      }
+    },
+
     onBound(listener) {
       boundListeners.add(listener)
       return () => {
@@ -504,4 +640,5 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       await notifyBoundListeners(agent)
     },
   }
+  return operations
 }

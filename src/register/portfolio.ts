@@ -19,6 +19,7 @@ import type { PortfolioControllerOperations } from '../portfolio-controller.js'
 import { registerPortfolioControllerTools } from '../portfolio-controller-tools.js'
 import { createPortfolioRunAuthorityOperations } from '../portfolio-run-authority-operations.js'
 import { registerPortfolioAuthorityCommand } from '../portfolio-run-authority-operations.js'
+import type { PortfolioRunAuthorityOperations } from '../portfolio-run-authority-operations.js'
 import { registerWorkspaceDispatchSkill } from '../skills.js'
 
 export {
@@ -113,9 +114,11 @@ export type {
 } from '../portfolio-auto-schedule.js'
 export { WORKSPACE_DISPATCH_SKILL_NAME } from '../skills.js'
 
-/** Operations the portfolio domain publishes for the deferred workspace command. */
+/** Operations the portfolio domain publishes for the deferred workspace command and read route. */
 export interface PortfolioRegistration {
   readonly portfolioControllerOperations: PortfolioControllerOperations
+  /** The same human-only authority operations the `/superagent-authority` command uses (read-only here). */
+  readonly portfolioRunAuthorityOperations: PortfolioRunAuthorityOperations
 }
 
 /**
@@ -151,5 +154,5 @@ export function registerPortfolio(ctx: Context, shared: RegisterShared): void {
 
   registerWorkspaceDispatchSkill(ctx)
 
-  shared.portfolio = { portfolioControllerOperations }
+  shared.portfolio = { portfolioControllerOperations, portfolioRunAuthorityOperations }
 }
