@@ -127,6 +127,8 @@ const defaultTicket = `# 01: Build widget
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 - [ ] Preserve this checklist item
 `
 
@@ -889,6 +891,8 @@ const bugFixTicket = `# 02: Save button loses input
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
+
+**Execution:** pending
 
 **Kind:** bug
 **Regression of:** demo/01

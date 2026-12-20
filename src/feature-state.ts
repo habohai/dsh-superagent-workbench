@@ -143,7 +143,9 @@ export function deriveFeatureState(input: FeatureStateInput): FeatureState {
     total: tasks.length,
     done: tasks.filter(task => task.execution === 'done').length,
     blocked: tasks.filter(task => task.execution === 'blocked').length,
-    ready: tasks.filter(task => task.ready).length,
+    // `TaskView.ready` is already true only for a pending, unblocked ticket;
+    // keep the pending check here so a draft never counts as a ready ticket.
+    ready: tasks.filter(task => task.execution === 'pending' && task.ready).length,
   }
 
   const flags: FeatureFlag[] = []
@@ -192,7 +194,8 @@ function deriveStage(input: FeatureStateInput, counts: FeatureStateCounts): Feat
   if (status === 'waiting-integration') return 'waiting'
 
   // 6. ready: at least one pending ticket is unblocked. `TaskView.ready` is the
-  //    exact predicate `TaskOperations.readiness().ready` filters on.
+  //    exact predicate `TaskOperations.readiness().ready` filters on. A draft
+  //    ticket is not pending, so it never makes the feature ready.
   if (counts.ready > 0) return 'ready'
 
   const runInFlight = status === 'running' || status === 'waiting-integration'

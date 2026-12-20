@@ -89,7 +89,7 @@ async function writeTicket(workspace, feature, fileName) {
   await mkdir(directory, { recursive: true })
   await writeFile(
     join(directory, fileName),
-    `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n`,
+    `# ${fileName.replace(/\.md$/u, '')}\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n**Execution:** pending\n\n`,
     'utf8',
   )
 }

@@ -366,6 +366,8 @@ test('a real Host restart resumes persisted task-worktree requests without a mod
 
 **Status:** ready-for-agent
 
+**Execution:** pending
+
 - [ ] Keep this checklist item
 `
   try {

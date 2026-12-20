@@ -22,6 +22,10 @@ test('a done ticket is always ended, even when an old Report asked for a person'
   )
 })
 
+test('draft is a valid idle stage and never person on its own', () => {
+  assert.deepEqual(deriveTaskStage({ execution: 'draft' }), { stage: 'idle' })
+})
+
 test('pending is idle (waiting on dependencies) and never person, even with needs', () => {
   assert.deepEqual(deriveTaskStage({ execution: 'pending' }), { stage: 'idle' })
   assert.deepEqual(
