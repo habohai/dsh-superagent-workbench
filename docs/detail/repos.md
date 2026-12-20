@@ -24,7 +24,7 @@
 
 ### 接入仓库（批量）
 
-- 入口：绑定 Workspace 的领域主责在面板 Workspace 卡片里点「接入仓库」；表单可加多行，每行填 `类型`（`dev` / `contract` / `reference`）、`URL 或本地路径`、`分支`、`slot`，一次提交。Agent 工具 `superagent_workspace` 的 `add-repositories` action 接受同样的 `repositories` 数组；面板走 `superagent-workspace` 命令的 `add-repositories` action。
+- 入口：绑定 Workspace 的领域主责在面板右侧栏的「仓库工作树」区（按 开发仓库 / 契约仓库 / 参考仓库 分组）点「接入仓库」，这是唯一入口（不在 Workspace 卡片里）；表单可加多行，每行填 `类型`（`dev` / `contract` / `reference`；下拉用本地化的 开发仓库 / 契约仓库 / 参考仓库 标签加作用说明）、`URL 或本地路径`、`分支`、`slot`，一次提交。Agent 工具 `superagent_workspace` 的 `add-repositories` action 接受同样的 `repositories` 数组；面板走 `superagent-workspace` 命令的 `add-repositories` action。
 - 每个来源被克隆为 Workspace 根目录下的 `<slot>` 目录（`git clone`，目录里是 `.git`），并追加一行到 `WORKSPACE.md` 的仓库表：`真实仓库` 记来源（URL 原样或本地路径），`分支` 记检出分支，`目录` 等于 slot；三类仓库统一如此。
 - `分支` 省略时使用来源的默认分支；`slot` 省略时取仓库名（URL 或路径最后一段、去掉尾部 `.git`），与表内或本次批量已有 slot 重名时依次追加 `-2`、`-3`…；手填 slot 必须是一个安全路径段且不能已存在（冲突直接报错，不自动改名）。
 - 来源是 URL 或本地路径：本地路径相对 Workspace 根解析（也可写绝对路径），直接用 `git clone` 建目录；URL 原样交给 `git clone`。凭据沿用本机 git（SSH key / 已配置的 https），插件不读也不存 token。

@@ -314,3 +314,171 @@ test('the panel shows the shared refusal explanation and keeps the other rows wh
     await rendered.cleanup()
   }
 })
+
+function repositoryFetch(state: HarnessState, actions?: string[]) {
+  return async (input: string): Promise<FakeResponse> => {
+    const url = new URL(input)
+    const action = url.searchParams.get('action') ?? ''
+    actions?.push(action)
+    if (action === 'overview') return jsonResponse({ workspaces: [WORKSPACE], init: { found: false } })
+    if (action === 'need-you') return jsonResponse({ workspace: WORKSPACE.root, tasks: [] })
+    if (action === 'repositories') {
+      return jsonResponse({ workspace: WORKSPACE.root, repositories: state.repositories })
+    }
+    return jsonResponse({ error: { code: 'not-found', message: `unexpected action ${action}` } }, 404)
+  }
+}
+
+test('the repository section groups rows by localized type and explains each type', async () => {
+  const state: HarnessState = { repositories: REPOSITORIES.map(repo => ({ ...repo })), refuse: new Map() }
+  const rendered = await renderPanel({ fetchImpl: repositoryFetch(state), state })
+  try {
+    const { container, mod } = rendered
+    await click(container.querySelector('[data-repositories-toggle]') as Element)
+
+    const groups = () => Array.from(container.querySelectorAll('[data-repository-group]'))
+    assert.deepEqual(
+      groups().map(group => group.getAttribute('data-repository-group')),
+      ['dev', 'contract', 'reference'],
+      'the three repository types are rendered in dev / contract / reference order',
+    )
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-repository-group-title]')).map(node => node.textContent),
+      [
+        mod.messages.en['environment.group.dev'],
+        mod.messages.en['environment.group.contract'],
+        mod.messages.en['environment.group.reference'],
+      ],
+      'group titles use the localized environment.group.* labels, not the raw type values',
+    )
+    for (const kind of ['dev', 'contract', 'reference']) {
+      const hint = container.querySelector(`[data-repository-group-hint="${kind}"]`)
+      assert.equal(hint?.textContent, mod.messages.en[`repository.group.${kind}Hint`],
+        'each group title carries its own purpose description')
+    }
+    assert.equal(container.querySelector('[data-repository-group-empty]'), null,
+      'every group with a repository shows no empty marker')
+
+    const group = (kind: string) => container.querySelector(`[data-repository-group="${kind}"]`) as Element
+    assert.deepEqual(
+      Array.from(group('dev').querySelectorAll('[data-repository-row]'))
+        .map(row => row.getAttribute('data-repository-row')),
+      ['api'],
+    )
+    assert.deepEqual(
+      Array.from(group('contract').querySelectorAll('[data-repository-row]'))
+        .map(row => row.getAttribute('data-repository-row')),
+      ['contract'],
+    )
+    assert.deepEqual(
+      Array.from(group('reference').querySelectorAll('[data-repository-row]'))
+        .map(row => row.getAttribute('data-repository-row')),
+      ['upstream'],
+    )
+
+    const devText = group('dev').querySelector('[data-repository-row="api"]')?.textContent ?? ''
+    assert.match(devText, /feat\/x/)
+    assert.match(devText, /clean/)
+    assert.doesNotMatch(devText, /\bdev\b/, 'the raw type is not repeated as row metadata')
+    const referenceText = group('reference').querySelector('[data-repository-row="upstream"]')?.textContent ?? ''
+    assert.doesNotMatch(referenceText, /main/, 'a reference row lists the name only, not a branch')
+    assert.match(group('contract').querySelector('[data-repository-row="contract"]')?.textContent ?? '', /v1\.3\.0/)
+  } finally {
+    await rendered.cleanup()
+  }
+})
+
+test('the repository section keeps all group titles and marks empty groups as (none)', async () => {
+  const state: HarnessState = {
+    repositories: [{ repo: 'api', type: 'dev', branch: 'feat/x', clean: true }],
+    refuse: new Map(),
+  }
+  const rendered = await renderPanel({ fetchImpl: repositoryFetch(state), state })
+  try {
+    const { container, mod } = rendered
+    await click(container.querySelector('[data-repositories-toggle]') as Element)
+
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-repository-group-title]')).map(node => node.textContent),
+      [
+        mod.messages.en['environment.group.dev'],
+        mod.messages.en['environment.group.contract'],
+        mod.messages.en['environment.group.reference'],
+      ],
+      'empty groups still show their title',
+    )
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-repository-group-empty]'))
+        .map(node => [node.getAttribute('data-repository-group-empty'), node.textContent]),
+      [['contract', '(none)'], ['reference', '(none)']],
+      'the empty groups say (none) in the current locale',
+    )
+
+    state.repositories = []
+    await click(container.querySelector('[data-repositories-toggle]') as Element)
+    await click(container.querySelector('[data-repositories-toggle]') as Element)
+
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-repository-group-title]')).map(node => node.textContent),
+      [
+        mod.messages.en['environment.group.dev'],
+        mod.messages.en['environment.group.contract'],
+        mod.messages.en['environment.group.reference'],
+      ],
+      'with no repositories the three group titles are still shown',
+    )
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-repository-group-empty]'))
+        .map(node => node.getAttribute('data-repository-group-empty')),
+      ['dev', 'contract', 'reference'],
+      'with no repositories every group says (none)',
+    )
+    assert.equal(
+      container.querySelector('[data-repositories-empty]')?.textContent,
+      mod.messages.en['repository.empty'],
+      'the old no-repository notice remains when the table is empty',
+    )
+  } finally {
+    await rendered.cleanup()
+  }
+})
+
+test('the repository worktree section is the single add entry and its type select uses localized labels with descriptions', async () => {
+  const state: HarnessState = { repositories: REPOSITORIES.map(repo => ({ ...repo })), refuse: new Map() }
+  const rendered = await renderPanel({ fetchImpl: repositoryFetch(state), state })
+  try {
+    const { container, mod } = rendered
+    assert.equal(container.querySelector('[data-repo-add]'), null,
+      'the add form is not rendered before the repository section is opened')
+
+    await click(container.querySelector('[data-repositories-toggle]') as Element)
+    const section = container.querySelector('[data-repositories-section]')
+    assert.ok(section, 'the bound Session has a repository worktree section')
+    assert.equal(container.querySelectorAll('[data-repo-add]').length, 1,
+      'only one add form is rendered')
+    assert.ok(section.querySelector('[data-repo-add]'), 'the add form lives in the repository worktree section')
+    const workspaceCard = container.querySelector('[data-workspace-root]')
+    assert.ok(workspaceCard)
+    assert.equal(workspaceCard.querySelector('[data-repo-add]'), null,
+      'the Workspace card no longer carries the add form')
+
+    await click(container.querySelector('[data-repo-add-open]') as Element)
+    const options = Array.from(container.querySelectorAll('[data-repo-add-type] option'))
+    assert.deepEqual(options.map(option => option.getAttribute('value')), ['dev', 'contract', 'reference'])
+    assert.deepEqual(
+      options.map(option => option.textContent),
+      (['dev', 'contract', 'reference'] as const).map(kind => (
+        `${mod.messages.en[`environment.group.${kind}`]}: ${mod.messages.en[`repository.group.${kind}Hint`]}`
+      )),
+      'each option shows the localized type label plus its purpose description',
+    )
+    for (const kind of ['dev', 'contract', 'reference'] as const) {
+      const zhLabel = mod.messages.zh[`environment.group.${kind}`]
+      const zhHint = mod.messages.zh[`repository.group.${kind}Hint`]
+      assert.ok(zhLabel !== undefined && zhLabel !== kind, `zh has a localized label for ${kind}`)
+      assert.ok(zhHint !== undefined && zhHint.length > 0, `zh has a description for ${kind}`)
+    }
+  } finally {
+    await rendered.cleanup()
+  }
+})
