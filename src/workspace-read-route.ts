@@ -14,12 +14,13 @@
  * suspension wait from the run and integration queue records. `authority` is
  * the role-scoped run-authority read: only the recorded Portfolio Controller
  * Session receives the authority status and all scope options, a Domain Lead
- * receives only its own Workspace's projected options, and every other
- * Session receives the role marker alone. The route never creates an Agent,
- * mutates Workspace state, or exposes a write action. When WebServer is absent
- * the plugin still loads and the Client keeps its session-command fallback
- * (the `repositories`, `activity` and `authority` reads have no command
- * fallback).
+ * receives only its own Workspace's projected options plus a read-only
+ * summary of the active run authority projected onto that Workspace, and
+ * every other Session receives the role marker alone. The route never
+ * creates an Agent, mutates Workspace state, or exposes a write action. When
+ * WebServer is absent the plugin still loads and the Client keeps its
+ * session-command fallback (the `repositories`, `activity` and `authority`
+ * reads have no command fallback).
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -31,7 +32,7 @@ import {
   WORKSPACE_PANEL_READ_PATH,
   isWorkspacePanelReadAction,
 } from './panel-read-contract.js'
-import type { WorkspacePanelReadQuery } from './panel-read-contract.js'
+import type { WorkspacePanelAuthoritySummary, WorkspacePanelReadQuery } from './panel-read-contract.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -42,7 +43,11 @@ import { createWorkspaceRepositoriesReader } from './repository-state.js'
 import type { WorkspaceRepositoriesReader } from './repository-state.js'
 import { createWorkspaceRunActivityReader } from './run-activity.js'
 import type { WorkspaceRunActivityReader } from './run-activity.js'
-import type { PortfolioRunAuthorityOperations } from './portfolio-run-authority-operations.js'
+import type {
+  PortfolioAuthorityWorkspaceOption,
+  PortfolioRunAuthorityOperations,
+} from './portfolio-run-authority-operations.js'
+import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import { resolveWorkspacePanelSessionRole } from './panel-session-role.js'
 
 /**
@@ -153,15 +158,49 @@ function parseQuery(url: URL): WorkspaceReadRouteQuery {
 }
 
 /**
+ * Project the durable run authority onto one Domain Lead's own Workspace.
+ *
+ * Only an active record covers a Workspace. An `all` scope covers every
+ * feature of this Workspace (the names from its own options), while a
+ * `selected` scope covers only the items naming this Workspace root; another
+ * Workspace's items are never copied into the summary. A missing, revoked or
+ * non-covering record is the empty summary.
+ * @param workspace - the Domain Lead's own Workspace option.
+ * @param record - the durable run authority record, when one exists.
+ * @returns the read-only summary for this Workspace.
+ */
+function summarizeDomainLeadAuthority(
+  workspace: PortfolioAuthorityWorkspaceOption,
+  record: PortfolioRunAuthorityRecord | undefined,
+): WorkspacePanelAuthoritySummary {
+  if (record === undefined || record.status !== 'active') return { inScope: false, features: [] }
+  const features = record.scope.kind === 'all'
+    ? [...workspace.features]
+    : [...new Set(record.scope.items
+      .filter(item => item.workspace === workspace.root)
+      .map(item => item.feature))]
+  if (record.scope.kind === 'selected' && features.length === 0) return { inScope: false, features: [] }
+  return {
+    inScope: true,
+    features,
+    scope: record.scope.kind,
+    grantedBy: record.grantedBy,
+    grantedAt: record.grantedAt,
+  }
+}
+
+/**
  * Answer the role-scoped run-authority read.
  *
  * The role is resolved from the Host's durable records first. Only the
  * recorded Portfolio Controller Session receives the authority status and the
  * complete scope options; a Domain Lead receives its own Workspace's options
  * (projected with the same feature-state derivation as `superagent_status`)
- * and never the authority status or any other Workspace; every other Session
- * receives just the role marker. The authority store is read only on the
- * controller path.
+ * plus a read-only summary projected from the durable record onto that
+ * Workspace, and never the authority status or any other Workspace; every
+ * other Session receives just the role marker. The authority store is read
+ * for the controller and for a Domain Lead's summary; an ordinary Session
+ * never touches it.
  * @param operations - shared Workspace operations (for the Workspace listing).
  * @param authority - the human-only authority operations, used read-only.
  * @param agent - the live Agent of the requesting Session.
@@ -188,9 +227,17 @@ async function readPanelAuthority(
   if (role === 'domain-lead') {
     const workspace = listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
     if (workspace === undefined) return { role: 'other' }
-    const options = await authority.options({ agent, signal, workspaceRoot: workspace.root })
+    const [options, status] = await Promise.all([
+      authority.options({ agent, signal, workspaceRoot: workspace.root }),
+      authority.status({ signal }),
+    ])
     const own = options.workspaces.find(candidate => candidate.root === workspace.root)
-    return own === undefined ? { role } : { role, workspace: own }
+    if (own === undefined) return { role }
+    return {
+      role,
+      workspace: own,
+      summary: summarizeDomainLeadAuthority(own, status.authority),
+    }
   }
   return { role: 'other' }
 }
@@ -250,7 +297,8 @@ async function executeRead(
   }
   if (query.action === 'authority') {
     // The role-scoped run-authority / requirement read: controller gets the
-    // status and all scope options, Domain Lead only its own Workspace.
+    // status and all scope options, Domain Lead only its own Workspace plus
+    // the read-only summary projected onto that Workspace.
     return await readPanelAuthority(operations, authority, agent, query.sessionId, signal)
   }
   return await initOperations.status({

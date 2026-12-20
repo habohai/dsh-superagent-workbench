@@ -41,7 +41,7 @@ import type {
 import { fallbackTranslator } from './messages.js'
 import { RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
-import type { WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type { WorkspacePanelAuthoritySummary, WorkspacePanelSessionRole } from '../panel-read-contract.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -54,7 +54,8 @@ export interface WorkspacePanelProps {
    * Optional read-only authority reader (the role-scoped authority read
    * route, never a command). Only the recorded controller Session receives
    * the authority status / options, a Domain Lead receives its own
-   * Workspace's options, and every other Session reads nothing.
+   * Workspace's options plus the read-only run-authority summary for that
+   * Workspace, and every other Session reads nothing.
    */
   readAuthority?: (sessionId: string) => Promise<unknown>
   /** Optional read-only repository reader (the repositories read route, never a command). */
@@ -301,6 +302,9 @@ export function WorkspacePanel({
   const [sessionRole, setSessionRole] = useState<{ sessionId: string; role: WorkspacePanelSessionRole } | undefined>()
   // The Domain Lead's own Workspace option (role-scoped read only).
   const [requirementOption, setRequirementOption] = useState<PortfolioAuthorityWorkspaceOption | undefined>()
+  // The Domain Lead's read-only summary of the active run authority, already
+  // projected onto its own Workspace by the Host. Never shown to the controller.
+  const [authoritySummary, setAuthoritySummary] = useState<WorkspacePanelAuthoritySummary | undefined>()
   const [repositoryPanelOpen, setRepositoryPanelOpen] = useState(false)
   const [repositories, setRepositories] = useState<WorkspaceRepositoryState[]>([])
   const [repositoriesLoaded, setRepositoriesLoaded] = useState(false)
@@ -317,6 +321,7 @@ export function WorkspacePanel({
     setAuthorityStatus(undefined)
     setAuthorityOptions([])
     setRequirementOption(undefined)
+    setAuthoritySummary(undefined)
     setAuthorityMode('all')
     setAuthorityPairs([])
     setAuthorityBusy(undefined)
@@ -421,6 +426,7 @@ export function WorkspacePanel({
       setAuthorityStatus(undefined)
       setAuthorityOptions([])
       setRequirementOption(undefined)
+      setAuthoritySummary(undefined)
       setAuthorityError(undefined)
       setAuthorityLoaded(true)
       return
@@ -429,6 +435,7 @@ export function WorkspacePanel({
       setAuthorityStatus(undefined)
       setAuthorityOptions([])
       setRequirementOption(undefined)
+      setAuthoritySummary(undefined)
       setAuthorityError({ key: 'authority.unavailable' })
       setAuthorityLoaded(true)
       return
@@ -444,6 +451,7 @@ export function WorkspacePanel({
         setAuthorityStatus(read.status)
         setAuthorityOptions(read.options.workspaces)
         setRequirementOption(undefined)
+        setAuthoritySummary(undefined)
         const record = read.status.authority
         if (record === undefined) {
           setAuthorityMode('all')
@@ -458,16 +466,19 @@ export function WorkspacePanel({
         setAuthorityStatus(undefined)
         setAuthorityOptions([])
         setRequirementOption(read.workspace)
+        setAuthoritySummary(read.summary)
       } else {
         setAuthorityStatus(undefined)
         setAuthorityOptions([])
         setRequirementOption(undefined)
+        setAuthoritySummary(undefined)
       }
       setAuthorityError(undefined)
     } catch (caught) {
       setAuthorityStatus(undefined)
       setAuthorityOptions([])
       setRequirementOption(undefined)
+      setAuthoritySummary(undefined)
       setAuthorityError(errorOf(caught))
     } finally {
       setAuthorityLoaded(true)
@@ -1199,6 +1210,45 @@ export function WorkspacePanel({
                     {t('authority.pending')}
                   </div>
                 </>
+              )}
+          </section>
+        )}
+
+      {boundWorkspace === undefined || activeRole !== 'domain-lead'
+        || (authorityLoaded && authoritySummary === undefined)
+        ? null
+        : (
+          <section
+            data-authority-summary
+            data-authority-summary-workspace={boundWorkspace.root}
+            data-authority-summary-state={authoritySummary === undefined
+              ? 'loading'
+              : authoritySummary.inScope ? 'in-scope' : 'none'}
+            style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+          >
+            {authoritySummary === undefined
+              ? (
+                <div data-authority-summary-loading style={{ color: labelSecondary, fontSize: 12 }}>
+                  {t('authority.domainLead.loading')}
+                </div>
+              )
+              : (
+                <div
+                  data-authority-summary-line
+                  data-authority-summary-in-scope={authoritySummary.inScope ? 'true' : 'false'}
+                  style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                >
+                  {authoritySummary.inScope
+                    ? t('authority.domainLead.line', {
+                      scope: authoritySummary.scope ?? 'all',
+                      features: authoritySummary.features.length === 0
+                        ? t('authority.domainLead.allFeatures')
+                        : authoritySummary.features.join(t('authority.domainLead.featureSeparator')),
+                      by: authoritySummary.grantedBy ?? '',
+                      at: authoritySummary.grantedAt ?? '',
+                    })
+                    : t('authority.domainLead.none')}
+                </div>
               )}
           </section>
         )}

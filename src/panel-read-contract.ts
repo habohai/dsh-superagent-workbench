@@ -19,9 +19,10 @@
  *
  * `authority` is the role-scoped run-authority read: the recorded Portfolio
  * Controller Session receives the authority status plus all scope options,
- * a Domain Lead receives only its own Workspace's options, and every other
- * Session receives the role marker alone. It never falls back to the
- * `superagent-authority` status / options command, because that command
+ * a Domain Lead receives only its own Workspace's options plus a read-only
+ * summary of the active run authority projected onto that Workspace, and
+ * every other Session receives the role marker alone. It never falls back to
+ * the `superagent-authority` status / options command, because that command
  * would add two command records to the Session timeline.
  */
 
@@ -36,6 +37,34 @@ export type WorkspacePanelSessionRole = 'controller' | 'domain-lead' | 'other'
 /** Whether a value is one of the three panel Session roles. */
 export function isWorkspacePanelSessionRole(value: unknown): value is WorkspacePanelSessionRole {
   return value === 'controller' || value === 'domain-lead' || value === 'other'
+}
+
+/**
+ * One Workspace's read-only run-authority summary for its Domain Lead.
+ *
+ * The Host projects the one durable run authority onto the Domain Lead's own
+ * Workspace: whether the active authority is in scope for this Workspace and,
+ * when it is, which of this Workspace's features it covers together with the
+ * granter and time. It never carries another Workspace's features, the full
+ * authority record or any write action.
+ */
+export interface WorkspacePanelAuthoritySummary {
+  /**
+   * Whether the active run authority covers this Workspace: its scope is
+   * `all`, or a `selected` item names this Workspace root.
+   */
+  inScope: boolean
+  /**
+   * Feature directory names of this Workspace that the active authority
+   * covers. Empty when `inScope` is false.
+   */
+  features: string[]
+  /** Scope kind of the active authority. Absent when `inScope` is false. */
+  scope?: 'all' | 'selected'
+  /** Who granted the active authority. Absent when `inScope` is false. */
+  grantedBy?: string
+  /** When the active authority was granted. Absent when `inScope` is false. */
+  grantedAt?: string
 }
 
 /** Prefix route the Host registers on the optional WebServer service. */

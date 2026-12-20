@@ -23,7 +23,7 @@ import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js
 import { isAddedRepository } from '../repository-add-contract.js'
 import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
 import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
-import type { WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type { WorkspacePanelAuthoritySummary, WorkspacePanelSessionRole } from '../panel-read-contract.js'
 
 /** Slash command the Host registers for the panel. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -676,8 +676,10 @@ export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorit
  * Result of the role-scoped `authority` read route.
  *
  * - `controller`: the authority status plus every Workspace's scope options.
- * - `domain-lead`: only its own Workspace's projected options (no authority
- *   status, no other Workspace).
+ * - `domain-lead`: its own Workspace's projected options plus the additive
+ *   read-only summary of the active run authority projected onto that
+ *   Workspace (no full authority status, no other Workspace). An older Host
+ *   omits `summary`; the Client then renders no summary line.
  * - `other`: the role marker alone; the Host reads no authority for it.
  */
 export type WorkspacePanelAuthorityRead =
@@ -686,8 +688,29 @@ export type WorkspacePanelAuthorityRead =
     status: PortfolioAuthorityStatusResult
     options: PortfolioAuthorityOptionsResult
   }
-  | { role: 'domain-lead'; workspace?: PortfolioAuthorityWorkspaceOption }
+  | {
+    role: 'domain-lead'
+    workspace?: PortfolioAuthorityWorkspaceOption
+    summary?: WorkspacePanelAuthoritySummary
+  }
   | { role: 'other' }
+
+/** Whether a value is the Domain Lead's read-only run-authority summary. */
+function isWorkspacePanelAuthoritySummary(value: unknown): value is WorkspacePanelAuthoritySummary {
+  if (!isJsonRecord(value)
+    || typeof value.inScope !== 'boolean'
+    || !Array.isArray(value.features)
+    || !value.features.every(feature => typeof feature === 'string' && feature !== '')) {
+    return false
+  }
+  if (value.scope !== undefined && value.scope !== 'all' && value.scope !== 'selected') return false
+  if (value.grantedBy !== undefined && typeof value.grantedBy !== 'string') return false
+  if (value.grantedAt !== undefined && typeof value.grantedAt !== 'string') return false
+  if (!value.inScope) return value.features.length === 0
+  return (value.scope === 'all' || (value.scope === 'selected' && value.features.length > 0))
+    && typeof value.grantedBy === 'string'
+    && typeof value.grantedAt === 'string'
+}
 
 /**
  * Read the role-scoped authority response from the read route.
@@ -704,9 +727,25 @@ export function readWorkspacePanelAuthority(value: unknown): WorkspacePanelAutho
       }
     }
     if (value.role === 'domain-lead') {
-      if (value.workspace === undefined || value.workspace === null) return { role: 'domain-lead' }
+      let summary: WorkspacePanelAuthoritySummary | undefined
+      if (value.summary !== undefined && value.summary !== null) {
+        if (!isWorkspacePanelAuthoritySummary(value.summary)) {
+          throw new WorkspaceClientError(
+            'Unexpected response from the run authority read.',
+            'unexpectedAuthorityRead',
+          )
+        }
+        summary = value.summary
+      }
+      if (value.workspace === undefined || value.workspace === null) {
+        return { role: 'domain-lead', ...(summary === undefined ? {} : { summary }) }
+      }
       if (isPortfolioAuthorityWorkspaceOption(value.workspace)) {
-        return { role: 'domain-lead', workspace: value.workspace }
+        return {
+          role: 'domain-lead',
+          workspace: value.workspace,
+          ...(summary === undefined ? {} : { summary }),
+        }
       }
     } else if (value.role === 'other') {
       return { role: 'other' }
