@@ -22,8 +22,34 @@ test('a done ticket is always ended, even when an old Report asked for a person'
   )
 })
 
-test('draft is a valid idle stage and never person on its own', () => {
+test('draft is idle even when a legacy Report status or needs asks for a person', () => {
   assert.deepEqual(deriveTaskStage({ execution: 'draft' }), { stage: 'idle' })
+  for (const reportStatus of ['done', 'blocked', 'needs-decision', 'failed']) {
+    assert.deepEqual(
+      deriveTaskStage({ execution: 'draft', reportStatus }),
+      { stage: 'idle' },
+      `draft ignores legacy reportStatus ${reportStatus}`,
+    )
+  }
+  for (const needs of [['blocked'], ['answer'], ['review'], ['answer', 'blocked']] as const) {
+    assert.deepEqual(
+      deriveTaskStage({ execution: 'draft', needs: [...needs] }),
+      { stage: 'idle' },
+      `draft ignores legacy needs ${needs.join(',')}`,
+    )
+  }
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'draft', reportStatus: 'blocked', needs: ['blocked'] }),
+    { stage: 'idle' },
+  )
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'draft', reportStatus: 'needs-decision', needs: ['answer'] }),
+    { stage: 'idle' },
+  )
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'draft', reportStatus: 'failed', needs: ['blocked'] }),
+    { stage: 'idle' },
+  )
 })
 
 test('pending is idle (waiting on dependencies) and never person, even with needs', () => {

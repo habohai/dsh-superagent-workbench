@@ -8,6 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
+import { EXECUTION_STATES } from './task-tickets.js'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
 import type {
   TaskBugMatchResult,
@@ -451,8 +452,8 @@ export function registerTaskTools(
       },
       state: {
         type: 'string',
-        enum: ['pending', 'running', 'review', 'done', 'blocked', 'needs-decision', 'failed'],
-        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only.', "set_execution 的目标执行状态。仅限合法转换。"),
+        enum: [...EXECUTION_STATES],
+        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only. draft is the initial state; setting a draft to pending finalises it onto the ready frontier.', "set_execution 的目标执行状态。仅限合法转换。draft 是初始状态；把 draft 设为 pending 即完成定稿，使其进入就绪前沿。"),
       },
       worker: {
         type: 'string',

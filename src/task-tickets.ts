@@ -342,8 +342,10 @@ export interface ImportedBugVerdict {
 }
 
 /**
- * Render a new local bug Task ticket. The ticket is immediately dispatchable:
- * `Status: ready-for-agent` and an empty `Blocked by`.
+ * Render a new local bug Task ticket as a draft. The ticket carries
+ * `Status: ready-for-agent` and an empty `Blocked by`, but no `**Execution:**`
+ * field, so it reads as `draft` and is not dispatchable until the Domain Lead
+ * finalises it with `set_execution` (`draft -> pending`).
  * @param draft - normalized bug report fields.
  * @returns the whole ticket markdown.
  */
