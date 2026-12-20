@@ -421,6 +421,33 @@ const ALL_STAGE_REQUIREMENTS: RequirementRow[] = [
   },
 ]
 
+/**
+ * A running / waiting feature still counts its pending unblocked tickets in
+ * `counts.ready` (`deriveFeatureState` does not clear the count for an
+ * in-progress run). The stage alone decides runnability: these rows must stay
+ * in the In progress group with no Runnable badge and no run button.
+ */
+const IN_PROGRESS_WITH_READY_TICKETS: RequirementRow[] = [
+  {
+    feature: 'running-with-ready',
+    ready: true,
+    stage: 'running',
+    counts: { total: 2, done: 0, blocked: 0, ready: 1 },
+  },
+  {
+    feature: 'waiting-with-ready',
+    ready: true,
+    stage: 'waiting',
+    counts: { total: 2, done: 1, blocked: 0, ready: 1 },
+  },
+  {
+    feature: 'ready-one',
+    ready: true,
+    stage: 'ready',
+    counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+  },
+]
+
 test('the planning panel lists this Workspace requirements and only a ready row has a run button', async () => {
   await withPanel({ requirements: ALL_STAGE_REQUIREMENTS }, async ({ container, parsedRequests, reads }) => {
     assert.ok(container.querySelector('[data-run-requirement]'), 'the requirement section is visible')
@@ -520,6 +547,55 @@ test('running and waiting requirements fold into a closed In progress group with
     }
     await click(summary)
     assert.equal(group.open, true, 'the summary expands the in-progress group')
+  })
+})
+
+test('a running or waiting row with counts.ready > 0 stays in the In progress group without a run button or Runnable badge', async () => {
+  await withPanel({ requirements: IN_PROGRESS_WITH_READY_TICKETS }, async ({ container, parsedRequests }) => {
+    const group = container.querySelector<HTMLDetailsElement>('[data-run-requirement-in-progress]')
+    assert.ok(group, 'the in-progress requirement group is rendered')
+    assert.equal(group.open, false, 'the in-progress requirement group is collapsed by default')
+    assert.match(group.querySelector('summary')?.textContent ?? '', /In progress \(2\)/u)
+    for (const feature of ['running-with-ready', 'waiting-with-ready']) {
+      const row = rowOf(container, feature)
+      assert.ok(group.contains(row), `${feature} lives inside the in-progress group`)
+      assert.equal(row.getAttribute('data-run-requirement-in-progress-row'), 'true')
+      assert.equal(
+        row.getAttribute('data-run-requirement-ready'),
+        'false',
+        `${feature} is not runnable despite counts.ready > 0`,
+      )
+      assert.equal(
+        row.querySelector('[data-run-requirement-state]')?.getAttribute('data-run-requirement-state'),
+        'not-ready',
+      )
+      assert.match(row.textContent ?? '', /Not runnable/u)
+      assert.equal(
+        row.textContent?.includes('Runnable') ?? false,
+        false,
+        `${feature} has no Runnable badge`,
+      )
+      assert.equal(row.querySelector('[data-run-requirement-button]'), null, `${feature} has no run button`)
+      assert.equal(row.querySelector('button'), null, `${feature} has no clickable control`)
+    }
+    assert.equal(
+      group.querySelectorAll('[data-run-requirement-button]').length,
+      0,
+      'no button exists anywhere inside the in-progress group',
+    )
+    assert.equal(group.querySelector('[data-run-requirement-state="ready"]'), null)
+    const ready = rowOf(container, 'ready-one')
+    assert.equal(group.contains(ready), false, 'the stage=ready row stays directly listed')
+    assert.equal(ready.getAttribute('data-run-requirement-ready'), 'true')
+    assert.match(ready.textContent ?? '', /Runnable/u)
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-run-requirement-button]'))
+        .map(button => button.getAttribute('data-run-requirement-button')),
+      ['ready-one'],
+      'only the stage=ready row renders a run button',
+    )
+    assert.equal(buttonOf(container, 'ready-one').disabled, false)
+    assert.equal(parsedRequests().some(request => request.payload.action === 'run-requirement'), false)
   })
 })
 

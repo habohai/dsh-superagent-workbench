@@ -957,7 +957,10 @@ export function WorkspacePanel({
       : authorityFeatureStateAt(boundAuthorityOption, feature, index)
     return {
       feature,
-      ready: state !== undefined && state.hasSpec && state.counts.ready > 0,
+      // Only the projected stage decides runnability. A running / waiting
+      // feature can still have ready tickets (`counts.ready > 0`) without
+      // being a requirement the panel may start.
+      ready: state !== undefined && state.stage === 'ready' && state.hasSpec && state.counts.ready > 0,
       group: requirementRowGroup(state),
       ...(state === undefined ? {} : { hasSpec: state.hasSpec }),
       ...(state?.degraded === undefined ? {} : { degraded: state.degraded }),
