@@ -217,22 +217,28 @@ same loop for every dispatched item; a batch never crosses features.
 7. Integration is asynchronous: the delegated run submits task-worktree,
    merge and verification requests to the Workspace serial integration queue and
    keeps scheduling other ready work instead of waiting. When no Worker is in
-   flight and only queue requests remain, `superagent_run` returns
-   `status: "waiting-integration"`; the granted run is suspended and its grant
-   stays valid. When a queue request finishes, the Host wakes the orchestrator
-   Session naming that grant; the orchestrator then calls `superagent_run`
-   with `{"action": "start", "grantId": "<same grant>"}` to continue. A
-   repeated wake or repeated start is idempotent: do not issue a new grant,
-   change the delegated plan, or repeat an integration or Worker dispatch
-   yourself. A `waiting-integration` result is not a terminal run result.
+   flight and only queue requests remain, `superagent_run` persists
+   `status: "waiting-integration"` and blocks (long-polls) inside the same call
+   until a queue request finishes; the orchestrator turn stays open, the grant
+   stays valid, and DSH's Subagents column shows running. `waiting-integration`
+   is returned to the caller only on abort or after a Host restart, and it is
+   never a terminal run result. After an abort or Host restart a terminal wake
+   resumes the run: call `superagent_run` with
+   `{"action": "start", "grantId": "<same grant>"}` to continue. A repeated
+   wake or repeated start is idempotent: do not issue a new grant, change the
+   delegated plan, or repeat an integration or Worker dispatch yourself.
 8. The overall review is a Host hard check. After every Task is done and
    integrated, if the feature has no current `pass` overall review the Host
-   returns `status: "waiting-review"` instead of `completed`, keeps the grant
-   valid, and sends the orchestrator `SUPERAGENT_REVIEW_REQUIRED`. The
-   orchestrator calls `superagent_review` `status`, then `record` (verdict pass,
-   or findings) or `auxiliary` for the official read-only auxiliary reviewer.
-   Recording a `pass` review completes the run; a `findings` verdict marks it
-   `needs-decision` and surfaces a `run-needs-decision:<feature>` row in
+   keeps the run in the persisted `waiting-review` state instead of
+   `completed`, keeps the grant valid, and steers the review prompt into the
+   same turn of the same `superagent_run start` (delivered at the next step of
+   that turn). The orchestrator calls `superagent_review` `status`, then
+   `record` (verdict pass, or findings) or `auxiliary` for the official
+   read-only auxiliary reviewer now, in that same turn. Only as a post-turn
+   fallback, when the orchestrator ends its turn and the run is still
+   `waiting-review`, does the Host send `SUPERAGENT_REVIEW_REQUIRED` as one new
+   turn. Recording a `pass` review completes the run; a `findings` verdict marks
+   it `needs-decision` and surfaces a `run-needs-decision:<feature>` row in
    `need_you` (no Task ticket is created automatically). A run stopped earlier
    on a failed or blocked Task performs no review and goes straight to
    `stopped`, with the failed ticket's scene preserved in `need_you`.
@@ -361,8 +367,10 @@ actual closing text; treat it like a feature that needs a person instead of
 guessing that the run succeeded.
 
 - `completed`: the feature finished and its overall review verdict is pass.
-  A run suspended in `waiting-review` is not complete: the Host is prompting
-  the orchestrator to perform the missing overall review.
+  A run in `waiting-review` is not complete: the Host steered the review
+  prompt into the same turn to perform the missing overall review, and only
+  the post-turn fallback sends `SUPERAGENT_REVIEW_REQUIRED` if the run is
+  still `waiting-review`.
   Read `batch_status` (or call `batch_advance`) before acting so a duplicate
   report is a no-op. Call `superagent_portfolio`
   `{"action": "batch_advance", "batchId": "<id>"}`. It records the pass once
