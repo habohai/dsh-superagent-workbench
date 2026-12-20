@@ -108,6 +108,17 @@ function authorityPairFromKey(key: string): PortfolioAuthorityItem {
   return { workspace: key.slice(0, index), feature: key.slice(index + 1) }
 }
 
+/**
+ * A feature is complete exactly when the projection says so: `done` (all
+ * tickets done and the overall review passed) or `unreviewed` (all tickets
+ * done, overall review not recorded yet). No ticket is counted again here.
+ * Any other stage, an unknown stage, or an older Host response without a
+ * projection leaves the row selectable.
+ */
+function authorityFeatureCompleted(state: PortfolioAuthorityFeatureOption | undefined): boolean {
+  return state !== undefined && (state.stage === 'done' || state.stage === 'unreviewed')
+}
+
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
   if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
     return t(`activity.flag.${flag}`)
@@ -658,6 +669,39 @@ export function WorkspacePanel({
       .join(' · ')
   }
 
+  const authorityFeatureRow = (
+    workspace: PortfolioAuthorityWorkspaceOption,
+    feature: string,
+    state: PortfolioAuthorityFeatureOption | undefined,
+    completed: boolean,
+  ): ReactNode => {
+    const key = authorityPairKey({ workspace: workspace.root, feature })
+    return (
+      <label
+        key={key}
+        data-authority-feature-row={feature}
+        style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}
+      >
+        <input
+          type="checkbox"
+          data-authority-workspace={workspace.root}
+          data-authority-feature={feature}
+          checked={authorityPairs.includes(key)}
+          disabled={completed}
+          aria-label={t('authority.pairAria', {
+            workspace: workspace.title,
+            feature,
+          })}
+          onChange={() => {
+            if (!completed) toggleAuthorityPair(key)
+          }}
+        />
+        <span>{feature}</span>
+        {state === undefined ? null : authorityFeatureStateBadges(state, t)}
+      </label>
+    )
+  }
+
   return (
     <div style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 16, color: labelPrimary, fontSize: 13, lineHeight: 1.6 }}>
       <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{t('panel.title')}</div>
@@ -765,48 +809,52 @@ export function WorkspacePanel({
                               {t('authority.noOptions')}
                             </div>
                           )
-                          : authorityOptions.map(workspace => (
-                            <fieldset
-                              key={workspace.root}
-                              data-authority-workspace={workspace.root}
-                              style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
-                            >
-                              <legend style={{ fontSize: 12, color: labelSecondary }}>
-                                {workspace.title} · {workspace.root}
-                              </legend>
-                              {workspace.features.length === 0
-                                ? (
-                                  <div style={{ fontSize: 11.5, color: labelSecondary }}>
-                                    {t('authority.noFeatures')}
-                                  </div>
-                                )
-                                : workspace.features.map((feature, index) => {
-                                  const key = authorityPairKey({ workspace: workspace.root, feature })
-                                  const state = authorityFeatureStateAt(workspace, feature, index)
-                                  return (
-                                    <label
-                                      key={key}
-                                      data-authority-feature-row={feature}
-                                      style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        data-authority-workspace={workspace.root}
-                                        data-authority-feature={feature}
-                                        checked={authorityPairs.includes(key)}
-                                        aria-label={t('authority.pairAria', {
-                                          workspace: workspace.title,
-                                          feature,
-                                        })}
-                                        onChange={() => toggleAuthorityPair(key)}
-                                      />
-                                      <span>{feature}</span>
-                                      {state === undefined ? null : authorityFeatureStateBadges(state, t)}
-                                    </label>
+                          : authorityOptions.map(workspace => {
+                            const rows = workspace.features.map((feature, index) => {
+                              const state = authorityFeatureStateAt(workspace, feature, index)
+                              return { feature, state, completed: authorityFeatureCompleted(state) }
+                            })
+                            const selectableRows = rows.filter(row => !row.completed)
+                            const completedRows = rows.filter(row => row.completed)
+                            return (
+                              <fieldset
+                                key={workspace.root}
+                                data-authority-workspace={workspace.root}
+                                style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
+                              >
+                                <legend style={{ fontSize: 12, color: labelSecondary }}>
+                                  {workspace.title} · {workspace.root}
+                                </legend>
+                                {workspace.features.length === 0
+                                  ? (
+                                    <div style={{ fontSize: 11.5, color: labelSecondary }}>
+                                      {t('authority.noFeatures')}
+                                    </div>
                                   )
-                                })}
-                            </fieldset>
-                          ))}
+                                  : (
+                                    <>
+                                      {selectableRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, false))}
+                                      {completedRows.length === 0
+                                        ? null
+                                        : (
+                                          <details
+                                            data-authority-feature-completed
+                                            style={{ marginTop: 4 }}
+                                          >
+                                            <summary
+                                              data-authority-feature-completed-summary
+                                              style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                                            >
+                                              {t('authority.completed', { count: completedRows.length })}
+                                            </summary>
+                                            {completedRows.map(row => authorityFeatureRow(workspace, row.feature, row.state, true))}
+                                          </details>
+                                        )}
+                                    </>
+                                  )}
+                              </fieldset>
+                            )
+                          })}
                       </div>
                     )
                     : null}
