@@ -308,7 +308,8 @@ function projectedHarness(): AuthorityHarness {
 
 /**
  * One feature per projection stage. Completed stages (`done` / `unreviewed`)
- * are the only ones the panel may collapse and disable.
+ * and the no-spec `empty` stage are folded into their own collapsed,
+ * non-interactive groups; the remaining five stages stay selectable.
  */
 const ALL_STAGE_STATES: PortfolioAuthorityFeatureOption[] = [
   {
@@ -369,7 +370,7 @@ const ALL_STAGE_STATES: PortfolioAuthorityFeatureOption[] = [
   },
 ]
 
-const SELECTABLE_STAGES = ['ready-one', 'running-one', 'waiting-one', 'stalled-one', 'stopped-one', 'empty-one']
+const SELECTABLE_STAGES = ['ready-one', 'running-one', 'waiting-one', 'stalled-one', 'stopped-one']
 
 function allStagesHarness(): AuthorityHarness {
   return createAuthorityHarness([{
@@ -508,7 +509,7 @@ test('done and unreviewed rows collapse into a closed Completed group without an
       assert.equal(row.querySelector('input'), null, `${feature} stays non-selectable after a click`)
     }
 
-    // Every other stage stays outside the collapsed group and is selectable.
+    // Every selectable stage stays outside the collapsed group and is selectable.
     for (const feature of SELECTABLE_STAGES) {
       const row = featureRow(container, feature)
       assert.equal(details.contains(row), false, `${feature} is not collapsed into the completed group`)
@@ -533,6 +534,74 @@ test('done and unreviewed rows collapse into a closed Completed group without an
 
     // The completed pairs never enter the granted scope; no click on them can
     // add them because there is no checkbox to tick.
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    assert.deepEqual(requests.find(request => request.action === 'grant')?.scope, {
+      kind: 'selected',
+      items: SELECTABLE_STAGES.map(feature => ({ workspace: '/w/one', feature })),
+    })
+  })
+})
+
+test('empty features fold into a closed No spec group with no checkbox and badge-only rows', async () => {
+  const harness = allStagesHarness()
+  await withPanel(harness, {}, async ({ container, requests }) => {
+    const section = await showSelectedOptions(container)
+
+    const details = section.querySelector<HTMLDetailsElement>('[data-authority-feature-empty]')
+    assert.ok(details, 'the no-spec group is rendered')
+    assert.equal(details.open, false, 'the no-spec group is collapsed by default')
+    const summary = details.querySelector('summary')
+    assert.ok(summary, 'the group has a native expandable summary')
+    assert.match(summary.textContent ?? '', /No spec \(1\)/u)
+    assert.match(
+      details.querySelector<HTMLElement>('[data-authority-feature-empty-note]')?.textContent ?? '',
+      /no checkbox/u,
+    )
+
+    const empty = featureRow(container, 'empty-one')
+    assert.ok(details.contains(empty), 'the empty feature lives inside the no-spec group')
+    assert.equal(empty.getAttribute('data-authority-feature-empty-row'), 'true')
+    // An empty row is not a control at all: no checkbox, no completed mark,
+    // only the verbatim stage / flags / counts badges next to the name.
+    assert.equal(empty.querySelector('input'), null, 'the empty row renders no input, so no checkbox')
+    assert.equal(empty.querySelector('[data-authority-feature-completed-mark]'), null)
+    assert.equal(stageText(empty), 'empty')
+    assert.equal(countsText(empty), '0/0 tickets done · 0 blocked · 0 ready')
+    assert.deepEqual(flagElements(empty), [])
+    assert.equal(
+      empty.querySelector('[data-authority-feature-in-scope]'),
+      null,
+      'the empty feature is not in the scope, so there is no kept-in-scope badge',
+    )
+    await click(empty)
+    assert.equal(empty.querySelector('input'), null, 'the empty row stays non-selectable after a click')
+
+    const completed = section.querySelector<HTMLDetailsElement>('[data-authority-feature-completed]')
+    assert.ok(completed, 'the completed group is rendered alongside it')
+    assert.equal(completed.contains(empty), false, 'the empty feature is not folded into the completed group')
+
+    // Every remaining stage stays outside both groups and is still selectable.
+    for (const feature of SELECTABLE_STAGES) {
+      const row = featureRow(container, feature)
+      assert.equal(details.contains(row), false, `${feature} is not collapsed into the no-spec group`)
+      assert.equal(completed.contains(row), false, `${feature} is not collapsed into the completed group`)
+      const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]')
+      assert.ok(checkbox, `${feature} renders a checkbox`)
+      assert.equal(checkbox.disabled, false, `${feature} stays selectable`)
+      assert.equal(checkbox.checked, false)
+      await click(checkbox)
+      assert.equal(checkbox.checked, true, `${feature} can be checked`)
+    }
+
+    await click(summary)
+    assert.equal(details.open, true, 'the summary expands the no-spec group')
+    assert.equal(stageText(empty), 'empty')
+    assert.equal(countsText(empty), '0/0 tickets done · 0 blocked · 0 ready')
+
+    // The empty pair never enters the granted scope; no click can add it
+    // because there is no checkbox to tick.
     const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
     assert.ok(grantButton)
     await click(grantButton)
@@ -605,5 +674,28 @@ test('the three projected flags and counts follow the Client zh dictionary', asy
     )
     assert.equal(mod.messages.zh['authority.inScope'], '已在所选范围中（保留）')
     assert.equal(mod.messages.en['authority.inScope'], 'Already in the selected scope (kept)')
+  })
+})
+
+test('the no-spec group copy follows the Client zh dictionary', async () => {
+  const mod = loadClient()
+  assert.equal(mod.messages.zh['authority.empty'], '无 spec ({count})')
+  assert.equal(mod.messages.en['authority.empty'], 'No spec ({count})')
+  assert.match(mod.messages.zh['authority.emptyNote'] ?? '', /没有勾选框/u)
+  assert.match(mod.messages.en['authority.emptyNote'] ?? '', /no checkbox/u)
+
+  const zh = translator(mod.messages.zh)
+  await withPanel(allStagesHarness(), { t: zh }, async ({ container }) => {
+    await showSelectedOptions(container)
+
+    const emptyGroup = container.querySelector<HTMLElement>('[data-authority-feature-empty]')
+    assert.match(emptyGroup?.querySelector('summary')?.textContent ?? '', /无 spec \(1\)/u)
+    assert.match(
+      emptyGroup?.querySelector<HTMLElement>('[data-authority-feature-empty-note]')?.textContent ?? '',
+      /没有勾选框/u,
+    )
+    const emptyRow = featureRow(container, 'empty-one')
+    assert.equal(stageText(emptyRow), 'empty')
+    assert.equal(emptyRow.querySelector('input'), null)
   })
 })
