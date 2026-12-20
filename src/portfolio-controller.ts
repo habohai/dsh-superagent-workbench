@@ -821,8 +821,11 @@ export interface PortfolioControllerOperations {
     signal?: AbortSignal
   }): Promise<PortfolioControllerDispatchOptionsResult>
   /**
-   * Hand one ready requirement to the Portfolio Controller after the human
-   * pressed "Run this requirement" in the Domain Lead panel. The Host
+   * Hand one ready requirement to the Portfolio Controller from the Domain
+   * Lead Session: the human either pressed "Run this requirement" in the old
+   * panel entry or invoked `/workspace-dispatch <feature>` (or the qualified
+   * `{workspaceTitle}.{feature}` id). The requirement may be named by its
+   * feature directory name or by its bound-Workspace qualified id. The Host
    * relays a `/workspace-dispatch` user message to the controller Session; the
    * Domain Lead itself issues no run grant.
    */
@@ -1912,24 +1915,33 @@ export function createPortfolioControllerOperations(
           'not-main-session: Only the Domain Lead bound to a Workspace can run one of its requirements from the panel.',
         )
       }
-      const requested = typeof input.feature === 'string' ? input.feature : ''
-      let feature: string
-      try {
-        feature = normalizeTaskFeature(requested)
-      } catch {
-        throw new WorkspaceOperationError(
-          'requirement-not-found',
-          `Requirement ${JSON.stringify(requested)} is not a feature directory name under .scratch/ of Workspace ${JSON.stringify(bound.title)}.`,
-        )
-      }
+      const requested = typeof input.feature === 'string' ? input.feature.trim() : ''
       const requirements = await planningRequirementRows(bound.root, input.agent, input.signal)
-      const row = requirements.find(candidate => candidate.feature === feature)
+      // A Domain Lead may name the requirement by its feature directory name,
+      // or by the same `{workspaceTitle}.{feature}` short id the queued
+      // /workspace-dispatch line uses. The qualified form is resolved only
+      // against THIS bound Workspace title; a directory path or another
+      // Workspace's title never matches.
+      let row = requirements.find(candidate => candidate.feature === requested)
       if (row === undefined) {
+        const qualified = requirements.filter(candidate => `${bound.title}.${candidate.feature}` === requested)
+        if (qualified.length === 1) row = qualified[0]
+      }
+      if (row === undefined) {
+        let bareName = true
+        try {
+          normalizeTaskFeature(requested)
+        } catch {
+          bareName = false
+        }
         throw new WorkspaceOperationError(
           'requirement-not-found',
-          `Requirement ${JSON.stringify(feature)} is not under .scratch/ of Workspace ${JSON.stringify(bound.title)} (${bound.root}).`,
+          bareName
+            ? `Requirement ${JSON.stringify(requested)} is not under .scratch/ of Workspace ${JSON.stringify(bound.title)} (${bound.root}), nor the qualified id ${JSON.stringify(`${bound.title}.<feature>`)}.`
+            : `Requirement ${JSON.stringify(requested)} is not a feature directory name under .scratch/ of Workspace ${JSON.stringify(bound.title)}.`,
         )
       }
+      const feature = row.feature
       if (!row.ready) {
         const inProgressWithReadyTickets = row.stage !== undefined
           && row.stage !== 'ready'
@@ -1967,8 +1979,9 @@ export function createPortfolioControllerOperations(
           feature,
         })}`,
         '',
-        'The human clicked "Run this requirement" in the Domain Lead panel for this one requirement. '
-          + 'The Host relayed the click as their human /workspace-dispatch instruction. '
+        'The human handed this one requirement to the Portfolio Controller from the Domain Lead Session '
+          + '(the Domain Lead panel, or /workspace-dispatch with this requirement). '
+          + 'The Host relayed it as their human /workspace-dispatch instruction. '
           + 'Authorize exactly this (workspace, feature) and continue with the normal /workspace-dispatch batch flow; '
           + 'the Domain Lead itself issued no grant.',
       ].join('\n')
