@@ -83,7 +83,9 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
       const workspaceState = featureState as WorkspaceFeatureState
       const root = workspaceState.workspace
       const [runState, queueState] = await Promise.all([runs.read(), queue.read()])
-      const projectionByFeature = new Map(workspaceState.features.map(feature => [feature.feature, feature]))
+      const projectionByFeature = new Map(
+        [...workspaceState.features, ...workspaceState.archived].map(feature => [feature.feature, feature]),
+      )
       const queueRequests = indexQueueRequests(queueState)
 
       const related = Object.values(runState.runs)

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -13,6 +13,8 @@ import {
   registerFeatureStateTools,
 } from '../src/feature-state-tools.js'
 import type { FeatureStateReader } from '../src/feature-state-tools.js'
+import { finalReviewStateKey, finalReviewStatePath } from '../src/final-review.js'
+import { parseWorkspaceCommandInput } from '../src/command.js'
 import { createFeatureStateOperations } from '../src/feature-state.js'
 import type { FeatureState, WorkspaceFeatureState } from '../src/feature-state.js'
 import { createTaskOperations } from '../src/task-operations.js'
@@ -109,6 +111,7 @@ interface Fixture {
   definition: ToolDefinition
   reader: FeatureStateReader
   canonical: string
+  workspaceOperations: ReturnType<typeof createWorkspaceOperations>
 }
 
 /**
@@ -164,7 +167,7 @@ async function fixture(root: string): Promise<Fixture> {
   registerFeatureStateTools(ctx, reader)
   const definition = definitions.get(FEATURE_STATE_TOOL_NAME)
   assert.ok(definition !== undefined, 'superagent_status was registered')
-  return { ctx, agent, definition, reader, canonical }
+  return { ctx, agent, definition, reader, canonical, workspaceOperations }
 }
 
 function execFor(agent: Agent): ToolRunContext {
@@ -202,7 +205,8 @@ test('the tool returns the whole Workspace projection by default and one feature
     const states = createFeatureStateOperations(ctx, { tasks })
 
     const whole = await definition.execute({}, exec) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['features', 'sessions', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'sessions', 'workspace'])
+    assert.deepEqual(whole.archived, [])
     assert.equal(whole.workspace, canonical)
     assert.deepEqual(whole.features.map(feature => feature.feature), ['alpha', 'zeta'])
     assert.deepEqual(
@@ -240,6 +244,163 @@ test('the tool returns the whole Workspace projection by default and one feature
       one,
     )
   })
+})
+
+async function writePassReview(root: string, feature: string, taskId: string): Promise<void> {
+  const data = dirname(finalReviewStatePath())
+  await mkdir(data, { recursive: true })
+  let state: { version: number; reviews: Record<string, unknown> } = { version: 1, reviews: {} }
+  try {
+    state = JSON.parse(await readFile(finalReviewStatePath(), 'utf8')) as typeof state
+  } catch {
+    // first review in this fixture
+  }
+  state.reviews[finalReviewStateKey(root, feature)] = {
+    workspace: root,
+    feature,
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: [taskId],
+    cycle: 1,
+    recordedAt: '2026-12-18T00:00:00.000Z',
+    file: `.scratch/${feature}/reviews/main-controller.md`,
+    referenceTaskId: taskId,
+    requestFingerprint: 'fp',
+  }
+  await writeFile(finalReviewStatePath(), `${JSON.stringify(state)}\n`, 'utf8')
+}
+
+test('archive-feature writes the marker only for a bound Domain Lead and only for a done feature', async () => {
+  await withHome('feature-state-tool-archive', async (root) => {
+    await writeFeature(root, 'done-feature', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'ready-feature', [{ number: '01', execution: 'pending' }])
+    const { agent, definition, reader, workspaceOperations, canonical } = await fixture(root)
+    await writePassReview(canonical, 'done-feature', 'done-feature/01')
+    const markerPath = join(canonical, '.scratch', 'done-feature', '.archive.json')
+    const before = await snapshotTree(root)
+
+    // A normal Session that is not this Workspace's bound Domain Lead is refused.
+    const otherAgent = {
+      id: 'other-session',
+      session: { header: { id: 'other-session', origin: 'normal' } },
+    } as unknown as Agent
+    await assert.rejects(
+      () => workspaceOperations.archiveFeature({ agent: otherAgent, feature: 'done-feature' }),
+      /not-main-session|bound to Domain Lead/u,
+    )
+    // A Worker (subagent-origin) Session is refused before any state is read.
+    const workerAgent = {
+      id: 'main-session',
+      session: { header: { id: 'main-session', origin: 'subagent' } },
+    } as unknown as Agent
+    await assert.rejects(
+      () => workspaceOperations.archiveFeature({ agent: workerAgent, feature: 'done-feature' }),
+      /worker-not-eligible|subagent-origin/u,
+    )
+
+    // Only stage === 'done' qualifies: a ready feature gets a readable refusal.
+    await assert.rejects(
+      () => workspaceOperations.archiveFeature({ agent, feature: 'ready-feature' }),
+      (error: Error) => {
+        assert.equal((error as { code?: string }).code, 'invalid-request')
+        assert.match(error.message, /Cannot archive feature "ready-feature"/u)
+        assert.match(error.message, /only a feature in stage "done"/u)
+        assert.match(error.message, /current stage is "ready"/u)
+        return true
+      },
+    )
+    assert.deepEqual(await snapshotTree(root), before, 'refused archives write no marker')
+    await assert.rejects(() => stat(markerPath))
+
+    const archived = await workspaceOperations.archiveFeature({ agent, feature: 'done-feature' })
+    assert.equal(archived.feature, 'done-feature')
+    assert.equal(archived.archived, true)
+    assert.equal(archived.workspace.root, canonical)
+    assert.match(archived.message, /Archived feature "done-feature"/u)
+    assert.equal(typeof archived.archivedAt, 'string')
+    assert.equal(archived.archivedBy, 'main-session')
+    assert.equal(archived.archivedAt, new Date(archived.archivedAt as string).toISOString())
+
+    const marker = JSON.parse(await readFile(markerPath, 'utf8')) as Record<string, string>
+    assert.equal(marker.archivedAt, archived.archivedAt)
+    assert.equal(marker.archivedBy, 'main-session')
+    assert.equal(marker.feature, 'done-feature')
+    assert.equal(marker.workspace, canonical)
+    const afterArchive = await snapshotTree(root)
+    assert.deepEqual(
+      Object.keys(afterArchive).filter(key => afterArchive[key] !== before[key]).sort(),
+      ['.scratch/done-feature/.archive.json'],
+      'archiving adds only the marker file; the feature directory keeps every existing file',
+    )
+    assert.deepEqual(
+      afterArchive['.scratch/done-feature/issues/01-task.md'],
+      before['.scratch/done-feature/issues/01-task.md'],
+    )
+
+    // Projection: the explicit single-feature read still returns it with the
+    // archived flag; the Workspace list and its archived section are split.
+    const one = await definition.execute({ feature: 'done-feature' }, execFor(agent)) as FeatureState
+    assert.equal(one.stage, 'done')
+    assert.deepEqual(one.flags, ['archived'])
+    const whole = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'sessions', 'workspace'])
+    assert.deepEqual(whole.features.map(feature => feature.feature), ['ready-feature'])
+    assert.deepEqual(whole.archived.map(feature => feature.feature), ['done-feature'])
+    assert.equal(whole.archived[0]?.stage, 'done')
+    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
+    // The read route and the tool share this same Workspace projection.
+    assert.deepEqual(
+      await reader.read({ agent, feature: 'done-feature' }),
+      one,
+      'the shared reader returns the same explicit single-feature projection',
+    )
+
+    // Archiving the same feature again is a readable no-op that keeps the marker.
+    const again = await workspaceOperations.archiveFeature({ agent, feature: 'done-feature' })
+    assert.equal(again.archived, true)
+    assert.match(again.message, /already archived/u)
+    assert.equal((await readFile(markerPath, 'utf8')), `${JSON.stringify(marker, null, 2)}\n`)
+
+    const restored = await workspaceOperations.unarchiveFeature({ agent, feature: 'done-feature' })
+    assert.equal(restored.archived, false)
+    assert.match(restored.message, /Unarchived feature "done-feature"/u)
+    await assert.rejects(() => stat(markerPath))
+    assert.deepEqual(await snapshotTree(root), before, 'unarchive removes only the marker and restores the tree')
+    const afterRestore = await definition.execute({ feature: 'done-feature' }, execFor(agent)) as FeatureState
+    assert.equal(afterRestore.stage, 'done')
+    assert.deepEqual(afterRestore.flags, [])
+    const wholeAfterRestore = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
+    assert.deepEqual(wholeAfterRestore.features.map(feature => feature.feature), ['done-feature', 'ready-feature'])
+    assert.deepEqual(wholeAfterRestore.archived, [])
+
+    // Unarchiving a feature that has no marker is a readable no-op.
+    const notArchived = await workspaceOperations.unarchiveFeature({ agent, feature: 'ready-feature' })
+    assert.equal(notArchived.archived, false)
+    assert.match(notArchived.message, /was not archived/u)
+  })
+})
+
+test('the workspace command grammar accepts archive-feature and unarchive-feature with a feature name', () => {
+  assert.deepEqual(parseWorkspaceCommandInput('{"action":"archive-feature","feature":"demo"}'), {
+    action: 'archive-feature',
+    feature: 'demo',
+  })
+  assert.deepEqual(parseWorkspaceCommandInput('{"action":"unarchive-feature","feature":"demo"}'), {
+    action: 'unarchive-feature',
+    feature: 'demo',
+  })
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"archive-feature"}'),
+    /feature is required for archive-feature/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"list","feature":"demo"}'),
+    /accepts no path|feature is only supported/u,
+  )
 })
 
 test('an unknown feature gives a readable error that names the feature and Workspace', async () => {

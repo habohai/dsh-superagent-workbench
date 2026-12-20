@@ -45,6 +45,8 @@ type WorkspaceAction =
   | 'add-repositories'
   | 'remove-repository'
   | 'run-requirement'
+  | 'archive-feature'
+  | 'unarchive-feature'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -62,6 +64,8 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'add-repositories',
   'remove-repository',
   'run-requirement',
+  'archive-feature',
+  'unarchive-feature',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -210,14 +214,19 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   } else if (typedAction === 'run-requirement') {
     if (path !== undefined) throw requestError('path is not supported for run-requirement: it runs a requirement of the bound Workspace.')
     if (feature === undefined) throw requestError('feature is required for run-requirement.')
+  } else if (typedAction === 'archive-feature' || typedAction === 'unarchive-feature') {
+    if (feature === undefined) throw requestError(`feature is required for ${typedAction}.`)
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
   }
   if (repo !== undefined && typedAction !== 'remove-repository') {
     throw requestError(`repo is only supported for remove-repository, not ${typedAction}.`)
   }
-  if (feature !== undefined && typedAction !== 'run-requirement') {
-    throw requestError(`feature is only supported for run-requirement, not ${typedAction}.`)
+  if (feature !== undefined
+    && typedAction !== 'run-requirement'
+    && typedAction !== 'archive-feature'
+    && typedAction !== 'unarchive-feature') {
+    throw requestError(`feature is only supported for run-requirement, archive-feature or unarchive-feature, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import') {
     throw requestError(`title is only supported for create or import, not ${typedAction}.`)
@@ -333,6 +342,20 @@ async function executeRequest(
       return await repositoryRemovals.remove({ agent, repo: request.repo ?? '', signal })
     case 'run-requirement':
       return await controller.runRequirement({ agent, feature: request.feature ?? '', signal })
+    case 'archive-feature':
+      return await operations.archiveFeature({
+        agent,
+        feature: request.feature ?? '',
+        ...(request.path === undefined ? {} : { path: request.path }),
+        signal,
+      })
+    case 'unarchive-feature':
+      return await operations.unarchiveFeature({
+        agent,
+        feature: request.feature ?? '',
+        ...(request.path === undefined ? {} : { path: request.path }),
+        signal,
+      })
   }
 }
 

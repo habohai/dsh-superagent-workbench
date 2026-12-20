@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   PORTFOLIO_CONTROLLER_ACTIONS,
   PORTFOLIO_CONTROLLER_PROMPT_MARKER,
@@ -15,6 +17,7 @@ import {
   portfolioControllerPrompt,
   portfolioControllerScopes,
   portfolioControllerStatePath,
+  createPortfolioControllerOperations,
   portfolioControllerToolDenial,
   requiredPlanTaskIds,
   syncPortfolioControllerDshWorkspace,
@@ -384,4 +387,68 @@ test('the controller DSH Workspace grouping is skipped when its services are una
   assert.ok(portfolioControllerDshWorkspaceServices({
     get: () => controller,
   } as never))
+})
+
+test('dispatch_options skips archived features and cannot resolve their short ids', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'portfolio-controller-dispatch-archive-'))
+  const previousController = portfolioControllerScopes.sessionId()
+  try {
+    for (const feature of ['alpha', 'beta']) {
+      await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+      await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+    }
+    await writeFile(
+      join(root, '.scratch', 'alpha', '.archive.json'),
+      `${JSON.stringify({ archivedAt: '2026-12-19T10:00:00.000Z', archivedBy: 'planning-session' })}\n`,
+      'utf8',
+    )
+    const controller = { id: 'archive-dispatch-controller' } as unknown as Agent
+    portfolioControllerScopes.set(String(controller.id))
+    const operations = createPortfolioControllerOperations({} as Context, {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root: await realpath(root),
+              title: 'Dispatch Fixture',
+              initEligible: false,
+              origin: 'imported',
+              registered: true,
+            }],
+          }
+        },
+      } as never,
+      tasks: {
+        async readiness(input: { workspace?: string; feature: string }) {
+          return {
+            workspace: input.workspace ?? '',
+            feature: input.feature,
+            tasks: [],
+            ready: input.feature === 'beta' ? ['beta/01'] : [],
+            ineligible: [],
+          }
+        },
+      } as never,
+      runs: {} as never,
+    })
+
+    const options = await operations.dispatchOptions({ agent: controller })
+    assert.deepEqual(options.options.map(option => option.feature), ['beta'])
+    assert.equal(options.options[0]?.ready, true)
+
+    const resolved = await operations.dispatchOptions({
+      agent: controller,
+      shortIds: ['Dispatch Fixture.alpha', 'Dispatch Fixture.beta'],
+    })
+    assert.deepEqual(resolved.resolved.map(item => item.feature), ['beta'])
+    assert.deepEqual(resolved.unresolved.map(item => item.shortId), ['Dispatch Fixture.alpha'])
+    assert.equal(
+      resolved.message.includes('alpha'),
+      true,
+      'the unresolved archived short id is reported, never resolved to a dispatchable option',
+    )
+  } finally {
+    portfolioControllerScopes.set(previousController)
+    await rm(root, { recursive: true, force: true })
+  }
 })

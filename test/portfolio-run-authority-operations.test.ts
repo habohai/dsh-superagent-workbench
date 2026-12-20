@@ -796,3 +796,96 @@ test('options narrows to one exact Workspace root for the Domain Lead read', asy
     }
   })
 })
+
+test('authority options skip archived features and expose them only in the read-only archived list', async () => {
+  await withHome('authority-ops-options-archived', async (home) => {
+    const root = await mkdtemp(join(tmpdir(), 'authority-options-archived-workspace-'))
+    try {
+      for (const feature of ['alpha', 'beta']) {
+        await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+        await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+      }
+      await writeFile(
+        join(root, '.scratch', 'alpha', '.archive.json'),
+        `${JSON.stringify({ archivedAt: '2026-12-19T10:00:00.000Z', archivedBy: 'authority-session' })}\n`,
+        'utf8',
+      )
+      const views: Record<string, TaskView[]> = {
+        alpha: [optionTask('alpha', '01', {
+          execution: 'done',
+          ready: false,
+          eligibility: 'not-pending',
+          stage: 'ended',
+        })],
+        beta: [optionTask('beta', '01', { execution: 'pending', ready: true, stage: 'idle' })],
+      }
+      const tasks: Pick<TaskOperations, 'list' | 'listForProjection'> = {
+        async list(input) {
+          return { workspace: root, feature: input.feature, tasks: views[input.feature] ?? [] }
+        },
+        async listForProjection(input) {
+          return { workspace: input.workspace, feature: input.feature, tasks: views[input.feature] ?? [] }
+        },
+      }
+      const data = join(home, 'data', 'dsh-superagent-workbench')
+      await mkdir(data, { recursive: true })
+      await writeFile(
+        join(data, 'reviews.json'),
+        `${JSON.stringify({
+          version: 1,
+          reviews: {
+            [finalReviewStateKey(root, 'alpha')]: {
+              workspace: root,
+              feature: 'alpha',
+              reviewer: 'main-controller',
+              reviewerKind: 'main-controller',
+              verdict: 'pass',
+              summary: 'Looks good.',
+              findings: [],
+              findingTaskIds: [],
+              reviewedTaskIds: ['alpha/01'],
+              cycle: 1,
+              recordedAt: '2026-12-18T00:00:00.000Z',
+              file: '.scratch/alpha/reviews/main-controller.md',
+              referenceTaskId: 'alpha/01',
+              requestFingerprint: 'fp',
+            },
+          },
+        })}\n`,
+        'utf8',
+      )
+
+      const operations = createPortfolioRunAuthorityOperations(contextWith([]), {
+        workspace: workspaceOperations(root),
+        store: new PortfolioRunAuthorityStore(),
+        tasks,
+      })
+
+      const options = await operations.options({ agent: AGENT })
+      const option = options.workspaces[0]
+      assert.deepEqual(option?.features, ['beta'], 'archived alpha is not an authority option')
+      assert.deepEqual(option?.featureStates.map(feature => feature.name), ['beta'])
+      assert.deepEqual(option?.archived.map(state => state.feature), ['alpha'])
+      assert.equal(option?.archived[0]?.stage, 'done')
+      assert.deepEqual(option?.archived[0]?.flags, ['archived'])
+      assert.equal(option?.archived[0]?.hasSpec, true)
+
+      // Without a calling Agent the active feature still degrades and the
+      // archived feature is still listed (with the archived flag) instead of
+      // slipping back into the active scope options.
+      const noAgent = await operations.options()
+      const legacy = noAgent.workspaces[0]
+      assert.deepEqual(legacy?.features, ['beta'])
+      assert.deepEqual(legacy?.featureStates.map(feature => feature.name), ['beta'])
+      assert.deepEqual(legacy?.archived.map(state => state.feature), ['alpha'])
+      assert.deepEqual(legacy?.archived[0]?.flags, ['archived'])
+
+      // A narrowed Domain Lead read keeps the same split for its own Workspace.
+      const own = await operations.options({ agent: AGENT, workspaceRoot: root })
+      assert.deepEqual(own.workspaces[0]?.features, ['beta'])
+      assert.deepEqual(own.workspaces[0]?.archived.map(state => state.feature), ['alpha'])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
