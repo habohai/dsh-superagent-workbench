@@ -151,6 +151,31 @@ function authorityFeatureInProgress(state: PortfolioAuthorityFeatureOption | und
 /** The four ways a known feature row is rendered in the authority options. */
 type AuthorityFeatureRowKind = 'selectable' | 'completed' | 'empty' | 'in-progress'
 
+/**
+ * How a requirement row is grouped in the "Run this requirement" block.
+ * Completed, no-spec and in-progress features reuse the same projection
+ * predicates as the run-authority selector and fold into the same style of
+ * collapsed group. Every other stage (ready, stalled, stopped, an unknown
+ * stage, or an older Host response without a projection) stays directly
+ * listed; only a ready row renders a "Run this requirement" button.
+ */
+type RequirementRowGroup = 'direct' | 'completed' | 'empty' | 'in-progress'
+
+function requirementRowGroup(state: PortfolioAuthorityFeatureOption | undefined): RequirementRowGroup {
+  return authorityFeatureCompleted(state)
+    ? 'completed'
+    : authorityFeatureEmpty(state)
+      ? 'empty'
+      : authorityFeatureInProgress(state)
+        ? 'in-progress'
+        : 'direct'
+}
+
+/** One row of the "Run this requirement" block together with its group. */
+interface RequirementListRow extends PlanningRequirementRow {
+  group: RequirementRowGroup
+}
+
 function authorityFeatureFlagLabel(flag: string, t: Translator): string {
   if (flag === 'blocked' || flag === 'awaiting-human' || flag === 'repair-request') {
     return t(`activity.flag.${flag}`)
@@ -728,17 +753,22 @@ export function WorkspacePanel({
     : requirementOption !== undefined && requirementOption.root === boundWorkspace.root
       ? requirementOption
       : undefined
-  const requirementRows: PlanningRequirementRow[] = (boundAuthorityOption?.features ?? []).map((feature, index) => {
+  const requirementRows: RequirementListRow[] = (boundAuthorityOption?.features ?? []).map((feature, index) => {
     const state = boundAuthorityOption === undefined
       ? undefined
       : authorityFeatureStateAt(boundAuthorityOption, feature, index)
     return {
       feature,
       ready: state !== undefined && state.hasSpec && state.counts.ready > 0,
+      group: requirementRowGroup(state),
       ...(state === undefined ? {} : { hasSpec: state.hasSpec }),
       ...(state?.degraded === undefined ? {} : { degraded: state.degraded }),
     }
   })
+  const directRequirementRows = requirementRows.filter(row => row.group === 'direct')
+  const inProgressRequirementRows = requirementRows.filter(row => row.group === 'in-progress')
+  const emptyRequirementRows = requirementRows.filter(row => row.group === 'empty')
+  const completedRequirementRows = requirementRows.filter(row => row.group === 'completed')
   const requirementRowsReady = requirementRows.some(row => row.ready)
   const requirementsLoading = !authorityLoaded
   const requirementsUnavailable = authorityLoaded && boundAuthorityOption === undefined
@@ -824,6 +854,85 @@ export function WorkspacePanel({
           {content}
         </div>
       )
+  }
+
+  /**
+   * One row of the "Run this requirement" block. Only a ready row renders a
+   * button; completed, no-spec, in-progress and other not-runnable rows show
+   * the feature name and the runnable-state badge alone. A handed-over ready
+   * row keeps its button (disabled) with the submitted copy.
+   */
+  const requirementFeatureRow = (row: RequirementListRow): ReactNode => {
+    const busy = requirementBusy === row.feature
+    const handed = requirementHanded.includes(row.feature)
+    const failed = requirementError !== undefined && requirementError.feature === row.feature
+    return (
+      <div
+        key={row.feature}
+        data-run-requirement-row
+        data-run-requirement-feature={row.feature}
+        data-run-requirement-ready={row.ready ? 'true' : 'false'}
+        data-run-requirement-completed-row={row.group === 'completed' ? 'true' : undefined}
+        data-run-requirement-empty-row={row.group === 'empty' ? 'true' : undefined}
+        data-run-requirement-in-progress-row={row.group === 'in-progress' ? 'true' : undefined}
+        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+      >
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span data-run-requirement-name style={{ fontWeight: 500 }}>{row.feature}</span>
+          <span
+            data-run-requirement-state={row.ready ? 'ready' : 'not-ready'}
+            style={featureStateBadge}
+          >
+            {row.ready ? t('runRequirement.state.ready') : t('runRequirement.state.notReady')}
+          </span>
+          {row.ready
+            ? (
+              <button
+                type="button"
+                data-run-requirement-button={row.feature}
+                aria-label={t('runRequirement.aria', { feature: row.feature })}
+                disabled={!row.ready || requirementBusy !== undefined || handed}
+                onClick={() => { void runRequirement(row.feature) }}
+                style={secondaryButton}
+              >
+                {handed
+                  ? t('runRequirement.submitted')
+                  : busy
+                    ? t('runRequirement.submitting')
+                    : t('runRequirement.action')}
+              </button>
+            )
+            : null}
+          {handed
+            ? (
+              <span
+                role="status"
+                data-run-requirement-status
+                style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}
+              >
+                {t('runRequirement.submitted')}
+              </span>
+            )
+            : null}
+        </div>
+        {row.degraded === undefined
+          ? null
+          : (
+            <div data-run-requirement-degraded style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
+              {t('runRequirement.degraded', { message: row.degraded })}
+            </div>
+          )}
+        {failed
+          ? (
+            <div role="alert" data-run-requirement-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
+              {'key' in requirementError.error
+                ? t(requirementError.error.key, requirementError.error.params)
+                : requirementError.error.text}
+            </div>
+          )
+          : null}
+      </div>
+    )
   }
 
   return (
@@ -1128,96 +1237,81 @@ export function WorkspacePanel({
                 )
                 : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {requirementRows.map((row) => {
-                      const busy = requirementBusy === row.feature
-                      const handed = requirementHanded.includes(row.feature)
-                      const failed = requirementError !== undefined && requirementError.feature === row.feature
-                      return (
-                        <div
-                          key={row.feature}
-                          data-run-requirement-row
-                          data-run-requirement-feature={row.feature}
-                          data-run-requirement-ready={row.ready ? 'true' : 'false'}
-                          style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                    {directRequirementRows.map(requirementFeatureRow)}
+                    {inProgressRequirementRows.length === 0
+                      ? null
+                      : (
+                        <details
+                          data-run-requirement-in-progress
+                          style={{ marginTop: 4 }}
                         >
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                            <span data-run-requirement-name style={{ fontWeight: 500 }}>{row.feature}</span>
-                            <span
-                              data-run-requirement-state={row.ready ? 'ready' : 'not-ready'}
-                              style={featureStateBadge}
-                            >
-                              {row.ready ? t('runRequirement.state.ready') : t('runRequirement.state.notReady')}
-                            </span>
-                            <button
-                              type="button"
-                              data-run-requirement-button={row.feature}
-                              aria-label={t('runRequirement.aria', { feature: row.feature })}
-                              disabled={!row.ready || requirementBusy !== undefined || handed}
-                              onClick={() => { void runRequirement(row.feature) }}
-                              style={secondaryButton}
-                            >
-                              {handed
-                                ? t('runRequirement.submitted')
-                                : busy
-                                  ? t('runRequirement.submitting')
-                                  : t('runRequirement.action')}
-                            </button>
-                            {handed
-                              ? (
-                                <span
-                                  role="status"
-                                  data-run-requirement-status
-                                  style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}
-                                >
-                                  {t('runRequirement.submitted')}
-                                </span>
-                              )
-                              : null}
+                          <summary
+                            data-run-requirement-in-progress-summary
+                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                          >
+                            {t('runRequirement.inProgress', { count: inProgressRequirementRows.length })}
+                          </summary>
+                          <div
+                            data-run-requirement-in-progress-note
+                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                          >
+                            {t('runRequirement.inProgressNote')}
                           </div>
-                          {row.degraded === undefined
-                            ? null
-                            : (
-                              <div data-run-requirement-degraded style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}>
-                                {t('runRequirement.degraded', { message: row.degraded })}
-                              </div>
-                            )}
-                          {failed
-                            ? (
-                              <div role="alert" data-run-requirement-error style={{ color: danger, fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>
-                                {'key' in requirementError.error
-                                  ? t(requirementError.error.key, requirementError.error.params)
-                                  : requirementError.error.text}
-                              </div>
-                            )
-                            : null}
-                        </div>
-                      )
-                    })}
+                          {inProgressRequirementRows.map(requirementFeatureRow)}
+                        </details>
+                      )}
+                    {emptyRequirementRows.length === 0
+                      ? null
+                      : (
+                        <details
+                          data-run-requirement-empty-group
+                          style={{ marginTop: 4 }}
+                        >
+                          <summary
+                            data-run-requirement-empty-group-summary
+                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                          >
+                            {t('runRequirement.emptyGroup', { count: emptyRequirementRows.length })}
+                          </summary>
+                          <div
+                            data-run-requirement-empty-group-note
+                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                          >
+                            {t('runRequirement.emptyGroupNote')}
+                          </div>
+                          {emptyRequirementRows.map(requirementFeatureRow)}
+                        </details>
+                      )}
+                    {completedRequirementRows.length === 0
+                      ? null
+                      : (
+                        <details
+                          data-run-requirement-completed
+                          style={{ marginTop: 4 }}
+                        >
+                          <summary
+                            data-run-requirement-completed-summary
+                            style={{ fontSize: 12, color: labelSecondary, cursor: 'pointer' }}
+                          >
+                            {t('runRequirement.completed', { count: completedRequirementRows.length })}
+                          </summary>
+                          <div
+                            data-run-requirement-completed-note
+                            style={{ fontSize: 11, color: labelSecondary, margin: '2px 0' }}
+                          >
+                            {t('runRequirement.completedNote')}
+                          </div>
+                          {completedRequirementRows.map(requirementFeatureRow)}
+                        </details>
+                      )}
                   </div>
                   )}
 
             {requirementDisabledReason === undefined
               ? null
               : (
-                <div style={{ marginTop: 8 }}>
-                  {requirementRows.length === 0
-                    ? (
-                      <div style={{ marginBottom: 4 }}>
-                        <button
-                          type="button"
-                          data-run-requirement-button=""
-                          disabled
-                          aria-label={t('runRequirement.action')}
-                          style={secondaryButton}
-                        >
-                          {t('runRequirement.action')}
-                        </button>
-                      </div>
-                    )
-                    : null}
-                  <div data-run-requirement-disabled-reason style={{ color: labelSecondary, fontSize: 12 }}>
-                    {requirementDisabledReason}
-                  </div>
+                <div data-run-requirement-disabled-reason style={{ color: labelSecondary, fontSize: 12, marginTop: 8 }}>
+                  {requirementDisabledReason}
                 </div>
               )}
           </section>
