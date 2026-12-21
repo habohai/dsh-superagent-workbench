@@ -48,6 +48,10 @@ import {
 import { workspaceRunStateKey } from './workspace-run.js'
 import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
+import { NotificationStore } from './notification-store.js'
+import { createEmptyConversationDirectory } from './conversation-directory.js'
+import { createNotifyOperations } from './notify-operations.js'
+import { registerNotifyTools } from './notification-tools.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -129,6 +133,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     workspace: requireWorkspaceRegistration(shared).workspaceOperations,
     tasks: requireTasksRegistration(shared).taskOperations,
   }))
+
+  // Notification subscriptions and their dedupe memory are the data layer of
+  // the progress-notify feature; event detection, rendering, coalescing, rate
+  // limiting and quiet hours are later tickets and are not installed here.
+  // Until the transport ticket wires the Feishu gateway adapter, the directory
+  // reports every conversation as unbound: `on` then fails with a readable
+  // reason instead of recording a subscription that could never send.
+  registerNotifyTools(ctx, {
+    operations: createNotifyOperations({
+      store: new NotificationStore(),
+      directory: createEmptyConversationDirectory(),
+      language: hostLanguage(ctx),
+    }),
+    workspace: requireWorkspaceRegistration(shared).workspaceOperations,
+    language: hostLanguage(ctx),
+  })
 
   // The auto-scheduler reads all four domains' operations, so it starts after
   // they registered; the portfolio operations read its snapshot on demand.

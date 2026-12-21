@@ -1,0 +1,372 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import {
+  NotificationError,
+  NotificationStore,
+  NOTIFY_EVENT_KINDS,
+  dedupeKey,
+  emptyNotificationState,
+  findSubscription,
+  matchingSubscriptions,
+  notificationMarkSent,
+  notificationNeedsSend,
+  notificationStatePath,
+  parseDedupeKey,
+  subscribe,
+  unsubscribe,
+} from '../src/notification-store.js'
+import type { NotificationKey, NotificationState } from '../src/notification-store.js'
+
+const WORKSPACE = '/workspace/notify-store'
+const CHAT = 'oc_notify_store'
+const NOW = '2026-12-21T12:00:00.000Z'
+
+async function withStateFile<T>(run: (file: string, store: NotificationStore) => Promise<T>): Promise<T> {
+  const directory = await mkdtemp(join(tmpdir(), 'notification-store-'))
+  const file = join(directory, 'notifications.json')
+  try {
+    return await run(file, new NotificationStore(file))
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+function key(overrides: Partial<NotificationKey> = {}): NotificationKey {
+  return {
+    chatId: CHAT,
+    workspace: WORKSPACE,
+    feature: 'demo',
+    eventKind: 'run.completed',
+    ...overrides,
+  }
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+function sortSubscriptions(state: NotificationState): NotificationState {
+  return {
+    ...state,
+    subscriptions: [...state.subscriptions].sort((left, right) => `${left.feature}:${left.threadId ?? ''}`
+      .localeCompare(`${right.feature}:${right.threadId ?? ''}`)),
+  }
+}
+
+test('the state file lives in the plugin data directory and an empty state is default-off', async () => {
+  const path = notificationStatePath()
+  assert.match(path, /dsh-superagent-workbench[\\/]notifications\.json$/)
+  assert.deepEqual(emptyNotificationState(), {
+    version: 1,
+    subscriptions: [],
+    lastSent: {},
+    bucket: {},
+    pending: [],
+  })
+  await withStateFile(async (file, store) => {
+    assert.deepEqual(await store.read(), emptyNotificationState(), 'a missing file reads as the default-off state')
+    assert.equal(await exists(file), false, 'reading never creates the file')
+  })
+})
+
+test('notifications.json persists the four spec sections and two consecutive writes lose nothing', async () => {
+  await withStateFile(async (file, store) => {
+    await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      threadId: 'om_topic',
+      workspace: WORKSPACE,
+      feature: 'alpha',
+      by: 'human',
+      at: NOW,
+    }))
+    const first = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+    assert.equal(first.version, 1)
+    assert.deepEqual(Object.keys(first).sort(), ['bucket', 'lastSent', 'pending', 'subscriptions', 'version'])
+    assert.equal((first.subscriptions as unknown[]).length, 1)
+    assert.deepEqual(first.lastSent, {})
+    assert.deepEqual(first.bucket, {})
+    assert.deepEqual(first.pending, [])
+    assert.deepEqual((first.subscriptions as Array<Record<string, unknown>>)[0], {
+      chatId: CHAT,
+      threadId: 'om_topic',
+      workspace: WORKSPACE,
+      feature: 'alpha',
+      by: 'human',
+      at: NOW,
+    })
+
+    await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'beta',
+      by: 'human',
+      at: NOW,
+    }))
+    const second = await store.read()
+    assert.deepEqual(second.subscriptions.map(subscription => subscription.feature).sort(), ['alpha', 'beta'])
+    assert.deepEqual(second.subscriptions.find(entry => entry.feature === 'alpha')?.threadId, 'om_topic')
+  })
+})
+
+test('concurrent writes are serialized so no subscription is lost', async () => {
+  await withStateFile(async (file, store) => {
+    const features = Array.from({ length: 12 }, (_, index) => `feature-${String(index).padStart(2, '0')}`)
+    await Promise.all(features.map(feature => store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature,
+      by: 'human',
+      at: NOW,
+    }))))
+    const state = await new NotificationStore(file).read()
+    assert.deepEqual(state.subscriptions.map(subscription => subscription.feature).sort(), features)
+  })
+})
+
+test('a failing mutation leaves the previous file byte-identical', async () => {
+  await withStateFile(async (file, store) => {
+    await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'stable',
+      by: 'human',
+      at: NOW,
+    }))
+    const before = await readFile(file, 'utf8')
+    await assert.rejects(store.run((state) => {
+      state.subscriptions.push({
+        chatId: CHAT,
+        workspace: WORKSPACE,
+        feature: 'dropped',
+        by: 'human',
+        at: NOW,
+      })
+      throw new Error('mutation failed')
+    }), /mutation failed/)
+    assert.equal(await readFile(file, 'utf8'), before, 'the half-applied state was never written')
+  })
+})
+
+test('a non-human subscription is refused with a readable reason before anything is written', async () => {
+  await withStateFile(async (file, store) => {
+    const state = emptyNotificationState()
+    assert.throws(() => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'agent',
+      at: NOW,
+    }), (error: unknown) => {
+      assert.ok(error instanceof NotificationError)
+      assert.equal(error.code, 'notify-non-human-source')
+      assert.match(error.message, /only be created by a human/i)
+      assert.match(error.message, /agent/)
+      return true
+    })
+    assert.deepEqual(state.subscriptions, [], 'the refused write left in-memory state untouched')
+
+    await assert.rejects(store.run(current => subscribe(current, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'agent',
+      at: NOW,
+    })), /only be created by a human/i)
+    assert.equal(await exists(file), false, 'the refused subscription created no file')
+  })
+})
+
+test('re-subscribing the same tuple is idempotent and keeps the original time', async () => {
+  await withStateFile(async (_file, store) => {
+    const first = await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'human',
+      at: NOW,
+    }))
+    const second = await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'human',
+      at: '2027-01-01T00:00:00.000Z',
+    }))
+    assert.equal(first.created, true)
+    assert.equal(second.created, false)
+    assert.equal(second.subscription.at, NOW)
+    assert.equal((await store.read()).subscriptions.length, 1)
+  })
+})
+
+test('unsubscribe removes exactly one (chat, thread, workspace, feature) tuple', async () => {
+  await withStateFile(async (_file, store) => {
+    await store.run(async (state) => {
+      for (const [threadId, feature] of [['om_one', 'demo'], ['om_two', 'demo'], [undefined, 'other']] as const) {
+        subscribe(state, {
+          chatId: CHAT,
+          ...(threadId === undefined ? {} : { threadId }),
+          workspace: WORKSPACE,
+          feature,
+          by: 'human',
+          at: NOW,
+        })
+      }
+    })
+    const removed = await store.run(state => unsubscribe(state, {
+      chatId: CHAT,
+      threadId: 'om_one',
+      workspace: WORKSPACE,
+      feature: 'demo',
+    }))
+    assert.equal(removed?.threadId, 'om_one')
+    const state = await store.read()
+    assert.deepEqual(
+      state.subscriptions.map(subscription => `${subscription.feature}:${subscription.threadId ?? '-'}`).sort(),
+      ['demo:om_two', 'other:-'],
+    )
+    assert.equal(findSubscription(state, {
+      chatId: CHAT,
+      threadId: 'om_one',
+      workspace: WORKSPACE,
+      feature: 'demo',
+    }), undefined)
+  })
+})
+
+test('needsSend is false with no subscription and records no send side effect', async () => {
+  await withStateFile(async (file, store) => {
+    assert.equal(notificationNeedsSend(emptyNotificationState(), key(), 'v1'), false)
+    assert.equal(await exists(file), false, 'the unsubscribed decision is read-only')
+    assert.equal(await store.run(state => notificationMarkSent(state, key(), 'v1')), false,
+      'markSent refuses an unsubscribed event instead of inventing history')
+    const state = await store.read()
+    assert.deepEqual(state.lastSent, {})
+    assert.equal(notificationNeedsSend(state, key(), 'v1'), false)
+  })
+})
+
+test('the same state version is suppressed, a changed version re-enables, and both survive a restart', async () => {
+  await withStateFile(async (file, store) => {
+    await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'human',
+      at: NOW,
+    }))
+    const workspaceKey = key()
+    assert.equal(notificationNeedsSend((await store.read()), workspaceKey, 'run-1'), true,
+      'a subscribed event with a fresh version needs a send')
+    assert.equal(await store.run(state => notificationMarkSent(state, workspaceKey, 'run-1')), true)
+
+    const afterSend = await store.read()
+    assert.equal(notificationNeedsSend(afterSend, workspaceKey, 'run-1'), false,
+      'the same version is not re-sent')
+    assert.equal(notificationNeedsSend(afterSend, workspaceKey, 'run-2'), true,
+      'a changed version re-enables the send')
+
+    const restarted = new NotificationStore(file)
+    const reloaded = await restarted.read()
+    assert.equal(notificationNeedsSend(reloaded, workspaceKey, 'run-1'), false,
+      'the dedupe conclusion survives a simulated restart')
+    assert.equal(notificationNeedsSend(reloaded, workspaceKey, 'run-2'), true)
+
+    await restarted.run(state => notificationMarkSent(state, workspaceKey, 'run-2'))
+    const restartedAgain = new NotificationStore(file)
+    assert.equal(notificationNeedsSend(await restartedAgain.read(), workspaceKey, 'run-2'), false)
+    assert.equal(notificationNeedsSend(await restartedAgain.read(), workspaceKey, 'run-3'), true)
+  })
+})
+
+test('a full history of sent versions keeps the latest and does not grow per event kind', async () => {
+  await withStateFile(async (_file, store) => {
+    await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'human',
+      at: NOW,
+    }))
+    await store.run(async (state) => {
+      for (const eventKind of NOTIFY_EVENT_KINDS) {
+        notificationMarkSent(state, key({ eventKind }), `version:${eventKind}`)
+      }
+    })
+    const state = await store.read()
+    assert.equal(Object.keys(state.lastSent).length, NOTIFY_EVENT_KINDS.length,
+      'one dedupe slot per (chat, workspace, feature, event kind)')
+    for (const eventKind of NOTIFY_EVENT_KINDS) {
+      assert.equal(state.lastSent[dedupeKey(key({ eventKind }))], `version:${eventKind}`)
+    }
+  })
+})
+
+test('the dedupe key is the spec four-tuple and ignores the thread', () => {
+  assert.equal(dedupeKey(key()), dedupeKey(key({ threadId: 'om_topic' })))
+  assert.notEqual(dedupeKey(key()), dedupeKey(key({ feature: 'other' })))
+  assert.notEqual(dedupeKey(key()), dedupeKey(key({ eventKind: 'run.failed' })))
+  const decoded = parseDedupeKey(dedupeKey(key({ eventKind: 'run.needs-human' })))
+  assert.deepEqual(decoded, {
+    chatId: CHAT,
+    workspace: WORKSPACE,
+    feature: 'demo',
+    eventKind: 'run.needs-human',
+  })
+  assert.equal(parseDedupeKey('not-json'), undefined)
+  assert.equal(parseDedupeKey(JSON.stringify(['chat'])), undefined)
+})
+
+test('matching subscriptions may be selected by chat and feature regardless of thread', () => {
+  const state = emptyNotificationState()
+  subscribe(state, { chatId: CHAT, threadId: 'om_one', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+  subscribe(state, { chatId: CHAT, threadId: 'om_two', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+  subscribe(state, { chatId: 'oc_other', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })
+  subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'other', by: 'human', at: NOW })
+  assert.equal(matchingSubscriptions(state, key()).length, 2, 'a key without a thread matches every thread of the chat')
+  assert.equal(matchingSubscriptions(state, key({ threadId: 'om_two' })).length, 1)
+  assert.equal(matchingSubscriptions(state, key({ feature: 'missing' })).length, 0)
+})
+
+test('an empty state version is refused instead of suppressing or resending blindly', () => {
+  assert.throws(() => notificationNeedsSend(emptyNotificationState(), key(), ''), (error: unknown) => {
+    assert.ok(error instanceof NotificationError)
+    assert.equal(error.code, 'notify-invalid-version')
+    return true
+  })
+})
+
+test('a malformed state file is a readable error, not a silent reset', async () => {
+  await withStateFile(async (file) => {
+    await writeFile(file, '{not json', 'utf8')
+    await assert.rejects(new NotificationStore(file).read(), (error: unknown) => {
+      assert.ok(error instanceof NotificationError)
+      assert.equal(error.code, 'notify-state-invalid')
+      assert.match(error.message, /not valid JSON/)
+      return true
+    })
+    await writeFile(file, `${JSON.stringify({ version: 1, subscriptions: [{}] })}\n`, 'utf8')
+    await assert.rejects(new NotificationStore(file).read(), /unsupported shape/)
+  })
+})
+
+test('a sorted snapshot of the state is stable across reads', async () => {
+  await withStateFile(async (_file, store) => {
+    await store.run(async (state) => {
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'zeta', by: 'human', at: NOW })
+      subscribe(state, { chatId: CHAT, workspace: WORKSPACE, feature: 'alpha', by: 'human', at: NOW })
+    })
+    const first = sortSubscriptions(await store.read())
+    const second = sortSubscriptions(await store.read())
+    assert.deepEqual(first, second)
+  })
+})
