@@ -46,7 +46,7 @@ import {
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { NeedYouRowKind, TaskStage } from './task-stage.js'
+import type { NeedYouRowKind, TaskBlockedCause, TaskStage } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
 import { isVerificationReference } from './task-verification.js'
@@ -152,6 +152,14 @@ export interface TaskView {
   stage: TaskStage
   /** What a person must still do; present only when stage is `person`. */
   waitsFor?: ReportNeed
+  /**
+   * Why a `blocked` ticket is blocked, when its latest Execution entry carries
+   * the Host's marker: a failed post-integration verification (retry the
+   * verification only) or an aborted merge conflict (resolve it, then requeue
+   * the integration). Absent for every other execution state and for a Worker
+   * blocked/failed Report.
+   */
+  blockedCause?: TaskBlockedCause
   /** Structured needs declared by the latest Worker Report, when any. */
   needs?: ReportNeed[]
 }
@@ -210,6 +218,12 @@ export interface TaskReadinessResult extends TaskListResult {
  * it: a pending ready Task, a Task in `review` waiting for this run's
  * integration step, or a `blocked` Task whose latest Execution entry is a
  * failed post-integration verification waiting for a verification-only re-run.
+ *
+ * A conflict-class blocked Task is deliberately absent: reaching the same
+ * merge again would only repeat the conflict, so the Domain Lead first
+ * resolves it and runs the explicit `requeue_integration` action, which moves
+ * the Task back to `review` and therefore onto the `awaiting-integration`
+ * trigger.
  */
 export type FeatureRunTrigger = 'ready' | 'awaiting-integration' | 'verification-retry'
 
@@ -221,7 +235,10 @@ export type FeatureRunTrigger = 'ready' | 'awaiting-integration' | 'verification
  * Lead `run-requirement` and the Host automatic scheduler share: a feature can
  * start a run when at least one trigger matched, even when no pending Task is
  * ready. The ready list keeps its old meaning (pending, unblocked Tasks only);
- * the other two lists explain why a run is still needed without one.
+ * the other two lists explain why a run is still needed without one. A
+ * conflict-class blocked Task matches none of the three: the explicit
+ * `requeue_integration` declaration is what moves it to `review`, so a run
+ * never repeats the same conflict on its own.
  */
 export interface FeatureRunIntent {
   /** True when at least one trigger matched. */
@@ -263,6 +280,73 @@ export function isVerificationRetryTask(task: TaskView): boolean {
   return latest !== undefined
     && latest.status === 'blocked'
     && isVerificationReference(latest.reference)
+}
+
+/**
+ * Prefix of the Execution `Reference` an integration writes when a merge
+ * conflict aborted the merge. It distinguishes a conflict-blocked ticket from
+ * a verification-failed one and from every other blocked ticket.
+ */
+export const INTEGRATION_CONFLICT_REFERENCE_PREFIX = 'integration-conflict:'
+
+/**
+ * Prefix of the Execution `Reference` the explicit `requeue_integration`
+ * action writes when the Domain Lead declares a merge conflict resolved.
+ */
+export const INTEGRATION_REQUEUE_REFERENCE_PREFIX = 'integration-requeue:'
+
+/**
+ * Execution `Status` of the readable record the `requeue_integration` action
+ * appends. It names a Domain Lead declaration, never a Worker Report, so the
+ * latest Worker Report stays the done Report integration needs.
+ */
+export const REQUEUE_EXECUTION_STATUS = 'requeued'
+
+/**
+ * Classify why a `blocked` ticket is blocked from its latest Execution entry.
+ *
+ * Only the Host's own markers count: the verification gate's
+ * `verification:<task>` reference and integration's aborted-merge
+ * `integration-conflict:<task>` reference. A requeue declaration
+ * (`Status: requeued`, `integration-requeue:<task>`) also keeps the ticket in
+ * the conflict class when a later run stop moves it from `review` back to
+ * `blocked` before the retried integration happened, so the Domain Lead can
+ * declare it again instead of falling back to the old fake `running` hop.
+ * A Worker's blocked/failed Report and any other integration stop have no
+ * cause here.
+ * @param execution - the ticket's `**Execution:**` value.
+ * @param entries - the ticket's append-only Execution entries.
+ * @returns the blocked cause, or undefined when the latest entry is not one.
+ */
+export function taskBlockedCause(
+  execution: string,
+  entries: readonly ExecutionEntry[],
+): TaskBlockedCause | undefined {
+  if (execution !== 'blocked') return undefined
+  const latest = latestExecutionEntry(entries)
+  if (latest === undefined) return undefined
+  const reference = typeof latest.reference === 'string' ? latest.reference : ''
+  if (latest.status === 'blocked' && isVerificationReference(reference)) return 'verification-failed'
+  if (latest.status === 'blocked' && reference.startsWith(INTEGRATION_CONFLICT_REFERENCE_PREFIX)) {
+    return 'integration-conflict'
+  }
+  if (latest.status === REQUEUE_EXECUTION_STATUS
+    && reference.startsWith(INTEGRATION_REQUEUE_REFERENCE_PREFIX)) return 'integration-conflict'
+  return undefined
+}
+
+/**
+ * Whether one Task is blocked only because an integration merge conflicted.
+ * Such a Task needs a person to resolve the conflict and the Domain Lead to
+ * declare it resolved through `requeue_integration`; it is never a run entry
+ * on its own.
+ * @param task - one Task view (or the same two fields).
+ * @returns true for a conflict-class blocked Task.
+ */
+export function isIntegrationConflictBlockedTask(
+  task: Pick<TaskView, 'execution' | 'executionEntries'>,
+): boolean {
+  return taskBlockedCause(task.execution, task.executionEntries) === 'integration-conflict'
 }
 
 /**
@@ -362,6 +446,23 @@ export interface TaskResolveInput extends TaskQueryInput {
   /** What the person did to resolve the blocked Task. */
   resolution: string
   /** Merge commit, verification output, or other proof of the resolution. */
+  evidence: string
+}
+
+/**
+ * Input for the Domain Lead's explicit "the merge conflict is resolved, please
+ * integrate again" declaration on a conflict-blocked Task. The resolution note
+ * and the evidence are mandatory: they are appended to `## Executions` as one
+ * readable `Status: requeued` / `Worker: none` entry, and the Task moves back
+ * to `review` (the awaiting-integration state) without a fake `running` hop.
+ * It never dispatches a Worker and never applies to a verification-failed or
+ * other blocked Task.
+ */
+export interface TaskRequeueIntegrationInput extends TaskQueryInput {
+  task: string
+  /** What the Domain Lead did to resolve the merge conflict. */
+  resolution: string
+  /** New task/requirement head, merge commit, verification output, or other proof. */
   evidence: string
 }
 
@@ -521,6 +622,8 @@ export interface TaskOperations {
   answer(input: TaskAnswerInput): Promise<TaskMutationResult>
   /** Record the human resolution of a blocked Task and move it to the disposition. */
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
+  /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
+  requeueIntegration(input: TaskRequeueIntegrationInput): Promise<TaskMutationResult>
   /** Apply the verification gate's verdict without a Worker transition. */
   setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
@@ -852,6 +955,7 @@ function buildTaskView(
     ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
     ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
   })
+  const blockedCause = taskBlockedCause(execution, ticket.parsed.executionEntries)
   const worker = ticket.parsed.worker ?? 'none'
   const reportsSummary = ticket.parsed.reports ?? 'none'
   const blockers = resolveBlockedBy(
@@ -953,6 +1057,7 @@ function buildTaskView(
     errors,
     stage: stage.stage,
     ...(stage.waitsFor === undefined ? {} : { waitsFor: stage.waitsFor }),
+    ...(blockedCause === undefined ? {} : { blockedCause }),
     ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
   }
 }
@@ -1489,6 +1594,8 @@ export function createTaskOperations(
               + 'record the human resolution with the superagent_task "resolve" action. It takes a disposition '
               + '(done or needs-decision), a resolution note, and an evidence reference such as a merge commit '
               + 'or verification output; it appends an Execution entry and moves the Task without a fake running hop. '
+              + 'A Task blocked by a merge conflict is instead pushed back to awaiting integration with the '
+              + '"requeue_integration" action after the Domain Lead resolves the conflict. '
               + `Allowed from blocked: ${allowedTargets(current).join(', ')}.`,
             { from: current, to: state },
           )
@@ -1497,7 +1604,12 @@ export function createTaskOperations(
           throw new TaskOperationError(
             'invalid-transition',
             `Illegal execution transition for ${feature}/${ticket.number}: ${current} -> ${state}. `
-              + `Allowed from ${current}: ${allowedTargets(current).join(', ') || 'none (terminal)'}.`,
+              + `Allowed from ${current}: ${allowedTargets(current).join(', ') || 'none (terminal)'}.`
+              + (current === 'blocked'
+                ? ' A Task blocked by a merge conflict is requeued for integration with the superagent_task '
+                  + '"requeue_integration" action after the Domain Lead resolves the conflict; a verification-failed '
+                  + 'blocked Task is re-verified by the integrate action. Never fake a running hop.'
+                : ''),
             { from: current, to: state },
           )
         }
@@ -1673,6 +1785,94 @@ export function createTaskOperations(
         })
         const content = writeExecutionState(appended.content, {
           execution: disposition,
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async requeueIntegration(input) {
+      const feature = normalizeFeature(input.feature)
+      const resolution = typeof input.resolution === 'string' ? input.resolution.trim() : ''
+      if (resolution === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty resolution note is required: it is appended under ## Executions as the Domain Lead '
+            + 'declaration that the merge conflict is resolved.',
+        )
+      }
+      const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+      if (evidence === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty evidence reference is required (for example the new task-branch head, a merge commit, '
+            + 'or the verification output): without it the requeue records no proof that the conflict is resolved.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for requeue_integration.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before requeueing its integration.`,
+          )
+        }
+        if (current !== 'blocked') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not blocked; only a blocked Task whose integration was `
+              + 'stopped by a merge conflict can be requeued for integration.',
+            { from: current, to: 'review' },
+          )
+        }
+        const cause = taskBlockedCause(current, ticket.parsed.executionEntries)
+        if (cause !== 'integration-conflict') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is blocked by `
+              + (cause === 'verification-failed'
+                ? 'a failed post-integration verification, not a merge conflict'
+                : 'a cause other than a merge conflict')
+              + '; requeue_integration only declares a resolved merge conflict. '
+              + (cause === 'verification-failed'
+                ? 'The existing verification retry path already applies: run the integrate action to re-run '
+                  + 'verification without re-dispatching the Worker.'
+                : 'Record a human resolution with the "resolve" action instead.'),
+            { from: current, to: 'review', blockedCause: cause ?? 'unclassified' },
+          )
+        }
+        const taskId = `${feature}/${ticket.number}`
+        const appended = appendExecutionReport(ticket.content, {
+          status: REQUEUE_EXECUTION_STATUS,
+          worker: 'none',
+          summary: resolution,
+          reference: `${INTEGRATION_REQUEUE_REFERENCE_PREFIX}${taskId}`,
+          verification: [evidence],
+          time: new Date().toISOString(),
+        })
+        // The entry comes first, then the state flip: the readable declaration
+        // is never implied by a fabricated run, and no `running` hop is written.
+        const content = writeExecutionState(appended.content, {
+          execution: 'review',
           worker: 'none',
           reports: appended.reports,
         })

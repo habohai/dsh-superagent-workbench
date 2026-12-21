@@ -164,14 +164,29 @@ export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
 export type NeedYouRowKind = 'derived' | 'ticket'
 
 /**
- * Guidance category of one `need-you` row. The four ticket categories match
- * the Client's `NeedYouKind`; `derived` covers every synthetic row derived
- * from the run / orchestrator / contract-tag records, and `repair-request`
- * covers a major repair request awaiting approval.
+ * Why one `blocked` Task is blocked, when the ticket can tell.
+ *
+ * `verification-failed` means the Host's post-integration verification gate
+ * blocked the Task: only a verification re-run is needed and the Worker is
+ * never dispatched again. `integration-conflict` means a merge conflict
+ * stopped integration: the merge was aborted, the Task's own commits are
+ * preserved, and a person must resolve the conflict before the integration can
+ * be requeued. A `blocked` Task without either marker (for example a Worker's
+ * own blocked Report) has no cause here.
+ */
+export type TaskBlockedCause = 'verification-failed' | 'integration-conflict'
+
+/**
+ * Guidance category of one `need-you` row. The ticket categories match the
+ * Client's `NeedYouKind` plus the Host-only `conflict` category, which the
+ * Client falls back to `blocked` for; `derived` covers every synthetic row
+ * derived from the run / orchestrator / contract-tag records, and
+ * `repair-request` covers a major repair request awaiting approval.
  */
 export type NeedYouHintKind =
   | 'needs-decision'
   | 'blocked'
+  | 'conflict'
   | 'failed'
   | 'review'
   | 'derived'
@@ -182,6 +197,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
   en: {
     'needs-decision': 'Answer in this conversation; the ticket returns to pending after the answer.',
     blocked: 'Resolve it, or change the ticket and rerun.',
+    conflict: 'Resolve the merge conflict first, then requeue the integration (requeue_integration).',
     failed: 'Fix the failure, or change the ticket and rerun.',
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
@@ -190,6 +206,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
   zh: {
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
     blocked: '处置（resolve），或改票后重跑。',
+    conflict: '先解合并冲突，再用 requeue_integration 把票推回待集成。',
     failed: '修复失败原因，或改票后重跑。',
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
@@ -209,18 +226,21 @@ export function needYouRowHint(kind: NeedYouHintKind, language: HostLanguage = '
 
 /**
  * Classify one person-stage ticket row for guidance. `waitsFor` alone merges
- * blocked and failed; the ticket execution state tells them apart. This
- * mirrors the Client's fallback so a Host hint and the Client copy say the same
- * thing for an older Host.
- * @param task - the row's wait reason and execution state.
+ * blocked and failed; the ticket execution state tells them apart, and a
+ * recorded conflict-class blocked cause gets the dedicated "resolve the
+ * conflict first" hint. This mirrors the Client's fallback so a Host hint and
+ * the Client copy say the same thing for an older Host.
+ * @param task - the row's wait reason, execution state, and blocked cause.
  * @returns the guidance category of a ticket row.
  */
 export function needYouTicketKind(
-  task: { waitsFor?: string; execution?: string },
+  task: { waitsFor?: string; execution?: string; blockedCause?: TaskBlockedCause },
 ): Exclude<NeedYouHintKind, 'derived' | 'repair-request'> {
   if (task.waitsFor === 'answer') return 'needs-decision'
   if (task.waitsFor === 'review') return 'review'
-  return task.execution === 'failed' ? 'failed' : 'blocked'
+  if (task.execution === 'failed') return 'failed'
+  if (task.blockedCause === 'integration-conflict') return 'conflict'
+  return 'blocked'
 }
 
 /** Id prefix of the derived run-needs-decision row in `need-you`. */
