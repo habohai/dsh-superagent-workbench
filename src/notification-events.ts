@@ -1,0 +1,502 @@
+/**
+ * Deterministic detection of the four notification events.
+ *
+ * The Host owns "when to tell a human"; the model never decides. This module
+ * turns one observation of a feature's durable state into zero or more events
+ * from exactly four kinds (`run.needs-human`, `run.completed`,
+ * `batch.advanced`, `run.failed`). Every other state change is process noise
+ * and yields nothing:
+ *
+ * - a single Task starting or finishing,
+ * - a successful integration,
+ * - a passing post-integration verification,
+ * - an orchestrator starting,
+ * - a Worker dispatch,
+ * - a task-worktree creation.
+ *
+ * Detection is a pure function of the state the Host already keeps (Task
+ * tickets, the run record, the recorded overall review and the explicit
+ * `batch_advance` report). It is deliberately re-entrant: a Host restart that
+ * re-observes the same state again produces the same event with the same
+ * `stateVersion`, and ticket 01's `needsSend`/`markSent` dedupe then suppresses
+ * the second send. The version is derived from durable state, never from a
+ * clock, so it survives a restart.
+ *
+ * Rendering and sending are ticket 02's other halves (`notification-send.ts`);
+ * coalescing, rate limiting and quiet hours are tickets 03–05 and are not
+ * implemented here.
+ */
+
+import type { NotifyEventKind } from './notification-store.js'
+
+/**
+ * One Task ticket's notification-relevant state.
+ *
+ * The consecutive-verification-failure fields are optional because a caller
+ * that has not read the ticket's `## Executions` yet cannot invent them; an
+ * absent streak means "no failure known".
+ */
+export interface NotificationTicketState {
+  /** Task ticket id, e.g. `02-event-detection-and-template-send`. */
+  id: string
+  /** Ticket title, rendered as-is in the template. */
+  title?: string
+  /** Persistent `**Execution:**` state (`blocked`, `needs-decision`, `done`, …). */
+  execution: string
+  /**
+   * Why a `blocked` ticket is blocked, when the Host's ticket view reports it
+   * (`verification-failed` or `integration-conflict`). A verification-blocked
+   * ticket is not a `run.needs-human`: one failure is expected noise and the
+   * Host re-runs verification, while the second consecutive failure is the
+   * separate `run.failed` signal.
+   */
+  blockedCause?: string
+  /** Workspace-relative ticket file (`.scratch/<feature>/issues/<n>-<slug>.md`). */
+  file?: string
+  /** Consecutive failed post-integration verifications; 0 or absent means none. */
+  verificationFailures?: number
+  /**
+   * Execution number of the first failure in the current streak. It keeps the
+   * `run.failed` dedupe version stable while the same streak grows (2 → 3
+   * does not notify again), and keeps a later streak distinct.
+   */
+  verificationFailureSince?: number
+  /** Latest execution entry number; versions a person-stage ticket state. */
+  lastExecution?: number
+}
+
+/** The run record facts detection reads. */
+export interface NotificationRunState {
+  /** Persisted `WorkspaceRunStatus`, when a run record exists. */
+  status?: string
+  /** Why a stopped run stopped (`dispatch-failed`, `verification-failed`, …). */
+  stopReason?: string
+  /** Readable stop message; rendered as the "what happened" detail. */
+  stopMessage?: string
+  /** Run record update time; versions a `dispatch-failed` event. */
+  updatedAt?: string
+}
+
+/** The recorded overall review facts detection reads. */
+export interface NotificationReviewState {
+  verdict: 'pass' | 'findings'
+  /** Review cycle number, used as the `run.completed` state version. */
+  cycle?: number
+  /**
+   * Task ids the review covered. When present, the pass only counts for the
+   * current ticket set: a stale pass that misses a newly added Task (or covers
+   * a removed one) is not a completion.
+   */
+  reviewedTaskIds?: readonly string[]
+}
+
+/** One item the `batch_advance` report just recorded as passed. */
+export interface NotificationBatchAdvanceItem {
+  workspace: string
+  feature: string
+  /** ISO time the item recorded its overall-review pass. */
+  reviewPassedAt?: string
+}
+
+/**
+ * The explicit `batch_advance` report. It is present only in the observation
+ * built for that call; a later scan of batch state must not re-derive it.
+ */
+export interface NotificationBatchAdvanceState {
+  batchId: string
+  /** Items whose pass this advance recorded now (already-passed items never appear). */
+  newlyPassed: readonly NotificationBatchAdvanceItem[]
+}
+
+/** One observation of everything the four events depend on. */
+export interface NotificationObservation {
+  /** Absolute Workspace root. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Every Task ticket of the feature. */
+  tickets: readonly NotificationTicketState[]
+  /** The feature's run record, when one exists. */
+  run?: NotificationRunState
+  /** The latest recorded overall review, when one exists. */
+  review?: NotificationReviewState
+  /** Present only for the observation that follows a `batch_advance`. */
+  batchAdvance?: NotificationBatchAdvanceState
+}
+
+/** One ticket fact carried by an event for template rendering. */
+export interface NotifyEventTicket {
+  id: string
+  title?: string
+  execution: string
+  file?: string
+}
+
+/** The run facts carried by a `run.needs-human` event. */
+export interface NotifyEventRunFact {
+  status?: string
+  stopReason?: string
+  detail?: string
+}
+
+/** The review facts carried by a `run.completed` event. */
+export interface NotifyEventReviewFact {
+  verdict: 'pass' | 'findings'
+  cycle?: number
+}
+
+/** The batch facts carried by a `batch.advanced` event. */
+export interface NotifyEventBatchFact {
+  batchId: string
+  reviewPassedAt?: string
+}
+
+/** One detected notification event, ready for rendering and dedupe. */
+export interface NotifyEvent {
+  /** One of the four sendable kinds. */
+  kind: NotifyEventKind
+  workspace: string
+  feature: string
+  /**
+   * Deterministic state version for `(chat, workspace, feature, kind)` dedupe.
+   * The same observed state always yields the same string.
+   */
+  stateVersion: string
+  /** Ticket facts: the triggering tickets (for `run.failed`, the primary ticket is first). */
+  tickets: readonly NotifyEventTicket[]
+  /** Present when the trigger came from the run record. */
+  run?: NotifyEventRunFact
+  /** Present on a `run.completed` event. */
+  review?: NotifyEventReviewFact
+  /** Present on a `batch.advanced` event. */
+  batch?: NotifyEventBatchFact
+  /** Present on a `run.failed` event: the primary ticket's failure streak length. */
+  verificationFailures?: number
+}
+
+/**
+ * One post-integration verification outcome the Host derives from a ticket's
+ * `## Executions`. A `superseded` run is explicitly not a code failure: the
+ * verdict was invalidated by a concurrent merge.
+ */
+export type NotificationVerificationOutcome = 'passed' | 'failed' | 'superseded'
+
+/** The subset of `ExecutionEntry` the verification adapter reads. */
+export interface NotificationExecutionEntryLike {
+  execution: number
+  status: string
+  reference?: string
+  summary?: string
+  verification?: readonly string[]
+  continuation?: string
+}
+
+/** The subset of `TaskView` the ticket adapter reads. */
+export interface NotificationTicketViewLike {
+  id: string
+  title?: string
+  execution: string
+  blockedCause?: string
+  file?: string
+  executionEntries?: readonly NotificationExecutionEntryLike[]
+}
+
+/**
+ * Count the trailing consecutive failed verification attempts.
+ *
+ * Scanning back from the newest outcome: `failed` increments the streak,
+ * `passed` ends it, and `superseded` neither counts nor resets it (an invalid
+ * verdict is not a successful verification, so a genuine failure on each side
+ * of it stays consecutive).
+ * @param outcomes - verification outcomes in execution order, oldest first.
+ * @returns the number of consecutive failures at the tail (0 when none).
+ */
+export function consecutiveVerificationFailures(
+  outcomes: readonly NotificationVerificationOutcome[],
+): number {
+  let failures = 0
+  for (let index = outcomes.length - 1; index >= 0; index -= 1) {
+    const outcome = outcomes[index]
+    if (outcome === 'failed') {
+      failures += 1
+      continue
+    }
+    if (outcome === 'passed') break
+    // `superseded` is neutral: it neither proves success nor adds a failure.
+  }
+  return failures
+}
+
+/**
+ * Map one execution entry to a verification outcome.
+ *
+ * Only entries whose reference is the verification gate's marker for this
+ * ticket are considered. A `blocked` verification entry is a failure unless
+ * its own evidence says the run was superseded by a moved requirement HEAD
+ * (the gate writes "superseded" into the summary/evidence and does not call
+ * that outcome a code failure).
+ * @param entry - one ticket execution entry.
+ * @param ticketId - the ticket the entry belongs to (matches `verification:<id>`).
+ * @returns the outcome, or undefined for an entry that is not a verification.
+ */
+export function verificationOutcomeOfEntry(
+  entry: NotificationExecutionEntryLike,
+  ticketId: string,
+): NotificationVerificationOutcome | undefined {
+  const reference = typeof entry.reference === 'string' ? entry.reference : ''
+  // Another ticket's verification never belongs to this ticket's streak.
+  if (reference !== `verification:${ticketId}`) return undefined
+  if (entry.status === 'done') return 'passed'
+  if (entry.status !== 'blocked') return undefined
+  return entryLooksSuperseded(entry) ? 'superseded' : 'failed'
+}
+
+/**
+ * Build one ticket's notification state from the ticket view the Host already
+ * reads for readiness and `need_you`.
+ *
+ * The failure streak is derived from the ticket's own execution entries, so a
+ * caller never has to maintain a second counter: a verification entry appears
+ * only in the ticket that ran it, and a pass resets the streak.
+ * @param view - parsed Task ticket view.
+ * @returns the ticket's notification state.
+ */
+export function notificationTicketState(view: NotificationTicketViewLike): NotificationTicketState {
+  const id = requireText(view.id, 'ticket id')
+  const entries = [...(view.executionEntries ?? [])]
+    .sort((left, right) => left.execution - right.execution)
+  const verificationEntries: Array<{ entry: NotificationExecutionEntryLike; outcome: NotificationVerificationOutcome }> = []
+  for (const entry of entries) {
+    const outcome = verificationOutcomeOfEntry(entry, id)
+    if (outcome !== undefined) verificationEntries.push({ entry, outcome })
+  }
+  const outcomes = verificationEntries.map(candidate => candidate.outcome)
+  const failures = consecutiveVerificationFailures(outcomes)
+  // Walk the trailing streak backwards to its earliest failure; `superseded`
+  // entries inside it are neutral and do not move the anchor.
+  let firstFailure: number | undefined
+  for (let index = verificationEntries.length - 1; index >= 0; index -= 1) {
+    const candidate = verificationEntries[index]
+    if (candidate.outcome === 'passed') break
+    if (candidate.outcome === 'failed') firstFailure = candidate.entry.execution
+  }
+  const lastExecution = entries.length === 0 ? undefined : entries[entries.length - 1].execution
+  return {
+    id,
+    ...(view.title === undefined ? {} : { title: view.title }),
+    execution: requireText(view.execution, `execution state of ticket ${id}`),
+    ...(view.blockedCause === undefined ? {} : { blockedCause: view.blockedCause }),
+    ...(view.file === undefined ? {} : { file: view.file }),
+    ...(failures === 0 ? {} : { verificationFailures: failures }),
+    ...(firstFailure === undefined ? {} : { verificationFailureSince: firstFailure }),
+    ...(lastExecution === undefined ? {} : { lastExecution }),
+  }
+}
+
+/**
+ * Detect the notification events one observation justifies.
+ *
+ * The fixed evaluation order is `run.needs-human`, `run.failed`,
+ * `run.completed`, `batch.advanced`. An observation that matches no trigger
+ * returns an empty array; process noise never synthesizes an event.
+ * @param observation - the feature state the Host just observed.
+ * @returns the events to consider, possibly empty.
+ */
+export function detectNotificationEvents(observation: NotificationObservation): NotifyEvent[] {
+  const workspace = requireText(observation.workspace, 'workspace')
+  const feature = requireText(observation.feature, 'feature')
+  const tickets = observation.tickets.map(ticket => normalizeTicket(ticket))
+  const normalized: NotificationObservation = {
+    workspace,
+    feature,
+    tickets,
+    ...(observation.run === undefined ? {} : { run: observation.run }),
+    ...(observation.review === undefined ? {} : { review: observation.review }),
+    ...(observation.batchAdvance === undefined ? {} : { batchAdvance: observation.batchAdvance }),
+  }
+  const events: NotifyEvent[] = []
+  const needsHuman = detectNeedsHuman(normalized)
+  if (needsHuman !== undefined) events.push(needsHuman)
+  const failed = detectFailed(normalized)
+  if (failed !== undefined) events.push(failed)
+  const completed = detectCompleted(normalized)
+  if (completed !== undefined) events.push(completed)
+  const batchAdvanced = detectBatchAdvanced(normalized)
+  if (batchAdvanced !== undefined) events.push(batchAdvanced)
+  return events
+}
+
+function detectNeedsHuman(observation: NotificationObservation): NotifyEvent | undefined {
+  const personTickets = observation.tickets.filter(ticket => !isVerificationBlocked(ticket)
+    && (ticket.execution === 'blocked' || ticket.execution === 'needs-decision'))
+  const dispatchFailed = observation.run?.stopReason === 'dispatch-failed'
+  if (personTickets.length === 0 && !dispatchFailed) return undefined
+
+  // The version is a stable snapshot of the state that needs a person: a new
+  // blocked ticket or a new dispatch failure changes it (send once more), while
+  // an unrelated running Worker does not.
+  const ticketVersion = personTickets
+    .map(ticket => `${ticket.id}@${ticket.execution}#${ticket.lastExecution ?? 0}`)
+    .sort()
+    .join(',')
+  const runVersion = dispatchFailed
+    ? `run@dispatch-failed@${observation.run?.updatedAt ?? 'unknown'}`
+    : ''
+  const stateVersion = `needs-human:${[runVersion, ticketVersion].filter(part => part !== '').join(';')}`
+
+  return {
+    kind: 'run.needs-human',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    stateVersion,
+    tickets: personTickets.map(toEventTicket),
+    ...(dispatchFailed
+      ? {
+        run: {
+          ...(observation.run?.status === undefined ? {} : { status: observation.run.status }),
+          stopReason: observation.run?.stopReason as string,
+          ...(observation.run?.stopMessage === undefined ? {} : { detail: observation.run.stopMessage }),
+        },
+      }
+      : {}),
+  }
+}
+
+function detectCompleted(observation: NotificationObservation): NotifyEvent | undefined {
+  const review = observation.review
+  if (review === undefined || review.verdict !== 'pass') return undefined
+  if (observation.tickets.length === 0) return undefined
+  if (!observation.tickets.every(ticket => ticket.execution === 'done')) return undefined
+  if (!reviewCoversEveryTicket(review, observation.tickets)) return undefined
+
+  const cycle = review.cycle
+  return {
+    kind: 'run.completed',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    stateVersion: cycle === undefined ? 'completed:review-pass' : `completed:review-${cycle}`,
+    tickets: observation.tickets.map(toEventTicket),
+    review: { verdict: 'pass', ...(cycle === undefined ? {} : { cycle }) },
+  }
+}
+
+function detectBatchAdvanced(observation: NotificationObservation): NotifyEvent | undefined {
+  const advance = observation.batchAdvance
+  if (advance === undefined) return undefined
+  const batchId = requireText(advance.batchId, 'batchId')
+  const passed = advance.newlyPassed.find(item => item.workspace === observation.workspace
+    && item.feature === observation.feature)
+  if (passed === undefined) return undefined
+  const stamp = passed.reviewPassedAt === undefined ? 'passed' : passed.reviewPassedAt
+  return {
+    kind: 'batch.advanced',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    stateVersion: `batch-advanced:${batchId}:${observation.feature}@${stamp}`,
+    tickets: [],
+    batch: {
+      batchId,
+      ...(passed.reviewPassedAt === undefined ? {} : { reviewPassedAt: passed.reviewPassedAt }),
+    },
+  }
+}
+
+function detectFailed(observation: NotificationObservation): NotifyEvent | undefined {
+  const failing = observation.tickets
+    .filter(ticket => ticket.execution === 'blocked' && (ticket.verificationFailures ?? 0) >= 2)
+  if (failing.length === 0) return undefined
+  // One feature produces one `run.failed` event per observation: the ticket
+  // with the longest streak leads, and every other failing ticket is listed.
+  const ordered = [...failing].sort((left, right) => {
+    const difference = (right.verificationFailures ?? 0) - (left.verificationFailures ?? 0)
+    return difference === 0 ? left.id.localeCompare(right.id) : difference
+  })
+  const primary = ordered[0]
+  const since = primary.verificationFailureSince
+  const suffix = since === undefined ? `${primary.verificationFailures ?? 0}` : `${since}`
+  return {
+    kind: 'run.failed',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    stateVersion: `failed:${primary.id}:${suffix}`,
+    tickets: ordered.map(toEventTicket),
+    verificationFailures: primary.verificationFailures ?? 0,
+  }
+}
+
+function normalizeTicket(ticket: NotificationTicketState): NotificationTicketState {
+  const id = requireText(ticket.id, 'ticket id')
+  const execution = requireText(ticket.execution, `execution state of ticket ${id}`)
+  const failures = ticket.verificationFailures
+  if (failures !== undefined && (!Number.isInteger(failures) || failures < 0)) {
+    throw new TypeError(
+      `superagent-workbench: verificationFailures of ticket ${id} must be a non-negative integer; `
+        + `received ${JSON.stringify(failures)}.`,
+    )
+  }
+  const since = ticket.verificationFailureSince
+  if (since !== undefined && (!Number.isInteger(since) || since < 0)) {
+    throw new TypeError(
+      `superagent-workbench: verificationFailureSince of ticket ${id} must be a non-negative integer; `
+        + `received ${JSON.stringify(since)}.`,
+    )
+  }
+  return {
+    id,
+    ...(ticket.title === undefined ? {} : { title: ticket.title }),
+    execution,
+    ...(ticket.blockedCause === undefined ? {} : { blockedCause: ticket.blockedCause }),
+    ...(ticket.file === undefined ? {} : { file: ticket.file }),
+    ...(failures === undefined ? {} : { verificationFailures: failures }),
+    ...(since === undefined ? {} : { verificationFailureSince: since }),
+    ...(ticket.lastExecution === undefined ? {} : { lastExecution: ticket.lastExecution }),
+  }
+}
+
+function toEventTicket(ticket: NotificationTicketState): NotifyEventTicket {
+  return {
+    id: ticket.id,
+    ...(ticket.title === undefined ? {} : { title: ticket.title }),
+    execution: ticket.execution,
+    ...(ticket.file === undefined ? {} : { file: ticket.file }),
+  }
+}
+
+function reviewCoversEveryTicket(
+  review: NotificationReviewState,
+  tickets: readonly NotificationTicketState[],
+): boolean {
+  if (review.reviewedTaskIds === undefined) return true
+  const reviewed = new Set(review.reviewedTaskIds)
+  if (reviewed.size !== tickets.length) return false
+  return tickets.every(ticket => reviewed.has(ticket.id))
+}
+
+function entryLooksSuperseded(entry: NotificationExecutionEntryLike): boolean {
+  const haystack = [
+    entry.summary ?? '',
+    entry.continuation ?? '',
+    ...(entry.verification ?? []),
+  ].join('\n')
+  return /superseded/iu.test(haystack)
+}
+
+/**
+ * Whether a blocked ticket is waiting for the verification gate rather than a
+ * person. The explicit `blockedCause` is preferred; a known failure streak is
+ * also treated as verification-blocked so a raw observation cannot turn a
+ * single failed verification into a `run.needs-human`.
+ */
+function isVerificationBlocked(ticket: NotificationTicketState): boolean {
+  if (ticket.execution !== 'blocked') return false
+  if (ticket.blockedCause === 'verification-failed') return true
+  return (ticket.verificationFailures ?? 0) >= 1
+}
+
+function requireText(value: string, label: string): string {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') {
+    throw new TypeError(`superagent-workbench: a notification observation requires a non-empty ${label}.`)
+  }
+  return text
+}

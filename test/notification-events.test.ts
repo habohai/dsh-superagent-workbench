@@ -1,0 +1,425 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  consecutiveVerificationFailures,
+  detectNotificationEvents,
+  notificationTicketState,
+  verificationOutcomeOfEntry,
+} from '../src/notification-events.js'
+import type {
+  NotificationExecutionEntryLike,
+  NotificationObservation,
+  NotificationTicketState,
+  NotificationTicketViewLike,
+} from '../src/notification-events.js'
+
+const WORKSPACE = '/workspace/progress-notify'
+const FEATURE = 'demo'
+
+function ticket(overrides: Partial<NotificationTicketState> = {}): NotificationTicketState {
+  return {
+    id: '01-first',
+    execution: 'pending',
+    ...overrides,
+  }
+}
+
+function observation(overrides: Partial<NotificationObservation> = {}): NotificationObservation {
+  return {
+    workspace: WORKSPACE,
+    feature: FEATURE,
+    tickets: [ticket()],
+    ...overrides,
+  }
+}
+
+test('a ticket that turned blocked is one run.needs-human event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '02-event-detection', title: '检测事件', execution: 'blocked', lastExecution: 4 })],
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.workspace, WORKSPACE)
+  assert.equal(event.feature, FEATURE)
+  assert.equal(event.tickets.length, 1)
+  assert.equal(event.tickets[0].id, '02-event-detection')
+  assert.equal(event.tickets[0].execution, 'blocked')
+  assert.match(event.stateVersion, /02-event-detection@blocked#4/u)
+  assert.equal(event.run, undefined)
+})
+
+test('a ticket that turned needs-decision is one run.needs-human event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '03-decide', execution: 'needs-decision', lastExecution: 2 })],
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.needs-human')
+  assert.equal(events[0].tickets[0].execution, 'needs-decision')
+})
+
+test('a dispatch-failed run is one run.needs-human event carrying the stop message', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'review' })],
+    run: {
+      status: 'stopped',
+      stopReason: 'dispatch-failed',
+      stopMessage: 'the requirement worktree has uncommitted changes: src/a.ts',
+      updatedAt: '2026-12-21T10:00:00.000Z',
+    },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.needs-human')
+  assert.equal(event.tickets.length, 0)
+  assert.equal(event.run?.stopReason, 'dispatch-failed')
+  assert.match(event.run?.detail ?? '', /uncommitted changes/u)
+  assert.match(event.stateVersion, /dispatch-failed@2026-12-21T10:00:00\.000Z/u)
+})
+
+test('a blocked ticket and a dispatch-failed run share one needs-human event', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 1 })],
+    run: { status: 'stopped', stopReason: 'dispatch-failed', updatedAt: '2026-12-21T10:00:00.000Z' },
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.needs-human')
+  assert.equal(events[0].tickets.length, 1)
+  assert.equal(events[0].run?.stopReason, 'dispatch-failed')
+  assert.match(events[0].stateVersion, /dispatch-failed/u)
+  assert.match(events[0].stateVersion, /01-first@blocked#1/u)
+})
+
+test('all tickets done plus a current pass review is run.completed', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done', lastExecution: 9 }),
+      ticket({ id: '02-second', execution: 'done', lastExecution: 7 }),
+    ],
+    review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['02-second', '01-first'] },
+    run: { status: 'completed', updatedAt: '2026-12-21T11:00:00.000Z' },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.completed')
+  assert.equal(event.review?.verdict, 'pass')
+  assert.equal(event.review?.cycle, 3)
+  assert.equal(event.stateVersion, 'completed:review-3')
+  assert.equal(event.tickets.length, 2)
+})
+
+test('a pass review that misses a ticket is not a completion', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'done' }),
+      ticket({ id: '02-second', execution: 'done' }),
+    ],
+    review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first'] },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('a pass review covering an extra ticket is not a completion', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'pass', cycle: 4, reviewedTaskIds: ['01-first', '02-removed'] },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('a pass review of a feature with no tickets is not a completion', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [],
+    review: { verdict: 'pass', cycle: 1 },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('a findings review never completes the run', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    review: { verdict: 'findings', cycle: 1, reviewedTaskIds: ['01-first'] },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('a batch_advance pass for this feature is batch.advanced', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    batchAdvance: {
+      batchId: 'batch-7',
+      newlyPassed: [
+        { workspace: WORKSPACE, feature: 'other', reviewPassedAt: '2026-12-21T09:00:00.000Z' },
+        { workspace: WORKSPACE, feature: FEATURE, reviewPassedAt: '2026-12-21T10:00:00.000Z' },
+      ],
+    },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'batch.advanced')
+  assert.equal(event.batch?.batchId, 'batch-7')
+  assert.equal(event.batch?.reviewPassedAt, '2026-12-21T10:00:00.000Z')
+  assert.equal(event.tickets.length, 0)
+  assert.equal(event.stateVersion, 'batch-advanced:batch-7:demo@2026-12-21T10:00:00.000Z')
+})
+
+test('a batch_advance pass for another feature does not emit', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'done' })],
+    batchAdvance: {
+      batchId: 'batch-7',
+      newlyPassed: [{ workspace: WORKSPACE, feature: 'other', reviewPassedAt: '2026-12-21T10:00:00.000Z' }],
+    },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('two consecutive verification failures on one blocked ticket are run.failed', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '02-event-detection',
+      title: '四类事件',
+      execution: 'blocked',
+      verificationFailures: 2,
+      verificationFailureSince: 5,
+      lastExecution: 6,
+    })],
+    run: { status: 'stopped', stopReason: 'verification-failed', updatedAt: '2026-12-21T11:00:00.000Z' },
+  }))
+  assert.equal(events.length, 1)
+  const [event] = events
+  assert.equal(event.kind, 'run.failed')
+  assert.equal(event.verificationFailures, 2)
+  assert.equal(event.tickets[0].id, '02-event-detection')
+  assert.equal(event.stateVersion, 'failed:02-event-detection:5')
+})
+
+test('one verification failure emits neither run.failed nor run.needs-human', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '02-event-detection',
+      execution: 'blocked',
+      blockedCause: 'verification-failed',
+      verificationFailures: 1,
+      lastExecution: 3,
+    })],
+    run: { status: 'stopped', stopReason: 'verification-failed' },
+  }))
+  assert.deepEqual(events, [])
+})
+
+test('a conflict-blocked ticket still needs a human', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '02-event-detection',
+      execution: 'blocked',
+      blockedCause: 'integration-conflict',
+      lastExecution: 4,
+    })],
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.needs-human')
+})
+
+test('a growing streak keeps the first-failure version, so it sends once', () => {
+  const atTwo = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '01-first',
+      execution: 'blocked',
+      verificationFailures: 2,
+      verificationFailureSince: 4,
+      lastExecution: 5,
+    })],
+  }))
+  const atThree = detectNotificationEvents(observation({
+    tickets: [ticket({
+      id: '01-first',
+      execution: 'blocked',
+      verificationFailures: 3,
+      verificationFailureSince: 4,
+      lastExecution: 7,
+    })],
+  }))
+  assert.equal(atTwo[0].stateVersion, atThree[0].stateVersion)
+})
+
+test('several failing tickets lead with the longest streak and list every one', () => {
+  const events = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'blocked', verificationFailures: 2, verificationFailureSince: 3 }),
+      ticket({ id: '02-second', execution: 'blocked', verificationFailures: 4, verificationFailureSince: 2 }),
+    ],
+  }))
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'run.failed')
+  assert.equal(events[0].tickets[0].id, '02-second')
+  assert.equal(events[0].tickets.length, 2)
+  assert.equal(events[0].verificationFailures, 4)
+  assert.equal(events[0].stateVersion, 'failed:02-second:2')
+})
+
+test('process noise never produces an event', () => {
+  const noise: Array<[string, NotificationObservation]> = [
+    ['a single ticket starts (running)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'running', lastExecution: 1 })],
+      run: { status: 'running', updatedAt: '2026-12-21T10:00:00.000Z' },
+    })],
+    ['a single ticket finishes (done, no review yet)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 3 })],
+      run: { status: 'waiting-review', updatedAt: '2026-12-21T10:05:00.000Z' },
+    })],
+    ['a successful integration (all done, no review)', observation({
+      tickets: [
+        ticket({ id: '01-first', execution: 'done', lastExecution: 5 }),
+        ticket({ id: '02-second', execution: 'done', lastExecution: 4 }),
+      ],
+      run: { status: 'waiting-review', updatedAt: '2026-12-21T10:10:00.000Z' },
+    })],
+    ['a passing post-integration verification (done, streak reset)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'done', verificationFailures: 0, lastExecution: 6 })],
+      run: { status: 'waiting-integration', updatedAt: '2026-12-21T10:15:00.000Z' },
+    })],
+    ['an orchestrator starting (run running)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'pending' })],
+      run: { status: 'running', updatedAt: '2026-12-21T10:20:00.000Z' },
+    })],
+    ['a Worker dispatch (ticket running)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'running', lastExecution: 2 })],
+      run: { status: 'running' },
+    })],
+    ['a task-worktree creation (pending ticket, no run)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'pending' })],
+    })],
+    ['a failed Worker report (execution failed, not a verification streak)', observation({
+      tickets: [ticket({ id: '01-first', execution: 'failed', lastExecution: 2 })],
+      run: { status: 'stopped', updatedAt: '2026-12-21T10:25:00.000Z' },
+    })],
+    ['a run stopped for a soft stop', observation({
+      tickets: [ticket({ id: '01-first', execution: 'review' })],
+      run: { status: 'stopped', stopReason: 'soft-stop' },
+    })],
+  ]
+  for (const [label, value] of noise) {
+    assert.deepEqual(detectNotificationEvents(value), [], label)
+  }
+})
+
+test('the needs-human version is stable regardless of ticket order', () => {
+  const first = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
+      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 4 }),
+    ],
+  }))
+  const second = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '02-second', execution: 'needs-decision', lastExecution: 4 }),
+      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
+    ],
+  }))
+  assert.equal(first[0].stateVersion, second[0].stateVersion)
+})
+
+test('a newly blocked ticket changes the needs-human version', () => {
+  const before = detectNotificationEvents(observation({
+    tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
+  }))
+  const after = detectNotificationEvents(observation({
+    tickets: [
+      ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 }),
+      ticket({ id: '02-second', execution: 'blocked', lastExecution: 3 }),
+    ],
+  }))
+  assert.notEqual(before[0].stateVersion, after[0].stateVersion)
+})
+
+test('consecutiveVerificationFailures counts the trailing streak', () => {
+  assert.equal(consecutiveVerificationFailures([]), 0)
+  assert.equal(consecutiveVerificationFailures(['failed']), 1)
+  assert.equal(consecutiveVerificationFailures(['failed', 'failed']), 2)
+  assert.equal(consecutiveVerificationFailures(['failed', 'passed']), 0)
+  assert.equal(consecutiveVerificationFailures(['passed', 'failed']), 1)
+  assert.equal(consecutiveVerificationFailures(['failed', 'superseded', 'failed']), 2)
+  assert.equal(consecutiveVerificationFailures(['superseded']), 0)
+})
+
+test('verificationOutcomeOfEntry maps only this ticket’s verification entries', () => {
+  assert.equal(verificationOutcomeOfEntry(entry({ status: 'done' }), '01-first'), 'passed')
+  assert.equal(verificationOutcomeOfEntry(entry({ status: 'blocked' }), '01-first'), 'failed')
+  assert.equal(
+    verificationOutcomeOfEntry(entry({ status: 'blocked', summary: 'Post-integration verification superseded for Task 01-first' }), '01-first'),
+    'superseded',
+  )
+  assert.equal(verificationOutcomeOfEntry(entry({ reference: 'integration:01-first', status: 'done' }), '01-first'), undefined)
+  assert.equal(verificationOutcomeOfEntry(entry({ reference: 'verification:02-second', status: 'blocked' }), '01-first'), undefined)
+  assert.equal(verificationOutcomeOfEntry(entry({ status: 'running' }), '01-first'), undefined)
+})
+
+test('notificationTicketState derives the streak, ticket facts and last execution', () => {
+  const state = notificationTicketState(view({
+    executionEntries: [
+      { execution: 1, status: 'done', reference: 'integration:01-first' },
+      { execution: 2, status: 'blocked', reference: 'verification:01-first', summary: 'Post-integration verification failed' },
+      {
+        execution: 3,
+        status: 'blocked',
+        reference: 'verification:01-first',
+        summary: 'Post-integration verification superseded',
+        verification: ['Post-integration verification for repository "repo" is superseded: HEAD moved'],
+      },
+      { execution: 4, status: 'blocked', reference: 'verification:01-first', summary: 'Post-integration verification failed again' },
+    ],
+  }))
+  assert.equal(state.id, '01-first')
+  assert.equal(state.title, 'First ticket')
+  assert.equal(state.execution, 'blocked')
+  assert.equal(state.blockedCause, 'verification-failed')
+  assert.equal(state.file, '.scratch/demo/issues/01-first.md')
+  assert.equal(state.verificationFailures, 2)
+  assert.equal(state.verificationFailureSince, 2)
+  assert.equal(state.lastExecution, 4)
+})
+
+test('a passing verification resets the derived streak', () => {
+  const state = notificationTicketState(view({
+    execution: 'done',
+    executionEntries: [
+      { execution: 1, status: 'blocked', reference: 'verification:01-first', summary: 'failed' },
+      { execution: 2, status: 'blocked', reference: 'verification:01-first', summary: 'failed' },
+      { execution: 3, status: 'done', reference: 'verification:01-first', summary: 'passed' },
+    ],
+  }))
+  assert.equal(state.verificationFailures, undefined)
+  assert.equal(state.verificationFailureSince, undefined)
+  assert.equal(state.lastExecution, 3)
+})
+
+test('detection rejects a blank Workspace and a negative streak', () => {
+  assert.throws(() => detectNotificationEvents(observation({ workspace: ' ' })), /non-empty workspace/u)
+  assert.throws(
+    () => detectNotificationEvents(observation({
+      tickets: [ticket({ id: '01-first', execution: 'blocked', verificationFailures: -1 })],
+    })),
+    /non-negative integer/u,
+  )
+})
+
+function entry(overrides: Partial<NotificationExecutionEntryLike> = {}): NotificationExecutionEntryLike {
+  return {
+    execution: 1,
+    status: 'done',
+    reference: 'verification:01-first',
+    ...overrides,
+  }
+}
+
+function view(overrides: Partial<NotificationTicketViewLike> = {}): NotificationTicketViewLike {
+  return {
+    id: '01-first',
+    title: 'First ticket',
+    execution: 'blocked',
+    blockedCause: 'verification-failed',
+    file: '.scratch/demo/issues/01-first.md',
+    ...overrides,
+  }
+}

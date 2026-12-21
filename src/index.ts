@@ -52,6 +52,9 @@ import { NotificationStore } from './notification-store.js'
 import { createEmptyConversationDirectory } from './conversation-directory.js'
 import { createNotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
+import { createToolNotifyTransport } from './notification-transport.js'
+import type { NotifyTransportMessage } from './notification-transport.js'
+import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -60,6 +63,9 @@ export * from './register/runs.js'
 export * from './register/portfolio.js'
 export * from './feature-state.js'
 export * from './feature-state-tools.js'
+export * from './notification-events.js'
+export * from './notification-send.js'
+export * from './notification-transport.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -134,21 +140,55 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     tasks: requireTasksRegistration(shared).taskOperations,
   }))
 
-  // Notification subscriptions and their dedupe memory are the data layer of
-  // the progress-notify feature; event detection, rendering, coalescing, rate
-  // limiting and quiet hours are later tickets and are not installed here.
-  // Until the transport ticket wires the Feishu gateway adapter, the directory
-  // reports every conversation as unbound: `on` then fails with a readable
-  // reason instead of recording a subscription that could never send.
-  registerNotifyTools(ctx, {
-    operations: createNotifyOperations({
-      store: new NotificationStore(),
-      directory: createEmptyConversationDirectory(),
-      language: hostLanguage(ctx),
-    }),
-    workspace: requireWorkspaceRegistration(shared).workspaceOperations,
-    language: hostLanguage(ctx),
+  // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
+  // ticket 02's event sender and the Feishu gateway transport (implementation
+  // A). Coalescing (03), model summaries (04) and quiet hours (05) are not
+  // installed here; they publish through the sender provided below.
+  //
+  // The conversation directory is the unbound default until a gateway binding
+  // adapter exists, so `on` fails readably and every send reports that it
+  // could not resolve a Session instead of inventing a recipient. The sender
+  // never throws: with no `feishu_send_to_chat` tool (or no owning Agent) it
+  // logs one warning, records no state version and leaves run/ticket state
+  // untouched, so a later attempt can still deliver.
+  const language = hostLanguage(ctx)
+  const conversationDirectory = createEmptyConversationDirectory()
+  const notificationStore = new NotificationStore()
+  const notificationOperations = createNotifyOperations({
+    store: notificationStore,
+    directory: conversationDirectory,
+    language,
   })
+  registerNotifyTools(ctx, {
+    operations: notificationOperations,
+    workspace: requireWorkspaceRegistration(shared).workspaceOperations,
+    language,
+  })
+  const notificationTransport = createToolNotifyTransport({
+    tools: ctx.tools,
+    agent: async (message: NotifyTransportMessage) => {
+      const binding = await conversationDirectory.resolve(message)
+      if (binding !== undefined) {
+        const bound = ctx.agents.get(SessionId(binding.sessionId))
+        if (bound !== undefined) return bound
+      }
+      // The controller is the Host's fallback sender identity; the gateway
+      // still refuses a chat it has not bound to that Session.
+      const controller = await shared.portfolioControllerStore.read()
+      const controllerSessionId = controller.controller?.sessionId
+      return controllerSessionId === undefined
+        ? undefined
+        : ctx.agents.get(SessionId(controllerSessionId))
+    },
+  })
+  const notificationSender = createNotificationSender({
+    store: notificationStore,
+    operations: notificationOperations,
+    transport: notificationTransport,
+    language,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
 
   // The auto-scheduler reads all four domains' operations, so it starts after
   // they registered; the portfolio operations read its snapshot on demand.
