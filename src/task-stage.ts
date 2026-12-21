@@ -28,6 +28,7 @@
 
 import { EXECUTION_STATES, REPORT_NEEDS } from './task-tickets.js'
 import type { ExecutionEntry, ExecutionState, ReportNeed, ReportStatus } from './task-tickets.js'
+import type { HostLanguage } from './host-language.js'
 
 /** The four derived Task stages. */
 export const TASK_STAGES = ['person', 'working', 'idle', 'ended'] as const
@@ -159,6 +160,69 @@ export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   return { stage: 'idle' }
 }
 
+/** Structural kind of one `need-you` row: a real ticket or derived run state. */
+export type NeedYouRowKind = 'derived' | 'ticket'
+
+/**
+ * Guidance category of one `need-you` row. The four ticket categories match
+ * the Client's `NeedYouKind`; `derived` covers every synthetic row derived
+ * from the run / orchestrator / contract-tag records, and `repair-request`
+ * covers a major repair request awaiting approval.
+ */
+export type NeedYouHintKind =
+  | 'needs-decision'
+  | 'blocked'
+  | 'failed'
+  | 'review'
+  | 'derived'
+  | 'repair-request'
+
+/** One-sentence "why a person + what to do" copy, per Host language. */
+const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> = {
+  en: {
+    'needs-decision': 'Answer in this conversation; the ticket returns to pending after the answer.',
+    blocked: 'Resolve it, or change the ticket and rerun.',
+    failed: 'Fix the failure, or change the ticket and rerun.',
+    review: 'Review it in this conversation.',
+    derived: 'From the run record; a retry or the next run clears it.',
+    'repair-request': 'A major repair request needs your approval; approve or reject it in this conversation.',
+  },
+  zh: {
+    'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
+    blocked: '处置（resolve），或改票后重跑。',
+    failed: '修复失败原因，或改票后重跑。',
+    review: '在本会话里验收即可。',
+    derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
+    'repair-request': '一条 major 修复请求需要你审批；在对话里批准或拒绝即可。',
+  },
+}
+
+/**
+ * The guidance text for one `need-you` row.
+ * @param kind - guidance category.
+ * @param language - Host language; the Client's dictionary is not read here.
+ * @returns one sentence the Client may render verbatim.
+ */
+export function needYouRowHint(kind: NeedYouHintKind, language: HostLanguage = 'en'): string {
+  return NEED_YOU_ROW_HINTS[language][kind]
+}
+
+/**
+ * Classify one person-stage ticket row for guidance. `waitsFor` alone merges
+ * blocked and failed; the ticket execution state tells them apart. This
+ * mirrors the Client's fallback so a Host hint and the Client copy say the same
+ * thing for an older Host.
+ * @param task - the row's wait reason and execution state.
+ * @returns the guidance category of a ticket row.
+ */
+export function needYouTicketKind(
+  task: { waitsFor?: string; execution?: string },
+): Exclude<NeedYouHintKind, 'derived' | 'repair-request'> {
+  if (task.waitsFor === 'answer') return 'needs-decision'
+  if (task.waitsFor === 'review') return 'review'
+  return task.execution === 'failed' ? 'failed' : 'blocked'
+}
+
 /** Id prefix of the derived run-needs-decision row in `need-you`. */
 export const RUN_NEEDS_DECISION_ROW_PREFIX = 'run-needs-decision:'
 
@@ -168,6 +232,8 @@ export interface RunNeedsDecisionNeedYouInput {
   feature: string
   /** Human-readable reason, naming the recorded review file. */
   message: string
+  /** Host language for the row hint; defaults to English. */
+  language?: HostLanguage
 }
 
 /** One derived `need-you` row for a run stopped at `needs-decision`. */
@@ -177,6 +243,10 @@ export interface RunNeedsDecisionNeedYouRow {
   title: string
   waitsFor: 'answer'
   message: string
+  /** This row is derived run state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance. */
+  hint: string
 }
 
 /**
@@ -199,6 +269,8 @@ export function runNeedsDecisionNeedYouRow(
     title: message,
     waitsFor: 'answer',
     message,
+    rowKind: 'derived',
+    hint: needYouRowHint('derived', input.language),
   }
 }
 
@@ -212,6 +284,10 @@ export interface RunDispatchFailedNeedYouRow {
   title: string
   waitsFor: 'blocked'
   message: string
+  /** This row is derived run state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance. */
+  hint: string
 }
 
 /** Input for the pure run-dispatch-failed need-you row derivation. */
@@ -220,6 +296,8 @@ export interface RunDispatchFailedNeedYouInput {
   feature: string
   /** The run's stopMessage, naming what the person must clear. */
   message: string
+  /** Host language for the row hint; defaults to English. */
+  language?: HostLanguage
 }
 
 /**
@@ -243,6 +321,8 @@ export function runDispatchFailedNeedYouRow(
     title: message,
     waitsFor: 'blocked',
     message,
+    rowKind: 'derived',
+    hint: needYouRowHint('derived', input.language),
   }
 }
 
@@ -277,6 +357,8 @@ export interface ContractTagMissingNeedYouInput {
   feature: string
   /** Readable refusal naming the contract repository and the missing tag. */
   message: string
+  /** Host language for the row hint; defaults to English. */
+  language?: HostLanguage
 }
 
 /** One derived `need-you` row for a run start refused over a contract tag. */
@@ -286,6 +368,10 @@ export interface ContractTagMissingNeedYouRow {
   title: string
   waitsFor: 'blocked'
   message: string
+  /** This row is derived run state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance. */
+  hint: string
 }
 
 /**
@@ -310,6 +396,8 @@ export function contractTagMissingNeedYouRow(
     title: message,
     waitsFor: 'blocked',
     message,
+    rowKind: 'derived',
+    hint: needYouRowHint('derived', input.language),
   }
 }
 
@@ -321,6 +409,8 @@ export interface OrchestratorFailureNeedYouInput {
   kind: string
   /** Human-readable reason reported by the orchestrator failure record. */
   message: string
+  /** Host language for the row hint; defaults to English. */
+  language?: HostLanguage
 }
 
 /** One derived `need-you` row for an orchestrator that could not run. */
@@ -330,6 +420,10 @@ export interface OrchestratorFailureNeedYouRow {
   title: string
   waitsFor: 'blocked'
   message: string
+  /** This row is derived run state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance. */
+  hint: string
 }
 
 /**
@@ -345,7 +439,11 @@ export function orchestratorFailureNeedYouRow(
   input: OrchestratorFailureNeedYouInput,
 ): OrchestratorFailureNeedYouRow {
   if (input.kind === 'contract-tag-missing') {
-    return contractTagMissingNeedYouRow({ feature: input.feature, message: input.message })
+    return contractTagMissingNeedYouRow({
+      feature: input.feature,
+      message: input.message,
+      ...(input.language === undefined ? {} : { language: input.language }),
+    })
   }
   if (input.kind === 'report-missing') {
     const message = `Orchestrator report missing for feature ${input.feature}: ${input.message} `
@@ -356,6 +454,8 @@ export function orchestratorFailureNeedYouRow(
       title: message,
       waitsFor: 'blocked',
       message,
+      rowKind: 'derived',
+      hint: needYouRowHint('derived', input.language),
     }
   }
   const message = `Orchestrator failed for feature ${input.feature} (${input.kind}): ${input.message} `
@@ -366,6 +466,8 @@ export function orchestratorFailureNeedYouRow(
     title: message,
     waitsFor: 'blocked',
     message,
+    rowKind: 'derived',
+    hint: needYouRowHint('derived', input.language),
   }
 }
 

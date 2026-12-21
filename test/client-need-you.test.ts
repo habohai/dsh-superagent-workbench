@@ -33,6 +33,10 @@ interface NeedYouTask {
   waitsFor: 'answer' | 'review' | 'blocked'
   execution: string
   workspace?: string
+  /** Host structural row kind; absent on an older Host. */
+  rowKind?: 'derived' | 'ticket'
+  /** Host guidance text; absent on an older Host. */
+  hint?: string
 }
 
 interface WorkspaceFixture {
@@ -301,6 +305,12 @@ async function withPanel(
 
 function rows(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>('[data-need-you-row]'))
+}
+
+function rowByTicket(container: HTMLElement, id: string): HTMLElement | undefined {
+  return rows(container).find(row => (
+    row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim() === id
+  ))
 }
 
 function groups(container: HTMLElement): HTMLElement[] {
@@ -648,5 +658,83 @@ test('the role-graded need-you copy follows the Client locale dictionary in both
     await rerender(en)
     assert.match(container.textContent ?? '', /Answer in this conversation/)
     assert.match(container.textContent ?? '', /returns to pending/)
+  })
+})
+
+test('the Client prefers the Host rowKind and hint and falls back per field when missing', async () => {
+  const tasks: NeedYouTask[] = [
+    // The Host says derived even though the id carries no derived prefix.
+    { ...ticket('alpha', '09'), id: 'custom-run-row', rowKind: 'derived', hint: 'HOST DERIVED HINT' },
+    // The Host hint wins while rowKind falls back to the id prefix.
+    { ...ticket('alpha', '08'), id: 'run-dispatch-failed:alpha', hint: 'HOST PREFIXED HINT' },
+    // The Host says ticket even though the id carries a derived prefix.
+    { ...ticket('alpha', '01'), id: 'run-needs-decision:alpha', rowKind: 'ticket' },
+    // Neither field: the Client's own prefix and copy fallback stay as in 25.
+    ticket('alpha', '02', { execution: 'needs-decision', waitsFor: 'answer' }),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container }) => {
+    const derivedByHost = rowByTicket(container, 'custom-run-row')
+    assert.ok(derivedByHost, 'the row without a derived prefix still renders')
+    assert.equal(derivedByHost!.getAttribute('data-need-you-row-kind'), 'derived')
+    assert.equal(derivedByHost!.getAttribute('data-need-you-derived'), 'true')
+    assert.equal(
+      derivedByHost!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
+      'HOST DERIVED HINT',
+      'the Host hint wins over the local derived copy',
+    )
+    assert.doesNotMatch(
+      derivedByHost!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /From the run record/,
+    )
+
+    const hintOnly = rowByTicket(container, 'run-dispatch-failed:alpha')
+    assert.ok(hintOnly)
+    assert.equal(hintOnly!.getAttribute('data-need-you-row-kind'), 'derived', 'the id prefix still classifies the row')
+    assert.equal(
+      hintOnly!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
+      'HOST PREFIXED HINT',
+    )
+
+    const kindOnly = rowByTicket(container, 'run-needs-decision:alpha')
+    assert.ok(kindOnly)
+    assert.equal(kindOnly!.getAttribute('data-need-you-row-kind'), 'ticket', 'the Host rowKind wins over the prefix')
+    assert.equal(kindOnly!.getAttribute('data-need-you-derived'), null)
+    assert.match(
+      kindOnly!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Resolve it, or change the ticket and rerun/,
+      'a ticket without a Host hint keeps the local blocked copy',
+    )
+
+    const localOnly = rowByTicket(container, 'alpha/02')
+    assert.ok(localOnly)
+    assert.equal(localOnly!.getAttribute('data-need-you-row-kind'), 'ticket')
+    assert.match(
+      localOnly!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Answer in this conversation/,
+      'an old Host row keeps the local needs-decision copy',
+    )
+  })
+})
+
+test('the controller renders a Host ticket hint that its own local copy would hide', async () => {
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    tasks: [
+      ticket('alpha', '01', { workspace: WORKSPACE_ONE.root, hint: 'HOST CONTROLLER HINT' }),
+    ],
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'alpha/01')
+    assert.ok(row)
+    assert.equal(
+      row!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
+      'HOST CONTROLLER HINT',
+      'a Host hint is rendered even in the controller view',
+    )
   })
 })

@@ -916,6 +916,12 @@ test('need_you returns every person-stage ticket across the Workspace and change
   assert.equal(byId.get('demo/02').waitsFor, 'blocked')
   assert.equal(byId.get('demo/03').waitsFor, 'answer')
   assert.equal(byId.get('demo/04').waitsFor, 'blocked')
+  for (const task of result.result.value.tasks) {
+    assert.equal(task.rowKind, 'ticket', `${task.id}: superagent_task need_you marks a real ticket row`)
+    assert.equal(typeof task.hint, 'string', `${task.id}: superagent_task need_you sends a hint`)
+    assert.notEqual(task.hint.trim(), '')
+  }
+  assert.match(byId.get('demo/02').hint, /resolve|处置/iu)
   assert.equal(byId.has('demo/01'), false, 'review waits for Host auto-integration, not a person')
   assert.equal(byId.has('other/01'), false)
   assert.doesNotMatch(result.text, /demo\/01/)
