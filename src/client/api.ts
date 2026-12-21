@@ -22,6 +22,8 @@ import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
 import type { WorkspaceOperationErrorCode } from '../workspace-error-contract.js'
 import { isAddedRepository } from '../repository-add-contract.js'
 import type { AddedRepository, RepositoryAddRequest } from '../repository-add-contract.js'
+import { isRepositoryKind } from '../repository-state-contract.js'
+import type { RepositoryKind } from '../repository-state-contract.js'
 import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
 import type {
   WorkspacePanelAuthoritySummary,
@@ -201,6 +203,127 @@ export interface WorkspaceOverviewResult {
 
 export interface WorkspaceResult {
   workspace: WorkspaceSummary
+  /**
+   * How the Host resolved this Workspace's Domain Lead. Absent in an older
+   * Host response; the panel then only refreshes the lists.
+   */
+  binding?: DomainLeadBindingView
+}
+
+/** The two answers a caller may give when a Workspace already has a live Domain Lead. */
+export type DomainLeadChoice = 'reuse' | 'new'
+
+/** How the Host resolved one Workspace's Domain Lead after a lifecycle action. */
+export type DomainLeadBindingStatus = 'created' | 'reused' | 'choice-required' | 'rebound'
+
+/**
+ * The Host's Domain Lead resolution after create / import / migrate.
+ *
+ * `choice-required` means nothing changed: the panel asks the human to choose
+ * `reuse` or `new` and sends that answer back. The Client never writes a
+ * binding itself; the Host owns every binding change.
+ */
+export interface DomainLeadBindingView {
+  status: DomainLeadBindingStatus
+  /** The Domain Lead bound after this resolution (the live one for `choice-required`). */
+  planningSessionId?: string
+  /** The live Domain Lead a `new` answer unbound; its history stays readable. */
+  previousPlanningSessionId?: string
+  /** The answers accepted when `status` is `choice-required`. */
+  choices?: DomainLeadChoice[]
+  /** Whether the newly created Domain Lead received the queued handover prompt. */
+  handoverPrompted?: boolean
+}
+
+/** Shape of one Workspace entry path, decided by the Host from disk facts only. */
+export type WorkspaceEntryShape = 'empty' | 'v2' | 'v1' | 'other'
+
+/** Action the Host's entry detection suggests for one path. */
+export type WorkspaceEntrySuggestedAction = 'create' | 'reuse' | 'migrate' | 'reject'
+
+/** One old-workbench (v1) trait the Host matched. */
+export type WorkspaceEntryV1Trait =
+  | 'legacy-repository-table'
+  | 'workspace-metadata-json'
+  | 'legacy-reference-table'
+  | 'refs-directory'
+
+/** One read-only entry detection result the panel renders. */
+export interface WorkspaceEntryDetection {
+  /** Resolved path; canonical when something exists there. */
+  path: string
+  /** Whether anything exists at the path. */
+  exists: boolean
+  shape: WorkspaceEntryShape
+  suggestedAction: WorkspaceEntrySuggestedAction
+  /** Every old-workbench (v1) trait that matched; empty for the other shapes. */
+  traits: WorkspaceEntryV1Trait[]
+  /** One readable sentence explaining the shape and the suggested action. */
+  reason: string
+}
+
+/** Result of the read-only `detect` action. */
+export interface WorkspaceDetectResult {
+  entry: WorkspaceEntryDetection
+  message: string
+}
+
+/** One recognized repository row of a migration preview. */
+export interface WorkspaceMigrationRow {
+  /** Flat slot the new Workspace would use. */
+  slot: string
+  type: RepositoryKind
+  /** Clone source (URL or local path); empty when the old directory has no clue. */
+  source: string
+  /** Branch the repository stood on in the old directory; empty when unknown. */
+  branch: string
+  /** Path of the repository inside the old directory. */
+  directory: string
+  /** The contract tag is unknown in a preview, so it is always `-`. */
+  contractTag: string
+  /** Priority of the recognition source that decided this row's type. */
+  priority: 1 | 2 | 3 | 4 | 5
+  /** Identifier of the recognition source that decided this row's type. */
+  recognizedBy: string
+  /** Recorded fixed ref of a reference repository, when the metadata states one. */
+  ref?: string
+}
+
+/** The new Workspace a migration would create; the preview only echoes it. */
+export interface WorkspaceMigrationPlan {
+  /** Path the human gave for the new Workspace; absent when none was given. */
+  path?: string
+  title: string
+}
+
+/**
+ * Read-only migration preview the panel renders: the new Workspace plan, one
+ * row per recognized repository (type / source / branch / slot) and the
+ * Host's warnings. Applying a confirmed preview stays a Host operation.
+ */
+export interface WorkspaceMigrationPreviewView {
+  /** Canonical path of the old Workbench directory that was read. */
+  sourceRoot: string
+  /** Title of the old directory (its WORKSPACE.md heading, else its name). */
+  sourceTitle: string
+  /** New Workspace the human asked for; it is echoed only, never created. */
+  workspace: WorkspaceMigrationPlan
+  /** Whether the given new Workspace path already exists on disk. */
+  targetExists: boolean
+  /** Recognized repository rows, in priority then slot order. */
+  rows: WorkspaceMigrationRow[]
+  /** Read-compatibility notes the human should check before applying. */
+  warnings: string[]
+  /** Content-bound token the confirmed apply must echo. */
+  approvalToken?: string
+  /** Always false for a preview; a confirmed apply reports true. */
+  wrote: boolean
+}
+
+/** Result of the read-only `migrate` preview action. */
+export interface WorkspaceMigrationPreviewResult {
+  preview: WorkspaceMigrationPreviewView
+  message: string
 }
 
 /** What one person-stage ticket still waits for. */
@@ -354,6 +477,8 @@ export interface WorkspaceRequest {
     | 'init-claim'
     | 'init-select'
     | 'need-you'
+    | 'detect'
+    | 'migrate'
     | 'controller-session'
     | 'add-repositories'
     | 'remove-repository'
@@ -369,6 +494,10 @@ export interface WorkspaceRequest {
   repositories?: RepositoryAddRequest[]
   /** Repository slot for remove-repository. */
   repo?: string
+  /** New Workspace path for the read-only `migrate` preview. */
+  target?: string
+  /** Answer to a `choice-required` Domain Lead resolution for create / import. */
+  binding?: DomainLeadChoice
   /** Feature directory name for run-requirement, archive-feature and unarchive-feature. */
   feature?: string
 }
@@ -393,6 +522,8 @@ export type WorkspaceClientErrorCode =
   | 'authorityUnavailable'
   | 'unexpectedAddRepositories'
   | 'unexpectedRequirementRun'
+  | 'unexpectedDetect'
+  | 'unexpectedMigrate'
 
 export class WorkspaceClientError extends Error {
   constructor(
@@ -542,6 +673,122 @@ export function readWorkspaceList(value: unknown): WorkspaceSummary[] {
     if (Array.isArray(workspaces)) return workspaces as WorkspaceSummary[]
   }
   throw new WorkspaceClientError('Unexpected response from the Workspace list operation.', 'unexpectedList')
+}
+
+const WORKSPACE_ENTRY_SHAPES: readonly string[] = ['empty', 'v2', 'v1', 'other']
+const WORKSPACE_ENTRY_SUGGESTED_ACTIONS: readonly string[] = ['create', 'reuse', 'migrate', 'reject']
+const WORKSPACE_ENTRY_V1_TRAITS: readonly string[] = [
+  'legacy-repository-table',
+  'workspace-metadata-json',
+  'legacy-reference-table',
+  'refs-directory',
+]
+
+function isWorkspaceEntryDetection(value: unknown): value is WorkspaceEntryDetection {
+  return isJsonRecord(value)
+    && typeof value.path === 'string' && value.path !== ''
+    && typeof value.exists === 'boolean'
+    && WORKSPACE_ENTRY_SHAPES.includes(value.shape as string)
+    && WORKSPACE_ENTRY_SUGGESTED_ACTIONS.includes(value.suggestedAction as string)
+    && Array.isArray(value.traits)
+    && value.traits.every(trait => WORKSPACE_ENTRY_V1_TRAITS.includes(trait as string))
+    && typeof value.reason === 'string'
+}
+
+/**
+ * Read the entry detection shape from one `detect` command result.
+ * @param value - parsed command result.
+ * @returns the detected shape, suggested action, traits, and readable reason.
+ */
+export function readWorkspaceDetectResult(value: unknown): WorkspaceDetectResult {
+  if (isJsonRecord(value)
+    && isWorkspaceEntryDetection(value.entry)
+    && typeof value.message === 'string') {
+    return { entry: value.entry, message: value.message }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the Workspace entry detection operation.',
+    'unexpectedDetect',
+  )
+}
+
+function isWorkspaceMigrationRow(value: unknown): value is WorkspaceMigrationRow {
+  return isJsonRecord(value)
+    && typeof value.slot === 'string' && value.slot !== ''
+    && isRepositoryKind(value.type)
+    && typeof value.source === 'string'
+    && typeof value.branch === 'string'
+    && typeof value.directory === 'string'
+    && typeof value.contractTag === 'string'
+    && typeof value.priority === 'number' && Number.isInteger(value.priority)
+    && value.priority >= 1 && value.priority <= 5
+    && typeof value.recognizedBy === 'string' && value.recognizedBy !== ''
+    && (value.ref === undefined || typeof value.ref === 'string')
+}
+
+function isWorkspaceMigrationPlan(value: unknown): value is WorkspaceMigrationPlan {
+  return isJsonRecord(value)
+    && (value.path === undefined || typeof value.path === 'string')
+    && typeof value.title === 'string'
+}
+
+function isWorkspaceMigrationPreviewView(value: unknown): value is WorkspaceMigrationPreviewView {
+  return isJsonRecord(value)
+    && typeof value.sourceRoot === 'string' && value.sourceRoot !== ''
+    && typeof value.sourceTitle === 'string'
+    && isWorkspaceMigrationPlan(value.workspace)
+    && typeof value.targetExists === 'boolean'
+    && Array.isArray(value.rows) && value.rows.every(isWorkspaceMigrationRow)
+    && Array.isArray(value.warnings) && value.warnings.every(warning => typeof warning === 'string')
+    && (value.approvalToken === undefined || typeof value.approvalToken === 'string')
+    && typeof value.wrote === 'boolean'
+}
+
+/**
+ * Read the read-only migration preview shape from one `migrate` result.
+ *
+ * The panel renders the plan and one row per recognized repository; applying
+ * the preview is a separate Host operation and never happens here.
+ * @param value - parsed command result.
+ * @returns the preview and its readable summary.
+ */
+export function readWorkspaceMigrationPreview(value: unknown): WorkspaceMigrationPreviewResult {
+  if (isJsonRecord(value)
+    && isWorkspaceMigrationPreviewView(value.preview)
+    && typeof value.message === 'string') {
+    return { preview: value.preview, message: value.message }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the migration preview operation.',
+    'unexpectedMigrate',
+  )
+}
+
+/**
+ * Read the optional Domain Lead resolution from a create / import result.
+ *
+ * An older Host omits `binding`; the panel then only refreshes. A malformed
+ * value is treated the same way instead of failing a successful write.
+ * @param value - parsed command result.
+ * @returns the resolution when the Host reported one.
+ */
+export function readDomainLeadBinding(value: unknown): DomainLeadBindingView | undefined {
+  if (!isJsonRecord(value)) return undefined
+  const binding = value.binding
+  if (!isJsonRecord(binding)) return undefined
+  const status = binding.status
+  if (status !== 'created' && status !== 'reused' && status !== 'choice-required' && status !== 'rebound') {
+    return undefined
+  }
+  if (binding.planningSessionId !== undefined
+    && (typeof binding.planningSessionId !== 'string' || binding.planningSessionId === '')) return undefined
+  if (binding.previousPlanningSessionId !== undefined
+    && typeof binding.previousPlanningSessionId !== 'string') return undefined
+  if (binding.choices !== undefined
+    && (!Array.isArray(binding.choices)
+      || !binding.choices.every(choice => choice === 'reuse' || choice === 'new'))) return undefined
+  if (binding.handoverPrompted !== undefined && typeof binding.handoverPrompted !== 'boolean') return undefined
+  return binding as unknown as DomainLeadBindingView
 }
 
 function isWorkspacePanelTicketRow(value: unknown): value is WorkspacePanelTicketRow {

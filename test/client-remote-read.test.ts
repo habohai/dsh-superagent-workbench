@@ -237,6 +237,19 @@ function createHarness(
         message: 'selected',
       })
     }
+    if (request.action === 'detect') {
+      return commandSuccess({
+        entry: {
+          path: request.path,
+          exists: false,
+          shape: 'empty',
+          suggestedAction: 'create',
+          traits: [],
+          reason: 'The path does not exist; a new Workspace can be created there.',
+        },
+        message: 'empty',
+      })
+    }
     if (request.action === 'create') {
       const workspace: WorkspaceRecord = {
         root: request.path,
@@ -830,8 +843,15 @@ test('write actions stay on the session command while the read route is availabl
       container.querySelector<HTMLInputElement>('input[aria-label="Workspace title"]') as HTMLInputElement,
       'Created Through Command',
     )
-    await click(buttonByText(container, 'Create'))
-    assert.deepEqual(harness.parsedRequests().map(request => request.action), ['create'])
+    await click(buttonByText(container, 'Detect'))
+    const createButton = container.querySelector<HTMLButtonElement>('[data-workspace-submit="create"]')
+    assert.ok(createButton, 'the empty detection offers the create submit')
+    await click(createButton!)
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action),
+      ['detect', 'create'],
+      'detection and the write both stay on the session command',
+    )
     assert.equal(calls.length, 3, 'the post-write overview refresh and need-you read use the read route')
     assert.match(container.textContent ?? '', /Created Through Command/)
     assert.equal(
