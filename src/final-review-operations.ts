@@ -816,7 +816,8 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   } else if (!readiness.allReady) {
     if (draftTasks.length > 0) {
       nextActions.push(
-        `Finalise the draft Tasks (${draftTasks.map(task => task.id).join(', ')}) first: the Domain Lead calls `
+        `Finalise the draft Tasks (${draftTasks.map(task => task.id).join(', ')}) only after the human explicitly says they are OK to run: `
+          + 'the Domain Lead asks the human whether those tickets are OK to finalise, and only after an explicit yes calls '
           + 'superagent_task action set_execution with state pending for each one; a draft Task is not ready, '
           + 'so /workspace-dispatch cannot pick it up until it is finalised.',
       )
@@ -834,7 +835,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
     nextActions.push('Complete the new Tasks and record the next overall review cycle.')
   } else if (review.verdict === 'findings') {
     nextActions.push(review.findingTaskIds.length > 0
-      ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts: finalise each one with superagent_task action set_execution and state pending, then complete them and record the next overall review cycle before the final PR/merge.`
+      ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts and stay draft until the human explicitly approves them: ask the human whether they are OK to finalise, and only after an explicit yes finalise each one with superagent_task action set_execution and state pending, then complete them and record the next overall review cycle before the final PR/merge.`
       : 'Decide how to resolve the review findings (create Tasks or accept/decline them) before the final PR/merge.')
   } else {
     nextActions.push('The overall review is recorded as pass; decide the final PR and merge yourself.')
