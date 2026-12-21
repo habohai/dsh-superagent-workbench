@@ -8,8 +8,12 @@ import { test } from 'node:test'
 import {
   MIGRATION_PRIORITY_LEVELS,
   RepositoryMigrationError,
+  canonicalMigrationTargetPath,
   flattenMigrationSlot,
   inspectWorkbenchMigration,
+  isWithinMigrationRoot,
+  migrationApprovalToken,
+  migrationRepositoryRequests,
   migrationSourceFromGitDir,
   renderMigrationPreview,
 } from '../src/repository-migration.js'
@@ -423,4 +427,55 @@ test('slot flattening, gitdir reversal, and the priority table follow the migrat
   assert.deepEqual(MIGRATION_PRIORITY_LEVELS.map(level => level.id), [
     'workbench-repo-table-v2', 'dsh-workspace-json', 'legacy-reference-table', 'refs-layout', 'root-git-repositories',
   ])
+})
+
+test('the preview issues a content-bound approval token and rows map to add-repositories requests', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'migration-approval-'))
+  try {
+    const oldRoot = join(base, 'old-workbench')
+    await mkdir(oldRoot, { recursive: true })
+    const sources = join(base, 'sources')
+    await mkdir(sources, { recursive: true })
+    const service = await createGitRepo(join(sources, 'svc'))
+    addWorktree(service, join(oldRoot, 'svc'), 'feat/approval')
+    const target = join(base, 'next-workspace')
+
+    const withoutTarget = await inspectWorkbenchMigration({ root: oldRoot })
+    assert.equal(withoutTarget.approvalToken, undefined, 'no target means no approval token')
+
+    const first = await inspectWorkbenchMigration({ root: oldRoot, target })
+    const again = await inspectWorkbenchMigration({ root: oldRoot, target })
+    assert.match(first.approvalToken ?? '', /^migration-apply:v1:[0-9a-f]{64}$/u)
+    assert.equal(again.approvalToken, first.approvalToken, 'the same preview issues the same token')
+    assert.match(renderMigrationPreview(first), /Approval token: migration-apply:v1:/u)
+    assert.match(renderMigrationPreview(withoutTarget), /No new Workspace path is set yet/u)
+
+    const otherTarget = await inspectWorkbenchMigration({ root: oldRoot, target: join(base, 'other') })
+    assert.notEqual(otherTarget.approvalToken, first.approvalToken, 'the token covers the target')
+    const titled = await inspectWorkbenchMigration({ root: oldRoot, target, title: 'Renamed' })
+    assert.notEqual(titled.approvalToken, first.approvalToken, 'the token covers the title')
+    const server = first.approvalToken ?? ''
+    const changedBranch = migrationApprovalToken({
+      sourceRoot: first.sourceRoot,
+      workspace: first.workspace,
+      rows: first.rows.map(row => ({ ...row, branch: 'other-branch' })),
+    })
+    assert.notEqual(changedBranch, server, 'the token covers the recognized rows')
+
+    assert.deepEqual(migrationRepositoryRequests(first.rows), first.rows.map(row => ({
+      type: row.type,
+      source: row.source,
+      slot: row.slot,
+      branch: row.branch,
+    })))
+    const unknownBranch = migrationRepositoryRequests([{ ...first.rows[0]!, branch: '' }])
+    assert.equal('branch' in unknownBranch[0]!, false, 'an unknown branch is omitted so the clone uses the default')
+
+    const canonicalOld = await realpath(oldRoot)
+    assert.equal(isWithinMigrationRoot(canonicalOld, join(canonicalOld, 'inside')), true)
+    assert.equal(isWithinMigrationRoot(canonicalOld, await canonicalMigrationTargetPath(target)), false)
+    assert.equal(await canonicalMigrationTargetPath(target), join(await realpath(base), 'next-workspace'))
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
 })

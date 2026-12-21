@@ -33,13 +33,22 @@
 
 ### 从旧 workbench 目录迁移识别（只读预览）
 
-- 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（可选，仅回显、不会创建），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」。
-- 只读保证：识别阶段只 `stat` 目录、读文本文件（`WORKSPACE.md`、`.dsh-workspace.json`，以及 `.git` 的 gitfile 与 `HEAD`），不建目录、不 clone、不写仓库表、不跑 git 命令，也不原地升级旧目录；解析前后旧目录字节不变。预览不应用迁移：人确认仓库行与新 Workspace 路径后，才由后续动作建新 Workspace 并复用「接入仓库（批量）」落地（本节只覆盖预览形态）。
+- 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（可选，预览仅回显、不会创建），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」，给了 `target` 时另带 `approvalToken`。
+- 只读保证：识别阶段只 `stat` 目录、读文本文件（`WORKSPACE.md`、`.dsh-workspace.json`，以及 `.git` 的 gitfile 与 `HEAD`），不建目录、不 clone、不写仓库表、不跑 git 命令，也不原地升级旧目录；解析前后旧目录字节不变。预览本身不落地：人确认仓库行与新 Workspace 路径后，才用带 `confirmed: true` 与 `approvalToken` 的 `migrate` 落地（见下节「迁移落地」）。
 - 识别优先级（冲突时前者胜）：① `WORKSPACE.md` 带 `<!-- workbench-repo-table: v2 -->` 标记的 `类型` 列；② `.dsh-workspace.json`（`refs[]` 每项 = `reference`，含 `slot` / `source` / `branch` / `ref`；`repos{<slot>}.kind` = 该 slot 的类型，`integrationBranch` 作分支线索）；③ 旧 `WORKSPACE.md` 的「参考仓库（只读）」表（表内 slot = `reference`）；④ `refs/` 下的 git 仓库 = `reference`；⑤ 其余工作区根目录下的 git worktree / clone = `dev`。完全没有元数据时按第 ⑤ 条兜底，把根目录 git 仓库逐行列出。
 - 来源反解（每个 slot）：`refs[].source` / `repos{}.source` → 该 slot 的 `.git` 是 gitfile 时从 `gitdir:` 反解真实仓库（`<repo>/.git/worktrees/<name>` 与 `<repo>/.git` 都还原为 `<repo>`）→ 旧表 `真实仓库` 列。分支取旧目录该仓库**当时所在的分支**（读 `.git/HEAD`）；detached HEAD 时回退到 `refs[].branch` / 旧表 `分支` / `integrationBranch`。
 - 目录与 slot：新 Workspace 统一平铺在根目录并去掉 `.git` 后缀（`refs/taichu-model-service.git` → `taichu-model-service`）；三类仓库靠新表 `类型` 列区分。契约仓的 `契约 tag` 在预览里为 `-`（未知），迁移后由人用 `superagent_contract_tag` 的 `set` 补。
 - 每个仓库行带 `slot` / `type` / `source` / `branch` / `directory` / `contractTag` / `priority` / `recognizedBy`（决定该行类型的识别来源），参考仓另带 `ref`。`recognitions` 逐级给出五个来源是否存在（`present`）与本级候选数；警告覆盖：目标路径已存在或在旧目录内、元数据不是合法 JSON、表里有行但磁盘上没有对应 git 目录、类型值非法等。
 - 现实样例 `feat-llm-evaluation-v2`：`taichu-infra-api` → `contract`（② `repos{}.kind`）、`taichu-model-service` → `reference`（② `refs[]`，slot 去 `.git`）、`taichu-studio` / `taichu-web` / `taichuyun-web` → `dev`（⑤ 根目录 git worktree）；每行带 source 与旧目录当时的分支。
+
+### 迁移落地（确认后建新 Workspace）
+
+- 入口是同一个 `migrate` action 的落地形态：人看过预览并确认仓库行与新 Workspace 路径后，调用 `superagent_workspace` 的 `migrate` 并带 `confirmed: true` 与预览返回的 `approvalToken`；`target` 此时必填，`title` 仍默认沿用旧目录名。面板命令 `superagent-workspace` 的 `migrate` 只有预览形态（只读），落地必须由领域主责在会话里确认后经 Agent 工具调用。
+- `approvalToken` 是内容绑定的确认凭据：覆盖旧目录规范路径、`target`、`title` 与每一行的 `slot` / `类型` / `source` / `分支` / `目录`。`confirmed` 缺省、token 缺失、或预览已变化（旧目录或目标或行不同）时以 `invalid-request` 拒绝，错误里提示重新预览，且不写任何字节。Host 在落地时重新识别旧目录，落地的永远是当下这一份行，不会采用调用方回传的旧行。
+- 新 Workspace 沿用 `create` 的既有语义：`target` 必须不存在或为空目录（非空以 `workspace-exists` 拒绝，路径是文件以 `invalid-path` 拒绝）、标题须在已知 Workspace 中唯一（`workspace-title-duplicate`）、且必须位于旧目录之外（落在旧目录内以 `invalid-request` 拒绝，旧目录因此保持只读）。命中任一校验时还没有任何写入。
+- 校验通过后先建目录并写最小布局（`AGENTS.md`、`GLOSSARY.md`、`docs/`，以及带 v2 标记的空仓库表），再复用「接入仓库（批量）」的同一实现按识别结果逐行 `git clone` 到新 Workspace 根目录的 `<slot>`：类型沿用识别的 `dev` / `contract` / `reference`，分支沿用旧目录各仓库当时所在的分支，`契约 tag` 记为 `-`。因此同样继承批量接入的全部校验（slot 安全、表冲突、分支存在性）与「任一行失败整体回滚」。
+- 失败回滚：已克隆出的目录全部删除、仓库表不写；随后连新建的 Workspace 一起移除（若 `target` 原本是空目录，则清回空目录），插件记录、DSH 项目登记与会话绑定都不落地，会话工作目录还原。错误可读并指明哪一行（`Migration row <n> ("<slot>") failed: …`，如 `repository-add-failed` 的 `could not be fetched`），并说明旧 workbench 目录未被修改。
+- 成功：新 Workspace 已登记并绑定当前领域主责会话（`origin` 为 `created`、`initEligible` 为 false），仓库表是 v2 且每行 `类型` / `分支` 正确、`契约 tag` 为 `-`；契约仓的 tag 之后由人用 `superagent_contract_tag` 的 `set` 补，缺 tag 仍由 run 启动预检拦截；参考仓只读，不进入 `create_worktree` 的可写分配。旧目录（`WORKSPACE.md`、`.dsh-workspace.json`、各 worktree 状态）在预览与落地前后字节不变。
 
 ### 移除仓库
 

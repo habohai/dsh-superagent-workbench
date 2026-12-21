@@ -1,12 +1,18 @@
 /**
  * Read-only recognition of an old Workbench directory for the
- * `superagent_workspace migrate` preview.
+ * `superagent_workspace migrate` preview, plus the pure helpers its confirmed
+ * apply (`migrate` with `confirmed: true`) needs.
  *
  * The preview never writes. It only stats directories and reads text files
  * (`WORKSPACE.md`, `.dsh-workspace.json`, and Git metadata such as `HEAD`), so
  * neither a directory nor a table row is created and the old directory's bytes
  * stay unchanged. No Git process runs either, which keeps even the index and
  * stat cache untouched.
+ *
+ * Applying a preview is a separate Host operation: it creates the new
+ * Workspace and lands these rows through `add-repositories`. The token helper
+ * here binds a human confirmation to the exact old directory, target, title,
+ * and rows that were previewed.
  *
  * The recognized rows follow the five-level priority of the specification
  * (an earlier level wins on a conflict; later levels only fill facts an earlier
@@ -30,9 +36,11 @@
  * repository is on a detached HEAD.
  */
 
+import { createHash } from 'node:crypto'
 import { readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isSafeRepositorySlot } from './repository-add.js'
+import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { parseRepositoryTable } from './repository-table.js'
 import { isRepositoryKind } from './repository-state-contract.js'
 import type { RepositoryKind } from './repository-state-contract.js'
@@ -165,8 +173,17 @@ export interface WorkspaceMigrationPreview {
   recognitions: MigrationRecognition[]
   /** Read-compatibility notes the human should check before applying. */
   warnings: string[]
-  /** Always false: the preview writes nothing anywhere. */
-  wrote: false
+  /**
+   * Content-bound token the confirmed apply must echo. It covers the old
+   * directory, the target, the title, and every recognized row, so a changed
+   * old directory or target invalidates it. Absent when no target was given.
+   */
+  approvalToken?: string
+  /**
+   * Always false for a preview; true only when a confirmed apply returns the
+   * recognized rows it just landed.
+   */
+  wrote: boolean
 }
 
 /** Input for one read-only migration preview. */
@@ -631,7 +648,13 @@ function titleFromIndex(content: string | undefined, fallback: string): string {
   return fallback
 }
 
-function pathWithin(root: string, candidate: string): boolean {
+/**
+ * Whether one path is the root itself or sits below it.
+ * @param root - canonical directory path.
+ * @param candidate - path to test.
+ * @returns true when `candidate` is inside `root`.
+ */
+export function isWithinMigrationRoot(root: string, candidate: string): boolean {
   const rel = relative(root, candidate)
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
@@ -640,8 +663,10 @@ function pathWithin(root: string, candidate: string): boolean {
  * Resolve a not-yet-existing target path through the real path of its nearest
  * existing parent, so a symlinked temporary root (macOS `/var` → `/private/var`)
  * does not defeat the containment check.
+ * @param target - absolute or relative target path that may not exist yet.
+ * @returns the canonical path a containment check can use.
  */
-async function canonicalTargetPath(target: string): Promise<string> {
+export async function canonicalMigrationTargetPath(target: string): Promise<string> {
   try {
     return await realpath(target)
   } catch {
@@ -844,7 +869,7 @@ export async function inspectWorkbenchMigration(
     } else if (targetKind !== 'missing') {
       warnings.push(`The new Workspace path ${target} exists and is not a directory.`)
     }
-    if (pathWithin(sourceRoot, await canonicalTargetPath(target))) {
+    if (isWithinMigrationRoot(sourceRoot, await canonicalMigrationTargetPath(target))) {
       warnings.push(
         `The new Workspace path ${target} is inside the old Workbench directory; choose a path outside it so the `
           + 'old directory stays untouched.',
@@ -852,21 +877,74 @@ export async function inspectWorkbenchMigration(
     }
   }
 
+  const workspace: MigrationWorkspacePlan = {
+    ...(target === undefined ? {} : { path: target }),
+    title: typeof input.title === 'string' && input.title.trim() !== ''
+      ? input.title.trim().split(/\r?\n/u)[0]?.trim() ?? input.title.trim()
+      : basename(sourceRoot),
+  }
+  const approvalToken = target === undefined
+    ? undefined
+    : migrationApprovalToken({ sourceRoot, workspace, rows })
   return {
     sourceRoot,
     sourceTitle: titleFromIndex(indexContent, basename(sourceRoot)),
-    workspace: {
-      ...(target === undefined ? {} : { path: target }),
-      title: typeof input.title === 'string' && input.title.trim() !== ''
-        ? input.title.trim().split(/\r?\n/u)[0]?.trim() ?? input.title.trim()
-        : basename(sourceRoot),
-    },
+    workspace,
     targetExists,
     rows,
     recognitions,
     warnings,
+    ...(approvalToken === undefined ? {} : { approvalToken }),
     wrote: false,
   }
+}
+
+/** Prefix of every migration approval token. */
+export const MIGRATION_APPROVAL_TOKEN_PREFIX = 'migration-apply:v1:'
+
+/**
+ * Content-bound token returned by the preview and required by the confirmed
+ * apply. A changed source directory, target, title, or row invalidates it, so
+ * the human confirmation always refers to the rows that were actually shown.
+ * @param preview - the parts of a preview the apply depends on.
+ * @returns the approval token.
+ */
+export function migrationApprovalToken(
+  preview: Pick<WorkspaceMigrationPreview, 'sourceRoot' | 'workspace' | 'rows'>,
+): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify({
+      sourceRoot: preview.sourceRoot,
+      target: preview.workspace.path ?? '',
+      title: preview.workspace.title,
+      rows: preview.rows.map(row => [
+        row.slot,
+        row.type,
+        row.source,
+        row.branch,
+        row.directory,
+        row.ref ?? '',
+      ]),
+    }))
+    .digest('hex')
+  return `${MIGRATION_APPROVAL_TOKEN_PREFIX}${digest}`
+}
+
+/**
+ * Turn recognized migration rows into the bulk add-repositories rows the
+ * confirmed apply submits: type, source, branch, and the flat new slot.
+ * @param rows - recognized rows, in recognition order.
+ * @returns one bulk add request per row (a branch is omitted when unknown).
+ */
+export function migrationRepositoryRequests(
+  rows: readonly MigrationRepositoryRow[],
+): RepositoryAddRequest[] {
+  return rows.map(row => ({
+    type: row.type,
+    source: row.source,
+    slot: row.slot,
+    ...(row.branch === '' ? {} : { branch: row.branch }),
+  }))
 }
 
 /**
@@ -906,9 +984,20 @@ export function renderMigrationPreview(preview: WorkspaceMigrationPreview): stri
     .join('; ')
   lines.push(`Recognition levels: ${levels}.`)
   for (const warning of preview.warnings) lines.push(`Warning: ${warning}`)
+  if (preview.approvalToken === undefined) {
+    lines.push(
+      'No new Workspace path is set yet, so no approval token was issued. Give the target path and run migrate '
+        + 'again to get one before applying.',
+    )
+  } else {
+    lines.push(
+      `Approval token: ${preview.approvalToken} (bound to this old directory, target, title, and rows).`,
+    )
+  }
   lines.push(
-    'Ask the human to confirm the rows and the new Workspace path before creating it; this action never applies '
-      + 'the migration by itself.',
+    'This call wrote nothing. After the human confirms the rows and the new Workspace path, call migrate again '
+      + 'with confirmed: true and this approvalToken to create the new Workspace and land every row through '
+      + 'add-repositories.',
   )
   return lines.join('\n')
 }
