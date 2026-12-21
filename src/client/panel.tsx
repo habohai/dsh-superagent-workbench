@@ -26,10 +26,12 @@ import {
   readPortfolioAuthorityGrant,
   readPortfolioAuthorityRevoke,
   readWorkspaceDetectResult,
+  readWorkspaceMigrationApply,
   readWorkspaceMigrationPreview,
   readWorkspacePanelAuthority,
 } from './api.js'
 import type {
+  DomainLeadBindingView,
   DomainLeadChoice,
   NeedYouKind,
   NeedYouResult,
@@ -120,9 +122,23 @@ interface EntryDetectionState {
 
 /** The Host's read-only migration preview for the detected old workbench. */
 interface MigrationPreviewState {
-  /** Target path the preview was requested with; editing the target clears it. */
+  /** Target path the preview was requested with; editing it drops the token. */
   target: string
+  /** Title the preview was requested with; editing it drops the token. */
+  title: string
   preview: WorkspaceMigrationPreviewView
+  message: string
+  /**
+   * The preview's content-bound approval token. It is dropped when the target
+   * or title changes, so a stale token is never sent to the Host.
+   */
+  approvalToken?: string
+}
+
+/** The Host's confirmed migration: the new Workspace plus its resolved Domain Lead. */
+interface MigrationAppliedState {
+  workspace: WorkspaceSummary
+  binding?: DomainLeadBindingView
   message: string
 }
 
@@ -414,8 +430,8 @@ function errorOf(error: unknown): PanelError {
 /**
  * Render the Host's read-only migration preview: the new Workspace plan, one
  * row per recognized repository (type / source / branch / slot), and the
- * warnings. It carries no apply control: applying a confirmed preview is a
- * Host operation, and the panel never changes a binding itself.
+ * warnings. The apply control lives beside it; applying the preview is still
+ * a Host operation, and the panel never changes a binding itself.
  * @param props - the detected preview and the active translator.
  * @returns the preview block.
  */
@@ -491,6 +507,31 @@ function MigrationPreviewSection({ preview, t }: {
         )}
     </div>
   )
+}
+
+/**
+ * Render the Domain Lead the Host resolved after a confirmed migration.
+ * The panel only displays that resolution; it never writes a binding.
+ * @param binding - the Host's binding result.
+ * @param t - active translator.
+ * @returns one readable line naming the bound Session and any earlier one.
+ */
+function migrationLeadText(binding: DomainLeadBindingView, t: Translator): string {
+  if (binding.status === 'choice-required') {
+    return t('workspace.migrateLeadChoice', {
+      sessionId: binding.planningSessionId ?? '',
+    })
+  }
+  if (binding.status === 'reused') {
+    return t('workspace.migrateLeadReused', { sessionId: binding.planningSessionId ?? '' })
+  }
+  if (binding.status === 'rebound') {
+    return t('workspace.migrateLeadRebound', {
+      sessionId: binding.planningSessionId ?? '',
+      previous: binding.previousPlanningSessionId ?? '',
+    })
+  }
+  return t('workspace.migrateLeadCreated', { sessionId: binding.planningSessionId ?? '' })
 }
 
 /**
@@ -636,6 +677,10 @@ export function WorkspacePanel({
   const [entry, setEntry] = useState<EntryDetectionState | undefined>()
   const [migrateTarget, setMigrateTarget] = useState('')
   const [migration, setMigration] = useState<MigrationPreviewState | undefined>()
+  // The last confirmed apply's result and the readable reason of a failed
+  // one. A failure keeps `migration` as the still-unapplied preview.
+  const [migrationApplied, setMigrationApplied] = useState<MigrationAppliedState | undefined>()
+  const [migrationError, setMigrationError] = useState<string | undefined>()
   // Set only when the Host answered `choice-required`: the human's reuse / new
   // answer goes back to the Host, which owns the binding change.
   const [bindingChoice, setBindingChoice] = useState<{ planningSessionId?: string } | undefined>()
@@ -944,6 +989,8 @@ export function WorkspacePanel({
     setEntry(undefined)
     setMigrateTarget('')
     setMigration(undefined)
+    setMigrationApplied(undefined)
+    setMigrationError(undefined)
     setBindingChoice(undefined)
   }, [])
 
@@ -962,6 +1009,22 @@ export function WorkspacePanel({
       setBusy(undefined)
     }
   }
+
+  // The preview is bound to the target and title it was read with. Editing
+  // either drops the stored token, so the panel can never send a stale token
+  // (the Host would refuse it) and the apply button waits for a fresh preview.
+  const migrationTargetValue = migrateTarget.trim()
+  const migrationTitleValue = title.trim()
+  const migrationMatchesInputs = migration !== undefined
+    && migration.target === migrationTargetValue
+    && migration.title === migrationTitleValue
+  const migrationToken = migration !== undefined && migrationMatchesInputs
+    ? migration.approvalToken
+    : undefined
+  const canApplyMigration = migration !== undefined
+    && migrationToken !== undefined
+    && !migration.preview.targetExists
+    && busy === undefined
 
   /**
    * Ask the Host to detect the typed path's shape (empty / v2 / v1 / other).
@@ -1038,8 +1101,8 @@ export function WorkspacePanel({
 
   /**
    * Preview a migration from the detected v1 old workbench. The preview is
-   * read-only; the Host applies the confirmed rows afterwards, so the panel
-   * offers no apply control and changes no binding.
+   * read-only; the Host applies the confirmed rows afterwards through the
+   * separate apply control, and the panel changes no binding.
    */
   const previewMigration = async (): Promise<void> => {
     if (entry === undefined || entry.detection.shape !== 'v1') return
@@ -1052,6 +1115,8 @@ export function WorkspacePanel({
     setBusy('migrate')
     setError(undefined)
     setMigration(undefined)
+    setMigrationApplied(undefined)
+    setMigrationError(undefined)
     try {
       const read = readWorkspaceMigrationPreview(await run(sessionId, {
         action: 'migrate',
@@ -1059,9 +1124,68 @@ export function WorkspacePanel({
         target,
         ...(displayTitle === '' ? {} : { title: displayTitle }),
       }))
-      setMigration({ target, preview: read.preview, message: read.message })
+      setMigration({
+        target,
+        title: displayTitle,
+        preview: read.preview,
+        message: read.message,
+        ...(read.preview.approvalToken === undefined ? {} : { approvalToken: read.preview.approvalToken }),
+      })
     } catch (caught) {
       setError(errorOf(caught))
+    } finally {
+      setBusy(undefined)
+    }
+  }
+
+  /**
+   * Apply the previewed migration through the same `migrate` action with
+   * `confirmed: true` and the preview's approvalToken. The Host re-recognizes
+   * the rows, creates the new Workspace, lands them all-or-nothing, and
+   * resolves its Domain Lead; the panel never writes a binding itself.
+   */
+  const applyMigration = async (): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'v1') return
+    // One apply at a time: the control is disabled while it runs, and this
+    // guard also stops a queued second click from sending another request.
+    if (busy !== undefined) return
+    if (migration === undefined || migrationToken === undefined) return
+    setBusy('migrate-apply')
+    setError(undefined)
+    setMigrationApplied(undefined)
+    setMigrationError(undefined)
+    try {
+      const read = readWorkspaceMigrationApply(await run(sessionId, {
+        action: 'migrate',
+        path: entry.detection.path,
+        target: migration.target,
+        ...(migration.title === '' ? {} : { title: migration.title }),
+        confirmed: true,
+        approvalToken: migrationToken,
+      }))
+      setMigrationApplied({
+        workspace: read.workspace,
+        ...(read.binding === undefined ? {} : { binding: read.binding }),
+        message: read.message,
+      })
+      // The rows are applied now: drop the preview so it can never be shown
+      // as pending (or be applied a second time) after the success.
+      setMigration(undefined)
+      // The new Workspace belongs in the overview (and its Domain Lead in the
+      // Workspace list) without waiting for another read.
+      await refresh(true)
+    } catch (caught) {
+      // Nothing was applied. Keep the rows as the preview they still are,
+      // drop the token (a retry needs a fresh preview), and show the Host's
+      // readable reason verbatim.
+      setMigration(current => current === undefined
+        ? current
+        : { ...current, approvalToken: undefined })
+      setMigrationError(
+        caught instanceof WorkspaceClientError && caught.code === 'unexpectedMigrateApply'
+          ? t('error.unexpectedMigrateApply')
+          : caught instanceof Error ? caught.message : String(caught),
+      )
     } finally {
       setBusy(undefined)
     }
@@ -2171,7 +2295,17 @@ export function WorkspacePanel({
                     <input
                       aria-label={t('workspace.titleAria')}
                       value={title}
-                      onChange={event => { setTitle(event.target.value); setMigration(undefined) }}
+                      onChange={event => {
+                        setTitle(event.target.value)
+                        // The preview's token is bound to the title it was read
+                        // with, so editing the title drops it (and the Host
+                        // would refuse the stale token anyway).
+                        setMigration(current => current === undefined
+                          ? current
+                          : { ...current, approvalToken: undefined })
+                        setMigrationApplied(undefined)
+                        setMigrationError(undefined)
+                      }}
                       style={inputStyle}
                     />
                     <span data-workspace-title-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
@@ -2284,7 +2418,18 @@ export function WorkspacePanel({
                                 <input
                                   aria-label={t('workspace.migrateTargetLabel')}
                                   value={migrateTarget}
-                                  onChange={event => { setMigrateTarget(event.target.value); setMigration(undefined) }}
+                                  onChange={event => {
+                                    setMigrateTarget(event.target.value)
+                                    // Changing the target invalidates the preview's
+                                    // token; keep the old rows visible only as an
+                                    // obviously stale preview until the human
+                                    // previews again.
+                                    setMigration(current => current === undefined
+                                      ? current
+                                      : { ...current, approvalToken: undefined })
+                                    setMigrationApplied(undefined)
+                                    setMigrationError(undefined)
+                                  }}
                                   style={inputStyle}
                                 />
                                 <span data-workspace-migrate-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
@@ -2301,6 +2446,103 @@ export function WorkspacePanel({
                                 {busy === 'migrate' ? t('workspace.migratePreviewing') : t('workspace.migratePreview')}
                               </button>
                               {migration === undefined ? null : <MigrationPreviewSection preview={migration.preview} t={t} />}
+                              {migration === undefined
+                                ? null
+                                : (
+                                  <div data-workspace-migrate-actions style={{ marginTop: 8 }}>
+                                    {!migrationMatchesInputs
+                                      ? (
+                                        <div
+                                          data-workspace-migrate-stale
+                                          style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}
+                                        >
+                                          {t('workspace.migrateStale')}
+                                        </div>
+                                      )
+                                      : migrationToken === undefined
+                                        ? (
+                                          <div
+                                            data-workspace-migrate-stale
+                                            style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}
+                                          >
+                                            {t('workspace.migrateRepreview')}
+                                          </div>
+                                        )
+                                        : migration.preview.targetExists
+                                          ? (
+                                            <div
+                                              data-workspace-migrate-stale
+                                              style={{ color: danger, fontSize: 12, marginBottom: 6 }}
+                                            >
+                                              {t('workspace.migrateTargetExistsSubmit')}
+                                            </div>
+                                          )
+                                          : null}
+                                    <button
+                                      type="button"
+                                      data-workspace-migrate-apply
+                                      data-workspace-submit="migrate-apply"
+                                      disabled={!canApplyMigration}
+                                      onClick={() => { void applyMigration() }}
+                                      style={secondaryButton}
+                                    >
+                                      {busy === 'migrate-apply'
+                                        ? t('workspace.migrateApplying')
+                                        : t('workspace.migrateApply')}
+                                    </button>
+                                    {busy !== 'migrate-apply'
+                                      ? null
+                                      : (
+                                        <div
+                                          data-workspace-migrate-progress
+                                          style={{ color: labelSecondary, fontSize: 12, marginTop: 6 }}
+                                        >
+                                          {t('workspace.migrateProgress')}
+                                        </div>
+                                      )}
+                                  </div>
+                                )}
+                              {migrationApplied === undefined
+                                ? null
+                                : (
+                                  <div
+                                    data-workspace-migrate-result
+                                    data-workspace-migrate-result-status="applied"
+                                    style={{ marginTop: 10, padding: 8, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+                                  >
+                                    <div data-workspace-migrate-applied style={{ fontSize: 12, fontWeight: 600, overflowWrap: 'anywhere' }}>
+                                      {t('workspace.migrateApplied', {
+                                        title: migrationApplied.workspace.title,
+                                        path: migrationApplied.workspace.root,
+                                      })}
+                                    </div>
+                                    {migrationApplied.binding === undefined
+                                      ? null
+                                      : (
+                                        <div
+                                          data-workspace-migrate-lead
+                                          data-workspace-migrate-lead-status={migrationApplied.binding.status}
+                                          style={{ fontSize: 12, marginTop: 3, overflowWrap: 'anywhere' }}
+                                        >
+                                          {migrationLeadText(migrationApplied.binding, t)}
+                                        </div>
+                                      )}
+                                    <div style={{ color: labelSecondary, fontSize: 12, marginTop: 3, overflowWrap: 'anywhere' }}>
+                                      {migrationApplied.message}
+                                    </div>
+                                  </div>
+                                )}
+                              {migrationError === undefined
+                                ? null
+                                : (
+                                  <div
+                                    data-workspace-migrate-error
+                                    role="alert"
+                                    style={{ color: danger, fontSize: 12, marginTop: 8, overflowWrap: 'anywhere' }}
+                                  >
+                                    {t('workspace.migrateFailed', { message: migrationError })}
+                                  </div>
+                                )}
                             </div>
                           )
                           : null}

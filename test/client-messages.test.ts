@@ -67,6 +67,7 @@ test('the single-entry Workspace area presents all four shapes and the reuse / n
     'workspace.migrateTitle',
     'workspace.migrateWorkspace',
     'workspace.migrateTargetExists',
+    'workspace.migrateTargetExistsSubmit',
     'workspace.migrateNote',
     'workspace.migrateRows',
     'workspace.migrateNoRows',
@@ -75,7 +76,19 @@ test('the single-entry Workspace area presents all four shapes and the reuse / n
     'workspace.migrateBranch',
     'workspace.migrateSlot',
     'workspace.migrateWarnings',
+    'workspace.migrateApply',
+    'workspace.migrateApplying',
+    'workspace.migrateProgress',
+    'workspace.migrateStale',
+    'workspace.migrateRepreview',
+    'workspace.migrateApplied',
+    'workspace.migrateLeadCreated',
+    'workspace.migrateLeadReused',
+    'workspace.migrateLeadRebound',
+    'workspace.migrateLeadChoice',
+    'workspace.migrateFailed',
     'error.migrationTargetRequired',
+    'error.unexpectedMigrateApply',
     'error.unexpectedDetect',
     'error.unexpectedMigrate',
   ]
@@ -98,6 +111,20 @@ test('the single-entry Workspace area presents all four shapes and the reuse / n
   assert.match(zh['workspace.migrateNote'], /Host/)
   assert.match(en['workspace.migrateNote'], /Host/)
   assert.match(en['workspace.migrateNote'], /binding/)
+  assert.match(en['workspace.migrateNote'], /approvalToken/)
+  assert.match(zh['workspace.migrateNote'], /approvalToken/)
+  assert.equal(zh['workspace.migrateApply'], '确认迁移')
+  assert.match(zh['workspace.migrateApplying'], /正在迁移/)
+  assert.match(en['workspace.migrateApplying'], /Applying/)
+  assert.match(en['workspace.migrateStale'], /approvalToken/)
+  assert.match(zh['workspace.migrateStale'], /重新预览/)
+  assert.match(en['workspace.migrateRepreview'], /fresh approvalToken/)
+  assert.match(zh['workspace.migrateRepreview'], /approvalToken/)
+  assert.match(en['workspace.migrateFailed'], /failed/)
+  assert.match(zh['workspace.migrateFailed'], /失败/)
+  assert.match(zh['workspace.migrateLeadCreated'], /领域主责/)
+  assert.match(en['workspace.migrateLeadCreated'], /Domain Lead/)
+  assert.match(zh['workspace.migrateLeadChoice'], /人类决定/)
   assert.equal('workspace.createTitle' in en, false, 'the old create/import heading is gone')
   assert.equal('workspace.createTitle' in zh, false, 'the old create/import heading is gone')
 })
