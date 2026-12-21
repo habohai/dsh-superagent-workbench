@@ -33,6 +33,7 @@ import {
   clearOrchestratorFailures,
   orchestratorScopes,
   recordOrchestratorFailure,
+  restoreOrchestratorScope,
 } from '../orchestrator.js'
 import type { WorkspaceRunStartInput, WorkspaceRunResult, WorkspaceRunTaskResult, WorkspaceRunRuntime, ActiveRunControl, StopState, SettledDispatch } from './contracts.js'
 import { WorkspaceRunError } from './contracts.js'
@@ -72,7 +73,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       input.signal?.throwIfAborted()
       const agent = input.agent
       const sessionId = String(agent.id)
+      // The in-memory scope is process memory: a Host restart, a settle race
+      // or a suspension boundary can drop it while this Session is still the
+      // run's orchestrator. Re-derive it from the durable grant by agent id
+      // before deciding this call is a non-orchestrator start.
       const orchestratorScope = orchestratorScopes.get(sessionId)
+        ?? (agent.session.header.origin === 'subagent' ? await restoreOrchestratorScope(sessionId) : undefined)
       if (orchestratorScope === undefined) {
         // The direct "main" path is the Portfolio Controller's alone now. A
         // Domain Lead cannot authorize a run, even with an old grant.
@@ -674,8 +680,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           // whether to continue or end (need-you-review-removed-20261217).
           if (stopState !== undefined) {
             try {
-              const stillReview = (await tasks.list({ agent, feature })).tasks
-                .filter(task => task.execution === 'review')
+              const listed = (await tasks.list({ agent, feature })).tasks
+              const stillReview = listed.filter(task => task.execution === 'review')
               for (const task of stillReview) {
                 await tasks.setExecution({ agent, feature, task: task.id, state: 'blocked' })
                 warnings.push(
@@ -683,9 +689,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                     + 'it is now blocked and enters need_you for a human decision.',
                 )
               }
+              // A dispatch failure can happen after the Worker reservation
+              // already wrote `running` (for example the activation or the
+              // Report write fails). The worker-dispatch layer corrects that
+              // immediately; this is the last safety net for the same state,
+              // so the ready frontier is never held by a Task with no Worker.
+              if (stopState.reason === 'dispatch-failed') {
+                const stillRunning = listed.filter(task => task.execution === 'running')
+                for (const task of stillRunning) {
+                  await tasks.setExecution({ agent, feature, task: task.id, state: 'blocked' })
+                  warnings.push(
+                    `Task ${task.id} was still running after a dispatch failure (${stopState.reason}); `
+                      + 'it is now blocked with its scene preserved and enters need_you.',
+                  )
+                }
+              }
             } catch (error) {
               warnings.push(
-                `Tasks still in review when the run stopped could not be moved to blocked: ${errorText(error)}`,
+                `Tasks still in review or running when the run stopped could not be moved to blocked: ${errorText(error)}`,
               )
             }
           }
