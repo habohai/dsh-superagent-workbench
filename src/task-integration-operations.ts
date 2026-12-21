@@ -66,12 +66,14 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
 import {
+  recordVerificationFailureLog,
   verificationGateResult,
   verifyRequirementWorktree,
   VERIFICATION_REFERENCE_PREFIX,
 } from './task-verification.js'
 import type {
   VerificationGateResult,
+  VerificationOutput,
   VerificationRepoResult,
 } from './task-verification.js'
 
@@ -525,6 +527,7 @@ export function createTaskIntegrationOperations(
       })))
     } else {
       const results: VerificationRepoResult[] = []
+      const outputs = new Map<string, VerificationOutput>()
       for (const resource of resources) {
         results.push(await verifyRequirementWorktree({
           repo: resource.repo,
@@ -532,8 +535,20 @@ export function createTaskIntegrationOperations(
           config: verifyConfig.repos[resource.repo],
           git,
           ...(signal === undefined ? {} : { signal }),
+          onOutput: output => {
+            outputs.set(resource.repo, output)
+          },
         }))
       }
+      // A failed run keeps its full output under .scratch/<feature>/verifications;
+      // each failed repository result then carries that path into the record.
+      await recordVerificationFailureLog({
+        workspace: root,
+        feature,
+        task: task.id,
+        results,
+        outputs,
+      })
       gate = verificationGateResult(results)
     }
     if (gate.outcome === 'not-configured') {
@@ -1351,6 +1366,7 @@ export function createTaskIntegrationOperations(
         })))
       } else if (verifyConfig.timing === 'each') {
         const results: VerificationRepoResult[] = []
+        const outputs = new Map<string, VerificationOutput>()
         for (const resource of packet.resources.repos) {
           const result = await verifyRequirementWorktree({
             repo: resource.repo,
@@ -1358,11 +1374,22 @@ export function createTaskIntegrationOperations(
             config: verifyConfig.repos[resource.repo],
             git,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
+            onOutput: output => {
+              outputs.set(resource.repo, output)
+            },
           })
           results.push(result)
           const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
           if (repoResult !== undefined) repoResult.verification = result
         }
+        // Persist the full failed output and name its path on the failed repos.
+        await recordVerificationFailureLog({
+          workspace: root,
+          feature,
+          task: task.id,
+          results,
+          outputs,
+        })
         gate = verificationGateResult(results)
         if (gate.outcome === 'not-configured') {
           // Unconfigured means the gate does not run and records nothing,
