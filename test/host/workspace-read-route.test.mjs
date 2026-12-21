@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -737,6 +737,66 @@ test('the authority read scopes status and options by Session role without writi
 
   const after = await Promise.all(roleAgents.map(commandCount))
   assert.deepEqual(after, before, 'role-scoped reads write no command lines into any Session')
+})
+
+test('an ambiguous legacy double binding grants no Domain Lead role and guesses no Workspace', async () => {
+  const base = await freshDir('ambiguous-binding')
+  const initiatorA = await newAgent('route-ambiguous-a', base)
+  const initiatorB = await newAgent('route-ambiguous-b', base)
+  const pathA = join(base, 'ambiguous-a')
+  const pathB = join(base, 'ambiguous-b')
+  const createdA = await callTool(ctx, initiatorA, TOOL, { action: 'create', path: pathA, title: 'Ambiguous A' })
+  assert.equal(createdA.isError, false, createdA.text)
+  const canonicalA = await realpath(pathA)
+  const createdB = await callTool(ctx, initiatorB, TOOL, { action: 'create', path: pathB, title: 'Ambiguous B' })
+  assert.equal(createdB.isError, false, createdB.text)
+  const canonicalB = await realpath(pathB)
+  const leadId = createdA.result.value.workspace.planningSessionId
+  const otherLeadId = createdB.result.value.workspace.planningSessionId
+  assert.ok(leadId)
+  assert.ok(otherLeadId)
+  assert.notEqual(leadId, otherLeadId)
+  const lead = ctx.agents.get(leadId)
+  assert.ok(lead)
+  await waitIdle(lead)
+
+  // With the 1:1 invariant intact, the Domain Lead resolves to its own Workspace.
+  const uniqueOverview = await readRoute({ sessionId: leadId, action: 'overview' })
+  assert.equal(uniqueOverview.status, 200, uniqueOverview.text)
+  assert.equal(uniqueOverview.value.role, 'domain-lead')
+  assert.deepEqual(uniqueOverview.value.workspaces.map(row => row.root), [canonicalA])
+
+  // Simulate an old Workspace file that still names one Session twice. The
+  // readers must refuse to pick the first match instead of showing a guess.
+  const stateFile = join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')
+  const before = await readFile(stateFile, 'utf8')
+  try {
+    const state = JSON.parse(before)
+    state.workspaces[canonicalB].planningSessionId = leadId
+    await writeFile(stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+
+    const ambiguousOverview = await readRoute({ sessionId: leadId, action: 'overview' })
+    assert.equal(ambiguousOverview.status, 200, ambiguousOverview.text)
+    assert.equal(ambiguousOverview.value.role, 'other', 'no role is granted without a unique binding')
+    assert.deepEqual(ambiguousOverview.value.workspaces, [], 'no Workspace is guessed from the first match')
+
+    const ambiguousAuthority = await readRoute({ sessionId: leadId, action: 'authority' })
+    assert.equal(ambiguousAuthority.status, 200, ambiguousAuthority.text)
+    assert.deepEqual(ambiguousAuthority.value, { role: 'other' })
+
+    // The Portfolio Controller's own read resolves the same unique binding,
+    // so its Domain Lead path refuses instead of guessing a root.
+    const ambiguousRun = await callPanel(ctx, lead, { action: 'run-requirement', feature: 'ambiguous' })
+    assert.equal(ambiguousRun.ok, false)
+    assert.match(ambiguousRun.text, /not-main-session|Only the Domain Lead/i)
+  } finally {
+    await writeFile(stateFile, before, 'utf8')
+  }
+
+  const restoredOverview = await readRoute({ sessionId: leadId, action: 'overview' })
+  assert.equal(restoredOverview.status, 200, restoredOverview.text)
+  assert.equal(restoredOverview.value.role, 'domain-lead')
+  assert.deepEqual(restoredOverview.value.workspaces.map(row => row.root), [canonicalA])
 })
 
 test('the overview read scopes the five Session-role workbench views without leaking or writing', async () => {

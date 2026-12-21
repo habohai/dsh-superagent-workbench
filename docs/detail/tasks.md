@@ -78,8 +78,10 @@
 - 没有领域主责（`planningSessionId` 为空，或它指向的会话已不存在、`ctx.agents.get` 取不到）→ 新建一个领域主责会话（`ctx.sessionController.create({ workspaceId })`）、写入绑定、`notifyBound`，并给该会话排队一条接手提示：新建 / 复用 / 迁移来源、仓库表与契约 tag 现状；`initEligible` 的 Workspace 还提示在该会话里用 `superagent_init` 的 `prepare` 选初始化范围（初始化范围的选择不移到发起者会话）。
 - 已有存活领域主责 → 动作返回「复用 / 新立」选择点（`binding.status = "choice-required"`、`planningSessionId` 为现有会话、`choices = ["reuse", "new"]`），此时不改绑定；调用方把用户选择作为 `binding: "reuse"` 或 `binding: "new"` 再调一次。`reuse` 沿用（`status = "reused"`）；`new` 新建并绑定一个会话（`status = "rebound"`、带 `previousPlanningSessionId`），旧会话从记录解绑、降为普通会话，**历史保留可读**，Workspace 数据不删除。
 - `planningSessionId` 指向的会话已不存在时按「没有领域主责」处理：新建会话并覆盖旧值，不把失效 id 当成可复用对象。
-- `create` / `import` / `migrate` 的可选参数 `binding`（`reuse` / `new`）只用于回答上述选择点；`migrate` 只有落地形态解析绑定（预览形态不解析）。`enter` / 面板 Take over 仍是显式绑定动作（调用者把自己绑上）。领域主责不因解绑而丢失历史：解绑只改 Workspace 记录的 `planningSessionId`。
-- 1:1 不变量（一个领域主责会话只绑一个 Workspace）由后续的 `enter` / `takeOver` 校验与读取侧解析保证；解绑后旧会话的面板角色回落到普通会话，不再出现在该 Workspace 的领域主责读取里。
+- `create` / `import` / `migrate` 的可选参数 `binding`（`reuse` / `new`）只用于回答上述选择点；`migrate` 只有落地形态解析绑定（预览形态不解析）。`enter` / 面板 Take over 仍是显式绑定动作（调用者把自己绑上）；解绑只改 Workspace 记录的 `planningSessionId`，旧会话保留历史并降为普通会话。
+- 1:1 不变量（一个领域主责会话只绑一个 Workspace）：`enter` / 面板 Take over 在绑定前检查该会话是否已是另一个 Workspace 的 `planningSessionId`；已绑则整次动作被拒（`user-action-required`，列出已绑 Workspace 并提示先 `release`），不静默换绑、不改 cwd、不建立第二个绑定。换绑路径只有先 `release` 旧 Workspace 再 `enter` 新 Workspace（或 `create` / `import` / `migrate` 的 `new` 选择新建会话并解绑旧的）；任何写路径都不会让一个会话成为两个 Workspace 的 `planningSessionId`（`resolveDomainLead` 写绑定前也会清除同一会话的其它绑定）。
+- 解绑 / 换绑后旧会话降为普通会话，面板角色回落到其它角色（无其它角色即 `other`），不再出现在该 Workspace 的领域主责读取里；历史会话与 Workspace 数据（记录、文档、仓库）不受影响。
+- 读取侧（`workspace-read-route.ts` / `portfolio-controller.ts` / `panel-session-role.ts`）共用 `src/domain-lead-binding.ts` 的 `uniqueBoundWorkspace` 按唯一绑定解析，不再用 `find(...)` 取第一个匹配；若历史数据仍把同一会话绑到多个 Workspace，这些读取按「没有唯一绑定」处理（不给 `domain-lead` 角色、不猜 Workspace），而不是显示第一个。
 
 ### Task 与 Worker
 

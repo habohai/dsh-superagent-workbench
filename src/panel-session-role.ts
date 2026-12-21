@@ -4,7 +4,8 @@
  * Every role is a durable record, never a Client claim:
  *
  *  - controller: the exact Session id in `portfolio-controller.json`;
- *  - domain-lead: a Workspace record's `planningSessionId`;
+ *  - domain-lead: the one Workspace record whose `planningSessionId` is this
+ *    Session (the 1:1 binding; an ambiguous legacy state grants no role);
  *  - orchestrator: a `run-grants.json` grant's `orchestrator`;
  *  - worker: a `runs.json` run task's `lastWorker`;
  *  - other: none of the above.
@@ -18,6 +19,7 @@
  */
 
 import type { WorkspacePanelSessionRole } from './panel-read-contract.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { isPortfolioControllerSession } from './portfolio-controller.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
@@ -132,7 +134,10 @@ export async function resolveWorkspacePanelSessionRoleContext(
   // The durable controller record wins when a Workspace, grant or run record
   // happens to name the same Session: the controller is never Workspace-bound.
   if (await isPortfolioControllerSession(sessionId)) return { role: 'controller' }
-  if (workspaces.some(workspace => workspace.planningSessionId === sessionId)) return { role: 'domain-lead' }
+  // The Domain Lead role needs the one Workspace the 1:1 invariant binds to
+  // this Session. `uniqueBoundWorkspace` never falls back to the first match,
+  // so a legacy double binding cannot make the panel show a guessed Workspace.
+  if (uniqueBoundWorkspace(workspaces, sessionId) !== undefined) return { role: 'domain-lead' }
 
   const [grants, runs] = await Promise.all([readGrants(), readRuns()])
   const orchestratorGrants = grants.filter(grant => grant.orchestrator === sessionId)

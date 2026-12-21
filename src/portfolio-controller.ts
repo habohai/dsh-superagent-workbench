@@ -30,6 +30,7 @@ import type { TaskOperations } from './task-operations.js'
 import { normalizeTaskFeature } from './task-operations.js'
 import { isFeatureArchived } from './feature-archive.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
 import { WORKSPACE_DISPATCH_SKILL_NAME } from './skills.js'
 import { readOrchestratorFailures } from './orchestrator.js'
@@ -1120,7 +1121,10 @@ export function createPortfolioControllerOperations(
   async function boundPlanningWorkspace(agent: Agent): Promise<WorkspaceSummary | undefined> {
     const sessionId = String(agent.session.header.id)
     const listing = await workspace.list()
-    return listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+    // 1:1: a Domain Lead Session serves exactly one Workspace. Resolve the
+    // unique binding, never the first `find()` match; an ambiguous legacy
+    // state names no Workspace and the caller refuses instead of guessing.
+    return uniqueBoundWorkspace(listing.workspaces, sessionId)
   }
 
   /**
