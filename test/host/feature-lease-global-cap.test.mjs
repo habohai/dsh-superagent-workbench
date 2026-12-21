@@ -210,6 +210,9 @@ async function createBoundWorkspace(label, provider) {
 async function writeTicket(workspace, feature, fileName, content) {
   const directory = join(workspace, '.scratch', feature, 'issues')
   await mkdir(directory, { recursive: true })
+  // A feature is schedulable only with a spec: the run-entry predicate reports
+  // "missing spec" as its own reason, so every seeded feature gets one.
+  await writeFile(join(workspace, '.scratch', feature, 'spec.md'), `# ${feature} spec\n`, 'utf8')
   const path = join(directory, fileName)
   await writeFile(path, content, 'utf8')
   return path
@@ -305,7 +308,9 @@ test('two features of one Workspace run in parallel; a second run of the same fe
     plan: [runPlan('alpha', '01')],
   })
   assert.equal(refused.isError, true, 'a second run of the same feature is refused')
-  assert.match(refused.text, /grant-duplicate|already has an active run grant|run-in-progress|no ready Task/iu)
+  // The run-entry gate now names one schedulability reason instead of the old
+  // "no ready Task" wording, so a refused duplicate may report either.
+  assert.match(refused.text, /grant-duplicate|already has an active run grant|run-in-progress|no ready Task|no ticket can start now/iu)
   assert.equal((await readRun(workspace, 'beta'))?.status, 'running',
     'the refused same-feature start did not disturb the other feature run')
 
