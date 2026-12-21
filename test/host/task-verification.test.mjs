@@ -61,6 +61,11 @@ if (mode === 'bump' || mode === 'bump-fail' || mode === 'bump-always') {
   process.exit(0)
 }
 if (mode === 'fail') {
+  process.stdout.write('▶ demo suite\\n')
+  process.stdout.write('  ✔ passes fine (0.1ms)\\n')
+  process.stdout.write('  ✖ adds numbers (0.2ms)\\n')
+  process.stdout.write('ℹ fail 1\\n')
+  process.stdout.write('\\n✖ failing tests:\\n\\ntest at test/host/demo.test.mjs:12:1\\n✖ adds numbers (0.2ms)\\n  AssertionError [ERR_ASSERTION]: expected 2 to equal 3\\n')
   process.stderr.write('verification failed intentionally for ' + slot + '\\n')
   process.exit(1)
 }
@@ -257,6 +262,10 @@ test('runs the configured verification after each integration and continues the 
     'the one-shot path folds verification evidence into the integration entry, not a separate verification entry')
   assert.match(first, /command "/)
   assert.match(first, /duration \d+ms/)
+  assert.doesNotMatch(first, /failing tests:/, 'the success-path record is not enlarged with failure detail')
+  assert.doesNotMatch(first, /full output:/, 'the success-path record names no failure log')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'verifications')), false,
+    'a passing verification writes no failure log')
   assert.equal(runGit(['status', '--porcelain'], join(workspace, 'repo-a')).trim(), '')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
 })
@@ -293,6 +302,23 @@ test('a verification failure blocks the ticket, stops the run, and preserves the
   assert.match(ticket, /verification failed intentionally/)
   assert.match(ticket, /duration \d+ms/)
   assert.match(ticket, /^- \*\*Reference:\*\* verification:demo\/01$/m)
+
+  const verification = executionEntries(ticket).find(entry => entry.reference === 'verification:demo/01')
+  assert.ok(verification, 'the ticket carries the verification Execution record')
+  assert.match(verification.summary, /test at test\/host\/demo\.test\.mjs:12:1: adds numbers/,
+    'the summary carries the failing test file:line and name')
+  assert.match(verification.summary, /AssertionError \[ERR_ASSERTION\]: expected 2 to equal 3/,
+    'the summary carries the failing test first error line')
+  assert.doesNotMatch(verification.summary, /✔/, 'the summary is not just a run of passing checks')
+
+  const logRelative = /full output: (\.scratch\/demo\/verifications\/[^;\s]+\.log)/.exec(ticket)?.[1]
+  assert.ok(logRelative, 'the Execution record gives the persisted full-output path: ' + ticket)
+  const logPath = join(workspace, logRelative)
+  assert.equal(await pathExists(logPath), true, 'the full verification output was persisted')
+  const log = await readFile(logPath, 'utf8')
+  assert.match(log, /✖ failing tests:/, 'the log contains the node:test failing-tests section')
+  assert.match(log, /AssertionError \[ERR_ASSERTION\]: expected 2 to equal 3/)
+  assert.match(log, /verification failed intentionally/, 'the log keeps the full output, not only the summary')
 })
 
 test('an unconfigured repository does not run verification and integrates as before', async () => {
