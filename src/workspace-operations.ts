@@ -6,8 +6,8 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
-import { basename, isAbsolute, resolve } from 'node:path'
+import { mkdir, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-working-directory'
@@ -26,9 +26,18 @@ import { WorkspaceStore } from './workspace-store.js'
 import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { GitRunner } from './git-runner.js'
-import { addWorkspaceRepositories } from './repository-add.js'
+import { RepositoryAddError, addWorkspaceRepositories } from './repository-add.js'
 import type { AddWorkspaceRepositoriesResult } from './repository-add.js'
 import type { AddedRepository, RepositoryAddRequest } from './repository-add-contract.js'
+import {
+  canonicalMigrationTargetPath,
+  inspectWorkbenchMigration,
+  isWithinMigrationRoot,
+  migrationApprovalToken,
+  migrationRepositoryRequests,
+  renderMigrationPreview,
+} from './repository-migration.js'
+import type { WorkspaceMigrationPreview } from './repository-migration.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -137,6 +146,56 @@ export interface AddRepositoriesResult {
   rows: AddWorkspaceRepositoriesResult['rows']
 }
 
+/** Input for the read-only migration preview of an old Workbench directory. */
+export interface MigratePreviewInput {
+  agent: Agent
+  /** Old Workbench directory to read; it is never written. */
+  path: string
+  /** New Workspace path the human chose; echoed only, never created. */
+  target?: string
+  /** New Workspace title; the old directory name by default. */
+  title?: string
+  signal?: AbortSignal
+}
+
+/** Result of the read-only migration preview. */
+export interface MigratePreviewResult {
+  /** New Workspace plan plus every recognized repository row. */
+  preview: WorkspaceMigrationPreview
+  /** Human-readable summary of the preview. */
+  message: string
+}
+
+/** Input for applying a migration preview the human confirmed. */
+export interface MigrateApplyInput {
+  agent: Agent
+  /** Old Workbench directory that was previewed; it is only read. */
+  path: string
+  /** New Workspace path the human confirmed. */
+  target: string
+  /** New Workspace title; the preview's title by default. */
+  title?: string
+  /** Must be `true`: the human confirmed the previewed rows and path. */
+  confirmed?: boolean
+  /** Approval token the preview returned; it binds the confirmation to those rows. */
+  approvalToken?: string
+  signal?: AbortSignal
+}
+
+/** Result of a confirmed migration apply. */
+export interface MigrateApplyResult {
+  /** The freshly recognized rows that were landed; its `wrote` is true. */
+  preview: WorkspaceMigrationPreview
+  /** The newly created and bound Workspace. */
+  workspace: WorkspaceSummary
+  /** Rows landed through add-repositories, in recognition order. */
+  repositories: AddedRepository[]
+  /** Every new-Workspace repository-table row after the apply, in table order. */
+  rows: AddWorkspaceRepositoriesResult['rows']
+  /** Human-readable summary naming the created Workspace and every landed row. */
+  message: string
+}
+
 /** Operations exposed to both callers. */
 export interface WorkspaceOperations {
   list(): Promise<WorkspaceListResult>
@@ -160,6 +219,22 @@ export interface WorkspaceOperations {
    */
   addRepositories(input: AddRepositoriesInput): Promise<AddRepositoriesResult>
   /**
+   * Read an old Workbench directory and preview a Workspace migration: recognize
+   * dev / contract / reference repositories through the five priority levels and
+   * return the new Workspace plan plus one row per repository. Nothing is
+   * created, cloned, or written; the old directory stays byte-identical.
+   */
+  migratePreview(input: MigratePreviewInput): Promise<MigratePreviewResult>
+  /**
+   * Apply a migration preview the human confirmed: create the new Workspace
+   * with the create semantics (missing or empty directory, unique title,
+   * outside the old directory), then land every recognized row through
+   * add-repositories (same validation and all-or-nothing rollback). Any
+   * failure removes the new Workspace again and leaves nothing registered or
+   * bound; the old directory is only read and stays byte-identical.
+   */
+  migrateApply(input: MigrateApplyInput): Promise<MigrateApplyResult>
+  /**
    * Archive one feature of the bound Workspace: write the archive marker
    * inside its `.scratch/<feature>/` directory (time + operator). Only the
    * bound Domain Lead may call it, and only a projection with
@@ -182,6 +257,56 @@ export interface WorkspaceOperations {
    * bound to a Workspace (for example the panel's initialization selection).
    */
   notifyBound(agent: Agent): Promise<void>
+}
+
+function failureMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Name the migration row a bulk-add failure came from, so the error the human
+ * reads points at one recognized row instead of only an index.
+ * @param error - failure thrown by add-repositories or a registration step.
+ * @param preview - preview whose rows were being landed.
+ * @returns a leading sentence, or an empty string when the row is unknown.
+ */
+function migrationRowNote(error: unknown, preview: WorkspaceMigrationPreview): string {
+  const details = error !== null && typeof error === 'object' && 'details' in error
+    ? (error as { details?: Record<string, unknown> }).details
+    : undefined
+  const row = details?.row
+  if (typeof row !== 'number' || !Number.isInteger(row) || row < 1) return ''
+  const slot = preview.rows[row - 1]?.slot
+  return slot === undefined
+    ? `Migration row ${row} failed: `
+    : `Migration row ${row} (${JSON.stringify(slot)}) failed: `
+}
+
+/**
+ * Render the summary of one applied migration.
+ * @param preview - preview whose rows were landed.
+ * @param root - canonical root of the new Workspace.
+ * @param repositories - rows add-repositories landed, in recognition order.
+ * @returns the human-readable result message.
+ */
+function migrationApplyMessage(
+  preview: WorkspaceMigrationPreview,
+  root: string,
+  repositories: readonly AddedRepository[],
+): string {
+  const head = `Migrated ${preview.sourceRoot} into the new Workspace ${root} (${preview.workspace.title}) by `
+    + 'creating the Workspace and landing every recognized row through add-repositories.'
+  if (repositories.length === 0) {
+    return `${head} No Git repository was recognized, so the new v2 repository table is empty. `
+      + 'The old directory was only read and its bytes are unchanged.'
+  }
+  const landed = repositories
+    .map(repository => `${repository.slot} (${repository.type}, ${repository.branch === '' ? 'unknown branch' : repository.branch})`)
+    .join(', ')
+  return `${head} Landed ${repositories.length} repository row(s): ${landed}. `
+    + 'The old directory was only read and its bytes are unchanged. '
+    + 'Contract repositories record contract tag "-", so record each one with superagent_contract_tag set; '
+    + 'reference rows stay read-only and are never assigned to a write Task.'
 }
 
 function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
@@ -357,6 +482,50 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         error instanceof Error ? error.message : String(error),
       )
     }
+  }
+
+  /**
+   * Undo a partially applied migration: forget the plugin record, restore the
+   * Session's previous working directory, and remove the new Workspace (or
+   * empty an existing directory again). The old Workbench directory is never
+   * touched; failures are collected so the caller can report them.
+   * @param options - new Workspace root/target, its prior state, and the Session.
+   * @returns one readable note per cleanup step that failed.
+   */
+  async function rollbackMigratedWorkspace(options: {
+    root: string
+    target: string
+    existed: boolean
+    previousCwd: string | undefined
+    agent: Agent
+  }): Promise<string[]> {
+    const failures: string[] = []
+    try {
+      await store.run(async (state) => {
+        delete state.workspaces[options.root]
+      })
+    } catch (error) {
+      failures.push(`the plugin Workspace record (${failureMessage(error)})`)
+    }
+    if (options.previousCwd !== undefined && options.previousCwd !== '' && options.previousCwd !== options.root) {
+      try {
+        await ctx.workingDirectory.set(options.agent, options.previousCwd)
+      } catch (error) {
+        failures.push(`the Session working directory (${failureMessage(error)})`)
+      }
+    }
+    try {
+      if (options.existed) {
+        for (const entry of await readdir(options.target)) {
+          await rm(join(options.target, entry), { recursive: true, force: true })
+        }
+      } else {
+        await rm(options.target, { recursive: true, force: true })
+      }
+    } catch (error) {
+      failures.push(`the new Workspace at ${options.target} (${failureMessage(error)})`)
+    }
+    return failures
   }
 
   const operations: WorkspaceOperations = {
@@ -560,6 +729,175 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         workspace: binding.workspace,
         repositories: result.repositories,
         rows: result.rows,
+      }
+    },
+
+    async migratePreview(input) {
+      assertNormalSession(input.agent)
+      const source = requestPath({ path: input.path, agent: input.agent })
+      const target = typeof input.target === 'string' && input.target.trim() !== ''
+        ? requestPath({ path: input.target, agent: input.agent })
+        : undefined
+      const preview = await inspectWorkbenchMigration({
+        root: source,
+        ...(target === undefined ? {} : { target }),
+        ...(input.title === undefined ? {} : { title: input.title }),
+      })
+      return { preview, message: renderMigrationPreview(preview) }
+    },
+
+    async migrateApply(input) {
+      const agent = input.agent
+      assertNormalSession(agent)
+      if (git === undefined) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'Migration apply requires the shared local Git runner.',
+        )
+      }
+      if (input.confirmed !== true) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'A migration is applied only after the human confirmed the preview. Call migrate with confirmed: true '
+            + 'and the approvalToken the preview returned; without confirmation migrate only previews and writes '
+            + 'nothing.',
+        )
+      }
+      const source = requestPath({ path: input.path, agent })
+      const rawTarget = typeof input.target === 'string' ? input.target.trim() : ''
+      if (rawTarget === '') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'target is required to apply a migration: it names the new Workspace path the human confirmed.',
+        )
+      }
+      const target = requestPath({ path: rawTarget, agent })
+      // Re-recognize on the Host: the applied rows are always the fresh ones,
+      // never rows a caller echoed back from an older preview.
+      const preview = await inspectWorkbenchMigration({
+        root: source,
+        target,
+        ...(input.title === undefined ? {} : { title: input.title }),
+      })
+      const expectedToken = preview.approvalToken
+        ?? migrationApprovalToken({
+          sourceRoot: preview.sourceRoot,
+          workspace: preview.workspace,
+          rows: preview.rows,
+        })
+      const providedToken = typeof input.approvalToken === 'string' ? input.approvalToken.trim() : ''
+      if (providedToken === '') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'approvalToken is required to apply a migration: run migrate without confirmed first, show the rows to '
+            + 'the human, and pass the approvalToken it returned with the confirmation. Nothing was written.',
+        )
+      }
+      if (providedToken !== expectedToken) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          'The migration preview changed since that approvalToken was issued (the old directory, target, title, or '
+            + 'a recognized row differs). Run migrate without confirmed again, show the new rows to the human, and '
+            + 'apply with the new approvalToken. Nothing was written.',
+          { name: 'migration-approval-stale' },
+        )
+      }
+      if (isWithinMigrationRoot(preview.sourceRoot, await canonicalMigrationTargetPath(target))) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `The new Workspace path ${target} is inside the old Workbench directory ${preview.sourceRoot}; choose a `
+            + 'path outside it so the old directory stays untouched. Nothing was written.',
+        )
+      }
+      let existed = false
+      try {
+        const info = await stat(target)
+        if (!info.isDirectory()) {
+          throw new WorkspaceOperationError(
+            'invalid-path',
+            `The new Workspace path is not a directory: ${target}. Nothing was written.`,
+          )
+        }
+        if ((await readdir(target)).length > 0) {
+          throw new WorkspaceOperationError(
+            'workspace-exists',
+            `The new Workspace path already exists and is not empty: ${target}. Choose a missing path or an empty `
+              + 'directory. Nothing was written.',
+          )
+        }
+        existed = true
+      } catch (error) {
+        if (error instanceof WorkspaceOperationError) throw error
+        if (!(error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error
+      }
+      const before = await store.read()
+      assertUniqueWorkspaceTitle(before, preview.workspace.title)
+      const previousCwd = ctx.workingDirectory.get(agent.session)
+      let root = target
+      try {
+        await scaffoldWorkspace(target, preview.workspace.title)
+        root = await realpath(target)
+        const added = preview.rows.length === 0
+          ? undefined
+          : await addWorkspaceRepositories({
+              workspaceRoot: root,
+              repositories: migrationRepositoryRequests(preview.rows),
+              git,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            })
+        const record = await store.run(async (state) => {
+          if (state.workspaces[root] !== undefined) {
+            throw new WorkspaceOperationError(
+              'workspace-exists',
+              `Workspace is already known to this plugin: ${root}`,
+            )
+          }
+          assertUniqueWorkspaceTitle(state, preview.workspace.title, root)
+          const now = new Date().toISOString()
+          state.workspaces[root] = {
+            root,
+            title: preview.workspace.title,
+            initEligible: false,
+            origin: 'created',
+            planningSessionId: String(agent.session.header.id),
+            createdAt: now,
+            updatedAt: now,
+          }
+          return state.workspaces[root]
+        })
+        await ctx.workingDirectory.set(agent, root, input.signal)
+        await ctx.workspaceRegistry.create(root, preview.workspace.title)
+        await notifyBoundListeners(agent)
+        const repositories = added?.repositories ?? []
+        return {
+          preview: { ...preview, wrote: true },
+          workspace: summarize(ctx, record),
+          repositories,
+          rows: added?.rows ?? [],
+          message: migrationApplyMessage(preview, root, repositories),
+        }
+      } catch (error) {
+        const cleanup = await rollbackMigratedWorkspace({
+          root,
+          target,
+          existed,
+          previousCwd,
+          agent,
+        })
+        const code = error instanceof WorkspaceOperationError
+          ? error.code
+          : error instanceof RepositoryAddError ? error.code : 'repository-add-failed'
+        const cleanupNote = cleanup.length === 0
+          ? (existed
+              ? `The new Workspace ${target} was emptied again and nothing was registered or bound.`
+              : `The new Workspace ${target} was removed and nothing was registered or bound.`)
+          : `The new Workspace could not be fully rolled back: ${cleanup.join('; ')}. Nothing was registered or bound.`
+        throw new WorkspaceOperationError(
+          code,
+          `${migrationRowNote(error, preview)}${failureMessage(error)} ${cleanupNote} `
+            + 'The old Workbench directory was not modified.',
+          error instanceof WorkspaceOperationError ? error.details : {},
+        )
       }
     },
 

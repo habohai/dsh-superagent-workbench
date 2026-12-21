@@ -5,10 +5,13 @@ import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
 import {
+  addWorktree,
   callPanel,
   callPanelGateway,
   callTool,
+  createGitRepo,
   createWorkbenchWorkspace,
+  runGit,
   snapshotDirectory,
   workspaceIndex,
 } from './helpers/workspace-fixture.mjs'
@@ -578,4 +581,148 @@ test('import and enter apply the duplicate title check, while historic duplicate
   assert.equal(newDuplicate.isError, true, 'a new record with a historic duplicate title is still refused')
   assert.match(newDuplicate.text, /rename/i)
   assert.equal(await pathExists(join(base, 'feat-title-historic-new')), false)
+})
+
+/**
+ * Materialize a minimal old workbench whose single root Git worktree is
+ * recognized as dev by the level-5 fallback.
+ */
+async function createMigratableEntryWorkbench(label) {
+  const base = await freshDir(label)
+  const oldRoot = join(base, 'old-workbench')
+  await mkdir(oldRoot, { recursive: true })
+  const source = await createGitRepo(join(base, 'sources', 'svc-main'))
+  addWorktree(source, join(oldRoot, 'svc'), 'feat/entry')
+  await writeFile(join(oldRoot, 'WORKSPACE.md'), workspaceIndex('old-workbench', [
+    { slot: 'svc', repository: 'svc-main', branch: 'feat/entry' },
+  ]), 'utf8')
+  const agent = await newAgent(`${label}-main`, base)
+  return { base, oldRoot, target: join(base, 'migrated-workspace'), agent }
+}
+
+test('migrate previews without writing and applies only with confirmed: true and the approval token', async () => {
+  const { base, oldRoot, target, agent } = await createMigratableEntryWorkbench('entry-migrate')
+  const before = await snapshotDirectory(oldRoot)
+
+  const preview = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    title: 'Migrated Entry',
+  })
+  assert.equal(preview.isError, false, preview.text)
+  const token = preview.result.value.migration.approvalToken
+  assert.match(token, /^migration-apply:v1:[0-9a-f]{64}$/u)
+  assert.equal(preview.result.value.wrote, false)
+  assert.equal(await pathExists(target), false, 'the preview creates no directory')
+  assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the preview leaves the old directory byte-identical')
+
+  // Without confirmation the same action only previews again.
+  const previewOnly = await callTool(ctx, agent, TOOL, { action: 'migrate', path: oldRoot, target })
+  assert.equal(previewOnly.result.value.wrote, false)
+  assert.equal(await pathExists(target), false)
+  const tokenWithoutConfirmation = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    approvalToken: token,
+  })
+  assert.equal(tokenWithoutConfirmation.isError, true)
+  assert.match(tokenWithoutConfirmation.text, /approvalToken is only accepted with confirmed: true/u)
+  assert.equal(await pathExists(target), false)
+
+  // Confirmations without the token, or with a token for another preview, write nothing.
+  const missingToken = await callTool(ctx, agent, TOOL, { action: 'migrate', path: oldRoot, target, confirmed: true })
+  assert.equal(missingToken.isError, true)
+  assert.match(missingToken.text, /approvalToken is required/u)
+  assert.equal(await pathExists(target), false)
+
+  const otherPreview = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target: join(base, 'other-workspace'),
+    title: 'Migrated Entry',
+  })
+  const stale = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    title: 'Migrated Entry',
+    confirmed: true,
+    approvalToken: otherPreview.result.value.migration.approvalToken,
+  })
+  assert.equal(stale.isError, true)
+  assert.match(stale.text, /preview changed/u)
+  assert.equal(await pathExists(target), false)
+
+  // A target inside the old directory is refused even when confirmed.
+  const insideTarget = join(oldRoot, 'migrated-inside')
+  const insidePreview = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target: insideTarget,
+    title: 'Migrated Entry',
+  })
+  assert.match(insidePreview.text, /inside the old Workbench directory/u)
+  const inside = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target: insideTarget,
+    title: 'Migrated Entry',
+    confirmed: true,
+    approvalToken: insidePreview.result.value.migration.approvalToken,
+  })
+  assert.equal(inside.isError, true)
+  assert.match(inside.text, /inside the old Workbench directory/u)
+  assert.equal(await pathExists(insideTarget), false)
+
+  // A non-empty target is refused and left exactly as it was.
+  const occupied = join(base, 'occupied')
+  await mkdir(occupied, { recursive: true })
+  await writeFile(join(occupied, 'keep.txt'), 'keep\n', 'utf8')
+  const occupiedPreview = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target: occupied,
+    title: 'Migrated Entry',
+  })
+  const occupiedApply = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target: occupied,
+    title: 'Migrated Entry',
+    confirmed: true,
+    approvalToken: occupiedPreview.result.value.migration.approvalToken,
+  })
+  assert.equal(occupiedApply.isError, true)
+  assert.match(occupiedApply.text, /not empty/u)
+  assert.equal(await readFile(join(occupied, 'keep.txt'), 'utf8'), 'keep\n')
+  assert.equal(await pathExists(join(occupied, 'WORKSPACE.md')), false)
+
+  // The confirmed apply creates and binds the new Workspace.
+  const applied = await callTool(ctx, agent, TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    title: 'Migrated Entry',
+    confirmed: true,
+    approvalToken: token,
+  })
+  assert.equal(applied.isError, false, applied.text)
+  const value = applied.result.value
+  const root = await realpath(target)
+  assert.equal(value.wrote, true)
+  assert.equal(value.migration.wrote, true)
+  assert.equal(value.workspace.root, root)
+  assert.equal(value.workspace.title, 'Migrated Entry')
+  assert.equal(value.workspace.origin, 'created')
+  assert.equal(value.workspace.planningSessionId, 'entry-migrate-main')
+  assert.equal(ctx.workingDirectory.get(agent.session), root)
+  assert.equal(value.repositories.length, 1)
+  assert.equal(value.repositories[0].slot, 'svc')
+  assert.equal(value.repositories[0].type, 'dev')
+  assert.equal(value.repositories[0].branch, 'feat/entry')
+  assert.equal(runGit(['rev-parse', '--abbrev-ref', 'HEAD'], join(root, 'svc')).trim(), 'feat/entry')
+  assert.ok(ctx.workspaceRegistry.list().some(project => project.path === root))
+  assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the old directory is byte-identical after the apply')
 })
