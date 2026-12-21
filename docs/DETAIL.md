@@ -124,6 +124,7 @@ verify:
 ## 已知限制
 
 - 重派与集成都经集成队列异步进行：没有 in-flight Worker、只剩队列请求时，编排者同一次 `superagent_run start` 调用阻塞在 `waiting-integration`（run 记录仍持久化为 `waiting-integration`），直到某个队列请求终态再继续；turn 不结束，DSH「子智能体」栏显示 running。等待可被 stop 打断、被 abort 回到可恢复的 `waiting-integration`；Host 重启扫描对有未决请求的 run 续等、否则补发 wake（见 [验证与集成](detail/verify.md) 的 environment-panel/12 决定）。领域主责没有直连 `start` 的路径，所有 start 都来自绑定 grant 的编排者。并发上限、重复与重试次数仍被约束。
+- 冲突 / 竞态 / 评审收敛三条出口（agent-robustness/24–26）：① 集成因 merge 冲突失败记 `blockedCause: integration-conflict`，冲突解完后领域主责用 `requeue_integration` 声明已解、票回待集成（未声明前不算 run 入口）；② 集成后验证开始时记需求工作树 HEAD，结束时若被别的 feature 推进则记 `superseded` 并重排一次，不判 `failed`，信息里写明 HEAD 从 → 到；③ 记录整体评审 `pass` 时把仍停在 `verification-failed` / review-findings `needs-decision` / `dispatch-failed` 的 run 收敛为终态并清派生 `need_you` 行（留痕），评审记 `findings` 时不得收敛。
 - DSH subagent 容量在启动时采样一次，之后由 Host 准入控制。
 - Task Packet 在 run 与 Worker 派发两处各校验一次。
 - 只读辅助 review 审阅者没有 shell/git，不能运行 `git diff`；需要看 diff 时由领域主责或编排者自己 review。
