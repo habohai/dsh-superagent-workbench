@@ -94,6 +94,29 @@ const FEATURE_STATE_SCHEMA = {
         ready: { type: 'integer', required: true },
       },
     },
+    schedulability: {
+      type: 'object',
+      additionalProperties: true,
+      description: 'The one readable schedulability verdict: { feature, schedulable, reason, nextStep, problems? }. reason is spec-missing, no-tickets, tickets-non-compliant, no-ready-ticket, run-active, archived or runnable; nextStep is write-spec, write-tickets, fix-tickets, advance-tickets, wait or none. Unknown values are degraded, not rejected.',
+      properties: {
+        feature: { type: 'string', required: true },
+        schedulable: { type: 'boolean', required: true },
+        reason: { type: 'string', required: true },
+        nextStep: { type: 'string', required: true },
+        problems: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              ticket: { type: 'string', required: true },
+              code: { type: 'string', required: true },
+              detail: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
   },
 } as const
 

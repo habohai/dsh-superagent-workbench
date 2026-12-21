@@ -27,6 +27,8 @@ import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { localizeHostText } from './host-i18n.js'
 import { isFeatureArchived } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
+import { classifyFeatureSchedulability } from './feature-schedulability.js'
+import type { FeatureSchedulability } from './feature-schedulability.js'
 import type {
   FeatureFlag,
   FeatureStage,
@@ -133,6 +135,12 @@ export interface PortfolioAuthorityFeatureOption {
   counts: FeatureStateCounts
   /** Readable reason when the projection could not be computed; `stage` is then `empty`. */
   degraded?: string
+  /**
+   * The one shared schedulability verdict of this feature. Absent only for a
+   * degraded projection and for an older Host response; the panel then shows
+   * the state badges alone instead of guessing a reason.
+   */
+  schedulability?: FeatureSchedulability
 }
 
 /**
@@ -362,6 +370,15 @@ function archivedAuthorityFeatureState(feature: string): FeatureState {
     stage: 'empty',
     flags: ['archived'],
     counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+    // The marker already decides archive state, so the verdict is exact even
+    // when the rest of the projection could not be computed.
+    schedulability: classifyFeatureSchedulability({
+      feature,
+      hasSpec: false,
+      archived: true,
+      needsRun: false,
+      ticketCount: 0,
+    }),
   }
 }
 
@@ -407,6 +424,7 @@ async function projectAuthorityFeature(
       stage: state.stage,
       flags: state.flags,
       counts: state.counts,
+      schedulability: state.schedulability,
     }
   } catch (error) {
     signal?.throwIfAborted()

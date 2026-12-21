@@ -6,6 +6,10 @@
  * required; other languages fall back to English through the locale runtime.
  */
 
+import {
+  FEATURE_SCHEDULABILITY_COPY_EN,
+  FEATURE_SCHEDULABILITY_COPY_ZH,
+} from '../feature-schedulability.js'
 import type { Translator } from './types.js'
 
 /** Locale namespace owned by this client bundle. */
@@ -433,6 +437,9 @@ export const en = {
   'featureArchive.restoreAria': 'Restore feature {feature}',
   'featureArchive.archiveFailed': 'Could not archive {feature}: {message}',
   'featureArchive.restoreFailed': 'Could not restore {feature}: {message}',
+  // The schedulability verdict copy is owned by the shared check module, so
+  // the Host messages and this panel dictionary cannot drift apart.
+  ...FEATURE_SCHEDULABILITY_COPY_EN,
 } as const
 
 export type MessageKey = keyof typeof en
@@ -859,6 +866,7 @@ export const zh: Record<MessageKey, string> = {
   'featureArchive.restoreAria': '恢复 feature {feature}',
   'featureArchive.archiveFailed': '无法归档 {feature}：{message}',
   'featureArchive.restoreFailed': '无法恢复 {feature}：{message}',
+  ...FEATURE_SCHEDULABILITY_COPY_ZH,
 }
 
 /** Locale bundles handed to the DSH locale runtime. */

@@ -71,6 +71,8 @@ function stateTicket(number, title, execution) {
 
 **What to build:** Exercise the feature-state projection consumed by the authority options.
 
+**Docs domain:** tasks
+
 **Blocked by:** None (can start immediately)
 
 **Status:** ready-for-agent
@@ -340,7 +342,13 @@ test('the authority options project a non-bound Workspace through the read-only 
 
   // The non-bound Workspace is a real projection, not a degraded `empty`.
   assert.deepEqual(rowB.features, ['other-feature'])
-  assert.deepEqual(rowB.featureStates, [
+  assert.deepEqual(rowB.featureStates.map(option => ({
+    name: option.name,
+    hasSpec: option.hasSpec,
+    stage: option.stage,
+    flags: option.flags,
+    counts: option.counts,
+  })), [
     {
       name: 'other-feature',
       hasSpec: true,
@@ -349,6 +357,8 @@ test('the authority options project a non-bound Workspace through the read-only 
       counts: { total: 1, done: 0, blocked: 1, ready: 0 },
     },
   ])
+  // The same projection carries the one shared schedulability verdict.
+  assert.equal(rowB.featureStates[0].schedulability.reason, 'no-ready-ticket')
   assert.equal(
     rowB.featureStates.some(feature => feature.degraded !== undefined),
     false,

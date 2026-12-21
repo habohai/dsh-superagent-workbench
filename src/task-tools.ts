@@ -190,6 +190,7 @@ const TASK_SCHEMA = {
     title: { type: 'string', required: true },
     file: { type: 'string', required: true },
     triageStatus: { type: 'string' },
+    docsDomain: { type: 'array', items: { type: 'string' } },
     kind: { type: 'string' },
     regressionOf: { type: 'string' },
     phenomenon: { type: 'string' },

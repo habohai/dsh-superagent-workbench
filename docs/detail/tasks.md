@@ -149,3 +149,10 @@
 - 工具与 skill 的英文描述和它的中文文案写在同一个定义文件里：每个工具文件（如 `src/task-tools.ts`）导出自己的 `*_DESCRIPTION_ZH`，参数的中文文案通过 `localizeHostText(ctx, english, chinese)` 就近写在参数 schema 旁；skill 文案同样在 `src/skills.ts` / `src/repair-command.ts` 的 skill 定义处成对出现。仓库不再有集中的英文→中文映射表。
 - `localizeHostText` 只在 Host 激活语言为 `zh` 且传入了中文文案时返回中文；英文环境或缺少中文文案时一律回退英文原文。工具名、参数名、枚举值与执行逻辑不随语言改变。
 - 新增一个工具（或给新工具加中文文案）只改该工具自己的定义文件；新增中文文案不需要、也不应该改其它文件。
+
+#### 决策记录：解析票的 `**Docs domain:**`，但不用它改准入（workspace-lifecycle/08）
+
+1. **解析。** `src/task-tickets.ts` 新增 `TICKET_DOCS_DOMAINS`（`runs` / `tasks` / `portfolio` / `verify` / `repos` / `client`）与 `parseDocsDomains`：按逗号（含全角）、分号、顿号、斜杠与空白切分，小写归一、去重、只保留六个合法域；`parseTicketContent` 把 `**Docs domain:**` 解析为 `ParsedTicket.docsDomain`（一个合法域都没有时为空数组，不猜）。`TaskView.docsDomain` 原样带出（仅当至少一个合法域时出现），`superagent_task` 的输出 schema 声明该可选字段。
+2. **只读诊断，不改准入。** `docsDomain` 只被可调度性判定读取：缺该行（或没有合法域）是一张票的 `missing-docs-domain` 缺陷，和 `invalid-execution` 一样会被点名。就绪判定、`featureNeedsRun`、`delegate` / `start` 的准入（spec + 可开工票）一律不变——一张已经 ready 的票不会因为缺 `Docs domain` 变得不可调度；只有在该 feature 本来就不可调度时，这个缺陷才会成为被点名的那条原因。
+3. **缺陷去重。** `feature-schedulability-read.ts` 的 `ticketDefects`：`Execution` 非法只报 `invalid-execution`（不再叠加一个同因的 `ineligible`），`Execution` 合法但 `eligibility === 'ineligible'` 才报 `ineligible`；`done` 票不报任何合规缺陷（它本来就不在就绪前沿）。
+4. **测试。** `test/task-tickets.test.ts` 覆盖合法多域、大小写 / 全角分隔、去重、未知值不猜、缺行；`test/feature-schedulability.test.ts` 与 `test/portfolio-auto-schedule.test.ts` 覆盖缺 `Docs domain` / 非法 `Execution` 被逐字段点名，以及合规票照常调度。

@@ -130,6 +130,12 @@ export interface TaskView {
   title: string
   file: string
   triageStatus?: string
+  /**
+   * Recognized `**Docs domain:**` values of the ticket, in the order written.
+   * Absent when the ticket has no such line or names no legal domain; the
+   * schedulability verdict names that defect, admission never changes for it.
+   */
+  docsDomain?: string[]
   kind?: string
   regressionOf?: string
   phenomenon?: string
@@ -1038,6 +1044,9 @@ function buildTaskView(
     title: ticket.parsed.title,
     file: `.scratch/${feature}/issues/${ticket.fileName}`,
     ...(ticket.parsed.triageStatus === undefined ? {} : { triageStatus: ticket.parsed.triageStatus }),
+    ...(ticket.parsed.docsDomain === undefined || ticket.parsed.docsDomain.length === 0
+      ? {}
+      : { docsDomain: [...ticket.parsed.docsDomain] }),
     ...(ticket.parsed.kind === undefined ? {} : { kind: ticket.parsed.kind }),
     ...(ticket.parsed.regressionOf === undefined ? {} : { regressionOf: ticket.parsed.regressionOf }),
     ...(ticket.parsed.phenomenon === undefined ? {} : { phenomenon: ticket.parsed.phenomenon }),

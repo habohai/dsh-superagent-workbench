@@ -192,27 +192,39 @@ test('superagent_status and the read route state action return the same projecti
     ['demo', 'empty-feature', 'unreviewed-feature'],
   )
   assert.deepEqual(projected.features.map(feature => feature.stage), ['ready', 'empty', 'unreviewed'])
-  assert.deepEqual(projected.features[0], {
+  const projectionFields = feature => ({
+    feature: feature.feature,
+    hasSpec: feature.hasSpec,
+    stage: feature.stage,
+    flags: feature.flags,
+    counts: feature.counts,
+  })
+  assert.deepEqual(projectionFields(projected.features[0]), {
     feature: 'demo',
     hasSpec: true,
     stage: 'ready',
     flags: ['blocked', 'awaiting-human'],
     counts: { total: 2, done: 0, blocked: 1, ready: 1 },
   })
-  assert.deepEqual(projected.features[1], {
+  assert.deepEqual(projectionFields(projected.features[1]), {
     feature: 'empty-feature',
     hasSpec: true,
     stage: 'empty',
     flags: [],
     counts: { total: 0, done: 0, blocked: 0, ready: 0 },
   })
-  assert.deepEqual(projected.features[2], {
+  assert.deepEqual(projectionFields(projected.features[2]), {
     feature: 'unreviewed-feature',
     hasSpec: true,
     stage: 'unreviewed',
     flags: [],
     counts: { total: 1, done: 1, blocked: 0, ready: 0 },
   })
+  // Every projection also carries the one shared schedulability verdict.
+  assert.deepEqual(
+    projected.features.map(feature => feature.schedulability.reason),
+    ['runnable', 'no-tickets', 'no-ready-ticket'],
+  )
   assert.deepEqual(Object.keys(projected.sessions).sort(), [
     'controller',
     'orchestrators',
@@ -237,7 +249,7 @@ test('superagent_status and the read route state action return the same projecti
   assert.deepEqual(oneFeature.result.value, projected.features[0])
   assert.deepEqual(
     Object.keys(oneFeature.result.value).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'stage'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
   )
 
   // Explicitly naming the same bound Workspace returns the same values.

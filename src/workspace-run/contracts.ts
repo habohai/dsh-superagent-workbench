@@ -11,6 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { VerificationTiming } from '../config.js'
+import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { BatchStore } from '../batch-authorization.js'
 import type { ContextOperations } from '../context-operations.js'
 import type { FinalReviewStore } from '../final-review.js'
@@ -277,6 +278,13 @@ export interface WorkspaceRunStatusResult {
    * feature has nothing runnable.
    */
   runTriggers: string[]
+  /**
+   * The one shared schedulability verdict of this feature: whether a run may
+   * start now under the unchanged admission rules, and when not, the single
+   * readable reason (missing spec / no tickets / non-compliant tickets / no
+   * ticket can start) plus the next step.
+   */
+  schedulability: FeatureSchedulability
   message: string
 }
 

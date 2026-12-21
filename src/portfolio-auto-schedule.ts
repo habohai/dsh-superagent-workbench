@@ -53,7 +53,14 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { isFeatureArchived } from './feature-archive.js'
-import { featureRunIntent, normalizeTaskFeature } from './task-operations.js'
+import {
+  classifyFeatureSchedulability,
+  renderSchedulabilityLine,
+  schedulabilityTranslator,
+} from './feature-schedulability.js'
+import type { FeatureSchedulability, SchedulabilityLanguage } from './feature-schedulability.js'
+import { readFeatureSchedulability } from './feature-schedulability-read.js'
+import { TaskOperationError, featureRunIntent, normalizeTaskFeature } from './task-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { PortfolioControllerStore, portfolioControllerScopes } from './portfolio-controller.js'
@@ -121,6 +128,8 @@ export type PortfolioAutoScheduleSkipReason =
   | 'invalid-feature'
   | 'archived'
   | 'spec-missing'
+  | 'no-tickets'
+  | 'tickets-non-compliant'
   | 'run-active'
   | 'grant-active'
   | 'lease-active'
@@ -161,6 +170,20 @@ export interface PortfolioAutoScheduleSkip {
   detail?: string
 }
 
+/** One pair inside the authorized scope that cannot start a run, and why. */
+export interface PortfolioAutoScheduleUnschedulable {
+  /** Canonical Workspace root. */
+  workspace: string
+  /**
+   * Feature directory name under `.scratch/`, or `*` for a Workspace-level gap:
+   * the Workspace has no feature directory with a `spec.md` or an `issues/`
+   * directory at all, so the missing piece is the spec (`/workspace-to-spec`).
+   */
+  feature: string
+  /** The one readable reason plus next step, from the shared schedulability check. */
+  schedulability: FeatureSchedulability
+}
+
 /** Read-only result of one authorized-scope sweep. */
 export interface PortfolioAutoScheduleScan {
   /** The active authority that scoped this sweep, when one is active. */
@@ -169,6 +192,13 @@ export interface PortfolioAutoScheduleScan {
   active: boolean
   candidates: PortfolioAutoScheduleCandidate[]
   skipped: PortfolioAutoScheduleSkip[]
+  /**
+   * Every in-scope pair the sweep did not schedule, with the one readable
+   * reason and the next step. Includes the Workspace-level `*` gap when a
+   * Workspace has no feature/spec at all, so "empty Workspace" is reported as
+   * missing spec instead of "nothing to run".
+   */
+  unschedulable: PortfolioAutoScheduleUnschedulable[]
   message: string
 }
 
@@ -188,6 +218,8 @@ export interface PortfolioAutoScheduleScanDeps {
   hasSpec?: (workspace: string, feature: string) => Promise<boolean>
   /** Injectable archive probe; defaults to the real `.scratch/<feature>/.archive.json` marker. */
   isArchived?: (workspace: string, feature: string) => Promise<boolean>
+  /** Language of the readable skip lines; defaults to English. */
+  language?: SchedulabilityLanguage
   signal?: AbortSignal
 }
 
@@ -197,9 +229,10 @@ function isNotFound(error: unknown): boolean {
 }
 
 /**
- * Feature directories under one Workspace `.scratch/` that carry an `issues/`
- * directory. This is the same feature listing the Portfolio Controller already
- * uses when it resolves "all ready" and when it delegates.
+ * Feature directories under one Workspace `.scratch/`: a directory counts when
+ * it carries a `spec.md`, an `issues/` directory, or both. Listing only the
+ * ticket-carrying directories used to hide a migrated feature with no
+ * `spec.md`, which is exactly the case the sweep must name.
  * @param root - canonical Workspace root.
  * @returns sorted feature directory names.
  */
@@ -214,14 +247,33 @@ async function listFeatureDirectories(root: string): Promise<string[]> {
   const features: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
-    try {
-      const info = await stat(join(root, '.scratch', entry.name, 'issues'))
-      if (info.isDirectory()) features.push(entry.name)
-    } catch (error) {
-      if (!isNotFound(error)) throw error
-    }
+    const directory = join(root, '.scratch', entry.name)
+    // A feature directory carries a spec, a ticket directory, or both. Listing
+    // only `issues/` used to hide a migrated / spec-less feature entirely, so
+    // the sweep could not even name it as unschedulable.
+    const hasSpec = await isFile(join(directory, 'spec.md'))
+    const hasIssues = await isDirectory(join(directory, 'issues'))
+    if (hasSpec || hasIssues) features.push(entry.name)
   }
   return features.sort((left, right) => left.localeCompare(right))
+}
+
+async function isFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile()
+  } catch (error) {
+    if (isNotFound(error)) return false
+    throw error
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch (error) {
+    if (isNotFound(error)) return false
+    throw error
+  }
 }
 
 /** A feature has a spec when `.scratch/<feature>/spec.md` is a regular file. */
@@ -239,11 +291,17 @@ async function featureHasSpec(root: string, feature: string): Promise<boolean> {
 async function authorizedPairs(
   deps: PortfolioAutoScheduleScanDeps,
   authority: PortfolioRunAuthorityRecord,
-): Promise<{ pairs: Array<{ workspace: string; feature: string }>; skipped: PortfolioAutoScheduleSkip[] }> {
+): Promise<{
+  pairs: Array<{ workspace: string; feature: string }>
+  skipped: PortfolioAutoScheduleSkip[]
+  /** In-scope Workspaces with no feature directory at all, in listing order. */
+  emptyWorkspaces: string[]
+}> {
   const listing = await deps.workspace.list()
   const byRoot = new Map(listing.workspaces.map(workspace => [workspace.root, workspace]))
   const skipped: PortfolioAutoScheduleSkip[] = []
   const pairs: Array<{ workspace: string; feature: string }> = []
+  const emptyWorkspaces: string[] = []
   const seen = new Set<string>()
   const push = (workspace: string, feature: string): void => {
     const key = `${workspace}\u0000${feature}`
@@ -266,7 +324,7 @@ async function authorizedPairs(
       }
       push(workspace.root, item.feature)
     }
-    return { pairs, skipped }
+    return { pairs, skipped, emptyWorkspaces }
   }
 
   for (const workspace of listing.workspaces) {
@@ -282,9 +340,10 @@ async function authorizedPairs(
       })
       continue
     }
+    if (features.length === 0) emptyWorkspaces.push(workspace.root)
     for (const feature of features) push(workspace.root, feature)
   }
-  return { pairs, skipped }
+  return { pairs, skipped, emptyWorkspaces }
 }
 
 function activeRunFor(state: WorkspaceRunState, workspace: string, feature: string): boolean {
@@ -325,16 +384,39 @@ export async function scanPortfolioAutoSchedule(
       active: false,
       candidates: [],
       skipped: [],
+      unschedulable: [],
       message: authority === undefined
         ? 'No Portfolio Controller run authority is recorded, so automatic scheduling is inactive.'
         : 'The recorded Portfolio Controller run authority is revoked, so automatic scheduling is inactive.',
     }
   }
 
-  const { pairs, skipped } = await authorizedPairs(deps, authority)
+  const language: SchedulabilityLanguage = deps.language ?? 'en'
+  const translate = schedulabilityTranslator(language)
+  const { pairs, skipped, emptyWorkspaces } = await authorizedPairs(deps, authority)
   const runState = await deps.runs.read()
   const grantState = await deps.grants.read()
   const candidates: PortfolioAutoScheduleCandidate[] = []
+  const unschedulable: PortfolioAutoScheduleUnschedulable[] = []
+
+  // A Workspace with no feature directory at all (a new / reused Workspace
+  // whose `.scratch/` is empty) has no pair to classify, so name its one
+  // missing piece once at the Workspace level: the spec, not the tickets.
+  for (const workspace of emptyWorkspaces) {
+    const schedulability = classifyFeatureSchedulability({
+      feature: '*',
+      hasSpec: false,
+      needsRun: false,
+      ticketCount: 0,
+    })
+    unschedulable.push({ workspace, feature: '*', schedulability })
+    skipped.push({
+      workspace,
+      feature: '*',
+      reason: 'spec-missing',
+      detail: `${workspace}: ${translate('schedulability.workspace.empty')}`,
+    })
+  }
 
   for (const pair of pairs) {
     deps.signal?.throwIfAborted()
@@ -356,7 +438,21 @@ export async function scanPortfolioAutoSchedule(
       continue
     }
     if (!(await (deps.hasSpec ?? featureHasSpec)(pair.workspace, feature))) {
-      skipped.push({ workspace: pair.workspace, feature, reason: 'spec-missing' })
+      // The one reason a migrated feature with tickets but no `spec.md` is not
+      // schedulable. Name it (and the next step) instead of skipping silently.
+      const schedulability = classifyFeatureSchedulability({
+        feature,
+        hasSpec: false,
+        needsRun: false,
+        ticketCount: 0,
+      })
+      unschedulable.push({ workspace: pair.workspace, feature, schedulability })
+      skipped.push({
+        workspace: pair.workspace,
+        feature,
+        reason: 'spec-missing',
+        detail: renderSchedulabilityLine(schedulability, language),
+      })
       continue
     }
     if (activeRunFor(runState, pair.workspace, feature)) {
@@ -380,17 +476,45 @@ export async function scanPortfolioAutoSchedule(
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),
       })
     } catch (error) {
-      skipped.push({
-        workspace: pair.workspace,
-        feature,
-        reason: 'readiness-failed',
-        detail: error instanceof Error ? error.message : String(error),
-      })
-      continue
+      if (error instanceof TaskOperationError && error.code === 'feature-not-found') {
+        // A spec-only feature has no `issues/` directory yet: that is the
+        // "no tickets" reason, not a readiness failure that hides the cause.
+        readiness = {
+          workspace: pair.workspace,
+          feature,
+          tasks: [],
+          ready: [],
+          ineligible: [],
+        }
+      } else {
+        skipped.push({
+          workspace: pair.workspace,
+          feature,
+          reason: 'readiness-failed',
+          detail: error instanceof Error ? error.message : String(error),
+        })
+        continue
+      }
     }
     const intent = featureRunIntent(readiness)
     if (!intent.needsRun) {
-      skipped.push({ workspace: pair.workspace, feature, reason: 'no-ready-task' })
+      // Ask the shared check why: no tickets / non-compliant tickets / no
+      // ticket can start now. The reason order and the copy are the panel's.
+      const schedulability = await readFeatureSchedulability({
+        workspace: pair.workspace,
+        feature,
+        hasSpec: true,
+        tasks: readiness.tasks,
+        needsRun: false,
+        archived: false,
+      })
+      unschedulable.push({ workspace: pair.workspace, feature, schedulability })
+      skipped.push({
+        workspace: pair.workspace,
+        feature,
+        reason: skipReasonForSchedulability(schedulability),
+        detail: renderSchedulabilityLine(schedulability, language),
+      })
       continue
     }
     candidates.push({
@@ -409,15 +533,49 @@ export async function scanPortfolioAutoSchedule(
   candidates.sort((left, right) => (
     left.workspace.localeCompare(right.workspace) || left.feature.localeCompare(right.feature)
   ))
+  unschedulable.sort((left, right) => (
+    left.workspace.localeCompare(right.workspace) || left.feature.localeCompare(right.feature)
+  ))
+  const unschedulableText = unschedulable.length === 0
+    ? ''
+    : ` Not schedulable: ${unschedulable.map(row => (
+        row.feature === '*'
+          ? `${row.workspace}: ${translate('schedulability.workspace.empty')}`
+          : renderSchedulabilityLine(row.schedulability, language)
+      )).join(' ')}`
   return {
     authority,
     active: true,
     candidates,
     skipped,
-    message: candidates.length === 0
+    unschedulable,
+    message: (candidates.length === 0
       ? 'No feature inside the authorized scope needs a run right now.'
       : `${candidates.length} feature(s) inside the authorized scope need a run and have no active run: `
-        + candidates.map(candidate => `${candidate.workspace} ${candidate.feature}`).join(', ') + '.',
+        + candidates.map(candidate => `${candidate.workspace} ${candidate.feature}`).join(', ') + '.')
+      + unschedulableText,
+  }
+}
+
+/**
+ * Map one schedulability verdict onto the sweep's machine-readable skip reason.
+ *
+ * `no-ready-ticket` keeps the established `no-ready-task` name: the feature
+ * has compliant tickets but none can start. The three distinct causes a person
+ * must act on get their own reason instead of being merged into that one.
+ * @param schedulability - the readable verdict.
+ * @returns the machine-readable skip reason.
+ */
+function skipReasonForSchedulability(
+  schedulability: FeatureSchedulability,
+): PortfolioAutoScheduleSkipReason {
+  switch (schedulability.reason) {
+    case 'spec-missing': return 'spec-missing'
+    case 'no-tickets': return 'no-tickets'
+    case 'tickets-non-compliant': return 'tickets-non-compliant'
+    case 'run-active': return 'run-active'
+    case 'archived': return 'archived'
+    default: return 'no-ready-task'
   }
 }
 
@@ -464,9 +622,15 @@ export function portfolioAutoScheduleStateVersion(
 export function buildPortfolioAutoSchedulePrompt(input: {
   authority: PortfolioRunAuthorityRecord
   candidates: readonly PortfolioAutoScheduleCandidate[]
+  /** In-scope pairs the same sweep found unschedulable, with their one reason. */
+  unschedulable?: readonly PortfolioAutoScheduleUnschedulable[]
+  /** Language of the readable unschedulable lines; defaults to English. */
+  language?: SchedulabilityLanguage
   capturedAt?: string
 }): string {
   const { authority, candidates } = input
+  const language: SchedulabilityLanguage = input.language ?? 'en'
+  const unschedulable = input.unschedulable ?? []
   const pairs = candidates.map(candidate => ({
     workspace: candidate.workspace,
     feature: candidate.feature,
@@ -510,6 +674,20 @@ export function buildPortfolioAutoSchedulePrompt(input: {
       + 'for every Task in the current planRequired list and never invent repositories, acceptance criteria, '
       + 'permissions or write boundaries. If delegate refuses the plan with plan-stale it issued no grant and changed '
       + 'no batch item: re-read status and delegate again with Task Packet inputs for the missing Tasks.',
+    ...(unschedulable.length === 0
+      ? []
+      : [
+          'The same sweep found these in-scope features that cannot start a run right now, each with the one '
+            + 'reason and the next step:',
+          ...unschedulable.map(row => (
+            row.feature === '*'
+              ? `- ${row.workspace}: ${schedulabilityTranslator(language)('schedulability.workspace.empty')}`
+              : `- ${row.workspace} ${renderSchedulabilityLine(row.schedulability, language)}`
+          )),
+          'Do not delegate an unschedulable pair and do not work around its reason by editing a ticket, adding a '
+            + 'spec or widening a scope. When the next step needs the human (a missing spec or non-compliant '
+            + 'tickets), say so in your short report.',
+        ]),
     'Never name a pair outside this list. The Host refuses an out-of-scope pair, and it never starts a second '
       + 'run for a feature that already has an active grant or run.',
     'worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease and the serial '
@@ -546,6 +724,8 @@ export interface PortfolioAutoSchedulerDeps {
   hasSpec?: (workspace: string, feature: string) => Promise<boolean>
   /** Injectable archive probe used by tests; the real sweep reads `.scratch/<feature>/.archive.json`. */
   isArchived?: (workspace: string, feature: string) => Promise<boolean>
+  /** Language of the readable unschedulable lines; defaults to English. */
+  language?: SchedulabilityLanguage
 }
 
 /** Optional scheduler tuning. */
@@ -579,6 +759,11 @@ export type PortfolioAutoScheduleTickStatus =
 export interface PortfolioAutoScheduleTickResult {
   status: PortfolioAutoScheduleTickStatus
   candidates: PortfolioAutoScheduleCandidate[]
+  /**
+   * In-scope pairs that cannot start a run, with the one readable reason and
+   * the next step. Empty when everything in scope is schedulable or busy.
+   */
+  unschedulable: PortfolioAutoScheduleUnschedulable[]
   message: string
 }
 
@@ -598,6 +783,12 @@ export interface PortfolioAutoScheduleState {
   nextRetryAt?: string
   /** Ready candidates that are still waiting for the controller to delegate. */
   candidates: PortfolioAutoScheduleCandidate[]
+  /**
+   * In-scope pairs that cannot start a run right now, each with the one shared
+   * reason and next step. This is what makes an unschedulable feature explain
+   * itself through `status` / `authority_status` instead of disappearing.
+   */
+  unschedulable: PortfolioAutoScheduleUnschedulable[]
   /** Readable sentence naming the wake state and what happens next. */
   message: string
 }
@@ -717,15 +908,18 @@ export function createPortfolioAutoScheduler(
   /** Durable scheduling-state fingerprint recorded by the last scan. */
   let lastScanState: string | undefined
   /** Result of the last idle scan, replayed while the backoff suppresses a rescan. */
-  let idleResult: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'message'> | undefined
+  let idleResult: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'unschedulable' | 'message'> | undefined
   /** When the next filesystem sweep is allowed while the fingerprint is unchanged. */
   let nextScanAt = 0
+  /** Fingerprint of the last logged unschedulable set, so the log line is not repeated every tick. */
+  let lastUnschedulableSignature: string | undefined
   let idleBackoffMs = initialIdleBackoffMs
 
   function publish(
     status: PortfolioAutoScheduleTickStatus,
     candidates: readonly PortfolioAutoScheduleCandidate[],
     message: string,
+    unschedulable: readonly PortfolioAutoScheduleUnschedulable[] = [],
   ): PortfolioAutoScheduleTickResult {
     const waiting = wake !== undefined && wake.attempts > 0 && candidates.length > 0
     lastState = {
@@ -738,14 +932,16 @@ export function createPortfolioAutoScheduler(
         ? { nextRetryAt: new Date(wake.lastPromptedAt + wakeRetryMs).toISOString() }
         : {}),
       candidates: [...candidates],
+      unschedulable: [...unschedulable],
       message,
     }
-    return { status, candidates: [...candidates], message }
+    return { status, candidates: [...candidates], unschedulable: [...unschedulable], message }
   }
 
   /** Forget every per-signature and per-fingerprint memo. */
   function resetSchedulingState(): void {
     wake = undefined
+    lastUnschedulableSignature = undefined
     failedSignature = undefined
     lastScanState = undefined
     idleResult = undefined
@@ -759,7 +955,7 @@ export function createPortfolioAutoScheduler(
    */
   function recordIdleScan(
     stamp: string,
-    result: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'message'>,
+    result: Pick<PortfolioAutoScheduleTickResult, 'status' | 'candidates' | 'unschedulable' | 'message'>,
     windowMs?: number,
   ): PortfolioAutoScheduleTickResult {
     lastScanState = stamp
@@ -797,6 +993,7 @@ export function createPortfolioAutoScheduler(
       return {
         status: 'busy',
         candidates: [],
+        unschedulable: [],
         message: 'The Portfolio Controller is busy with its current turn; the next sweep will retry.',
       }
     }
@@ -814,6 +1011,7 @@ export function createPortfolioAutoScheduler(
       return {
         status: idleResult.status,
         candidates: idleResult.candidates.map(candidate => ({ ...candidate, ready: [...candidate.ready] })),
+        unschedulable: idleResult.unschedulable.map(row => ({ ...row })),
         message: idleResult.message,
       }
     }
@@ -829,10 +1027,28 @@ export function createPortfolioAutoScheduler(
       ...(deps.isArchived === undefined ? {} : { isArchived: deps.isArchived }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
+    // Name the unschedulable features in the log too, once per changed set:
+    // "nothing to run" without the reason is exactly the silent skip this
+    // check exists to remove.
+    if (scan.unschedulable.length > 0) {
+      const unschedulableSignature = scan.unschedulable
+        .map(row => `${row.workspace}\u0000${row.feature}\u0000${row.schedulability.reason}`)
+        .join('\n')
+      if (unschedulableSignature !== lastUnschedulableSignature) {
+        lastUnschedulableSignature = unschedulableSignature
+        deps.runtime.warn(
+          'superagent: some features inside the authorized scope cannot be scheduled: '
+            + scan.unschedulable.map(row => `${row.workspace} ${row.feature}: ${row.schedulability.reason}`).join('; ')
+            + `. ${scan.message}`,
+        )
+      }
+    } else {
+      lastUnschedulableSignature = undefined
+    }
     const signature = signatureOf(authority, scan.candidates)
     if (scan.candidates.length === 0) {
       wake = undefined
-      return recordIdleScan(stamp, publish('no-candidates', [], scan.message))
+      return recordIdleScan(stamp, publish('no-candidates', [], scan.message, scan.unschedulable))
     }
     // A changed candidate set (a delegation appeared, a run ended, a newly
     // ready Task arrived) or a new authority is a new signature: the wake
@@ -848,6 +1064,7 @@ export function createPortfolioAutoScheduler(
             `The Portfolio Controller was woken ${wake.attempts} time(s) for ${scan.candidates.length} ready `
               + 'feature(s) but has not delegated them. Retries for this candidate set are exhausted; a new grant, '
               + 'a changed candidate set or a Host restart wakes it again.',
+            scan.unschedulable,
           ),
         )
       }
@@ -858,6 +1075,7 @@ export function createPortfolioAutoScheduler(
             `The Portfolio Controller was woken for ${scan.candidates.length} ready feature(s) `
               + `(attempt ${wake.attempts} of ${maxWakeAttempts}) but has not delegated them yet; the Host will retry at `
               + `${new Date(wake.lastPromptedAt + wakeRetryMs).toISOString()}.`,
+          scan.unschedulable,
         )
         // Back off exactly until the retry instant: no rescans meanwhile, and
         // the retry itself still happens on time.
@@ -870,6 +1088,7 @@ export function createPortfolioAutoScheduler(
         'failed',
         scan.candidates,
         'The previous wake for this exact candidate set could not be delivered; retrying later.',
+        scan.unschedulable,
       )
     }
     // The state line describes exactly the live candidate snapshot the scan in
@@ -880,6 +1099,8 @@ export function createPortfolioAutoScheduler(
     const text = buildPortfolioAutoSchedulePrompt({
       authority,
       candidates: scan.candidates,
+      unschedulable: scan.unschedulable,
+      language: deps.language ?? 'en',
       capturedAt,
     })
     try {
@@ -898,6 +1119,7 @@ export function createPortfolioAutoScheduler(
         'failed',
         scan.candidates,
         `Could not wake the Portfolio Controller: ${error instanceof Error ? error.message : String(error)}`,
+        scan.unschedulable,
       )
     }
     wake = {
@@ -917,6 +1139,7 @@ export function createPortfolioAutoScheduler(
       scan.candidates,
       `Woke the Portfolio Controller to schedule ${scan.candidates.length} ready feature(s) `
         + `(attempt ${wake.attempts} of ${maxWakeAttempts}); it has not delegated them yet.`,
+      scan.unschedulable,
     )
   }
 

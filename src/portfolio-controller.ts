@@ -32,6 +32,9 @@ import type { FeatureRunTrigger } from './task-operations.js'
 import { needYouRowHint } from './task-stage.js'
 import type { NeedYouRowKind } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
+import { classifyFeatureSchedulability, renderSchedulabilityLine } from './feature-schedulability.js'
+import { schedulabilityTickets } from './feature-schedulability-read.js'
+import type { FeatureSchedulability } from './feature-schedulability.js'
 import type { HostLanguage } from './host-language.js'
 import { isFeatureArchived } from './feature-archive.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
@@ -625,6 +628,12 @@ export interface PortfolioControllerRunRow {
    */
   runTriggers: string[]
   /**
+   * The one shared schedulability verdict of this feature, from the same check
+   * the panel renders: whether a run may start now and, when not, the single
+   * reason plus the next step.
+   */
+  schedulability: FeatureSchedulability
+  /**
    * The current `requiredPlanTaskIds` frontier: every pending Task that needs a
    * Task Packet input in a delegate plan. Re-read through `status` before
    * calling `delegate`; the wake message's ready list is only a snapshot.
@@ -961,7 +970,11 @@ function signalOption(signal: AbortSignal | undefined): { signal?: AbortSignal }
  * candidate set, so status text stays unchanged otherwise.
  */
 function autoScheduleNote(state: PortfolioAutoScheduleState | undefined): string {
-  if (state === undefined || state.awaitingStart !== true) return ''
+  if (state === undefined) return ''
+  // Report the wake state while it waits for the controller, and the
+  // unschedulable verdicts even when nothing is waiting: an in-scope feature
+  // that cannot start must never be a silent "nothing to run".
+  if (state.awaitingStart !== true && state.unschedulable.length === 0) return ''
   return ` Automatic scheduling: ${state.message}`
 }
 
@@ -1420,10 +1433,18 @@ export function createPortfolioControllerOperations(
       if (!spec.isFile()) throw new Error('not a file')
     } catch (error) {
       if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        // The same verdict sentence the panel shows, not a second wording.
         throw new WorkspaceOperationError(
           'invalid-request',
-          `Feature ${JSON.stringify(feature)} cannot be scheduled: no spec at .scratch/${feature}/spec.md. `
-            + 'The Portfolio Controller only schedules a feature that already has a spec.',
+          renderSchedulabilityLine(
+            classifyFeatureSchedulability({
+              feature,
+              hasSpec: false,
+              needsRun: false,
+              ticketCount: 0,
+            }),
+            hostLanguage(ctx),
+          ),
         )
       }
       throw error
@@ -1436,10 +1457,20 @@ export function createPortfolioControllerOperations(
     })
     const intent = featureRunIntent(readiness)
     if (!intent.needsRun) {
+      // Name the one reason: no tickets / non-compliant tickets / no ticket can
+      // start now. The panel renders this exact sentence for the same feature.
       throw new WorkspaceOperationError(
         'invalid-request',
-        `Feature ${JSON.stringify(feature)} has no ready Task to schedule; the controller delegates when the feature `
-          + 'has a ready ticket, a reviewed ticket awaiting integration, or a verification-failed blocked ticket to retry.',
+        renderSchedulabilityLine(
+          classifyFeatureSchedulability({
+            feature,
+            hasSpec: true,
+            needsRun: false,
+            ticketCount: readiness.tasks.length,
+            tickets: schedulabilityTickets(readiness.tasks),
+          }),
+          hostLanguage(ctx),
+        ),
         {
           ready: readiness.ready,
           ineligible: readiness.ineligible,
@@ -2258,6 +2289,7 @@ export function createPortfolioControllerOperations(
               review: result.review,
               unfinished: result.unfinished,
               runTriggers: [...result.runTriggers],
+              schedulability: result.schedulability,
               planRequired: requiredPlanTaskIds(result.taskSummaries),
               message: result.message,
             })
@@ -2274,7 +2306,12 @@ export function createPortfolioControllerOperations(
         message: (rows.length === 0
           ? `No run status across ${listing.length} Workspace(s).`
           : rows.map(row => `${row.workspace} ${row.feature}: ${row.status}`
-            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '))
+            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`
+            + (row.schedulability.schedulable
+              || row.schedulability.reason === 'run-active'
+              || row.schedulability.reason === 'archived'
+              ? ''
+              : ` — ${renderSchedulabilityLine(row.schedulability, hostLanguage(ctx))}`)).join('; '))
           + autoScheduleNote(autoSchedule),
       }
     },
