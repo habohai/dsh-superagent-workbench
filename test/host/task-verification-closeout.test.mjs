@@ -27,6 +27,7 @@ let adapterCounter = 0
 let verifyCommand
 
 const VERIFY_SCRIPT = `import { appendFileSync, readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 const cwd = process.cwd()
 const workspace = dirname(cwd)
@@ -34,8 +35,17 @@ let control = {}
 try {
   control = JSON.parse(readFileSync(join(workspace, '.verify-control.json'), 'utf8'))
 } catch {}
+const mode = control.default ?? 'pass'
 appendFileSync(join(workspace, '.verify-runs'), basename(cwd) + '\\n')
-if ((control.default ?? 'pass') === 'fail') {
+if (mode === 'bump-always') {
+  execFileSync('git', [
+    '-c', 'user.name=Verification Race',
+    '-c', 'user.email=verification-race@example.invalid',
+    'commit', '--allow-empty', '-m', 'another feature merged while closeout verification ran',
+  ], { cwd, stdio: 'ignore' })
+  process.exit(0)
+}
+if (mode === 'fail') {
   process.stderr.write('closeout verification failed intentionally\\n')
   process.exit(1)
 }
@@ -262,4 +272,60 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   're-running verification does not accumulate a duplicate integration evidence entry')
   assert.equal((await verificationRuns(workspace)).length, 2,
     'the only command run by the next authorization was the verification re-run')
+})
+
+test('a closeout verification whose HEAD keeps moving is superseded, not failed, and stays rerunnable', async () => {
+  const provider = nextProvider('superseded')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+    'demo/02': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-closeout-superseded', provider)
+  await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
+  await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'bump-always' }), 'utf8')
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent)
+  const first = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: firstGrant,
+    plan: [runPlan('demo', '01'), runPlan('demo', '02')],
+  })
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-superseded',
+    'a moved HEAD is not verification-failed')
+  assert.equal(first.result.value.stopTaskId, 'demo/02')
+  assert.match(first.result.value.stopMessage, /superseded, not a failure/)
+  assert.match(first.result.value.stopMessage, /HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/)
+  assert.equal(workerStarts.length, 2)
+  assert.equal((await verificationRuns(workspace)).length, 2,
+    'the closeout verification ran once and was requeued once')
+
+  const secondTicketPath = join(workspace, '.scratch', 'demo', 'issues', '02-second.md')
+  const raced = await readFile(secondTicketPath, 'utf8')
+  assert.match(raced, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(raced, /Post-integration verification superseded/)
+  assert.doesNotMatch(raced, /Post-integration verification failed/)
+  assert.match(raced, /HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/)
+
+  // A new authorization re-runs only verification, now against a stable HEAD.
+  await writeFile(join(workspace, '.verify-control.json'), JSON.stringify({ default: 'pass' }), 'utf8')
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent)
+  const second = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: secondGrant,
+    plan: [],
+  })
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.equal(workerStarts.length, 2, 'the verification-only re-run dispatched no Worker again')
+  assert.equal((await verificationRuns(workspace)).length, 3)
+  assert.match(await readFile(secondTicketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
 })

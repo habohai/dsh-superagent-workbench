@@ -140,9 +140,17 @@ export function createIntegrationQueue(
       return
     }
     const verificationFailure = integrated.verification?.outcome === 'failed'
-    const message = `Task ${taskId} integration stopped and the Task is blocked: ${integrated.message}`
+    // A superseded verification is a concurrent-merge race, not a code
+    // failure: the Task is blocked only for a verification-only re-run, so the
+    // run reports its own stop reason instead of `verification-failed`.
+    const verificationSuperseded = integrated.verification?.outcome === 'superseded'
+    const message = verificationSuperseded
+      ? `Task ${taskId} integration is blocked only for a verification-only re-run: ${integrated.message}`
+      : `Task ${taskId} integration stopped and the Task is blocked: ${integrated.message}`
     run.stop = run.stop ?? {
-      reason: verificationFailure ? 'verification-failed' : 'integration-blocked',
+      reason: verificationSuperseded
+        ? 'verification-superseded'
+        : verificationFailure ? 'verification-failed' : 'integration-blocked',
       taskId,
       message,
     }
@@ -160,7 +168,9 @@ export function createIntegrationQueue(
     recordTaskResult({
       taskId,
       execution,
-      outcome: verificationFailure ? 'verification-blocked' : 'integration-blocked',
+      outcome: verificationSuperseded
+        ? 'verification-superseded'
+        : verificationFailure ? 'verification-blocked' : 'integration-blocked',
       attempts: attempts.get(taskId) ?? 0,
       retried: (attempts.get(taskId) ?? 0) > 1,
       ...(contextRecordId === undefined ? {} : { contextRecordId }),
@@ -168,7 +178,9 @@ export function createIntegrationQueue(
     })
     await updateRunTask(taskId, {
       execution,
-      lastOutcome: verificationFailure ? 'verification-blocked' : 'integration-blocked',
+      lastOutcome: verificationSuperseded
+        ? 'verification-superseded'
+        : verificationFailure ? 'verification-blocked' : 'integration-blocked',
     })
   }
 
@@ -269,6 +281,32 @@ export function createIntegrationQueue(
       if (closeout && repo !== undefined && !closeoutVerifiedRepos.includes(repo)) {
         closeoutVerifiedRepos.push(repo)
       }
+      return
+    }
+    if (verified.outcome === 'superseded') {
+      // The requeued verification raced again (or a closeout pass did): this is
+      // not a code failure, but the verdict is unusable, so the run stops with
+      // its own reason and the Task stays blocked for the verification retry.
+      const message = closeout
+        ? `Closeout verification for repository ${JSON.stringify(repo ?? '')} is superseded, not failed: ${verified.message}`
+        : `Post-integration verification for Task ${taskId} is superseded, not failed: ${verified.message}`
+      run.stop = run.stop ?? { reason: 'verification-superseded', taskId, message }
+      if (closeout) {
+        const completedIndex = completedTaskIds.indexOf(taskId)
+        if (completedIndex !== -1) completedTaskIds.splice(completedIndex, 1)
+      }
+      recordTaskResult({
+        taskId,
+        execution: verified.task.execution,
+        outcome: 'verification-superseded',
+        attempts: attempts.get(taskId) ?? 0,
+        retried: closeout ? (attempts.get(taskId) ?? 0) > 1 : false,
+        message,
+      })
+      await updateRunTask(taskId, {
+        execution: verified.task.execution,
+        lastOutcome: 'verification-superseded',
+      })
       return
     }
     if (verified.outcome === 'failed') {

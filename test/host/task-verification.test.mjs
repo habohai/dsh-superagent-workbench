@@ -25,7 +25,8 @@ const disposers = []
 let adapterCounter = 0
 let verifyCommand
 
-const VERIFY_SCRIPT = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+const VERIFY_SCRIPT = `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 
 const cwd = process.cwd()
@@ -38,6 +39,27 @@ try {
 const mode = control[slot] ?? control.default ?? 'pass'
 appendFileSync(join(workspace, '.verify-runs'), slot + '\\n')
 process.stdout.write('verify ' + slot + ' mode=' + mode + '\\n')
+// Simulate another feature merging into the same requirement worktree while
+// the verification command is running: an empty commit advances HEAD without
+// touching the tree the command is reading.
+function bumpHead() {
+  execFileSync('git', [
+    '-c', 'user.name=Verification Race',
+    '-c', 'user.email=verification-race@example.invalid',
+    'commit', '--allow-empty', '-m', 'another feature merged while verification ran',
+  ], { cwd, stdio: 'ignore' })
+}
+if (mode === 'bump' || mode === 'bump-fail' || mode === 'bump-always') {
+  const marker = join(workspace, '.verify-bumped')
+  const first = mode === 'bump-always' || !existsSync(marker)
+  if (first && mode !== 'bump-always') writeFileSync(marker, '1\\n')
+  if (first) bumpHead()
+  if (mode === 'bump-fail' && first) {
+    process.stderr.write('verification failed intentionally during the raced run for ' + slot + '\\n')
+    process.exit(1)
+  }
+  process.exit(0)
+}
 if (mode === 'fail') {
   process.stderr.write('verification failed intentionally for ' + slot + '\\n')
   process.exit(1)
@@ -598,4 +620,106 @@ test('superagent_task integrate re-runs only verification for a verification-blo
   assert.equal(executionEntries(ticket).filter(entry => entry.status === 'done'
     && entry.reference === 'integration:demo/01').length, 1,
   'the superagent_task integrate retry path records the same integration evidence')
+})
+
+test('a requirement HEAD advanced by another feature during verification is requeued once and still passes', async () => {
+  const provider = nextProvider('head-move')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-head-move', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'bump' })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed', result.result.value.stopMessage ?? '')
+  assert.equal(result.result.value.stopReason, undefined)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the raced verification was requeued automatically exactly once')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /requeued verification once/)
+  const move = /HEAD moved from ([0-9a-f]{40}) to ([0-9a-f]{40})/.exec(ticket)
+  assert.ok(move, 'the record states HEAD moved from <old> to <new>: ' + ticket)
+  assert.notEqual(move[1], move[2])
+  assert.equal(runGit(['cat-file', '-t', move[1]], requirement).trim(), 'commit')
+  assert.equal(runGit(['cat-file', '-t', move[2]], requirement).trim(), 'commit')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), move[2],
+    'the requeued verification judged the new HEAD and the Task still reached done')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
+})
+
+test('a verification failure from a run whose HEAD moved is discarded and the requeued run decides', async () => {
+  const provider = nextProvider('head-move-fail')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-head-move-fail', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'bump-fail' })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed', result.result.value.stopMessage ?? '')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'])
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.doesNotMatch(ticket, /verification failed intentionally during the raced run/,
+    'the failed verdict from the run whose HEAD moved is not recorded')
+  assert.match(ticket, /HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/)
+  assert.match(ticket, /requeued verification once/)
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+})
+
+test('a requirement HEAD that keeps moving makes verification superseded, not failed, and the next authorization re-runs it', async () => {
+  const provider = nextProvider('head-race')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-head-race', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'bump-always' })
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-superseded',
+    'a moved HEAD is a distinct rerun state, never verification-failed')
+  assert.match(first.result.value.stopMessage, /superseded, not a failure/)
+  assert.match(first.result.value.stopMessage, /HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/)
+  assert.equal(workerStarts.length, 1)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the verification ran once and was requeued once; the requeue raced too')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /Post-integration verification for repository "repo-a" is superseded/)
+  assert.doesNotMatch(ticket, /Post-integration verification failed/)
+  assert.match(ticket, /HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/)
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), true,
+    'the merged scene and the task worktree are preserved, not rolled back')
+
+  // The next authorization re-runs only verification, now against a stable HEAD.
+  await setVerifyControl(workspace, { default: 'pass' })
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.deepEqual(second.result.value.dispatchedTaskIds, [], 'no Worker is re-dispatched')
+  assert.equal(workerStarts.length, 1)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a', 'repo-a'])
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
 })
