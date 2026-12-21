@@ -1,0 +1,223 @@
+/**
+ * Real Host acceptance for progress-notify/02: the plugin provides the Host
+ * notification sender, and implementation A delivers through the Feishu
+ * gateway's `feishu_send_to_chat` tool when it exists. With no gateway the
+ * send degrades quietly (warning, no throw, no delivery, no run/ticket
+ * change); with a fake gateway the exact message the template rendered is
+ * delivered once and deduplicated by ticket 01's state version.
+ *
+ * The test boots the real DSH Host and uses the real `ctx.tools.execute`
+ * pipeline for the tool call; only the Feishu gateway tool itself is fake.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+
+const CHAT = 'oc_progress_notify'
+const THREAD = 'om_progress_notify'
+const FEATURE = 'demo'
+const SESSION = 'progress-notify-main'
+const NOW = '2026-12-21T12:00:00.000Z'
+
+let host
+let modules
+
+before(async () => {
+  host = await openRealHost({ bundle: true })
+  const load = name => import(pathToFileURL(join(host.workspace, 'lib', name)).href)
+  modules = {
+    directory: await load('conversation-directory.js'),
+    events: await load('notification-events.js'),
+    operations: await load('notify-operations.js'),
+    send: await load('notification-send.js'),
+    store: await load('notification-store.js'),
+    transport: await load('notification-transport.js'),
+  }
+})
+
+after(async () => {
+  await host?.close()
+})
+
+async function createRuntime(workspace) {
+  const root = await mkdtemp(join(host.home, 'progress-notify-'))
+  const file = join(root, 'notifications.json')
+  const directory = modules.directory.createMemoryConversationDirectory([
+    { conversation: { chatId: CHAT, threadId: THREAD }, sessionId: SESSION },
+  ])
+  const store = new modules.store.NotificationStore(file)
+  const operations = modules.operations.createNotifyOperations({
+    store,
+    directory,
+    language: 'en',
+    now: () => Date.parse(NOW),
+  })
+  const warnings = []
+  const transport = modules.transport.createToolNotifyTransport({
+    tools: host.ctx.tools,
+    warn: message => warnings.push(message),
+  })
+  const sender = modules.send.createNotificationSender({
+    store,
+    operations,
+    transport,
+    language: 'en',
+    warn: message => warnings.push(message),
+  })
+  return { root, file, directory, store, operations, transport, sender, warnings }
+}
+
+async function createFeatureWorkspace(label) {
+  const workspace = join(await mkdtemp(join(host.home, `${label}-`)), 'workspace')
+  const issues = join(workspace, '.scratch', FEATURE, 'issues')
+  await mkdir(issues, { recursive: true })
+  const ticketPath = join(issues, '01-first.md')
+  const ticket = [
+    '# 01: first ticket',
+    '',
+    '**Status:** ready-for-agent',
+    '**Execution:** blocked',
+    '',
+  ].join('\n')
+  await writeFile(ticketPath, ticket, 'utf8')
+  return { workspace, ticketPath, ticket }
+}
+
+async function subscribe(runtime, workspace) {
+  await runtime.store.run(state => modules.store.subscribe(state, {
+    chatId: CHAT,
+    threadId: THREAD,
+    workspace,
+    feature: FEATURE,
+    by: 'human',
+    at: NOW,
+  }))
+}
+
+function needsHumanEvent(workspace, version) {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature: FEATURE,
+    stateVersion: version,
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'blocked',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }],
+  }
+}
+
+test('the plugin provides one Host notification sender under superagentNotify', () => {
+  const provided = host.ctx.get(modules.send.NOTIFY_SENDER_SERVICE_NAME)
+  assert.ok(provided, 'the plugin provides the notification sender service')
+  assert.equal(typeof provided.publish, 'function')
+  assert.equal(typeof provided.send, 'function')
+})
+
+test('without a Feishu gateway the send warns, sends nothing and changes no run or ticket state', async () => {
+  assert.equal(
+    host.ctx.tools.get(modules.transport.FEISHU_SEND_TOOL_NAME),
+    undefined,
+    'the real Feishu gateway tool is not installed in this host',
+  )
+  const { workspace, ticketPath, ticket } = await createFeatureWorkspace('missing-gateway')
+  const runtime = await createRuntime(workspace)
+  try {
+    await subscribe(runtime, workspace)
+    const result = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#2'))
+    assert.equal(result.results.length, 1)
+    assert.equal(result.results[0].outcome, 'failed')
+    assert.ok(result.results[0].code, 'the failure carries a stable transport code')
+    assert.equal(runtime.warnings.length, 1)
+    assert.match(runtime.warnings[0], /not sent|not delivered|refused/u)
+
+    const state = await runtime.store.read()
+    assert.deepEqual(state.lastSent, {}, 'a failed send records no dedupe version')
+    assert.equal(await readFile(ticketPath, 'utf8'), ticket, 'the ticket file is untouched')
+  } finally {
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a fake feishu_send_to_chat delivers the rendered template once and dedupes it', async () => {
+  const calls = []
+  const tool = modules.transport.FEISHU_SEND_TOOL_NAME
+  const { defineTool } = await import('@deepseek-ai/dsh-tools')
+  const dispose = host.ctx.tools.register(defineTool({
+    name: tool,
+    description: 'Fake Feishu gateway used by the progress-notify host test.',
+    parameters: {
+      chat: { type: 'string', required: true },
+      text: { type: 'string', required: true },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          chat: { type: 'string' },
+          messageId: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `sent to ${String(value.chat)}` }],
+    },
+    async execute(args) {
+      calls.push(args)
+      return { ok: true, chat: args.chat, messageId: 'om_fake_message' }
+    },
+  }))
+
+  const { workspace } = await createFeatureWorkspace('fake-gateway')
+  const runtime = await createRuntime(workspace)
+  try {
+    await subscribe(runtime, workspace)
+    const event = needsHumanEvent(workspace, 'needs-human:01-first@blocked#2')
+
+    const first = await runtime.sender.publish(event)
+    assert.deepEqual(
+      first.results.map(entry => [entry.chatId, entry.outcome]),
+      [[CHAT, 'sent']],
+      'the subscribed chat receives the event',
+    )
+    assert.equal(calls.length, 1, 'the gateway tool ran exactly once')
+    assert.equal(calls[0].chat, THREAD, 'a thread-targeted send names the topic id, as the gateway contract documents')
+    assert.match(calls[0].text, /\[Superagent needs a human\] demo/u)
+    assert.match(calls[0].text, /What happened:/u)
+    assert.match(calls[0].text, /What you need to do:/u)
+    assert.match(calls[0].text, /01-first/u)
+    assert.match(calls[0].text, /\.scratch\/demo\/issues\/01-first\.md/u)
+
+    const state = await runtime.store.read()
+    assert.equal(Object.keys(state.lastSent).length, 1, 'the sent state version is recorded')
+
+    const second = await runtime.sender.publish(event)
+    assert.equal(second.results[0].outcome, 'suppressed')
+    assert.equal(calls.length, 1, 'the same state version is not sent twice')
+
+    // A new state version is a new event and is delivered.
+    const third = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#3'))
+    assert.equal(third.results[0].outcome, 'sent')
+    assert.equal(calls.length, 2)
+
+    // Once unsubscribed, nothing is sent.
+    await runtime.store.run(state => modules.store.unsubscribe(state, {
+      chatId: CHAT,
+      threadId: THREAD,
+      workspace,
+      feature: FEATURE,
+    }))
+    const fourth = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#4'))
+    assert.deepEqual(fourth.results, [])
+    assert.equal(calls.length, 2)
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
