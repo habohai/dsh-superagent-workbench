@@ -91,7 +91,7 @@ export interface NotificationBucket {
 }
 
 /** Why one buffered event is waiting instead of having been sent. */
-export type PendingNotificationReason = 'coalesce-window' | 'rate-limit'
+export type PendingNotificationReason = 'coalesce-window' | 'rate-limit' | 'quiet-hours'
 
 /** One buffered event waiting for its coalescing window, rate-limit digest or quiet hours. */
 export interface PendingNotification extends ConversationRef {
@@ -112,7 +112,8 @@ export interface PendingNotification extends ConversationRef {
   /**
    * Why this entry waits. Absent (or `coalesce-window`) is ticket 03's
    * ten-minute window; `rate-limit` marks overflow the token bucket folded and
-   * will send as one digest. Ticket 05 adds its quiet-hours value.
+   * will send as one digest; `quiet-hours` marks an event held until the next
+   * `notify.quietHours.digestAt` (ticket 05).
    */
   reason?: PendingNotificationReason
 }
