@@ -124,7 +124,8 @@
 
 ### 集成与清理
 
-- **Workspace 串行集成队列**：建 task worktree、集成 merge、集成后验证（含验证重跑与 closeout）都先提交到每 Workspace 一条的持久队列（`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`）；Host 后台消费者每 Workspace 一个、一次只消化一个请求，不创建也不占用模型 Session。请求记录 `id`、`workspace`、`feature`、`task`、`submitter`、`status`（`queued` / `running` / `done` / `blocked` / `failed`）、`attempts`、`result`，写入沿用串行读改写 + 临时文件 + rename。它是队列而不是锁：同一 `(kind, feature, task, repos, closeout)` 的重复提交加入现有请求（已完成的 `integrate` 结果直接复用，不会二次 merge）；一个请求失败/冲突记录可读原因并继续处理后面的请求；重启时把上次遗留的 `running` 请求重新排队。
+- **Workspace 分成两条串行车道**（portfolio-control/10）：**集成车道**（建 task worktree → 集成 merge）与**验证车道**（集成后验证，含验证重跑与 closeout）各自每 Workspace 一条串行队列。这样某张票在验证（可能几分钟）时，下一张票仍能建 worktree 并派 Worker——之前两者挤在一条队列里，稳态并发被压到 1。同一 Workspace 的验证仍然串行，不放宽验证闸门的判定。
+- **集成队列的存储与消费者**：上述两类请求都写进每 Workspace 一份的持久队列（`$DSH_HOME/data/dsh-superagent-workbench/integration-queue.json`）；Host 后台消费者每 Workspace 一个、一次只消化一个请求，不创建也不占用模型 Session。请求记录 `id`、`workspace`、`feature`、`task`、`submitter`、`status`（`queued` / `running` / `done` / `blocked` / `failed`）、`attempts`、`result`，写入沿用串行读改写 + 临时文件 + rename。它是队列而不是锁：同一 `(kind, feature, task, repos, closeout)` 的重复提交加入现有请求（已完成的 `integrate` 结果直接复用，不会二次 merge）；一个请求失败/冲突记录可读原因并继续处理后面的请求；重启时把上次遗留的 `running` 请求重新排队。
 - **提交后不等、阻塞等待与唤醒**：run loop 把 worktree / merge / verify 请求入队后立即继续派发其它就绪 Task；没有 in-flight Worker 且只剩队列请求时，它在**同一次 `superagent_run start` 调用里阻塞等待**（run 记录 `status: waiting-integration`，持久化在 `runs.json`），队列请求终态后继续——turn 不结束，DSH「子智能体」栏显示 running。abort 返回可恢复的 `waiting-integration`（不记 run-failed）；stop 经 stopInterrupt 打断等待；Host 重启时扫 waiting-integration 的 run 补发唤醒；对阻塞中的编排者不发过期 wake；不设等待上限。grant 仍为 `started`、不当作终态。领域主责不再有直连 `start` 路径；所有 start 都来自绑定 grant 的编排者。
 - 只集成执行状态为 `review` 且最新 Report 为 `done` 的 Task。
 - 合并前预检：需求 Worktree 干净、任务分支/worktree 存在、所有变更路径在分配范围内。
