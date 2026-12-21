@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { Config } from '../src/config.js'
+import { Config, DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
 
 const validate = Config as unknown as (value: unknown) => {
   worker: { maxConcurrent: number; globalMaxConcurrent: number }
   git: { timeoutMs: number; concurrency: number }
   run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number }
   verify: { timing: string; repos: Record<string, { command: string; timeoutMs: number }> }
+  notify: {
+    coalesce: { windowMs: number; maxEvents: number }
+    bucket: { capacity: number; refillMs: number }
+  }
 }
 
 describe('Config', () => {
@@ -16,6 +20,7 @@ describe('Config', () => {
       git: { timeoutMs: 120_000, concurrency: 4 },
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 },
       verify: { timing: 'each', repos: {} },
+      notify: DEFAULT_NOTIFY_CONFIG,
     })
   })
 
@@ -29,6 +34,7 @@ describe('Config', () => {
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000 },
       verify: { timing: 'each', repos: {} },
+      notify: DEFAULT_NOTIFY_CONFIG,
     })
   })
 
@@ -117,5 +123,34 @@ describe('Config', () => {
       () => validate({ verify: { repos: { 'repo-a': { command: 'pnpm check', timeoutMs: 0 } } } }),
       /verify\.repos/,
     )
+  })
+
+  test('defaults the coalescing window to ten minutes and the bucket to six per hour', () => {
+    const notify = validate({}).notify
+    assert.deepEqual(notify, DEFAULT_NOTIFY_CONFIG)
+    assert.equal(notify.coalesce.windowMs, 600_000)
+    assert.equal(notify.coalesce.maxEvents, 10)
+    assert.equal(notify.bucket.capacity, 6)
+    assert.equal(notify.bucket.refillMs, 600_000)
+  })
+
+  test('accepts notification policy overrides and fills omitted values', () => {
+    const notify = validate({
+      notify: {
+        coalesce: { windowMs: 60_000 },
+        bucket: { capacity: 3 },
+      },
+    }).notify
+    assert.deepEqual(notify, {
+      coalesce: { windowMs: 60_000, maxEvents: 10 },
+      bucket: { capacity: 3, refillMs: 600_000 },
+    })
+  })
+
+  test('rejects an invalid notification window, buffer cap or bucket capacity', () => {
+    assert.throws(() => validate({ notify: { coalesce: { windowMs: 0 } } }), /notify\.coalesce\.windowMs/u)
+    assert.throws(() => validate({ notify: { coalesce: { maxEvents: 0 } } }), /notify\.coalesce\.maxEvents/u)
+    assert.throws(() => validate({ notify: { bucket: { capacity: 0 } } }), /notify\.bucket\.capacity/u)
+    assert.throws(() => validate({ notify: { bucket: { refillMs: 10 } } }), /notify\.bucket\.refillMs/u)
   })
 })

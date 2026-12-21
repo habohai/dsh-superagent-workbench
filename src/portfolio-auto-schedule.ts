@@ -726,6 +726,14 @@ export interface PortfolioAutoSchedulerDeps {
   isArchived?: (workspace: string, feature: string) => Promise<boolean>
   /** Language of the readable unschedulable lines; defaults to English. */
   language?: SchedulabilityLanguage
+  /**
+   * Optional work to piggyback on this scheduler's existing interval.
+   *
+   * The notification policy (progress-notify/03) uses it to evaluate due
+   * coalescing windows and refill token buckets; it deliberately starts no
+   * timer of its own. A rejection is logged and never stops the sweep.
+   */
+  onTick?: () => Promise<unknown> | void
 }
 
 /** Optional scheduler tuning. */
@@ -1144,6 +1152,16 @@ export function createPortfolioAutoScheduler(
   }
 
   function runTick(): void {
+    // Piggyback periodic work on the interval that already exists. It runs
+    // even while a sweep is in flight, so a slow scan cannot starve it, and
+    // its failure is logged without affecting scheduling.
+    if (deps.onTick !== undefined) {
+      void Promise.resolve()
+        .then(() => deps.onTick?.())
+        .catch((error: unknown) => {
+          deps.runtime.warn('superagent: a periodic scheduler hook failed', error)
+        })
+    }
     if (inFlight) return
     inFlight = true
     void tick()

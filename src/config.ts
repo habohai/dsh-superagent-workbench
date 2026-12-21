@@ -25,6 +25,62 @@ export interface VerificationConfig {
 /** Default per-command verification timeout in milliseconds. */
 export const DEFAULT_VERIFY_TIMEOUT_MS = 600_000
 
+/** Default coalescing window: one feature's events inside ten minutes become one message. */
+export const DEFAULT_NOTIFY_COALESCE_WINDOW_MS = 600_000
+
+/**
+ * Default safety cap on one feature's pending buffer. Reaching it flushes the
+ * window early; it is deliberately generous because the ten-minute window is
+ * the normal trigger.
+ */
+export const DEFAULT_NOTIFY_COALESCE_MAX_EVENTS = 10
+
+/** Default per-chat token bucket capacity: six messages per hour. */
+export const DEFAULT_NOTIFY_BUCKET_CAPACITY = 6
+
+/** Default token refill cadence: one token every ten minutes (six per hour). */
+export const DEFAULT_NOTIFY_BUCKET_REFILL_MS = 600_000
+
+/** Coalescing-window settings (progress-notify/03). */
+export interface NotificationCoalesceConfig {
+  /** Milliseconds one feature's first buffered event waits before it is sent. */
+  windowMs: number
+  /** Pending events for one feature that flush the window early. */
+  maxEvents: number
+}
+
+/** Per-chat token-bucket settings (progress-notify/03). */
+export interface NotificationBucketConfig {
+  /** Messages one chat may send before overflow is folded. */
+  capacity: number
+  /** Milliseconds between two refilled tokens. */
+  refillMs: number
+}
+
+/**
+ * Progress-notification policy settings.
+ *
+ * Ticket 03 owns the coalescing window and the token bucket; ticket 05 extends
+ * the same section with `quietHours`. Every value is Config-overridable so the
+ * defaults below can be tuned without changing code.
+ */
+export interface NotifyConfig {
+  coalesce: NotificationCoalesceConfig
+  bucket: NotificationBucketConfig
+}
+
+/** Spec defaults for the notification policy. */
+export const DEFAULT_NOTIFY_CONFIG: NotifyConfig = {
+  coalesce: {
+    windowMs: DEFAULT_NOTIFY_COALESCE_WINDOW_MS,
+    maxEvents: DEFAULT_NOTIFY_COALESCE_MAX_EVENTS,
+  },
+  bucket: {
+    capacity: DEFAULT_NOTIFY_BUCKET_CAPACITY,
+    refillMs: DEFAULT_NOTIFY_BUCKET_REFILL_MS,
+  },
+}
+
 /** Deployment-facing settings for the Superagent Workbench plugin. */
 export interface Config {
   /** Formal Worker scheduling. */
@@ -54,6 +110,8 @@ export interface Config {
   }
   /** Post-integration full verification from plugin Config, per repository slot. */
   verify: VerificationConfig
+  /** Progress-notification coalescing and rate limiting (ticket 05 adds quiet hours). */
+  notify: NotifyConfig
 }
 
 /**
@@ -82,4 +140,20 @@ export const Config: z<Config> = z.object({
       timeoutMs: z.natural().min(1).default(DEFAULT_VERIFY_TIMEOUT_MS),
     })).default({}),
   }).default({ timing: 'each', repos: {} }),
+  notify: z.object({
+    coalesce: z.object({
+      windowMs: z.natural().min(1_000).default(DEFAULT_NOTIFY_COALESCE_WINDOW_MS),
+      maxEvents: z.natural().min(1).default(DEFAULT_NOTIFY_COALESCE_MAX_EVENTS),
+    }).default({
+      windowMs: DEFAULT_NOTIFY_COALESCE_WINDOW_MS,
+      maxEvents: DEFAULT_NOTIFY_COALESCE_MAX_EVENTS,
+    }),
+    bucket: z.object({
+      capacity: z.natural().min(1).default(DEFAULT_NOTIFY_BUCKET_CAPACITY),
+      refillMs: z.natural().min(1_000).default(DEFAULT_NOTIFY_BUCKET_REFILL_MS),
+    }).default({
+      capacity: DEFAULT_NOTIFY_BUCKET_CAPACITY,
+      refillMs: DEFAULT_NOTIFY_BUCKET_REFILL_MS,
+    }),
+  }).default(DEFAULT_NOTIFY_CONFIG),
 })
