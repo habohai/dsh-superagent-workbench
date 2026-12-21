@@ -159,6 +159,7 @@ function createPanelHarness(
             type: 'contract',
             source: '/src/contract',
             branch: 'main',
+            branchSource: 'integration-branch',
             directory: 'contract-one',
             contractTag: '-',
             priority: 2,
@@ -641,7 +642,7 @@ test('the panel Client uses one Workspace entry: Host detection first, then the 
       )),
       [
         ['dev', 'git@example.com:one.git', 'feat/one', 'dev-one'],
-        ['contract', '/src/contract', 'main', 'contract-one'],
+        ['contract', '/src/contract', 'main (integration branch; will be checked out)', 'contract-one'],
       ],
       'each preview row shows type, source, branch and slot',
     )

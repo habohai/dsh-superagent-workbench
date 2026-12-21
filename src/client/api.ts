@@ -268,6 +268,14 @@ export interface WorkspaceDetectResult {
   message: string
 }
 
+/** Where a migration row's checkout branch was resolved from. */
+export type WorkspaceMigrationBranchSource =
+  | 'worktree'
+  | 'metadata-branch'
+  | 'v2-table'
+  | 'legacy-table'
+  | 'integration-branch'
+
 /** One recognized repository row of a migration preview. */
 export interface WorkspaceMigrationRow {
   /** Flat slot the new Workspace would use. */
@@ -275,8 +283,16 @@ export interface WorkspaceMigrationRow {
   type: RepositoryKind
   /** Clone source (URL or local path); empty when the old directory has no clue. */
   source: string
-  /** Branch the repository stood on in the old directory; empty when unknown. */
+  /**
+   * The one branch this row is checked out on: the branch the preview shows,
+   * the clone receives, and the new WORKSPACE.md records. Empty when unknown.
+   */
   branch: string
+  /**
+   * Where `branch` was resolved from; `integration-branch` means the row will
+   * check out the old metadata's integrationBranch and the panel labels it.
+   */
+  branchSource?: WorkspaceMigrationBranchSource
   /** Path of the repository inside the old directory. */
   directory: string
   /** The contract tag is unknown in a preview, so it is always `-`. */
@@ -744,12 +760,21 @@ export function readWorkspaceDetectResult(value: unknown): WorkspaceDetectResult
   )
 }
 
+function isWorkspaceMigrationBranchSource(value: unknown): value is WorkspaceMigrationBranchSource {
+  return value === 'worktree'
+    || value === 'metadata-branch'
+    || value === 'v2-table'
+    || value === 'legacy-table'
+    || value === 'integration-branch'
+}
+
 function isWorkspaceMigrationRow(value: unknown): value is WorkspaceMigrationRow {
   return isJsonRecord(value)
     && typeof value.slot === 'string' && value.slot !== ''
     && isRepositoryKind(value.type)
     && typeof value.source === 'string'
     && typeof value.branch === 'string'
+    && (value.branchSource === undefined || isWorkspaceMigrationBranchSource(value.branchSource))
     && typeof value.directory === 'string'
     && typeof value.contractTag === 'string'
     && typeof value.priority === 'number' && Number.isInteger(value.priority)

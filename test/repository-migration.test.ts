@@ -213,6 +213,7 @@ test('the feat-llm-evaluation-v2 shape maps contract / reference / dev rows with
     assert.equal(infraRow.priority, 2)
     assert.equal(infraRow.contractTag, '-')
     assert.equal(infraRow.branch, branch)
+    assert.equal(infraRow.branchSource, 'worktree', 'the old worktree branch is the one source of the checkout branch')
     assert.equal(await realpath(infraRow.source), await realpath(infra))
 
     const referenceRow = rowOf(preview.rows, 'taichu-model-service')
@@ -222,6 +223,7 @@ test('the feat-llm-evaluation-v2 shape maps contract / reference / dev rows with
     assert.equal(referenceRow.directory, 'refs/taichu-model-service.git')
     assert.equal(referenceRow.source, model, 'refs[].source is used as the clone source')
     assert.equal(referenceRow.branch, 'master', 'a detached reference keeps the recorded refs[].branch')
+    assert.equal(referenceRow.branchSource, 'metadata-branch')
     assert.equal(referenceRow.ref, 'origin/master')
 
     for (const slot of ['taichu-studio', 'taichu-web', 'taichuyun-web']) {
@@ -230,6 +232,7 @@ test('the feat-llm-evaluation-v2 shape maps contract / reference / dev rows with
       assert.equal(row.recognizedBy, 'root-git-repositories')
       assert.equal(row.priority, 5)
       assert.equal(row.branch, branch)
+      assert.equal(row.branchSource, 'worktree')
       assert.equal(row.directory, slot)
       assert.equal(await realpath(row.source), await realpath(join(sources, slot)))
       assert.equal(row.contractTag, '-')
@@ -244,11 +247,22 @@ test('the feat-llm-evaluation-v2 shape maps contract / reference / dev rows with
     assert.equal(preview.recognitions[3]?.present, true, 'the refs/ layout is recognized')
     assert.equal(preview.recognitions[4]?.present, true)
 
+    // The old metadata's integrationBranch (dev) is a different fact from the
+    // worktree's branch: the preview stays on the worktree branch and says the
+    // integrationBranch was not used, instead of quietly mixing the two.
+    for (const slot of ['taichu-studio', 'taichu-web']) {
+      assert.ok(
+        preview.warnings.some(warning => warning.includes(`"${slot}"`) && /integrationBranch "dev" was not used/.test(warning)),
+        `the preview explains that ${slot}'s integrationBranch was not used`,
+      )
+    }
+
     const message = renderMigrationPreview(preview)
     assert.match(message, /nothing was created/)
     for (const slot of ['taichu-infra-api', 'taichu-model-service', 'taichu-studio', 'taichu-web', 'taichuyun-web']) {
       assert.ok(message.includes(slot), `the message lists ${slot}`)
     }
+    assert.match(message, /@ feat\/llm-evaluation-v2/u, 'the preview shows the worktree branch, not integrationBranch')
   } finally {
     await rm(base, { recursive: true, force: true })
   }
@@ -411,6 +425,59 @@ test('unreadable metadata warns instead of failing, and metadata-only rows are f
       () => inspectWorkbenchMigration({ root: join(base, 'file.txt') }),
       (error: unknown) => error instanceof RepositoryMigrationError && error.code === 'migration-source-invalid',
     )
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test('an integrationBranch is only a fallback and the preview marks the checkout explicitly', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'migration-integration-branch-'))
+  try {
+    const oldRoot = join(base, 'old-workbench')
+    await mkdir(oldRoot, { recursive: true })
+    const sources = join(base, 'sources')
+    await mkdir(sources, { recursive: true })
+    const svc = await createGitRepo(join(sources, 'svc'))
+    // A detached worktree has no current branch, so only integrationBranch
+    // can name the checkout.
+    addDetachedWorktree(svc, join(oldRoot, 'svc'), 'main')
+    await writeFile(join(oldRoot, '.dsh-workspace.json'), JSON.stringify({
+      version: 1,
+      repos: { svc: { kind: 'dev', integrationBranch: 'dev' } },
+    }), 'utf8')
+
+    const preview = await inspectWorkbenchMigration({ root: oldRoot, target: join(base, 'next') })
+    const row = rowOf(preview.rows, 'svc')
+    assert.equal(row.branch, 'dev')
+    assert.equal(row.branchSource, 'integration-branch')
+    assert.equal(migrationRepositoryRequests(preview.rows)[0]?.branch, 'dev', 'the clone request uses the same branch')
+    assert.ok(
+      preview.warnings.some(warning => /will check out the integration branch "dev"/.test(warning)),
+      'the preview warning names the integration branch',
+    )
+    const message = renderMigrationPreview(preview)
+    assert.match(message, /@ dev \(integration branch: will check out integration branch dev\)/u)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test('a row with no resolvable branch stays empty and is warned about, never defaulted here', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'migration-no-branch-'))
+  try {
+    const oldRoot = join(base, 'old-workbench')
+    await mkdir(oldRoot, { recursive: true })
+    const sources = join(base, 'sources')
+    await mkdir(sources, { recursive: true })
+    const svc = await createGitRepo(join(sources, 'svc'))
+    addDetachedWorktree(svc, join(oldRoot, 'svc'), 'main')
+
+    const preview = await inspectWorkbenchMigration({ root: oldRoot, target: join(base, 'next') })
+    const row = rowOf(preview.rows, 'svc')
+    assert.equal(row.branch, '')
+    assert.equal(row.branchSource, undefined)
+    assert.ok(preview.warnings.some(warning => /no resolvable branch/.test(warning)))
+    assert.equal('branch' in migrationRepositoryRequests([row])[0]!, false)
   } finally {
     await rm(base, { recursive: true, force: true })
   }

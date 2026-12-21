@@ -21,6 +21,7 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'repository-add-invalid',
   'repository-add-conflict',
   'repository-add-failed',
+  'repository-add-branch-mismatch',
   'repository-not-in-table',
   'repository-referenced',
   'repository-worktree-dirty',

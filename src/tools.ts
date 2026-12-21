@@ -131,6 +131,7 @@ const MIGRATION_REPOSITORY_ROW_SCHEMA = {
     type: { type: 'string', required: true },
     source: { type: 'string', required: true },
     branch: { type: 'string', required: true },
+    branchSource: { type: 'string' },
     directory: { type: 'string', required: true },
     contractTag: { type: 'string', required: true },
     priority: { type: 'number', required: true },
