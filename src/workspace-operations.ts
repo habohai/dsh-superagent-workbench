@@ -29,6 +29,8 @@ import type { GitRunner } from './git-runner.js'
 import { addWorkspaceRepositories } from './repository-add.js'
 import type { AddWorkspaceRepositoriesResult } from './repository-add.js'
 import type { AddedRepository, RepositoryAddRequest } from './repository-add-contract.js'
+import { inspectWorkbenchMigration, renderMigrationPreview } from './repository-migration.js'
+import type { WorkspaceMigrationPreview } from './repository-migration.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -137,6 +139,26 @@ export interface AddRepositoriesResult {
   rows: AddWorkspaceRepositoriesResult['rows']
 }
 
+/** Input for the read-only migration preview of an old Workbench directory. */
+export interface MigratePreviewInput {
+  agent: Agent
+  /** Old Workbench directory to read; it is never written. */
+  path: string
+  /** New Workspace path the human chose; echoed only, never created. */
+  target?: string
+  /** New Workspace title; the old directory name by default. */
+  title?: string
+  signal?: AbortSignal
+}
+
+/** Result of the read-only migration preview. */
+export interface MigratePreviewResult {
+  /** New Workspace plan plus every recognized repository row. */
+  preview: WorkspaceMigrationPreview
+  /** Human-readable summary of the preview. */
+  message: string
+}
+
 /** Operations exposed to both callers. */
 export interface WorkspaceOperations {
   list(): Promise<WorkspaceListResult>
@@ -159,6 +181,13 @@ export interface WorkspaceOperations {
    * leaves the table unchanged and removes every fetched worktree.
    */
   addRepositories(input: AddRepositoriesInput): Promise<AddRepositoriesResult>
+  /**
+   * Read an old Workbench directory and preview a Workspace migration: recognize
+   * dev / contract / reference repositories through the five priority levels and
+   * return the new Workspace plan plus one row per repository. Nothing is
+   * created, cloned, or written; the old directory stays byte-identical.
+   */
+  migratePreview(input: MigratePreviewInput): Promise<MigratePreviewResult>
   /**
    * Archive one feature of the bound Workspace: write the archive marker
    * inside its `.scratch/<feature>/` directory (time + operator). Only the
@@ -561,6 +590,20 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         repositories: result.repositories,
         rows: result.rows,
       }
+    },
+
+    async migratePreview(input) {
+      assertNormalSession(input.agent)
+      const source = requestPath({ path: input.path, agent: input.agent })
+      const target = typeof input.target === 'string' && input.target.trim() !== ''
+        ? requestPath({ path: input.target, agent: input.agent })
+        : undefined
+      const preview = await inspectWorkbenchMigration({
+        root: source,
+        ...(target === undefined ? {} : { target }),
+        ...(input.title === undefined ? {} : { title: input.title }),
+      })
+      return { preview, message: renderMigrationPreview(preview) }
     },
 
     async archiveFeature(input) {

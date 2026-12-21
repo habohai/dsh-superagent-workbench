@@ -31,6 +31,16 @@
 - 整体回滚：先校验所有行（类型、slot、分支名、路径）再开始克隆；克隆按提交顺序执行；任一行失败时，本次已克隆出的目录全部删除，`WORKSPACE.md` 保持原样不写。只有全部克隆成功才原子写入仓库表（临时文件 + rename）；写入前发现 `WORKSPACE.md` 被外部改动则取消并回滚。失败使用 `repository-add-invalid`（请求无效）、`repository-add-conflict`（slot 或表冲突）或 `repository-add-failed`（拉取/写入失败）错误码。
 - 旧四列无标记表照常读为全 `dev`，第一次批量接入会按 v2 表重写（加标记与类型 / 契约 tag 列）；外部改过或缺标记的扩展表仍由写保护拒绝。
 
+### 从旧 workbench 目录迁移识别（只读预览）
+
+- 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（可选，仅回显、不会创建），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」。
+- 只读保证：识别阶段只 `stat` 目录、读文本文件（`WORKSPACE.md`、`.dsh-workspace.json`，以及 `.git` 的 gitfile 与 `HEAD`），不建目录、不 clone、不写仓库表、不跑 git 命令，也不原地升级旧目录；解析前后旧目录字节不变。预览不应用迁移：人确认仓库行与新 Workspace 路径后，才由后续动作建新 Workspace 并复用「接入仓库（批量）」落地（本节只覆盖预览形态）。
+- 识别优先级（冲突时前者胜）：① `WORKSPACE.md` 带 `<!-- workbench-repo-table: v2 -->` 标记的 `类型` 列；② `.dsh-workspace.json`（`refs[]` 每项 = `reference`，含 `slot` / `source` / `branch` / `ref`；`repos{<slot>}.kind` = 该 slot 的类型，`integrationBranch` 作分支线索）；③ 旧 `WORKSPACE.md` 的「参考仓库（只读）」表（表内 slot = `reference`）；④ `refs/` 下的 git 仓库 = `reference`；⑤ 其余工作区根目录下的 git worktree / clone = `dev`。完全没有元数据时按第 ⑤ 条兜底，把根目录 git 仓库逐行列出。
+- 来源反解（每个 slot）：`refs[].source` / `repos{}.source` → 该 slot 的 `.git` 是 gitfile 时从 `gitdir:` 反解真实仓库（`<repo>/.git/worktrees/<name>` 与 `<repo>/.git` 都还原为 `<repo>`）→ 旧表 `真实仓库` 列。分支取旧目录该仓库**当时所在的分支**（读 `.git/HEAD`）；detached HEAD 时回退到 `refs[].branch` / 旧表 `分支` / `integrationBranch`。
+- 目录与 slot：新 Workspace 统一平铺在根目录并去掉 `.git` 后缀（`refs/taichu-model-service.git` → `taichu-model-service`）；三类仓库靠新表 `类型` 列区分。契约仓的 `契约 tag` 在预览里为 `-`（未知），迁移后由人用 `superagent_contract_tag` 的 `set` 补。
+- 每个仓库行带 `slot` / `type` / `source` / `branch` / `directory` / `contractTag` / `priority` / `recognizedBy`（决定该行类型的识别来源），参考仓另带 `ref`。`recognitions` 逐级给出五个来源是否存在（`present`）与本级候选数；警告覆盖：目标路径已存在或在旧目录内、元数据不是合法 JSON、表里有行但磁盘上没有对应 git 目录、类型值非法等。
+- 现实样例 `feat-llm-evaluation-v2`：`taichu-infra-api` → `contract`（② `repos{}.kind`）、`taichu-model-service` → `reference`（② `refs[]`，slot 去 `.git`）、`taichu-studio` / `taichu-web` / `taichuyun-web` → `dev`（⑤ 根目录 git worktree）；每行带 source 与旧目录当时的分支。
+
 ### 移除仓库
 
 - 开发仓、契约仓、参考仓都允许移除，三类共用同一条带护栏的 Host 操作（`RepositoryRemovalOperations.remove`）。面板入口在右侧栏页签的「仓库工作树」区块（「管理仓库」→ 每行「移除」→ 二次确认），经 `superagent-workspace` 的 `remove-repository` action（`repo: <槽位>`）；Agent 工具是 `superagent_repository`（`action: "remove"`、`repo: <槽位>`）。两个入口调用同一实现，规则不会分叉。
