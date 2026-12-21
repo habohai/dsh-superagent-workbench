@@ -7,7 +7,10 @@
  * shared run-entry predicate (`task-operations.featureNeedsRun`: a ready
  * pending Task, a reviewed Task awaiting integration, or a verification-failed
  * blocked Task, under a feature with a `spec.md`) and wakes the controller with
- * the exact pairs. The controller then starts each one through the ordinary
+ * the exact pairs. A conflict-class blocked Task is not a candidate: the
+ * Domain Lead first resolves the conflict and calls `requeue_integration`,
+ * which moves the Task to `review` and therefore onto the awaiting-integration
+ * trigger. The controller then starts each one through the ordinary
  * `superagent_portfolio` `delegate` action, building the same Task Packet plan
  * it would build for a manually authorized run.
  *
@@ -306,8 +309,10 @@ function activeGrantFor(state: RunGrantState, workspace: string, feature: string
  * portfolio-control delegate and the Domain Lead `run-requirement` paths use
  * (`featureNeedsRun`): the feature has a `spec.md` and its readiness frontier
  * has a ready pending Task, a reviewed Task awaiting integration, or a
- * verification-failed blocked Task. Anything outside the recorded scope is
- * never listed, let alone started.
+ * verification-failed blocked Task. A conflict-class blocked Task needs no run
+ * until the Domain Lead's explicit `requeue_integration` declaration moves it to
+ * `review`; without that gate every wake would repeat the same conflict.
+ * Anything outside the recorded scope is never listed, let alone started.
  * @param deps - the active authority, controller identity, and read-only state.
  * @returns candidates, skipped pairs with reasons, and a readable summary.
  */

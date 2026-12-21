@@ -938,6 +938,153 @@ test('the shared predicate accepts review-only and verification-retry features w
   ], 'the snapshot ready list stays pending-only while the triggers name the reviewed / retried Tasks')
 })
 
+test('a conflict-blocked feature needs no run until requeue_integration moves it to review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-conflict-'))
+  const conflictDir = join(root, '.scratch', 'conflict-only', 'issues')
+  const verifyDir = join(root, '.scratch', 'verify-only', 'issues')
+  for (const directory of [conflictDir, verifyDir]) await mkdir(directory, { recursive: true })
+  for (const name of ['conflict-only', 'verify-only']) {
+    await writeFile(join(root, '.scratch', name, 'spec.md'), `# ${name} spec\n`, 'utf8')
+  }
+  // A Task blocked by an aborted merge conflict: nothing was merged, and the
+  // conflict marker is the only thing that tells it apart from a verification
+  // block.
+  await writeFile(
+    join(conflictDir, '01-conflict.md'),
+    '# 01: Conflict task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 1:done; 2:blocked\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:conflict-only-worker\n\n### Execution 2\n\n'
+      + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** Integration stopped for Task conflict-only/01: '
+      + 'merge conflict for repository "repo-a".\n'
+      + '- **Reference:** integration-conflict:conflict-only/01\n',
+    'utf8',
+  )
+  // A verification-failed block keeps its own cause and its own run trigger.
+  await writeFile(
+    join(verifyDir, '01-verify.md'),
+    '# 01: Verify task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 2:blocked\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:verify-only-worker\n\n### Execution 2\n\n'
+      + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** Post-integration verification failed.\n'
+      + '- **Reference:** verification:verify-only/01\n',
+    'utf8',
+  )
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspace)
+
+  const conflict = await tasks.readiness({ agent: AGENT, feature: 'conflict-only', workspace: root })
+  assert.equal(conflict.tasks[0].blockedCause, 'integration-conflict')
+  assert.equal(featureNeedsRun(conflict), false,
+    'a conflict-class blocked feature is not a run entry before the explicit declaration')
+  assert.deepEqual(featureRunIntent(conflict), {
+    needsRun: false,
+    triggers: [],
+    ready: [],
+    awaitingIntegration: [],
+    verificationRetry: [],
+  })
+  const verify = await tasks.readiness({ agent: AGENT, feature: 'verify-only', workspace: root })
+  assert.equal(verify.tasks[0].blockedCause, 'verification-failed',
+    'the verification block keeps its own, distinct cause')
+  assert.equal(featureNeedsRun(verify), true, 'the verification retry path is unchanged')
+
+  const deps = () => ({
+    authority: authority({
+      kind: 'selected' as const,
+      items: [{ workspace: root, feature: 'conflict-only' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  const blockedScan = await scanPortfolioAutoSchedule(deps())
+  assert.deepEqual(blockedScan.candidates, [], 'a conflict-blocked feature is not auto-scheduled')
+  assert.equal(
+    blockedScan.skipped.find(row => row.workspace === root && row.feature === 'conflict-only')?.reason,
+    'no-ready-task',
+  )
+
+  // A verification block can never be requeued through the conflict exit.
+  await assert.rejects(
+    tasks.requeueIntegration({
+      agent: AGENT,
+      feature: 'verify-only',
+      task: 'verify-only/01',
+      resolution: 'Resolved the conflict.',
+      evidence: 'merge commit 0123456',
+      workspace: root,
+    }),
+    /verification retry|not a merge conflict/u,
+    'requeue_integration refuses a verification-failed block',
+  )
+
+  const resolution = 'Merged the requirement branch into the task branch and resolved src/widget.ts by hand.'
+  const evidence = 'task branch head 89abcdef; pnpm typecheck && pnpm test: pass'
+  const requeued = await tasks.requeueIntegration({
+    agent: AGENT,
+    feature: 'conflict-only',
+    task: 'conflict-only/01',
+    resolution,
+    evidence,
+    workspace: root,
+  })
+  assert.equal(requeued.task.execution, 'review', 'the declaration pushes the ticket back to awaiting integration')
+  assert.equal(requeued.task.worker, 'none')
+  assert.equal(requeued.task.blockedCause, undefined, 'review is not a blocked state')
+  assert.equal(requeued.task.executionEntries.length, 3)
+  const entry = requeued.task.executionEntries[2]
+  assert.equal(entry.status, 'requeued', 'the declaration is a readable event, not a Worker report')
+  assert.equal(entry.worker, 'none', 'no invented Worker and no fake running hop')
+  assert.equal(entry.summary, resolution)
+  assert.equal(entry.reference, 'integration-requeue:conflict-only/01')
+  assert.deepEqual(entry.verification, [evidence])
+  assert.equal(requeued.task.reportsSummary, '1:done; 2:blocked; 3:requeued')
+
+  const after = await tasks.readiness({ agent: AGENT, feature: 'conflict-only', workspace: root })
+  assert.equal(featureNeedsRun(after), true, 'the explicit declaration makes the feature a run entry')
+  assert.deepEqual(featureRunIntent(after), {
+    needsRun: true,
+    triggers: ['awaiting-integration'],
+    ready: [],
+    awaitingIntegration: ['conflict-only/01'],
+    verificationRetry: [],
+  })
+  const requeuedScan = await scanPortfolioAutoSchedule(deps())
+  assert.deepEqual(requeuedScan.candidates, [
+    {
+      workspace: root,
+      feature: 'conflict-only',
+      ready: [],
+      awaitingIntegration: ['conflict-only/01'],
+    },
+  ], 'the same feature becomes an auto-schedule candidate only after the declaration')
+
+  // The exit is one-way: the ticket is no longer blocked, so a second
+  // declaration cannot append a duplicate record.
+  await assert.rejects(
+    tasks.requeueIntegration({
+      agent: AGENT,
+      feature: 'conflict-only',
+      task: 'conflict-only/01',
+      resolution,
+      evidence,
+      workspace: root,
+    }),
+    /is review, not blocked/u,
+  )
+})
+
 test('the auto-schedule scan skips archived features in both all and selected scopes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'auto-schedule-archived-'))
   await feature(root, 'alpha', { tickets: ['01'] })

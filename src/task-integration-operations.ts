@@ -14,9 +14,13 @@
  * commit into the requirement worktree's current branch. The requirement
  * branch must actually differ from the baseline after the merge. A failure
  * stops the integration, marks the Task `blocked`, reports
- * integrated/not-integrated repositories, and preserves the scene. Success
- * marks the Task `done`, verifies the merged result, and cleans clean task
- * worktrees/task branches through T10. Nothing is pushed or opened as a PR.
+ * integrated/not-integrated repositories, and preserves the scene. An aborted
+ * merge conflict records the conflict-class blocked cause
+ * (`integration-conflict:<task>`) so the ticket is distinguishable from a
+ * verification-failed block and a later `requeue_integration` declaration can
+ * push it back to `review`; success marks the Task `done`, verifies the merged
+ * result, and cleans clean task worktrees/task branches through T10. Nothing is
+ * pushed or opened as a PR.
  *
  * Every integration, verification, and task-worktree creation request goes
  * through the per-Workspace serial integration queue (`integration-queue.ts`)
@@ -32,7 +36,7 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import type { ExecutionEntry } from './task-tickets.js'
 import type { ExecutionState } from './task-tickets.js'
 import { isBugKind } from './task-tickets.js'
-import { isVerificationRetryTask } from './task-operations.js'
+import { INTEGRATION_CONFLICT_REFERENCE_PREFIX, isVerificationRetryTask } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskWorktreeCreateInput, TaskWorktreeOperations, TaskWorktreeResult } from './task-worktree-operations.js'
 import { ticketStem } from './task-worktree-operations.js'
@@ -1245,6 +1249,8 @@ export function createTaskIntegrationOperations(
     }
 
     let stopReason: string | undefined
+    /** The stop was an aborted merge conflict, not any other merge failure. */
+    let mergeConflict = false
     for (const resource of packet.resources.repos) {
       const preflight = preflights.get(resource.repo)
       const result = repoResults.find(candidate => candidate.repo === resource.repo)
@@ -1294,7 +1300,8 @@ export function createTaskIntegrationOperations(
       }
       result.status = 'not-integrated'
       result.reason = merged.reason ?? merged.status
-      stopReason = merged.status === 'conflict'
+      mergeConflict = merged.status === 'conflict'
+      stopReason = mergeConflict
         ? `merge conflict for repository ${JSON.stringify(resource.repo)}; the merge was ${merged.aborted ? 'aborted' : 'not fully aborted'} and the requirement worktree is ${merged.clean ? 'clean' : 'not clean'}`
         : `merge failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? merged.status}`
       break
@@ -1307,7 +1314,22 @@ export function createTaskIntegrationOperations(
           result.reason = `not integrated after stop: ${remainingReason}`
         }
       }
-      return await blocked(stopReason, repoResults.filter(repo => repo.status === 'not-integrated').map(repo => repo.reason ?? 'not integrated'))
+      return await blocked(
+        stopReason,
+        repoResults.filter(repo => repo.status === 'not-integrated').map(repo => repo.reason ?? 'not integrated'),
+        mergeConflict
+          ? {
+              reference: `${INTEGRATION_CONFLICT_REFERENCE_PREFIX}${task.id}`,
+              continuation: 'Task blocked by a merge conflict, not running and not integrated. The aborted merge '
+                + 'created no merge commit and the task worktree/branch are preserved. Commit the resolved content '
+                + 'on the task branch without moving its merge-base (do not merge the requirement branch into it: '
+                + 'that moves the recorded baseline and the integration preflight refuses it), keep the done '
+                + 'Report commits inside baseline..taskBranch, verify it, then declare the resolution with the '
+                + 'superagent_task "requeue_integration" action; the Task returns to review for a new integration '
+                + 'attempt.',
+            }
+          : {},
+      )
     }
 
     // After the merge the Host runs the configured full verification in the

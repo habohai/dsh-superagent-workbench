@@ -32,7 +32,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const TASK_TOOL_NAME = 'superagent_task'
 
 /** Chinese text for the `superagent_task` tool description. */
-export const TASK_TOOL_DESCRIPTION_ZH = "读取 Superagent Task 票及其就绪前沿，为已报告的 bug 列出相近票、创建带 Kind: bug 且 Regression of 已校验的本地 bug 票，更改 Task 执行状态，追加 Report 摘要/引用，创建/清理 Task 的临时 Git worktree 和 task 分支，或通过使用非快进合并提交将 Task 的 task 分支合并到需求 worktree 来集成已评审的 Task。集成会从 Worker Session 日志恢复 Task Packet，拒绝存在未提交改动/超出范围/冲突的合并且不回滚，将失败的 Task 标记为 blocked，并且只在验证成功后才清理干净的任务 worktree；把票的 set_execution 设为 done 后也会尝试同样的带守卫任务 worktree 清理（清理被拒时会报告原因，不回滚成功的 done）。显式的 push_issue 操作仅在人类要求时，把一张本地 bug 票推送到 Gitee、GitHub 或 GitLab issue：从目标仓库的 Git remote 识别平台与 owner/repo，复用已记录的 External 条目而不是重复创建 issue，从 DSH 凭据/环境或本机 gitee/gh/glab CLI 登录解析 token，并把 External 回写票头。建票绝不推送，push_issue 也绝不关闭或更改外部 issue 状态，不调用工作项。只有绑定到 Workspace 且其根目录为当前工作目录的领域主责可以调用本工具；Worker/subagent Session 会被拒绝。Triage Status 和 Blocked by 永远不会被改写。 import_issue_preview 与 import_issue_apply 把外部 Gitee/GitHub/GitLab issue 带入同一套 bug 流程：preview 接受 issue URL 或 <owner>/<repo>#<number>，默认只读首帖（仅当 includeComments 显式为 true 时才取评论），返回标题、正文、作者与内容绑定的 approvalToken，且不写任何文件，已导入的 issue 只报告而不重复拉取或建票。领域主责必须给出 yes、no 或 needs-more-info 的预判，并附理由与具体代码/文档位置，不能只复述 issue。import_issue_apply 只有在人确认并收到 confirmed: true 与 preview 的 approvalToken 后才写：yes 建一张带 Kind: bug 与 External 的本地 bug 票，no 记录带理由的本地 wontfix 决定，needs-more-info 不写，同一 platform + owner/repo + number 永不重复导入。导入只读外部 issue（不改标签、评论、指派或状态），并复用 push_issue 的同一套凭据解析与 HTTP 传输。 只读的 need_you action 返回当前 Workspace 中每张 person 阶段的票，以及各票在等什么。"
+export const TASK_TOOL_DESCRIPTION_ZH = "读取 Superagent Task 票及其就绪前沿，为已报告的 bug 列出相近票、创建带 Kind: bug 且 Regression of 已校验的本地 bug 票，更改 Task 执行状态，追加 Report 摘要/引用，创建/清理 Task 的临时 Git worktree 和 task 分支，或通过使用非快进合并提交将 Task 的 task 分支合并到需求 worktree 来集成已评审的 Task。集成会从 Worker Session 日志恢复 Task Packet，拒绝存在未提交改动/超出范围/冲突的合并且不回滚，将失败的 Task 标记为 blocked（merge 冲突记为冲突类 blocked 成因，本身不会被判定为需要 run），并且只在验证成功后才清理干净的任务 worktree；显式的 requeue_integration 把领域主责「冲突已解」的声明记录为一条可读执行记录，并把票放回 review（待集成），不伪造 running；把票的 set_execution 设为 done 后也会尝试同样的带守卫任务 worktree 清理（清理被拒时会报告原因，不回滚成功的 done）。显式的 push_issue 操作仅在人类要求时，把一张本地 bug 票推送到 Gitee、GitHub 或 GitLab issue：从目标仓库的 Git remote 识别平台与 owner/repo，复用已记录的 External 条目而不是重复创建 issue，从 DSH 凭据/环境或本机 gitee/gh/glab CLI 登录解析 token，并把 External 回写票头。建票绝不推送，push_issue 也绝不关闭或更改外部 issue 状态，不调用工作项。只有绑定到 Workspace 且其根目录为当前工作目录的领域主责可以调用本工具；Worker/subagent Session 会被拒绝。Triage Status 和 Blocked by 永远不会被改写。 import_issue_preview 与 import_issue_apply 把外部 Gitee/GitHub/GitLab issue 带入同一套 bug 流程：preview 接受 issue URL 或 <owner>/<repo>#<number>，默认只读首帖（仅当 includeComments 显式为 true 时才取评论），返回标题、正文、作者与内容绑定的 approvalToken，且不写任何文件，已导入的 issue 只报告而不重复拉取或建票。领域主责必须给出 yes、no 或 needs-more-info 的预判，并附理由与具体代码/文档位置，不能只复述 issue。import_issue_apply 只有在人确认并收到 confirmed: true 与 preview 的 approvalToken 后才写：yes 建一张带 Kind: bug 与 External 的本地 bug 票，no 记录带理由的本地 wontfix 决定，needs-more-info 不写，同一 platform + owner/repo + number 永不重复导入。导入只读外部 issue（不改标签、评论、指派或状态），并复用 push_issue 的同一套凭据解析与 HTTP 传输。 只读的 need_you action 返回当前 Workspace 中每张 person 阶段的票，以及各票在等什么。"
 
 const EXECUTION_ENTRY_SCHEMA = {
   type: 'object',
@@ -212,6 +212,7 @@ const TASK_SCHEMA = {
     errors: { type: 'array', required: true, items: { type: 'string' } },
     stage: { type: 'string', required: true },
     waitsFor: { type: 'string' },
+    blockedCause: { type: 'string' },
     needs: { type: 'array', items: { type: 'string' } },
     rowKind: { type: 'string' },
     hint: { type: 'string' },
@@ -366,8 +367,9 @@ const TASK_RESULT_SCHEMA = {
 
 function describeTask(task: TaskView): string {
   const triage = task.triageStatus === undefined ? '' : `, triage Status ${task.triageStatus}`
+  const cause = task.blockedCause === undefined ? '' : `, blockedCause=${task.blockedCause}`
   return `${task.id} ${JSON.stringify(task.title)}: execution=${task.execution}, worker=${task.worker}, `
-    + `eligibility=${task.eligibility}${triage}`
+    + `eligibility=${task.eligibility}${triage}${cause}`
 }
 
 function describeList(result: TaskListResult): string {
@@ -397,6 +399,13 @@ function describeReadiness(result: TaskReadinessResult): string {
     parts.push(`Ineligible tasks: ${result.ineligible.join(', ')}.`)
   }
   for (const task of result.tasks) {
+    if (task.blockedCause !== undefined) {
+      parts.push(`Task ${task.id} is blocked (blockedCause=${task.blockedCause}): `
+        + (task.blockedCause === 'integration-conflict'
+          ? 'resolve the merge conflict first, then requeue the integration with requeue_integration; '
+            + 'it is not a run entry before that declaration.'
+          : 'the existing verification retry re-runs verification without re-dispatching the Worker.'))
+    }
     for (const blocker of task.unresolvedBlockers) {
       parts.push(`Unresolved blocker on ${task.id}: ${JSON.stringify(blocker.raw)} — ${blocker.reason}`)
     }
@@ -411,12 +420,15 @@ function describeNeedYou(result: TaskNeedYouResult): string {
   if (result.tasks.length === 0) {
     return 'No tickets in this Workspace are waiting for a person.'
   }
-  const lines = result.tasks.map(task => (
-    `- ${task.id} ${JSON.stringify(task.title)} (feature ${task.feature}): `
-      + `${task.waitsFor ?? 'unknown'}; execution=${task.execution}`
-  ))
+  const lines = result.tasks.map((task) => {
+    const cause = task.blockedCause === undefined ? '' : `; blockedCause=${task.blockedCause}`
+    return `- ${task.id} ${JSON.stringify(task.title)} (feature ${task.feature}): `
+      + `${task.waitsFor ?? 'unknown'}; execution=${task.execution}${cause} — ${task.hint}`
+  })
   return `${result.tasks.length} ticket(s) in this Workspace are waiting for a person `
-    + '(answer = a human answer, review = human acceptance, blocked = human handling):'
+    + '(answer = a human answer, review = human acceptance, blocked = human handling; '
+    + 'blockedCause=integration-conflict means the merge conflict must be resolved first and the integration '
+    + 'requeued with requeue_integration):'
     + `\n${lines.join('\n')}`
 }
 
@@ -452,13 +464,13 @@ export function registerTaskTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
-    description: localizeHostText(ctx, 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked, and only cleans clean task worktrees after successful verification, and setting a Task execution to done also attempts the same guarded task worktree cleanup (a refused cleanup is reported without undoing done). The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The Domain Lead must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the Domain Lead bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.', TASK_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked (an aborted merge conflict is recorded as the conflict-class blocked cause, which is never a run entry on its own), and only cleans clean task worktrees after successful verification; the explicit requeue_integration action records the Domain Lead declaration that the conflict is resolved as a readable Execution entry and returns the Task to review (awaiting integration) without a fake running state, and setting a Task execution to done also attempts the same guarded task worktree cleanup (a refused cleanup is reported without undoing done). The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The Domain Lead must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the Domain Lead bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.', TASK_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
-        enum: ['list', 'need_you', 'readiness', 'set_execution', 'answer', 'resolve', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
+        enum: ['list', 'need_you', 'readiness', 'set_execution', 'answer', 'resolve', 'requeue_integration', 'append_report', 'bug_matches', 'report_bug', 'push_issue', 'import_issue_preview', 'import_issue_apply', 'create_worktree', 'cleanup_worktree', 'integrate'],
         required: true,
-        description: localizeHostText(ctx, 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. resolve records the human resolution of a blocked Task (disposition done or needs-decision, a resolution note, and an evidence reference) as an Execution entry and moves the Task to the disposition without a fake running hop. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.', "要执行的 Task 操作。answer 把人对 needs-decision 票的回答记录为一条 answered 执行记录，并把票放回 pending 以便再次调度。resolve 把人对 blocked 票的人工处置（disposition 为 done 或 needs-decision、处置说明、证据引用）记录为一条执行记录，并把票直接推到处置目标状态，不经过虚假的 running 中间态。need_you 是只读操作：返回整个 Workspace 中每张处于 person 阶段的票，以及每张票在等什么。"),
+        description: localizeHostText(ctx, 'Task operation to perform. answer records the human answer to a needs-decision Task as an answered Execution entry and returns the Task to pending so it can be scheduled again. resolve records the human resolution of a blocked Task (disposition done or needs-decision, a resolution note, and an evidence reference) as an Execution entry and moves the Task to the disposition without a fake running hop. requeue_integration records the Domain Lead declaration that a merge conflict is resolved as a requeued Execution entry and returns the conflict-blocked Task to review (awaiting integration) without a fake running state; it refuses a verification-failed or otherwise blocked Task. need_you is read-only: it returns every person-stage ticket in the whole Workspace, with what each waits for.', "要执行的 Task 操作。answer 把人对 needs-decision 票的回答记录为一条 answered 执行记录，并把票放回 pending 以便再次调度。resolve 把人对 blocked 票的人工处置（disposition 为 done 或 needs-decision、处置说明、证据引用）记录为一条执行记录，并把票直接推到处置目标状态，不经过虚假的 running 中间态。requeue_integration 把领域主责「merge 冲突已解」的声明记录为一条 requeued 执行记录，并把冲突类 blocked 票放回 review（待集成），不伪造 running；验证失败类或其他 blocked 票会被拒绝。need_you 是只读操作：返回整个 Workspace 中每张处于 person 阶段的票，以及每张票在等什么。"),
       },
       feature: {
         type: 'string',
@@ -488,11 +500,11 @@ export function registerTaskTools(
       },
       resolution: {
         type: 'string',
-        description: localizeHostText(ctx, 'What the person did to resolve the blocked Task, for the resolve action; mandatory and appended as the Execution Summary.', "resolve 操作中人对 blocked 票所做的处置说明；必填，作为执行记录的 Summary 追加。"),
+        description: localizeHostText(ctx, 'What the person did to resolve the blocked Task, for the resolve action; also what the Domain Lead did to resolve the merge conflict, for requeue_integration. Mandatory and appended as the Execution Summary.', "resolve 操作中人对 blocked 票所做的处置说明；也是 requeue_integration 中领域主责解决 merge 冲突的说明。必填，作为执行记录的 Summary 追加。"),
       },
       evidence: {
         type: 'string',
-        description: localizeHostText(ctx, 'Merge commit, verification output, or other proof of the resolution, for the resolve action; mandatory and appended as the Execution Verification evidence.', "resolve 操作中证明处置结果的证据引用（merge commit、验证输出等）；必填，作为执行记录的 Verification 证据追加。"),
+        description: localizeHostText(ctx, 'Merge commit, verification output, or other proof of the resolution, for the resolve action; for requeue_integration, the new task-branch head, the merge commit that resolved the conflict, or the verification output. Mandatory and appended as the Execution Verification evidence.', "resolve 操作中证明处置结果的证据引用（merge commit、验证输出等）；requeue_integration 中则是解决冲突后的新 task 分支 HEAD、merge commit 或验证输出。必填，作为执行记录的 Verification 证据追加。"),
       },
       reportStatus: {
         type: 'string',
@@ -729,6 +741,29 @@ export function registerTaskTools(
             + `${result.execution ?? result.task.executionEntries.length} and is ${result.task.execution} `
             + '(Worker none).'
             + (result.changed ? ' The resolution and evidence were appended under ## Executions.' : ' The same resolution was already recorded.'),
+          workspace: result.workspace,
+          feature: result.feature,
+          task: result.task,
+          changed: result.changed,
+          ...(result.execution === undefined ? {} : { execution: result.execution }),
+        }
+      }
+      if (action === 'requeue_integration') {
+        if (args.task === undefined) throw new Error('task is required for requeue_integration.')
+        const result = await operations.requeueIntegration({
+          agent,
+          feature,
+          task: args.task,
+          resolution: args.resolution ?? '',
+          evidence: args.evidence ?? '',
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: `Task ${result.task.id} recorded the resolved-conflict declaration as Execution `
+            + `${result.execution ?? result.task.executionEntries.length} and is ${result.task.execution} again `
+            + '(review = awaiting integration, Worker none).'
+            + (result.changed ? ' The declaration and evidence were appended under ## Executions.' : ' No ticket changes were needed.'),
           workspace: result.workspace,
           feature: result.feature,
           task: result.task,

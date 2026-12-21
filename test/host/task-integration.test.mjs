@@ -460,6 +460,103 @@ test('aborts a conflict, leaves the requirement worktree clean, and preserves th
   assert.equal(runGit(['rev-parse', 'HEAD'], join(taskRoot, 'repo-a')).trim(), taskHead)
 })
 
+test('records a merge conflict as the conflict cause and re-integrates after the explicit requeue', async () => {
+  const { workspace, agent, taskRoot, taskBranch, ticketPath } = await setupWorkerTask({
+    label: 'integrate-conflict-requeue',
+    prepare: async (worktree) => {
+      await mkdir(join(worktree, 'src'), { recursive: true })
+      await writeFile(join(worktree, 'src', 'widget.ts'), 'task version\n', 'utf8')
+      runGit(['add', 'src/widget.ts'], worktree)
+      runGit(['commit', '-q', '-m', 'task conflict edit'], worktree)
+    },
+  })
+  const requirement = requirePath(workspace, 'repo-a')
+  await mkdir(join(requirement, 'src'), { recursive: true })
+  await writeFile(join(requirement, 'src', 'widget.ts'), 'requirement version\n', 'utf8')
+  runGit(['add', 'src/widget.ts'], requirement)
+  runGit(['commit', '-q', '-m', 'requirement conflict edit'], requirement)
+
+  const refused = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(refused.isError, false, refused.text)
+  const blockedValue = refused.result.value
+  assert.equal(blockedValue.integration.outcome, 'blocked')
+  const blockedTask = blockedValue.task
+  assert.equal(blockedTask.execution, 'blocked')
+  assert.equal(blockedTask.blockedCause, 'integration-conflict',
+    'a merge conflict is recorded as the conflict-class blocked cause')
+  const blockedEntry = blockedTask.executionEntries[blockedTask.executionEntries.length - 1]
+  assert.equal(blockedEntry.status, 'blocked')
+  assert.equal(blockedEntry.reference, 'integration-conflict:demo/01',
+    'the ticket keeps a readable conflict marker instead of a generic integration stop')
+  assert.match(blockedEntry.summary, /merge conflict/iu)
+  assert.ok(
+    blockedEntry.continuation === undefined || /requeue_integration/u.test(blockedEntry.continuation),
+    'the blocked record tells the Domain Lead which explicit exit applies',
+  )
+
+  // The need_you row explains that the conflict must be resolved first; this
+  // is the derived copy the panel renders (a Host hint wins over Client copy).
+  const rows = await callTask(agent, { action: 'need_you' })
+  assert.equal(rows.isError, false, rows.text)
+  const row = rows.result.value.tasks.find(task => task.id === 'demo/01')
+  assert.ok(row, 'the conflict-blocked ticket is a person row')
+  assert.equal(row.blockedCause, 'integration-conflict')
+  assert.match(row.hint, /conflict|冲突/iu)
+  assert.match(row.hint, /requeue_integration/u)
+
+  // Resolve the conflict on the task branch. The recorded baseline stays the
+  // merge-base, so the retried integration preflight accepts it.
+  const worktree = join(taskRoot, 'repo-a')
+  await writeFile(join(worktree, 'src', 'widget.ts'), 'requirement version\n', 'utf8')
+  runGit(['add', 'src/widget.ts'], worktree)
+  runGit(['commit', '-q', '-m', 'resolve conflict by accepting the requirement version'], worktree)
+  const resolvedHead = runGit(['rev-parse', 'HEAD'], worktree).trim()
+
+  const resolution = 'Resolved src/widget.ts on the task branch; accepted the requirement version for that file.'
+  const evidence = `task branch head ${resolvedHead}`
+  const requeued = await callTask(agent, {
+    action: 'requeue_integration',
+    feature: 'demo',
+    task: 'demo/01',
+    resolution,
+    evidence,
+  })
+  assert.equal(requeued.isError, false, requeued.text)
+  const requeuedTask = requeued.result.value.task
+  assert.equal(requeuedTask.execution, 'review', 'the declaration returns the Task to awaiting integration')
+  assert.equal(requeuedTask.worker, 'none')
+  assert.equal(requeuedTask.blockedCause, undefined)
+  const requeueEntry = requeuedTask.executionEntries[requeuedTask.executionEntries.length - 1]
+  assert.equal(requeueEntry.status, 'requeued')
+  assert.equal(requeueEntry.worker, 'none')
+  assert.equal(requeueEntry.reference, 'integration-requeue:demo/01')
+  assert.deepEqual(requeueEntry.verification, [evidence])
+  assert.equal(requeuedTask.reportsSummary.endsWith('requeued'), true)
+
+  // The next integration retry merges the resolved task branch and records a
+  // real integration, so the whole loop ends at done instead of a fake run.
+  const integrated = await callTask(agent, { action: 'integrate', feature: 'demo', task: 'demo/01' })
+  assert.equal(integrated.isError, false, integrated.text)
+  const value = integrated.result.value
+  assert.equal(value.integration.outcome, 'integrated')
+  assert.equal(value.task.execution, 'done')
+  assert.deepEqual(value.integration.integratedRepos, ['repo-a'])
+  assert.equal(value.integration.cleanup.changed, true)
+  assert.equal(branchExists(requirement, taskBranch), false, 'the resolved task branch is cleaned after success')
+  assert.equal(await pathExists(taskRoot), false)
+  assert.equal(
+    value.task.executionEntries.some(entry => entry.status === 'done' && entry.reference === 'integration:demo/01'),
+    true,
+    'the retry writes the ordinary integration record',
+  )
+  assert.equal(
+    value.task.executionEntries.some(entry => entry.status === 'requeued' && entry.reference === 'integration-requeue:demo/01'),
+    true,
+    'the readable declaration stays in the history',
+  )
+  assert.equal(await readFile(ticketPath, 'utf8') !== '', true)
+})
+
 test('stops a multi-repository integration on a later failure without rolling back integrated repositories', async () => {
   const { workspace, agent, taskRoot, taskBranch } = await setupWorkerTask({
     label: 'integrate-partial',
