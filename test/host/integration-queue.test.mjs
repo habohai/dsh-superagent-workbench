@@ -144,6 +144,141 @@ test('the per-Workspace queue runs one request at a time in FIFO order and persi
     'a fresh store instance reads the persisted queue back')
 })
 
+test('verify has its own serial lane and never queues worktree/integrate behind a verification', async () => {
+  const workspace = uniqueWorkspace('lanes')
+  const gates = new Map()
+  const openGate = (key) => {
+    const gate = deferred()
+    gates.set(key, gate.promise)
+    return gate
+  }
+  const integrateOne = openGate('integrate:demo/01')
+  const verifyOne = openGate('verify:demo/01')
+  const integrateTwo = openGate('integrate:demo/02')
+  const verifyTwo = openGate('verify:demo/02')
+  const seen = []
+  const active = { integration: 0, verify: 0 }
+  const maxActive = { integration: 0, verify: 0 }
+  const queue = new queueModule.IntegrationQueue({
+    runner: async (request) => {
+      const lane = queueModule.integrationQueueLane(request.kind)
+      const key = `${request.kind}:${request.task}`
+      seen.push(key)
+      active[lane] += 1
+      maxActive[lane] = Math.max(maxActive[lane], active[lane])
+      try {
+        const gate = gates.get(key)
+        if (gate !== undefined) await gate
+      } finally {
+        active[lane] -= 1
+      }
+      return {
+        status: 'done',
+        result: {
+          outcome: 'passed',
+          message: `finished ${key}`,
+          payload: { kind: request.kind, task: request.task },
+        },
+      }
+    },
+  })
+  await queue.start()
+
+  const submit = (kind, task) => queue.submit({ kind, workspace, feature: 'demo', task, submitter: 'session-lanes' })
+
+  const oneIntegrate = await submit('integrate', 'demo/01')
+  await waitFor(() => seen.includes('integrate:demo/01'), 'the first integration to start')
+  const oneVerify = await submit('verify', 'demo/01')
+  await waitFor(() => seen.includes('verify:demo/01'), 'the verification to start beside the integration')
+  const runningIntegrate = await queue.get(oneIntegrate.request.id)
+  const runningVerify = await queue.get(oneVerify.request.id)
+  assert.equal(runningIntegrate.status, 'running')
+  assert.equal(runningVerify.status, 'running',
+    'the verify lane and the integration lane both move at the same time in one Workspace')
+
+  // Requests of both kinds are submitted while both lanes are busy: each lane
+  // still takes one request at a time, in FIFO order.
+  const twoIntegrate = await submit('integrate', 'demo/02')
+  const twoVerify = await submit('verify', 'demo/02')
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal((await queue.get(twoIntegrate.request.id)).status, 'queued',
+    'worktree/integrate requests stay serial in their lane')
+  assert.equal((await queue.get(twoVerify.request.id)).status, 'queued',
+    'verification requests stay serial in their lane')
+
+  integrateOne.resolve()
+  await waitFor(() => seen.includes('integrate:demo/02'), 'the second integration to start after the first finished')
+  assert.equal((await queue.get(oneVerify.request.id)).status, 'running',
+    'the running verification does not block the next integrate request')
+  assert.equal((await queue.get(twoVerify.request.id)).status, 'queued',
+    'the second verification still waits for the first verification only')
+
+  verifyOne.resolve()
+  await waitFor(() => seen.includes('verify:demo/02'), 'the second verification to start after the first finished')
+  assert.equal((await queue.get(twoVerify.request.id)).status, 'running')
+  integrateTwo.resolve()
+  verifyTwo.resolve()
+
+  for (const submitted of [oneIntegrate, oneVerify, twoIntegrate, twoVerify]) {
+    const done = await waitForRequest(queue, submitted.request.id)
+    assert.equal(done.status, 'done')
+  }
+  assert.equal(maxActive.integration, 1, 'the worktree/integrate lane never runs two requests at once')
+  assert.equal(maxActive.verify, 1, 'the verify lane never runs two verifications at once')
+
+  const persisted = (await new queueModule.IntegrationQueueStore().read()).workspaces[workspace].requests
+  assert.deepEqual(persisted.map(request => queueModule.integrationQueueLane(request.kind)).sort(),
+    ['integration', 'integration', 'verify', 'verify'],
+    'the persisted records name both lanes of the split queue')
+  const persistedIntegrations = persisted.filter(request => (
+    queueModule.integrationQueueLane(request.kind) === 'integration'
+  ))
+  assert.ok(persistedIntegrations[0].finishedAt <= persistedIntegrations[1].startedAt,
+    'the integration lane keeps FIFO serialization across worktree/integrate requests')
+  const persistedVerifications = persisted.filter(request => request.kind === 'verify')
+  assert.ok(persistedVerifications[0].finishedAt <= persistedVerifications[1].startedAt,
+    'the verify lane keeps FIFO serialization for verification requests')
+})
+
+test('a duplicate verification submission joins the running request and runs it once', async () => {
+  const workspace = uniqueWorkspace('verify-idempotent')
+  const gate = deferred()
+  let runs = 0
+  const queue = new queueModule.IntegrationQueue({
+    runner: async (request) => {
+      runs += 1
+      await gate.promise
+      return {
+        status: 'done',
+        result: { outcome: 'passed', message: `finished ${request.task}`, payload: { task: request.task } },
+      }
+    },
+  })
+  await queue.start()
+
+  const first = await queue.submit({
+    kind: 'verify',
+    workspace,
+    feature: 'demo',
+    task: 'demo/01',
+    submitter: 'session-verify-idem',
+  })
+  const duplicate = await queue.submit({
+    kind: 'verify',
+    workspace,
+    feature: 'demo',
+    task: 'demo/01',
+    submitter: 'session-verify-idem',
+  })
+  assert.equal(duplicate.created, false)
+  assert.equal(duplicate.request.id, first.request.id, 'the duplicate joined the same verify request')
+
+  gate.resolve()
+  const done = await waitForRequest(queue, first.request.id)
+  assert.equal(done.status, 'done')
+  assert.equal(runs, 1, 'verification never ran twice for one request')
+})
+
 test('concurrent submissions are serialized into one durable queue file without lost updates', async () => {
   const workspace = uniqueWorkspace('writes')
   const queue = new queueModule.IntegrationQueue({ runner: passThroughRunner() })
@@ -329,19 +464,38 @@ test('retries, duplicate submissions, and restart-resumed requests are idempoten
         createdAt: now,
         updatedAt: now,
       },
+      {
+        id: randomUUID(),
+        kind: 'verify',
+        workspace: restartWorkspace,
+        feature: 'demo',
+        task: 'demo/03',
+        submitter: 'dead-session',
+        status: 'running',
+        attempts: 1,
+        result: null,
+        createdAt: now,
+        updatedAt: now,
+        startedAt: now,
+      },
     ],
   }
   await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
 
-  const restarted = new queueModule.IntegrationQueue({ runner: passThroughRunner() })
+  const restartSeen = []
+  const restarted = new queueModule.IntegrationQueue({ runner: passThroughRunner(restartSeen) })
   await restarted.start()
   const requests = state.workspaces[restartWorkspace].requests
   const resumed = await waitForRequest(restarted, requests[0].id)
   const queued = await waitForRequest(restarted, requests[1].id)
+  const verified = await waitForRequest(restarted, requests[2].id)
   assert.equal(resumed.status, 'done')
   assert.equal(resumed.attempts, 2, 'a request interrupted while running is attempted again after restart')
   assert.equal(queued.status, 'done')
   assert.equal(queued.attempts, 1)
+  assert.equal(verified.status, 'done')
+  assert.equal(verified.attempts, 2, 'a verification interrupted while running is retried after restart')
+  assert.ok(restartSeen.includes('demo/03'), 'the verify lane also resumes after a restart')
 })
 
 async function exists(path) {
