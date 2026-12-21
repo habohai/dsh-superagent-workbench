@@ -151,8 +151,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
   // ticket 02's event sender and the Feishu gateway transport (implementation
   // A), and ticket 04's model-written sentence for the delivery-complete
-  // kinds. Coalescing (03) and quiet hours (05) are not installed here; they
-  // publish through the sender provided below.
+  // kinds. Coalescing (03) and quiet hours (05) live in the policy provided
+  // below; they publish through this sender.
   //
   // The conversation directory is the unbound default until a gateway binding
   // adapter exists, so `on` fails readably and every send reports that it
@@ -223,10 +223,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
 
   // Ticket 03's policy sits between detection and that sender: a ten-minute
-  // coalescing window per feature plus a per-chat token bucket. It starts no
+  // coalescing window per feature plus a per-chat token bucket. Ticket 05
+  // adds the quiet-hours window on the same pending buffer. It starts no
   // timer of its own; `startPortfolioAutoScheduler` hands its `tick` to the
-  // already-running scheduler interval below, so due windows and token refill
-  // follow the Host's existing cadence.
+  // already-running scheduler interval below, so due windows, token refill and
+  // the morning digest follow the Host's existing cadence.
   const notificationPolicy = createNotificationPolicy({
     store: notificationStore,
     operations: notificationOperations,

@@ -53,11 +53,12 @@ async function createRuntime(workspace, options = {}) {
     { conversation: { chatId: CHAT, threadId: THREAD }, sessionId: SESSION },
   ])
   const store = new modules.store.NotificationStore(file)
+  const clock = { now: options.now ?? Date.parse(NOW) }
   const operations = modules.operations.createNotifyOperations({
     store,
     directory,
     language: 'en',
-    now: () => Date.parse(NOW),
+    now: () => clock.now,
   })
   const warnings = []
   const transport = modules.transport.createToolNotifyTransport({
@@ -76,10 +77,11 @@ async function createRuntime(workspace, options = {}) {
     store,
     operations,
     sender,
-    now: () => Date.parse(NOW),
+    ...(options.config === undefined ? {} : { config: options.config }),
+    now: () => clock.now,
     warn: message => warnings.push(message),
   })
-  return { root, file, directory, store, operations, transport, sender, policy, warnings }
+  return { root, file, directory, store, operations, transport, sender, policy, warnings, clock }
 }
 
 async function createFeatureWorkspace(label) {
@@ -451,6 +453,57 @@ test('the token bucket folds the seventh message into one digest delivered on th
     assert.equal(calls.length, 7)
     assert.match(calls[6].text, /folded into this single digest/u)
     assert.match(calls[6].text, /bucket-6-ticket/u)
+    assert.equal((await runtime.store.read()).pending.length, 0)
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('quiet hours deliver needs-human at night and exactly one digest on the 08:00 tick', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace } = await createFeatureWorkspace('policy-quiet-hours')
+  const night = Date.parse('2026-12-21T23:30:00+08:00')
+  const morning = Date.parse('2026-12-22T08:00:00+08:00')
+  const runtime = await createRuntime(workspace, { now: night })
+  try {
+    await subscribe(runtime, workspace)
+    const human = await runtime.policy.submit(needsHumanEvent(workspace, 'needs-human:01-first@blocked#5'))
+    assert.equal(human.outcome, 'sent', 'needs-human is still immediate at night')
+    assert.equal(calls.length, 1)
+
+    await runtime.policy.submit(completedEvent(workspace, 'completed:review-2'))
+    await runtime.policy.submit({
+      kind: 'batch.advanced',
+      workspace,
+      feature: FEATURE,
+      stateVersion: 'batch:batch-1:pass',
+      tickets: [{
+        id: '02-second',
+        title: 'Second ticket',
+        execution: 'done',
+        file: `.scratch/${FEATURE}/issues/02-second.md`,
+      }],
+      batch: { batchId: 'batch-1' },
+    })
+    assert.equal(calls.length, 1, 'the other kinds wait at night')
+
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 2)
+    assert.ok(waiting.pending.every(entry => entry.reason === 'quiet-hours'))
+    assert.ok(waiting.pending.every(entry => entry.dueAt === new Date(morning).toISOString()))
+
+    runtime.clock.now = morning
+    const early = await runtime.policy.tick({ now: morning - 60_000 })
+    assert.equal(early.sent.length, 0, 'nothing goes out before 08:00')
+    assert.equal(calls.length, 1)
+
+    const tick = await runtime.policy.tick({ now: morning })
+    assert.equal(tick.digests.length, 1, 'one digest covers both night events')
+    assert.equal(calls.length, 2)
+    assert.match(calls[1].text, /folded into this single digest/u)
+    assert.match(calls[1].text, /feature demo/u)
     assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     dispose()

@@ -37,8 +37,14 @@ import {
 import type {
   NotificationBucketConfig,
   NotificationCoalesceConfig,
+  NotificationQuietHoursConfig,
   NotifyConfig,
 } from './config.js'
+import {
+  assessQuietHours,
+  normalizeQuietHoursConfig,
+  quietHoursAllowsKind,
+} from './notification-quiet-hours.js'
 import { NOTIFY_EVENT_KINDS } from './notification-store.js'
 import type {
   NotificationBucket,
@@ -67,6 +73,7 @@ export const NOTIFY_POLICY_SERVICE_NAME = 'superagentNotifyPolicy'
 export interface NotifyConfigInput {
   coalesce?: Partial<NotificationCoalesceConfig>
   bucket?: Partial<NotificationBucketConfig>
+  quietHours?: Partial<NotificationQuietHoursConfig>
 }
 
 /** Outcome of submitting one event to the policy. */
@@ -156,6 +163,7 @@ export function normalizeNotifyConfig(config?: NotifyConfigInput): NotifyConfig 
       capacity: positiveInteger(config?.bucket?.capacity, DEFAULT_NOTIFY_BUCKET_CAPACITY),
       refillMs: positiveInteger(config?.bucket?.refillMs, DEFAULT_NOTIFY_BUCKET_REFILL_MS),
     },
+    quietHours: normalizeQuietHoursConfig(config?.quietHours),
   }
 }
 
@@ -225,11 +233,104 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     return next
   }
 
+  /**
+   * Read the state once and resolve which subscribed conversations still need
+   * this state version. Both the quiet-hours split and the daytime branches
+   * start from this single answer, so a retry cannot double-count a target.
+   */
+  async function neededTargets(event: NotifyEvent): Promise<{
+    subscribed: NotificationSubscription[]
+    needed: NotificationSubscription[]
+  }> {
+    const state = await deps.store.read()
+    const subscribed = subscribedTargets(state, event)
+    const needed: NotificationSubscription[] = []
+    for (const target of subscribed) {
+      if (await deps.operations.needsSend(eventKey(event, target), event.stateVersion)) {
+        needed.push(target)
+      }
+    }
+    return { subscribed, needed }
+  }
+
+  /**
+   * Submit one event, splitting its target chats by their effective quiet
+   * hours. A chat inside its quiet window buffers every event not named in its
+   * `allow` list; the other chats keep the ticket-03 rules (immediate for
+   * `run.needs-human` / `run.failed`, a coalescing window otherwise).
+   */
   async function submitOne(event: NotifyEvent, nowMs: number): Promise<NotificationPolicySubmitResult> {
     assertEvent(event)
-    return IMMEDIATE_KINDS.includes(event.kind)
-      ? await deliverImmediate(event, nowMs)
-      : await bufferWindowEvent(event, nowMs)
+    const { subscribed, needed } = await neededTargets(event)
+    if (subscribed.length === 0) {
+      return suppressedResult(event, 'no conversation subscribed to this feature')
+    }
+    if (needed.length === 0) {
+      return suppressedResult(event, 'no subscribed conversation still needs this state version')
+    }
+
+    const quietTargets: NotificationSubscription[] = []
+    const quietDueAt = new Map<string, number>()
+    const immediateTargets: NotificationSubscription[] = []
+    const windowTargets: NotificationSubscription[] = []
+    for (const target of needed) {
+      const assessment = assessQuietHours(config.quietHours, nowMs, target.chatId)
+      if (assessment.quiet && !quietHoursAllowsKind(assessment.resolved.allow, event.kind)) {
+        quietTargets.push(target)
+        quietDueAt.set(target.chatId, assessment.digestAtMs)
+      } else if (IMMEDIATE_KINDS.includes(event.kind)) {
+        immediateTargets.push(target)
+      } else {
+        windowTargets.push(target)
+      }
+    }
+
+    const sends: NotificationBatchSendResult[] = []
+    let buffered = 0
+
+    if (quietTargets.length > 0) {
+      await deps.store.run((fresh) => {
+        for (const target of quietTargets) {
+          const dueAtMs = quietDueAt.get(target.chatId)
+          if (addPending(fresh, event, target, nowMs, 'quiet-hours', config.coalesce.windowMs, dueAtMs)) {
+            buffered += 1
+          }
+        }
+      })
+    }
+
+    let immediateOutcome: NotificationPolicyOutcome | undefined
+    if (immediateTargets.length > 0) {
+      const immediate = await deliverImmediate(event, nowMs, immediateTargets)
+      sends.push(...immediate.sends)
+      buffered += immediate.buffered
+      immediateOutcome = immediate.outcome
+    }
+    if (windowTargets.length > 0) {
+      // A windowed event for a chat that is not quiet still coalesces; the
+      // early-flush cap deliberately ignores quiet-hours entries.
+      const windowed = await bufferWindowEvent(event, nowMs, windowTargets)
+      sends.push(...windowed.sends)
+      buffered += windowed.buffered
+    }
+
+    const delivered = sends.some(result => result.outcome === 'sent')
+    const failed = sends.some(result => result.outcome === 'failed')
+    const waiting = quietTargets.length > 0 || windowTargets.length > 0
+    const outcome: NotificationPolicyOutcome = delivered
+      ? 'sent'
+      : (immediateOutcome === 'folded' && !waiting
+        ? 'folded'
+        : (waiting || buffered > 0 ? 'buffered' : (failed ? 'failed' : 'suppressed')))
+    return {
+      event,
+      outcome,
+      sends,
+      buffered,
+      ...(outcome === 'sent' || outcome === 'buffered' || outcome === 'folded'
+        ? {}
+        : { reason: failed ? 'the notification transport or dedupe check failed' : 'the token bucket is empty' }),
+    }
   }
 
   /**
@@ -240,22 +341,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   async function deliverImmediate(
     event: NotifyEvent,
     nowMs: number,
+    needed: readonly NotificationSubscription[],
   ): Promise<NotificationPolicySubmitResult> {
-    const state = await deps.store.read()
-    const targets = subscribedTargets(state, event)
-    if (targets.length === 0) {
-      return suppressedResult(event, 'no conversation subscribed to this feature')
-    }
-    const needed: NotificationSubscription[] = []
-    for (const target of targets) {
-      if (await deps.operations.needsSend(eventKey(event, target), event.stateVersion)) {
-        needed.push(target)
-      }
-    }
-    if (needed.length === 0) {
-      return suppressedResult(event, 'no subscribed conversation still needs this state version')
-    }
-
     const reserved: NotificationSubscription[] = []
     const overflow: NotificationSubscription[] = []
     await deps.store.run((fresh) => {
@@ -311,22 +398,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   async function bufferWindowEvent(
     event: NotifyEvent,
     nowMs: number,
+    needed: readonly NotificationSubscription[],
   ): Promise<NotificationPolicySubmitResult> {
-    const state = await deps.store.read()
-    const targets = subscribedTargets(state, event)
-    if (targets.length === 0) {
-      return suppressedResult(event, 'no conversation subscribed to this feature')
-    }
-    const needed: NotificationSubscription[] = []
-    for (const target of targets) {
-      if (await deps.operations.needsSend(eventKey(event, target), event.stateVersion)) {
-        needed.push(target)
-      }
-    }
-    if (needed.length === 0) {
-      return suppressedResult(event, 'no subscribed conversation still needs this state version')
-    }
-
     const earlyFlush = new Set<string>()
     let buffered = 0
     await deps.store.run((fresh) => {
@@ -339,7 +412,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
           feature: event.feature,
         })
         const pendingInGroup = fresh.pending.filter(entry => pendingGroupKey(entry) === key
-          && entry.reason !== 'rate-limit').length
+          && entry.reason !== 'rate-limit'
+          && entry.reason !== 'quiet-hours').length
         if (pendingInGroup >= config.coalesce.maxEvents) earlyFlush.add(key)
       }
     })
@@ -399,7 +473,11 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   ): Promise<{ sent: NotificationBatchSendResult[]; digests: NotificationBatchSendResult[] }> {
     const state = await deps.store.read()
     const due = state.pending.filter((entry) => {
-      if (entry.reason !== 'rate-limit' && forceGroups.has(pendingGroupKey(entry))) return true
+      // Quiet entries are due only by their own digest time; an early window
+      // flush must never pull a night event into a daytime message.
+      if (entry.reason !== 'rate-limit'
+        && entry.reason !== 'quiet-hours'
+        && forceGroups.has(pendingGroupKey(entry))) return true
       const dueAt = Date.parse(entry.dueAt)
       return Number.isFinite(dueAt) && dueAt <= nowMs
     })
@@ -419,8 +497,52 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
     for (const [chatId, entries] of byChat) {
       const bucket = buckets.get(chatId)
       if (bucket === undefined) continue
-      const digestEntries = entries.filter(entry => entry.reason === 'rate-limit')
-      const windowEntries = entries.filter(entry => entry.reason !== 'rate-limit')
+      const assessment = assessQuietHours(config.quietHours, nowMs, chatId)
+      const quietNow = assessment.quiet
+      // Quiet entries due at digestAt join the rate-limit overflow in the one
+      // digest a chat may receive this tick. If the chat is quiet again (a
+      // missed digest after a long Host stop), the quiet entries wait for the
+      // next digest instead of leaking out at night.
+      const rateLimitEntries = entries.filter(entry => entry.reason === 'rate-limit')
+      const allowedRateLimit = quietNow
+        ? rateLimitEntries.filter(entry => quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        : rateLimitEntries
+      const deferredRateLimit = quietNow
+        ? rateLimitEntries.filter(entry => !quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        : []
+      const digestEntries = entries.filter(entry => allowedRateLimit.includes(entry)
+        || (entry.reason === 'quiet-hours' && !quietNow))
+      const deferredQuiet = entries.filter(entry => entry.reason === 'quiet-hours' && quietNow)
+      const windowEntries = entries.filter(entry => entry.reason !== 'rate-limit'
+        && entry.reason !== 'quiet-hours')
+      const quietWindows = quietNow
+        ? windowEntries.filter(entry => !quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        : []
+      const sendableWindows = quietNow
+        ? windowEntries.filter(entry => quietHoursAllowsKind(assessment.resolved.allow, entry.eventKind))
+        : windowEntries
+      for (const entry of deferredQuiet) {
+        reschedules.set(pendingKey(entry), {
+          dueAt: assessment.digestAtMs,
+          reason: 'quiet-hours',
+        })
+      }
+      for (const entry of quietWindows) {
+        // A daytime window that came due after 22:00 becomes a quiet-hours
+        // entry, so the night still emits exactly one digest.
+        reschedules.set(pendingKey(entry), {
+          dueAt: assessment.digestAtMs,
+          reason: 'quiet-hours',
+        })
+      }
+      for (const entry of deferredRateLimit) {
+        // A rate-limit digest due at night keeps only the kinds the chat
+        // allows now; the rest wait for the morning digest.
+        reschedules.set(pendingKey(entry), {
+          dueAt: assessment.digestAtMs,
+          reason: 'quiet-hours',
+        })
+      }
 
       // Digest first: overflow that already waited one window should not be
       // starved by newly due feature groups competing for the same token.
@@ -449,7 +571,7 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
         }
       }
 
-      const groups = groupBy(windowEntries, pendingGroupKey)
+      const groups = groupBy(sendableWindows, pendingGroupKey)
       const ordered = [...groups.values()].sort(comparePendingGroups)
       for (const group of ordered) {
         const events = eventsOf(group)
@@ -614,6 +736,7 @@ function addPending(
   nowMs: number,
   reason: PendingNotificationReason,
   windowMs: number,
+  dueAtMs?: number,
 ): boolean {
   const duplicate = state.pending.some(entry => entry.chatId === target.chatId
     && (entry.threadId ?? '') === (target.threadId ?? '')
@@ -622,9 +745,11 @@ function addPending(
     && entry.eventKind === event.kind
     && entry.stateVersion === event.stateVersion)
   if (duplicate) return false
-  const dueAt = reason === 'rate-limit'
-    ? nowMs + windowMs
-    : earliestDueAt(state, target, event, nowMs, windowMs)
+  const dueAt = dueAtMs !== undefined && Number.isFinite(dueAtMs)
+    ? dueAtMs
+    : (reason === 'rate-limit'
+      ? nowMs + windowMs
+      : earliestDueAt(state, target, event, nowMs, windowMs))
   state.pending.push({
     chatId: target.chatId,
     ...(target.threadId === undefined ? {} : { threadId: target.threadId }),

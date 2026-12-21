@@ -56,7 +56,16 @@
 - **Host 接线**：`src/index.ts` 用同一个 `NotificationStore` 构造 `createNotifyOperations`、`createToolNotifyTransport`（`tools: ctx.tools`）与 `createNotificationSender`，并把 sender 以 `ctx.provide('superagentNotify', sender)` 暴露给后续 tickets；transport 的 Agent 解析走 `ConversationDirectory`（当前仍是「全部未绑定」的默认实现，解析不到时退回总控会话）。真实 Host 测试 `test/host/progress-notify.test.mjs` 注册一个假 `feishu_send_to_chat`，经真实 `ctx.tools.execute` 验证：有工具时消息按模板送达并记录版本、同版本第二次被抑制、退订后不再发送；没有工具时只记 warning、不写 `lastSent`、票文件逐字节不变。
 - **测试**：`test/notification-events.test.ts` 覆盖四类触发、验证失败阈值（1 次不发）、review 覆盖校验、批次归属、版本稳定 / 变化与全部噪声条目；`test/notification-send.test.ts` 覆盖 zh / en 模板、订阅去重、跨群 / 同群多话题、transport 各种失败与重试、`markSent` 失败、`ctx.tools` 缺失与假工具调用；真实 Host 用例见上。
 
-<<<<<<< HEAD
+### 通知合并窗口与令牌桶（progress-notify/03）
+
+- **策略层的位置**：`src/notification-policy.ts` 位于事件检测（02）与发送（02 的 sender）之间，只决定「现在发、等窗口、还是折叠成摘要」，不检测事件、不改票/run。渲染在 `src/notification-render.ts`：`renderNotification`（单条，02 原模板）、`renderCoalescedNotification`（同一 feature 的多事件一条）、`renderDigestNotification`（限流溢出摘要）。`notification-send.ts` 新增 `sendMany(events, target, { mode })`，一次 transport 调用覆盖多条事件，并逐条做 `needsSend` / `markSent`，所以合并不削弱 01 的「同状态不重发」。
+- **合并窗口**：`run.completed` 与 `batch.advanced` 先写入 `notifications.json` 的 `pending`，`dueAt = now + notify.coalesce.windowMs`（默认 10 分钟）；同一 `(chat, workspace, feature)` 的后续事件沿用第一条的 `dueAt`，不会因为持续有新事件而永远不发。窗口到期由 Host tick 一次性渲染成一条消息，消息逐条列出全部事件（kind、事实、票号）；`pending` 条数达到 `notify.coalesce.maxEvents`（默认 10）时提前 flush。`run.needs-human` / `run.failed` **跳过窗口**立即发——人等着处理；但它们仍受下面的每群令牌桶约束，桶空时同样进 `rate-limit` 摘要，不会被静默丢弃。
+- **令牌桶**：每个 `chatId` 容量 `notify.bucket.capacity`（默认 6），每 `notify.bucket.refillMs`（默认 10 分钟，即 6 条/小时）补 1 个 token；只有 transport 真正送达才扣 token，发送失败或去重抑制会退回。桶空时到期的消息不再逐条发：事件保留在 `pending` 并标记 `reason: "rate-limit"`、`dueAt` 推到下一个窗口；下个窗口把同一群的溢出事件压成**一条** digest，正文写明 `另有 N 条事件被折叠`，每个 feature 最多展开 2 行（05 的勿扰 digest 复用同一形状）。
+- **不额外起定时器**：policy 只暴露 `submit(event)` 与 `tick(now?)`。`src/index.ts` 把 `tick` 接到 `portfolioAutoScheduler` 已有的 1 秒 interval 的 `onTick` 钩子上（`createPortfolioAutoScheduler` 的可选依赖）；tick 负责补桶和 flush 到期窗口，空闲时不写文件（只有整 token 补充或真正发送时才落盘）。事件检测侧调用 `submit`；策略不自己读票/run，pending 条目保存提交时的 `NotifyEvent` 快照，窗口到期时按快照渲染。
+- **Config**：`notify.coalesce.windowMs`（默认 `600000`）、`notify.coalesce.maxEvents`（默认 `10`）、`notify.bucket.capacity`（默认 `6`）、`notify.bucket.refillMs`（默认 `600000`）；schema 校验并在插件加载时填默认值，改参数不需要改代码。05 在同一个 `notify` 段下增加了 `quietHours`（见下一节）。
+- **状态与去重**：`pending` 条目记录 `chatId` / `threadId?` / `workspace` / `feature` / `eventKind` / `stateVersion` / `createdAt` / `dueAt` / 事件快照 / `reason`；`bucket` 记录每群的 `tokens` 与 `updatedAt`。发出一条合并消息或摘要前，对其中每个 state version 都执行 `needsSend`；transport 成功后才逐个 `markSent`。退订或版本已发送的 pending 条目在 flush 时直接丢弃，避免永远重试。
+- **Host 接线与测试**：`src/index.ts` 用同一个 `NotificationStore` / `NotifyOperations` / sender 构造 policy，并以 `ctx.provide('superagentNotifyPolicy', policy)` 暴露；`startPortfolioAutoScheduler` 把 `policy.tick` 传给已有的周期 tick。`test/notification-policy.test.ts` 覆盖 10 分钟合并为 1 条且文本含全部事件、`needs-human` / `failed` 立即发、第 7 条起折叠为 1 条 digest 并随 tick 补桶、窗口 / 容量 Config 覆盖、未订阅不发送、同版本不重发、digest 每 feature ≤ 2 行；`test/host/progress-notify.test.mjs` 用真实 Host 的 `ctx.tools.execute` + 假 `feishu_send_to_chat` 验证同样的合并、立即发送与 digest 路径；`test/config.test.ts` 覆盖默认值与非法值拒绝。
+
 ### 关键节点由模型写一句话（progress-notify/04）
 
 - **只润色两类「交付完成」**：`run.completed` 与 `batch.advanced` 的消息在模板事实之前多一句人话；`run.needs-human` / `run.failed` 是紧急消息，不等待模型，仍走纯模板（测试断言这两类完全不调用润色）。
@@ -65,17 +74,17 @@
 - **Helper 没有发送权与订阅写权**：生产实现 `createSubagentNotificationSummaryRunner` 用一个 `spawn` 子会话（`delivery: 'caller'`，结果只回 Host），并把它的 Session 注册为只读辅助子会话，工具白名单是**空数组**（`NOTIFICATION_SUMMARY_ALLOWED_TOOLS`）：`feishu_send_to_chat` 与 `superagent_notify` 都被 deny 遮住，且 subagent 来源本来就被插件工具 guard 拒绝；`NOTIFICATION_SUMMARY_FORBIDDEN_TOOLS` 镜像这两个真实工具名并有测试对齐。子会话挂在事件 Workspace 绑定的领域主责下；没有活的领域主责时直接退回模板，不唤醒别的会话。
 - **失败即降级**：`createNotificationSummaryGenerator` 默认 8s 超时（`NOTIFICATION_SUMMARY_TIMEOUT_MS`），用 `Promise.race` 兜住不响应取消的 helper 并在超时后 abort；报错、空串、超过 80 字（`NOTIFICATION_SUMMARY_MAX_CHARS`，按字符计）一律返回 `undefined`、记一条 warning，然后**照常发送纯模板**。四条测试分别覆盖超时 / 报错 / 空串 / 超长，断言 transport 收到的文本与 `renderNotification` 完全一致且结果为 `sent`。
 - **Host 接线与测试**：`src/index.ts` 构造 `createNotificationSummaryGenerator({ runner: createSubagentNotificationSummaryRunner(...) })` 并注入 sender；单测 `test/notification-summary.test.ts` 覆盖拼接顺序、只读能力断言、四种降级、紧急事件零调用、多群一次调用与重复版本零调用；真实 Host 用例见 `test/host/progress-notify.test.mjs`。
-=======
-### 通知合并窗口与令牌桶（progress-notify/03）
 
-- **策略层的位置**：`src/notification-policy.ts` 位于事件检测（02）与发送（02 的 sender）之间，只决定「现在发、等窗口、还是折叠成摘要」，不检测事件、不改票/run。渲染在 `src/notification-render.ts`：`renderNotification`（单条，02 原模板）、`renderCoalescedNotification`（同一 feature 的多事件一条）、`renderDigestNotification`（限流溢出摘要）。`notification-send.ts` 新增 `sendMany(events, target, { mode })`，一次 transport 调用覆盖多条事件，并逐条做 `needsSend` / `markSent`，所以合并不削弱 01 的「同状态不重发」。
-- **合并窗口**：`run.completed` 与 `batch.advanced` 先写入 `notifications.json` 的 `pending`，`dueAt = now + notify.coalesce.windowMs`（默认 10 分钟）；同一 `(chat, workspace, feature)` 的后续事件沿用第一条的 `dueAt`，不会因为持续有新事件而永远不发。窗口到期由 Host tick 一次性渲染成一条消息，消息逐条列出全部事件（kind、事实、票号）；`pending` 条数达到 `notify.coalesce.maxEvents`（默认 10）时提前 flush。`run.needs-human` / `run.failed` **跳过窗口**立即发——人等着处理；但它们仍受下面的每群令牌桶约束，桶空时同样进 `rate-limit` 摘要，不会被静默丢弃。
-- **令牌桶**：每个 `chatId` 容量 `notify.bucket.capacity`（默认 6），每 `notify.bucket.refillMs`（默认 10 分钟，即 6 条/小时）补 1 个 token；只有 transport 真正送达才扣 token，发送失败或去重抑制会退回。桶空时到期的消息不再逐条发：事件保留在 `pending` 并标记 `reason: "rate-limit"`、`dueAt` 推到下一个窗口；下个窗口把同一群的溢出事件压成**一条** digest，正文写明 `另有 N 条事件被折叠`，每个 feature 最多展开 2 行（05 的勿扰 digest 复用同一形状）。
-- **不额外起定时器**：policy 只暴露 `submit(event)` 与 `tick(now?)`。`src/index.ts` 把 `tick` 接到 `portfolioAutoScheduler` 已有的 1 秒 interval 的 `onTick` 钩子上（`createPortfolioAutoScheduler` 的可选依赖）；tick 负责补桶和 flush 到期窗口，空闲时不写文件（只有整 token 补充或真正发送时才落盘）。事件检测侧调用 `submit`；策略不自己读票/run，pending 条目保存提交时的 `NotifyEvent` 快照，窗口到期时按快照渲染。
-- **Config**：`notify.coalesce.windowMs`（默认 `600000`）、`notify.coalesce.maxEvents`（默认 `10`）、`notify.bucket.capacity`（默认 `6`）、`notify.bucket.refillMs`（默认 `600000`）；schema 校验并在插件加载时填默认值，改参数不需要改代码。05 会在同一个 `notify` 段下增加 `quietHours`。
-- **状态与去重**：`pending` 条目记录 `chatId` / `threadId?` / `workspace` / `feature` / `eventKind` / `stateVersion` / `createdAt` / `dueAt` / 事件快照 / `reason`；`bucket` 记录每群的 `tokens` 与 `updatedAt`。发出一条合并消息或摘要前，对其中每个 state version 都执行 `needsSend`；transport 成功后才逐个 `markSent`。退订或版本已发送的 pending 条目在 flush 时直接丢弃，避免永远重试。
-- **Host 接线与测试**：`src/index.ts` 用同一个 `NotificationStore` / `NotifyOperations` / sender 构造 policy，并以 `ctx.provide('superagentNotifyPolicy', policy)` 暴露；`startPortfolioAutoScheduler` 把 `policy.tick` 传给已有的周期 tick。`test/notification-policy.test.ts` 覆盖 10 分钟合并为 1 条且文本含全部事件、`needs-human` / `failed` 立即发、第 7 条起折叠为 1 条 digest 并随 tick 补桶、窗口 / 容量 Config 覆盖、未订阅不发送、同版本不重发、digest 每 feature ≤ 2 行；`test/host/progress-notify.test.mjs` 用真实 Host 的 `ctx.tools.execute` + 假 `feishu_send_to_chat` 验证同样的合并、立即发送与 digest 路径；`test/config.test.ts` 覆盖默认值与非法值拒绝。
->>>>>>> task/progress-notify/03-coalesce-and-throttle
+### 勿扰时段（progress-notify/05）
+
+- **一等配置**：`notify.quietHours` 是 `Config` 的正式字段，不是散落在散文里的固定值。默认 `enabled: true`、`start: "22:00"`、`end: "08:00"`、`allow: ["needs-human"]`、`digestAt: "08:00"`、`timeZone: "Asia/Shanghai"`、`perChat: {}`；schema 在插件加载时校验 `HH:MM`、allow 取值与 IANA 时区形状，非法值拒绝加载，改时段不需要改代码。`digestAt` 省略时默认等于 `end`。
+- **时段判定**：`src/notification-quiet-hours.ts` 只做时钟算术，纯函数、不起定时器。墙钟按 `timeZone` 经 `Intl` 读取（不是进程时区）；`start` 含、`end` 不含；`start > end` 表示跨零点（默认窗口在 23:30、02:00、05:00 都判为勿扰，09:00 与 08:00 整点不判勿扰；`start == end` 是空窗口）。判定只依赖当地分钟数，边界在 22:00:00 与 08:00:00 精确成立。
+- **夜间放行**：提交时按目标 `chatId` 取得该群的有效时段；`allow` 里的类型（默认只有 `run.needs-human`）照旧立即发，其余三类写入 `pending`，`reason: "quiet-hours"`、`dueAt` 是下一个当地 `digestAt`（默认次日 08:00）。`allow: []` 时四类全压制；`allow: ["needs-human", "failed"]` 时这两类立即发。
+- **早间一条 digest**：Host 现有 tick 到 `dueAt`（08:00 或之后第一个 tick）把同一群所有到期的勿扰条目合并成**恰好一条** digest；正文按 feature 分组，每个 feature 最多 2 行，其余写「另有 N 条」——复用 03 的 `renderDigestNotification`。若 08:00 时桶空，摘要顺延到下一个窗口，事件不丢；若 Host 停机错过 08:00，下一个 tick 仍会补发，且若此时又回到勿扰时段则继续等到下一个 `digestAt`，不会在夜里漏出。
+- **白天窗口撞上勿扰**：`run.completed` / `batch.advanced` 的合并窗口若在 22:00 之后才到期，flush 会把它转成 `quiet-hours` 条目并推迟到早间 digest，而不是在夜里直接发。
+- **perChat**：`perChat[chatId]` 只覆盖该群的 `enabled` / `start` / `end` / `allow`，未覆盖的群继续用全局值；`enabled: false` 的群完全按白天规则。`digestAt` / `timeZone` 仍是全局，保证一个 Host 只有一个早间摘要时刻。
+- **去重不被削弱**：勿扰期间入队的条目仍走 01/03 的 `needsSend`；同一版本重复提交不会入队第二次，digest 真正送达后由 `sendMany` 逐条 `markSent`，之后再提交同一版本是 `suppressed`，不会「先攒着、以后再补发一遍」。
+- **Host 接线与测试**：`src/index.ts` 已把 `effective.notify`（含 `quietHours`）传给 policy，`tick` 仍挂在 `startPortfolioAutoScheduler` 的既有 interval 上，没有新增定时器。`test/notification-quiet-hours.test.ts` 覆盖跨零点、start 含 / end 不含、`allow: []` 与放行列表、`perChat` 只影响该群、`enabled: false`、10 条夜间事件只出 1 条且每 feature ≤ 2 行、08:00 前后边界、以及入队事件在 digest 后不重发；`test/host/progress-notify.test.mjs` 用真实 Host 验证夜间 `needs-human` 立即发、另外两类在 08:00 tick 合并成一条 digest；`test/config.test.ts` 覆盖新默认值与非法 `HH:MM` / allow / 时区拒绝。
 
 ### 停止：柔和停与硬停
 

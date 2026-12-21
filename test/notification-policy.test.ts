@@ -175,7 +175,13 @@ test('the policy config defaults match the spec and can be overridden', () => {
   }), {
     coalesce: { windowMs: 1_000, maxEvents: 10 },
     bucket: { capacity: 2, refillMs: 600_000 },
+    quietHours: DEFAULT_NOTIFY_CONFIG.quietHours,
   })
+  assert.equal(normalizeNotifyConfig().quietHours.enabled, true)
+  assert.equal(normalizeNotifyConfig().quietHours.start, '22:00')
+  assert.equal(normalizeNotifyConfig().quietHours.end, '08:00')
+  assert.deepEqual(normalizeNotifyConfig().quietHours.allow, ['needs-human'])
+  assert.equal(normalizeNotifyConfig().quietHours.timeZone, 'Asia/Shanghai')
 })
 
 test('the token bucket refills whole tokens and saturates at capacity', () => {
