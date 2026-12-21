@@ -101,3 +101,37 @@ test('the single-entry Workspace area presents all four shapes and the reuse / n
   assert.equal('workspace.createTitle' in en, false, 'the old create/import heading is gone')
   assert.equal('workspace.createTitle' in zh, false, 'the old create/import heading is gone')
 })
+
+test('the role-graded need-you copy is localized in zh and en', () => {
+  const keys = [
+    'needYou.group.open',
+    'needYou.group.openAria',
+    'needYou.group.noDomainLead',
+    'needYou.group.noDomainLeadHint',
+    'needYou.hint.review',
+    'needYou.hint.blocked',
+    'needYou.hint.failed',
+    'needYou.hint.needsDecision',
+    'needYou.hint.derived',
+  ] as const
+  for (const key of keys) {
+    assert.ok(en[key], `en has ${key}`)
+    assert.ok(zh[key], `zh has ${key}`)
+    assert.notEqual(en[key], zh[key], `${key} is translated rather than copied`)
+  }
+  assert.match(zh['needYou.group.open'], /打开/)
+  assert.match(zh['needYou.group.open'], /领域主责/)
+  assert.match(zh['needYou.group.noDomainLead'], /暂无领域主责/)
+  assert.match(zh['needYou.group.noDomainLeadHint'], /Workspace 入口/)
+  assert.match(zh['needYou.hint.derived'], /run 记录/)
+  assert.match(zh['needYou.hint.derived'], /重跑或下一次 run/)
+  assert.match(zh['needYou.hint.needsDecision'], /回答/)
+  assert.match(zh['needYou.hint.needsDecision'], /pending/)
+  assert.match(en['needYou.group.noDomainLead'], /No Domain Lead/)
+  assert.match(en['needYou.group.openAria'], /\{workspace\}/)
+  assert.match(en['needYou.hint.derived'], /run record/)
+  assert.match(en['needYou.hint.derived'], /retry or the next run/)
+  assert.match(en['needYou.hint.needsDecision'], /returns to pending/)
+  assert.equal('needYou.action.open' in en, false, 'the old per-row Open Domain Lead copy is gone')
+  assert.equal('needYou.action.open' in zh, false)
+})

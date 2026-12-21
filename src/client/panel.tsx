@@ -31,7 +31,9 @@ import {
 } from './api.js'
 import type {
   DomainLeadChoice,
+  NeedYouKind,
   NeedYouResult,
+  NeedYouTaskRow,
   PortfolioAuthorityFeatureOption,
   PortfolioAuthorityItem,
   PortfolioAuthorityRequest,
@@ -137,6 +139,138 @@ function defaultMigrationTarget(source: string): string {
 /** A migration row cell; the Host may leave the source or branch empty. */
 function migrationCell(value: string): string {
   return value === '' ? '-' : value
+/** Optional additive fields a newer Host may put on one need-you row. */
+interface NeedYouRowAdditions {
+  /** Whether the row is derived run state or a real ticket. */
+  rowKind?: 'derived' | 'ticket'
+  /** Human-readable instruction the Client prefers over its own copy. */
+  hint?: string
+}
+
+/**
+ * Id prefixes of the derived `need-you` rows. An older Host sends no
+ * `rowKind`, so the Client classifies those rows by prefix exactly as the Host
+ * derives them.
+ */
+const NEED_YOU_DERIVED_PREFIXES = [
+  'run-dispatch-failed:',
+  'run-needs-decision:',
+  'orchestrator-failure:',
+  'orchestrator-report-missing:',
+  'contract-tag-missing:',
+] as const
+
+function needYouRowAdditions(task: NeedYouTaskRow): NeedYouRowAdditions {
+  const row = task as NeedYouTaskRow & NeedYouRowAdditions
+  return {
+    ...(row.rowKind === 'derived' || row.rowKind === 'ticket' ? { rowKind: row.rowKind } : {}),
+    ...(typeof row.hint === 'string' && row.hint.trim() !== '' ? { hint: row.hint } : {}),
+  }
+}
+
+/** Whether one row is derived run / orchestrator state or a ticket row. */
+function needYouRowKind(task: NeedYouTaskRow): 'derived' | 'ticket' {
+  const explicit = needYouRowAdditions(task).rowKind
+  if (explicit !== undefined) return explicit
+  return NEED_YOU_DERIVED_PREFIXES.some(prefix => task.id.startsWith(prefix))
+    ? 'derived'
+    : 'ticket'
+}
+
+/**
+ * The text instruction for one row. A Host-provided `hint` wins; otherwise the
+ * Client explains what the person can do, and derived rows say they come from
+ * the run record and disappear on a retry or the next run.
+ */
+function needYouRowHint(
+  task: NeedYouTaskRow,
+  kind: NeedYouKind,
+  rowKind: 'derived' | 'ticket',
+  t: Translator,
+): { text: string; fromHost: boolean } {
+  const explicit = needYouRowAdditions(task).hint
+  if (explicit !== undefined) return { text: explicit, fromHost: true }
+  if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
+  if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
+  if (kind === 'failed') return { text: t('needYou.hint.failed'), fromHost: false }
+  if (kind === 'review') return { text: t('needYou.hint.review'), fromHost: false }
+  return { text: t('needYou.hint.blocked'), fromHost: false }
+}
+
+function needYouTicketNumber(id: string): number | undefined {
+  const match = /(\d+)$/u.exec(id)
+  if (match === null) return undefined
+  const value = Number(match[1])
+  return Number.isFinite(value) ? value : undefined
+}
+
+/** Derived rows first, then tickets by their numeric ticket number. */
+function compareNeedYouRows(left: NeedYouTaskRow, right: NeedYouTaskRow): number {
+  const leftKind = needYouRowKind(left)
+  const rightKind = needYouRowKind(right)
+  if (leftKind !== rightKind) return leftKind === 'derived' ? -1 : 1
+  if (leftKind === 'derived') return left.id.localeCompare(right.id)
+  const leftNumber = needYouTicketNumber(left.id)
+  const rightNumber = needYouTicketNumber(right.id)
+  if (leftNumber !== undefined && rightNumber !== undefined && leftNumber !== rightNumber) {
+    return leftNumber - rightNumber
+  }
+  return left.id.localeCompare(right.id)
+}
+
+/** One rendered need-you group. */
+interface NeedYouGroup {
+  key: string
+  title: string
+  planningSessionId?: string
+  rows: NeedYouTaskRow[]
+}
+
+/**
+ * Group the role-scoped need-you rows. The controller groups by each row's
+ * Workspace root (its aggregate carries one root per row), while a Domain Lead
+ * groups by feature. Groups sort by name; rows sort derived first, then by
+ * ticket number. Only non-empty groups exist.
+ */
+function groupNeedYouTasks(
+  tasks: readonly NeedYouTaskRow[],
+  by: 'workspace' | 'feature',
+  workspaces: readonly WorkspaceSummary[],
+  fallbackWorkspace: string,
+): NeedYouGroup[] {
+  const groups = new Map<string, NeedYouGroup>()
+  for (const task of tasks) {
+    if (by === 'feature') {
+      const existing = groups.get(task.feature)
+      if (existing === undefined) {
+        groups.set(task.feature, { key: task.feature, title: task.feature, rows: [task] })
+      } else {
+        existing.rows.push(task)
+      }
+      continue
+    }
+    const root = task.workspace ?? fallbackWorkspace
+    const workspace = workspaces.find(candidate => candidate.root === root)
+    const existing = groups.get(root)
+    if (existing === undefined) {
+      groups.set(root, {
+        key: root,
+        title: workspace?.title ?? root,
+        ...(workspace?.planningSessionId === undefined
+          ? {}
+          : { planningSessionId: workspace.planningSessionId }),
+        rows: [task],
+      })
+    } else {
+      existing.rows.push(task)
+    }
+  }
+  const result = [...groups.values()]
+  for (const group of result) group.rows.sort(compareNeedYouRows)
+  result.sort((left, right) => (
+    left.title.localeCompare(right.title) || left.key.localeCompare(right.key)
+  ))
+  return result
 }
 
 /**
@@ -1158,6 +1292,16 @@ export function WorkspacePanel({
       ? undefined
       : { planningSessionId: detectedLeadSessionId }
   const activeView = roleView !== undefined && roleView.sessionId === sessionId ? roleView.view : undefined
+  // The role-graded "Needs you" grouping: the controller groups its
+  // cross-Workspace rows by Workspace, a Domain Lead (and the legacy panel) by
+  // feature. The Client groups only rows the Host already read: it adds no
+  // read, no write path and never creates a Domain Lead.
+  const needYouViewMode: 'workspace' | 'feature' = activeRole === 'controller'
+    ? 'workspace'
+    : 'feature'
+  const needYouGroups = needYou === undefined || needYou.tasks.length === 0
+    ? []
+    : groupNeedYouTasks(needYou.tasks, needYouViewMode, workspaces, needYou.workspace)
   const roleTitle = activeRole === 'controller'
     ? t('panel.title.controller')
     : activeRole === 'domain-lead'
@@ -1818,59 +1962,118 @@ export function WorkspacePanel({
                     {needYou.tasks.length}
                   </span>
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {needYou.tasks.map((task) => {
-                    const kind = needYouKind(task)
-                    const rowWorkspace = task.workspace ?? needYou.workspace
-                    const planningSessionId = workspaces.find(
-                      workspace => workspace.root === rowWorkspace,
-                    )?.planningSessionId
-                    const rowWorkspaceTitle = task.workspace === undefined
-                      ? undefined
-                      : workspaces.find(workspace => workspace.root === task.workspace)?.title
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {needYouGroups.map((group) => {
+                    const isWorkspaceGroup = needYouViewMode === 'workspace'
+                    const planningSessionId = group.planningSessionId
+                    const hasDomainLead = planningSessionId !== undefined && planningSessionId !== ''
                     return (
                       <div
-                        key={`${task.feature}/${task.id}`}
-                        data-need-you-row
-                        data-need-you-kind={kind}
-                        data-need-you-waits-for={task.waitsFor}
-                        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                        key={group.key}
+                        data-need-you-group={group.key}
+                        data-need-you-group-kind={needYouViewMode}
+                        style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
                       >
                         <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                          <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
-                            {task.id}
+                          <span
+                            data-need-you-group-title
+                            {...(isWorkspaceGroup ? { 'data-need-you-workspace': group.key } : {})}
+                            style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+                          >
+                            {group.title}
+                            {isWorkspaceGroup && !hasDomainLead
+                              ? (
+                                <>
+                                  {' · '}
+                                  <span
+                                    data-need-you-no-domain-lead
+                                    style={{ color: labelSecondary, fontSize: 11.5, fontWeight: 400 }}
+                                  >
+                                    {t('needYou.group.noDomainLead')}
+                                  </span>
+                                </>
+                              )
+                              : null}
                           </span>
-                          <span style={{ fontWeight: 500 }}>{task.title}</span>
+                          <span data-need-you-group-count style={featureStateBadge}>
+                            {group.rows.length}
+                          </span>
+                          {isWorkspaceGroup && hasDomainLead
+                            ? (openSession !== undefined
+                              ? (
+                                <button
+                                  type="button"
+                                  data-need-you-open-domain-lead={planningSessionId}
+                                  aria-label={t('needYou.group.openAria', { workspace: group.title })}
+                                  onClick={() => {
+                                    if (planningSessionId !== undefined) openSession(planningSessionId)
+                                  }}
+                                  style={quietButton}
+                                >
+                                  {t('needYou.group.open')}
+                                </button>
+                              )
+                              : (
+                                <span data-need-you-navigation-unavailable>
+                                  {t('needYou.navigationUnavailable')}
+                                </span>
+                              ))
+                            : null}
                         </div>
-                        {task.workspace === undefined
-                          ? null
-                          : (
+                        {isWorkspaceGroup && !hasDomainLead
+                          ? (
                             <div
-                              data-need-you-workspace={task.workspace}
+                              data-need-you-no-domain-lead-hint
                               style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
                             >
-                              {rowWorkspaceTitle ?? task.workspace}
+                              {t('needYou.group.noDomainLeadHint')}
                             </div>
-                          )}
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
-                          <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
-                          <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
-                          {openSession !== undefined && planningSessionId !== undefined
-                            ? (
-                              <button
-                                type="button"
-                                aria-label={t('needYou.aria.open', { title: task.title })}
-                                onClick={() => openSession(planningSessionId)}
-                                style={quietButton}
+                          )
+                          : null}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {group.rows.map((task, index) => {
+                            const kind = needYouKind(task)
+                            const rowKind = needYouRowKind(task)
+                            const hint = needYouRowHint(task, kind, rowKind, t)
+                            // The Domain Lead gets a text instruction on every row;
+                            // the controller only explains where a derived row came
+                            // from (its group action is the Domain Lead jump).
+                            const showHint = needYouViewMode === 'feature'
+                              || rowKind === 'derived'
+                              || hint.fromHost
+                            return (
+                              <div
+                                key={`${group.key}/${task.id}/${index}`}
+                                data-need-you-row
+                                data-need-you-kind={kind}
+                                data-need-you-waits-for={task.waitsFor}
+                                data-need-you-row-kind={rowKind}
+                                {...(rowKind === 'derived' ? { 'data-need-you-derived': 'true' } : {})}
+                                style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
                               >
-                                {t('needYou.action.open')}
-                              </button>
+                                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                                  <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                                    {task.id}
+                                  </span>
+                                  <span style={{ fontWeight: 500 }}>{task.title}</span>
+                                </div>
+                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
+                                  <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
+                                  <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
+                                </div>
+                                {showHint
+                                  ? (
+                                    <div
+                                      data-need-you-hint
+                                      style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
+                                    >
+                                      {hint.text}
+                                    </div>
+                                  )
+                                  : null}
+                              </div>
                             )
-                            : (
-                              <span data-need-you-navigation-unavailable>
-                                {t('needYou.navigationUnavailable')}
-                              </span>
-                            )}
+                          })}
                         </div>
                       </div>
                     )
