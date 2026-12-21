@@ -13,9 +13,12 @@ import {
   parseOrchestratorReport,
   renderOrchestratorReport,
   sameTaskPlan,
+  withOrchestratorWorkspaceBinding,
 } from '../src/orchestrator.js'
 import { orchestratorFailureNeedYouRow } from '../src/task-stage.js'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { RunGrantRecord } from '../src/run-grant.js'
+import type { WorkspaceOperations, WorkspaceResult } from '../src/workspace-operations.js'
 import type { WorkspaceRunRecord } from '../src/workspace-run.js'
 import type { WorkspaceRunTaskPlan } from '../src/workspace-run-operations.js'
 
@@ -376,4 +379,33 @@ test('a missing orchestrator report gets its own derived need-you row with the c
   assert.match(row.title, /orchestrator-report-missing/u)
   assert.match(row.title, /the orchestrator said it was done/u)
   assert.match(row.title, /Re-authorize or retry/u)
+})
+
+test('the orchestrator scope layer delegates Host-internal minimal principals to the base binding', async () => {
+  const delegated: string[] = []
+  const base = {
+    async requireBoundMain(input: { agent: Agent }): Promise<WorkspaceResult> {
+      delegated.push(String(input.agent.id))
+      return {
+        workspace: {
+          root: '/workspace',
+          title: 'demo',
+          initEligible: false,
+          origin: 'created',
+          planningSessionId: 'main-1',
+          registered: true,
+        },
+      }
+    },
+  } as unknown as WorkspaceOperations
+  const wrapped = withOrchestratorWorkspaceBinding(base)
+
+  // The planning wake-up scan Agent and the cold auto-scheduler controller are
+  // Agent-shaped values that carry only `id`. They are Host scanners, never
+  // subagents, so the orchestrator layer must delegate them to the base
+  // binding instead of dereferencing their missing `session`.
+  await wrapped.requireBoundMain({ agent: { id: 'planning-wakeup-scan' } as unknown as Agent })
+  await wrapped.requireBoundMain({ agent: { id: 'cold-auto-scheduler' } as unknown as Agent })
+
+  assert.deepEqual(delegated, ['planning-wakeup-scan', 'cold-auto-scheduler'])
 })
