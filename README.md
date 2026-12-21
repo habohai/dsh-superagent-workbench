@@ -26,6 +26,8 @@
 - Workspace 标题在插件内唯一：创建、首次导入或发现（enter）一个新 Workspace 时，若 title 与已有 Workspace 相同就拒绝并给出可读错误、要求改名（`workspace-title-duplicate`）；改名后可再创建，不同名不受影响。已有数据不回溯校验：历史重复标题仍可列出、进入、导入已有 root 与释放，只在本次会新增记录时检查。
 - 领域主责绑定与显式接管：一个 Workspace 只有一个领域主责，一个领域主责 Session **只服务一个 Workspace**（1:1，换绑要先解绑，旧的降为普通会话），Worker 永不成为领域主责。
 - 独立右侧栏页签：总控的 Workspace 入口按形态判别（新建 / 复用 / 迁移 / 拒绝），迁移可预览并按行落地（「确认迁移」带 approvalToken），显示初始化状态并提供重新初始化入口。
+- **迁移的分支只有一个来源**（workspace-lifecycle/07）：预览里每行显示的分支 = `git clone --branch` 实际用的分支 = 写进 `WORKSPACE.md` 的分支；旧元数据里的 `integrationBranch` 若与工作树分支不同，预览必须显式标出将以哪个分支检出。克隆后断言 `HEAD` 与请求分支一致，不一致报 `repository-add-branch-mismatch` 并整体回滚；写表前再逐行校验一次，不一致拒绝写表。
+
 - 「接入仓库」批量表单：绑定 Workspace 的卡片里有「接入仓库」入口，可加多行（类型 `dev` / `contract` / `reference`、URL 或本地路径、分支、slot），一次提交走 `superagent-workspace` 的 `add-repositories` action；Host 把每个来源 `git clone` 到 Workspace 根目录下的 `<slot>` 并追加 `WORKSPACE.md` 仓库表，`真实仓库` 记来源。slot 省略时取仓库名、与表或本批重名依次追加 `-2` / `-3`；分支省略时用来源默认分支。任一行失败整体回滚：`WORKSPACE.md` 不写，本次已克隆的目录全部删除；全部成功才原子写表。凭据沿用本机 git（SSH key / 已配置的 https），插件不保存 token。`superagent_workspace` 工具同一 action 接受同样的 `repositories` 数组。
 - 页签顶部的「总控会话」入口：调用 `superagent-workspace` 的 `controller-session` action，确保并打开插件数据里固定的唯一总控会话（不用人新建）。
 - 「总控 run 权限」区：显示持久 run 权限的状态、授予者 / 时间与范围（human-only 命令选的范围也显示在这里），可选「全部 feature」或按 `(workspace, feature)` 勾选后授予，并在生效时撤销；授予后总控在范围内自动调度 ready feature，撤销则停止新开工；文案走 `src/client/messages.ts` 的 zh/en 字典。
