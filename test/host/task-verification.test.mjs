@@ -7,6 +7,7 @@ import { openRealHost } from './helpers/host.mjs'
 import { callTool, createWorkbenchWorkspace, runGit } from './helpers/workspace-fixture.mjs'
 import { provisionTestOrchestrator } from './helpers/test-orchestrator-grant.mjs'
 import {
+  deferred,
   executionEntries,
   runPlan,
   scriptedMain,
@@ -20,6 +21,7 @@ const RUN_TOOL = 'superagent_run'
 let host
 let ctx
 let LlmAdapter
+let queueModule
 const handles = []
 const disposers = []
 let adapterCounter = 0
@@ -60,6 +62,24 @@ if (mode === 'bump' || mode === 'bump-fail' || mode === 'bump-always') {
   }
   process.exit(0)
 }
+if (mode === 'gate-once') {
+  // Block only the first verification of the run until the test drops the
+  // gate: later verifications (for example a second Ticket's integration)
+  // pass immediately on a stable HEAD.
+  const marker = join(workspace, '.verify-gated')
+  if (!existsSync(marker)) {
+    writeFileSync(marker, '1\\n')
+    const deadline = Date.now() + 20000
+    while (!existsSync(join(workspace, '.verify-gate')) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    if (!existsSync(join(workspace, '.verify-gate'))) {
+      process.stderr.write('verification gate was never released for ' + slot + '\\n')
+      process.exit(1)
+    }
+  }
+  process.exit(0)
+}
 if (mode === 'fail') {
   process.stdout.write('▶ demo suite\\n')
   process.stdout.write('  ✔ passes fine (0.1ms)\\n')
@@ -92,6 +112,7 @@ before(async () => {
   })
   ctx = host.ctx
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  queueModule = await import(pathToFileURL(join(host.workspace, 'lib', 'integration-queue.js')).href)
   ;({ LlmAdapter } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
   ))
@@ -225,6 +246,15 @@ async function pathExists(path) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
     throw error
   }
+}
+
+async function waitForCondition(predicate, label, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error(`timed out waiting for ${label}`)
 }
 
 function branchExists(requirementPath, branch) {
@@ -748,4 +778,70 @@ test('a requirement HEAD that keeps moving makes verification superseded, not fa
   assert.equal(workerStarts.length, 1)
   assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a', 'repo-a'])
   assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+})
+
+test('a verification retry has its own lane: another ticket gets its worktree and Worker while the verification runs', async () => {
+  const provider = nextProvider('verify-lane')
+  const workerGate = deferred()
+  const worker = scriptedWorker({
+    'demo/01': {},
+    'demo/02': { gates: [workerGate.promise] },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-lane', ['repo-a'], provider)
+  const firstTicketPath = await writeTicket(workspace, 'demo', '01-first.md', ticketBody('01', 'First widget'))
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  // First run: Ticket 01 merges, its verification fails and blocks it.
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.match(await readFile(firstTicketPath, 'utf8'), /^\*\*Execution:\*\* blocked$/m)
+
+  // A second, still pending Ticket joins the next authorization: Ticket 01
+  // only re-runs verification (gated), so the verify lane must not hold
+  // Ticket 02 back.
+  const secondTicketPath = await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
+  await setVerifyControl(workspace, { default: 'gate-once' })
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const runPromise = startRun(agent, grantId, [runPlan('demo', '01'), runPlan('demo', '02')])
+  const queueStore = new queueModule.IntegrationQueueStore()
+  const requestOf = async (kind, task) => (await queueStore.read()).workspaces[workspace]?.requests
+    .find(candidate => candidate.kind === kind && candidate.task === task)
+
+  await waitForCondition(async () => {
+    const verification = await requestOf('verify', 'demo/01')
+    const worktree = await requestOf('worktree', 'demo/02')
+    if (verification?.status !== 'running' || worktree?.status !== 'done') return false
+    return /^\*\*Execution:\*\* running$/m.test(await readFile(secondTicketPath, 'utf8'))
+  }, 'Ticket 02 to get its worktree and Worker while the verification was still running')
+
+  const verification = await requestOf('verify', 'demo/01')
+  const worktree = await requestOf('worktree', 'demo/02')
+  assert.equal(verification.status, 'running',
+    'the verification is still running while Ticket 02 is already dispatched')
+  assert.equal(worktree.status, 'done',
+    'the worktree lane finished Ticket 02 despite the running verification')
+  assert.equal(await pathExists(join(workspace, '.verify-gate')), false,
+    'the verification gate is still closed at the moment the concurrent dispatch is observed')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '02-second')), true,
+    'Ticket 02 got its worktree while the verification was running')
+
+  // Let the gated verification finish on a stable HEAD, then let Ticket 02's
+  // Worker finish and integrate.
+  await writeFile(join(workspace, '.verify-gate'), 'released', 'utf8')
+  await waitForCondition(async () => /^\*\*Execution:\*\* done$/m.test(await readFile(firstTicketPath, 'utf8')),
+    'the gated verification to pass')
+  workerGate.resolve()
+  const second = await runPromise
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.deepEqual([...second.result.value.completedTaskIds].sort(), ['demo/01', 'demo/02'])
+  assert.match(await readFile(secondTicketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a', 'repo-a'],
+    'the failed verification, its passing re-run, and the second ticket verification each ran once')
 })

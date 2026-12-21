@@ -7,12 +7,22 @@
  * with the same serialized read-modify-write + temporary-file + rename
  * convention as the run/grant stores.
  *
- * The Host background consumer drains one Workspace queue in FIFO order, one
- * request at a time, without a model Session. Task-worktree creation,
- * integration merges, and post-integration verification therefore never
- * overlap inside one Workspace. Requests that were `running` when the Host
- * stopped are re-queued (and the attempt counted again) when the consumer
- * starts, so a restart resumes unfinished work instead of silently dropping it.
+ * The Host background consumers drain one Workspace queue, one request at a
+ * time per lane, without a model Session. The queue is split by resource:
+ *
+ * - the `integration` lane serializes Task-worktree creation and integration
+ *   merges. Keeping those two stages in one lane is deliberate: a worktree
+ *   creation reads the requirement HEAD as its baseline, so it must never race
+ *   a merge (that would drift the baseline);
+ * - the `verify` lane serializes post-integration verification re-runs and
+ *   closeout passes for the Workspace, but it does not share the integration
+ *   lane. A running verification therefore never queues the next Task's
+ *   worktree creation or another Task's merge behind it.
+ *
+ * Requests that were `running` when the Host stopped are re-queued (and the
+ * attempt counted again) when the consumers start, and every lane with pending
+ * work is drained again, so a restart resumes unfinished work instead of
+ * silently dropping it.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -22,6 +32,30 @@ import { dshPath } from '@deepseek-ai/dsh-home-paths'
 
 /** The three stages of the Workspace serial integration flow (plus the `verify` re-run). */
 export type IntegrationQueueRequestKind = 'worktree' | 'integrate' | 'verify'
+
+/**
+ * The serial consumer lanes of one Workspace queue.
+ *
+ * `integration` covers `worktree` + `integrate` (mutually exclusive for baseline
+ * stability); `verify` covers every verification-only request (the retry after
+ * a verification-blocked Task and the closeout pass). Lanes run independently,
+ * so a long verification never delays the next Task's worktree or merge.
+ */
+export type IntegrationQueueLane = 'integration' | 'verify'
+
+/**
+ * Lane that drains one request kind.
+ * @param kind - the request kind.
+ * @returns `verify` for verification-only requests, `integration` otherwise.
+ */
+export function integrationQueueLane(kind: IntegrationQueueRequestKind): IntegrationQueueLane {
+  return kind === 'verify' ? 'verify' : 'integration'
+}
+
+/** In-memory key identifying one Workspace's lane consumer. */
+function laneKey(root: string, lane: IntegrationQueueLane): string {
+  return `${root}\u0000${lane}`
+}
 
 /** Lifecycle of one queue request. */
 export type IntegrationQueueStatus = 'queued' | 'running' | 'done' | 'blocked' | 'failed'
@@ -225,19 +259,23 @@ function errorText(error: unknown): string {
 }
 
 /**
- * The per-Workspace serial queue consumer.
+ * The per-Workspace serial queue consumers, one consumer per lane.
  *
  * `submit` persists a request (joining an identical in-flight request, or a
  * completed integration result, so retries and duplicate submissions are
- * idempotent). `start` resumes unfinished requests after a restart: `running`
- * requests from a previous Host are put back to `queued` and retried. The
- * consumer pumps one Workspace at a time and one request at a time; a request
- * that throws is recorded as `failed` and never blocks later requests.
+ * idempotent) and wakes the lane that drains its kind. `start` resumes
+ * unfinished requests after a restart: `running` requests from a previous Host
+ * are put back to `queued` and retried, and every lane with pending work is
+ * pumped again. Within a lane the consumer processes one request at a time; a
+ * request that throws is recorded as `failed` and never blocks later requests
+ * of that lane. The integration and verify lanes of one Workspace run
+ * independently.
  */
 export class IntegrationQueue {
   readonly store: IntegrationQueueStore
   private readonly runner: IntegrationQueueRunner
   private readonly log: (message: string, error: unknown) => void
+  /** Lane consumers by `laneKey(root, lane)`; one pump per Workspace lane. */
   private readonly pumps = new Map<string, Promise<void>>()
   private readonly wakeAgain = new Set<string>()
   private readonly waiters = new Map<string, Set<() => void>>()
@@ -260,23 +298,25 @@ export class IntegrationQueue {
 
   /**
    * Resume unfinished requests from the persistent state and start draining
-   * every Workspace that has pending work. Safe to call once per consumer.
+   * every Workspace lane that has pending work. Safe to call once per consumer.
    */
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
     this.stopped = false
     const snapshot = await this.store.read()
-    const roots = new Set<string>()
+    const pendingLanes = new Map<string, { root: string; lane: IntegrationQueueLane }>()
     for (const [root, workspace] of Object.entries(snapshot.workspaces)) {
-      if (workspace.requests.some(request => request.status === 'queued' || request.status === 'running')) {
-        roots.add(root)
+      for (const request of workspace.requests) {
+        if (request.status !== 'queued' && request.status !== 'running') continue
+        const lane = integrationQueueLane(request.kind)
+        pendingLanes.set(laneKey(root, lane), { root, lane })
       }
     }
-    if (roots.size === 0) return
+    if (pendingLanes.size === 0) return
     await this.store.run(async (state) => {
-      for (const root of roots) {
-        for (const request of state.workspaces[root]?.requests ?? []) {
+      for (const workspace of Object.values(state.workspaces)) {
+        for (const request of workspace.requests) {
           if (request.status === 'running') {
             request.status = 'queued'
             request.updatedAt = new Date().toISOString()
@@ -284,7 +324,7 @@ export class IntegrationQueue {
         }
       }
     })
-    for (const root of roots) this.schedule(root)
+    for (const { root, lane } of pendingLanes.values()) this.schedule(root, lane)
   }
 
   /** Stop claiming new requests. An in-flight request is allowed to finish. */
@@ -377,7 +417,7 @@ export class IntegrationQueue {
       workspace.requests.push(next)
       return next
     })
-    if (created) this.schedule(input.workspace)
+    if (created) this.schedule(input.workspace, integrationQueueLane(input.kind))
     return { request, created }
   }
 
@@ -440,32 +480,41 @@ export class IntegrationQueue {
     for (const wake of [...set]) wake()
   }
 
-  private schedule(root: string): void {
+  /**
+   * Ensure one Workspace lane has a running consumer, or ask the running one to
+   * re-check before it exits.
+   * @param root - canonical Workspace root.
+   * @param lane - lane to drain.
+   */
+  private schedule(root: string, lane: IntegrationQueueLane): void {
     if (this.stopped) return
-    if (this.pumps.has(root)) {
+    const key = laneKey(root, lane)
+    if (this.pumps.has(key)) {
       // A pump is running; make sure it re-checks the queue before it exits.
-      this.wakeAgain.add(root)
+      this.wakeAgain.add(key)
       return
     }
-    const pump = this.pump(root)
+    const pump = this.pump(root, lane)
       .catch((error) => {
-        this.log(`superagent: the integration queue consumer for ${root} stopped: ${errorText(error)}`, error)
+        this.log(`superagent: the ${lane} integration queue consumer for ${root} stopped: ${errorText(error)}`, error)
       })
       .finally(() => {
-        this.pumps.delete(root)
-        if (this.wakeAgain.delete(root) && !this.stopped) this.schedule(root)
+        this.pumps.delete(key)
+        if (this.wakeAgain.delete(key) && !this.stopped) this.schedule(root, lane)
       })
-    this.pumps.set(root, pump)
+    this.pumps.set(key, pump)
   }
 
-  /** Claim the first queued request of one Workspace, or `undefined` when it is empty. */
-  private async claimNext(root: string): Promise<IntegrationQueueRequest | undefined> {
+  /** Claim the first queued request of one Workspace lane, or `undefined` when it is empty. */
+  private async claimNext(root: string, lane: IntegrationQueueLane): Promise<IntegrationQueueRequest | undefined> {
     const snapshot = await this.store.read()
-    if (!(snapshot.workspaces[root]?.requests ?? []).some(request => request.status === 'queued')) return undefined
+    if (!(snapshot.workspaces[root]?.requests ?? []).some(request => request.status === 'queued'
+      && integrationQueueLane(request.kind) === lane)) return undefined
     return await this.store.run(async (state) => {
       const workspace = state.workspaces[root]
       if (workspace === undefined) return undefined
-      const next = workspace.requests.find(request => request.status === 'queued')
+      const next = workspace.requests.find(request => request.status === 'queued'
+        && integrationQueueLane(request.kind) === lane)
       if (next === undefined) return undefined
       const now = new Date().toISOString()
       next.status = 'running'
@@ -478,8 +527,8 @@ export class IntegrationQueue {
     })
   }
 
-  private async pump(root: string): Promise<void> {
-    let current = await this.claimNext(root)
+  private async pump(root: string, lane: IntegrationQueueLane): Promise<void> {
+    let current = await this.claimNext(root, lane)
     while (current !== undefined && !this.stopped) {
       let outcome: IntegrationQueueRunnerOutcome
       try {
@@ -496,9 +545,9 @@ export class IntegrationQueue {
       }
       const status: IntegrationQueueStatus = outcome.status
       const finished = current
-      // Record the terminal state and claim the next FIFO request in one
-      // serialized write, so a finished request does not cause extra queue
-      // writes (and wake-up churn) while the run loop continues.
+      // Record the terminal state and claim the next queued request of this
+      // lane in one serialized write, so a finished request does not cause
+      // extra queue writes (and wake-up churn) while the run loop continues.
       current = await this.store.run(async (state) => {
         const workspace = state.workspaces[root]
         const target = workspace?.requests.find(request => request.id === finished.id)
@@ -509,7 +558,8 @@ export class IntegrationQueue {
           target.finishedAt = finishedAt
           target.updatedAt = finishedAt
         }
-        const next = workspace?.requests.find(request => request.status === 'queued')
+        const next = workspace?.requests.find(request => request.status === 'queued'
+          && integrationQueueLane(request.kind) === lane)
         if (next === undefined) return undefined
         const now = new Date().toISOString()
         next.status = 'running'
