@@ -13,6 +13,7 @@ const STATE_DIR = 'dsh-superagent-workbench'
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -20,12 +21,36 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
 
 async function newAgent(sessionId, cwd) {
   const handle = await ctx.agents.create({
@@ -91,13 +116,16 @@ async function callAuthority(agent, payload) {
 test('the authority options stage is the same feature-state projection superagent_status returns', async () => {
   const base = await freshDir('authority-options-state')
   const root = join(base, 'workspace')
-  const agent = await newAgent('authority-options-state-agent', base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+  const initiator = await newAgent('authority-options-state-agent', base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, {
     action: 'create',
     path: root,
     title: 'Authority Options State Workspace',
   })
   assert.equal(created.isError, false, created.text)
+  const agent = ctx.agents.get(created.result.value.workspace.planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
   const canonical = await realpath(root)
 
   // Three projections that differ in stage and in flags:
@@ -240,21 +268,27 @@ test('the authority options project a non-bound Workspace through the read-only 
   const baseB = await freshDir('authority-options-cross-b')
   const rootA = join(baseA, 'workspace')
   const rootB = join(baseB, 'workspace')
-  const agentA = await newAgent('authority-options-cross-agent-a', baseA)
-  const agentB = await newAgent('authority-options-cross-agent-b', baseB)
+  const initiatorA = await newAgent('authority-options-cross-agent-a', baseA)
+  const initiatorB = await newAgent('authority-options-cross-agent-b', baseB)
 
-  const createdA = await callTool(ctx, agentA, WORKSPACE_TOOL, {
+  const createdA = await callTool(ctx, initiatorA, WORKSPACE_TOOL, {
     action: 'create',
     path: rootA,
     title: 'Authority Options Cross Workspace A',
   })
   assert.equal(createdA.isError, false, createdA.text)
-  const createdB = await callTool(ctx, agentB, WORKSPACE_TOOL, {
+  const agentA = ctx.agents.get(createdA.result.value.workspace.planningSessionId)
+  assert.ok(agentA, 'the first Domain Lead is live')
+  await waitIdle(agentA)
+  const createdB = await callTool(ctx, initiatorB, WORKSPACE_TOOL, {
     action: 'create',
     path: rootB,
     title: 'Authority Options Cross Workspace B',
   })
   assert.equal(createdB.isError, false, createdB.text)
+  const agentB = ctx.agents.get(createdB.result.value.workspace.planningSessionId)
+  assert.ok(agentB, 'the second Domain Lead is live')
+  await waitIdle(agentB)
   const canonicalA = await realpath(rootA)
   const canonicalB = await realpath(rootB)
   assert.notEqual(canonicalA, canonicalB, 'two distinct Workspaces are bound to two Domain Leads')

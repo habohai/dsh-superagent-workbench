@@ -275,7 +275,7 @@ async function createMigratableWorkbench(label) {
 }
 
 test('the confirmed migrate apply clones every recognized row into the new Workspace root with its type and branch', async () => {
-  const { oldRoot, target, agent } = await createMigratableWorkbench('migrate-apply')
+  const { base, oldRoot, target, agent } = await createMigratableWorkbench('migrate-apply')
   const before = await snapshotDirectory(oldRoot)
 
   const preview = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'migrate', path: oldRoot, target })
@@ -307,8 +307,10 @@ test('the confirmed migrate apply clones every recognized row into the new Works
   assert.equal(value.workspace.root, root)
   assert.equal(value.workspace.title, 'old-workbench-migrate-apply')
   assert.equal(value.workspace.origin, 'created')
-  assert.equal(value.workspace.planningSessionId, 'migrate-apply-main')
-  assert.equal(ctx.workingDirectory.get(agent.session), root)
+  assert.notEqual(value.workspace.planningSessionId, 'migrate-apply-main', 'the migration caller is never bound')
+  assert.equal(value.workspace.initEligible, false)
+  assert.equal(ctx.workingDirectory.get(agent.session), base, 'the migration caller keeps its cwd')
+  assert.ok(ctx.agents.get(value.workspace.planningSessionId), 'the migration bound a live Domain Lead')
 
   assert.deepEqual(value.repositories.map(row => `${row.slot}:${row.type}:${row.branch}`), [
     'api:contract:feat/migrate-api',
@@ -349,9 +351,11 @@ test('the confirmed migrate apply clones every recognized row into the new Works
   )
 
   // A reference row lands in the table but never enters the writable allocation.
+  const migratedLead = ctx.agents.get(value.workspace.planningSessionId)
+  assert.ok(migratedLead, 'the migration bound a live Domain Lead')
   await writeTicket(root, 'demo', '10-build-widget.md')
   const taskRoot = join(root, '.scratch', 'demo', 'worktrees', '10-build-widget')
-  const refused = await callTool(ctx, agent, TASK_TOOL, {
+  const refused = await callTool(ctx, migratedLead, TASK_TOOL, {
     action: 'create_worktree',
     feature: 'demo',
     task: 'demo/10',

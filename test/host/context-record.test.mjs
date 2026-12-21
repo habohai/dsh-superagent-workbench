@@ -15,6 +15,7 @@ const CONTEXT_TOOL = 'superagent_context'
 
 let host
 let ctx
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -22,12 +23,36 @@ before(async () => {
   ctx = host.ctx
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create / import / migrate bind a fresh Domain Lead whose handover prompt
+  // runs the profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
 
 async function newAgent(sessionId, cwd, meta = {}) {
   const handle = await ctx.agents.create({
@@ -50,14 +75,20 @@ async function freshDirFor(home, label) {
 async function createBoundWorkspace(label) {
   const base = await freshDir(label)
   const workspacePath = join(base, 'feat-context')
-  const agent = await newAgent(`${label}-main`, base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+  const initiator = await newAgent(`${label}-main`, base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, {
     action: 'create',
     path: workspacePath,
     title: `${label} Context Workspace`,
   })
   assert.equal(created.isError, false, created.text)
-  return { agent, root: await realpath(workspacePath), base }
+  const planningSessionId = created.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, `${label}-main`)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return { agent, initiator, root: await realpath(workspacePath), base }
 }
 
 function record(overrides = {}) {

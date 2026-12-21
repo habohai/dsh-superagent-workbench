@@ -12,6 +12,7 @@ import { isInitRange } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { DomainLeadChoice } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { RepositoryRemovalError } from './repository-removal.js'
@@ -78,6 +79,8 @@ interface WorkspaceCommandRequest {
   action: WorkspaceAction
   path?: string
   title?: string
+  /** Answers a reuse / new Domain Lead choice point for create or import. */
+  binding?: DomainLeadChoice
   takeover?: boolean
   range?: 1 | 2 | 3 | 4
   requirementSource?: string
@@ -154,7 +157,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   }
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
-    'action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo', 'feature',
+    'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
+    'feature',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -171,6 +175,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const title = record.title
   if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
     throw requestError('title must be a string of at most 200 characters.')
+  }
+  const binding = record.binding
+  if (binding !== undefined && binding !== 'reuse' && binding !== 'new') {
+    throw requestError('binding must be "reuse" or "new".')
   }
   const takeover = record.takeover
   if (takeover !== undefined && typeof takeover !== 'boolean') {
@@ -201,10 +209,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
-    if (path !== undefined || title !== undefined || takeover !== undefined
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
       || range !== undefined || requirementSource !== undefined || repositories !== undefined || repo !== undefined
       || feature !== undefined) {
-      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, repositories, repo, or feature.`)
+      throw requestError(`The ${typedAction} action accepts no path, title, binding, takeover, range, requirementSource, repositories, repo, or feature.`)
     }
   } else if (typedAction === 'add-repositories') {
     if (repositories === undefined) throw requestError('repositories is required for add-repositories.')
@@ -253,6 +261,12 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (takeover !== undefined && typedAction !== 'enter') {
     throw requestError(`takeover is only supported for enter, not ${typedAction}.`)
   }
+  if (binding !== undefined && typedAction !== 'create' && typedAction !== 'import') {
+    throw requestError(
+      `binding is only supported for create or import, not ${typedAction}; migrate resolves the Domain Lead `
+        + 'from the confirmed apply that the Agent tool runs.',
+    )
+  }
   if (range !== undefined && typedAction !== 'init-select') {
     throw requestError(`range is only supported for init-select, not ${typedAction}.`)
   }
@@ -269,6 +283,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     action: typedAction,
     ...(path === undefined ? {} : { path }),
     ...(title === undefined ? {} : { title }),
+    ...(binding === undefined ? {} : { binding }),
     ...(takeover === undefined ? {} : { takeover }),
     ...(range === undefined ? {} : { range }),
     ...(requirementSource === undefined ? {} : { requirementSource }),
@@ -315,6 +330,7 @@ async function executeRequest(
         agent,
         signal,
         ...(request.title === undefined ? {} : { title: request.title }),
+        ...(request.binding === undefined ? {} : { binding: request.binding }),
       })
     case 'import':
       return await operations.importWorkspace({
@@ -322,6 +338,7 @@ async function executeRequest(
         agent,
         signal,
         ...(request.title === undefined ? {} : { title: request.title }),
+        ...(request.binding === undefined ? {} : { binding: request.binding }),
       })
     case 'enter':
       return await operations.enter({

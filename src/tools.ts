@@ -8,6 +8,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { DomainLeadBinding, DomainLeadChoice } from './workspace-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { isRepositoryAddRequest } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
@@ -17,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -162,6 +163,18 @@ const MIGRATION_PREVIEW_SCHEMA = {
   },
 } as const
 
+const DOMAIN_LEAD_BINDING_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    status: { type: 'string', required: true },
+    planningSessionId: { type: 'string' },
+    previousPlanningSessionId: { type: 'string' },
+    choices: { type: 'array', items: { type: 'string' } },
+    handoverPrompted: { type: 'boolean' },
+  },
+} as const
+
 const WORKSPACE_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -170,6 +183,7 @@ const WORKSPACE_RESULT_SCHEMA = {
     message: { type: 'string', required: true },
     workspaces: { type: 'array', items: WORKSPACE_SUMMARY_SCHEMA },
     workspace: WORKSPACE_SUMMARY_SCHEMA,
+    binding: DOMAIN_LEAD_BINDING_SCHEMA,
     layout: WORKSPACE_LAYOUT_SCHEMA,
     entry: WORKSPACE_ENTRY_DETECTION_SCHEMA,
     repositories: { type: 'array', items: ADDED_REPOSITORY_SCHEMA },
@@ -186,19 +200,46 @@ const WORKSPACE_RESULT_SCHEMA = {
 } as const
 
 /**
+ * Render one Domain Lead binding outcome as a readable sentence.
+ * @param binding - Host resolution result.
+ * @returns the sentence appended to the action message.
+ */
+function bindingMessage(binding: DomainLeadBinding): string {
+  const planning = binding.planningSessionId ?? 'none'
+  switch (binding.status) {
+    case 'choice-required':
+      return `Workspace already has a live Domain Lead ${planning}; nothing was changed. Ask the human to choose: `
+        + 'call this action again with binding: "reuse" to keep that Session, or binding: "new" to create and bind a '
+        + 'new Domain Lead (the old one is unbound and its history stays readable).'
+    case 'reused':
+      return `Reused the live Domain Lead ${planning}; nothing was changed.`
+    case 'rebound':
+      return `Bound new Domain Lead ${planning}; previous Domain Lead ${binding.previousPlanningSessionId ?? 'none'} `
+        + 'is unbound and its history stays readable. The new Domain Lead received a handover prompt.'
+    case 'created':
+      return `Bound new Domain Lead ${planning}; it received a handover prompt.`
+    default:
+      return ''
+  }
+}
+
+/**
  * Register the plugin's Workspace tool.
  * @param ctx - real DSH Host context.
  * @param operations - shared Workspace operations.
+ * @param _initOperations - reserved for the shared registration signature; the
+ *   create action no longer selects an initialization range in the caller,
+ *   because the caller is not the Workspace's Domain Lead.
  */
 export function registerWorkspaceTools(
   ctx: Context,
   operations: WorkspaceOperations,
-  initOperations: InitOperations,
+  _initOperations: InitOperations,
   controller?: Pick<PortfolioControllerOperations, 'runRequirement'>,
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one ready requirement to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one ready requirement to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -227,6 +268,11 @@ export function registerWorkspaceTools(
         type: 'string',
         description: localizeHostText(ctx, 'Display title used when creating, importing or migrating a new Workspace. It must be unique among known Workspaces; a duplicate is refused and asks for a rename.', "创建、导入或迁移新 Workspace 时使用的显示标题。须在已有 Workspace 中唯一；重复时拒绝并要求改名。"),
       },
+      binding: {
+        type: 'string',
+        enum: ['reuse', 'new'],
+        description: localizeHostText(ctx, 'Answer the Domain Lead choice when the Workspace already has a live one: reuse keeps that Session, new creates and binds a new Domain Lead Session and unbinds the old one (its history stays readable). Omit it to receive the choice point; create and migrate normally bind a new Session automatically.', '当该 Workspace 已有存活的领域主责时，回答「复用 / 新立」选择：reuse 沿用该会话；new 新建并绑定一个领域主责会话，旧会话解绑（历史仍可读）。省略时返回选择点；create 与 migrate 通常会自动新建并绑定会话。'),
+      },
       target: {
         type: 'string',
         description: localizeHostText(ctx, 'New Workspace path for migrate. The preview only echoes it; a confirmed apply (confirmed: true) creates it, so it must be missing or an empty directory outside the old Workbench directory. Relative paths resolve from the Session working directory.', 'migrate 中新 Workspace 的路径。预览仅回显；confirmed: true 的落地会创建它，因此它必须不存在或是旧 workbench 目录之外的空目录。相对路径从 Session 工作目录解析。'),
@@ -253,7 +299,7 @@ export function registerWorkspaceTools(
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title, target, confirmed, approvalToken, repositories, feature }, exec) {
+    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -273,6 +319,16 @@ export function registerWorkspaceTools(
         throw new Error('superagent_workspace requires a calling Agent for this action.')
       }
       const agent = exec.agent
+      if (binding !== undefined && action !== 'create' && action !== 'import' && action !== 'migrate') {
+        throw new Error('binding is only supported for create, import or migrate')
+      }
+      if (action === 'migrate' && confirmed !== true && binding !== undefined) {
+        throw new Error(
+          'binding is only accepted with confirmed: true; the migrate preview writes nothing and resolves no '
+            + 'Domain Lead',
+        )
+      }
+      const choice: DomainLeadChoice | undefined = binding
       if (action === 'run-requirement') {
         if (controller === undefined) {
           throw new Error('run-requirement is unavailable: the Portfolio Controller operations are not registered.')
@@ -333,14 +389,16 @@ export function registerWorkspaceTools(
             target,
             ...(title === undefined ? {} : { title }),
             ...(approvalToken === undefined ? {} : { approvalToken }),
+            ...(choice === undefined ? {} : { binding: choice }),
             confirmed: true,
             signal: exec.signal,
           })
           return {
             action,
-            message: result.message,
+            message: `${result.message}\n\n${bindingMessage(result.binding)}`,
             migration: result.preview,
             workspace: result.workspace,
+            binding: result.binding,
             repositories: result.repositories,
             wrote: true,
           }
@@ -437,13 +495,16 @@ export function registerWorkspaceTools(
         const result = await operations.importWorkspace({
           path,
           ...(title === undefined ? {} : { title }),
+          ...(choice === undefined ? {} : { binding: choice }),
           agent,
           signal: exec.signal,
         })
         return {
           action,
-          message: `Imported Workspace ${result.workspace.title} at ${result.workspace.root}.`,
+          message: `Imported Workspace ${result.workspace.title} at ${result.workspace.root}. `
+            + (result.binding === undefined ? '' : bindingMessage(result.binding)),
           workspace: result.workspace,
+          ...(result.binding === undefined ? {} : { binding: result.binding }),
         }
       }
       if (action === 'create') {
@@ -451,22 +512,16 @@ export function registerWorkspaceTools(
         const result = await operations.create({
           path,
           ...(title === undefined ? {} : { title }),
+          ...(choice === undefined ? {} : { binding: choice }),
           agent,
           signal: exec.signal,
         })
-        let message = `Created Workspace ${result.workspace.title} at ${result.workspace.root}.`
-        try {
-          const prepared = await initOperations.prepareFromAgent({ agent, signal: exec.signal })
-          message += `\n\n${prepared.message}`
-          if (prepared.instruction !== undefined) message += `\n\n${prepared.instruction}`
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error)
-          message += `\n\nInitialization selection could not start: ${reason}`
-        }
         return {
           action,
-          message,
+          message: `Created Workspace ${result.workspace.title} at ${result.workspace.root}. `
+            + (result.binding === undefined ? '' : bindingMessage(result.binding)),
           workspace: result.workspace,
+          ...(result.binding === undefined ? {} : { binding: result.binding }),
         }
       }
       if (action === 'enter') {

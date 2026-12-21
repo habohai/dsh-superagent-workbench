@@ -48,6 +48,11 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
       'list', 'inspect', 'detect', 'create', 'import', 'enter', 'release', 'add-repositories',
       'migrate', 'archive-feature', 'unarchive-feature', 'run-requirement',
     ], 'the action enum lists every Host operation')
+    assert.deepEqual(
+      workspace.parameters.properties.binding.enum,
+      ['reuse', 'new'],
+      'the binding parameter carries the reuse / new Domain Lead choice',
+    )
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
     assert.equal(repair.name, 'superagent_repair')
@@ -83,6 +88,7 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     const workspace = host.ctx.tools.get('superagent_workspace')
     assert.match(workspace.description, /^Recognize, create, import/)
     assert.equal(descriptions(workspace.parameters).some(description => CJK.test(description)), false)
+    assert.match(workspace.parameters.properties.binding.description, /reuse.*new/i)
     const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
     assert.match(skill.description, /^Initialize a Superagent Workbench Workspace/)
 
