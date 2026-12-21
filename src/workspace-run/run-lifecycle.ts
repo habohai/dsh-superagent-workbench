@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { finalReviewStateKey } from '../final-review.js'
+import { featureRunIntent } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunActivityLease } from '../workspace-run-activity.js'
 import { checkContractTags } from '../contract-tags.js'
@@ -165,6 +166,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
       const runningTasks = listed.tasks.filter(task => task.execution === 'running')
       const planEntries = resolvePlanEntries(effectivePlan, feature, listed.tasks)
+      // A fresh run can start without a pending ready Task: the shared entry
+      // predicate also accepts a reviewed Task awaiting integration or a
+      // verification-failed blocked Task. Record which path this run took so
+      // the final report explains why no Worker may be dispatched.
+      const startIntent = featureRunIntent({
+        ready: listed.tasks.filter(task => task.execution === 'pending' && task.ready).map(task => task.id),
+        tasks: listed.tasks,
+      })
+      const runStartNote = !resuming && startIntent.ready.length === 0
+        ? startIntent.awaitingIntegration.length > 0
+          ? `This run was started to integrate ${startIntent.awaitingIntegration.length} reviewed Task(s) `
+            + `(${startIntent.awaitingIntegration.join(', ')}); it does not dispatch a new Worker for them.`
+          : startIntent.verificationRetry.length > 0
+            ? `This run was started to re-run post-integration verification for `
+              + `${startIntent.verificationRetry.length} blocked Task(s) (${startIntent.verificationRetry.join(', ')}); `
+              + 'their Worker is not re-dispatched and nothing is merged again.'
+            : undefined
+        : undefined
 
       if (runningTasks.length === 0) {
         const missing = listed.tasks
@@ -645,6 +664,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             const lines: string[] = [
               `Workspace run for feature ${feature} is in waiting-review: every Task is done and integrated, `
                 + 'but the feature has no current pass overall review.',
+              ...(runStartNote === undefined ? [] : [runStartNote]),
               'The run is not complete. '
                 + (reviewPrompt === 'sent'
                   ? 'The Host steered the overall-review prompt into this same turn (it is delivered at your next step); do the review now, before anything else.'
@@ -749,6 +769,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
             `Workspace run for feature ${feature} finished: ${status}${stopState === undefined ? '' : ` (${stopState.reason})`}.`,
+            ...(runStartNote === undefined ? [] : [runStartNote]),
             `Workers dispatched: ${dispatchedTaskIds.length === 0 ? 'none' : dispatchedTaskIds.join(', ')}; `
               + `integrated: ${completedTaskIds.length === 0 ? 'none' : completedTaskIds.join(', ')}; `
               + `stopped: ${stoppedTaskIds.length === 0 ? 'none' : stoppedTaskIds.join(', ')}.`,

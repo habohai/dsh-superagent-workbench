@@ -6,7 +6,8 @@ import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
-import { createTaskOperations } from '../src/task-operations.js'
+import { createTaskOperations, featureRunIntent, featureNeedsRun } from '../src/task-operations.js'
+import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import {
   PORTFOLIO_AUTO_SCHEDULE_MARKER,
@@ -372,15 +373,39 @@ function schedulerDeps(overrides: {
     },
     workspace: { list: async () => workspaceList(['/ws/one']) },
     tasks: {
-      readiness: async (input) => ({
-        workspace: input.workspace ?? '',
-        feature: input.feature,
-        tasks: [],
-        ready: candidates.some(candidate => candidate.feature === input.feature)
-          ? candidates.find(candidate => candidate.feature === input.feature)?.ready ?? []
-          : [],
-        ineligible: [],
-      }),
+      readiness: async (input) => {
+        const candidate = candidates.find(row => row.feature === input.feature)
+        const taskViews: TaskView[] = [
+          ...(candidate?.ready ?? []).map(id => ({
+            id,
+            execution: 'pending',
+            ready: true,
+            executionEntries: [],
+          }) as unknown as TaskView),
+          ...(candidate?.awaitingIntegration ?? []).map(id => ({
+            id,
+            execution: 'review',
+            ready: false,
+            executionEntries: [{ execution: 1, status: 'done', worker: 'worker-1', reference: `worker-session:${id}` }],
+          }) as unknown as TaskView),
+          ...(candidate?.verificationRetry ?? []).map(id => ({
+            id,
+            execution: 'blocked',
+            ready: false,
+            executionEntries: [
+              { execution: 1, status: 'done', worker: 'worker-1', reference: `worker-session:${id}` },
+              { execution: 2, status: 'blocked', worker: 'none', reference: `verification:${id}` },
+            ],
+          }) as unknown as TaskView),
+        ]
+        return {
+          workspace: input.workspace ?? '',
+          feature: input.feature,
+          tasks: taskViews,
+          ready: candidate?.ready ?? [],
+          ineligible: [],
+        }
+      },
     },
     runs: runStore(),
     grants: grantStore(),
@@ -399,6 +424,46 @@ function schedulerDeps(overrides: {
     },
   }
 }
+
+test('the scheduler wakes the controller for a review-only or verification-retry-only feature', async () => {
+  for (const candidate of [
+    {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      ready: [] as string[],
+      awaitingIntegration: ['alpha/01'],
+    },
+    {
+      workspace: '/ws/one',
+      feature: 'beta',
+      ready: [] as string[],
+      verificationRetry: ['beta/01'],
+    },
+  ]) {
+    const prompts: SessionPromptRequest[] = []
+    const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: candidate.feature }] })
+    const deps = schedulerDeps({ authority: active, prompts, candidates: [candidate] })
+    const scheduler = createPortfolioAutoScheduler(deps, { now: () => NOW })
+    const tick = await scheduler.tick()
+    assert.equal(tick.status, 'prompted', `${candidate.feature} must wake the controller`)
+    assert.deepEqual(tick.candidates, [candidate])
+    assert.equal(prompts.length, 1)
+    const text = prompts[0]!.content.map(part => part.type === 'text' ? part.text : '').join('')
+    assert.ok(text.includes(PORTFOLIO_AUTO_SCHEDULE_MARKER))
+    assert.match(text, /need a run/u)
+    const pairsLine = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
+    assert.ok(pairsLine)
+    assert.deepEqual(JSON.parse(pairsLine.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
+      { workspace: '/ws/one', feature: candidate.feature, ready: [] },
+    ], 'the machine-readable pairs snapshot carries the unchanged pending-only ready list')
+    if (candidate.awaitingIntegration !== undefined) {
+      assert.match(text, /awaiting integration \(review\): alpha\/01/u)
+    } else {
+      assert.match(text, /awaiting verification retry: beta\/01/u)
+      assert.match(text, /empty plan/u, 'the wake tells the controller an empty plan is right for this pair')
+    }
+  }
+})
 
 test('the scheduler wakes an idle or cold controller once per candidate signature', async () => {
   const prompts: SessionPromptRequest[] = []
@@ -776,6 +841,101 @@ test('a draft ticket makes a feature ready only after set_execution pending', as
   assert.deepEqual(readyScan.candidates, [
     { workspace: root, feature: 'demo', ready: ['demo/01'] },
   ], 'the same feature becomes a candidate only after draft -> pending')
+})
+
+test('the shared predicate accepts review-only and verification-retry features without changing the ready list', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-run-intent-'))
+  const reviewDir = join(root, '.scratch', 'review-only', 'issues')
+  const verifyDir = join(root, '.scratch', 'verify-only', 'issues')
+  const pendingDir = join(root, '.scratch', 'pending-only', 'issues')
+  for (const directory of [reviewDir, verifyDir, pendingDir]) await mkdir(directory, { recursive: true })
+  for (const name of ['review-only', 'verify-only', 'pending-only']) {
+    await writeFile(join(root, '.scratch', name, 'spec.md'), `# ${name} spec\n`, 'utf8')
+  }
+  // A reviewed Task awaiting the run's integration step: no pending Task.
+  await writeFile(
+    join(reviewDir, '01-reviewed.md'),
+    '# 01: Reviewed task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** review\n**Worker:** none\n**Reports:** 1:done\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:review-only-worker\n',
+    'utf8',
+  )
+  // A verification-failed blocked Task awaiting only a verification re-run.
+  await writeFile(
+    join(verifyDir, '01-verify.md'),
+    '# 01: Verify task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 2:blocked\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:verify-only-worker\n\n### Execution 2\n\n'
+      + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** Post-integration verification failed.\n'
+      + '- **Reference:** verification:verify-only/01\n',
+    'utf8',
+  )
+  await writeFile(
+    join(pendingDir, '01-pending.md'),
+    '# 01: Pending task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** pending\n',
+    'utf8',
+  )
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspace)
+
+  const readinessOf = (feature: string) => tasks.readiness({ agent: AGENT, feature, workspace: root })
+  const review = await readinessOf('review-only')
+  const verify = await readinessOf('verify-only')
+  const pending = await readinessOf('pending-only')
+  assert.equal(featureNeedsRun(review), true, 'a review-only feature needs a run')
+  assert.equal(featureNeedsRun(verify), true, 'a verification-failed blocked feature needs a run')
+  assert.equal(featureNeedsRun(pending), true)
+  assert.deepEqual(featureRunIntent(review), {
+    needsRun: true,
+    triggers: ['awaiting-integration'],
+    ready: [],
+    awaitingIntegration: ['review-only/01'],
+    verificationRetry: [],
+  })
+  assert.deepEqual(featureRunIntent(verify).triggers, ['verification-retry'])
+  assert.deepEqual(featureRunIntent(verify).ready, [])
+  assert.deepEqual(featureRunIntent(verify).verificationRetry, ['verify-only/01'])
+
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'pending-only' },
+        { workspace: root, feature: 'review-only' },
+        { workspace: root, feature: 'verify-only' },
+      ],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [
+    { workspace: root, feature: 'pending-only', ready: ['pending-only/01'] },
+    {
+      workspace: root,
+      feature: 'review-only',
+      ready: [],
+      awaitingIntegration: ['review-only/01'],
+    },
+    {
+      workspace: root,
+      feature: 'verify-only',
+      ready: [],
+      verificationRetry: ['verify-only/01'],
+    },
+  ], 'the snapshot ready list stays pending-only while the triggers name the reviewed / retried Tasks')
 })
 
 test('the auto-schedule scan skips archived features in both all and selected scopes', async () => {

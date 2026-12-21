@@ -35,6 +35,7 @@ import {
 import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
 import { orchestratorActivationLabel } from '../subagent-labels.js'
 import { isPortfolioControllerSession } from '../portfolio-controller.js'
+import { featureRunIntent } from '../task-operations.js'
 import { WorkspaceRunError } from './contracts.js'
 import type {
   WorkspaceRunDelegateInput,
@@ -385,10 +386,19 @@ export function createOrchestratorOperations(
       const running = taskSummaries.filter(task => task.execution === 'running').map(task => task.id)
       const review = taskSummaries.filter(task => task.execution === 'review').map(task => task.id)
       const unfinished = taskSummaries.filter(task => task.execution !== 'done').map(task => task.id)
+      const intent = featureRunIntent({ ready, tasks: listed.tasks })
       const lines = [
         `Feature ${feature}: ${ready.length} ready, ${running.length} running, ${review.length} waiting for integration, `
           + `${unfinished.length} unfinished Task(s).`,
       ]
+      if (ready.length === 0 && intent.needsRun) {
+        lines.push(
+          `Run entry without a ready Task: ${intent.awaitingIntegration.length} Task(s) awaiting integration`
+            + `${intent.awaitingIntegration.length === 0 ? '' : ` (${intent.awaitingIntegration.join(', ')})`}, `
+            + `${intent.verificationRetry.length} Task(s) awaiting a post-integration verification retry`
+            + `${intent.verificationRetry.length === 0 ? '' : ` (${intent.verificationRetry.join(', ')})`}.`,
+        )
+      }
       if (record !== undefined) {
         const display = await resolveTimeDisplay(ctx, input.agent)
         lines.push(
@@ -434,6 +444,7 @@ export function createOrchestratorOperations(
         running,
         review,
         unfinished,
+        runTriggers: [...intent.triggers],
         message: lines.join('\n'),
       }
   }

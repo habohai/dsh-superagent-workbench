@@ -270,6 +270,13 @@ export interface WorkspaceRunStatusResult {
   running: string[]
   review: string[]
   unfinished: string[]
+  /**
+   * Why this feature needs a run now, from the shared run-entry predicate:
+   * `ready`, `awaiting-integration` (a Task in review) and/or
+   * `verification-retry` (a verification-failed blocked Task). Empty when the
+   * feature has nothing runnable.
+   */
+  runTriggers: string[]
   message: string
 }
 

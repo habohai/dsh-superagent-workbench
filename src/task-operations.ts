@@ -45,6 +45,7 @@ import {
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
 import type { TaskStage } from './task-stage.js'
+import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore } from './workspace-run.js'
@@ -186,6 +187,110 @@ export interface TaskProjectionListInput {
 export interface TaskReadinessResult extends TaskListResult {
   ready: string[]
   ineligible: string[]
+}
+
+/**
+ * Why one feature needs a run, in the fixed order the entry predicates report
+ * it: a pending ready Task, a Task in `review` waiting for this run's
+ * integration step, or a `blocked` Task whose latest Execution entry is a
+ * failed post-integration verification waiting for a verification-only re-run.
+ */
+export type FeatureRunTrigger = 'ready' | 'awaiting-integration' | 'verification-retry'
+
+/**
+ * The run-entry signals of one feature, derived from the same readiness
+ * frontier `TaskOperations.readiness` returns.
+ *
+ * This is the one predicate the Portfolio Controller `delegate`, the Domain
+ * Lead `run-requirement` and the Host automatic scheduler share: a feature can
+ * start a run when at least one trigger matched, even when no pending Task is
+ * ready. The ready list keeps its old meaning (pending, unblocked Tasks only);
+ * the other two lists explain why a run is still needed without one.
+ */
+export interface FeatureRunIntent {
+  /** True when at least one trigger matched. */
+  needsRun: boolean
+  /** Matched triggers in their fixed output order. */
+  triggers: FeatureRunTrigger[]
+  /** Ready pending Task ids — the same set `TaskReadinessResult.ready` carries. */
+  ready: string[]
+  /** Tasks in `review` that the run's existing integration step can integrate. */
+  awaitingIntegration: string[]
+  /** Verification-failed `blocked` Tasks the run's existing retry step can re-verify. */
+  verificationRetry: string[]
+}
+
+/**
+ * The latest Execution entry of one Task, matching the integration gate's
+ * "latest wins" rule (ties go to the later entry).
+ * @param entries - the Task's append-only Execution entries.
+ * @returns the highest-numbered entry, or undefined for a Task without one.
+ */
+function latestExecutionEntry(entries: readonly ExecutionEntry[]): ExecutionEntry | undefined {
+  let latest: ExecutionEntry | undefined
+  for (const entry of entries) {
+    if (latest === undefined || entry.execution >= latest.execution) latest = entry
+  }
+  return latest
+}
+
+/**
+ * Whether a Task is `blocked` by the post-integration verification gate: its
+ * latest Execution entry is a blocked entry written by that gate. Such a Task
+ * needs only a verification re-run, never a new Worker dispatch.
+ * @param task - one Task view.
+ * @returns true for a verification-failed blocked Task.
+ */
+export function isVerificationRetryTask(task: TaskView): boolean {
+  if (task.execution !== 'blocked') return false
+  const latest = latestExecutionEntry(task.executionEntries)
+  return latest !== undefined
+    && latest.status === 'blocked'
+    && isVerificationReference(latest.reference)
+}
+
+/**
+ * Derive one feature's run-entry signals from its readiness frontier.
+ *
+ * Pure: no I/O, no mutation. `ready` is copied from the readiness result so a
+ * caller that only has the ready-id list (and no Task views) still gets the
+ * old pending-ticket predicate; the two non-ready triggers need the Task views.
+ * @param readiness - the `TaskOperations.readiness` result, or the same shape.
+ * @returns the matched triggers and the Task ids behind each one.
+ */
+export function featureRunIntent(readiness: Pick<TaskReadinessResult, 'ready' | 'tasks'>): FeatureRunIntent {
+  const ready = [...readiness.ready]
+  const awaitingIntegration = readiness.tasks
+    .filter(task => task.execution === 'review')
+    .map(task => task.id)
+  const verificationRetry = readiness.tasks
+    .filter(task => isVerificationRetryTask(task))
+    .map(task => task.id)
+  const triggers: FeatureRunTrigger[] = []
+  if (ready.length > 0) triggers.push('ready')
+  if (awaitingIntegration.length > 0) triggers.push('awaiting-integration')
+  if (verificationRetry.length > 0) triggers.push('verification-retry')
+  return {
+    needsRun: triggers.length > 0,
+    triggers,
+    ready,
+    awaitingIntegration,
+    verificationRetry,
+  }
+}
+
+/**
+ * Whether one feature needs a new run right now: a ready pending Task, a
+ * reviewed Task awaiting integration, or a verification-failed blocked Task.
+ *
+ * The three run entries (Portfolio Controller `delegate`, Domain Lead
+ * `run-requirement`, Host automatic scheduling) all call this function; none
+ * of them re-derives the predicate.
+ * @param readiness - the `TaskOperations.readiness` result, or the same shape.
+ * @returns true when the feature has at least one runnable trigger.
+ */
+export function featureNeedsRun(readiness: Pick<TaskReadinessResult, 'ready' | 'tasks'>): boolean {
+  return featureRunIntent(readiness).needsRun
 }
 
 /** Result of the workspace-wide person-stage query. */

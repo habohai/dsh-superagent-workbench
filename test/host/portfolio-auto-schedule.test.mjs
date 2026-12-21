@@ -8,7 +8,9 @@ import {
   callPanel,
   callTool,
   createWorkbenchWorkspace,
+  runGit,
 } from './helpers/workspace-fixture.mjs'
+import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 import {
   deferred,
   emitText,
@@ -22,6 +24,8 @@ const WORKSPACE_TOOL = 'superagent_workspace'
 const RUN_TOOL = 'superagent_run'
 const REVIEW_TOOL = 'superagent_review'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
+const TASK_TOOL = 'superagent_task'
+const WORKER_TOOL = 'superagent_worker'
 const AUTHORITY_COMMAND = 'superagent-authority'
 
 const MAX_DEPTH_PATCH = `- id: subagent
@@ -276,7 +280,7 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
         const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
         if (pairs !== undefined) {
           state.prompts += 1
-          state.wakeStates?.push({ pairs, state: autoStateFrom(text) })
+          state.wakeStates?.push({ pairs, state: autoStateFrom(text), text })
           const pending = pairs.find(pair => !state.autoDelegated.has(`${pair.workspace}\u0000${pair.feature}`)
             && !(state.suppressAutoDelegation?.has(`${pair.workspace}\u0000${pair.feature}`) ?? false))
           if (pending !== undefined) {
@@ -361,6 +365,79 @@ test('granting the run authority automatically starts an in-scope ready feature 
   // The controller was woken by the Host, not by a human /workspace-dispatch.
   assert.ok(autoState.prompts > 0)
   assert.ok(controller)
+})
+
+test('a review-only feature with no pending Task is auto-scheduled and its reviewed Task is integrated', async () => {
+  const controller = await ensureController()
+  const target = await createBoundWorkspace('auto-review-only')
+  const feature = 'auto-review-only'
+  await seedReadyFeature(target.workspace, feature)
+  const ticketPath = join(target.workspace, '.scratch', feature, 'issues', '01-build-widget.md')
+  const requirement = join(target.workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // A real Worker produces the reviewed ticket with valid evidence; the
+  // feature then has no pending Task at all.
+  await enableTestOrchestratorRole(target.agent)
+  const created = await callTool(ctx, target.agent, TASK_TOOL, {
+    action: 'create_worktree',
+    feature,
+    task: `${feature}/01`,
+    repos: ['repo-a'],
+  })
+  assert.equal(created.isError, false, created.text)
+  let workerStarts = 0
+  workerBehaviors[`${feature}/01`] = { onStart() { workerStarts += 1 } }
+  const dispatched = await callTool(ctx, target.agent, WORKER_TOOL, {
+    feature,
+    ...runPlan(feature, '01'),
+  })
+  assert.equal(dispatched.isError, false, dispatched.text)
+  assert.equal(dispatched.result.value.outcome, 'done')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* review$/m)
+  assert.equal(workerStarts, 1)
+
+  const baseline = autoState.wakeStates.length
+  const granted = await callAuthority(target.agent, {
+    action: 'grant',
+    scope: { kind: 'selected', items: [{ workspace: target.workspace, feature }] },
+  })
+  assert.equal(granted.ok, true, granted.text)
+  try {
+    // The Host wake names the pair and says it is waiting for integration even
+    // though its ready Task list is empty.
+    await waitUntil(
+      () => autoState.wakeStates.slice(baseline).some(entry => entry.pairs.some(
+        pair => pair.workspace === target.workspace && pair.feature === feature,
+      )),
+      'the auto-schedule wake for the review-only feature',
+    )
+    const entry = autoState.wakeStates.slice(baseline).find(candidate => candidate.pairs.some(
+      pair => pair.workspace === target.workspace && pair.feature === feature,
+    ))
+    assert.ok(entry)
+    assert.deepEqual(entry.pairs, [{ workspace: target.workspace, feature, ready: [] }],
+      'the machine-readable pairs snapshot keeps the pending-only ready list')
+    assert.match(entry.text, /awaiting integration \(review\)/u,
+      'the wake explains that this run is for integration, not a new Worker')
+
+    // The controller delegated it with an empty plan and the run integrated the
+    // reviewed Task without dispatching another Worker.
+    const completed = await waitForRun(target.workspace, feature, 'completed',
+      'the auto-scheduled review-only run to complete')
+    assert.ok(completed.grantId)
+    const ticket = await readFile(ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+    assert.match(ticket, /integration:/u)
+    assert.equal(workerStarts, 1, 'no Worker was dispatched again for the integration run')
+    assert.notEqual(runGit(['rev-parse', 'HEAD'], requirement).trim(), headBefore,
+      'the reviewed Task was merged into the requirement worktree')
+    assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'),
+      `task ${feature}/01 repo-a\n`)
+    assert.ok(controller)
+  } finally {
+    await callAuthority(target.agent, { action: 'revoke' })
+  }
 })
 
 test('the auto-schedule wake carries a comparable state version and the time the values were read', async () => {

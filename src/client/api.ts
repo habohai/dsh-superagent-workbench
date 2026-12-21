@@ -360,7 +360,7 @@ export interface ControllerSessionResult {
 export interface PlanningRequirementRow {
   /** Feature directory name under `.scratch/`. */
   feature: string
-  /** Whether the requirement has a spec and at least one ready Task. */
+  /** Whether the requirement can start a run now (a ready Task, a reviewed Task awaiting integration, or a verification-retry blocked Task). */
   ready: boolean
   /** Whether the requirement has a spec file (older Hosts may omit it). */
   hasSpec?: boolean

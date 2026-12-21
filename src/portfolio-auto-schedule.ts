@@ -4,9 +4,10 @@
  * Once a human grants the run authority, the controller no longer waits for a
  * per-run human command. While the
  * controller is idle, the Host scans the **authorized scope only** with the
- * existing readiness predicate (a `spec.md` and at least one ready Task under
- * `.scratch/<feature>/issues/`) and wakes the controller with the exact ready
- * pairs. The controller then starts each one through the ordinary
+ * shared run-entry predicate (`task-operations.featureNeedsRun`: a ready
+ * pending Task, a reviewed Task awaiting integration, or a verification-failed
+ * blocked Task, under a feature with a `spec.md`) and wakes the controller with
+ * the exact pairs. The controller then starts each one through the ordinary
  * `superagent_portfolio` `delegate` action, building the same Task Packet plan
  * it would build for a manually authorized run.
  *
@@ -49,7 +50,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { isFeatureArchived } from './feature-archive.js'
-import { normalizeTaskFeature } from './task-operations.js'
+import { featureRunIntent, normalizeTaskFeature } from './task-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { PortfolioControllerStore, portfolioControllerScopes } from './portfolio-controller.js'
@@ -123,14 +124,22 @@ export type PortfolioAutoScheduleSkipReason =
   | 'no-ready-task'
   | 'readiness-failed'
 
-/** One authorized `(workspace, feature)` pair that is ready and not running. */
+/** One authorized `(workspace, feature)` pair that needs a run and is not running. */
 export interface PortfolioAutoScheduleCandidate {
   /** Canonical Workspace root from the plugin's Workspace records. */
   workspace: string
   /** Feature directory name under `.scratch/`. */
   feature: string
-  /** Ready Task ids of that feature, in ticket order. */
+  /**
+   * Ready Task ids of that feature, in ticket order. This is the unchanged
+   * pending-Task list: it can be empty while the pair still needs a run
+   * because a Task is awaiting integration or a verification retry.
+   */
   ready: string[]
+  /** Reviewed Task ids the run would integrate; omitted when empty. */
+  awaitingIntegration?: string[]
+  /** Verification-failed blocked Task ids the run would re-verify; omitted when empty. */
+  verificationRetry?: string[]
 }
 
 /** The machine-readable state line an auto-schedule wake message carries. */
@@ -291,12 +300,14 @@ function activeGrantFor(state: RunGrantState, workspace: string, feature: string
 }
 
 /**
- * Scan the authorized scope for features that are ready and have no active run.
+ * Scan the authorized scope for features that need a run and have no active run.
  *
- * The sweep is read-only. It reuses the exact readiness predicate the
- * portfolio-control batch and delegate paths already use: the feature has a
- * `spec.md` and `TaskOperations.readiness` reports at least one ready Task.
- * Anything outside the recorded scope is never listed, let alone started.
+ * The sweep is read-only. It reuses the exact shared run-entry predicate the
+ * portfolio-control delegate and the Domain Lead `run-requirement` paths use
+ * (`featureNeedsRun`): the feature has a `spec.md` and its readiness frontier
+ * has a ready pending Task, a reviewed Task awaiting integration, or a
+ * verification-failed blocked Task. Anything outside the recorded scope is
+ * never listed, let alone started.
  * @param deps - the active authority, controller identity, and read-only state.
  * @returns candidates, skipped pairs with reasons, and a readable summary.
  */
@@ -372,11 +383,22 @@ export async function scanPortfolioAutoSchedule(
       })
       continue
     }
-    if (readiness.ready.length === 0) {
+    const intent = featureRunIntent(readiness)
+    if (!intent.needsRun) {
       skipped.push({ workspace: pair.workspace, feature, reason: 'no-ready-task' })
       continue
     }
-    candidates.push({ workspace: pair.workspace, feature, ready: [...readiness.ready] })
+    candidates.push({
+      workspace: pair.workspace,
+      feature,
+      ready: [...intent.ready],
+      ...(intent.awaitingIntegration.length === 0
+        ? {}
+        : { awaitingIntegration: [...intent.awaitingIntegration] }),
+      ...(intent.verificationRetry.length === 0
+        ? {}
+        : { verificationRetry: [...intent.verificationRetry] }),
+    })
   }
 
   candidates.sort((left, right) => (
@@ -388,14 +410,17 @@ export async function scanPortfolioAutoSchedule(
     candidates,
     skipped,
     message: candidates.length === 0
-      ? 'No ready feature inside the authorized scope is waiting to start.'
-      : `${candidates.length} ready feature(s) inside the authorized scope have no active run: `
+      ? 'No feature inside the authorized scope needs a run right now.'
+      : `${candidates.length} feature(s) inside the authorized scope need a run and have no active run: `
         + candidates.map(candidate => `${candidate.workspace} ${candidate.feature}`).join(', ') + '.',
   }
 }
 
 function autoScheduleStateValue(candidate: PortfolioAutoScheduleCandidate): unknown[] {
   // The ready Task ids are a set: reordering them does not change the state.
+  // The version deliberately stays the `{workspace, feature, ready}` snapshot
+  // named by the PAIRS line, so a recipient can always recompute it from the
+  // pairs alone; the non-ready trigger lists are prose hints, not part of it.
   return ['candidate', candidate.workspace, candidate.feature, [...candidate.ready].sort()]
 }
 
@@ -446,20 +471,35 @@ export function buildPortfolioAutoSchedulePrompt(input: {
     version: portfolioAutoScheduleStateVersion(candidates),
     ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
   }
+  const reasonOf = (candidate: PortfolioAutoScheduleCandidate): string => {
+    const parts: string[] = []
+    if (candidate.ready.length > 0) parts.push(`ready Tasks: ${candidate.ready.join(', ')}`)
+    if (candidate.awaitingIntegration !== undefined && candidate.awaitingIntegration.length > 0) {
+      parts.push(`awaiting integration (review): ${candidate.awaitingIntegration.join(', ')}`)
+    }
+    if (candidate.verificationRetry !== undefined && candidate.verificationRetry.length > 0) {
+      parts.push(`awaiting verification retry: ${candidate.verificationRetry.join(', ')}`)
+    }
+    return parts.join('; ')
+  }
   return [
     PORTFOLIO_AUTO_SCHEDULE_MARKER,
     `The Portfolio Controller run authority ${authority.id} is active, covering `
       + `${describePortfolioRunAuthorityScope(authority.scope)}. You may start runs inside that scope `
       + 'without a per-run human command.',
-    'The Host scanned the authorized scope and found these ready features with no active run:',
+    'The Host scanned the authorized scope and found these features that need a run and have no active run:',
     ...candidates.map(candidate => (
-      `- ${candidate.workspace} ${candidate.feature} (ready Tasks: ${candidate.ready.join(', ')})`
+      `- ${candidate.workspace} ${candidate.feature} (${reasonOf(candidate)})`
     )),
     'Start them now: for each pair, re-read its CURRENT readiness with '
       + 'superagent_portfolio {"action":"status","workspace":"<root>","feature":"<feature>"} and use its '
       + 'planRequired list (every pending Task that needs a Task Packet input), read its Task tickets and Workspace '
       + 'documents, then call superagent_portfolio with '
       + '{"action":"delegate","workspace":"<root>","feature":"<feature>","plan":[...]}. '
+      + 'A pair can name no ready Task and still need this run: its Task is either in review waiting for this run '
+      + 'to integrate it, or blocked by a failed post-integration verification waiting for a verification-only '
+      + 're-run. Such a pair has an empty planRequired list; delegate it with an empty plan. Do not reset a blocked '
+      + 'ticket to pending for this, do not expect a Worker re-dispatch, and never expect a second merge. '
       + 'The ready list and the SUPERAGENT_AUTO_SCHEDULE_STATE version describe only the snapshot this message was '
       + 'built from; a Task can turn pending after that scan. Build the same Task Packet plan the Host run loop uses '
       + 'for every Task in the current planRequired list and never invent repositories, acceptance criteria, '
