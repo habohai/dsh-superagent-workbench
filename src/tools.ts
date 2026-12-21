@@ -17,7 +17,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -144,6 +144,7 @@ const MIGRATION_PREVIEW_SCHEMA = {
     rows: { type: 'array', required: true, items: MIGRATION_REPOSITORY_ROW_SCHEMA },
     recognitions: { type: 'array', required: true, items: MIGRATION_RECOGNITION_SCHEMA },
     warnings: { type: 'array', required: true, items: { type: 'string' } },
+    approvalToken: { type: 'string' },
     wrote: { type: 'boolean', required: true },
   },
 } as const
@@ -159,6 +160,7 @@ const WORKSPACE_RESULT_SCHEMA = {
     layout: WORKSPACE_LAYOUT_SCHEMA,
     repositories: { type: 'array', items: ADDED_REPOSITORY_SCHEMA },
     migration: MIGRATION_PREVIEW_SCHEMA,
+    wrote: { type: 'boolean' },
     feature: { type: 'string' },
     archived: { type: 'boolean' },
     archivedAt: { type: 'string' },
@@ -182,7 +184,7 @@ export function registerWorkspaceTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one ready requirement to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one ready requirement to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -212,7 +214,15 @@ export function registerWorkspaceTools(
       },
       target: {
         type: 'string',
-        description: localizeHostText(ctx, 'New Workspace path for the migrate preview. It is echoed only and never created; relative paths resolve from the Session working directory.', 'migrate 预览中新 Workspace 的路径。仅回显、不会创建；相对路径从 Session 工作目录解析。'),
+        description: localizeHostText(ctx, 'New Workspace path for migrate. The preview only echoes it; a confirmed apply (confirmed: true) creates it, so it must be missing or an empty directory outside the old Workbench directory. Relative paths resolve from the Session working directory.', 'migrate 中新 Workspace 的路径。预览仅回显；confirmed: true 的落地会创建它，因此它必须不存在或是旧 workbench 目录之外的空目录。相对路径从 Session 工作目录解析。'),
+      },
+      confirmed: {
+        type: 'boolean',
+        description: localizeHostText(ctx, 'Set true only after the human explicitly confirmed the migrate preview rows and the new Workspace path. With confirmed: true, migrate applies the migration; without it the call only previews and writes nothing.', '仅当人类显式确认 migrate 预览的仓库行与新 Workspace 路径后才设为 true。confirmed: true 时 migrate 执行落地；否则只预览、不写任何字节。'),
+      },
+      approvalToken: {
+        type: 'string',
+        description: localizeHostText(ctx, 'The approvalToken the migrate preview returned. Required with confirmed: true; it binds the confirmation to that exact old directory, target, title, and rows, so a changed preview is refused instead of applied.', 'migrate 预览返回的 approvalToken。与 confirmed: true 一起必填；它把确认绑定到当时的旧目录、target、标题与仓库行，预览变化时拒绝落地而不是照旧写。'),
       },
       repositories: {
         type: 'array',
@@ -228,7 +238,7 @@ export function registerWorkspaceTools(
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title, target, repositories, feature }, exec) {
+    async execute({ action, path, title, target, confirmed, approvalToken, repositories, feature }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -296,6 +306,36 @@ export function registerWorkspaceTools(
         if (path === undefined) {
           throw new Error('path is required for migrate: it names the old Workbench directory to read')
         }
+        if (confirmed === true) {
+          if (target === undefined || target.trim() === '') {
+            throw new Error(
+              'target is required to apply a migration: it names the new Workspace path the human confirmed',
+            )
+          }
+          const result = await operations.migrateApply({
+            agent,
+            path,
+            target,
+            ...(title === undefined ? {} : { title }),
+            ...(approvalToken === undefined ? {} : { approvalToken }),
+            confirmed: true,
+            signal: exec.signal,
+          })
+          return {
+            action,
+            message: result.message,
+            migration: result.preview,
+            workspace: result.workspace,
+            repositories: result.repositories,
+            wrote: true,
+          }
+        }
+        if (approvalToken !== undefined) {
+          throw new Error(
+            'approvalToken is only accepted with confirmed: true; without confirmation migrate only previews '
+              + 'and writes nothing',
+          )
+        }
         const result = await operations.migratePreview({
           agent,
           path,
@@ -307,6 +347,7 @@ export function registerWorkspaceTools(
           action,
           message: result.message,
           migration: result.preview,
+          wrote: false,
         }
       }
       if (action === 'add-repositories') {
