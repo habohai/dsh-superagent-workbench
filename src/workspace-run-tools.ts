@@ -141,6 +141,7 @@ const RUN_RESULT_SCHEMA = {
     running: { type: 'array', items: { type: 'string' } },
     review: { type: 'array', items: { type: 'string' } },
     unfinished: { type: 'array', items: { type: 'string' } },
+    runTriggers: { type: 'array', items: { type: 'string' } },
   },
 } as const
 
@@ -324,6 +325,7 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
           running: result.running,
           review: result.review,
           unfinished: result.unfinished,
+          runTriggers: result.runTriggers,
         }
       }
       if (args.action === 'issue') {

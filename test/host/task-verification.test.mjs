@@ -511,6 +511,59 @@ test('after the next authorization verification re-runs without re-dispatching t
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
 })
 
+test('a feature whose only ticket is verification-failed blocked starts with an empty plan and re-runs only verification', async () => {
+  const provider = nextProvider('blocked-only')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-blocked-only', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  // First run leaves the only ticket blocked by the post-integration
+  // verification gate: no pending Task remains.
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(workerStarts.length, 1)
+  const mergeHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* blocked$/m)
+
+  // The shared run-entry predicate reports the verification-retry trigger even
+  // though the ready list is empty.
+  const status = await callTool(ctx, agent, RUN_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  assert.deepEqual(status.result.value.ready, [])
+  assert.deepEqual(status.result.value.runTriggers, ['verification-retry'])
+  assert.match(status.result.value.message, /verification retry/u)
+
+  // The next authorization starts with an EMPTY plan (there is no pending Task)
+  // and the loop takes the existing verification-only retry path.
+  await setVerifyControl(workspace, { default: 'pass' })
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.deepEqual(second.result.value.dispatchedTaskIds, [], 'no Worker is re-dispatched')
+  assert.equal(workerStarts.length, 1)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), mergeHead, 'nothing is merged again')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'])
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /Post-integration verification passed/u)
+  const entries = executionEntries(ticket)
+  assert.equal(entries.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/01').length, 1,
+  'the verification retry writes exactly one integration evidence entry')
+})
+
 test('superagent_task integrate re-runs only verification for a verification-blocked ticket', async () => {
   const provider = nextProvider('direct-retry')
   const workerStarts = []

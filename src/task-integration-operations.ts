@@ -32,6 +32,7 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import type { ExecutionEntry } from './task-tickets.js'
 import type { ExecutionState } from './task-tickets.js'
 import { isBugKind } from './task-tickets.js'
+import { isVerificationRetryTask } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { TaskWorktreeCreateInput, TaskWorktreeOperations, TaskWorktreeResult } from './task-worktree-operations.js'
 import { ticketStem } from './task-worktree-operations.js'
@@ -61,7 +62,6 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
 import {
-  isVerificationReference,
   verificationGateResult,
   verifyRequirementWorktree,
   VERIFICATION_REFERENCE_PREFIX,
@@ -259,16 +259,13 @@ export interface TaskIntegrationOperations {
   onQueueTerminal(listener: (request: IntegrationQueueRequest) => void): () => void
 }
 
-/** Whether the latest execution entry is a post-integration verification failure. */
+/**
+ * Whether the latest execution entry is a post-integration verification
+ * failure. The detection lives in `task-operations` so the shared run-entry
+ * predicate and this integration gate can never disagree.
+ */
 export function isVerificationBlockedTask(task: TaskView): boolean {
-  if (task.execution !== 'blocked') return false
-  let latest: ExecutionEntry | undefined
-  for (const entry of task.executionEntries) {
-    if (latest === undefined || entry.execution >= latest.execution) latest = entry
-  }
-  return latest !== undefined
-    && latest.status === 'blocked'
-    && isVerificationReference(latest.reference)
+  return isVerificationRetryTask(task)
 }
 
 /**
