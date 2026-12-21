@@ -139,6 +139,8 @@ function defaultMigrationTarget(source: string): string {
 /** A migration row cell; the Host may leave the source or branch empty. */
 function migrationCell(value: string): string {
   return value === '' ? '-' : value
+}
+
 /** Optional additive fields a newer Host may put on one need-you row. */
 interface NeedYouRowAdditions {
   /** Whether the row is derived run state or a real ticket. */
