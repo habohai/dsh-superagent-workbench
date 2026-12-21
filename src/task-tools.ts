@@ -52,6 +52,15 @@ const EXECUTION_ENTRY_SCHEMA = {
   },
 } as const
 
+const VERIFICATION_HEAD_MOVE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    from: { type: 'string', required: true },
+    to: { type: 'string', required: true },
+  },
+} as const
+
 const VERIFICATION_REPO_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -63,6 +72,10 @@ const VERIFICATION_REPO_SCHEMA = {
     timeoutMs: { type: 'number' },
     durationMs: { type: 'number', required: true },
     exitCode: { type: 'number' },
+    headBefore: { type: 'string' },
+    headAfter: { type: 'string' },
+    attempts: { type: 'number' },
+    headMoves: { type: 'array', items: VERIFICATION_HEAD_MOVE_SCHEMA },
     summary: { type: 'string', required: true },
   },
 } as const

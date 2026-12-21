@@ -210,7 +210,12 @@ export interface TaskVerificationResult {
   workspace: string
   feature: string
   taskId: string
-  outcome: 'passed' | 'failed' | 'skipped' | 'not-configured'
+  /**
+   * `superseded` is not a failure: another feature advanced the requirement
+   * HEAD while the command ran, so the verdict is invalid and a re-run is
+   * needed. The Task stays blocked for the verification-only retry path.
+   */
+  outcome: 'passed' | 'failed' | 'skipped' | 'not-configured' | 'superseded'
   repos: VerificationRepoResult[]
   verification: string[]
   unresolved: string[]
@@ -563,32 +568,43 @@ export function createTaskIntegrationOperations(
       )
     }
     const failed = gate.outcome === 'failed'
+    // A moved requirement HEAD is a concurrent merge, not a code failure: the
+    // verdict is invalid, the Task stays rerunnable, and the record says so.
+    const superseded = gate.outcome === 'superseded'
     const appended = await tasks.appendReport({
       agent,
       feature,
       task: task.id,
-      status: failed ? 'blocked' : 'done',
+      status: failed || superseded ? 'blocked' : 'done',
       worker: 'none',
       summary: failed
         ? `Post-integration verification failed for Task ${task.id}: ${gate.message}`
-        : gate.outcome === 'skipped'
-          ? `Post-integration verification skipped for Task ${task.id}: ${gate.message}`
-          : `Post-integration verification passed for Task ${task.id}: ${gate.message}`,
+        : superseded
+          ? `Post-integration verification superseded for Task ${task.id}: ${gate.message}`
+          : gate.outcome === 'skipped'
+            ? `Post-integration verification skipped for Task ${task.id}: ${gate.message}`
+            : `Post-integration verification passed for Task ${task.id}: ${gate.message}`,
       reference: `${VERIFICATION_REFERENCE_PREFIX}${task.id}`,
       verification: gate.verification,
       ...(gate.unresolved.length === 0 ? {} : { unresolved: gate.unresolved }),
       continuation: failed
         ? 'Merged commits and the requirement worktree are preserved; after the next authorization the Host re-runs verification without re-dispatching the Worker.'
-        : task.execution === 'blocked'
-          ? 'Post-integration verification passed on re-run; the Task is done.'
-          : 'Post-integration closeout verification passed.',
+        : superseded
+          ? 'The result is not a code failure: another feature advanced the requirement HEAD while verification ran. '
+            + 'Nothing was rolled back; after the next authorization the Host re-runs verification without re-dispatching the Worker.'
+          : task.execution === 'blocked'
+            ? 'Post-integration verification passed on re-run; the Task is done.'
+            : 'Post-integration closeout verification passed.',
       ...(signal === undefined ? {} : { signal }),
     })
     let updatedTask = appended.task
     let recordExecution = appended.execution
     let cleanup: TaskIntegrationCleanupResult | undefined
-    if (failed) {
+    if (failed || superseded) {
       if (task.execution === 'done') {
+        // Closeout verification could not confirm the merged scene and must be
+        // re-run on the new HEAD; move the done Task back so the existing
+        // verification-only retry path applies.
         const changed = await tasks.setVerificationState({
           agent,
           feature,
@@ -668,7 +684,11 @@ export function createTaskIntegrationOperations(
       message: failed
         ? `Post-integration verification failed for Task ${task.id}: ${gate.message}. `
           + 'The Task is blocked; merged commits and the requirement worktree are preserved and nothing was rolled back.'
-        : `Post-integration verification ${gate.outcome} for Task ${task.id}: ${gate.message}`,
+        : superseded
+          ? `Post-integration verification superseded for Task ${task.id}: ${gate.message}. `
+            + 'This is a concurrent-merge race, not a code failure: nothing was rolled back and the Task is blocked '
+            + 'only for a verification-only re-run after the next authorization.'
+          : `Post-integration verification ${gate.outcome} for Task ${task.id}: ${gate.message}`,
       task: updatedTask,
       ...(cleanup === undefined ? {} : { cleanup }),
     }
@@ -1345,6 +1365,28 @@ export function createTaskIntegrationOperations(
         continuation: 'Task blocked after post-integration verification. Merged commits and the requirement '
           + 'worktree are preserved (no rollback); after the next authorization the Host can re-run verification '
           + 'without re-dispatching the Worker.',
+        gate,
+      })
+    }
+
+    if (gate !== undefined && gate.outcome === 'superseded') {
+      // The merge itself succeeded; the verification verdict is invalid because
+      // another feature advanced the same requirement HEAD while the command
+      // ran. This is not a code failure: record it as a rerun need, never as
+      // `verification-failed`, and preserve the merged scene.
+      for (const supersededRepo of gate.repos) {
+        if (supersededRepo.status !== 'superseded') continue
+        const repoResult = repoResults.find(candidate => candidate.repo === supersededRepo.repo)
+        if (repoResult !== undefined) {
+          repoResult.reason = `post-integration verification superseded: ${supersededRepo.summary}`
+        }
+      }
+      return await blocked(gate.message, [], {
+        verification: gate.verification,
+        reference: `${VERIFICATION_REFERENCE_PREFIX}${task.id}`,
+        continuation: 'Task blocked after a superseded post-integration verification: another feature advanced '
+          + 'the requirement HEAD while the command ran, so the result is not a code failure. Nothing was '
+          + 'rolled back; after the next authorization the Host re-runs verification without re-dispatching the Worker.',
         gate,
       })
     }

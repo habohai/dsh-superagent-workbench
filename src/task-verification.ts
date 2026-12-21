@@ -19,6 +19,12 @@ import type { VerificationRepoConfig } from './config.js'
 const OUTPUT_LIMIT = 16_000
 /** Length of the one-line summary written to a ticket Execution record. */
 const SUMMARY_LIMIT = 1_200
+/**
+ * Command runs one repository verification may consume. The first run is the
+ * normal attempt; the second is the single automatic requeue the Host performs
+ * when another feature advanced the requirement HEAD while the command ran.
+ */
+const VERIFICATION_ATTEMPTS = 2
 
 /** Stable reference prefix for a ticket Execution entry written by the gate. */
 export const VERIFICATION_REFERENCE_PREFIX = 'verification:'
@@ -34,6 +40,20 @@ export type VerificationRepoStatus =
   | 'invalid-config'
   | 'not-configured'
   | 'skipped'
+  /**
+   * The requirement HEAD moved while the command ran (another feature merged
+   * into the same requirement worktree), so the verdict belongs to a tree that
+   * no longer exists. Not a code failure: the result needs a re-run.
+   */
+  | 'superseded'
+
+/** One observed requirement-HEAD move during verification. */
+export interface VerificationHeadMove {
+  /** HEAD when the command run started. */
+  from: string
+  /** HEAD after the command run; advanced by another feature's merge. */
+  to: string
+}
 
 /** One repository's verification facts. */
 export interface VerificationRepoResult {
@@ -46,12 +66,24 @@ export interface VerificationRepoResult {
   durationMs: number
   /** Exit status when the command produced one; absent for timeouts/signals. */
   exitCode?: number
+  /** Requirement HEAD when the judged (last) command run started. */
+  headBefore?: string
+  /** Requirement HEAD after the judged (last) command run. */
+  headAfter?: string
+  /** How many times the configured command ran (2 when a moved HEAD requeued it). */
+  attempts?: number
+  /**
+   * Every requirement-HEAD move observed while verification ran, oldest first.
+   * Present when another feature advanced the same requirement worktree during
+   * the command; the verdict then belongs to the last attempt only.
+   */
+  headMoves?: VerificationHeadMove[]
   /** One-line, human-readable result summary. */
   summary: string
 }
 
 /** Aggregated verification outcome for one Task. */
-export type VerificationGateOutcome = 'passed' | 'failed' | 'skipped' | 'not-configured'
+export type VerificationGateOutcome = 'passed' | 'failed' | 'skipped' | 'not-configured' | 'superseded'
 
 /** Aggregated verification result for one Task. */
 export interface VerificationGateResult {
@@ -59,7 +91,7 @@ export interface VerificationGateResult {
   repos: VerificationRepoResult[]
   /** Evidence lines ready for an Execution entry's Verification list. */
   verification: string[]
-  /** Readable failure reasons; empty when the gate passed. */
+  /** Readable failure reasons; empty when the gate passed or was superseded. */
   unresolved: string[]
   message: string
 }
@@ -315,47 +347,104 @@ export async function verifyRequirementWorktree(input: {
     }
   }
 
-  const commandResult = await runVerificationCommand({
+  const problems: string[] = []
+  const headMoves: VerificationHeadMove[] = []
+  let headBefore = before.head
+  let attempts = 1
+  let run = await runVerificationCommand({
     command,
     cwd: input.requirementPath,
     timeoutMs,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
-  const after = await readWorktreeState(input.git, input.requirementPath, input.signal)
-  const problems: string[] = []
+  let after = await readWorktreeState(input.git, input.requirementPath, input.signal)
+  // A concurrent merge by another feature advances the same requirement
+  // worktree while the command runs, so the verdict belongs to a tree that no
+  // longer exists. Never judge that run: re-run the verification once on the
+  // new HEAD (the automatic requeue) and judge only the last attempt.
+  while (
+    attempts < VERIFICATION_ATTEMPTS
+    && after.error === undefined
+    && headBefore !== undefined
+    && after.head !== undefined
+    && headBefore !== after.head
+  ) {
+    headMoves.push({ from: headBefore, to: after.head })
+    headBefore = after.head
+    attempts += 1
+    run = await runVerificationCommand({
+      command,
+      cwd: input.requirementPath,
+      timeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    after = await readWorktreeState(input.git, input.requirementPath, input.signal)
+  }
   if (after.error !== undefined) {
     problems.push(`cannot check the requirement worktree after verification: ${after.error}`)
   }
-  if ((after.dirtyPaths ?? []).length > 0) {
+  let superseded = false
+  if (headBefore !== undefined && after.head !== undefined && headBefore !== after.head) {
+    // The requeue itself raced: the result is not a verdict, only a rerun need.
+    headMoves.push({ from: headBefore, to: after.head })
+    superseded = true
+  }
+  if (!superseded && (after.dirtyPaths ?? []).length > 0) {
     problems.push(
       `the requirement worktree is not clean after verification: ${dirtyText(after.dirtyPaths ?? [])}`,
     )
   }
-  if (before.head !== undefined && after.head !== undefined && before.head !== after.head) {
-    problems.push(
-      `verification changed the requirement HEAD from ${before.head} to ${after.head}`,
-    )
-  }
-
-  const status: VerificationRepoStatus = commandResult.status === 'timeout'
-    ? 'timeout'
-    : commandResult.status === 'failed'
-      ? 'failed'
-      : problems.length > 0
-        ? ((after.dirtyPaths ?? []).length > 0 ? 'dirty' : 'failed')
-        : 'passed'
-  const summary = [commandResult.summary, ...problems].join('; ')
+  const headMoveText = verificationHeadMoveText(headMoves, superseded)
+  const status: VerificationRepoStatus = superseded
+    ? 'superseded'
+    : run.status === 'timeout'
+      ? 'timeout'
+      : run.status === 'failed'
+        ? 'failed'
+        : problems.length > 0
+          ? ((after.dirtyPaths ?? []).length > 0 ? 'dirty' : 'failed')
+          : 'passed'
+  // The HEAD-race fact comes first so a truncated summary still says this is a
+  // concurrent-merge race, not a code problem.
+  const summary = [headMoveText, run.summary, ...problems].filter(part => part !== '').join('; ')
   return {
     ...base,
     status,
     command,
     timeoutMs,
-    durationMs: commandResult.durationMs,
-    ...(commandResult.exitCode === null || commandResult.exitCode === undefined
-      ? {}
-      : { exitCode: commandResult.exitCode }),
+    durationMs: run.durationMs,
+    ...(run.exitCode === null || run.exitCode === undefined ? {} : { exitCode: run.exitCode }),
+    ...(headBefore === undefined ? {} : { headBefore }),
+    ...(after.head === undefined ? {} : { headAfter: after.head }),
+    attempts,
+    ...(headMoves.length === 0 ? {} : { headMoves }),
     summary,
   }
+}
+
+/**
+ * Explain a requirement-HEAD move in one line for a ticket record. It always
+ * says `HEAD moved from <old> to <new>` so a person reading the record sees a
+ * concurrent merge, not a code failure.
+ * @param moves - observed moves, oldest first.
+ * @param superseded - true when the requeued run advanced HEAD again.
+ * @returns the sentence, or an empty string when HEAD did not move.
+ */
+function verificationHeadMoveText(
+  moves: readonly VerificationHeadMove[],
+  superseded: boolean,
+): string {
+  if (moves.length === 0) return ''
+  const steps = moves
+    .map((move, index) => (index === 0
+      ? `from ${move.from} to ${move.to}`
+      : `, then from ${move.from} to ${move.to}`))
+    .join('')
+  const moved = `HEAD moved ${steps} while verification ran`
+  return superseded
+    ? `${moved}; the Host requeued verification once but the requirement HEAD kept moving, `
+      + 'so the result is superseded, not a failure, and another verification run is needed'
+    : `${moved}; the Host requeued verification once and re-ran it against the new HEAD`
 }
 
 /**
@@ -385,6 +474,15 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
           + `summary: ${oneLine(result.summary)}`,
       ]
     }
+    case 'superseded': {
+      const command = result.command === undefined ? '' : `command ${JSON.stringify(result.command)}; `
+      const duration = `duration ${result.durationMs}ms; `
+      const exit = result.exitCode === undefined ? '' : `exit ${result.exitCode}; `
+      return [
+        `${VERIFICATION_EVIDENCE_PREFIX} superseded for repository ${repo}: ${command}${duration}${exit}`
+          + `attempts ${result.attempts ?? 1}; summary: ${oneLine(result.summary)}`,
+      ]
+    }
     case 'not-configured':
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} not configured for repository ${repo}: ${oneLine(result.summary)}`,
@@ -409,17 +507,25 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
     .map(repo => (
       `${VERIFICATION_EVIDENCE_PREFIX} failed for repository ${JSON.stringify(repo.repo)}: ${repo.summary}`
     ))
+  const superseded = repos.filter(repo => repo.status === 'superseded')
   let outcome: VerificationGateOutcome = 'passed'
   if (unresolved.length > 0) outcome = 'failed'
+  else if (superseded.length > 0) outcome = 'superseded'
   else if (repos.length > 0 && repos.every(repo => repo.status === 'not-configured')) outcome = 'not-configured'
   else if (repos.length > 0 && repos.every(repo => repo.status === 'skipped')) outcome = 'skipped'
   const message = outcome === 'failed'
     ? unresolved.join('; ')
-    : outcome === 'not-configured'
-      ? 'Post-integration verification is not configured for the assigned repositories; no command ran.'
-      : outcome === 'skipped'
-        ? 'Post-integration verification was skipped by the ticket.'
-        : `Post-integration verification passed for ${repos.map(repo => JSON.stringify(repo.repo)).join(', ')}.`
+    : outcome === 'superseded'
+      ? superseded
+        .map(repo => (
+          `${VERIFICATION_EVIDENCE_PREFIX} for repository ${JSON.stringify(repo.repo)} is superseded: ${repo.summary}`
+        ))
+        .join('; ')
+      : outcome === 'not-configured'
+        ? 'Post-integration verification is not configured for the assigned repositories; no command ran.'
+        : outcome === 'skipped'
+          ? 'Post-integration verification was skipped by the ticket.'
+          : `Post-integration verification passed for ${repos.map(repo => JSON.stringify(repo.repo)).join(', ')}.`
   return { outcome, repos, verification, unresolved, message }
 }
 
