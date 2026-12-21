@@ -42,3 +42,62 @@ test('the repository type groups, hints, and empty marker are localized in zh an
   assert.match(zh['repository.group.referenceHint'], /只读/)
   assert.match(en['repository.group.referenceHint'], /read-only/i)
 })
+
+test('the single-entry Workspace area presents all four shapes and the reuse / new choice in zh and en', () => {
+  const keys = [
+    'workspace.entryTitle',
+    'workspace.entryHint',
+    'workspace.detect',
+    'workspace.detecting',
+    'workspace.shape.empty',
+    'workspace.shape.v2',
+    'workspace.shape.v1',
+    'workspace.shape.other',
+    'workspace.reuse',
+    'workspace.bindingTitle',
+    'workspace.bindingHint',
+    'workspace.bindingReuse',
+    'workspace.bindingNew',
+    'workspace.bindingReusing',
+    'workspace.bindingCreating',
+    'workspace.migrateTargetLabel',
+    'workspace.migrateTargetHint',
+    'workspace.migratePreview',
+    'workspace.migratePreviewing',
+    'workspace.migrateTitle',
+    'workspace.migrateWorkspace',
+    'workspace.migrateTargetExists',
+    'workspace.migrateNote',
+    'workspace.migrateRows',
+    'workspace.migrateNoRows',
+    'workspace.migrateType',
+    'workspace.migrateSource',
+    'workspace.migrateBranch',
+    'workspace.migrateSlot',
+    'workspace.migrateWarnings',
+    'error.migrationTargetRequired',
+    'error.unexpectedDetect',
+    'error.unexpectedMigrate',
+  ]
+  const enMessages = en as Record<string, string>
+  const zhMessages = zh as Record<string, string>
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(enMessages[key], '', `en ${key} is not empty`)
+    assert.notEqual(zhMessages[key], '', `zh ${key} is not empty`)
+  }
+  assert.equal(zh['workspace.shape.empty'], '将新建')
+  assert.match(zh['workspace.shape.v2'], /复用/)
+  assert.match(zh['workspace.shape.v1'], /迁移/)
+  assert.match(zh['workspace.shape.other'], /不是/)
+  assert.match(zh['workspace.bindingReuse'], /复用/)
+  assert.match(zh['workspace.bindingNew'], /新开/)
+  assert.match(zh['workspace.migrateTargetHint'], /-v2/)
+  assert.match(en['workspace.migrateTargetHint'], /-v2/)
+  assert.match(zh['workspace.migrateNote'], /Host/)
+  assert.match(en['workspace.migrateNote'], /Host/)
+  assert.match(en['workspace.migrateNote'], /binding/)
+  assert.equal('workspace.createTitle' in en, false, 'the old create/import heading is gone')
+  assert.equal('workspace.createTitle' in zh, false, 'the old create/import heading is gone')
+})

@@ -1,6 +1,8 @@
 /**
- * Right-sidebar panel body: Workspace create/import/enter entries plus the
- * fixed initialization-range form and its prompt lifecycle.
+ * Right-sidebar panel body: the controller's single-entry Workspace area
+ * (one path input, Host shape detection, and only the inputs the detected
+ * shape needs), the Workspace entry/enter cards, and the fixed
+ * initialization-range form and its prompt lifecycle.
  *
  * The panel only renders returned facts and explicit user input. It never
  * reads the filesystem, asks Agent questions, or invents a default range.
@@ -15,16 +17,20 @@ import type { WorkspaceRepositoryState } from '../repository-state-contract.js'
 import {
   WorkspaceClientError,
   needYouKind,
+  readControllerSession,
+  readDomainLeadBinding,
   readInitClaim,
   readInitSelect,
-  readControllerSession,
   readInitStatus,
   readNeedYou,
   readPortfolioAuthorityGrant,
   readPortfolioAuthorityRevoke,
+  readWorkspaceDetectResult,
+  readWorkspaceMigrationPreview,
   readWorkspacePanelAuthority,
 } from './api.js'
 import type {
+  DomainLeadChoice,
   NeedYouResult,
   PortfolioAuthorityFeatureOption,
   PortfolioAuthorityItem,
@@ -32,6 +38,8 @@ import type {
   PortfolioAuthorityScope,
   PortfolioAuthorityStatusResult,
   PortfolioAuthorityWorkspaceOption,
+  WorkspaceEntryDetection,
+  WorkspaceMigrationPreviewView,
   WorkspaceRequest,
   WorkspaceRunStopRequest,
   WorkspaceSummary,
@@ -101,6 +109,35 @@ const featureStateBadge = {
 }
 
 type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
+
+/** The Host's entry detection for the path currently typed in the panel. */
+interface EntryDetectionState {
+  detection: WorkspaceEntryDetection
+  message: string
+}
+
+/** The Host's read-only migration preview for the detected old workbench. */
+interface MigrationPreviewState {
+  /** Target path the preview was requested with; editing the target clears it. */
+  target: string
+  preview: WorkspaceMigrationPreviewView
+  message: string
+}
+
+/**
+ * Default migration target: the old directory plus `-v2`, without trailing
+ * separators. The human can edit it before previewing the migration.
+ * @param source - detected old workbench directory.
+ * @returns the default new Workspace path.
+ */
+function defaultMigrationTarget(source: string): string {
+  return `${source.replace(/[/\\]+$/, '')}-v2`
+}
+
+/** A migration row cell; the Host may leave the source or branch empty. */
+function migrationCell(value: string): string {
+  return value === '' ? '-' : value
+}
 
 /**
  * The five durable Session roles plus the pre-role `legacy` panel used only
@@ -244,6 +281,88 @@ function errorOf(error: unknown): PanelError {
 }
 
 /**
+ * Render the Host's read-only migration preview: the new Workspace plan, one
+ * row per recognized repository (type / source / branch / slot), and the
+ * warnings. It carries no apply control: applying a confirmed preview is a
+ * Host operation, and the panel never changes a binding itself.
+ * @param props - the detected preview and the active translator.
+ * @returns the preview block.
+ */
+function MigrationPreviewSection({ preview, t }: {
+  preview: WorkspaceMigrationPreviewView
+  t: Translator
+}): ReactNode {
+  return (
+    <div data-workspace-migration style={{ marginTop: 10 }}>
+      <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>{t('workspace.migrateTitle')}</div>
+      <div data-workspace-migration-workspace style={{ fontSize: 12, marginBottom: 2, overflowWrap: 'anywhere' }}>
+        {t('workspace.migrateWorkspace', {
+          title: preview.workspace.title,
+          path: preview.workspace.path ?? '',
+        })}
+      </div>
+      {preview.targetExists
+        ? (
+          <div data-workspace-migration-target-exists style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
+            {t('workspace.migrateTargetExists')}
+          </div>
+        )
+        : null}
+      <div data-workspace-migration-note style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+        {t('workspace.migrateNote')}
+      </div>
+      <div data-workspace-migration-rows style={{ fontSize: 12, marginBottom: 6 }}>
+        <div style={{ color: labelSecondary }}>{t('workspace.migrateRows', { count: preview.rows.length })}</div>
+        {preview.rows.length === 0
+          ? (
+            <div data-workspace-migration-empty style={{ color: labelSecondary }}>
+              {t('workspace.migrateNoRows')}
+            </div>
+          )
+          : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 4 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: labelSecondary }}>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateType')}</th>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateSource')}</th>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateBranch')}</th>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateSlot')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.map((row, index) => (
+                  <tr
+                    key={`${row.slot}:${index}`}
+                    data-workspace-migration-row={row.slot}
+                    data-workspace-migration-type={row.type}
+                  >
+                    <td data-workspace-migration-cell="type">{row.type}</td>
+                    <td data-workspace-migration-cell="source" style={{ overflowWrap: 'anywhere' }}>
+                      {migrationCell(row.source)}
+                    </td>
+                    <td data-workspace-migration-cell="branch">{migrationCell(row.branch)}</td>
+                    <td data-workspace-migration-cell="slot">{row.slot}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+      </div>
+      {preview.warnings.length === 0
+        ? null
+        : (
+          <div data-workspace-migration-warnings style={{ color: labelSecondary, fontSize: 12 }}>
+            <div>{t('workspace.migrateWarnings')}</div>
+            <ul style={{ margin: '2px 0 0 16px', padding: 0 }}>
+              {preview.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+            </ul>
+          </div>
+        )}
+    </div>
+  )
+}
+
+/**
  * The read-only workbench status of an orchestrator (its own run) or a Worker
  * (its own ticket). It renders only returned facts: no input, no button and
  * no command path. `view` is undefined when the Host could not build the
@@ -380,6 +499,15 @@ export function WorkspacePanel({
   const [busy, setBusy] = useState<string | undefined>()
   const [path, setPath] = useState('')
   const [title, setTitle] = useState('')
+  // The Host's entry detection for the typed path, plus the read-only
+  // migration target and preview of a detected old workbench. The panel only
+  // renders what the Host returned; it never derives a shape itself.
+  const [entry, setEntry] = useState<EntryDetectionState | undefined>()
+  const [migrateTarget, setMigrateTarget] = useState('')
+  const [migration, setMigration] = useState<MigrationPreviewState | undefined>()
+  // Set only when the Host answered `choice-required`: the human's reuse / new
+  // answer goes back to the Host, which owns the binding change.
+  const [bindingChoice, setBindingChoice] = useState<{ planningSessionId?: string } | undefined>()
   const [initTarget, setInitTarget] = useState<string | undefined>()
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
   const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
@@ -680,13 +808,49 @@ export function WorkspacePanel({
     }
   }
 
-  const perform = async (key: string, request: WorkspaceRequest): Promise<void> => {
+  /** Clear everything derived from the previously detected path. */
+  const clearEntry = useCallback(() => {
+    setEntry(undefined)
+    setMigrateTarget('')
+    setMigration(undefined)
+    setBindingChoice(undefined)
+  }, [])
+
+  const perform = async (key: string, request: WorkspaceRequest): Promise<unknown | undefined> => {
     setBusy(key)
     setError(undefined)
     try {
-      await run(sessionId, request)
+      const value = await run(sessionId, request)
       setInitTarget(undefined)
       await refresh(true)
+      return value
+    } catch (caught) {
+      setError(errorOf(caught))
+      return undefined
+    } finally {
+      setBusy(undefined)
+    }
+  }
+
+  /**
+   * Ask the Host to detect the typed path's shape (empty / v2 / v1 / other).
+   * Detection is read-only: it creates nothing and changes no binding.
+   */
+  const detectEntry = async (): Promise<void> => {
+    const target = path.trim()
+    if (target === '') {
+      setError({ key: 'error.workspacePathRequired' })
+      return
+    }
+    setBusy('detect')
+    setError(undefined)
+    clearEntry()
+    try {
+      const read = readWorkspaceDetectResult(await run(sessionId, { action: 'detect', path: target }))
+      setEntry({ detection: read.entry, message: read.message })
+      // A v1 old workbench only migrates to a new Workspace: offer the
+      // `<old>-v2` default and let the human edit it before previewing.
+      if (read.entry.shape === 'v1') setMigrateTarget(defaultMigrationTarget(read.entry.path))
     } catch (caught) {
       setError(errorOf(caught))
     } finally {
@@ -694,18 +858,82 @@ export function WorkspacePanel({
     }
   }
 
-  const submitNew = (action: 'create' | 'import'): void => {
-    const target = path.trim()
+  /** Create the Workspace the Host detected as empty (Host scaffolds and binds). */
+  const createWorkspace = async (): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'empty') return
+    const displayTitle = title.trim()
+    const value = await perform('create', {
+      action: 'create',
+      path: entry.detection.path,
+      ...(displayTitle === '' ? {} : { title: displayTitle }),
+    })
+    if (value === undefined) return
+    setPath('')
+    setTitle('')
+    clearEntry()
+  }
+
+  /**
+   * Reuse the detected v2 Workspace through the Host's `import` action.
+   *
+   * When the Host answers `choice-required` (a live Domain Lead exists), the
+   * panel shows the reuse / new choice and sends the human's answer back; the
+   * Host performs the binding and never the panel.
+   * @param choice - the human's answer to a `choice-required` resolution.
+   */
+  const reuseWorkspace = async (choice?: DomainLeadChoice): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'v2') return
+    const displayTitle = title.trim()
+    const value = await perform(choice === undefined ? 'reuse' : `binding:${choice}`, {
+      action: 'import',
+      path: entry.detection.path,
+      ...(displayTitle === '' ? {} : { title: displayTitle }),
+      ...(choice === undefined ? {} : { binding: choice }),
+    })
+    if (value === undefined) return
+    const binding = readDomainLeadBinding(value)
+    if (choice === undefined && binding?.status === 'choice-required') {
+      setBindingChoice({ planningSessionId: binding.planningSessionId })
+      return
+    }
+    // Reusing the live Domain Lead follows the spec's "jump to that Session".
+    if (choice === 'reuse' && binding?.planningSessionId !== undefined && openSession !== undefined) {
+      openSession(binding.planningSessionId)
+    }
+    setPath('')
+    setTitle('')
+    clearEntry()
+  }
+
+  /**
+   * Preview a migration from the detected v1 old workbench. The preview is
+   * read-only; the Host applies the confirmed rows afterwards, so the panel
+   * offers no apply control and changes no binding.
+   */
+  const previewMigration = async (): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'v1') return
+    const target = migrateTarget.trim()
     if (target === '') {
-      setError({ key: 'error.workspacePathRequired' })
+      setError({ key: 'error.migrationTargetRequired' })
       return
     }
     const displayTitle = title.trim()
-    void perform(action, {
-      action,
-      path: target,
-      ...(displayTitle === '' ? {} : { title: displayTitle }),
-    })
+    setBusy('migrate')
+    setError(undefined)
+    setMigration(undefined)
+    try {
+      const read = readWorkspaceMigrationPreview(await run(sessionId, {
+        action: 'migrate',
+        path: entry.detection.path,
+        target,
+        ...(displayTitle === '' ? {} : { title: displayTitle }),
+      }))
+      setMigration({ target, preview: read.preview, message: read.message })
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      setBusy(undefined)
+    }
   }
 
   /**
@@ -916,6 +1144,19 @@ export function WorkspacePanel({
   const boundWorkspace = activeRole === 'domain-lead' || activeRole === 'legacy'
     ? visibleWorkspaces.find(workspace => workspace.planningSessionId === sessionId)
     : undefined
+  // A detected v2 Workspace that the controller already knows with a Domain
+  // Lead shows the reuse / new choice immediately; otherwise the Host's
+  // `choice-required` answer after reuse turns the same choice on. The Client
+  // never decides or writes a binding.
+  const detectedLeadSessionId = entry === undefined || entry.detection.shape !== 'v2'
+    ? undefined
+    : workspaces.find(workspace => workspace.root === entry.detection.path
+      && workspace.planningSessionId !== undefined)?.planningSessionId
+  const pendingBinding = bindingChoice !== undefined
+    ? bindingChoice
+    : detectedLeadSessionId === undefined
+      ? undefined
+      : { planningSessionId: detectedLeadSessionId }
   const activeView = roleView !== undefined && roleView.sessionId === sessionId ? roleView.view : undefined
   const roleTitle = activeRole === 'controller'
     ? t('panel.title.controller')
@@ -1704,55 +1945,169 @@ export function WorkspacePanel({
         ? (
           <section
             data-workspace-create-import
+            data-workspace-entry
             style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
           >
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('workspace.createTitle')}</div>
-      {sessionId === undefined || sessionId === ''
-        ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
-        : (
-          <>
-            <label style={{ display: 'block', marginBottom: 6 }}>
-              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.pathLabel')}</span>
-              <input
-                aria-label={t('workspace.pathLabel')}
-                value={path}
-                onChange={event => setPath(event.target.value)}
-                placeholder={t('workspace.pathPlaceholder')}
-                style={inputStyle}
-              />
-            </label>
-            <label style={{ display: 'block', marginBottom: 8 }}>
-              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.titleLabel')}</span>
-              <input
-                aria-label={t('workspace.titleAria')}
-                value={title}
-                onChange={event => setTitle(event.target.value)}
-                style={inputStyle}
-              />
-              <span data-workspace-title-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
-                {t('workspace.titleHint')}
-              </span>
-            </label>
-            <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
-              <button
-                type="button"
-                disabled={busy !== undefined}
-                onClick={() => submitNew('create')}
-                style={secondaryButton}
-              >
-                {busy === 'create' ? t('action.creating') : t('action.create')}
-              </button>
-              <button
-                type="button"
-                disabled={busy !== undefined}
-                onClick={() => submitNew('import')}
-                style={secondaryButton}
-              >
-                {busy === 'import' ? t('action.importing') : t('action.import')}
-              </button>
-            </div>
-          </>
-        )}
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('workspace.entryTitle')}</div>
+            {sessionId === undefined || sessionId === ''
+              ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
+              : (
+                <>
+                  <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+                    {t('workspace.entryHint')}
+                  </div>
+                  <label style={{ display: 'block', marginBottom: 6 }}>
+                    <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.pathLabel')}</span>
+                    <input
+                      aria-label={t('workspace.pathLabel')}
+                      value={path}
+                      onChange={event => { setPath(event.target.value); clearEntry(); setError(undefined) }}
+                      placeholder={t('workspace.pathPlaceholder')}
+                      style={inputStyle}
+                    />
+                  </label>
+                  <label style={{ display: 'block', marginBottom: 8 }}>
+                    <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.titleLabel')}</span>
+                    <input
+                      aria-label={t('workspace.titleAria')}
+                      value={title}
+                      onChange={event => { setTitle(event.target.value); setMigration(undefined) }}
+                      style={inputStyle}
+                    />
+                    <span data-workspace-title-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                      {t('workspace.titleHint')}
+                    </span>
+                  </label>
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                    <button
+                      type="button"
+                      data-workspace-detect
+                      disabled={busy !== undefined}
+                      onClick={() => { void detectEntry() }}
+                      style={secondaryButton}
+                    >
+                      {busy === 'detect' ? t('workspace.detecting') : t('workspace.detect')}
+                    </button>
+                  </div>
+                  {entry === undefined
+                    ? null
+                    : (
+                      <div
+                        data-workspace-detection
+                        data-workspace-shape={entry.detection.shape}
+                        style={{ borderTop: '1px solid var(--dsw-alias-border-l2)', paddingTop: 8 }}
+                      >
+                        <div data-workspace-shape-line style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>
+                          {t(`workspace.shape.${entry.detection.shape}`)}
+                        </div>
+                        <div
+                          data-workspace-shape-reason
+                          style={{ color: labelSecondary, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                        >
+                          {entry.detection.reason}
+                        </div>
+                        {entry.detection.shape === 'empty'
+                          ? (
+                            <button
+                              type="button"
+                              data-workspace-submit="create"
+                              disabled={busy !== undefined}
+                              onClick={() => { void createWorkspace() }}
+                              style={secondaryButton}
+                            >
+                              {busy === 'create' ? t('action.creating') : t('action.create')}
+                            </button>
+                          )
+                          : null}
+                        {entry.detection.shape === 'v2'
+                          ? (
+                            <div data-workspace-reuse>
+                              {pendingBinding === undefined
+                                ? (
+                                  <button
+                                    type="button"
+                                    data-workspace-submit="reuse"
+                                    disabled={busy !== undefined}
+                                    onClick={() => { void reuseWorkspace() }}
+                                    style={secondaryButton}
+                                  >
+                                    {busy === 'reuse' ? t('action.importing') : t('workspace.reuse')}
+                                  </button>
+                                )
+                                : (
+                                  <div data-workspace-binding-choice>
+                                    <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>
+                                      {t('workspace.bindingTitle')}
+                                    </div>
+                                    {pendingBinding.planningSessionId === undefined
+                                      ? null
+                                      : (
+                                        <div data-workspace-binding-lead style={{ fontSize: 12, marginBottom: 2 }}>
+                                          {t('workspace.planningSession', { sessionId: pendingBinding.planningSessionId })}
+                                        </div>
+                                      )}
+                                    <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+                                      {t('workspace.bindingHint')}
+                                    </div>
+                                    <div style={{ display: 'flex', gap: 8 }}>
+                                      <button
+                                        type="button"
+                                        data-workspace-submit="reuse-existing"
+                                        disabled={busy !== undefined}
+                                        onClick={() => { void reuseWorkspace('reuse') }}
+                                        style={secondaryButton}
+                                      >
+                                        {busy === 'binding:reuse' ? t('workspace.bindingReusing') : t('workspace.bindingReuse')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-workspace-submit="new-lead"
+                                        disabled={busy !== undefined}
+                                        onClick={() => { void reuseWorkspace('new') }}
+                                        style={secondaryButton}
+                                      >
+                                        {busy === 'binding:new' ? t('workspace.bindingCreating') : t('workspace.bindingNew')}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                            </div>
+                          )
+                          : null}
+                        {entry.detection.shape === 'v1'
+                          ? (
+                            <div data-workspace-migrate>
+                              <label style={{ display: 'block', marginBottom: 6 }}>
+                                <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                                  {t('workspace.migrateTargetLabel')}
+                                </span>
+                                <input
+                                  aria-label={t('workspace.migrateTargetLabel')}
+                                  value={migrateTarget}
+                                  onChange={event => { setMigrateTarget(event.target.value); setMigration(undefined) }}
+                                  style={inputStyle}
+                                />
+                                <span data-workspace-migrate-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                                  {t('workspace.migrateTargetHint')}
+                                </span>
+                              </label>
+                              <button
+                                type="button"
+                                data-workspace-submit="migrate-preview"
+                                disabled={busy !== undefined}
+                                onClick={() => { void previewMigration() }}
+                                style={secondaryButton}
+                              >
+                                {busy === 'migrate' ? t('workspace.migratePreviewing') : t('workspace.migratePreview')}
+                              </button>
+                              {migration === undefined ? null : <MigrationPreviewSection preview={migration.preview} t={t} />}
+                            </div>
+                          )
+                          : null}
+                      </div>
+                    )}
+                </>
+              )}
           </section>
         )
         : null}

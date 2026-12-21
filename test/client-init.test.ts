@@ -633,8 +633,13 @@ test('the panel follows the Chinese locale through the slot translator', async (
     assert.match(container.textContent ?? '', /Superagent 工作台/)
     assert.match(container.textContent ?? '', /需求 Workspace：识别、创建、导入、进入与初始化。/)
     assert.ok(container.querySelector('input[aria-label="Workspace 路径"]'))
-    assert.ok(buttonByText(container, '创建'))
-    assert.ok(buttonByText(container, '导入'))
+    const entrySection = container.querySelector('[data-workspace-create-import]')
+    assert.ok(entrySection, 'the controller Workspace entry is present')
+    assert.deepEqual(
+      Array.from(entrySection!.querySelectorAll('button')).map(button => button.textContent?.trim()),
+      ['判别'],
+      'the single entry offers one detect button, not separate create / import buttons',
+    )
     assert.deepEqual(
       radios(container).map(radio => radio.getAttribute('aria-label')),
       [
@@ -646,7 +651,7 @@ test('the panel follows the Chinese locale through the slot translator', async (
     )
     assert.ok(buttonByLabel(container, '跳过初始化'))
     assert.ok(buttonByLabel(container, '关闭初始化'))
-    await click(buttonByText(container, '创建'))
+    await click(buttonByText(container, '判别'))
     assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /Workspace 路径不能为空。/)
   }, { locale: 'zh' })
 })

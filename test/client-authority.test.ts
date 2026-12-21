@@ -1071,9 +1071,11 @@ test('the controller workbench shows only the cross-Workspace scheduling set and
     )
     assert.deepEqual(
       Array.from(createImport!.querySelectorAll('button')).map(button => button.textContent?.trim()),
-      [zh('action.create'), zh('action.import')],
-      'the create and import buttons are in the controller create/import section',
+      [zh('workspace.detect')],
+      'the controller Workspace area is a single entry: one detect action, no separate create / import buttons',
     )
+    assert.equal(createImport!.querySelector('[data-workspace-binding-choice]'), null,
+      'no reuse / new choice is shown before a v2 detection answers')
     assert.equal(container.querySelector('[data-workspace-root] button'), null, 'controller Workspace cards are read-only')
     assert.deepEqual(reads, [{ action: 'authority', sessionId: 'session-1' }])
     assert.equal(requests.length, 0, 'the controller read writes no authority command')
