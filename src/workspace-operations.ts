@@ -27,6 +27,7 @@ import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStateOperations } from './feature-state.js'
 import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
+import { workspacesBoundToSession } from './domain-lead-binding.js'
 import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { GitRunner } from './git-runner.js'
@@ -556,8 +557,17 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       if (current === undefined) {
         throw new WorkspaceOperationError('workspace-not-found', `Workspace is not known to this plugin: ${input.root}`)
       }
+      const now = new Date().toISOString()
+      // 1:1: the new Domain Lead is a fresh Session, yet unbind any other
+      // Workspace that somehow names it so no write can leave one Session as
+      // two Workspaces' Domain Lead.
+      for (const other of workspacesBoundToSession(Object.values(draft.workspaces), planningSessionId)) {
+        if (other.root === current.root) continue
+        delete other.planningSessionId
+        other.updatedAt = now
+      }
       current.planningSessionId = planningSessionId
-      current.updatedAt = new Date().toISOString()
+      current.updatedAt = now
       return { ...current }
     })
     const createdAgent = ctx.agents.get(created.sessionId)
@@ -908,6 +918,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
             `user-action-required: Workspace ${root} is bound to Domain Lead ${currentMain}. `
               + 'Ask the user to use the Superagent Workbench panel\'s Take over control.',
             { planningSessionId: currentMain },
+          )
+        }
+        // 1:1: a Domain Lead Session serves exactly one Workspace. Bind the
+        // new Workspace only after the old binding is released; never turn a
+        // plain enter / takeover into a silent second binding.
+        const otherBindings = workspacesBoundToSession(Object.values(state.workspaces), sessionId)
+          .filter(record => record.root !== root)
+        if (otherBindings.length > 0) {
+          const bound = otherBindings.map(record => record.root).join(', ')
+          throw new WorkspaceOperationError(
+            'user-action-required',
+            `user-action-required: Session ${sessionId} is already the Domain Lead of ${bound}. `
+              + 'A Domain Lead Session serves exactly one Workspace. Release that Workspace first '
+              + `(superagent_workspace action "release" with path ${JSON.stringify(bound)}), then enter ${root}. `
+              + 'Nothing was changed.',
+            { planningSessionId: sessionId, boundWorkspace: bound },
           )
         }
         const title = existing?.title ?? titleOf(undefined, layout, root)

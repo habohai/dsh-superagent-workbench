@@ -438,7 +438,7 @@ test('a Worker Session can never create a workspace as its Domain Lead', async (
   )
 })
 
-test('enter binds an unowned existing Workspace, requires human takeover, and leaves a created Workspace\'s new Domain Lead separate', async () => {
+test('enter binds an unowned existing Workspace, requires human takeover, and keeps one Domain Lead Session bound to one Workspace', async () => {
   const base = await freshDir('entry-enter')
   const one = join(base, 'feat-enter-one')
   await createWorkbenchWorkspace(one, { title: 'Enter One' })
@@ -522,12 +522,73 @@ test('enter binds an unowned existing Workspace, requires human takeover, and le
   assert.equal(released.isError, false, released.text)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   assert.equal(listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId, undefined)
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === canonicalOne).title,
+    'Enter One',
+    'unbinding keeps the Workspace record and its data',
+  )
+  // Releasing only drops the binding: the old Session is an ordinary Session
+  // again, its panel role falls back, and the Workspace itself stays.
+  const releasedOverview = await callPanel(ctx, sessionB, { action: 'overview' })
+  assert.equal(releasedOverview.ok, true, releasedOverview.text)
+  assert.equal(releasedOverview.value.role, 'other', 'after unbinding the old Session is no longer a Domain Lead')
+  assert.deepEqual(releasedOverview.value.workspaces, [])
+
+  // 1:1: sessionA is the Domain Lead of `two`, so it may not also become the
+  // Domain Lead of `one` (now unbound) through either enter or takeover.
+  const reenterBound = await callTool(ctx, sessionA, TOOL, { action: 'enter', path: two })
+  assert.equal(reenterBound.isError, false, 're-entering the Workspace it already leads is allowed')
+  const twoBefore = await snapshotDirectory(two)
+  const secondBinding = await callTool(ctx, sessionA, TOOL, { action: 'enter', path: one })
+  assert.equal(secondBinding.isError, true, 'a Domain Lead Session cannot bind a second Workspace')
+  assert.match(secondBinding.text, /already the Domain Lead/i)
+  assert.match(secondBinding.text, /exactly one Workspace/i)
+  assert.match(secondBinding.text, /release/i)
+  assert.match(secondBinding.text, /feat-enter-two/)
+  assert.equal(ctx.workingDirectory.get(sessionA.session), canonicalTwo, 'a refused second binding leaves cwd unchanged')
+
+  const secondTakeover = await callPanel(ctx, sessionA, { action: 'enter', path: one, takeover: true })
+  assert.equal(secondTakeover.ok, false, 'takeover cannot create a second binding either')
+  assert.match(secondTakeover.text, /already the Domain Lead/i)
+  assert.match(secondTakeover.text, /release/i)
+  listed = await callPanel(ctx, sessionA, { action: 'list' })
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId,
+    undefined,
+    'a refused second binding creates no binding on the target',
+  )
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId,
+    'entry-enter-a',
+    'a refused second binding leaves the old binding untouched',
+  )
+  assert.deepEqual(
+    listed.value.workspaces.filter(row => row.planningSessionId === 'entry-enter-a').map(row => row.root),
+    [canonicalTwo],
+    'the Session is the planning Session of exactly one Workspace',
+  )
+
+  // Releasing the old Workspace first is the supported path to a rebind:
+  // history and Workspace data stay, only the binding moves.
+  const releasedTwo = await callTool(ctx, sessionA, TOOL, { action: 'release', path: two })
+  assert.equal(releasedTwo.isError, false, releasedTwo.text)
+  assert.deepEqual(await snapshotDirectory(two), twoBefore, 'release leaves the Workspace data untouched')
+  const unboundOverview = await callPanel(ctx, sessionA, { action: 'overview' })
+  assert.equal(unboundOverview.value.role, 'other', 'after release the old Session falls back to an ordinary role')
 
   const reentered = await callTool(ctx, sessionA, TOOL, { action: 'enter', path: one })
   assert.equal(reentered.isError, false, reentered.text)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   assert.equal(listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId, 'entry-enter-a')
-  assert.equal(listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId, 'entry-enter-a')
+  assert.equal(listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId, undefined)
+  assert.deepEqual(
+    listed.value.workspaces.filter(row => row.planningSessionId === 'entry-enter-a').map(row => row.root),
+    [canonicalOne],
+    'after the rebind the Session is still the planning Session of exactly one Workspace',
+  )
+  const leadOverview = await callPanel(ctx, sessionA, { action: 'overview' })
+  assert.equal(leadOverview.value.role, 'domain-lead')
+  assert.deepEqual(leadOverview.value.workspaces.map(row => row.root), [canonicalOne], 'the panel shows only the bound Workspace')
 })
 
 test('the panel session command and Agent tool share the same Host operations and reject untrusted input', async () => {

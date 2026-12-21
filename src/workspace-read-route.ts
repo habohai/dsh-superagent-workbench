@@ -51,6 +51,7 @@ import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import type { PortfolioControllerNeedYouRow } from './portfolio-controller.js'
 import { resolveWorkspacePanelSessionRole, resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
 
 /**
@@ -233,7 +234,7 @@ async function readPanelAuthority(
     return { role, status, options }
   }
   if (role === 'domain-lead') {
-    const workspace = listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+    const workspace = uniqueBoundWorkspace(listing.workspaces, sessionId)
     if (workspace === undefined) return { role: 'other' }
     const [options, status] = await Promise.all([
       authority.options({ agent, signal, workspaceRoot: workspace.root }),
