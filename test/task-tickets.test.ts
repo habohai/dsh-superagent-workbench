@@ -8,6 +8,7 @@ import {
   isBugKind,
   isNoRegression,
   normalizeTicketKind,
+  parseDocsDomains,
   parseRegressionReference,
   parseTicketContent,
   parseVerifyDirectiveLine,
@@ -55,6 +56,27 @@ test('a ticket without Kind still parses as a normal Task', () => {
   assert.equal(parsed.discoverySource, undefined)
   assert.equal(parsed.triageStatus, 'ready-for-agent')
   assert.equal(isBugKind(parsed.kind), false)
+})
+
+test('the mandatory Docs domain line is parsed into the six known domains only', () => {
+  const parsed = parseTicketContent(
+    '# 03: Docs ticket\n\n**Docs domain:** tasks, client\n\n**Blocked by:** None\n',
+    '03-docs.md',
+  )
+  assert.deepEqual(parsed.docsDomain, ['tasks', 'client'])
+  assert.deepEqual(parseDocsDomains('TASKS、portfolio / verify，repos;client'), [
+    'tasks',
+    'portfolio',
+    'verify',
+    'repos',
+    'client',
+  ])
+  assert.deepEqual(parseDocsDomains('tasks, tasks'), ['tasks'], 'duplicates collapse')
+  assert.deepEqual(parseDocsDomains('not-a-domain'), [], 'an unknown value is not guessed')
+  assert.equal(
+    parseTicketContent('# 04: No line\n\n**Blocked by:** None\n', '04-none.md').docsDomain,
+    undefined,
+  )
 })
 
 test('a bug ticket parses Kind, Regression of, and the recorded report fields', () => {

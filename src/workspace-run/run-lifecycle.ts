@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { finalReviewStateKey } from '../final-review.js'
+import { featureRunIntent } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunActivityLease } from '../workspace-run-activity.js'
 import { checkContractTags } from '../contract-tags.js'
@@ -33,6 +34,7 @@ import {
   clearOrchestratorFailures,
   orchestratorScopes,
   recordOrchestratorFailure,
+  restoreOrchestratorScope,
 } from '../orchestrator.js'
 import type { WorkspaceRunStartInput, WorkspaceRunResult, WorkspaceRunTaskResult, WorkspaceRunRuntime, ActiveRunControl, StopState, SettledDispatch } from './contracts.js'
 import { WorkspaceRunError } from './contracts.js'
@@ -72,7 +74,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       input.signal?.throwIfAborted()
       const agent = input.agent
       const sessionId = String(agent.id)
+      // The in-memory scope is process memory: a Host restart, a settle race
+      // or a suspension boundary can drop it while this Session is still the
+      // run's orchestrator. Re-derive it from the durable grant by agent id
+      // before deciding this call is a non-orchestrator start.
       const orchestratorScope = orchestratorScopes.get(sessionId)
+        ?? (agent.session.header.origin === 'subagent' ? await restoreOrchestratorScope(sessionId) : undefined)
       if (orchestratorScope === undefined) {
         // The direct "main" path is the Portfolio Controller's alone now. A
         // Domain Lead cannot authorize a run, even with an old grant.
@@ -159,6 +166,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
       const runningTasks = listed.tasks.filter(task => task.execution === 'running')
       const planEntries = resolvePlanEntries(effectivePlan, feature, listed.tasks)
+      // A fresh run can start without a pending ready Task: the shared entry
+      // predicate also accepts a reviewed Task awaiting integration or a
+      // verification-failed blocked Task. Record which path this run took so
+      // the final report explains why no Worker may be dispatched.
+      const startIntent = featureRunIntent({
+        ready: listed.tasks.filter(task => task.execution === 'pending' && task.ready).map(task => task.id),
+        tasks: listed.tasks,
+      })
+      const runStartNote = !resuming && startIntent.ready.length === 0
+        ? startIntent.awaitingIntegration.length > 0
+          ? `This run was started to integrate ${startIntent.awaitingIntegration.length} reviewed Task(s) `
+            + `(${startIntent.awaitingIntegration.join(', ')}); it does not dispatch a new Worker for them.`
+          : startIntent.verificationRetry.length > 0
+            ? `This run was started to re-run post-integration verification for `
+              + `${startIntent.verificationRetry.length} blocked Task(s) (${startIntent.verificationRetry.join(', ')}); `
+              + 'their Worker is not re-dispatched and nothing is merged again.'
+            : undefined
+        : undefined
 
       if (runningTasks.length === 0) {
         const missing = listed.tasks
@@ -639,6 +664,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             const lines: string[] = [
               `Workspace run for feature ${feature} is in waiting-review: every Task is done and integrated, `
                 + 'but the feature has no current pass overall review.',
+              ...(runStartNote === undefined ? [] : [runStartNote]),
               'The run is not complete. '
                 + (reviewPrompt === 'sent'
                   ? 'The Host steered the overall-review prompt into this same turn (it is delivered at your next step); do the review now, before anything else.'
@@ -674,8 +700,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           // whether to continue or end (need-you-review-removed-20261217).
           if (stopState !== undefined) {
             try {
-              const stillReview = (await tasks.list({ agent, feature })).tasks
-                .filter(task => task.execution === 'review')
+              const listed = (await tasks.list({ agent, feature })).tasks
+              const stillReview = listed.filter(task => task.execution === 'review')
               for (const task of stillReview) {
                 await tasks.setExecution({ agent, feature, task: task.id, state: 'blocked' })
                 warnings.push(
@@ -683,9 +709,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                     + 'it is now blocked and enters need_you for a human decision.',
                 )
               }
+              // A dispatch failure can happen after the Worker reservation
+              // already wrote `running` (for example the activation or the
+              // Report write fails). The worker-dispatch layer corrects that
+              // immediately; this is the last safety net for the same state,
+              // so the ready frontier is never held by a Task with no Worker.
+              if (stopState.reason === 'dispatch-failed') {
+                const stillRunning = listed.filter(task => task.execution === 'running')
+                for (const task of stillRunning) {
+                  await tasks.setExecution({ agent, feature, task: task.id, state: 'blocked' })
+                  warnings.push(
+                    `Task ${task.id} was still running after a dispatch failure (${stopState.reason}); `
+                      + 'it is now blocked with its scene preserved and enters need_you.',
+                  )
+                }
+              }
             } catch (error) {
               warnings.push(
-                `Tasks still in review when the run stopped could not be moved to blocked: ${errorText(error)}`,
+                `Tasks still in review or running when the run stopped could not be moved to blocked: ${errorText(error)}`,
               )
             }
           }
@@ -728,6 +769,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
           const lines: string[] = [
             `Workspace run for feature ${feature} finished: ${status}${stopState === undefined ? '' : ` (${stopState.reason})`}.`,
+            ...(runStartNote === undefined ? [] : [runStartNote]),
             `Workers dispatched: ${dispatchedTaskIds.length === 0 ? 'none' : dispatchedTaskIds.join(', ')}; `
               + `integrated: ${completedTaskIds.length === 0 ? 'none' : completedTaskIds.join(', ')}; `
               + `stopped: ${stoppedTaskIds.length === 0 ? 'none' : stoppedTaskIds.join(', ')}.`,

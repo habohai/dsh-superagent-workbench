@@ -152,6 +152,8 @@ const defaultTicket = `# 01: Build widget
 
 **Blocked by:** None (can start immediately)
 
+**Docs domain:** runs
+
 **Status:** ready-for-agent
 
 **Execution:** pending

@@ -51,6 +51,7 @@ import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import type { PortfolioControllerNeedYouRow } from './portfolio-controller.js'
 import { resolveWorkspacePanelSessionRole, resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
 
 /**
@@ -233,7 +234,7 @@ async function readPanelAuthority(
     return { role, status, options }
   }
   if (role === 'domain-lead') {
-    const workspace = listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+    const workspace = uniqueBoundWorkspace(listing.workspaces, sessionId)
     if (workspace === undefined) return { role: 'other' }
     const [options, status] = await Promise.all([
       authority.options({ agent, signal, workspaceRoot: workspace.root }),
@@ -254,7 +255,9 @@ async function readPanelAuthority(
  * One controller need-you row mapped onto the panel's need-you row shape.
  * The controller's cross-Workspace read may also produce a derived major
  * repair-request approval row; it has no ticket wait kind, so it is shown as
- * a blocked row and never classified as an answer or a review.
+ * a blocked row and never classified as an answer or a review. The Host's
+ * `rowKind` / `hint` are passed through unchanged so the Client never has to
+ * guess the row kind from an id prefix.
  */
 function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
   id: string
@@ -263,6 +266,8 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
   waitsFor: 'answer' | 'review' | 'blocked'
   execution: string
   workspace: string
+  rowKind: PortfolioControllerNeedYouRow['rowKind']
+  hint: string
 } {
   const waitsFor = row.waitsFor === 'answer' || row.waitsFor === 'review' || row.waitsFor === 'blocked'
     ? row.waitsFor
@@ -274,6 +279,8 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
     waitsFor,
     execution: row.execution,
     workspace: row.workspace,
+    rowKind: row.rowKind,
+    hint: row.hint,
   }
 }
 
@@ -383,6 +390,7 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
     case 'workspace-title-duplicate':
       return 409
     case 'worker-not-eligible':
+    case 'orchestrator-scope-missing':
     case 'user-action-required':
     case 'not-main-session':
       return 403

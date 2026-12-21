@@ -20,6 +20,7 @@ const WEBSERVER_PATCH = `- insert:
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -27,13 +28,51 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
   await waitForRoute()
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+/** Create a Workspace and return the Domain Lead the Host bound for it. */
+async function createBoundLead(base, label, root, title) {
+  const initiator = await newAgent(label, base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, { action: 'create', path: root, title })
+  assert.equal(created.isError, false, created.text)
+  const planningSessionId = created.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, label)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return agent
+}
 
 async function newAgent(sessionId, cwd) {
   const handle = await ctx.agents.create({
@@ -123,13 +162,7 @@ async function snapshotOrEmpty(directory) {
 test('superagent_status and the read route state action return the same projection for one Workspace', async () => {
   const base = await freshDir('feature-state-route')
   const root = join(base, 'feat-state')
-  const agent = await newAgent('feature-state-agent', base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
-    action: 'create',
-    path: root,
-    title: 'Feature State Workspace',
-  })
-  assert.equal(created.isError, false, created.text)
+  const agent = await createBoundLead(base, 'feature-state-agent', root, 'Feature State Workspace')
   const canonical = await realpath(root)
 
   // Three different projections: a ready feature that also carries flags, a
@@ -159,27 +192,39 @@ test('superagent_status and the read route state action return the same projecti
     ['demo', 'empty-feature', 'unreviewed-feature'],
   )
   assert.deepEqual(projected.features.map(feature => feature.stage), ['ready', 'empty', 'unreviewed'])
-  assert.deepEqual(projected.features[0], {
+  const projectionFields = feature => ({
+    feature: feature.feature,
+    hasSpec: feature.hasSpec,
+    stage: feature.stage,
+    flags: feature.flags,
+    counts: feature.counts,
+  })
+  assert.deepEqual(projectionFields(projected.features[0]), {
     feature: 'demo',
     hasSpec: true,
     stage: 'ready',
     flags: ['blocked', 'awaiting-human'],
     counts: { total: 2, done: 0, blocked: 1, ready: 1 },
   })
-  assert.deepEqual(projected.features[1], {
+  assert.deepEqual(projectionFields(projected.features[1]), {
     feature: 'empty-feature',
     hasSpec: true,
     stage: 'empty',
     flags: [],
     counts: { total: 0, done: 0, blocked: 0, ready: 0 },
   })
-  assert.deepEqual(projected.features[2], {
+  assert.deepEqual(projectionFields(projected.features[2]), {
     feature: 'unreviewed-feature',
     hasSpec: true,
     stage: 'unreviewed',
     flags: [],
     counts: { total: 1, done: 1, blocked: 0, ready: 0 },
   })
+  // Every projection also carries the one shared schedulability verdict.
+  assert.deepEqual(
+    projected.features.map(feature => feature.schedulability.reason),
+    ['runnable', 'no-tickets', 'no-ready-ticket'],
+  )
   assert.deepEqual(Object.keys(projected.sessions).sort(), [
     'controller',
     'orchestrators',
@@ -204,7 +249,7 @@ test('superagent_status and the read route state action return the same projecti
   assert.deepEqual(oneFeature.result.value, projected.features[0])
   assert.deepEqual(
     Object.keys(oneFeature.result.value).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'stage'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
   )
 
   // Explicitly naming the same bound Workspace returns the same values.
@@ -239,13 +284,12 @@ test('superagent_status and the read route state action return the same projecti
 test('the state read keeps the shared read-route admission and reports readable errors', async () => {
   const base = await freshDir('feature-state-validation')
   const root = join(base, 'feat-state-validation')
-  const agent = await newAgent('feature-state-validation-agent', base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
-    action: 'create',
-    path: root,
-    title: 'Feature State Validation Workspace',
-  })
-  assert.equal(created.isError, false, created.text)
+  const agent = await createBoundLead(
+    base,
+    'feature-state-validation-agent',
+    root,
+    'Feature State Validation Workspace',
+  )
   await writeFeature(root, 'demo', [
     { number: '01', title: 'Ready task', execution: 'pending' },
   ])
@@ -300,13 +344,7 @@ test('the state read keeps the shared read-route admission and reports readable 
 test('superagent_workspace archive-feature / unarchive-feature write and remove the marker', async () => {
   const base = await freshDir('feature-state-archive')
   const root = join(base, 'archive-ws')
-  const agent = await newAgent('feature-state-archive-agent', base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
-    action: 'create',
-    path: root,
-    title: 'Feature Archive Workspace',
-  })
-  assert.equal(created.isError, false, created.text)
+  const agent = await createBoundLead(base, 'feature-state-archive-agent', root, 'Feature Archive Workspace')
   const canonical = await realpath(root)
 
   await writeFeature(root, 'done-feature', [

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -25,6 +25,7 @@ const WEBSERVER_PATCH = `- insert:
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -32,13 +33,48 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
   await waitForRoute()
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+/** Resolve the Domain Lead the Host bound for a create result. */
+async function boundLead(result, initiatorId) {
+  const planningSessionId = result.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, initiatorId)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return agent
+}
 
 async function newAgent(sessionId, cwd) {
   const handle = await ctx.agents.create({
@@ -101,13 +137,14 @@ async function waitForRoute() {
 test('the optional WebServer route reuses overview and init-status without logging a command', async () => {
   const base = await freshDir('read-route')
   const root = join(base, 'feat-read-route')
-  const agent = await newAgent('route-overview-agent', base)
-  const created = await callTool(ctx, agent, TOOL, {
+  const initiator = await newAgent('route-overview-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
     action: 'create',
     path: root,
     title: 'Read Route Workspace',
   })
   assert.equal(created.isError, false, created.text)
+  const agent = await boundLead(created, 'route-overview-agent')
   const canonical = await realpath(root)
   assert.equal(
     (await agent.session.readEvents()).filter(event => event.type === 'command/run').length,
@@ -132,7 +169,7 @@ test('the optional WebServer route reuses overview and init-status without loggi
   assert.equal(status.status, 200, status.text)
   assert.equal(status.value.found, true)
   assert.equal(status.value.workspace.root, canonical)
-  assert.equal(status.value.init.promptShown, true)
+  assert.equal(status.value.init.promptShown, false, 'create no longer asks the initialization range in the caller')
 
   const events = await agent.session.readEvents()
   assert.equal(
@@ -177,13 +214,14 @@ function needYouTicket(number, title, execution, worker = 'none') {
 test('the read route answers need-you for the current Workspace and the command fallback agrees', async () => {
   const base = await freshDir('read-need-you')
   const root = join(base, 'feat-need-you')
-  const agent = await newAgent('route-need-you-agent', base)
-  const created = await callTool(ctx, agent, TOOL, {
+  const initiator = await newAgent('route-need-you-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
     action: 'create',
     path: root,
     title: 'Need You Workspace',
   })
   assert.equal(created.isError, false, created.text)
+  const agent = await boundLead(created, 'route-need-you-agent')
   const canonical = await realpath(root)
 
   const issues = join(root, '.scratch', 'demo', 'issues')
@@ -216,6 +254,13 @@ test('the read route answers need-you for the current Workspace and the command 
   assert.equal(byId.get('demo/03').waitsFor, 'answer')
   assert.equal(byId.get('demo/04').waitsFor, 'blocked')
   assert.equal(byId.get('demo/04').execution, 'failed')
+  for (const row of route.value.tasks) {
+    assert.equal(row.rowKind, 'ticket', `${row.id}: the Host marks a real ticket row as ticket`)
+    assert.equal(typeof row.hint, 'string', `${row.id}: the Host sends a guidance hint`)
+    assert.notEqual(row.hint.trim(), '', `${row.id}: the hint is readable guidance`)
+  }
+  assert.match(byId.get('demo/02').hint, /resolve|处置/iu, 'the blocked hint explains how to handle the row')
+  assert.match(byId.get('demo/03').hint, /answer|回答/iu, 'the needs-decision hint explains the answer path')
   assert.deepEqual(await snapshotDirectory(root), before, 'the need-you read changes nothing')
 
   const eventsAfterRoute = await agent.session.readEvents()
@@ -372,13 +417,14 @@ function repositoriesTable(rows) {
 test('the repositories action returns the repository table with local Git state and never writes', async () => {
   const base = await freshDir('read-repositories')
   const root = join(base, 'feat-repositories')
-  const agent = await newAgent('route-repositories-agent', base)
-  const created = await callTool(ctx, agent, TOOL, {
+  const initiator = await newAgent('route-repositories-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
     action: 'create',
     path: root,
     title: 'Read Repositories',
   })
   assert.equal(created.isError, false, created.text)
+  const agent = await boundLead(created, 'route-repositories-agent')
   const canonical = await realpath(root)
 
   const sources = join(base, 'repository-sources')
@@ -504,24 +550,32 @@ test('the authority read scopes status and options by Session role without writi
   )
 
   const controller = await newAgent(controllerId, base)
-  const lead = await newAgent('route-authority-lead', base)
+  const leadInitiator = await newAgent('route-authority-lead', base)
   const other = await newAgent('route-authority-other', base)
-  const secondLead = await newAgent('route-authority-second-lead', base)
+  const secondLeadInitiator = await newAgent('route-authority-second-lead', base)
 
   const leadRoot = join(base, 'lead-workspace')
   const secondRoot = join(base, 'second-workspace')
-  const leadCreated = await callTool(ctx, lead, TOOL, {
+  const leadCreated = await callTool(ctx, leadInitiator, TOOL, {
     action: 'create',
     path: leadRoot,
     title: 'Authority Role Lead Workspace',
   })
   assert.equal(leadCreated.isError, false, leadCreated.text)
-  const secondCreated = await callTool(ctx, secondLead, TOOL, {
+  const firstLead = ctx.agents.get(leadCreated.result.value.workspace.planningSessionId)
+  assert.ok(firstLead)
+  await waitIdle(firstLead)
+  const lead = firstLead
+  const secondCreated = await callTool(ctx, secondLeadInitiator, TOOL, {
     action: 'create',
     path: secondRoot,
     title: 'Authority Role Second Workspace',
   })
   assert.equal(secondCreated.isError, false, secondCreated.text)
+  const secondBoundLead = ctx.agents.get(secondCreated.result.value.workspace.planningSessionId)
+  assert.ok(secondBoundLead)
+  await waitIdle(secondBoundLead)
+  const secondLead = secondBoundLead
   const leadCanonical = await realpath(leadRoot)
   const secondCanonical = await realpath(secondRoot)
   await mkdir(join(leadCanonical, '.scratch', 'lead-only'), { recursive: true })
@@ -692,6 +746,66 @@ test('the authority read scopes status and options by Session role without writi
   assert.deepEqual(after, before, 'role-scoped reads write no command lines into any Session')
 })
 
+test('an ambiguous legacy double binding grants no Domain Lead role and guesses no Workspace', async () => {
+  const base = await freshDir('ambiguous-binding')
+  const initiatorA = await newAgent('route-ambiguous-a', base)
+  const initiatorB = await newAgent('route-ambiguous-b', base)
+  const pathA = join(base, 'ambiguous-a')
+  const pathB = join(base, 'ambiguous-b')
+  const createdA = await callTool(ctx, initiatorA, TOOL, { action: 'create', path: pathA, title: 'Ambiguous A' })
+  assert.equal(createdA.isError, false, createdA.text)
+  const canonicalA = await realpath(pathA)
+  const createdB = await callTool(ctx, initiatorB, TOOL, { action: 'create', path: pathB, title: 'Ambiguous B' })
+  assert.equal(createdB.isError, false, createdB.text)
+  const canonicalB = await realpath(pathB)
+  const leadId = createdA.result.value.workspace.planningSessionId
+  const otherLeadId = createdB.result.value.workspace.planningSessionId
+  assert.ok(leadId)
+  assert.ok(otherLeadId)
+  assert.notEqual(leadId, otherLeadId)
+  const lead = ctx.agents.get(leadId)
+  assert.ok(lead)
+  await waitIdle(lead)
+
+  // With the 1:1 invariant intact, the Domain Lead resolves to its own Workspace.
+  const uniqueOverview = await readRoute({ sessionId: leadId, action: 'overview' })
+  assert.equal(uniqueOverview.status, 200, uniqueOverview.text)
+  assert.equal(uniqueOverview.value.role, 'domain-lead')
+  assert.deepEqual(uniqueOverview.value.workspaces.map(row => row.root), [canonicalA])
+
+  // Simulate an old Workspace file that still names one Session twice. The
+  // readers must refuse to pick the first match instead of showing a guess.
+  const stateFile = join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')
+  const before = await readFile(stateFile, 'utf8')
+  try {
+    const state = JSON.parse(before)
+    state.workspaces[canonicalB].planningSessionId = leadId
+    await writeFile(stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+
+    const ambiguousOverview = await readRoute({ sessionId: leadId, action: 'overview' })
+    assert.equal(ambiguousOverview.status, 200, ambiguousOverview.text)
+    assert.equal(ambiguousOverview.value.role, 'other', 'no role is granted without a unique binding')
+    assert.deepEqual(ambiguousOverview.value.workspaces, [], 'no Workspace is guessed from the first match')
+
+    const ambiguousAuthority = await readRoute({ sessionId: leadId, action: 'authority' })
+    assert.equal(ambiguousAuthority.status, 200, ambiguousAuthority.text)
+    assert.deepEqual(ambiguousAuthority.value, { role: 'other' })
+
+    // The Portfolio Controller's own read resolves the same unique binding,
+    // so its Domain Lead path refuses instead of guessing a root.
+    const ambiguousRun = await callPanel(ctx, lead, { action: 'run-requirement', feature: 'ambiguous' })
+    assert.equal(ambiguousRun.ok, false)
+    assert.match(ambiguousRun.text, /not-main-session|Only the Domain Lead/i)
+  } finally {
+    await writeFile(stateFile, before, 'utf8')
+  }
+
+  const restoredOverview = await readRoute({ sessionId: leadId, action: 'overview' })
+  assert.equal(restoredOverview.status, 200, restoredOverview.text)
+  assert.equal(restoredOverview.value.role, 'domain-lead')
+  assert.deepEqual(restoredOverview.value.workspaces.map(row => row.root), [canonicalA])
+})
+
 test('the overview read scopes the five Session-role workbench views without leaking or writing', async () => {
   const base = await freshDir('role-views')
   const stateDir = join(host.home, 'data', 'dsh-superagent-workbench')
@@ -716,26 +830,34 @@ test('the overview read scopes the five Session-role workbench views without lea
   )
 
   const controller = await newAgent(controllerId, base)
-  const lead = await newAgent('route-role-lead', base)
-  const secondLead = await newAgent('route-role-second-lead', base)
+  const leadInitiator = await newAgent('route-role-lead', base)
+  const secondLeadInitiator = await newAgent('route-role-second-lead', base)
   const other = await newAgent('route-role-other', base)
   const orchestrator = await newAgent(orchestratorId, base)
   const worker = await newAgent(workerId, base)
 
   const leadRoot = join(base, 'role-lead-workspace')
   const secondRoot = join(base, 'role-second-workspace')
-  const leadCreated = await callTool(ctx, lead, TOOL, {
+  const leadCreated = await callTool(ctx, leadInitiator, TOOL, {
     action: 'create',
     path: leadRoot,
     title: 'Role Lead Workspace',
   })
   assert.equal(leadCreated.isError, false, leadCreated.text)
-  const secondCreated = await callTool(ctx, secondLead, TOOL, {
+  const firstLead = ctx.agents.get(leadCreated.result.value.workspace.planningSessionId)
+  assert.ok(firstLead)
+  await waitIdle(firstLead)
+  const lead = firstLead
+  const secondCreated = await callTool(ctx, secondLeadInitiator, TOOL, {
     action: 'create',
     path: secondRoot,
     title: 'Role Second Workspace',
   })
   assert.equal(secondCreated.isError, false, secondCreated.text)
+  const secondBoundLead = ctx.agents.get(secondCreated.result.value.workspace.planningSessionId)
+  assert.ok(secondBoundLead)
+  await waitIdle(secondBoundLead)
+  const secondLead = secondBoundLead
   const leadCanonical = await realpath(leadRoot)
   const secondCanonical = await realpath(secondRoot)
 
@@ -890,6 +1012,16 @@ test('the overview read scopes the five Session-role workbench views without lea
     controllerRows.every(row => typeof row.workspace === 'string' && row.workspace !== ''),
     true,
     'every controller need-you row names its own Workspace root',
+  )
+  assert.equal(
+    controllerRows.every(row => row.rowKind === 'ticket' || row.rowKind === 'derived'),
+    true,
+    'the controller aggregate carries a structural rowKind on every row',
+  )
+  assert.equal(
+    controllerRows.every(row => typeof row.hint === 'string' && row.hint.trim() !== ''),
+    true,
+    'the controller aggregate carries a readable hint on every row',
   )
   const leadNeedYou = await readRoute({ sessionId: lead.id, action: 'need-you' })
   assert.equal(leadNeedYou.status, 200, leadNeedYou.text)

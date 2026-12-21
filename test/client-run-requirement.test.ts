@@ -229,6 +229,23 @@ function createHarness(scenario: Scenario) {
     if (payload.action === 'need-you') {
       return commandSuccess(scenario.needYou ?? { workspace: workspace.root, tasks: [] })
     }
+    if (payload.action === 'detect') {
+      const path = String(payload.path)
+      const shape = path.includes('imported') ? 'v2' : 'empty'
+      return commandSuccess({
+        entry: {
+          path,
+          exists: shape === 'v2',
+          shape,
+          suggestedAction: shape === 'v2' ? 'reuse' : 'create',
+          traits: [],
+          reason: shape === 'v2'
+            ? 'This is an existing v2 Workspace; it can be reused.'
+            : 'The path does not exist; a new Workspace can be created there.',
+        },
+        message: shape,
+      })
+    }
     if (payload.action === 'create' || payload.action === 'import') {
       return commandSuccess({
         workspace: {
@@ -425,21 +442,21 @@ test('the Domain Lead workbench drops run requirement, stop and create/import wh
   })
 })
 
-test('the controller workbench owns the create/import Workspace section', async () => {
+test('the controller workbench owns the single-entry Workspace area', async () => {
   const mod = loadClient()
   const zh = translator(mod.messages.zh)
   await withPanel({ role: 'controller', t: zh }, async ({ container, parsedRequests }) => {
     const section = container.querySelector<HTMLElement>('[data-workspace-create-import]')
-    assert.ok(section, 'the controller has the create/import Workspace section')
-    assert.match(section.querySelector('div')?.textContent ?? '', /创建 \/ 导入 Workspace/u)
+    assert.ok(section, 'the controller has the Workspace entry section')
+    assert.match(section.querySelector('div')?.textContent ?? '', /Workspace 入口/u)
     const pathInput = section.querySelector<HTMLInputElement>(`input[aria-label="${zh('workspace.pathLabel')}"]`)
     const titleInput = section.querySelector<HTMLInputElement>(`input[aria-label="${zh('workspace.titleAria')}"]`)
     assert.ok(pathInput, 'the Workspace path input is present')
     assert.ok(titleInput, 'the Workspace title input is present')
     assert.deepEqual(
       Array.from(section.querySelectorAll('button')).map(button => button.textContent?.trim()),
-      ['创建', '导入'],
-      'the create and import buttons are present',
+      [zh('workspace.detect')],
+      'the area is a single entry: one detect action, no separate create / import buttons',
     )
     assert.ok(container.querySelector('[data-run-stop]'), 'the controller keeps stop current run')
     assert.equal(container.querySelector('[data-run-requirement]'), null, 'no removed run-requirement block')
@@ -448,8 +465,10 @@ test('the controller workbench owns the create/import Workspace section', async 
 
     await typeInto(pathInput!, '/w/created')
     await typeInto(titleInput!, 'Created Workbench')
-    const buttons = Array.from(section.querySelectorAll('button'))
-    await click(buttons[0]!)
+    await click(Array.from(section.querySelectorAll('button'))[0]!)
+    const createButton = section.querySelector<HTMLButtonElement>('[data-workspace-submit="create"]')
+    assert.ok(createButton, 'the empty shape offers the create submit after detection')
+    await click(createButton!)
     let createRequest = parsedRequests().find(request => request.payload.action === 'create')
     assert.ok(createRequest, 'clicking Create sends the create command')
     assert.deepEqual(createRequest!.payload, {
@@ -462,18 +481,20 @@ test('the controller workbench owns the create/import Workspace section', async 
     const importPath = container.querySelector<HTMLInputElement>(
       `input[aria-label="${zh('workspace.pathLabel')}"]`,
     )
-    assert.ok(importPath, 'the form stays after the create refresh')
+    assert.ok(importPath, 'the entry stays after the create refresh')
     await typeInto(importPath!, '/w/imported')
     const importTitle = container.querySelector<HTMLInputElement>(
       `input[aria-label="${zh('workspace.titleAria')}"]`,
     )
     await typeInto(importTitle!, 'Imported Workbench')
-    const buttonsAfter = Array.from(
+    await click(Array.from(
       container.querySelector('[data-workspace-create-import]')!.querySelectorAll('button'),
-    )
-    await click(buttonsAfter[1]!)
+    )[0]!)
+    const reuseButton = container.querySelector<HTMLButtonElement>('[data-workspace-submit="reuse"]')
+    assert.ok(reuseButton, 'the v2 shape offers the reuse submit after detection')
+    await click(reuseButton!)
     const importRequest = parsedRequests().find(request => request.payload.action === 'import')
-    assert.ok(importRequest, 'clicking Import sends the import command')
+    assert.ok(importRequest, 'clicking Reuse sends the import command')
     assert.deepEqual(importRequest!.payload, {
       action: 'import',
       path: '/w/imported',
@@ -482,7 +503,7 @@ test('the controller workbench owns the create/import Workspace section', async 
     createRequest = parsedRequests().find(
       request => request.payload.action === 'create' && request.payload.path === '/w/imported',
     )
-    assert.equal(createRequest, undefined, 'Import did not send a create command')
+    assert.equal(createRequest, undefined, 'Reuse did not send a create command')
   })
 })
 

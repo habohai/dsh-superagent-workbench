@@ -24,12 +24,29 @@ interface ClientModule {
   messages: { en: Record<string, string>; zh: Record<string, string> }
 }
 
+type Role = 'controller' | 'domain-lead' | 'orchestrator' | 'worker' | 'other'
+
 interface NeedYouTask {
   id: string
   feature: string
   title: string
   waitsFor: 'answer' | 'review' | 'blocked'
   execution: string
+  workspace?: string
+  /** Host structural row kind; absent on an older Host. */
+  rowKind?: 'derived' | 'ticket'
+  /** Host guidance text; absent on an older Host. */
+  hint?: string
+}
+
+interface WorkspaceFixture {
+  root: string
+  title: string
+  initEligible: boolean
+  origin: string
+  planningSessionId?: string
+  projectId?: string
+  registered: boolean
 }
 
 interface PanelRequest {
@@ -136,18 +153,39 @@ async function click(element: HTMLElement) {
   await settle()
 }
 
-const WORKSPACE = {
-  root: '/w/need',
-  title: 'Need Workbench',
+const WORKSPACE_ONE: WorkspaceFixture = {
+  root: '/w/one',
+  title: 'One',
   initEligible: false,
   origin: 'imported',
-  planningSessionId: 'session-1',
-  projectId: 'project-1',
+  planningSessionId: 'lead-one',
+  projectId: 'project-one',
   registered: true,
 }
 
-function createHarness(tasks: NeedYouTask[]) {
+const WORKSPACE_TWO: WorkspaceFixture = {
+  root: '/w/two',
+  title: 'Two',
+  initEligible: false,
+  origin: 'imported',
+  planningSessionId: 'lead-two',
+  projectId: 'project-two',
+  registered: true,
+}
+
+/** A Workspace with no Domain Lead recorded: its `planningSessionId` is absent. */
+const WORKSPACE_THREE: WorkspaceFixture = {
+  root: '/w/three',
+  title: 'Three',
+  initEligible: false,
+  origin: 'imported',
+  projectId: 'project-three',
+  registered: true,
+}
+
+function createHarness(options: PanelOptions) {
   const requests: PanelRequest[] = []
+  const workspaces = options.workspaces ?? [WORKSPACE_ONE]
   const execute = async (
     agentId: string,
     line: string,
@@ -157,10 +195,17 @@ function createHarness(tasks: NeedYouTask[]) {
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
     if (request.action === 'overview') {
-      return commandSuccess({ workspaces: [{ ...WORKSPACE }], init: { found: false } })
+      return commandSuccess({
+        workspaces,
+        init: { found: false },
+        ...(options.role === undefined ? {} : { role: options.role }),
+      })
     }
     if (request.action === 'need-you') {
-      return commandSuccess({ workspace: WORKSPACE.root, tasks })
+      return commandSuccess({
+        workspace: options.needYouWorkspace ?? workspaces[0]?.root ?? '',
+        tasks: options.tasks,
+      })
     }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
@@ -170,23 +215,27 @@ function createHarness(tasks: NeedYouTask[]) {
   return { execute, requests, parsedRequests }
 }
 
-interface RenderOptions {
+interface PanelOptions {
   tasks: NeedYouTask[]
+  role?: Role
+  workspaces?: WorkspaceFixture[]
   navigation?: boolean
+  needYouWorkspace?: string
   t?: Translator
 }
 
 async function withPanel(
-  options: RenderOptions,
+  options: PanelOptions,
   run: (context: {
     container: HTMLElement
     rerender: (t: Translator) => Promise<void>
     opened: string[]
     requests: PanelRequest[]
+    parsedRequests: () => Array<{ action?: string }>
   }) => Promise<void>,
 ) {
   const mod = loadClient()
-  const harness = createHarness(options.tasks)
+  const harness = createHarness(options)
   const registrations: Registration[] = []
   const opened: string[] = []
   const ctx = {
@@ -238,7 +287,13 @@ async function withPanel(
       }))
     })
     await settle()
-    await run({ container, rerender, opened, requests: harness.requests })
+    await run({
+      container,
+      rerender,
+      opened,
+      requests: harness.requests,
+      parsedRequests: harness.parsedRequests,
+    })
   } finally {
     await act(async () => {
       root.unmount()
@@ -252,16 +307,43 @@ function rows(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>('[data-need-you-row]'))
 }
 
-const FOUR_TASKS: NeedYouTask[] = [
-  { id: 'demo/01', feature: 'demo', title: 'Review the landing page', waitsFor: 'review', execution: 'review' },
-  { id: 'demo/02', feature: 'demo', title: 'Blocked on a person', waitsFor: 'blocked', execution: 'blocked' },
-  { id: 'demo/03', feature: 'demo', title: 'Failed for a person', waitsFor: 'blocked', execution: 'failed' },
-  { id: 'demo/04', feature: 'demo', title: 'Answer a question', waitsFor: 'answer', execution: 'needs-decision' },
-]
+function rowByTicket(container: HTMLElement, id: string): HTMLElement | undefined {
+  return rows(container).find(row => (
+    row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim() === id
+  ))
+}
+
+function groups(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('[data-need-you-group]'))
+}
+
+function groupByKey(container: HTMLElement, key: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`[data-need-you-group="${key}"]`)
+}
+
+function ticket(
+  feature: string,
+  number: string,
+  patch: Partial<NeedYouTask> = {},
+): NeedYouTask {
+  return {
+    id: `${feature}/${number}`,
+    feature,
+    title: `Ticket ${feature}/${number}`,
+    waitsFor: 'blocked',
+    execution: 'blocked',
+    ...patch,
+  }
+}
 
 test('the need-you block renders one quiet empty line and no count badge when nothing waits', async () => {
-  await withPanel({ tasks: [] }, async ({ container, requests }) => {
+  await withPanel({
+    tasks: [],
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+  }, async ({ container, requests }) => {
     assert.equal(container.querySelectorAll('[data-need-you-row]').length, 0)
+    assert.equal(container.querySelectorAll('[data-need-you-group]').length, 0)
     assert.equal(container.querySelector('[data-need-you-count]'), null, 'no count badge for an empty state')
     const empty = container.querySelector<HTMLElement>('[data-need-you-empty]')
     assert.ok(empty, 'the quiet empty line is rendered')
@@ -283,88 +365,376 @@ test('the need-you block renders one quiet empty line and no count badge when no
   })
 })
 
-test('the need-you block renders the four row kinds and what each waits for', async () => {
-  await withPanel({ tasks: FOUR_TASKS }, async ({ container, opened }) => {
-    const rendered = rows(container)
-    assert.equal(rendered.length, 4)
+test('the controller groups need-you rows by Workspace and opens that Workspace Domain Lead', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('customer', '03', { workspace: WORKSPACE_ONE.root }),
+    { ...ticket('customer', 'run'), id: 'run-needs-decision:customer', feature: 'customer', execution: 'needs-decision', waitsFor: 'answer', workspace: WORKSPACE_ONE.root },
+    ticket('customer', '01', { workspace: WORKSPACE_ONE.root }),
+    ticket('billing', '02', { workspace: WORKSPACE_TWO.root }),
+  ]
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE, WORKSPACE_TWO],
+    tasks,
+  }, async ({ container, opened }) => {
+    const renderedGroups = groups(container)
     assert.deepEqual(
-      rendered.map(row => row.getAttribute('data-need-you-kind')),
-      ['review', 'blocked', 'failed', 'needs-decision'],
+      renderedGroups.map(group => group.getAttribute('data-need-you-group')),
+      [WORKSPACE_ONE.root, WORKSPACE_TWO.root],
+      'groups sort by Workspace title and only non-empty groups render',
     )
-    assert.equal(container.querySelector('[data-need-you-count]')?.textContent?.trim(), '4')
-    assert.equal(container.querySelector('[data-need-you-empty]'), null)
-
-    for (const [index, task] of FOUR_TASKS.entries()) {
-      const text = rendered[index]!.textContent ?? ''
-      assert.ok(text.includes(task.id), `${task.id}: ticket id is shown`)
-      assert.ok(text.includes(task.title), `${task.title}: title is shown`)
+    assert.deepEqual(
+      renderedGroups.map(group => group.getAttribute('data-need-you-group-kind')),
+      ['workspace', 'workspace'],
+    )
+    for (const group of renderedGroups) {
+      assert.equal(
+        group.querySelector<HTMLElement>('[data-need-you-workspace]')?.textContent?.trim(),
+        group.getAttribute('data-need-you-group') === WORKSPACE_ONE.root ? 'One' : 'Two',
+        'the group title names its own Workspace',
+      )
     }
-    assert.match(rendered[0]!.textContent ?? '', /Waiting for review/)
-    assert.match(rendered[1]!.textContent ?? '', /Waiting for handling/)
-    assert.match(rendered[2]!.textContent ?? '', /Waiting for handling/)
-    assert.match(rendered[3]!.textContent ?? '', /Waiting for an answer/)
     assert.equal(
-      rendered[1]!.getAttribute('data-need-you-waits-for'),
-      'blocked',
-      'blocked and failed share waitsFor',
+      groupByKey(container, WORKSPACE_ONE.root)!
+        .querySelector<HTMLElement>('[data-need-you-group-count]')?.textContent?.trim(),
+      '3',
+      'the group shows its row count',
     )
-    assert.equal(rendered[2]!.getAttribute('data-need-you-waits-for'), 'blocked')
-    assert.notEqual(
-      rendered[1]!.getAttribute('data-need-you-kind'),
-      rendered[2]!.getAttribute('data-need-you-kind'),
-      'execution distinguishes blocked from failed',
+    assert.equal(
+      groupByKey(container, WORKSPACE_TWO.root)!
+        .querySelector<HTMLElement>('[data-need-you-group-count]')?.textContent?.trim(),
+      '1',
     )
+    assert.equal(container.querySelector<HTMLElement>('[data-need-you-count]')?.textContent?.trim(), '4')
 
-    const buttons = Array.from(rendered[0]!.querySelectorAll('button'))
-    assert.equal(buttons.length, 1)
-    await click(buttons[0]!)
-    assert.deepEqual(opened, ['session-1'], 'the row action opens the bound Domain Lead')
+    const leadOneRows = Array.from(
+      groupByKey(container, WORKSPACE_ONE.root)!.querySelectorAll<HTMLElement>('[data-need-you-row]'),
+    )
+    assert.deepEqual(
+      leadOneRows.map(row => row.getAttribute('data-need-you-row-kind')),
+      ['derived', 'ticket', 'ticket'],
+      'a derived row sorts before the ticket rows',
+    )
+    assert.deepEqual(
+      leadOneRows.map(row => row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim()),
+      ['run-needs-decision:customer', 'customer/01', 'customer/03'],
+      'ticket rows sort by ticket number',
+    )
+    assert.equal(
+      leadOneRows[0]!.getAttribute('data-need-you-derived'),
+      'true',
+      'the derived row is marked as derived from run state',
+    )
+    assert.match(
+      leadOneRows[0]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /From the run record/,
+      'the derived row says it comes from the run record',
+    )
+    for (const row of rows(container)) {
+      assert.equal(row.querySelectorAll('button').length, 0, 'no row renders a write or jump button')
+    }
 
-    const failedButtons = Array.from(rendered[2]!.querySelectorAll('button'))
-    assert.equal(failedButtons.length, 1)
-    await click(failedButtons[0]!)
-    assert.deepEqual(opened, ['session-1', 'session-1'])
+    const openOne = groupByKey(container, WORKSPACE_ONE.root)!
+      .querySelector<HTMLButtonElement>('[data-need-you-open-domain-lead]')
+    assert.ok(openOne, 'the group offers the Domain Lead jump')
+    assert.equal(openOne!.getAttribute('data-need-you-open-domain-lead'), 'lead-one')
+    assert.equal(openOne!.textContent?.trim(), 'Open this Workspace’s Domain Lead')
+    await click(openOne!)
+    const openTwo = groupByKey(container, WORKSPACE_TWO.root)!
+      .querySelector<HTMLButtonElement>('[data-need-you-open-domain-lead]')
+    assert.ok(openTwo)
+    await click(openTwo!)
+    assert.deepEqual(opened, ['lead-one', 'lead-two'], 'each group opens its own Workspace Domain Lead')
   })
 })
 
-test('the need-you block follows the Client locale dictionary in both zh and en', async () => {
+test('a Workspace with no Domain Lead shows no dead button and points at the Workspace entry', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', { workspace: WORKSPACE_ONE.root }),
+    ticket('beta', '01', { workspace: WORKSPACE_THREE.root }),
+  ]
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE, WORKSPACE_THREE],
+    tasks,
+  }, async ({ container, opened, parsedRequests }) => {
+    const leadless = groupByKey(container, WORKSPACE_THREE.root)
+    assert.ok(leadless, 'the Workspace without a Domain Lead still lists its rows')
+    assert.equal(leadless!.querySelector('[data-need-you-open-domain-lead]'), null, 'no dead jump button')
+    assert.equal(
+      leadless!.querySelector('[data-need-you-no-domain-lead]')?.textContent?.trim(),
+      'No Domain Lead yet',
+      'the group title marks the missing Domain Lead',
+    )
+    assert.match(
+      leadless!.querySelector('[data-need-you-no-domain-lead-hint]')?.textContent ?? '',
+      /Workspace entry above/,
+      'the guidance points at the Workspace entry above instead of creating one',
+    )
+    assert.equal(leadless!.querySelectorAll('[data-need-you-row]').length, 1)
+    assert.ok(
+      groupByKey(container, WORKSPACE_ONE.root)!.querySelector('[data-need-you-open-domain-lead]'),
+      'a Workspace that has a Domain Lead keeps its jump',
+    )
+    assert.deepEqual(opened, [], 'nothing is opened and no Domain Lead is auto-created')
+    assert.deepEqual(
+      parsedRequests().map(request => request.action),
+      ['overview', 'need-you'],
+      'the panel only reads; it never creates a Domain Lead',
+    )
+  })
+})
+
+test('the Domain Lead groups need-you rows by feature with a ticket number and text guidance', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('beta', '01', { execution: 'failed', waitsFor: 'blocked' }),
+    ticket('alpha', '02', { execution: 'needs-decision', waitsFor: 'answer' }),
+    ticket('alpha', '01'),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container }) => {
+    const renderedGroups = groups(container)
+    assert.deepEqual(
+      renderedGroups.map(group => group.getAttribute('data-need-you-group')),
+      ['alpha', 'beta'],
+      'feature groups sort by name and empty features are hidden',
+    )
+    assert.deepEqual(
+      renderedGroups.map(group => group.getAttribute('data-need-you-group-kind')),
+      ['feature', 'feature'],
+    )
+    assert.equal(container.querySelector(`[data-need-you-group="gamma"]`), null)
+    assert.equal(
+      renderedGroups[0]!.querySelector<HTMLElement>('[data-need-you-group-title]')?.textContent?.trim(),
+      'alpha',
+    )
+    assert.equal(
+      renderedGroups[0]!.querySelector<HTMLElement>('[data-need-you-group-count]')?.textContent?.trim(),
+      '2',
+    )
+    const alphaRows = Array.from(
+      renderedGroups[0]!.querySelectorAll<HTMLElement>('[data-need-you-row]'),
+    )
+    assert.deepEqual(
+      alphaRows.map(row => row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim()),
+      ['alpha/01', 'alpha/02'],
+      'ticket rows show the ticket number and sort by it',
+    )
+    assert.match(
+      alphaRows[0]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Resolve it, or change the ticket and rerun/,
+      'a blocked ticket explains how to handle it',
+    )
+    assert.match(
+      alphaRows[1]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Answer in this conversation/,
+      'a needs-decision ticket explains the answer path',
+    )
+    assert.match(
+      alphaRows[1]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /returns to pending/,
+    )
+    assert.equal(
+      container.querySelector('[data-need-you] button'),
+      null,
+      'the Domain Lead view renders no Open Domain Lead button',
+    )
+    assert.equal(container.querySelector('[data-need-you-open-domain-lead]'), null)
+  })
+})
+
+test('derived rows say they come from the run record and sort before ticket rows in their group', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '03'),
+    { ...ticket('alpha', 'run'), id: 'run-dispatch-failed:alpha', execution: 'failed', waitsFor: 'blocked' },
+    ticket('alpha', '01'),
+    { ...ticket('alpha', 'orchestrator'), id: 'orchestrator-failure:alpha', execution: 'failed', waitsFor: 'blocked' },
+    ticket('alpha', '02'),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    tasks,
+  }, async ({ container }) => {
+    const rendered = rows(container)
+    assert.deepEqual(
+      rendered.map(row => row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim()),
+      [
+        'orchestrator-failure:alpha',
+        'run-dispatch-failed:alpha',
+        'alpha/01',
+        'alpha/02',
+        'alpha/03',
+      ],
+      'derived rows sort first, then ticket rows by ticket number',
+    )
+    for (const row of rendered.slice(0, 2)) {
+      assert.equal(row.getAttribute('data-need-you-derived'), 'true')
+      assert.match(
+        row.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+        /From the run record; a retry or the next run clears it/,
+      )
+    }
+    for (const row of rendered.slice(2)) {
+      assert.equal(row.getAttribute('data-need-you-derived'), null)
+    }
+  })
+})
+
+test('without Workspace navigation the controller group shows a non-clickable hint instead of a dead button', async () => {
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    navigation: false,
+    tasks: [ticket('alpha', '01', { workspace: WORKSPACE_ONE.root })],
+  }, async ({ container }) => {
+    const group = groupByKey(container, WORKSPACE_ONE.root)
+    assert.ok(group, 'the group still lists its rows')
+    assert.equal(group!.querySelectorAll('button').length, 0, 'no dead action button is rendered')
+    assert.equal(
+      group!.querySelector('[data-need-you-navigation-unavailable]')?.textContent?.trim(),
+      'Domain Lead navigation is unavailable',
+    )
+  })
+})
+
+test('orchestrator, Worker and other roles neither read nor render the need-you section', async () => {
+  for (const role of ['orchestrator', 'worker', 'other'] as const) {
+    await withPanel({
+      role,
+      workspaces: [WORKSPACE_ONE],
+      tasks: [ticket('alpha', '01', { workspace: WORKSPACE_ONE.root })],
+    }, async ({ container, parsedRequests }) => {
+      assert.equal(container.querySelector('[data-need-you]'), null, `${role}: no need-you section`)
+      assert.equal(container.querySelectorAll('[data-need-you-row]').length, 0, `${role}: no need-you row`)
+      assert.equal(
+        parsedRequests().some(request => request.action === 'need-you'),
+        false,
+        `${role}: no need-you read`,
+      )
+    })
+  }
+})
+
+test('the role-graded need-you copy follows the Client locale dictionary in both zh and en', async () => {
   const mod = loadClient()
   const zh = translator(mod.messages.zh)
   const en = translator(mod.messages.en)
-  await withPanel({ tasks: FOUR_TASKS, t: zh }, async ({ container, rerender }) => {
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE, WORKSPACE_THREE],
+    t: zh,
+    tasks: [
+      ticket('alpha', '01', { workspace: WORKSPACE_ONE.root }),
+      ticket('beta', '01', { workspace: WORKSPACE_THREE.root }),
+    ],
+  }, async ({ container, rerender }) => {
     assert.match(container.textContent ?? '', /待你处理/)
-    assert.match(container.textContent ?? '', /等待验收/)
-    assert.match(container.textContent ?? '', /等待处置/)
-    assert.match(container.textContent ?? '', /等待回答/)
-    assert.match(container.textContent ?? '', /打开领域主责/)
-    assert.equal(container.querySelector('[data-need-you-count]')?.textContent?.trim(), '4')
+    assert.match(container.textContent ?? '', /打开该 ws 的领域主责/)
+    assert.match(container.textContent ?? '', /暂无领域主责/)
+    assert.match(container.textContent ?? '', /请在上方 Workspace 入口/)
 
     await rerender(en)
     assert.match(container.textContent ?? '', /Needs you/)
-    assert.match(container.textContent ?? '', /Waiting for review/)
-    assert.match(container.textContent ?? '', /Waiting for handling/)
-    assert.match(container.textContent ?? '', /Waiting for an answer/)
-    assert.match(container.textContent ?? '', /Open Domain Lead/)
+    assert.match(container.textContent ?? '', /Open this Workspace’s Domain Lead/)
+    assert.match(container.textContent ?? '', /No Domain Lead yet/)
+    assert.match(container.textContent ?? '', /Workspace entry above/)
     assert.equal(container.textContent?.includes('待你处理'), false, 'the zh copy is gone after switching')
-    assert.deepEqual(
-      Array.from(container.querySelectorAll('[data-need-you-kind]'))
-        .map(element => element.getAttribute('data-need-you-kind')),
-      ['review', 'blocked', 'failed', 'needs-decision'],
-      'row kinds survive the locale switch',
+  })
+
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    t: zh,
+    tasks: [ticket('alpha', '01', { execution: 'needs-decision', waitsFor: 'answer' })],
+  }, async ({ container, rerender }) => {
+    assert.match(container.textContent ?? '', /在对话里回答即可/)
+    assert.match(container.textContent ?? '', /回到 pending/)
+
+    await rerender(en)
+    assert.match(container.textContent ?? '', /Answer in this conversation/)
+    assert.match(container.textContent ?? '', /returns to pending/)
+  })
+})
+
+test('the Client prefers the Host rowKind and hint and falls back per field when missing', async () => {
+  const tasks: NeedYouTask[] = [
+    // The Host says derived even though the id carries no derived prefix.
+    { ...ticket('alpha', '09'), id: 'custom-run-row', rowKind: 'derived', hint: 'HOST DERIVED HINT' },
+    // The Host hint wins while rowKind falls back to the id prefix.
+    { ...ticket('alpha', '08'), id: 'run-dispatch-failed:alpha', hint: 'HOST PREFIXED HINT' },
+    // The Host says ticket even though the id carries a derived prefix.
+    { ...ticket('alpha', '01'), id: 'run-needs-decision:alpha', rowKind: 'ticket' },
+    // Neither field: the Client's own prefix and copy fallback stay as in 25.
+    ticket('alpha', '02', { execution: 'needs-decision', waitsFor: 'answer' }),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container }) => {
+    const derivedByHost = rowByTicket(container, 'custom-run-row')
+    assert.ok(derivedByHost, 'the row without a derived prefix still renders')
+    assert.equal(derivedByHost!.getAttribute('data-need-you-row-kind'), 'derived')
+    assert.equal(derivedByHost!.getAttribute('data-need-you-derived'), 'true')
+    assert.equal(
+      derivedByHost!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
+      'HOST DERIVED HINT',
+      'the Host hint wins over the local derived copy',
+    )
+    assert.doesNotMatch(
+      derivedByHost!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /From the run record/,
+    )
+
+    const hintOnly = rowByTicket(container, 'run-dispatch-failed:alpha')
+    assert.ok(hintOnly)
+    assert.equal(hintOnly!.getAttribute('data-need-you-row-kind'), 'derived', 'the id prefix still classifies the row')
+    assert.equal(
+      hintOnly!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
+      'HOST PREFIXED HINT',
+    )
+
+    const kindOnly = rowByTicket(container, 'run-needs-decision:alpha')
+    assert.ok(kindOnly)
+    assert.equal(kindOnly!.getAttribute('data-need-you-row-kind'), 'ticket', 'the Host rowKind wins over the prefix')
+    assert.equal(kindOnly!.getAttribute('data-need-you-derived'), null)
+    assert.match(
+      kindOnly!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Resolve it, or change the ticket and rerun/,
+      'a ticket without a Host hint keeps the local blocked copy',
+    )
+
+    const localOnly = rowByTicket(container, 'alpha/02')
+    assert.ok(localOnly)
+    assert.equal(localOnly!.getAttribute('data-need-you-row-kind'), 'ticket')
+    assert.match(
+      localOnly!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Answer in this conversation/,
+      'an old Host row keeps the local needs-decision copy',
     )
   })
 })
 
-test('without Workspace navigation every need-you row shows a non-clickable hint instead of a dead button', async () => {
-  await withPanel({ tasks: FOUR_TASKS, navigation: false }, async ({ container }) => {
-    const rendered = rows(container)
-    assert.equal(rendered.length, 4)
-    for (const row of rendered) {
-      assert.equal(row.querySelectorAll('button').length, 0, 'no dead action button is rendered')
-      assert.equal(
-        row.querySelector('[data-need-you-navigation-unavailable]')?.textContent?.trim(),
-        'Domain Lead navigation is unavailable',
-      )
-    }
+test('the controller renders a Host ticket hint that its own local copy would hide', async () => {
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    tasks: [
+      ticket('alpha', '01', { workspace: WORKSPACE_ONE.root, hint: 'HOST CONTROLLER HINT' }),
+    ],
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'alpha/01')
+    assert.ok(row)
+    assert.equal(
+      row!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
+      'HOST CONTROLLER HINT',
+      'a Host hint is rendered even in the controller view',
+    )
   })
 })

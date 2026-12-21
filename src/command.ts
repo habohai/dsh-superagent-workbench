@@ -12,6 +12,7 @@ import { isInitRange } from './init-contract.js'
 import type { InitOperations } from './init-operations.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import type { DomainLeadChoice } from './workspace-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { RepositoryRemovalError } from './repository-removal.js'
@@ -27,12 +28,13 @@ import { readWorkspacePanelOverview } from './panel-overview.js'
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
 
 type WorkspaceAction =
   | 'list'
   | 'overview'
   | 'inspect'
+  | 'detect'
   | 'create'
   | 'import'
   | 'enter'
@@ -53,6 +55,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'list',
   'overview',
   'inspect',
+  'detect',
   'create',
   'import',
   'enter',
@@ -76,13 +79,19 @@ interface WorkspaceCommandRequest {
   action: WorkspaceAction
   path?: string
   title?: string
+  /** Answers a reuse / new Domain Lead choice point for create or import. */
+  binding?: DomainLeadChoice
   takeover?: boolean
   range?: 1 | 2 | 3 | 4
   requirementSource?: string
   /** Bulk rows for the add-repositories action. */
   repositories?: RepositoryAddRequest[]
-  /** New Workspace path for the read-only migrate preview (echoed only). */
+  /** New Workspace path for the migrate preview and the confirmed apply. */
   target?: string
+  /** Set true only after the human confirmed the preview: apply, do not preview. */
+  confirmed?: boolean
+  /** The preview's content-bound token the confirmed apply must echo. */
+  approvalToken?: string
   repo?: string
   /** Requirement directory name for run-requirement. */
   feature?: string
@@ -152,7 +161,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   }
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
-    'action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo', 'feature',
+    'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
+    'feature', 'confirmed', 'approvalToken',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -169,6 +179,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const title = record.title
   if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
     throw requestError('title must be a string of at most 200 characters.')
+  }
+  const binding = record.binding
+  if (binding !== undefined && binding !== 'reuse' && binding !== 'new') {
+    throw requestError('binding must be "reuse" or "new".')
   }
   const takeover = record.takeover
   if (takeover !== undefined && typeof takeover !== 'boolean') {
@@ -189,6 +203,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (target !== undefined && (typeof target !== 'string' || target.trim() === '' || target.length > 4096)) {
     throw requestError('target must be a non-empty string of at most 4096 characters.')
   }
+  const confirmed = record.confirmed
+  if (confirmed !== undefined && typeof confirmed !== 'boolean') {
+    throw requestError('confirmed must be a boolean.')
+  }
+  const approvalToken = record.approvalToken
+  if (approvalToken !== undefined
+    && (typeof approvalToken !== 'string' || approvalToken.trim() === '' || approvalToken.length > 4096)) {
+    throw requestError('approvalToken must be a non-empty string of at most 4096 characters.')
+  }
   const repo = record.repo
   if (repo !== undefined && (typeof repo !== 'string' || repo.trim() === '' || repo.length > 200)) {
     throw requestError('repo must be a non-empty string of at most 200 characters.')
@@ -199,10 +222,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
-    if (path !== undefined || title !== undefined || takeover !== undefined
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
       || range !== undefined || requirementSource !== undefined || repositories !== undefined || repo !== undefined
       || feature !== undefined) {
-      throw requestError(`The ${typedAction} action accepts no path, title, takeover, range, requirementSource, repositories, repo, or feature.`)
+      throw requestError(`The ${typedAction} action accepts no path, title, binding, takeover, range, requirementSource, repositories, repo, or feature.`)
     }
   } else if (typedAction === 'add-repositories') {
     if (repositories === undefined) throw requestError('repositories is required for add-repositories.')
@@ -214,7 +237,24 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('path is required for migrate: it names the old Workbench directory to read.')
     }
     if (takeover !== undefined || range !== undefined || requirementSource !== undefined || repositories !== undefined) {
-      throw requestError('migrate accepts only path, target, and title.')
+      throw requestError('migrate accepts only path, target, title, confirmed, and approvalToken.')
+    }
+    if (confirmed === true && target === undefined) {
+      throw requestError(
+        'target is required to apply a migration: it names the new Workspace path the human confirmed.',
+      )
+    }
+    if (confirmed === true && approvalToken === undefined) {
+      throw requestError(
+        'approvalToken is required to apply a migration: run migrate without confirmed first and pass the '
+          + 'token its preview returned.',
+      )
+    }
+    if (confirmed !== true && approvalToken !== undefined) {
+      throw requestError(
+        'approvalToken is only accepted with confirmed: true; without confirmation migrate only previews and '
+          + 'writes nothing.',
+      )
     }
   } else if (INIT_ACTIONS.has(typedAction)) {
     if (typedAction === 'init-select') {
@@ -251,6 +291,12 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (takeover !== undefined && typedAction !== 'enter') {
     throw requestError(`takeover is only supported for enter, not ${typedAction}.`)
   }
+  if (binding !== undefined && typedAction !== 'create' && typedAction !== 'import') {
+    throw requestError(
+      `binding is only supported for create or import, not ${typedAction}; a migrate apply resolves the `
+        + 'Domain Lead itself.',
+    )
+  }
   if (range !== undefined && typedAction !== 'init-select') {
     throw requestError(`range is only supported for init-select, not ${typedAction}.`)
   }
@@ -263,15 +309,24 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (target !== undefined && typedAction !== 'migrate') {
     throw requestError(`target is only supported for migrate, not ${typedAction}.`)
   }
+  if (confirmed !== undefined && typedAction !== 'migrate') {
+    throw requestError(`confirmed is only supported for migrate, not ${typedAction}.`)
+  }
+  if (approvalToken !== undefined && typedAction !== 'migrate') {
+    throw requestError(`approvalToken is only supported for migrate, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
     ...(title === undefined ? {} : { title }),
+    ...(binding === undefined ? {} : { binding }),
     ...(takeover === undefined ? {} : { takeover }),
     ...(range === undefined ? {} : { range }),
     ...(requirementSource === undefined ? {} : { requirementSource }),
     ...(repositories === undefined ? {} : { repositories }),
     ...(target === undefined ? {} : { target }),
+    ...(confirmed === undefined ? {} : { confirmed }),
+    ...(approvalToken === undefined ? {} : { approvalToken }),
     ...(repo === undefined ? {} : { repo }),
     ...(feature === undefined ? {} : { feature }),
   }
@@ -305,12 +360,15 @@ async function executeRequest(
     }
     case 'inspect':
       return await operations.inspect({ path: request.path ?? '', agent, signal })
+    case 'detect':
+      return await operations.detectEntry({ path: request.path ?? '', agent, signal })
     case 'create':
       return await operations.create({
         path: request.path ?? '',
         agent,
         signal,
         ...(request.title === undefined ? {} : { title: request.title }),
+        ...(request.binding === undefined ? {} : { binding: request.binding }),
       })
     case 'import':
       return await operations.importWorkspace({
@@ -318,6 +376,7 @@ async function executeRequest(
         agent,
         signal,
         ...(request.title === undefined ? {} : { title: request.title }),
+        ...(request.binding === undefined ? {} : { binding: request.binding }),
       })
     case 'enter':
       return await operations.enter({
@@ -360,6 +419,17 @@ async function executeRequest(
         signal,
       })
     case 'migrate':
+      if (request.confirmed === true) {
+        return await operations.migrateApply({
+          agent,
+          path: request.path ?? '',
+          target: request.target ?? '',
+          ...(request.title === undefined ? {} : { title: request.title }),
+          ...(request.approvalToken === undefined ? {} : { approvalToken: request.approvalToken }),
+          confirmed: true,
+          signal,
+        })
+      }
       return await operations.migratePreview({
         agent,
         path: request.path ?? '',
@@ -407,7 +477,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {

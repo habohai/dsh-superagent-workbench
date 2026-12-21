@@ -24,6 +24,8 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { isFeatureArchived } from './feature-archive.js'
+import { schedulabilityFromTasks } from './feature-schedulability-read.js'
+import type { FeatureSchedulability } from './feature-schedulability.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
@@ -73,6 +75,15 @@ export interface FeatureState {
   stage: FeatureStage
   flags: FeatureFlag[]
   counts: FeatureStateCounts
+  /**
+   * The one readable schedulability verdict of this feature: whether a run may
+   * start under the existing admission rules, and when not, the single reason
+   * (missing spec / no tickets / non-compliant tickets / no ticket can start)
+   * plus the next step. Derived by the same check the controller uses, never
+   * recomputed by the Client. Optional so an older Host response and a test
+   * fixture stay valid; this Host always fills it.
+   */
+  schedulability?: FeatureSchedulability
 }
 
 /** The review facts read from the current overall-review record. */
@@ -160,12 +171,23 @@ export function deriveFeatureState(input: FeatureStateInput): FeatureState {
   if (input.archived === true) flags.push('archived')
 
   const stage = deriveStage(input, counts)
+  const runStatus = input.run?.status
+  const schedulability = schedulabilityFromTasks({
+    feature: input.feature,
+    hasSpec: input.hasSpec,
+    archived: input.archived === true,
+    ...(runStatus === 'running' || runStatus === 'waiting-integration' || runStatus === 'waiting-review'
+      ? { runActive: true }
+      : {}),
+    tasks,
+  })
   return {
     feature: input.feature,
     hasSpec: input.hasSpec,
     stage,
     flags,
     counts,
+    schedulability,
   }
 }
 

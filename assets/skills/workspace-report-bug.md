@@ -74,13 +74,22 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    bug.
 
    The returned ticket has no `**Execution:**` field, so it reads as `draft`:
-   it is not ready and is not dispatchable. After adding the `**Docs domain:**`
-   line to the returned ticket, call `superagent_task` with
+   it is not ready and is not dispatchable, and it stays `draft` until the
+   human explicitly says it is OK to run it. After adding the
+   `**Docs domain:**` line to the returned ticket, report the ticket and ask
+   the human whether it is OK to finalise and run. Only after the human
+   explicitly says「可以」「可以跑」「定稿」or an equivalent explicit approval
+   in this conversation, call `superagent_task` with
    `{"action": "set_execution", "feature": "<feature>",
-   "task": "<feature>/<NN>", "state": "pending"}` to finalise it. Never write
-   `**Execution:**` by hand. Do not present `/workspace-dispatch` as the next
-   step while the new bug ticket is still `draft`; if the call fails, report
-   that it remains `draft` and is not dispatchable.
+   "task": "<feature>/<NN>", "state": "pending"}` to finalise it. The
+   confirmation that authorised creating the ticket is not approval to
+   finalise it, and silence, a skip, or no answer is not approval either.
+   Never write `**Execution:**` by hand, and never finalise a ticket the human
+   has not approved: leave it `draft`, say which ticket remains `draft`, and
+   wait. Do not present `/workspace-dispatch` as the next step while the new
+   bug ticket is still `draft`; if the call fails, report that it remains
+   `draft` and is not dispatchable.
+
 7. Import an external issue only when the human explicitly asks to pull one in.
    Accept a Gitee (first), GitHub, or GitLab issue URL, or
    `<owner>/<repo>#<number>` for the repository worktree named with `repo`.
@@ -114,11 +123,13 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
       the discovery source. A `yes` writes one local bug ticket with
       `**Kind:** bug` and `**External:** <platform>:<owner>/<repo>#<number>
       <url>` in the head, plus the verdict and references. That ticket is also
-      created as `draft`: after `import_issue_apply` returns it, call
-      `superagent_task` with `{"action": "set_execution", "feature":
-      "<feature>", "task": "<feature>/<NN>", "state": "pending"}` to finalise
-      it, and do not present `/workspace-dispatch` as the next step until it is
-      `pending`. A `no` writes one
+      created as `draft`: after `import_issue_apply` returns it, report it and
+      ask the human whether it is OK to finalise and run. Only after an
+      explicit yes, call `superagent_task` with `{"action": "set_execution",
+      "feature": "<feature>", "task": "<feature>/<NN>", "state":
+      "pending"}` to finalise it, and do not present `/workspace-dispatch` as
+      the next step until it is `pending`. While the human has not said yes,
+      leave it `draft`. A `no` writes one
       local `.scratch/<feature>/wontfix/` decision record with the reasoning and
       references and creates no ticket. If the issue content changed since the
       preview, the Host refuses the stale token; preview and ask again.
@@ -151,12 +162,14 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    missing, report exactly which credential and permission are missing and do
    not claim success.
 9. Report the written ticket path, any external issue link or wontfix record,
-   and, only after every newly created ticket is finalised to `pending` with
-   `superagent_task` `set_execution`, the next step: ask the Portfolio
-   Controller to delegate the fix Task through the existing loop (a Domain Lead
-   cannot authorize a run). Do not present `/workspace-dispatch` as the next
-   step while any newly created ticket is still `draft`. The
-   original done Task stays done. The human confirms the fix and
+   and that every newly created ticket is still `draft` and not dispatchable;
+   ask the human whether it is OK to finalise it (step 6 and step 7e). Only
+   after the human explicitly says yes, finalise it to `pending` with
+   `superagent_task` `set_execution`; then the next step: ask the Portfolio
+   Controller to delegate the fix Task through the existing loop (a Domain
+   Lead cannot authorize a run). Do not present `/workspace-dispatch` as the
+   next step while any newly created ticket is still `draft`. The original
+   done Task stays done. The human confirms the fix and
    closes the bug after the regression evidence is recorded; this skill does
    not dispatch a Worker, start a run, integrate, or close anything, and it
    never closes or changes the state of an external issue or a work item.

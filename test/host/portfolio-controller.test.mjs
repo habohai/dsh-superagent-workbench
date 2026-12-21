@@ -8,7 +8,9 @@ import {
   callPanel,
   callTool,
   createWorkbenchWorkspace,
+  runGit,
 } from './helpers/workspace-fixture.mjs'
+import { enableTestOrchestratorRole } from './helpers/test-orchestrator-grant.mjs'
 import {
   emitStructured,
   emitText,
@@ -24,6 +26,7 @@ const CONTEXT_TOOL = 'superagent_context'
 const RUN_TOOL = 'superagent_run'
 const REVIEW_TOOL = 'superagent_review'
 const PORTFOLIO_TOOL = 'superagent_portfolio'
+const WORKER_TOOL = 'superagent_worker'
 
 let host
 let ctx
@@ -398,6 +401,89 @@ test('the controller reads across Workspaces without a cwd binding and delegates
   }
 })
 
+test('a review-only feature is handed to the controller and delegated into a run that integrates it', async () => {
+  const controller = await ensureController()
+  const { workspace, agent: domainLead } = await createBoundWorkspace('ctrl-review-only')
+  await writeSpec(workspace, 'demo')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const requirement = join(workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // Produce a real reviewed ticket with valid Worker Report / commit evidence,
+  // so this feature genuinely has no pending Task — the entry used to refuse it.
+  await enableTestOrchestratorRole(domainLead)
+  const created = await callTool(ctx, domainLead, TASK_TOOL, {
+    action: 'create_worktree',
+    feature: 'demo',
+    task: 'demo/01',
+    repos: ['repo-a'],
+  })
+  assert.equal(created.isError, false, created.text)
+  const dispatched = await callTool(ctx, domainLead, WORKER_TOOL, { feature: 'demo', ...runPlan('demo', '01') })
+  assert.equal(dispatched.isError, false, dispatched.text)
+  assert.equal(dispatched.result.value.outcome, 'done')
+  assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Execution:\*\* review$/m)
+
+  // The Domain Lead panel entry (run-requirement) now hands it over instead of
+  // refusing it as "no ready Task".
+  const handed = await callPanel(ctx, domainLead, { action: 'run-requirement', feature: 'demo' })
+  assert.equal(handed.ok, true, handed.text)
+  assert.equal(handed.value.status, 'handed-to-controller')
+  assert.equal(handed.value.feature, 'demo')
+  assert.equal(handed.value.workspace, workspace)
+
+  // The controller's read-only status row names the integration trigger while
+  // keeping the ready list pending-only.
+  const statusBefore = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'status',
+    workspace,
+    feature: 'demo',
+  })
+  assert.equal(statusBefore.isError, false, statusBefore.text)
+  assert.deepEqual(statusBefore.result.value.runs[0].ready, [])
+  assert.deepEqual(statusBefore.result.value.runs[0].runTriggers, ['awaiting-integration'])
+  assert.deepEqual(statusBefore.result.value.runs[0].planRequired, [])
+
+  // The controller authorizes and delegates the review-only pair with an empty
+  // plan: there is no pending Task Packet input to supply.
+  await invokeWorkspaceBatch(controller)
+  const authorized = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'batch_authorize',
+    items: [{ workspace, feature: 'demo' }],
+  })
+  assert.equal(authorized.isError, false, authorized.text)
+  const batchId = authorized.result.value.batch.id
+  orchestratorStep = 0
+  handledWakes = 0
+  const delegated = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'delegate',
+    batchId,
+    workspace,
+    feature: 'demo',
+    plan: [],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  assert.equal(delegated.result.value.workspace, workspace)
+  assert.equal(delegated.result.value.feature, 'demo')
+  assert.ok(delegated.result.value.grantId)
+
+  // The delegated run integrates the reviewed ticket and reaches completion.
+  await waitUntil(async () => {
+    const current = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+      action: 'status',
+      workspace,
+      feature: 'demo',
+    })
+    return current.result.value.runs[0]?.status === 'completed'
+  }, 'the review-only delegated run to complete', 30000)
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.match(ticket, /integration:demo\/01/u)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim() !== headBefore, true,
+    'the reviewed Task was really merged into the requirement worktree')
+  assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'), 'task demo/01 repo-a\n')
+})
+
 test('the controller schedules only: ticket, acceptance, Context, and permission tools are refused', async () => {
   const controller = await ensureController()
   const { workspace } = await createBoundWorkspace('ctrl-denied')
@@ -490,7 +576,8 @@ test('a needs-decision-only feature is refused as having no ready Task until the
     workspace,
     'demo',
     '01-needs-answer.md',
-    '# 01: Needs a human answer\n\n**What to build:** Finish the widget.\n\n**Blocked by:** None\n\n'
+    '# 01: Needs a human answer\n\n**What to build:** Finish the widget.\n\n**Docs domain:** tasks\n\n'
+      + '**Blocked by:** None\n\n'
       + '**Status:** ready-for-agent\n\n**Execution:** needs-decision\n**Worker:** none\n'
       + '**Reports:** 1:needs-decision\n\n## Executions\n\n'
       + '<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
@@ -504,7 +591,10 @@ test('a needs-decision-only feature is refused as having no ready Task until the
     items: [{ workspace, feature: 'demo' }],
   })
   assert.equal(refused.isError, true)
-  assert.match(refused.text, /has no ready Task to schedule/)
+  // The refusal names the one shared reason and the next step, not a bare
+  // "no ready Task".
+  assert.match(refused.text, /no ticket can start now/)
+  assert.match(refused.text, /finalise a draft|advance/)
 
   // The Workspace Domain Lead records the human answer and reopens the Task.
   const answered = await callTool(ctx, workspaceMain, TASK_TOOL, {

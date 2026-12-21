@@ -88,6 +88,8 @@ export function ticketBody(number, title, blockedBy = 'None (can start immediate
 
 **Blocked by:** ${blockedBy}
 
+**Docs domain:** runs
+
 **Status:** ready-for-agent
 
 **Execution:** pending

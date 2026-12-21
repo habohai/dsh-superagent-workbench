@@ -61,10 +61,18 @@ async function freshDir(label) {
 async function createWorkspace(label, title = `${label} workbench`) {
   const base = await freshDir(label)
   const workspace = join(base, 'workspace')
-  const agent = await newAgent(`${label}-main`, base)
-  const created = await callPanel(ctx, agent, { action: 'create', path: workspace, title })
+  const initiator = await newAgent(`${label}-main`, base)
+  const created = await callPanel(ctx, initiator, { action: 'create', path: workspace, title })
   assert.equal(created.ok, true, created.text)
-  return { workspace: await realpath(workspace), agent, base }
+  // The initiator is not bound: create bound a fresh Domain Lead, which is
+  // the Session that runs initialization from now on.
+  const planningSessionId = created.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, `${label}-main`)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return { workspace: await realpath(workspace), agent, initiator, planningSessionId, base }
 }
 
 function localDate(now = new Date()) {
@@ -87,6 +95,7 @@ async function waitIdle(agent, timeoutMs = 5000) {
   while (agent.status !== 'idle' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
+  await agent.whenIdle()
 }
 
 function promptTexts(agent) {
@@ -248,17 +257,19 @@ test('the Agent workspace create path for range 3 continues through the same rec
       title: 'Agent Created Recon',
     })
     assert.equal(created.isError, false, created.text)
-    assert.match(created.text, /Selected initialization range: 3/)
-    assert.match(created.text, /superagent_init/)
-    assert.match(created.text, /recon/i)
-    assert.deepEqual(questions, ['workspace-init-range'])
+    const leadId = created.result.value.workspace.planningSessionId
+    assert.ok(leadId)
+    assert.notEqual(leadId, 'recon-agent-create-main')
+    const lead = ctx.agents.get(leadId)
+    assert.ok(lead, 'the created Domain Lead is live')
+    await waitIdle(lead)
 
-    const prepared = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    const prepared = await callTool(ctx, lead, INIT_TOOL, { action: 'prepare' })
     assert.equal(prepared.isError, false, prepared.text)
     assert.match(prepared.text, /Selected initialization range: 3/)
-    assert.equal(questions.length, 1, 'the stored selection is not asked again')
+    assert.deepEqual(questions, ['workspace-init-range'])
 
-    const recon = await callTool(ctx, agent, INIT_TOOL, { action: 'recon' })
+    const recon = await callTool(ctx, lead, INIT_TOOL, { action: 'recon' })
     assert.equal(recon.isError, false, recon.text)
     assert.equal(questions.length, 1)
     const root = await realpath(workspace)
@@ -354,6 +365,7 @@ test('range 3 reconnaissance on an existing imported Workspace preserves its doc
   const existingPath = join(base, 'existing-workspace')
   await createWorkbenchWorkspace(existingPath, {
     title: 'Existing Recon',
+    v2: true,
     repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/existing' }],
   })
   const root = await realpath(existingPath)
@@ -364,13 +376,17 @@ test('range 3 reconnaissance on an existing imported Workspace preserves its doc
   await writeFile(join(root, 'docs', 'design.md'), '# Design\n\nExisting design.\n', 'utf8')
   await writeFile(join(root, 'docs', 'notes', 'existing.md'), '# Existing note\n', 'utf8')
   const before = await snapshotDirectory(root)
-  const agent = await newAgent('recon-existing-main', base)
+  const initiator = await newAgent('recon-existing-main', base)
   const off = askRange([], '3. Reconnaissance / current-state notes only')
   try {
-    const imported = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'import', path: existingPath })
+    const imported = await callTool(ctx, initiator, WORKSPACE_TOOL, { action: 'import', path: existingPath })
     assert.equal(imported.isError, false, imported.text)
-    const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: existingPath })
-    assert.equal(entered.isError, false, entered.text)
+    // Reuse binds a fresh Domain Lead automatically; the initiator is not it.
+    const planningSessionId = imported.result.value.workspace.planningSessionId
+    assert.ok(planningSessionId)
+    assert.notEqual(planningSessionId, 'recon-existing-main')
+    const agent = ctx.agents.get(planningSessionId)
+    assert.ok(agent, 'the created Domain Lead is live')
     await waitIdle(agent)
 
     const statusBefore = await callPanel(ctx, agent, { action: 'init-status' })

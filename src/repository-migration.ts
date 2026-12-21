@@ -30,10 +30,25 @@
  *
  * Source resolution follows the specification too: `repos{}.source` /
  * `refs[].source` first, then the real repository a `gitdir:` gitfile points
- * at, then the old table's `真实仓库` column. The branch is the one the old
- * directory's repository stood on at read time (its `HEAD`), falling back to
- * the recorded `refs[].branch` / table branch / `integrationBranch` when the
- * repository is on a detached HEAD.
+ * at, then the old table's `真实仓库` column.
+ *
+ * The branch is resolved exactly once per row, in this order, and that one
+ * result is what the preview renders, what `git clone --branch` receives, and
+ * what the new `WORKSPACE.md` records:
+ *
+ * 1. the branch the old directory's repository stood on at read time (its
+ *    `HEAD`; a migration reuses the branch of the old worktree);
+ * 2. an explicit `repos{}.branch` / `refs[].branch` in `.dsh-workspace.json`;
+ * 3. the old v2-marked table's `分支` column;
+ * 4. the legacy `参考仓库（只读）` table's branch cell;
+ * 5. `repos{}.integrationBranch`, only when no other source names a branch.
+ *
+ * A row resolved from `integrationBranch` is marked as such
+ * (`branchSource: 'integration-branch'`) and the preview says it will check
+ * out the integration branch, so it is never mixed unlabelled into the same
+ * branch column as the worktree's current branch. A row with no resolved
+ * branch stays empty and is refused by the apply instead of silently cloning
+ * the source's default branch.
  */
 
 import { createHash } from 'node:crypto'
@@ -41,7 +56,7 @@ import { readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isSafeRepositorySlot } from './repository-add.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
-import { parseRepositoryTable } from './repository-table.js'
+import { parseRepositoryTable, REPOSITORY_TABLE_MARKER } from './repository-table.js'
 import { isRepositoryKind } from './repository-state-contract.js'
 import type { RepositoryKind } from './repository-state-contract.js'
 import { DOCS_DIR, WORKSPACE_INDEX } from './workspace-layout.js'
@@ -128,6 +143,14 @@ export interface MigrationRecognition {
   candidates: MigrationCandidate[]
 }
 
+/** Where a preview row's checkout branch was resolved from. */
+export type MigrationBranchSource =
+  | 'worktree'
+  | 'metadata-branch'
+  | 'v2-table'
+  | 'legacy-table'
+  | 'integration-branch'
+
 /** One repository row of the migration preview (and of a later apply). */
 export interface MigrationRepositoryRow {
   /** Flat slot the new Workspace would use. */
@@ -135,8 +158,14 @@ export interface MigrationRepositoryRow {
   type: RepositoryKind
   /** Clone source (URL or local path); empty when the old directory has no clue. */
   source: string
-  /** Branch the repository stood on in the old directory; empty when unknown. */
+  /**
+   * The one branch this row is checked out on: the branch the preview shows,
+   * `git clone --branch` receives, and `WORKSPACE.md` records. Empty when no
+   * source named a branch.
+   */
   branch: string
+  /** Where {@link branch} came from; absent when no branch could be resolved. */
+  branchSource?: MigrationBranchSource
   /** Path of the repository inside the old directory. */
   directory: string
   /** The contract tag is unknown in a preview, so it is always `-`. */
@@ -683,6 +712,193 @@ function setHint(map: Map<string, string>, slot: string, value: string | undefin
   if (!map.has(slot)) map.set(slot, value)
 }
 
+/** Shape of a Workspace entry path, decided only from disk facts. */
+export type WorkspaceEntryShape = 'empty' | 'v2' | 'v1' | 'other'
+
+/** Action an entry path suggests to the panel and the Agent tool. */
+export type WorkspaceEntrySuggestedAction = 'create' | 'reuse' | 'migrate' | 'reject'
+
+/** Stable identifier of one old-workbench (v1) trait. */
+export type WorkspaceEntryV1Trait =
+  | 'legacy-repository-table'
+  | 'workspace-metadata-json'
+  | 'legacy-reference-table'
+  | 'refs-directory'
+
+/** Human-readable title of every old-workbench (v1) trait. */
+export const WORKSPACE_ENTRY_V1_TRAIT_TITLES: Readonly<Record<WorkspaceEntryV1Trait, string>> = {
+  'legacy-repository-table': 'an unmarked four-column WORKSPACE.md repository table',
+  'workspace-metadata-json': `a ${WORKSPACE_METADATA_FILE} metadata file`,
+  'legacy-reference-table': 'a legacy 参考仓库（只读） table in WORKSPACE.md',
+  'refs-directory': `a ${LEGACY_REFS_DIR}/ directory`,
+}
+
+/** Detection result of one Workspace entry path. */
+export interface WorkspaceEntryDetection {
+  /** Resolved path; canonical when something exists there. */
+  path: string
+  /** Whether anything exists at the path. */
+  exists: boolean
+  /** Shape the path has today. */
+  shape: WorkspaceEntryShape
+  /** Action the shape suggests: create, reuse, migrate, or reject. */
+  suggestedAction: WorkspaceEntrySuggestedAction
+  /** Every old-workbench (v1) trait that matched; empty for the other shapes. */
+  traits: WorkspaceEntryV1Trait[]
+  /** One readable sentence explaining the shape and the suggested action. */
+  reason: string
+}
+
+function entryDetection(
+  path: string,
+  exists: boolean,
+  shape: WorkspaceEntryShape,
+  suggestedAction: WorkspaceEntrySuggestedAction,
+  reason: string,
+  traits: WorkspaceEntryV1Trait[] = [],
+): WorkspaceEntryDetection {
+  return { path, exists, shape, suggestedAction, traits: [...traits], reason }
+}
+
+/**
+ * Decide the shape of a Workspace entry path from disk facts only, in the
+ * specification's order: missing/empty → `empty`, a v2-marked repository table
+ * → `v2`, any old-workbench (v1) trait → `v1`, everything else → `other`.
+ *
+ * Detection is strictly read-only: it stats entries and reads `WORKSPACE.md`
+ * and `.dsh-workspace.json`, so it never creates a directory, writes a file,
+ * or repairs an old directory in place. The panel and the Agent tool both call
+ * this one implementation, so their predicates cannot drift.
+ * @param root - Workspace path given by a human; it may not exist yet.
+ * @returns shape, suggested action, matched v1 traits, and a readable reason.
+ */
+export async function detectWorkspaceEntryShape(root: string): Promise<WorkspaceEntryDetection> {
+  const requested = resolve(root)
+  let info
+  try {
+    info = await stat(requested)
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return entryDetection(
+        requested,
+        false,
+        'empty',
+        'create',
+        'The path does not exist; a new Workspace can be created there.',
+      )
+    }
+    throw error
+  }
+  if (!info.isDirectory()) {
+    return entryDetection(
+      requested,
+      true,
+      'other',
+      'reject',
+      'The path is not a directory, so it cannot be a Workspace root.',
+    )
+  }
+  const canonical = await realpath(requested)
+  const entries = await readdir(canonical)
+  if (entries.length === 0) {
+    return entryDetection(
+      canonical,
+      true,
+      'empty',
+      'create',
+      'The directory is empty; a new Workspace can be created there.',
+    )
+  }
+
+  const indexContent = await readTextFile(join(canonical, WORKSPACE_INDEX))
+  let table: ReturnType<typeof parseRepositoryTable> | undefined
+  if (indexContent !== undefined) {
+    try {
+      table = parseRepositoryTable(indexContent)
+    } catch {
+      // An unreadable type cell must not make detection throw: fall through to
+      // the v1 traits and then to `other`, where the caller gets a readable
+      // rejection instead of a parser error.
+      table = undefined
+    }
+  }
+  const v2Marked = indexContent !== undefined && indexContent.includes(REPOSITORY_TABLE_MARKER)
+  if (v2Marked || table?.version === 2) {
+    return entryDetection(
+      canonical,
+      true,
+      'v2',
+      'reuse',
+      'WORKSPACE.md carries the v2 repository-table marker; the existing Workspace can be reused without '
+        + 'rebuilding it.',
+    )
+  }
+
+  const traits: WorkspaceEntryV1Trait[] = []
+  if (table?.present === true && table.version === 1 && !table.hasTypeColumn && !table.hasContractColumn) {
+    traits.push('legacy-repository-table')
+  }
+  if (await entryKind(join(canonical, WORKSPACE_METADATA_FILE)) !== 'missing') {
+    traits.push('workspace-metadata-json')
+  }
+  if (indexContent !== undefined && legacyReferenceRows(indexContent).present) {
+    traits.push('legacy-reference-table')
+  }
+  if (await entryKind(join(canonical, LEGACY_REFS_DIR)) === 'directory') {
+    traits.push('refs-directory')
+  }
+  if (traits.length > 0) {
+    const names = traits.map(trait => WORKSPACE_ENTRY_V1_TRAIT_TITLES[trait]).join('; ')
+    return entryDetection(
+      canonical,
+      true,
+      'v1',
+      'migrate',
+      `This is an old workbench (v1) directory: it has ${names}. Migrate it into a new Workspace; an in-place `
+        + 'takeover would read contract repositories as dev and lose reference repositories.',
+      traits,
+    )
+  }
+
+  return entryDetection(
+    canonical,
+    true,
+    'other',
+    'reject',
+    'The directory is not a Superagent Workspace: its WORKSPACE.md has no v2 repository-table marker and it '
+      + 'shows no old-workbench (v1) trait (for example a directory with only .git and no WORKSPACE.md).',
+  )
+}
+
+/**
+ * Render one entry detection as the human-readable message of the tool and the
+ * panel command.
+ * @param entry - detection returned by {@link detectWorkspaceEntryShape}.
+ * @returns a one-line summary naming the shape and the suggested action.
+ */
+export function renderWorkspaceEntryDetection(entry: WorkspaceEntryDetection): string {
+  const presence = entry.exists ? 'exists' : 'does not exist'
+  return `Workspace entry ${entry.path} ${presence}: shape ${entry.shape}; suggested action `
+    + `${entry.suggestedAction}. ${entry.reason}`
+}
+
+/**
+ * Resolve a row's one checkout branch from the ordered candidates. The first
+ * non-empty candidate wins, and its source is carried along so the preview can
+ * label an integration-branch checkout explicitly.
+ * @param candidates - branch values with their provenance, highest priority first.
+ * @returns the resolved branch and where it came from (empty/absent when none).
+ */
+function resolveMigrationBranch(
+  candidates: ReadonlyArray<readonly [string | undefined, MigrationBranchSource]>,
+): { branch: string; branchSource?: MigrationBranchSource } {
+  for (const [branch, source] of candidates) {
+    if (branch === undefined || branch === '') continue
+    return { branch, branchSource: source }
+  }
+  return { branch: '' }
+}
+
 /**
  * Recognize the repositories of an old Workbench directory without writing
  * anything. Every priority level is reported, and each final row records the
@@ -720,6 +936,7 @@ export async function inspectWorkbenchMigration(
   const merged = new Map<string, MergedCandidate>()
   const metadataSources = new Map<string, string>()
   const metadataBranches = new Map<string, string>()
+  const metadataIntegrationBranches = new Map<string, string>()
   const metadataRefs = new Map<string, string>()
   const v2Sources = new Map<string, string>()
   const v2Branches = new Map<string, string>()
@@ -778,7 +995,11 @@ export async function inspectWorkbenchMigration(
     for (const repo of metadata.repos) {
       const slot = flattenMigrationSlot(repo.slot)
       setHint(metadataSources, slot, repo.source)
-      setHint(metadataBranches, slot, repo.branch ?? repo.integrationBranch)
+      // An explicit branch and the old metadata's integrationBranch are two
+      // different facts: keep them in separate hints so the preview can mark
+      // an integration-branch checkout instead of silently mixing it in.
+      setHint(metadataBranches, slot, repo.branch)
+      setHint(metadataIntegrationBranches, slot, repo.integrationBranch)
     }
   }
   record(2, 'dsh-workspace-json', metadata !== undefined, metadata === undefined ? [] : metadataCandidates(metadata))
@@ -831,6 +1052,33 @@ export async function inspectWorkbenchMigration(
     }
     const directory = candidate.directory ?? found?.directory ?? candidate.slot
     const ref = candidate.ref ?? metadataRefs.get(candidate.slot)
+    const resolved = resolveMigrationBranch([
+      [found?.branch, 'worktree'],
+      [metadataBranches.get(candidate.slot), 'metadata-branch'],
+      [v2Branches.get(candidate.slot), 'v2-table'],
+      [legacyBranches.get(candidate.slot), 'legacy-table'],
+      [metadataIntegrationBranches.get(candidate.slot), 'integration-branch'],
+    ])
+    const recordedIntegration = metadataIntegrationBranches.get(candidate.slot)
+    if (resolved.branch === '') {
+      warnings.push(
+        `Row ${JSON.stringify(candidate.slot)} has no resolvable branch: the old worktree has no current branch and `
+          + `neither the old table nor ${WORKSPACE_METADATA_FILE} names one. A migration apply refuses to fall back to `
+          + "the source's default branch, so check out a branch in the old directory or record one before applying.",
+      )
+    } else if (resolved.branchSource === 'integration-branch') {
+      warnings.push(
+        `Row ${JSON.stringify(candidate.slot)} will check out the integration branch `
+          + `${JSON.stringify(resolved.branch)} recorded as integrationBranch in ${WORKSPACE_METADATA_FILE}; the preview `
+          + 'marks it as an integration branch instead of the old worktree\'s current branch.',
+      )
+    } else if (recordedIntegration !== undefined && recordedIntegration !== resolved.branch) {
+      warnings.push(
+        `Row ${JSON.stringify(candidate.slot)} stays on the old worktree's branch ${JSON.stringify(resolved.branch)}; `
+          + `the recorded integrationBranch ${JSON.stringify(recordedIntegration)} was not used because a migration `
+          + 'reuses the branch the old worktree was on.',
+      )
+    }
     rows.push({
       slot: candidate.slot,
       type: candidate.type,
@@ -839,11 +1087,8 @@ export async function inspectWorkbenchMigration(
         ?? v2Sources.get(candidate.slot)
         ?? legacySources.get(candidate.slot)
         ?? '',
-      branch: found?.branch
-        ?? metadataBranches.get(candidate.slot)
-        ?? v2Branches.get(candidate.slot)
-        ?? legacyBranches.get(candidate.slot)
-        ?? '',
+      branch: resolved.branch,
+      ...(resolved.branchSource === undefined ? {} : { branchSource: resolved.branchSource }),
       directory,
       contractTag: '-',
       priority: candidate.priority,
@@ -933,8 +1178,12 @@ export function migrationApprovalToken(
 /**
  * Turn recognized migration rows into the bulk add-repositories rows the
  * confirmed apply submits: type, source, branch, and the flat new slot.
+ * The branch is the row's resolved `branch`, never a second read of the old
+ * metadata: this request list is exactly what the preview showed.
  * @param rows - recognized rows, in recognition order.
- * @returns one bulk add request per row (a branch is omitted when unknown).
+ * @returns one bulk add request per row (a branch is omitted only when the old
+ *   directory named none, which a migration apply refuses rather than silently
+ *   cloning the source's default branch).
  */
 export function migrationRepositoryRequests(
   rows: readonly MigrationRepositoryRow[],
@@ -967,7 +1216,11 @@ export function renderMigrationPreview(preview: WorkspaceMigrationPreview): stri
     lines.push(`${preview.rows.length} repository row(s) recognized:`)
     for (const row of preview.rows) {
       const source = row.source === '' ? 'unknown source' : row.source
-      const branch = row.branch === '' ? 'unknown branch' : row.branch
+      const branch = row.branch === ''
+        ? 'unknown branch'
+        : row.branchSource === 'integration-branch'
+          ? `${row.branch} (integration branch: will check out integration branch ${row.branch})`
+          : row.branch
       const ref = row.ref === undefined ? '' : ` [ref ${row.ref}]`
       lines.push(
         `- ${row.slot} (${row.type}) ← ${source} @ ${branch}${ref} `

@@ -6,9 +6,13 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js'
@@ -23,6 +27,7 @@ import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStateOperations } from './feature-state.js'
 import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
+import { workspacesBoundToSession } from './domain-lead-binding.js'
 import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
 import type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 import type { GitRunner } from './git-runner.js'
@@ -31,13 +36,15 @@ import type { AddWorkspaceRepositoriesResult } from './repository-add.js'
 import type { AddedRepository, RepositoryAddRequest } from './repository-add-contract.js'
 import {
   canonicalMigrationTargetPath,
+  detectWorkspaceEntryShape,
   inspectWorkbenchMigration,
   isWithinMigrationRoot,
   migrationApprovalToken,
   migrationRepositoryRequests,
   renderMigrationPreview,
+  renderWorkspaceEntryDetection,
 } from './repository-migration.js'
-import type { WorkspaceMigrationPreview } from './repository-migration.js'
+import type { WorkspaceEntryDetection, WorkspaceMigrationPreview } from './repository-migration.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -86,9 +93,45 @@ export interface WorkspaceInspectResult {
   layout: WorkspaceLayoutReport
 }
 
+/** Result of classifying one Workspace entry path. */
+export interface WorkspaceDetectEntryResult {
+  /** Shape, suggested action, matched v1 traits, and a readable reason. */
+  entry: WorkspaceEntryDetection
+  /** Human-readable summary of the detection. */
+  message: string
+}
+
+/** First line of the handover prompt queued to a newly bound Domain Lead. */
+export const DOMAIN_LEAD_HANDOVER_MARKER = 'SUPERAGENT_DOMAIN_LEAD_HANDOVER'
+
+/**
+ * The two answers a caller may pass back when a Workspace already has a live
+ * Domain Lead: keep that Session, or create a new one and unbind the old.
+ */
+export type DomainLeadChoice = 'reuse' | 'new'
+
+/** How the Host resolved the Domain Lead after a lifecycle action. */
+export type DomainLeadBindingStatus = 'created' | 'reused' | 'choice-required' | 'rebound'
+
+/** Result of resolving one Workspace's Domain Lead after create / reuse / migrate. */
+export interface DomainLeadBinding {
+  /** `choice-required` means nothing changed and the caller must pass a `binding`. */
+  status: DomainLeadBindingStatus
+  /** The Domain Lead bound after this resolution (the live one for `choice-required`). */
+  planningSessionId?: string
+  /** The live Domain Lead a `new` choice unbound; its history stays readable. */
+  previousPlanningSessionId?: string
+  /** The answers accepted when `status` is `choice-required`. */
+  choices?: DomainLeadChoice[]
+  /** Whether the new Domain Lead Session received the queued handover prompt. */
+  handoverPrompted?: boolean
+}
+
 /** Result of creating, importing, entering, or releasing one Workspace. */
 export interface WorkspaceResult {
   workspace: WorkspaceSummary
+  /** Present for create / import: how the Host resolved this Workspace's Domain Lead. */
+  binding?: DomainLeadBinding
 }
 
 /** Input for archiving or restoring one feature of the bound Workspace. */
@@ -119,6 +162,8 @@ export interface WorkspaceCreateInput {
   path: string
   title?: string
   agent: Agent
+  /** Answers a `choice-required` binding; a new Workspace normally has none. */
+  binding?: DomainLeadChoice
   signal?: AbortSignal
 }
 
@@ -179,6 +224,8 @@ export interface MigrateApplyInput {
   confirmed?: boolean
   /** Approval token the preview returned; it binds the confirmation to those rows. */
   approvalToken?: string
+  /** Answers a `choice-required` binding; a new Workspace normally has none. */
+  binding?: DomainLeadChoice
   signal?: AbortSignal
 }
 
@@ -194,13 +241,35 @@ export interface MigrateApplyResult {
   rows: AddWorkspaceRepositoriesResult['rows']
   /** Human-readable summary naming the created Workspace and every landed row. */
   message: string
+  /** How the Host resolved the new Workspace's Domain Lead. */
+  binding: DomainLeadBinding
 }
 
 /** Operations exposed to both callers. */
 export interface WorkspaceOperations {
   list(): Promise<WorkspaceListResult>
   inspect(input: WorkspacePathInput): Promise<WorkspaceInspectResult>
-  importWorkspace(input: WorkspacePathInput & { title?: string }): Promise<WorkspaceResult>
+  /**
+   * Classify one entry path as empty / v2 / v1 / other with a suggested action
+   * (create / reuse / migrate / reject). Read-only: a missing path is reported
+   * as `empty` and never created. The panel command and the Agent tool both
+   * call this one implementation, so no second predicate set exists.
+   */
+  detectEntry(input: WorkspacePathInput): Promise<WorkspaceDetectEntryResult>
+  /**
+   * Import (reuse) an existing v2 Workspace. A v1 old workbench directory is
+   * refused with a readable migration reason before anything is written, so
+   * in-place takeover cannot silently degrade its contract/reference rows.
+   * The Host then resolves the Domain Lead: no live one is created and bound;
+   * a live one is returned as a reuse / new choice point.
+   */
+  importWorkspace(
+    input: WorkspacePathInput & { title?: string; binding?: DomainLeadChoice },
+  ): Promise<WorkspaceResult>
+  /**
+   * Create a new Workspace and bind a new Domain Lead Session. The acting
+   * Session is never bound and its working directory is not changed.
+   */
   create(input: WorkspaceCreateInput): Promise<WorkspaceResult>
   enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
   release(input: WorkspacePathInput): Promise<WorkspaceResult>
@@ -229,9 +298,11 @@ export interface WorkspaceOperations {
    * Apply a migration preview the human confirmed: create the new Workspace
    * with the create semantics (missing or empty directory, unique title,
    * outside the old directory), then land every recognized row through
-   * add-repositories (same validation and all-or-nothing rollback). Any
-   * failure removes the new Workspace again and leaves nothing registered or
-   * bound; the old directory is only read and stays byte-identical.
+   * add-repositories (same validation and all-or-nothing rollback), and bind a
+   * new Domain Lead Session. The acting Session is never bound and its working
+   * directory is not changed. Any failure removes the new Workspace again and
+   * leaves nothing registered or bound; the old directory is only read and
+   * stays byte-identical.
    */
   migrateApply(input: MigrateApplyInput): Promise<MigrateApplyResult>
   /**
@@ -347,6 +418,176 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         'worker-not-eligible',
         'Worker (subagent-origin) Sessions can never be bound as a Workspace Domain Lead.',
       )
+    }
+  }
+
+  /**
+   * Describe the repository table and contract tags a newly bound Domain Lead
+   * needs to see. A read failure degrades to one readable line instead of
+   * failing the binding.
+   */
+  async function handoverRepositoryLines(root: string): Promise<string[]> {
+    try {
+      const layout = await inspectWorkspaceLayout(root)
+      if (layout.repos.length === 0) {
+        return ['- (none) No repository worktree is listed in the repository table yet.']
+      }
+      return layout.repos.map((repo) => {
+        const listed = repo.listed ? '' : ' (worktree present but not listed in the table)'
+        return `- ${repo.slot}: type ${repo.type ?? 'dev'}, branch ${repo.branch ?? 'unknown'}, `
+          + `contract tag ${repo.contract ?? '-'}${listed}`
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the repository table for the Domain Lead handover failed: %o', error)
+      return [`- (unavailable) The repository table could not be read: ${failureMessage(error)}`]
+    }
+  }
+
+  /**
+   * Build the readable handover prompt for a freshly bound Domain Lead.
+   * @param input - Workspace facts and how it entered the lifecycle.
+   * @returns the queued prompt text.
+   */
+  function domainLeadHandoverPrompt(input: {
+    root: string
+    title: string
+    origin: 'create' | 'reuse' | 'migrate'
+    initEligible: boolean
+    repositories: readonly string[]
+  }): string {
+    const arrived = input.origin === 'create'
+      ? 'creating a new Workspace'
+      : input.origin === 'migrate'
+        ? 'migrating an old Workbench directory into this Workspace'
+        : 'reusing this existing Workspace'
+    const lines = [
+      DOMAIN_LEAD_HANDOVER_MARKER,
+      `You are the Domain Lead of the Superagent Workspace "${input.title}" at ${input.root}.`,
+      `The Host bound this Session after ${arrived}. The Session that asked for the lifecycle action is not bound `
+        + 'and keeps its own working directory.',
+      'Repository and contract status:',
+      ...input.repositories,
+      input.initEligible
+        ? 'This Workspace is initialization eligible and no initialization range is recorded yet. Call the '
+          + 'superagent_init tool with action "prepare" from this Session to choose the fixed initialization range, '
+          + 'then execute only that range.'
+        : 'This Workspace is an existing or migrated Workspace and is not initialization eligible; continue from its '
+          + 'documents and context ledger.',
+      'You serve only this Workspace. Ask the human before changing anything outside it.',
+    ]
+    return lines.join('\n')
+  }
+
+  /**
+   * Queue the handover prompt to the new Domain Lead. Delivery is best effort:
+   * the durable binding already exists, so a failed prompt is logged instead of
+   * failing the lifecycle action.
+   */
+  async function queueDomainLeadHandover(agent: Agent, text: string): Promise<boolean> {
+    try {
+      const request: SessionPromptRequest = {
+        requestId: brandString<SessionPromptRequest['requestId']>(randomUUID()),
+        sessionId: brandString<SessionPromptRequest['sessionId']>(String(agent.session.header.id)),
+        mode: 'queue',
+        content: [{ type: 'text', text }],
+      }
+      await ctx.sessionController.prompt(request, new AbortController().signal)
+      return true
+    } catch (error) {
+      ctx.logger.warn('superagent: queuing the Domain Lead handover prompt failed: %o', error)
+      return false
+    }
+  }
+
+  /**
+   * Resolve who is the Domain Lead of one Workspace after a lifecycle action.
+   *
+   * - No record, empty `planningSessionId`, or an id `ctx.agents.get` cannot
+   *   find: create a Domain Lead Session, bind it, and queue a handover prompt.
+   * - A live Domain Lead and no choice: change nothing and return the choice
+   *   point so the caller can ask the human to reuse or create a new one.
+   * - A live Domain Lead and `new`: create and bind a new Session; the old id
+   *   is no longer in the record, and its history stays readable.
+   * - A live Domain Lead and `reuse`: keep it.
+   *
+   * The acting Session is never written to `planningSessionId`.
+   * @param input - Workspace root, lifecycle origin, and the caller's choice.
+   * @returns how the binding was resolved.
+   */
+  async function resolveDomainLead(input: {
+    root: string
+    origin: 'create' | 'reuse' | 'migrate'
+    choice?: DomainLeadChoice
+    signal?: AbortSignal
+  }): Promise<DomainLeadBinding> {
+    if (input.choice !== undefined && input.choice !== 'reuse' && input.choice !== 'new') {
+      throw new WorkspaceOperationError('invalid-request', 'binding must be one of "reuse" or "new".')
+    }
+    const state = await store.read()
+    const record = state.workspaces[input.root]
+    if (record === undefined) {
+      throw new WorkspaceOperationError('workspace-not-found', `Workspace is not known to this plugin: ${input.root}`)
+    }
+    const recorded = record.planningSessionId
+    const live = recorded === undefined ? undefined : ctx.agents.get(SessionId(recorded))
+    if (recorded !== undefined && live !== undefined) {
+      if (input.choice === undefined) {
+        return {
+          status: 'choice-required',
+          planningSessionId: recorded,
+          choices: ['reuse', 'new'],
+        }
+      }
+      if (input.choice === 'reuse') {
+        return { status: 'reused', planningSessionId: recorded }
+      }
+    }
+    input.signal?.throwIfAborted()
+    const project = ctx.workspaceRegistry.list().find(candidate => candidate.path === input.root)
+    if (project === undefined) {
+      throw new WorkspaceOperationError(
+        'workspace-not-found',
+        `Workspace is not registered as a DSH project: ${input.root}`,
+      )
+    }
+    const created = await ctx.sessionController.create({ workspaceId: project.id })
+    const planningSessionId = String(created.sessionId)
+    const boundRecord = await store.run(async (draft) => {
+      const current = draft.workspaces[input.root]
+      if (current === undefined) {
+        throw new WorkspaceOperationError('workspace-not-found', `Workspace is not known to this plugin: ${input.root}`)
+      }
+      const now = new Date().toISOString()
+      // 1:1: the new Domain Lead is a fresh Session, yet unbind any other
+      // Workspace that somehow names it so no write can leave one Session as
+      // two Workspaces' Domain Lead.
+      for (const other of workspacesBoundToSession(Object.values(draft.workspaces), planningSessionId)) {
+        if (other.root === current.root) continue
+        delete other.planningSessionId
+        other.updatedAt = now
+      }
+      current.planningSessionId = planningSessionId
+      current.updatedAt = now
+      return { ...current }
+    })
+    const createdAgent = ctx.agents.get(created.sessionId)
+    if (createdAgent !== undefined) await notifyBoundListeners(createdAgent)
+    const repositories = await handoverRepositoryLines(input.root)
+    const handoverPrompted = createdAgent === undefined
+      ? false
+      : await queueDomainLeadHandover(createdAgent, domainLeadHandoverPrompt({
+          root: boundRecord.root,
+          title: boundRecord.title,
+          origin: input.origin,
+          initEligible: boundRecord.initEligible,
+          repositories,
+        }))
+    const previous = recorded !== undefined && live !== undefined ? recorded : undefined
+    return {
+      status: previous === undefined ? 'created' : 'rebound',
+      planningSessionId,
+      ...(previous === undefined ? {} : { previousPlanningSessionId: previous }),
+      handoverPrompted,
     }
   }
 
@@ -485,19 +726,18 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
   }
 
   /**
-   * Undo a partially applied migration: forget the plugin record, restore the
-   * Session's previous working directory, and remove the new Workspace (or
-   * empty an existing directory again). The old Workbench directory is never
-   * touched; failures are collected so the caller can report them.
-   * @param options - new Workspace root/target, its prior state, and the Session.
+   * Undo a partially applied migration: forget the plugin record and remove the
+   * new Workspace (or empty an existing directory again). The old Workbench
+   * directory is never touched and the acting Session's working directory was
+   * never changed, so there is nothing to restore there. Failures are collected
+   * so the caller can report them.
+   * @param options - new Workspace root, target, and whether the target existed.
    * @returns one readable note per cleanup step that failed.
    */
   async function rollbackMigratedWorkspace(options: {
     root: string
     target: string
     existed: boolean
-    previousCwd: string | undefined
-    agent: Agent
   }): Promise<string[]> {
     const failures: string[] = []
     try {
@@ -506,13 +746,6 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       })
     } catch (error) {
       failures.push(`the plugin Workspace record (${failureMessage(error)})`)
-    }
-    if (options.previousCwd !== undefined && options.previousCwd !== '' && options.previousCwd !== options.root) {
-      try {
-        await ctx.workingDirectory.set(options.agent, options.previousCwd)
-      } catch (error) {
-        failures.push(`the Session working directory (${failureMessage(error)})`)
-      }
     }
     try {
       if (options.existed) {
@@ -543,8 +776,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       return { layout }
     },
 
+    async detectEntry(input) {
+      const target = requestPath(input)
+      const entry = await detectWorkspaceEntryShape(target)
+      return { entry, message: renderWorkspaceEntryDetection(entry) }
+    },
+
     async importWorkspace(input) {
       const root = await existingDirectory(input)
+      const entry = await detectWorkspaceEntryShape(root)
+      if (entry.shape === 'v1') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `import refused: ${entry.reason} Nothing was written; the old directory is unchanged.`,
+          { shape: entry.shape, traits: entry.traits, suggestedAction: entry.suggestedAction },
+        )
+      }
       const layout = await inspectWorkspaceLayout(root)
       if (!layout.valid) {
         throw new WorkspaceOperationError(
@@ -553,24 +800,35 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           { missing: layout.missing },
         )
       }
-      return await store.run(async (state) => {
+      await store.run(async (state) => {
         const existing = state.workspaces[root]
-        const title = existing?.title ?? titleOf(input.title, layout, root)
-        if (existing === undefined) assertUniqueWorkspaceTitle(state, title)
-        await ctx.workspaceRegistry.create(root, title)
+        const currentTitle = existing?.title ?? titleOf(input.title, layout, root)
+        if (existing === undefined) assertUniqueWorkspaceTitle(state, currentTitle)
+        await ctx.workspaceRegistry.create(root, currentTitle)
         const now = new Date().toISOString()
         if (existing === undefined) {
           state.workspaces[root] = {
             root,
-            title,
+            title: currentTitle,
             initEligible: false,
             origin: 'imported',
             createdAt: now,
             updatedAt: now,
           }
         }
-        return { workspace: summarize(ctx, state.workspaces[root]) }
+        return currentTitle
       })
+      // Reuse resolves the Domain Lead like create / migrate: the importing
+      // Session is never bound. A live Domain Lead turns into the reuse / new
+      // choice point instead of being replaced silently.
+      const binding = await resolveDomainLead({
+        root,
+        origin: 'reuse',
+        ...(input.binding === undefined ? {} : { choice: input.binding }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const state = await store.read()
+      return { workspace: summarize(ctx, state.workspaces[root]), binding }
     },
 
     async create(input) {
@@ -600,7 +858,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           throw error
         }
       }
-      const result = await store.run(async (state) => {
+      const created = await store.run(async (state) => {
         let root = existingRoot
         if (root === undefined) {
           assertUniqueWorkspaceTitle(state, titleOf(input.title, undefined, target))
@@ -614,21 +872,28 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         assertUniqueWorkspaceTitle(state, title, root)
         await scaffoldWorkspace(root, title)
         await ctx.workspaceRegistry.create(root, title)
-        await ctx.workingDirectory.set(agent, root, input.signal)
         const now = new Date().toISOString()
+        // The acting Session is only the entry caller. It is not bound here:
+        // the Host resolves the Workspace's own Domain Lead after the action,
+        // and the caller keeps its working directory.
         state.workspaces[root] = {
           root,
           title,
           initEligible: true,
           origin: 'created',
-          planningSessionId: String(agent.session.header.id),
           createdAt: now,
           updatedAt: now,
         }
-        return { workspace: summarize(ctx, state.workspaces[root]) }
+        return { root, title }
       })
-      await notifyBoundListeners(agent)
-      return result
+      const binding = await resolveDomainLead({
+        root: created.root,
+        origin: 'create',
+        ...(input.binding === undefined ? {} : { choice: input.binding }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const state = await store.read()
+      return { workspace: summarize(ctx, state.workspaces[created.root]), binding }
     },
 
     async enter(input) {
@@ -653,6 +918,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
             `user-action-required: Workspace ${root} is bound to Domain Lead ${currentMain}. `
               + 'Ask the user to use the Superagent Workbench panel\'s Take over control.',
             { planningSessionId: currentMain },
+          )
+        }
+        // 1:1: a Domain Lead Session serves exactly one Workspace. Bind the
+        // new Workspace only after the old binding is released; never turn a
+        // plain enter / takeover into a silent second binding.
+        const otherBindings = workspacesBoundToSession(Object.values(state.workspaces), sessionId)
+          .filter(record => record.root !== root)
+        if (otherBindings.length > 0) {
+          const bound = otherBindings.map(record => record.root).join(', ')
+          throw new WorkspaceOperationError(
+            'user-action-required',
+            `user-action-required: Session ${sessionId} is already the Domain Lead of ${bound}. `
+              + 'A Domain Lead Session serves exactly one Workspace. Release that Workspace first '
+              + `(superagent_workspace action "release" with path ${JSON.stringify(bound)}), then enter ${root}. `
+              + 'Nothing was changed.',
+            { planningSessionId: sessionId, boundWorkspace: bound },
           )
         }
         const title = existing?.title ?? titleOf(undefined, layout, root)
@@ -809,6 +1090,20 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
             + 'path outside it so the old directory stays untouched. Nothing was written.',
         )
       }
+      // Every row must already carry the one branch the preview showed. A
+      // missing branch is not silently replaced by the source's default
+      // branch: that is exactly the preview/checkout divergence this apply
+      // must never produce.
+      const branchless = preview.rows.filter(row => row.branch === '').map(row => row.slot)
+      if (branchless.length > 0) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `The migration preview resolves no branch for ${branchless.map(slot => JSON.stringify(slot)).join(', ')}; `
+            + "a migration never falls back to a source's default branch. Check out a branch in the old worktree (or "
+            + 'record one in its table / .dsh-workspace.json) and preview the migration again. Nothing was written.',
+          { slots: branchless, name: 'migration-branch-unresolved' },
+        )
+      }
       let existed = false
       try {
         const info = await stat(target)
@@ -832,7 +1127,6 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       }
       const before = await store.read()
       assertUniqueWorkspaceTitle(before, preview.workspace.title)
-      const previousCwd = ctx.workingDirectory.get(agent.session)
       let root = target
       try {
         await scaffoldWorkspace(target, preview.workspace.title)
@@ -843,9 +1137,12 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
               workspaceRoot: root,
               repositories: migrationRepositoryRequests(preview.rows),
               git,
+              // The apply carries the preview's resolved branches only; never
+              // let a row fall through to the source's default branch.
+              requireBranch: true,
               ...(input.signal === undefined ? {} : { signal: input.signal }),
             })
-        const record = await store.run(async (state) => {
+        await store.run(async (state) => {
           if (state.workspaces[root] !== undefined) {
             throw new WorkspaceOperationError(
               'workspace-exists',
@@ -859,31 +1156,31 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
             title: preview.workspace.title,
             initEligible: false,
             origin: 'created',
-            planningSessionId: String(agent.session.header.id),
             createdAt: now,
             updatedAt: now,
           }
-          return state.workspaces[root]
         })
-        await ctx.workingDirectory.set(agent, root, input.signal)
         await ctx.workspaceRegistry.create(root, preview.workspace.title)
-        await notifyBoundListeners(agent)
+        // The migration is landed; the Host now binds this Workspace's own
+        // Domain Lead. The acting Session is never bound and keeps its cwd.
+        const binding = await resolveDomainLead({
+          root,
+          origin: 'migrate',
+          ...(input.binding === undefined ? {} : { choice: input.binding }),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+        const state = await store.read()
         const repositories = added?.repositories ?? []
         return {
           preview: { ...preview, wrote: true },
-          workspace: summarize(ctx, record),
+          workspace: summarize(ctx, state.workspaces[root]),
           repositories,
           rows: added?.rows ?? [],
           message: migrationApplyMessage(preview, root, repositories),
+          binding,
         }
       } catch (error) {
-        const cleanup = await rollbackMigratedWorkspace({
-          root,
-          target,
-          existed,
-          previousCwd,
-          agent,
-        })
+        const cleanup = await rollbackMigratedWorkspace({ root, target, existed })
         const code = error instanceof WorkspaceOperationError
           ? error.code
           : error instanceof RepositoryAddError ? error.code : 'repository-add-failed'

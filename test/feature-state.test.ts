@@ -964,9 +964,12 @@ test('all files under the data directory exist before and after the aggregate ca
   })
 })
 
-test('a feature state has the stable { feature, hasSpec, stage, flags, counts } shape', () => {
+test('a feature state has the stable { feature, hasSpec, stage, flags, counts, schedulability } shape', () => {
   const state: FeatureState = deriveFeatureState(input())
-  assert.deepEqual(Object.keys(state).sort(), ['counts', 'feature', 'flags', 'hasSpec', 'stage'])
+  assert.deepEqual(
+    Object.keys(state).sort(),
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+  )
   assert.equal(typeof state.feature, 'string')
   assert.equal(typeof state.hasSpec, 'boolean')
 })

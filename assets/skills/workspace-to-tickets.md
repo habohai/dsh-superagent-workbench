@@ -99,19 +99,33 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    `baseline..taskBranch` 内的 commit SHA；只写在 Artifacts 或 Verification
    叙述里不算」 so every Worker sees the requirement without a per-ticket
    patch-up.
-7. Finalise every ticket you just wrote before reporting any next step. A new
-   ticket has no `**Execution:**` field and therefore reads as `draft`: it is
-   not ready and is not dispatchable. Immediately after the confirmed writes,
-   call `superagent_task` once per new ticket with
+7. Keep every ticket you just wrote as a `draft`; do not finalise it now. A
+   new ticket has no `**Execution:**` field and therefore reads as `draft`: it
+   is not ready and is not dispatchable. That is intended: a ticket you created
+   yourself stays `draft` until the human explicitly says it is OK to run it.
+   Report the written paths, then ask the human in plain prose (or one
+   `ask_user_question` card when available) whether these tickets are OK to
+   finalise and run. Only after the human explicitly says「可以」「可以跑」
+   「定稿」or an equivalent explicit approval in this conversation, call
+   `superagent_task` once per new ticket with
    `{"action": "set_execution", "feature": "<feature>",
-   "task": "<feature>/<NN>", "state": "pending"}`. This moves the ticket from
-   `draft` to `pending`; only then can it become ready. Never write
-   `**Execution:**` by hand, never change the execution state of an existing
-   ticket, and do not present `/workspace-dispatch` as the next step while any
-   newly created ticket is still `draft`. If a `set_execution` call fails,
-   report that ticket as still `draft` and not dispatchable.
-8. Report the written ticket paths and, only after every newly created ticket
-   is finalised to `pending`, the next step: the human opens the
+   "task": "<feature>/<NN>", "state": "pending"}`. That moves the ticket from
+   `draft` to `pending`; only then can it become ready. The earlier breakdown
+   confirmation is not that approval, a ticket's own
+   `Status: ready-for-agent` is not that approval, a `/workspace-dispatch`
+   selection cannot stand in for it (a `draft` ticket is not selectable there),
+   and silence, a skip, or no answer is not approval. If the human has not said
+   it explicitly, leave the ticket `draft`, say which tickets remain `draft`,
+   and wait: never finalise on your own. Never write `**Execution:**` by hand,
+   and never change the execution state of an existing ticket.
+   Do not present `/workspace-dispatch` as the next step while any newly
+   created ticket is still `draft`. If a `set_execution` call fails, report
+   that ticket as still `draft` and not dispatchable.
+8. Report the written ticket paths and that every new ticket is still `draft`
+   and not dispatchable. The next step is a human decision: ask whether the
+   tickets are OK to finalise. Only after the human explicitly says yes, make
+   the `set_execution` calls from step 7; and only after every newly created
+   ticket is finalised to `pending`, the next step: the human opens the
    Portfolio Controller Session and issues `/workspace-dispatch` there. This
    skill does not create Task worktrees, dispatch Workers, or start a run; it
    does not change the spec.

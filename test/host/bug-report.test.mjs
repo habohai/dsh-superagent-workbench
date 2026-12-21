@@ -13,6 +13,7 @@ const TASK_TOOL = 'superagent_task'
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -20,12 +21,36 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
 
 async function newAgent(sessionId, cwd, meta = {}) {
   const handle = await ctx.agents.create({
@@ -40,14 +65,22 @@ async function newAgent(sessionId, cwd, meta = {}) {
 async function createBoundWorkspace(label) {
   const base = await mkdtemp(join(host.home, `${label}-`))
   const workspace = join(base, 'workspace')
-  const agent = await newAgent(`${label}-main`, base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+  const initiator = await newAgent(`${label}-main`, base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, {
     action: 'create',
     path: workspace,
     title: `${label} workbench`,
   })
   assert.equal(created.isError, false, created.text)
-  return { workspace, agent }
+  // The initiator is not bound: the Host bound a fresh Domain Lead Session,
+  // which is the one Task tools must be called from.
+  const planningSessionId = created.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, `${label}-main`)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return { workspace, agent, initiator, planningSessionId }
 }
 
 async function writeTicket(workspace, feature, fileName, content) {
@@ -171,6 +204,10 @@ test('reports a bug into a draft local ticket and lists near matches without blo
   assert.match(created.result.value.file, /^\.scratch\/demo\/issues\/05-.+\.md$/)
   assert.match(created.result.value.message, /Execution: draft/,
     'the report_bug success message says the new ticket is a draft')
+  assert.match(created.result.value.message, /stays draft until the human explicitly says/,
+    'the report_bug success message keeps the ticket draft until the human approves')
+  assert.match(created.result.value.message, /ask the human whether/,
+    'the report_bug success message tells the Domain Lead to ask the human first')
   assert.match(created.result.value.message, /superagent_task action set_execution/)
   assert.ok(created.result.value.message.includes(`task ${created.result.value.task.id} and state pending`),
     'the report_bug success message tells the Domain Lead which set_execution pending call finalises the ticket')

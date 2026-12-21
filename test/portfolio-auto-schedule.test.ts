@@ -6,7 +6,8 @@ import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
-import { createTaskOperations } from '../src/task-operations.js'
+import { createTaskOperations, featureRunIntent, featureNeedsRun } from '../src/task-operations.js'
+import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import {
   PORTFOLIO_AUTO_SCHEDULE_MARKER,
@@ -175,7 +176,7 @@ test('a selected scope only scans its pairs and names ready features with no act
   ])
   const reasons = new Map(scan.skipped.map(row => [`${row.workspace}|${row.feature}`, row.reason]))
   assert.equal(reasons.get(`${inside}|no-spec`), 'spec-missing')
-  assert.equal(reasons.get(`${inside}|not-ready`), 'no-ready-task')
+  assert.equal(reasons.get(`${inside}|not-ready`), 'no-tickets', 'a spec with no ticket files is missing tickets')
   assert.equal(reasons.get(`${inside}|missing`), 'spec-missing')
   assert.equal(reasons.get(`${join(outside, 'unknown')}|gamma`), 'workspace-not-found')
   assert.equal(
@@ -372,15 +373,39 @@ function schedulerDeps(overrides: {
     },
     workspace: { list: async () => workspaceList(['/ws/one']) },
     tasks: {
-      readiness: async (input) => ({
-        workspace: input.workspace ?? '',
-        feature: input.feature,
-        tasks: [],
-        ready: candidates.some(candidate => candidate.feature === input.feature)
-          ? candidates.find(candidate => candidate.feature === input.feature)?.ready ?? []
-          : [],
-        ineligible: [],
-      }),
+      readiness: async (input) => {
+        const candidate = candidates.find(row => row.feature === input.feature)
+        const taskViews: TaskView[] = [
+          ...(candidate?.ready ?? []).map(id => ({
+            id,
+            execution: 'pending',
+            ready: true,
+            executionEntries: [],
+          }) as unknown as TaskView),
+          ...(candidate?.awaitingIntegration ?? []).map(id => ({
+            id,
+            execution: 'review',
+            ready: false,
+            executionEntries: [{ execution: 1, status: 'done', worker: 'worker-1', reference: `worker-session:${id}` }],
+          }) as unknown as TaskView),
+          ...(candidate?.verificationRetry ?? []).map(id => ({
+            id,
+            execution: 'blocked',
+            ready: false,
+            executionEntries: [
+              { execution: 1, status: 'done', worker: 'worker-1', reference: `worker-session:${id}` },
+              { execution: 2, status: 'blocked', worker: 'none', reference: `verification:${id}` },
+            ],
+          }) as unknown as TaskView),
+        ]
+        return {
+          workspace: input.workspace ?? '',
+          feature: input.feature,
+          tasks: taskViews,
+          ready: candidate?.ready ?? [],
+          ineligible: [],
+        }
+      },
     },
     runs: runStore(),
     grants: grantStore(),
@@ -399,6 +424,46 @@ function schedulerDeps(overrides: {
     },
   }
 }
+
+test('the scheduler wakes the controller for a review-only or verification-retry-only feature', async () => {
+  for (const candidate of [
+    {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      ready: [] as string[],
+      awaitingIntegration: ['alpha/01'],
+    },
+    {
+      workspace: '/ws/one',
+      feature: 'beta',
+      ready: [] as string[],
+      verificationRetry: ['beta/01'],
+    },
+  ]) {
+    const prompts: SessionPromptRequest[] = []
+    const active = authority({ kind: 'selected', items: [{ workspace: '/ws/one', feature: candidate.feature }] })
+    const deps = schedulerDeps({ authority: active, prompts, candidates: [candidate] })
+    const scheduler = createPortfolioAutoScheduler(deps, { now: () => NOW })
+    const tick = await scheduler.tick()
+    assert.equal(tick.status, 'prompted', `${candidate.feature} must wake the controller`)
+    assert.deepEqual(tick.candidates, [candidate])
+    assert.equal(prompts.length, 1)
+    const text = prompts[0]!.content.map(part => part.type === 'text' ? part.text : '').join('')
+    assert.ok(text.includes(PORTFOLIO_AUTO_SCHEDULE_MARKER))
+    assert.match(text, /need a run/u)
+    const pairsLine = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
+    assert.ok(pairsLine)
+    assert.deepEqual(JSON.parse(pairsLine.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
+      { workspace: '/ws/one', feature: candidate.feature, ready: [] },
+    ], 'the machine-readable pairs snapshot carries the unchanged pending-only ready list')
+    if (candidate.awaitingIntegration !== undefined) {
+      assert.match(text, /awaiting integration \(review\): alpha\/01/u)
+    } else {
+      assert.match(text, /awaiting verification retry: beta\/01/u)
+      assert.match(text, /empty plan/u, 'the wake tells the controller an empty plan is right for this pair')
+    }
+  }
+})
 
 test('the scheduler wakes an idle or cold controller once per candidate signature', async () => {
   const prompts: SessionPromptRequest[] = []
@@ -734,7 +799,8 @@ test('a draft ticket makes a feature ready only after set_execution pending', as
   await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo\n', 'utf8')
   await writeFile(
     join(issues, '01-draft.md'),
-    '# 01: Draft task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Draft task\n\n**What to build:** Build it.\n\n**Docs domain:** tasks\n\n'
+      + '**Blocked by:** None\n\n**Status:** ready-for-agent\n',
     'utf8',
   )
   const ctx = { logger: { warn() {} } } as unknown as Context
@@ -778,6 +844,248 @@ test('a draft ticket makes a feature ready only after set_execution pending', as
   ], 'the same feature becomes a candidate only after draft -> pending')
 })
 
+test('the shared predicate accepts review-only and verification-retry features without changing the ready list', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-run-intent-'))
+  const reviewDir = join(root, '.scratch', 'review-only', 'issues')
+  const verifyDir = join(root, '.scratch', 'verify-only', 'issues')
+  const pendingDir = join(root, '.scratch', 'pending-only', 'issues')
+  for (const directory of [reviewDir, verifyDir, pendingDir]) await mkdir(directory, { recursive: true })
+  for (const name of ['review-only', 'verify-only', 'pending-only']) {
+    await writeFile(join(root, '.scratch', name, 'spec.md'), `# ${name} spec\n`, 'utf8')
+  }
+  // A reviewed Task awaiting the run's integration step: no pending Task.
+  await writeFile(
+    join(reviewDir, '01-reviewed.md'),
+    '# 01: Reviewed task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** review\n**Worker:** none\n**Reports:** 1:done\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:review-only-worker\n',
+    'utf8',
+  )
+  // A verification-failed blocked Task awaiting only a verification re-run.
+  await writeFile(
+    join(verifyDir, '01-verify.md'),
+    '# 01: Verify task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 2:blocked\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:verify-only-worker\n\n### Execution 2\n\n'
+      + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** Post-integration verification failed.\n'
+      + '- **Reference:** verification:verify-only/01\n',
+    'utf8',
+  )
+  await writeFile(
+    join(pendingDir, '01-pending.md'),
+    '# 01: Pending task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** pending\n',
+    'utf8',
+  )
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspace)
+
+  const readinessOf = (feature: string) => tasks.readiness({ agent: AGENT, feature, workspace: root })
+  const review = await readinessOf('review-only')
+  const verify = await readinessOf('verify-only')
+  const pending = await readinessOf('pending-only')
+  assert.equal(featureNeedsRun(review), true, 'a review-only feature needs a run')
+  assert.equal(featureNeedsRun(verify), true, 'a verification-failed blocked feature needs a run')
+  assert.equal(featureNeedsRun(pending), true)
+  assert.deepEqual(featureRunIntent(review), {
+    needsRun: true,
+    triggers: ['awaiting-integration'],
+    ready: [],
+    awaitingIntegration: ['review-only/01'],
+    verificationRetry: [],
+  })
+  assert.deepEqual(featureRunIntent(verify).triggers, ['verification-retry'])
+  assert.deepEqual(featureRunIntent(verify).ready, [])
+  assert.deepEqual(featureRunIntent(verify).verificationRetry, ['verify-only/01'])
+
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'pending-only' },
+        { workspace: root, feature: 'review-only' },
+        { workspace: root, feature: 'verify-only' },
+      ],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [
+    { workspace: root, feature: 'pending-only', ready: ['pending-only/01'] },
+    {
+      workspace: root,
+      feature: 'review-only',
+      ready: [],
+      awaitingIntegration: ['review-only/01'],
+    },
+    {
+      workspace: root,
+      feature: 'verify-only',
+      ready: [],
+      verificationRetry: ['verify-only/01'],
+    },
+  ], 'the snapshot ready list stays pending-only while the triggers name the reviewed / retried Tasks')
+})
+
+test('a conflict-blocked feature needs no run until requeue_integration moves it to review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-conflict-'))
+  const conflictDir = join(root, '.scratch', 'conflict-only', 'issues')
+  const verifyDir = join(root, '.scratch', 'verify-only', 'issues')
+  for (const directory of [conflictDir, verifyDir]) await mkdir(directory, { recursive: true })
+  for (const name of ['conflict-only', 'verify-only']) {
+    await writeFile(join(root, '.scratch', name, 'spec.md'), `# ${name} spec\n`, 'utf8')
+  }
+  // A Task blocked by an aborted merge conflict: nothing was merged, and the
+  // conflict marker is the only thing that tells it apart from a verification
+  // block.
+  await writeFile(
+    join(conflictDir, '01-conflict.md'),
+    '# 01: Conflict task\n\n**What to build:** Build it.\n\n**Docs domain:** tasks\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 1:done; 2:blocked\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:conflict-only-worker\n\n### Execution 2\n\n'
+      + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** Integration stopped for Task conflict-only/01: '
+      + 'merge conflict for repository "repo-a".\n'
+      + '- **Reference:** integration-conflict:conflict-only/01\n',
+    'utf8',
+  )
+  // A verification-failed block keeps its own cause and its own run trigger.
+  await writeFile(
+    join(verifyDir, '01-verify.md'),
+    '# 01: Verify task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 2:blocked\n\n'
+      + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
+      + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
+      + '- **Reference:** worker-session:verify-only-worker\n\n### Execution 2\n\n'
+      + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** Post-integration verification failed.\n'
+      + '- **Reference:** verification:verify-only/01\n',
+    'utf8',
+  )
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspace)
+
+  const conflict = await tasks.readiness({ agent: AGENT, feature: 'conflict-only', workspace: root })
+  assert.equal(conflict.tasks[0].blockedCause, 'integration-conflict')
+  assert.equal(featureNeedsRun(conflict), false,
+    'a conflict-class blocked feature is not a run entry before the explicit declaration')
+  assert.deepEqual(featureRunIntent(conflict), {
+    needsRun: false,
+    triggers: [],
+    ready: [],
+    awaitingIntegration: [],
+    verificationRetry: [],
+  })
+  const verify = await tasks.readiness({ agent: AGENT, feature: 'verify-only', workspace: root })
+  assert.equal(verify.tasks[0].blockedCause, 'verification-failed',
+    'the verification block keeps its own, distinct cause')
+  assert.equal(featureNeedsRun(verify), true, 'the verification retry path is unchanged')
+
+  const deps = () => ({
+    authority: authority({
+      kind: 'selected' as const,
+      items: [{ workspace: root, feature: 'conflict-only' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  const blockedScan = await scanPortfolioAutoSchedule(deps())
+  assert.deepEqual(blockedScan.candidates, [], 'a conflict-blocked feature is not auto-scheduled')
+  assert.equal(
+    blockedScan.skipped.find(row => row.workspace === root && row.feature === 'conflict-only')?.reason,
+    'no-ready-task',
+  )
+
+  // A verification block can never be requeued through the conflict exit.
+  await assert.rejects(
+    tasks.requeueIntegration({
+      agent: AGENT,
+      feature: 'verify-only',
+      task: 'verify-only/01',
+      resolution: 'Resolved the conflict.',
+      evidence: 'merge commit 0123456',
+      workspace: root,
+    }),
+    /verification retry|not a merge conflict/u,
+    'requeue_integration refuses a verification-failed block',
+  )
+
+  const resolution = 'Merged the requirement branch into the task branch and resolved src/widget.ts by hand.'
+  const evidence = 'task branch head 89abcdef; pnpm typecheck && pnpm test: pass'
+  const requeued = await tasks.requeueIntegration({
+    agent: AGENT,
+    feature: 'conflict-only',
+    task: 'conflict-only/01',
+    resolution,
+    evidence,
+    workspace: root,
+  })
+  assert.equal(requeued.task.execution, 'review', 'the declaration pushes the ticket back to awaiting integration')
+  assert.equal(requeued.task.worker, 'none')
+  assert.equal(requeued.task.blockedCause, undefined, 'review is not a blocked state')
+  assert.equal(requeued.task.executionEntries.length, 3)
+  const entry = requeued.task.executionEntries[2]
+  assert.equal(entry.status, 'requeued', 'the declaration is a readable event, not a Worker report')
+  assert.equal(entry.worker, 'none', 'no invented Worker and no fake running hop')
+  assert.equal(entry.summary, resolution)
+  assert.equal(entry.reference, 'integration-requeue:conflict-only/01')
+  assert.deepEqual(entry.verification, [evidence])
+  assert.equal(requeued.task.reportsSummary, '1:done; 2:blocked; 3:requeued')
+
+  const after = await tasks.readiness({ agent: AGENT, feature: 'conflict-only', workspace: root })
+  assert.equal(featureNeedsRun(after), true, 'the explicit declaration makes the feature a run entry')
+  assert.deepEqual(featureRunIntent(after), {
+    needsRun: true,
+    triggers: ['awaiting-integration'],
+    ready: [],
+    awaitingIntegration: ['conflict-only/01'],
+    verificationRetry: [],
+  })
+  const requeuedScan = await scanPortfolioAutoSchedule(deps())
+  assert.deepEqual(requeuedScan.candidates, [
+    {
+      workspace: root,
+      feature: 'conflict-only',
+      ready: [],
+      awaitingIntegration: ['conflict-only/01'],
+    },
+  ], 'the same feature becomes an auto-schedule candidate only after the declaration')
+
+  // The exit is one-way: the ticket is no longer blocked, so a second
+  // declaration cannot append a duplicate record.
+  await assert.rejects(
+    tasks.requeueIntegration({
+      agent: AGENT,
+      feature: 'conflict-only',
+      task: 'conflict-only/01',
+      resolution,
+      evidence,
+      workspace: root,
+    }),
+    /is review, not blocked/u,
+  )
+})
+
 test('the auto-schedule scan skips archived features in both all and selected scopes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'auto-schedule-archived-'))
   await feature(root, 'alpha', { tickets: ['01'] })
@@ -819,5 +1127,296 @@ test('the auto-schedule scan skips archived features in both all and selected sc
   assert.deepEqual(selected.candidates.map(candidate => candidate.feature), ['beta'])
   assert.deepEqual(selected.skipped.filter(skip => skip.reason === 'archived'), [
     { workspace: root, feature: 'alpha', reason: 'archived' },
+  ])
+})
+
+/**
+ * The workspace-bound Task operations used by the schedulability tests: the
+ * real ticket parser reads the real `.scratch/` files, so the verdict is
+ * computed from the same inputs the controller uses.
+ */
+function realTasks(root: string) {
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  return createTaskOperations(ctx, workspace)
+}
+
+function ticket(options: {
+  number: string
+  title: string
+  docsDomain?: string
+  execution?: string
+}): string {
+  return [
+    `# ${options.number}: ${options.title}`,
+    '',
+    `**What to build:** Build ${options.title}.`,
+    '',
+    ...(options.docsDomain === undefined ? [] : [`**Docs domain:** ${options.docsDomain}`, '']),
+    '**Blocked by:** None (can start immediately)',
+    '',
+    '**Status:** ready-for-agent',
+    '',
+    ...(options.execution === undefined ? [] : [`**Execution:** ${options.execution}`, '']),
+  ].join('\n')
+}
+
+test('a migrated feature with tickets but no spec.md is reported as missing its spec, not silently skipped', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-migrated-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  for (const number of ['01', '02', '03', '04']) {
+    await writeFile(
+      join(issues, `${number}-task.md`),
+      ticket({ number, title: `Migrated task ${number}`, execution: 'pending' }),
+      'utf8',
+    )
+  }
+  const deps: PortfolioAutoSchedulerDeps = {
+    ...schedulerDeps({
+      authority: authority({ kind: 'all' }),
+      candidates: [
+        { workspace: root, feature: 'demo', ready: ['demo/01', 'demo/02', 'demo/03', 'demo/04'] },
+      ],
+    }),
+    workspace: { list: async () => workspaceList([root]) },
+    hasSpec: async () => false,
+  }
+
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: deps.workspace,
+    tasks: deps.tasks,
+    runs: deps.runs,
+    grants: deps.grants,
+    hasSpec: async () => false,
+  })
+  assert.deepEqual(scan.candidates, [], 'four pending tickets are not enough without a spec')
+  assert.equal(scan.skipped[0]?.reason, 'spec-missing')
+  assert.match(scan.skipped[0]?.detail ?? '', /demo.*no spec\.md.*\/workspace-to-spec/u)
+  assert.deepEqual(scan.unschedulable, [{
+    workspace: root,
+    feature: 'demo',
+    schedulability: {
+      feature: 'demo',
+      schedulable: false,
+      reason: 'spec-missing',
+      nextStep: 'write-spec',
+    },
+  }])
+  assert.match(scan.message, /Not schedulable/u)
+  assert.match(scan.message, /spec\.md/u)
+  assert.match(scan.message, /\/workspace-to-spec/u)
+
+  // The scheduler's readable state carries the same verdict instead of the
+  // old silent "No feature ... needs a run right now".
+  const warnings: unknown[] = []
+  deps.runtime.warn = (...args) => { warnings.push(args) }
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
+  const first = await scheduler.tick()
+  assert.equal(first.status, 'no-candidates')
+  assert.match(first.message, /Not schedulable/u)
+  assert.match(first.message, /\/workspace-to-spec/u)
+  assert.deepEqual(first.unschedulable.map(row => row.schedulability.reason), ['spec-missing'])
+  assert.deepEqual(scheduler.snapshot()?.unschedulable.map(row => row.feature), ['demo'])
+  assert.equal(warnings.length, 1, 'the unschedulable feature is logged once')
+  clock += 1000
+  await scheduler.tick()
+  assert.equal(warnings.length, 1, 'the same unschedulable set is not re-logged every tick')
+  scheduler.stop()
+})
+
+test('an empty Workspace says the missing piece is the spec, not the tickets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-empty-workspace-'))
+  await mkdir(join(root, '.scratch'), { recursive: true })
+  const authorityRecord = authority({ kind: 'all' })
+  const deps: PortfolioAutoSchedulerDeps = {
+    controller: {
+      read: async () => ({
+        version: 1,
+        controller: {
+          sessionId: 'portfolio-controller',
+          name: 'portfolio-controller',
+          createdAt: new Date(NOW).toISOString(),
+          updatedAt: new Date(NOW).toISOString(),
+        },
+      }),
+    },
+    authorities: { read: async () => ({ version: 1, authority: authorityRecord }) },
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({}) },
+    runs: runStore(),
+    grants: grantStore(),
+    runtime: {
+      agent: () => undefined,
+      prompt: async () => {
+        throw new Error('an empty Workspace must never be woken for a run')
+      },
+      warn: () => {},
+    },
+  }
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authorityRecord,
+    agent: AGENT,
+    workspace: deps.workspace,
+    tasks: deps.tasks,
+    runs: deps.runs,
+    grants: deps.grants,
+  })
+  assert.deepEqual(scan.candidates, [])
+  assert.deepEqual(scan.unschedulable.map(row => [row.workspace, row.feature, row.schedulability.reason]), [
+    [root, '*', 'spec-missing'],
+  ])
+  assert.match(scan.message, /no feature\/spec under \.scratch\//u)
+  assert.match(scan.message, /missing piece is the spec, not the tickets/u)
+  assert.match(scan.message, /\/workspace-to-spec/u)
+
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => NOW })
+  const tick = await scheduler.tick()
+  assert.equal(tick.status, 'no-candidates')
+  assert.match(tick.message, /missing piece is the spec, not the tickets/u)
+  assert.deepEqual(tick.unschedulable.map(row => row.feature), ['*'])
+  scheduler.stop()
+})
+
+test('non-compliant tickets are reported by field, not merged into "no ready task"', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-non-compliant-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  // An illegal Execution value and no Docs domain line: two named defects.
+  await writeFile(
+    join(issues, '01-broken.md'),
+    ticket({ number: '01', title: 'Broken task', execution: 'started' }),
+    'utf8',
+  )
+  const tasks = realTasks(root)
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [])
+  assert.equal(scan.skipped[0]?.reason, 'tickets-non-compliant')
+  const verdict = scan.unschedulable[0]?.schedulability
+  assert.equal(verdict?.reason, 'tickets-non-compliant')
+  assert.equal(verdict?.nextStep, 'fix-tickets')
+  assert.deepEqual(verdict?.problems, [
+    { ticket: 'demo/01', code: 'invalid-execution' },
+    { ticket: 'demo/01', code: 'missing-docs-domain' },
+  ])
+  assert.match(scan.message, /Docs domain/u)
+  assert.match(scan.message, /Execution/u)
+})
+
+test('a spec with no ticket files is reported as missing tickets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-no-tickets-'))
+  await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.equal(scan.skipped[0]?.reason, 'no-tickets')
+  assert.equal(scan.unschedulable[0]?.schedulability.reason, 'no-tickets')
+  assert.match(scan.message, /no tickets/u)
+  assert.match(scan.message, /\/workspace-to-tickets/u)
+})
+
+test('a spec-only feature without an issues directory is listed and reported as missing tickets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-spec-only-'))
+  await mkdir(join(root, '.scratch', 'spec-only'), { recursive: true })
+  await writeFile(join(root, '.scratch', 'spec-only', 'spec.md'), '# spec-only spec\n', 'utf8')
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [])
+  assert.equal(scan.skipped[0]?.reason, 'no-tickets')
+  assert.equal(scan.unschedulable[0]?.schedulability.reason, 'no-tickets')
+  assert.match(scan.message, /\/workspace-to-tickets/u)
+})
+
+test('a compliant pending ticket keeps scheduling unchanged and its Docs domain is not a gate', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-compliant-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  await writeFile(
+    join(issues, '01-ready.md'),
+    ticket({ number: '01', title: 'Ready task', docsDomain: 'tasks', execution: 'pending' }),
+    'utf8',
+  )
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/01'] },
+  ], 'a spec plus one ready compliant ticket is still exactly what admission requires')
+  assert.deepEqual(scan.unschedulable, [])
+})
+
+test('the wake message names the unschedulable features without making them candidates', () => {
+  const record = authority({
+    kind: 'selected',
+    items: [{ workspace: '/ws/one', feature: 'alpha' }],
+  })
+  const text = buildPortfolioAutoSchedulePrompt({
+    authority: record,
+    candidates: [{ workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] }],
+    unschedulable: [{
+      workspace: '/ws/one',
+      feature: 'demo',
+      schedulability: {
+        feature: 'demo',
+        schedulable: false,
+        reason: 'spec-missing',
+        nextStep: 'write-spec',
+      },
+    }],
+    language: 'zh',
+  })
+  assert.match(text, /cannot start a run right now/u)
+  assert.match(text, /demo/u)
+  assert.match(text, /workspace-to-spec/u)
+  assert.doesNotMatch(
+    text,
+    /- \/ws\/one demo \(/u,
+    'the candidate block names ready pairs only; the unschedulable pair appears in its own block',
+  )
+  const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
+  assert.deepEqual(JSON.parse(line!.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ])
 })

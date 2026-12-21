@@ -13,6 +13,7 @@ const REVIEW_TOOL = 'superagent_review'
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -20,12 +21,36 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
 
 async function newAgent(sessionId, cwd, meta = {}) {
   const handle = await ctx.agents.create({
@@ -44,14 +69,22 @@ async function freshDir(label) {
 async function createBoundWorkspace(label) {
   const base = await freshDir(label)
   const workspace = join(base, 'workspace')
-  const agent = await newAgent(`${label}-main`, base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+  const initiator = await newAgent(`${label}-main`, base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, {
     action: 'create',
     path: workspace,
     title: `${label} workbench`,
   })
   assert.equal(created.isError, false, created.text)
-  return { workspace, agent }
+  // The initiator is not bound: the Host bound a fresh Domain Lead Session,
+  // which is the one Task tools must be called from.
+  const planningSessionId = created.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, `${label}-main`)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return { workspace, agent, initiator, planningSessionId }
 }
 
 async function writeTicket(workspace, feature, fileName, content) {
@@ -883,6 +916,12 @@ test('need_you returns every person-stage ticket across the Workspace and change
   assert.equal(byId.get('demo/02').waitsFor, 'blocked')
   assert.equal(byId.get('demo/03').waitsFor, 'answer')
   assert.equal(byId.get('demo/04').waitsFor, 'blocked')
+  for (const task of result.result.value.tasks) {
+    assert.equal(task.rowKind, 'ticket', `${task.id}: superagent_task need_you marks a real ticket row`)
+    assert.equal(typeof task.hint, 'string', `${task.id}: superagent_task need_you sends a hint`)
+    assert.notEqual(task.hint.trim(), '')
+  }
+  assert.match(byId.get('demo/02').hint, /resolve|处置/iu)
   assert.equal(byId.has('demo/01'), false, 'review waits for Host auto-integration, not a person')
   assert.equal(byId.has('other/01'), false)
   assert.doesNotMatch(result.text, /demo\/01/)
@@ -1473,4 +1512,362 @@ test('resolve refuses non-blocked Tasks and keeps the bug regression gate', asyn
   assert.equal(bugResolve.isError, true)
   assert.match(bugResolve.text, /regression evidence/i)
   assert.equal(await readFile(bugPath, 'utf8'), bugBefore, 'the bug gate refuses before any ticket write')
+})
+
+const doneIntegratedTicket = `# 01: Build widget
+
+**What to build:** Build the widget.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** none
+- **Summary:** Built the widget.
+- **Reference:** integration:demo/01
+`
+
+async function seedRunAndReview(workspace, options) {
+  const runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
+  const reviewModule = await import(pathToFileURL(join(host.workspace, 'lib', 'final-review.js')).href)
+  const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
+  const at = '2026-01-02T00:00:00.000Z'
+  await new runModule.WorkspaceRunStore().run(async (state) => {
+    state.runs[runKey] = {
+      workspace,
+      feature: 'demo',
+      planningSessionId: 'planning-session',
+      owner: 'run-orchestrator',
+      status: 'stopped',
+      startedAt: at,
+      updatedAt: at,
+      stoppedAt: at,
+      stopReason: options.stopReason,
+      stopTaskId: 'demo/01',
+      stopMessage: options.stopMessage,
+      maxConcurrent: 1,
+      tasks: {},
+    }
+  })
+  const reviewKey = reviewModule.finalReviewStateKey(workspace, 'demo')
+  await new reviewModule.FinalReviewStore().run(async (state) => {
+    state.reviews[reviewKey] = {
+      workspace,
+      feature: 'demo',
+      reviewer: 'code-review',
+      reviewerKind: 'main-controller',
+      verdict: options.verdict,
+      summary: 'The recorded overall review.',
+      findings: options.findings ?? [],
+      findingTaskIds: [],
+      reviewedTaskIds: ['demo/01'],
+      cycle: 1,
+      recordedAt: at,
+      file: '.scratch/demo/reviews/code-review.md',
+      referenceTaskId: 'demo/01',
+      requestFingerprint: 'seeded-review',
+    }
+  })
+  return { runModule, runKey }
+}
+
+test('need_you converges a stale dispatch-failed run covered by a recorded pass and clears its row', async () => {
+  const { workspace, agent } = await createBoundWorkspace('need-you-converge')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', doneIntegratedTicket)
+  const stopMessage = 'The requirement worktree is not clean: README.md has uncommitted modifications.'
+  const { runModule, runKey } = await seedRunAndReview(workspace, {
+    stopReason: 'dispatch-failed',
+    stopMessage,
+    verdict: 'pass',
+  })
+  const stale = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(stale?.status, 'stopped', 'the seeded record starts as the stale stopped run')
+  assert.equal(stale?.convergence, undefined)
+
+  const before = await callTask(agent, { action: 'need_you' })
+  assert.equal(before.isError, false, before.text)
+  assert.equal(
+    before.result.value.tasks.some(task => task.id === 'run-dispatch-failed:demo'),
+    false,
+    `the covered dispatch failure is converged, not listed: ${before.text}`,
+  )
+
+  const record = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(record?.status, 'completed', 'need_you converged the covered stale record')
+  assert.equal(record?.stopReason, undefined)
+  assert.equal(record?.stopMessage, undefined)
+  assert.equal(record?.convergence?.by, 'review-pass')
+  assert.equal(record?.convergence?.previousStopReason, 'dispatch-failed')
+  assert.equal(record?.convergence?.previousStopMessage, stopMessage)
+
+  // It stays converged: a later read neither redraws the row nor re-times it.
+  const again = await callTask(agent, { action: 'need_you' })
+  assert.equal(again.isError, false, again.text)
+  assert.equal(again.result.value.tasks.some(task => task.id === 'run-dispatch-failed:demo'), false)
+  const reread = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(reread?.convergence?.convergedAt, record?.convergence?.convergedAt)
+})
+
+test('need_you keeps the run row when the recorded review is findings and does not cover it', async () => {
+  const { workspace, agent } = await createBoundWorkspace('need-you-findings')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', doneIntegratedTicket)
+  const stopMessage = 'The requirement worktree is not clean.'
+  const { runModule, runKey } = await seedRunAndReview(workspace, {
+    stopReason: 'dispatch-failed',
+    stopMessage,
+    verdict: 'findings',
+    findings: ['The widget still needs a test.'],
+  })
+
+  const result = await callTask(agent, { action: 'need_you' })
+  assert.equal(result.isError, false, result.text)
+  const row = result.result.value.tasks.find(task => task.id === 'run-dispatch-failed:demo')
+  assert.ok(row, `a findings review never clears the run row: ${result.text}`)
+  assert.equal(row.waitsFor, 'blocked')
+
+  const record = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(record?.status, 'stopped')
+  assert.equal(record?.stopReason, 'dispatch-failed')
+  assert.equal(record?.stopMessage, stopMessage)
+  assert.equal(record?.convergence, undefined)
+})
+const conflictBlockedTicket = `# 01: Conflict-blocked task
+
+**What to build:** Finish the widget after the merge conflict is resolved.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** blocked
+**Worker:** none
+**Reports:** 1:done; 2:blocked
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** worker-7
+- **Summary:** Implemented the widget.
+- **Reference:** worker-session:conflict-worker
+- **Verification:**
+  - pnpm typecheck: pass
+
+### Execution 2
+
+- **Status:** blocked
+- **Worker:** none
+- **Summary:** Integration stopped for Task demo/01: merge conflict for repository "repo-a"; the merge was aborted and the requirement worktree is clean
+- **Reference:** integration-conflict:demo/01
+- **Unresolved:**
+  - merge conflict for repository "repo-a"
+`
+
+const verificationBlockedTicket = `# 01: Verification-blocked task
+
+**What to build:** Finish the widget after the verification re-run.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** blocked
+**Worker:** none
+**Reports:** 1:done; 2:blocked
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** worker-7
+- **Summary:** Implemented the widget.
+- **Reference:** worker-session:verification-worker
+
+### Execution 2
+
+- **Status:** blocked
+- **Worker:** none
+- **Summary:** Post-integration verification failed for Task verif/01: pnpm test failed
+- **Reference:** verification:verif/01
+`
+
+test('a conflict-blocked Task is distinguishable in need_you and needs an explicit requeue after the conflict is resolved', async () => {
+  const { workspace, agent } = await createBoundWorkspace('conflict-requeue')
+  const conflictPath = await writeTicket(workspace, 'demo', '01-conflict.md', conflictBlockedTicket)
+  const verificationPath = await writeTicket(workspace, 'verif', '01-verify.md', verificationBlockedTicket)
+  for (const feature of ['demo', 'verif']) {
+    await writeFile(join(workspace, '.scratch', feature, 'spec.md'), `# ${feature} spec\n`, 'utf8')
+  }
+
+  // Both are blocked, but the cause is recorded and distinguishable.
+  const readiness = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readiness.isError, false, readiness.text)
+  assert.equal(readiness.result.value.tasks[0].execution, 'blocked')
+  assert.equal(readiness.result.value.tasks[0].blockedCause, 'integration-conflict')
+  assert.deepEqual(readiness.result.value.ready, [], 'a conflict-blocked Task is not on the ready frontier')
+  assert.match(readiness.text, /blockedCause=integration-conflict/u, 'the derived readiness copy names the cause')
+
+  const verificationReadiness = await callTask(agent, { action: 'readiness', feature: 'verif' })
+  assert.equal(verificationReadiness.isError, false, verificationReadiness.text)
+  assert.equal(verificationReadiness.result.value.tasks[0].blockedCause, 'verification-failed')
+
+  // The need_you row carries both the structured cause and the derived copy
+  // that says the conflict must be resolved first.
+  const needYou = await callTask(agent, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  const conflictRow = needYou.result.value.tasks.find(task => task.id === 'demo/01')
+  const verificationRow = needYou.result.value.tasks.find(task => task.id === 'verif/01')
+  assert.ok(conflictRow, 'the conflict-blocked Task is a need_you row')
+  assert.ok(verificationRow, 'the verification-blocked Task is a need_you row')
+  assert.equal(conflictRow.waitsFor, 'blocked')
+  assert.equal(conflictRow.blockedCause, 'integration-conflict')
+  assert.match(conflictRow.hint, /conflict|冲突/iu)
+  assert.match(conflictRow.hint, /requeue_integration/u)
+  assert.equal(verificationRow.blockedCause, 'verification-failed')
+  assert.match(needYou.text, /blockedCause=integration-conflict/u)
+  assert.match(needYou.text, /requeue_integration/u)
+
+  // Before any declaration the feature is not a run entry: the panel handoff
+  // refuses it with the same "no ready Task" reason the controller sees.
+  const refused = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'run-requirement',
+    feature: 'demo',
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /has no ready Task/u)
+  assert.match(refused.text, /no reviewed Task awaiting integration/u)
+
+  // The old workaround stays refused: blocked -> review is not a set_execution
+  // transition, and its refusal names the explicit exit.
+  const conflictBefore = await readFile(conflictPath, 'utf8')
+  const directReview = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'review',
+  })
+  assert.equal(directReview.isError, true)
+  assert.match(directReview.text, /blocked -> review/u)
+  assert.match(directReview.text, /requeue_integration/u)
+  assert.equal(await readFile(conflictPath, 'utf8'), conflictBefore, 'the refused transition changes nothing')
+
+  // The declaration is mandatory: neither an empty note nor empty evidence can
+  // push the ticket out of blocked.
+  const noNote = await callTask(agent, {
+    action: 'requeue_integration',
+    feature: 'demo',
+    task: 'demo/01',
+    evidence: 'task branch head 89abcdef',
+  })
+  assert.equal(noNote.isError, true)
+  assert.match(noNote.text, /non-empty resolution note/u)
+  assert.equal(await readFile(conflictPath, 'utf8'), conflictBefore, 'a missing note writes nothing')
+
+  const noEvidence = await callTask(agent, {
+    action: 'requeue_integration',
+    feature: 'demo',
+    task: 'demo/01',
+    resolution: 'Merged the requirement branch into the task branch.',
+    evidence: '   ',
+  })
+  assert.equal(noEvidence.isError, true)
+  assert.match(noEvidence.text, /non-empty evidence reference/u)
+  assert.equal(await readFile(conflictPath, 'utf8'), conflictBefore, 'missing evidence writes nothing')
+
+  // The verification-only path is unchanged: its block cannot use this exit.
+  const verificationBefore = await readFile(verificationPath, 'utf8')
+  const wrongCause = await callTask(agent, {
+    action: 'requeue_integration',
+    feature: 'verif',
+    task: 'verif/01',
+    resolution: 'Resolved the conflict.',
+    evidence: 'merge commit 0123456',
+  })
+  assert.equal(wrongCause.isError, true)
+  assert.match(wrongCause.text, /failed post-integration verification, not a merge conflict/u)
+  assert.match(wrongCause.text, /verification retry/u)
+  assert.equal(await readFile(verificationPath, 'utf8'), verificationBefore, 'a verification block is never requeued')
+
+  // The explicit declaration records a readable entry (Worker none, no
+  // fabricated running) and returns the Task to awaiting integration.
+  const resolution = 'Merged the requirement branch into the task branch and resolved src/widget.ts by hand.'
+  const evidence = 'task branch head 89abcdef; pnpm typecheck && pnpm test: pass'
+  const requeued = await callTask(agent, {
+    action: 'requeue_integration',
+    feature: 'demo',
+    task: 'demo/01',
+    resolution,
+    evidence,
+  })
+  assert.equal(requeued.isError, false, requeued.text)
+  assert.equal(requeued.result.value.changed, true)
+  assert.equal(requeued.result.value.execution, 3)
+  const task = requeued.result.value.task
+  assert.equal(task.execution, 'review')
+  assert.equal(task.worker, 'none')
+  assert.equal(task.stage, 'working', 'review is the Host auto-integration state, not a person row')
+  assert.equal(task.blockedCause, undefined, 'review is not a blocked state')
+  assert.equal(task.reportsSummary, '1:done; 2:blocked; 3:requeued')
+  assert.equal(task.executionEntries.length, 3)
+  assert.deepEqual(
+    task.executionEntries.map(entry => entry.status),
+    ['done', 'blocked', 'requeued'],
+    'the history is only appended to',
+  )
+  assert.deepEqual(
+    task.executionEntries.map(entry => entry.worker),
+    ['worker-7', 'none', 'none'],
+    'the declaration records no invented Worker and no running hop',
+  )
+  assert.equal(task.executionEntries[2].summary, resolution)
+  assert.equal(task.executionEntries[2].reference, 'integration-requeue:demo/01')
+  assert.deepEqual(task.executionEntries[2].verification, [evidence])
+
+  const after = await readFile(conflictPath, 'utf8')
+  assert.match(after, /^\*\*Execution:\*\* review$/m)
+  assert.match(after, /^\*\*Worker:\*\* none$/m)
+  assert.match(after, /^\*\*Reports:\*\* 1:done; 2:blocked; 3:requeued$/m)
+  assert.match(after, /^### Execution 3$/m)
+  assert.match(after, /^- \*\*Status:\*\* requeued$/m)
+  assert.match(after, /^- \*\*Reference:\*\* integration-requeue:demo\/01$/m)
+  assert.match(after, /^  - task branch head 89abcdef; pnpm typecheck && pnpm test: pass$/m)
+  assert.ok(!after.includes('**Execution:** running'), 'no fake running state is ever written')
+  assertLinesPreserved(conflictBefore, after, 'requeue append', /^\*\*(Execution|Worker|Reports):\*\*/)
+
+  // It is no longer a person row, and the feature is now a run entry: the
+  // same panel handoff that refused before now hands it to the controller.
+  const needYouAfter = await callTask(agent, { action: 'need_you' })
+  assert.equal(needYouAfter.isError, false, needYouAfter.text)
+  assert.equal(needYouAfter.result.value.tasks.some(row => row.id === 'demo/01'), false)
+  const handed = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'run-requirement',
+    feature: 'demo',
+  })
+  assert.equal(handed.isError, false, handed.text)
+  assert.equal(handed.result.value.status, 'handed-to-controller')
+
+  // The exit is one-way: the Task is no longer blocked, so a second call
+  // cannot append a duplicate declaration.
+  const again = await callTask(agent, {
+    action: 'requeue_integration',
+    feature: 'demo',
+    task: 'demo/01',
+    resolution,
+    evidence,
+  })
+  assert.equal(again.isError, true)
+  assert.match(again.text, /is review, not blocked/u)
+  assert.equal(await readFile(conflictPath, 'utf8'), after, 'a repeat call changes nothing')
 })

@@ -64,22 +64,32 @@ test('workspace-to-tickets confirms a vertical-slice proposal before writing loc
   assert.match(toTickets, /workspace-dispatch/)
 })
 
-test('ticket-creation skills finalise a new draft with set_execution pending before naming /workspace-dispatch', () => {
+test('ticket-creation skills keep a new draft and ask the human before any set_execution pending', () => {
   for (const [name, body] of [
     ['workspace-to-tickets', toTickets],
     ['workspace-report-bug', reportBug],
   ] as const) {
     assert.match(body, /draft/, `${name} explains that a new ticket is a draft`)
+    assert.match(body, /stays? `?draft`?|leave (it|the ticket) `draft`/,
+      `${name} says a Domain Lead-created ticket stays draft`)
+    assert.match(body, /ask the human[\s\S]{0,200}?whether/i,
+      `${name} tells the Domain Lead to ask the human before finalising`)
+    assert.match(body, /only after (the human|an)\s+explicit/i,
+      `${name} finalises only after explicit human approval`)
+    assert.match(body, /not (that )?approval|is not approval/i,
+      `${name} says the earlier confirmation is not approval to finalise`)
     assert.match(body, /"action": "set_execution"/, `${name} names the set_execution action`)
     assert.match(body, /"state": "pending"/, `${name} names the pending target state`)
     assert.match(body, /Do not present `\/workspace-dispatch` as the next step/i,
       `${name} does not present /workspace-dispatch as the next step for a draft`)
     assert.ok(
       body.indexOf('set_execution') < body.indexOf('/workspace-dispatch'),
-      `${name} finalises the draft before it reports /workspace-dispatch as the next step`,
+      `${name} mentions set_execution before it names /workspace-dispatch as the next step`,
     )
   }
-  assert.match(toTickets, /Immediately after the confirmed writes/)
+  assert.equal(toTickets.includes('Immediately after the confirmed writes'), false,
+    'workspace-to-tickets no longer finalises immediately after the confirmed writes')
+  assert.match(toTickets, /Keep every ticket you just wrote as a `draft`/)
   assert.match(reportBug, /after `import_issue_apply` returns it/)
 })
 

@@ -27,9 +27,18 @@ import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import type { TaskOperations } from './task-operations.js'
-import { normalizeTaskFeature } from './task-operations.js'
+import { featureRunIntent, normalizeTaskFeature } from './task-operations.js'
+import type { FeatureRunTrigger } from './task-operations.js'
+import { needYouRowHint } from './task-stage.js'
+import type { NeedYouRowKind } from './task-stage.js'
+import { hostLanguage } from './host-language.js'
+import { classifyFeatureSchedulability, renderSchedulabilityLine } from './feature-schedulability.js'
+import { schedulabilityTickets } from './feature-schedulability-read.js'
+import type { FeatureSchedulability } from './feature-schedulability.js'
+import type { HostLanguage } from './host-language.js'
 import { isFeatureArchived } from './feature-archive.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
+import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
 import { WORKSPACE_DISPATCH_SKILL_NAME } from './skills.js'
 import { readOrchestratorFailures } from './orchestrator.js'
@@ -144,10 +153,10 @@ export function portfolioControllerPrompt(): string {
     '- action "delegate": schedule one (workspace, feature) by naming the explicit Workspace root, the feature and its Task Packet plan. Your run authority to start it is the union of the durable run authority scope and the authorized batch items: a pair inside the active run authority is schedulable on its own (batchId optional), a pair an authorized batch names is schedulable through that batch, and a pair outside both is refused. The Host issues your own run grant (authorizedBy = this Session, workspace = that root) and spawns a Run Orchestrator bound to it.',
     '',
     'Always pass the Workspace root explicitly. Never rely on or report a working directory.',
-    'A batch exists only after a human `/workspace-dispatch` invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and ready tickets.',
+    'A batch exists only after a human `/workspace-dispatch` invocation in this Session. The run authority is granted and revoked only by a human; you can read it with authority_status but never create, widen or revoke it. Before opening or delegating, read-only verify that the feature has a spec and needs a run: a ready pending ticket, a reviewed ticket awaiting integration, or a verification-failed blocked ticket. The last two need no new Task Packet input, so their plan is empty.',
     'Use the acceptance already recorded in the feature spec and tickets; never invent or widen it.',
     '',
-    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec and at least one ready Task that have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those ready pairs. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. Before calling delegate for a named pair, re-read its CURRENT readiness with superagent_portfolio action "status": the row carries ready plus planRequired (every pending Task that needs a Task Packet input). The ready list in the wake message is a snapshot and may be stale — a Task can turn pending after that scan — so build the plan for every Task in planRequired, not only the Tasks the wake named as ready. delegate re-reads that frontier and refuses a plan that misses a pending Task with plan-stale before issuing any grant; on that refusal re-read status and call delegate again with Task Packet inputs for the missing Tasks. Never invent missing acceptance, permissions, repositories or write boundaries. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
+    'While the run authority is active the Host schedules automatically: whenever this Session is idle it sweeps the authorized scope for features with a spec that need a run (a ready Task, a reviewed Task awaiting integration, or a verification-failed blocked Task) and have no active run, and wakes this Session with the "SUPERAGENT_AUTO_SCHEDULE" message naming exactly those pairs and why each one needs a run. Start each named pair with delegate and its Task Packet plan, without waiting for a per-run human command. A named pair may have an empty ready list: its Task is in review waiting for integration or blocked by a failed verification waiting for a verification-only re-run. For such a pair planRequired is empty, so delegate it with an empty plan; do not reset the ticket to pending, do not expect a Worker re-dispatch, and do not expect a second merge. Before calling delegate for a named pair, re-read its CURRENT readiness with superagent_portfolio action "status": the row carries ready plus planRequired (every pending Task that needs a Task Packet input) and runTriggers (why the feature still needs a run). The ready list in the wake message is a snapshot and may be stale — a Task can turn pending after that scan — so build the plan for every Task in planRequired, not only the Tasks the wake named as ready. delegate re-reads that frontier and refuses a plan that misses a pending Task with plan-stale before issuing any grant; on that refusal re-read status and call delegate again with Task Packet inputs for the missing Tasks. Never invent missing acceptance, permissions, repositories or write boundaries. Never add a pair the message did not name, never bypass or raise worker.globalMaxConcurrent, the per-run worker.maxConcurrent, the feature-level lease or the serial integration queue, and never retry a Host refusal. Revoking the authority only stops new starts; runs already in flight keep running to completion.',
     '',
     'You cannot create or edit tickets, change acceptance criteria, goals, non-goals or permissions, write Context authority or Context records, or change any permission boundary. Those belong to each Workspace Domain Lead, and over-privileged calls are refused by the Host.',
     'Only schedule what the human has asked for.',
@@ -555,6 +564,10 @@ export interface PortfolioControllerNeedYouRow {
   risk?: string
   /** True when the row cannot proceed before a human approves it. */
   approvalRequired?: boolean
+  /** Whether the row is a real ticket or derived (run / repair-request) state. */
+  rowKind: NeedYouRowKind
+  /** One-sentence Host guidance, generated in the Host language. */
+  hint: string
 }
 
 /** The fields the plan-frontier check reads from a Task view or run-status summary. */
@@ -606,6 +619,20 @@ export interface PortfolioControllerRunRow {
   running: string[]
   review: string[]
   unfinished: string[]
+  /**
+   * Why this feature needs a run now (`ready` / `awaiting-integration` /
+   * `verification-retry`), from the shared run-entry predicate. Re-read it
+   * through `status` before `delegate`; a feature can need a run with an
+   * empty `ready` list when a Task is awaiting integration or a
+   * verification retry.
+   */
+  runTriggers: string[]
+  /**
+   * The one shared schedulability verdict of this feature, from the same check
+   * the panel renders: whether a run may start now and, when not, the single
+   * reason plus the next step.
+   */
+  schedulability: FeatureSchedulability
   /**
    * The current `requiredPlanTaskIds` frontier: every pending Task that needs a
    * Task Packet input in a delegate plan. Re-read through `status` before
@@ -782,12 +809,23 @@ export interface PlanningRequirementRow {
   feature: string
   /** Whether the requirement has a spec file. */
   hasSpec: boolean
-  /** Whether the feature-state projection's stage is `ready`. */
+  /**
+   * Whether the Domain Lead can hand this requirement to the Portfolio
+   * Controller now: it has a spec, no run is already running / waiting, and
+   * the shared run-entry predicate matched (ready Task, Task awaiting
+   * integration, or verification-failed blocked Task).
+   */
   ready: boolean
   /** The feature-state projection's stage, when it could be derived. */
   stage?: FeatureStage
-  /** Ready Task ids (the same predicate `dispatch_options` uses). */
+  /** Ready Task ids (pending, unblocked Tasks only — unchanged semantics). */
   readyTasks: string[]
+  /** Why the feature needs a run; empty when it does not. */
+  runTriggers: FeatureRunTrigger[]
+  /** Reviewed Task ids the run would integrate. */
+  awaitingIntegrationTasks: string[]
+  /** Verification-failed blocked Task ids the run would re-verify. */
+  verificationRetryTasks: string[]
   /** Readable reason when this requirement could not be evaluated. */
   degraded?: string
 }
@@ -932,7 +970,11 @@ function signalOption(signal: AbortSignal | undefined): { signal?: AbortSignal }
  * candidate set, so status text stays unchanged otherwise.
  */
 function autoScheduleNote(state: PortfolioAutoScheduleState | undefined): string {
-  if (state === undefined || state.awaitingStart !== true) return ''
+  if (state === undefined) return ''
+  // Report the wake state while it waits for the controller, and the
+  // unschedulable verdicts even when nothing is waiting: an in-scope feature
+  // that cannot start must never be a silent "nothing to run".
+  if (state.awaitingStart !== true && state.unschedulable.length === 0) return ''
   return ` Automatic scheduling: ${state.message}`
 }
 
@@ -1046,7 +1088,10 @@ function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspace
  * row is derived, never a ticket: it carries `needs-approval` so no scheduler
  * or Domain Lead can mistake it for executable work.
  */
-function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNeedYouRow {
+function repairRequestNeedYouRow(
+  request: RepairRequest,
+  language: HostLanguage,
+): PortfolioControllerNeedYouRow {
   return {
     workspace: request.workspace,
     feature: request.feature,
@@ -1058,6 +1103,8 @@ function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNee
     kind: request.kind,
     risk: request.risk,
     approvalRequired: true,
+    rowKind: 'derived',
+    hint: needYouRowHint('repair-request', language),
   }
 }
 
@@ -1120,15 +1167,19 @@ export function createPortfolioControllerOperations(
   async function boundPlanningWorkspace(agent: Agent): Promise<WorkspaceSummary | undefined> {
     const sessionId = String(agent.session.header.id)
     const listing = await workspace.list()
-    return listing.workspaces.find(candidate => candidate.planningSessionId === sessionId)
+    // 1:1: a Domain Lead Session serves exactly one Workspace. Resolve the
+    // unique binding, never the first `find()` match; an ambiguous legacy
+    // state names no Workspace and the caller refuses instead of guessing.
+    return uniqueBoundWorkspace(listing.workspaces, sessionId)
   }
 
   /**
-   * The requirements under one Workspace root. A row is runnable only when the
-   * shared feature-state projection says `stage === 'ready'`: a spec and at
-   * least one ready Task are necessary, but a running / waiting feature is not
-   * runnable even while it still has ready tickets. A feature whose readiness
-   * cannot be read is still listed, marked degraded.
+   * The requirements under one Workspace root. A row is runnable when the
+   * shared run-entry predicate finds a ready Task, a reviewed Task awaiting
+   * integration, or a verification-failed blocked Task, and the feature-state
+   * projection does not say a run is already running / waiting. A running or
+   * waiting feature stays non-runnable even while it still has ready tickets.
+   * A feature whose readiness cannot be read is still listed, marked degraded.
    */
   async function planningRequirementRows(
     root: string,
@@ -1139,7 +1190,15 @@ export function createPortfolioControllerOperations(
     const rows: PlanningRequirementRow[] = []
     for (const feature of features) {
       signal?.throwIfAborted()
-      const row: PlanningRequirementRow = { feature, hasSpec: false, ready: false, readyTasks: [] }
+      const row: PlanningRequirementRow = {
+        feature,
+        hasSpec: false,
+        ready: false,
+        readyTasks: [],
+        runTriggers: [],
+        awaitingIntegrationTasks: [],
+        verificationRetryTasks: [],
+      }
       try {
         const spec = await stat(join(root, '.scratch', feature, 'spec.md'))
         row.hasSpec = spec.isFile()
@@ -1150,10 +1209,14 @@ export function createPortfolioControllerOperations(
             workspace: root,
             ...signalOption(signal),
           })
-          row.readyTasks = [...readiness.ready]
-          // The same projection the panel reads decides runnability: a
-          // running / waiting feature can carry ready tickets and still must
-          // not be started from the panel.
+          const intent = featureRunIntent(readiness)
+          row.readyTasks = [...intent.ready]
+          row.runTriggers = [...intent.triggers]
+          row.awaitingIntegrationTasks = [...intent.awaitingIntegration]
+          row.verificationRetryTasks = [...intent.verificationRetry]
+          // The same projection the panel reads still decides whether a run is
+          // already in flight: a running / waiting feature must not be started
+          // again even when the widened entry predicate matches.
           const state = await planningFeatureStateOperations().feature({
             agent,
             workspace: root,
@@ -1161,7 +1224,7 @@ export function createPortfolioControllerOperations(
             ...signalOption(signal),
           })
           row.stage = state.stage
-          row.ready = state.stage === 'ready'
+          row.ready = intent.needsRun && state.stage !== 'running' && state.stage !== 'waiting'
         }
       } catch (error) {
         row.degraded = errorText(error)
@@ -1341,7 +1404,9 @@ export function createPortfolioControllerOperations(
   /**
    * Read-only checks shared by batch_authorize, batch_open and delegate: the
    * Workspace root must be a known Superagent Workspace, the feature must
-   * have a spec and at least one ready ticket.
+   * have a spec, and the shared run-entry predicate must find a reason to run
+   * it (a ready ticket, a reviewed ticket awaiting integration, or a
+   * verification-failed blocked ticket).
    */
   async function requireReadyBatchPair(
     agent: Agent,
@@ -1368,10 +1433,18 @@ export function createPortfolioControllerOperations(
       if (!spec.isFile()) throw new Error('not a file')
     } catch (error) {
       if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        // The same verdict sentence the panel shows, not a second wording.
         throw new WorkspaceOperationError(
           'invalid-request',
-          `Feature ${JSON.stringify(feature)} cannot be scheduled: no spec at .scratch/${feature}/spec.md. `
-            + 'The Portfolio Controller only schedules a feature that already has a spec.',
+          renderSchedulabilityLine(
+            classifyFeatureSchedulability({
+              feature,
+              hasSpec: false,
+              needsRun: false,
+              ticketCount: 0,
+            }),
+            hostLanguage(ctx),
+          ),
         )
       }
       throw error
@@ -1382,11 +1455,27 @@ export function createPortfolioControllerOperations(
       workspace: root,
       ...signalOption(signal),
     })
-    if (readiness.ready.length === 0) {
+    const intent = featureRunIntent(readiness)
+    if (!intent.needsRun) {
+      // Name the one reason: no tickets / non-compliant tickets / no ticket can
+      // start now. The panel renders this exact sentence for the same feature.
       throw new WorkspaceOperationError(
         'invalid-request',
-        `Feature ${JSON.stringify(feature)} has no ready Task to schedule; the controller delegates only when the feature has a ready ticket.`,
-        { ready: readiness.ready, ineligible: readiness.ineligible },
+        renderSchedulabilityLine(
+          classifyFeatureSchedulability({
+            feature,
+            hasSpec: true,
+            needsRun: false,
+            ticketCount: readiness.tasks.length,
+            tickets: schedulabilityTickets(readiness.tasks),
+          }),
+          hostLanguage(ctx),
+        ),
+        {
+          ready: readiness.ready,
+          ineligible: readiness.ineligible,
+          runTriggers: intent.triggers,
+        },
       )
     }
     return { workspace: root, feature }
@@ -1443,8 +1532,11 @@ export function createPortfolioControllerOperations(
 
   /**
    * Resolve the human's "all ready" command: every known Workspace feature
-   * that has a spec and at least one ready ticket. Features already named by
-   * a pending or started batch item are excluded when the batch is written.
+   * that has a spec and at least one ready ticket. The command's established
+   * meaning is pending-ready work only; it deliberately does not pick up
+   * review / verification-retry features (the automatic scheduler and the
+   * explicit run-requirement handoff do). Features already named by a pending
+   * or started batch item are excluded when the batch is written.
    */
   async function allReadyBatchPairs(
     agent: Agent,
@@ -1943,18 +2035,16 @@ export function createPortfolioControllerOperations(
       }
       const feature = row.feature
       if (!row.ready) {
-        const inProgressWithReadyTickets = row.stage !== undefined
-          && row.stage !== 'ready'
-          && row.readyTasks.length > 0
+        const inProgress = row.stage === 'running' || row.stage === 'waiting'
         throw new WorkspaceOperationError(
           'requirement-not-runnable',
           row.degraded !== undefined
             ? `Requirement ${JSON.stringify(feature)} cannot be run because its readiness could not be read: ${row.degraded}`
             : !row.hasSpec
               ? `Requirement ${JSON.stringify(feature)} cannot be run: it has no spec at .scratch/${feature}/spec.md.`
-              : inProgressWithReadyTickets
+              : inProgress
                 ? `Requirement ${JSON.stringify(feature)} cannot be run: its stage is ${row.stage}, not ready. A running or waiting feature cannot be started again from the panel even while it still has ready tickets.`
-                : `Requirement ${JSON.stringify(feature)} cannot be run: it has no ready Task (a spec and at least one ready ticket are required).`,
+                : `Requirement ${JSON.stringify(feature)} cannot be run: it has no ready Task, no reviewed Task awaiting integration, and no verification-failed blocked Task to retry (a spec and at least one runnable ticket are required).`,
         )
       }
       let controller: PortfolioControllerSessionResult
@@ -2012,6 +2102,7 @@ export function createPortfolioControllerOperations(
     async needYou(input) {
       assertController(input.agent)
       input.signal?.throwIfAborted()
+      const language = hostLanguage(ctx)
       const listing = await targets(input.workspace)
       const rows: PortfolioControllerNeedYouRow[] = []
       const warnings: string[] = []
@@ -2030,6 +2121,8 @@ export function createPortfolioControllerOperations(
               title: task.title,
               execution: task.execution,
               ...(task.waitsFor === undefined ? {} : { waitsFor: task.waitsFor }),
+              rowKind: task.rowKind,
+              hint: task.hint,
             })
           }
         } catch (error) {
@@ -2045,7 +2138,7 @@ export function createPortfolioControllerOperations(
         for (const target of listing) {
           input.signal?.throwIfAborted()
           for (const request of openMajorRepairRequests(ledger, target.root)) {
-            rows.push(repairRequestNeedYouRow(request))
+            rows.push(repairRequestNeedYouRow(request, language))
             repairRows += 1
           }
         }
@@ -2134,7 +2227,9 @@ export function createPortfolioControllerOperations(
         actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
       }))
       const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'
-      const needYou = approvalRequired ? repairRequestNeedYouRow(outcome.request) : undefined
+      const needYou = approvalRequired
+        ? repairRequestNeedYouRow(outcome.request, hostLanguage(ctx))
+        : undefined
       const action = outcome.created ? 'Recorded' : 'Updated the open'
       const lines = [
         `${action} repair request ${outcome.request.id} for ${workspaceRoot} ${feature} ${task} `
@@ -2193,6 +2288,8 @@ export function createPortfolioControllerOperations(
               running: result.running,
               review: result.review,
               unfinished: result.unfinished,
+              runTriggers: [...result.runTriggers],
+              schedulability: result.schedulability,
               planRequired: requiredPlanTaskIds(result.taskSummaries),
               message: result.message,
             })
@@ -2209,7 +2306,12 @@ export function createPortfolioControllerOperations(
         message: (rows.length === 0
           ? `No run status across ${listing.length} Workspace(s).`
           : rows.map(row => `${row.workspace} ${row.feature}: ${row.status}`
-            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`).join('; '))
+            + `${row.stopReason === undefined ? '' : ` (${row.stopReason})`}`
+            + (row.schedulability.schedulable
+              || row.schedulability.reason === 'run-active'
+              || row.schedulability.reason === 'archived'
+              ? ''
+              : ` — ${renderSchedulabilityLine(row.schedulability, hostLanguage(ctx))}`)).join('; '))
           + autoScheduleNote(autoSchedule),
       }
     },
@@ -2243,7 +2345,8 @@ export function createPortfolioControllerOperations(
             ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
             : ' Inside this scope the controller may start a run without a per-run human command, according to the '
               + 'union with the authorized batch items. While this Session is idle the Host sweeps this scope for '
-              + 'ready features with no active run and wakes the Session to schedule them automatically.')
+              + 'features that need a run (ready, awaiting integration, or awaiting a verification retry) with no '
+              + 'active run and wakes the Session to schedule them automatically.')
           + autoScheduleNote(autoSchedule),
       }
     },

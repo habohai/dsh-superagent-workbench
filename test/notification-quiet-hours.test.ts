@@ -1,0 +1,658 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
+import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
+import type { MemoryConversationDirectory } from '../src/conversation-directory.js'
+import type { NotifyEvent } from '../src/notification-events.js'
+import {
+  assessQuietHours,
+  isQuietHoursMinute,
+  nextDigestAtMs,
+  normalizeClockTime,
+  normalizeQuietHoursConfig,
+  parseClockTime,
+  quietHoursAllowsKind,
+  resolveQuietHours,
+} from '../src/notification-quiet-hours.js'
+import { createNotificationPolicy, normalizeNotifyConfig } from '../src/notification-policy.js'
+import type { NotificationPolicy, NotifyConfigInput } from '../src/notification-policy.js'
+import { createNotificationSender } from '../src/notification-send.js'
+import { createNotifyOperations } from '../src/notify-operations.js'
+import { dedupeKey, NotificationStore, subscribe } from '../src/notification-store.js'
+import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
+
+const FEATURE = 'demo'
+
+/** Local times around the default 22:00–08:00 Asia/Shanghai quiet window. */
+const AT_2000 = Date.parse('2026-12-21T20:00:00+08:00')
+const AT_2155 = Date.parse('2026-12-21T21:55:00+08:00')
+const AT_2159 = Date.parse('2026-12-21T21:59:00+08:00')
+const AT_2200 = Date.parse('2026-12-21T22:00:00+08:00')
+const AT_2230 = Date.parse('2026-12-21T22:30:00+08:00')
+const AT_2300 = Date.parse('2026-12-21T23:00:00+08:00')
+const AT_2330 = Date.parse('2026-12-21T23:30:00+08:00')
+const AT_0200 = Date.parse('2026-12-22T02:00:00+08:00')
+const AT_0500 = Date.parse('2026-12-22T05:00:00+08:00')
+const AT_0759 = Date.parse('2026-12-22T07:59:00+08:00')
+const AT_0800 = Date.parse('2026-12-22T08:00:00+08:00')
+const AT_0801 = Date.parse('2026-12-22T08:01:00+08:00')
+const AT_0900 = Date.parse('2026-12-22T09:00:00+08:00')
+
+interface ChatSpec {
+  chatId: string
+  threadId: string
+  sessionId: string
+}
+
+const CHAT: ChatSpec = {
+  chatId: 'oc_quiet_default',
+  threadId: 'om_quiet_default',
+  sessionId: 'quiet-default',
+}
+
+const OTHER: ChatSpec = {
+  chatId: 'oc_quiet_other',
+  threadId: 'om_quiet_other',
+  sessionId: 'quiet-other',
+}
+
+interface Harness {
+  root: string
+  workspace: string
+  store: NotificationStore
+  directory: MemoryConversationDirectory
+  policy: NotificationPolicy
+  sent: NotifyTransportMessage[]
+  warnings: string[]
+  clock: number
+  setNow: (milliseconds: number) => void
+  subscribe: (chat: ChatSpec, feature?: string) => Promise<void>
+  pending: () => Promise<Awaited<ReturnType<NotificationStore['read']>>['pending']>
+  close: () => Promise<void>
+}
+
+async function harness(options: { config?: NotifyConfigInput; clock?: number } = {}): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), 'notification-quiet-hours-'))
+  const workspace = join(root, 'workspace')
+  const directory = createMemoryConversationDirectory([
+    { conversation: { chatId: CHAT.chatId, threadId: CHAT.threadId }, sessionId: CHAT.sessionId },
+    { conversation: { chatId: OTHER.chatId, threadId: OTHER.threadId }, sessionId: OTHER.sessionId },
+  ])
+  const store = new NotificationStore(join(root, 'notifications.json'))
+  const state = { clock: options.clock ?? AT_2330 }
+  const sent: NotifyTransportMessage[] = []
+  const warnings: string[] = []
+  const transport: NotifyTransport = {
+    name: 'recording',
+    async send(message) {
+      sent.push(message)
+      return { delivered: true }
+    },
+  }
+  const operations = createNotifyOperations({
+    store,
+    directory,
+    language: 'en',
+    now: () => state.clock,
+  })
+  const sender = createNotificationSender({
+    store,
+    operations,
+    transport,
+    language: 'en',
+    warn: message => warnings.push(message),
+  })
+  const policy = createNotificationPolicy({
+    store,
+    operations,
+    sender,
+    config: options.config,
+    now: () => state.clock,
+    warn: message => warnings.push(message),
+  })
+  return {
+    root,
+    workspace,
+    store,
+    directory,
+    policy,
+    sent,
+    warnings,
+    get clock() {
+      return state.clock
+    },
+    setNow: (milliseconds) => {
+      state.clock = milliseconds
+    },
+    subscribe: async (chat, feature = FEATURE) => {
+      await store.run(current => subscribe(current, {
+        chatId: chat.chatId,
+        threadId: chat.threadId,
+        workspace,
+        feature,
+        by: 'human',
+        at: new Date(state.clock).toISOString(),
+      }))
+    },
+    pending: async () => (await store.read()).pending,
+    close: async () => {
+      await rm(root, { recursive: true, force: true })
+    },
+  }
+}
+
+function ticket(feature: string, id: string, execution = 'done'): NotifyEvent['tickets'][number] {
+  return {
+    id,
+    title: `${id} title`,
+    execution,
+    file: `.scratch/${feature}/issues/${id}.md`,
+  }
+}
+
+function completedEvent(
+  workspace: string,
+  feature: string,
+  version: string,
+  tickets: readonly string[],
+): NotifyEvent {
+  return {
+    kind: 'run.completed',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: tickets.map(id => ticket(feature, id)),
+    review: { verdict: 'pass', cycle: Number(version.split('-').at(-1) ?? 2) },
+  }
+}
+
+function needsHumanEvent(
+  workspace: string,
+  feature: string,
+  id: string,
+  version: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: [ticket(feature, id, 'blocked')],
+  }
+}
+
+function failedEvent(workspace: string, feature: string, id: string, version: string): NotifyEvent {
+  return {
+    kind: 'run.failed',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: [ticket(feature, id, 'blocked')],
+    verificationFailures: 2,
+  }
+}
+
+function batchEvent(workspace: string, feature: string, version: string): NotifyEvent {
+  return {
+    kind: 'batch.advanced',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: [ticket(feature, `batch-${feature}`)],
+    batch: { batchId: 'batch-1', reviewPassedAt: new Date(AT_2300).toISOString() },
+  }
+}
+
+function bulletLines(text: string): number {
+  return text.split('\n').filter(line => line.startsWith('- [')).length
+}
+
+function featureBulletLines(text: string, feature: string): number {
+  const lines = text.split('\n')
+  const start = lines.findIndex(line => line.startsWith(`feature ${feature} (`))
+  if (start < 0) return 0
+  let count = 0
+  for (let index = start + 1; index < lines.length; index += 1) {
+    if (lines[index].startsWith('feature ')) break
+    if (lines[index].startsWith('- [')) count += 1
+  }
+  return count
+}
+
+test('quiet windows cross midnight and treat start as inclusive and end as exclusive', () => {
+  assert.equal(isQuietHoursMinute(22 * 60, '22:00', '08:00'), true, '22:00 is the inclusive start')
+  assert.equal(isQuietHoursMinute(21 * 60 + 59, '22:00', '08:00'), false, '21:59 is still daytime')
+  assert.equal(isQuietHoursMinute(23 * 60 + 30, '22:00', '08:00'), true, '23:30 spans midnight')
+  assert.equal(isQuietHoursMinute(2 * 60, '22:00', '08:00'), true, '02:00 is after midnight')
+  assert.equal(isQuietHoursMinute(5 * 60, '22:00', '08:00'), true, '05:00 is before the end')
+  assert.equal(isQuietHoursMinute(7 * 60 + 59, '22:00', '08:00'), true, '07:59 is still quiet')
+  assert.equal(isQuietHoursMinute(8 * 60, '22:00', '08:00'), false, '08:00 is the exclusive end')
+  assert.equal(isQuietHoursMinute(9 * 60, '22:00', '08:00'), false, '09:00 is daytime')
+  assert.equal(isQuietHoursMinute(9 * 60, '09:00', '17:00'), true, 'same-day windows work too')
+  assert.equal(isQuietHoursMinute(17 * 60, '09:00', '17:00'), false)
+  assert.equal(isQuietHoursMinute(10 * 60, '10:00', '10:00'), false, 'an empty window is never quiet')
+})
+
+test('clock parsing and normalization accept HH:MM and reject invalid values', () => {
+  assert.equal(parseClockTime('22:00'), 1_320)
+  assert.equal(parseClockTime('8:05'), 485)
+  assert.equal(parseClockTime('24:00'), undefined)
+  assert.equal(parseClockTime('22:60'), undefined)
+  assert.equal(parseClockTime('22:0'), undefined)
+  assert.equal(normalizeClockTime('7:05', '08:00'), '07:05')
+  assert.equal(normalizeClockTime('bad', '08:00'), '08:00')
+  assert.equal(normalizeClockTime(undefined, '22:00'), '22:00')
+})
+
+test('the default config judges 22:00-08:00 in Asia/Shanghai and targets 08:00 for the digest', () => {
+  const config = normalizeQuietHoursConfig()
+  assert.deepEqual(config, DEFAULT_NOTIFY_CONFIG.quietHours)
+  assert.equal(config.timeZone, 'Asia/Shanghai')
+  assert.equal(config.digestAt, '08:00')
+
+  assert.equal(assessQuietHours(config, AT_2159).quiet, false)
+  assert.equal(assessQuietHours(config, AT_2200).quiet, true)
+  assert.equal(assessQuietHours(config, AT_2330).quiet, true)
+  assert.equal(assessQuietHours(config, AT_0200).quiet, true)
+  assert.equal(assessQuietHours(config, AT_0500).quiet, true)
+  assert.equal(assessQuietHours(config, AT_0759).quiet, true)
+  assert.equal(assessQuietHours(config, AT_0800).quiet, false)
+  assert.equal(assessQuietHours(config, AT_0900).quiet, false)
+
+  assert.equal(assessQuietHours(config, AT_2330).digestAtMs, AT_0800)
+  assert.equal(nextDigestAtMs(config, AT_2330), AT_0800)
+  assert.equal(nextDigestAtMs(config, AT_0200), AT_0800)
+  assert.equal(nextDigestAtMs(config, AT_0500), AT_0800)
+  assert.equal(nextDigestAtMs(config, AT_0900), Date.parse('2026-12-23T08:00:00+08:00'))
+})
+
+test('the digest time defaults to the end of the window and can be overridden', () => {
+  assert.equal(normalizeQuietHoursConfig({ end: '07:15' }).digestAt, '07:15')
+  assert.equal(normalizeQuietHoursConfig({ end: '07:15', digestAt: '08:00' }).digestAt, '08:00')
+  assert.equal(normalizeQuietHoursConfig({ timeZone: 'UTC' }).timeZone, 'UTC')
+  assert.equal(normalizeQuietHoursConfig({ timeZone: 'not/a-zone' }).timeZone, 'Asia/Shanghai')
+})
+
+test('allow lists accept short labels and full event kinds, and an empty list stays empty', () => {
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: [] }).allow, [])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['needs-human', 'failed'] }).allow,
+    ['needs-human', 'failed'])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['run.needs-human', 'batch.advanced'] }).allow,
+    ['run.needs-human', 'batch.advanced'])
+  assert.deepEqual(normalizeQuietHoursConfig({ allow: ['nonsense' as never, 'failed', 'failed'] }).allow, ['failed'])
+
+  const kinds = normalizeQuietHoursConfig({ allow: ['needs-human', 'failed'] }).allow
+  assert.equal(quietHoursAllowsKind(kinds, 'run.needs-human'), true)
+  assert.equal(quietHoursAllowsKind(kinds, 'run.failed'), true)
+  assert.equal(quietHoursAllowsKind(kinds, 'run.completed'), false)
+  assert.equal(quietHoursAllowsKind([], 'run.needs-human'), false)
+})
+
+test('per-chat overrides change only the named chat and inherit omitted fields', () => {
+  const config = normalizeQuietHoursConfig({
+    perChat: {
+      [OTHER.chatId]: { enabled: false },
+      'oc_short_window': { start: '23:00', end: '07:00', allow: [] },
+    },
+  })
+  const base = resolveQuietHours(config, CHAT.chatId)
+  const disabled = resolveQuietHours(config, OTHER.chatId)
+  const short = resolveQuietHours(config, 'oc_short_window')
+  const unknown = resolveQuietHours(config, 'oc_unknown')
+
+  assert.deepEqual(base, {
+    enabled: true,
+    start: '22:00',
+    end: '08:00',
+    allow: ['needs-human'],
+    digestAt: '08:00',
+    timeZone: 'Asia/Shanghai',
+  })
+  assert.equal(disabled.enabled, false, 'enabled:false makes that chat use daytime rules')
+  assert.equal(short.start, '23:00')
+  assert.equal(short.end, '07:00')
+  assert.deepEqual(short.allow, [])
+  assert.equal(short.digestAt, '08:00', 'digestAt stays global')
+  assert.deepEqual(unknown, base, 'a chat without an override uses the global values')
+
+  const masterOff = normalizeQuietHoursConfig({
+    enabled: false,
+    perChat: { [OTHER.chatId]: { enabled: true } },
+  })
+  assert.equal(resolveQuietHours(masterOff, OTHER.chatId).enabled, false,
+    'the global switch cannot be re-enabled per chat')
+})
+
+test('at night needs-human sends immediately while the other three kinds wait for pending', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT)
+    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    assert.equal(human.outcome, 'sent')
+    assert.equal(h.sent.length, 1, 'needs-human bypasses quiet hours')
+
+    const completed = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    const batch = await h.policy.submit(batchEvent(h.workspace, FEATURE, 'batch:batch-1:pass'))
+    const failed = await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    assert.equal(completed.outcome, 'buffered')
+    assert.equal(batch.outcome, 'buffered')
+    assert.equal(failed.outcome, 'buffered')
+    assert.equal(h.sent.length, 1, 'the three non-allowed kinds are not sent at night')
+
+    const pending = await h.pending()
+    assert.equal(pending.length, 3)
+    for (const entry of pending) {
+      assert.equal(entry.reason, 'quiet-hours')
+      assert.equal(entry.dueAt, new Date(AT_0800).toISOString())
+    }
+    assert.deepEqual(pending.map(entry => entry.eventKind).sort(),
+      ['batch.advanced', 'run.completed', 'run.failed'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('at 08:00 exactly one digest goes out, grouped by feature with at most two lines each', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
+      await h.subscribe(CHAT, feature)
+    }
+    const events: NotifyEvent[] = [
+      completedEvent(h.workspace, 'feature-a', 'completed:review-2', ['a1']),
+      completedEvent(h.workspace, 'feature-a', 'completed:review-3', ['a2']),
+      batchEvent(h.workspace, 'feature-a', 'batch:batch-1:pass'),
+      failedEvent(h.workspace, 'feature-a', 'a3', 'failed:a3:2'),
+      completedEvent(h.workspace, 'feature-b', 'completed:review-2', ['b1']),
+      batchEvent(h.workspace, 'feature-b', 'batch:batch-1:pass'),
+      completedEvent(h.workspace, 'feature-c', 'completed:review-2', ['c1']),
+      completedEvent(h.workspace, 'feature-d', 'completed:review-2', ['d1']),
+      batchEvent(h.workspace, 'feature-d', 'batch:batch-1:pass'),
+      failedEvent(h.workspace, 'feature-d', 'd2', 'failed:d2:2'),
+    ]
+    for (const event of events) await h.policy.submit(event)
+    assert.equal(h.sent.length, 0, 'ten night events produce no message')
+    assert.equal((await h.pending()).length, 10)
+
+    const early = await h.policy.tick({ now: AT_0759 })
+    assert.equal(early.sent.length, 0, 'nothing goes out one minute early')
+    assert.equal(h.sent.length, 0)
+
+    const digest = await h.policy.tick({ now: AT_0800 })
+    assert.equal(digest.sent.length + digest.digests.length, 1, 'the morning emits exactly one digest')
+    assert.equal(h.sent.length, 1)
+    const text = h.sent[0].text
+    assert.match(text, /\[Superagent event digest\]/u)
+    assert.match(text, /10 more event\(s\) were folded into this single digest/u)
+    assert.match(text, /feature feature-a \(4\):/u)
+    assert.match(text, /feature feature-d \(3\):/u)
+    assert.equal(bulletLines(text), 7, 'two lines for each of four features, two of them capped')
+    for (const feature of ['feature-a', 'feature-b', 'feature-c', 'feature-d']) {
+      assert.ok(featureBulletLines(text, feature) <= 2, `${feature} shows at most two lines`)
+    }
+    assert.equal(featureBulletLines(text, 'feature-a'), 2)
+    assert.equal(featureBulletLines(text, 'feature-d'), 2)
+    assert.match(text, /2 more event\(s\) of this feature were folded/u)
+    assert.match(text, /1 more event\(s\) of this feature were folded/u)
+
+    assert.equal((await h.pending()).length, 0)
+    const state = await h.store.read()
+    assert.equal(Object.keys(state.lastSent).length, 9, 'each feature/kind dedupe slot is recorded')
+  } finally {
+    await h.close()
+  }
+})
+
+test('cross-midnight submissions at 02:00 and 05:00 share the 08:00 digest, while 09:00 is daytime', async () => {
+  const h = await harness({ clock: AT_0200 })
+  try {
+    await h.subscribe(CHAT, 'night-early')
+    await h.subscribe(CHAT, 'night-late')
+    await h.subscribe(CHAT, 'morning')
+    await h.policy.submit(completedEvent(h.workspace, 'night-early', 'completed:review-2', ['e1']))
+    h.setNow(AT_0500)
+    await h.policy.submit(completedEvent(h.workspace, 'night-late', 'completed:review-2', ['l1']))
+    let pending = await h.pending()
+    assert.equal(pending.length, 2)
+    assert.deepEqual(pending.map(entry => entry.reason), ['quiet-hours', 'quiet-hours'])
+    assert.deepEqual(pending.map(entry => entry.dueAt),
+      [new Date(AT_0800).toISOString(), new Date(AT_0800).toISOString()])
+
+    h.setNow(AT_0900)
+    await h.policy.submit(completedEvent(h.workspace, 'morning', 'completed:review-2', ['m1']))
+    pending = await h.pending()
+    const morning = pending.find(entry => entry.feature === 'morning')
+    assert.equal(morning?.reason, 'coalesce-window', '09:00 is not quiet; the daytime window applies')
+    assert.equal(morning?.dueAt, new Date(AT_0900 + 10 * 60_000).toISOString())
+    assert.equal(h.sent.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the boundaries: 22:00 is quiet and 08:00 is not', async () => {
+  const start = await harness({ clock: AT_2200 })
+  try {
+    await start.subscribe(CHAT)
+    await start.policy.submit(completedEvent(start.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    const pending = await start.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours', '22:00 exactly is inside the inclusive start')
+    assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
+    assert.equal(start.sent.length, 0)
+  } finally {
+    await start.close()
+  }
+
+  const end = await harness({ clock: AT_0800 })
+  try {
+    await end.subscribe(CHAT)
+    await end.policy.submit(completedEvent(end.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    const pending = await end.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'coalesce-window', '08:00 exactly is outside the exclusive end')
+    assert.equal(pending[0].dueAt, new Date(AT_0800 + 10 * 60_000).toISOString())
+    assert.equal(end.sent.length, 0)
+  } finally {
+    await end.close()
+  }
+})
+
+test('allow: [] suppresses every kind at night and still emits one digest in the morning', async () => {
+  const h = await harness({ clock: AT_2330, config: { quietHours: { allow: [] } } })
+  try {
+    await h.subscribe(CHAT)
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    assert.equal(h.sent.length, 0, 'an empty allow list lets nothing through')
+    assert.equal((await h.pending()).length, 3)
+
+    const digest = await h.policy.tick({ now: AT_0800 })
+    assert.equal(digest.digests.length, 1)
+    assert.match(h.sent[0].text, /needs a human/u)
+    assert.match(h.sent[0].text, /1 more event\(s\) of this feature were folded/u)
+    const state = await h.store.read()
+    assert.equal(Object.keys(state.lastSent).length, 3, 'all three suppressed kinds are still recorded')
+    assert.equal((await h.pending()).length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('allow with needs-human and failed lets exactly those two through', async () => {
+  const h = await harness({
+    clock: AT_2330,
+    config: { quietHours: { allow: ['needs-human', 'failed'] } },
+  })
+  try {
+    await h.subscribe(CHAT)
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(h.sent.length, 2, 'both allowed kinds are delivered immediately')
+    const pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].eventKind, 'run.completed')
+    assert.equal(pending[0].reason, 'quiet-hours')
+
+    await h.policy.tick({ now: AT_0800 })
+    assert.equal(h.sent.length, 3, 'the completed event leaves in the morning digest')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a perChat override affects only that chat; an uncovered chat keeps the global window', async () => {
+  const h = await harness({
+    clock: AT_2330,
+    config: { quietHours: { perChat: { [OTHER.chatId]: { enabled: false } } } },
+  })
+  try {
+    await h.subscribe(CHAT)
+    await h.subscribe(OTHER)
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(h.sent.length, 0)
+
+    const pending = await h.pending()
+    assert.equal(pending.length, 2)
+    const quiet = pending.find(entry => entry.chatId === CHAT.chatId)
+    const daytime = pending.find(entry => entry.chatId === OTHER.chatId)
+    assert.equal(quiet?.reason, 'quiet-hours')
+    assert.equal(quiet?.dueAt, new Date(AT_0800).toISOString())
+    assert.equal(daytime?.reason, 'coalesce-window')
+    assert.equal(daytime?.dueAt, new Date(AT_2330 + 10 * 60_000).toISOString())
+
+    const daytimeTick = await h.policy.tick({ now: AT_2330 + 10 * 60_000 })
+    assert.equal(daytimeTick.sent.length, 1, 'the daytime chat gets its coalesced message')
+    assert.equal(h.sent[0].chatId, OTHER.chatId)
+    assert.equal((await h.pending()).length, 1, 'the quiet chat is untouched')
+
+    await h.policy.tick({ now: AT_0800 })
+    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent[1].chatId, CHAT.chatId, 'the quiet chat gets the morning digest')
+    assert.equal((await h.pending()).length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a perChat allow override suppresses needs-human for that chat only', async () => {
+  const h = await harness({
+    clock: AT_2330,
+    config: { quietHours: { perChat: { [OTHER.chatId]: { allow: [] } } } },
+  })
+  try {
+    await h.subscribe(CHAT)
+    await h.subscribe(OTHER)
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    assert.equal(h.sent.length, 1)
+    assert.equal(h.sent[0].chatId, CHAT.chatId, 'only the chat that still allows needs-human is sent')
+    const pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].chatId, OTHER.chatId)
+    assert.equal(pending[0].reason, 'quiet-hours')
+
+    await h.policy.tick({ now: AT_0800 })
+    assert.equal(h.sent.length, 2)
+    assert.equal(h.sent[1].chatId, OTHER.chatId)
+  } finally {
+    await h.close()
+  }
+})
+
+test('enabled: false uses the daytime rules and creates no quiet-hours pending', async () => {
+  const h = await harness({ clock: AT_2330, config: { quietHours: { enabled: false } } })
+  try {
+    await h.subscribe(CHAT)
+    await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    await h.policy.submit(failedEvent(h.workspace, FEATURE, '02-second', 'failed:02-second:2'))
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    await h.policy.submit(batchEvent(h.workspace, FEATURE, 'batch:batch-1:pass'))
+    assert.equal(h.sent.length, 2, 'the two urgent kinds still bypass the coalescing window')
+    const pending = await h.pending()
+    assert.equal(pending.length, 2, 'only the two windowed kinds wait, exactly as in daytime')
+    assert.ok(pending.every(entry => entry.reason === 'coalesce-window'))
+    assert.ok(pending.every(entry => entry.reason !== 'quiet-hours'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('events queued at night are not sent again after the digest records their versions', async () => {
+  const h = await harness({ clock: AT_2330 })
+  try {
+    await h.subscribe(CHAT)
+    const event = completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first'])
+    assert.equal((await h.policy.submit(event)).buffered, 1)
+    const duplicate = await h.policy.submit(event)
+    assert.equal(duplicate.buffered, 0, 'the same version is not queued twice')
+    assert.equal((await h.pending()).length, 1)
+
+    await h.policy.tick({ now: AT_0800 })
+    assert.equal(h.sent.length, 1)
+    const sentState = await h.store.read()
+    assert.equal(
+      sentState.lastSent[dedupeKey({
+        chatId: CHAT.chatId,
+        workspace: h.workspace,
+        feature: FEATURE,
+        eventKind: 'run.completed',
+      })],
+      'completed:review-2',
+      'the digest records the queued state version',
+    )
+
+    h.setNow(AT_0801)
+    const again = await h.policy.submit(event)
+    assert.equal(again.outcome, 'suppressed')
+    assert.equal(h.sent.length, 1, 'the same version is not re-sent after the digest')
+    assert.equal((await h.pending()).length, 0)
+
+    await h.policy.tick({ now: AT_0900 })
+    assert.equal(h.sent.length, 1, 'later ticks stay silent')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a daytime window that comes due after 22:00 is deferred to the morning digest', async () => {
+  const h = await harness({ clock: AT_2155 })
+  try {
+    await h.subscribe(CHAT)
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    let pending = await h.pending()
+    assert.equal(pending[0].reason, 'coalesce-window')
+    assert.equal(pending[0].dueAt, new Date(AT_2155 + 10 * 60_000).toISOString())
+
+    const quietTick = await h.policy.tick({ now: AT_2155 + 10 * 60_000 })
+    assert.equal(quietTick.sent.length, 0, 'the window expired inside quiet hours, so nothing is sent')
+    pending = await h.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].reason, 'quiet-hours')
+    assert.equal(pending[0].dueAt, new Date(AT_0800).toISOString())
+
+    await h.policy.tick({ now: AT_0800 })
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /folded into this single digest/u)
+    assert.equal((await h.pending()).length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('normalizeNotifyConfig fills quiet hours without disturbing its sibling sections', () => {
+  const config = normalizeNotifyConfig({ quietHours: { allow: [] } })
+  assert.equal(config.coalesce.windowMs, DEFAULT_NOTIFY_CONFIG.coalesce.windowMs)
+  assert.equal(config.bucket.capacity, DEFAULT_NOTIFY_CONFIG.bucket.capacity)
+  assert.deepEqual(config.quietHours.allow, [])
+  assert.equal(config.quietHours.enabled, true)
+  assert.equal(config.quietHours.start, '22:00')
+  assert.equal(config.quietHours.end, '08:00')
+  assert.equal(config.quietHours.digestAt, '08:00')
+  assert.equal(config.quietHours.timeZone, 'Asia/Shanghai')
+  assert.deepEqual(config.quietHours.perChat, {})
+})

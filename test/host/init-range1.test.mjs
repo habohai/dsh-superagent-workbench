@@ -61,10 +61,18 @@ async function freshDir(label) {
 async function createWorkspace(label, title = `${label} workbench`) {
   const base = await freshDir(label)
   const workspace = join(base, 'workspace')
-  const agent = await newAgent(`${label}-main`, base)
-  const created = await callPanel(ctx, agent, { action: 'create', path: workspace, title })
+  const initiator = await newAgent(`${label}-main`, base)
+  const created = await callPanel(ctx, initiator, { action: 'create', path: workspace, title })
   assert.equal(created.ok, true, created.text)
-  return { workspace: await realpath(workspace), agent, base }
+  // The initiator is not bound: create bound a fresh Domain Lead, which is
+  // the Session that runs initialization from now on.
+  const planningSessionId = created.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, `${label}-main`)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return { workspace: await realpath(workspace), agent, initiator, planningSessionId, base }
 }
 
 async function pathExists(path) {
@@ -82,6 +90,7 @@ async function waitIdle(agent, timeoutMs = 5000) {
   while (agent.status !== 'idle' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
+  await agent.whenIdle()
 }
 
 async function selectRange(agent, workspace, range) {
@@ -517,9 +526,17 @@ test('the Agent workspace-create path reaches the same fixed interview flow', as
       title: 'Agent Path',
     })
     assert.equal(created.isError, false, created.text)
-    assert.match(created.text, /Selected initialization range: 1/u)
-    assert.match(created.text, /workspace-init/u)
-    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+    const leadId = created.result.value.workspace.planningSessionId
+    assert.ok(leadId)
+    assert.notEqual(leadId, 'range1-agent-path-main')
+    const lead = ctx.agents.get(leadId)
+    assert.ok(lead, 'the created Domain Lead is live')
+    await waitIdle(lead)
+    const prepared = await callTool(ctx, lead, INIT_TOOL, { action: 'prepare' })
+    assert.equal(prepared.isError, false, prepared.text)
+    assert.match(prepared.text, /Selected initialization range: 1/u)
+    assert.match(prepared.text, /workspace-init/u)
+    executed = await callTool(ctx, lead, INIT_TOOL, { action: 'execute' })
   } finally {
     off()
   }

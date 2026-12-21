@@ -1,0 +1,414 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
+import type { NotifyConfigInput } from '../src/notification-policy.js'
+import { createMemoryConversationDirectory } from '../src/conversation-directory.js'
+import type { MemoryConversationDirectory } from '../src/conversation-directory.js'
+import type { NotifyEvent } from '../src/notification-events.js'
+import {
+  createNotificationPolicy,
+  normalizeNotifyConfig,
+  refillNotificationBucket,
+} from '../src/notification-policy.js'
+import type { NotificationPolicy } from '../src/notification-policy.js'
+import { renderCoalescedNotification, renderDigestNotification } from '../src/notification-render.js'
+import { createNotificationSender } from '../src/notification-send.js'
+import { createNotifyOperations } from '../src/notify-operations.js'
+import { NotificationStore, subscribe } from '../src/notification-store.js'
+import type { NotificationBucket } from '../src/notification-store.js'
+import type { NotifyTransport, NotifyTransportMessage } from '../src/notification-transport.js'
+
+const SESSION = 'policy-main'
+const CHAT = 'oc_policy_chat'
+const THREAD = 'om_policy_thread'
+const FEATURE = 'demo'
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const NOW = Date.parse('2026-12-21T12:00:00.000Z')
+
+interface Harness {
+  root: string
+  workspace: string
+  store: NotificationStore
+  directory: MemoryConversationDirectory
+  policy: NotificationPolicy
+  sent: NotifyTransportMessage[]
+  warnings: string[]
+  setNow: (milliseconds: number) => void
+  subscribe: (feature?: string) => Promise<void>
+  close: () => Promise<void>
+}
+
+async function harness(options: { config?: NotifyConfigInput } = {}): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), 'notification-policy-'))
+  const workspace = join(root, 'workspace')
+  const directory = createMemoryConversationDirectory([{
+    conversation: { chatId: CHAT, threadId: THREAD },
+    sessionId: SESSION,
+  }])
+  const store = new NotificationStore(join(root, 'notifications.json'))
+  let clock = NOW
+  const sent: NotifyTransportMessage[] = []
+  const warnings: string[] = []
+  const transport: NotifyTransport = {
+    name: 'recording',
+    async send(message) {
+      sent.push(message)
+      return { delivered: true }
+    },
+  }
+  const operations = createNotifyOperations({
+    store,
+    directory,
+    language: 'en',
+    now: () => clock,
+  })
+  const sender = createNotificationSender({
+    store,
+    operations,
+    transport,
+    language: 'en',
+    warn: message => warnings.push(message),
+  })
+  const policy = createNotificationPolicy({
+    store,
+    operations,
+    sender,
+    config: options.config,
+    now: () => clock,
+    warn: message => warnings.push(message),
+  })
+  return {
+    root,
+    workspace,
+    store,
+    directory,
+    policy,
+    sent,
+    warnings,
+    setNow: (milliseconds) => {
+      clock = milliseconds
+    },
+    subscribe: async (feature = FEATURE) => {
+      await store.run(state => subscribe(state, {
+        chatId: CHAT,
+        threadId: THREAD,
+        workspace,
+        feature,
+        by: 'human',
+        at: new Date(NOW).toISOString(),
+      }))
+    },
+    close: async () => {
+      await rm(root, { recursive: true, force: true })
+    },
+  }
+}
+
+function completedEvent(
+  workspace: string,
+  feature: string,
+  version: string,
+  tickets: readonly string[],
+): NotifyEvent {
+  return {
+    kind: 'run.completed',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: tickets.map(id => ({
+      id,
+      title: `${id} title`,
+      execution: 'done',
+      file: `.scratch/${feature}/issues/${id}.md`,
+    })),
+    review: { verdict: 'pass', cycle: Number(version.split('-').at(-1) ?? 2) },
+  }
+}
+
+function needsHumanEvent(
+  workspace: string,
+  feature: string,
+  ticket: string,
+  version: string,
+): NotifyEvent {
+  return {
+    kind: 'run.needs-human',
+    workspace,
+    feature,
+    stateVersion: version,
+    tickets: [{
+      id: ticket,
+      title: `${ticket} title`,
+      execution: 'blocked',
+      file: `.scratch/${feature}/issues/${ticket}.md`,
+    }],
+  }
+}
+
+function failedEvent(workspace: string, ticket: string): NotifyEvent {
+  return {
+    kind: 'run.failed',
+    workspace,
+    feature: FEATURE,
+    stateVersion: `failed:${ticket}:2`,
+    tickets: [{
+      id: ticket,
+      title: `${ticket} title`,
+      execution: 'blocked',
+      file: `.scratch/${FEATURE}/issues/${ticket}.md`,
+    }],
+    verificationFailures: 2,
+  }
+}
+
+test('the policy config defaults match the spec and can be overridden', () => {
+  assert.deepEqual(normalizeNotifyConfig(), DEFAULT_NOTIFY_CONFIG)
+  assert.equal(normalizeNotifyConfig().coalesce.windowMs, 600_000)
+  assert.equal(normalizeNotifyConfig().bucket.capacity, 6)
+  assert.deepEqual(normalizeNotifyConfig({
+    coalesce: { windowMs: 1_000 },
+    bucket: { capacity: 2 },
+  }), {
+    coalesce: { windowMs: 1_000, maxEvents: 10 },
+    bucket: { capacity: 2, refillMs: 600_000 },
+    quietHours: DEFAULT_NOTIFY_CONFIG.quietHours,
+  })
+  assert.equal(normalizeNotifyConfig().quietHours.enabled, true)
+  assert.equal(normalizeNotifyConfig().quietHours.start, '22:00')
+  assert.equal(normalizeNotifyConfig().quietHours.end, '08:00')
+  assert.deepEqual(normalizeNotifyConfig().quietHours.allow, ['needs-human'])
+  assert.equal(normalizeNotifyConfig().quietHours.timeZone, 'Asia/Shanghai')
+})
+
+test('the token bucket refills whole tokens and saturates at capacity', () => {
+  const config = { capacity: 6, refillMs: 10 * MINUTE }
+  const empty: NotificationBucket = { tokens: 0, updatedAt: new Date(NOW).toISOString() }
+
+  assert.deepEqual(refillNotificationBucket(empty, config, NOW + 9 * MINUTE), empty)
+  const one = refillNotificationBucket(empty, config, NOW + 10 * MINUTE)
+  assert.equal(one.tokens, 1)
+  assert.equal(one.updatedAt, new Date(NOW + 10 * MINUTE).toISOString())
+
+  const three = refillNotificationBucket(empty, config, NOW + 35 * MINUTE)
+  assert.equal(three.tokens, 3, 'whole refill intervals only; the remainder stays banked')
+  assert.equal(three.updatedAt, new Date(NOW + 30 * MINUTE).toISOString())
+
+  const full: NotificationBucket = { tokens: 6, updatedAt: new Date(NOW).toISOString() }
+  assert.equal(refillNotificationBucket(full, config, NOW + HOUR).tokens, 6)
+  assert.equal(refillNotificationBucket(undefined, config, NOW).tokens, 6)
+})
+
+test('the Host tick refills an existing bucket even when nothing is pending', async () => {
+  const h = await harness()
+  try {
+    await h.store.run((state) => {
+      state.bucket[CHAT] = { tokens: 0, updatedAt: new Date(NOW).toISOString() }
+    })
+    const tick = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(tick.buckets[CHAT], 1, 'one whole refill interval restores one token')
+    assert.equal(tick.pending, 0)
+    assert.equal((await h.store.read()).bucket[CHAT].tokens, 1, 'the refill is persisted')
+  } finally {
+    await h.close()
+  }
+})
+
+test('two completed events for one feature inside ten minutes send exactly one message', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    h.setNow(NOW + MINUTE)
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['02-second']))
+
+    assert.equal(h.sent.length, 0, 'nothing is sent before the window expires')
+    const waiting = await h.store.read()
+    assert.equal(waiting.pending.length, 2)
+    assert.equal(waiting.pending[0].dueAt, new Date(NOW + 10 * MINUTE).toISOString())
+    assert.equal(waiting.pending[1].dueAt, new Date(NOW + 10 * MINUTE).toISOString(), 'the window is anchored at the first event')
+
+    const early = await h.policy.tick({ now: NOW + 9 * MINUTE })
+    assert.deepEqual(early.sent, [])
+    assert.equal(h.sent.length, 0)
+
+    const due = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(due.sent.length, 1, 'one coalesced message, not one per event')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /01-first/u)
+    assert.match(h.sent[0].text, /02-second/u)
+    assert.match(h.sent[0].text, /2 event/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('run.needs-human and run.failed bypass the coalescing window and send immediately', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const human = await h.policy.submit(needsHumanEvent(h.workspace, FEATURE, '01-first', 'needs-human:01-first@blocked#1'))
+    assert.equal(human.outcome, 'sent')
+    assert.equal(h.sent.length, 1, 'needs-human does not wait for the window')
+
+    const failed = await h.policy.submit(failedEvent(h.workspace, '01-first'))
+    assert.equal(failed.outcome, 'sent')
+    assert.equal(h.sent.length, 2, 'run.failed does not wait for the window')
+    assert.match(h.sent[1].text, /verification failed twice/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('from the seventh message within an hour the bucket folds overflow into one digest', async () => {
+  const h = await harness()
+  try {
+    const features = Array.from({ length: 7 }, (_, index) => `feature-${index}`)
+    for (const feature of features) await h.subscribe(feature)
+    for (const feature of features) {
+      await h.policy.submit(needsHumanEvent(
+        h.workspace,
+        feature,
+        `${feature}-ticket`,
+        `needs-human:${feature}-ticket@blocked#1`,
+      ))
+    }
+
+    assert.equal(h.sent.length, 6, 'the first six messages spend the bucket')
+    const overflow = await h.store.read()
+    assert.equal(overflow.pending.length, 1)
+    assert.equal(overflow.pending[0].reason, 'rate-limit')
+    assert.equal(overflow.pending[0].feature, 'feature-6')
+
+    const digestTick = await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(digestTick.digests.length, 1, 'the seventh message becomes one digest')
+    assert.equal(h.sent.length, 7)
+    assert.match(h.sent[6].text, /folded into this single digest/u)
+    assert.match(h.sent[6].text, /feature-6-ticket/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+
+    const afterDigest = await h.store.read()
+    assert.equal(afterDigest.bucket[CHAT].tokens, 0, 'the digest also spends a token')
+
+    const refillTick = await h.policy.tick({ now: NOW + 20 * MINUTE })
+    assert.equal(refillTick.buckets[CHAT], 1, 'the Host tick refills one token')
+    assert.equal(h.sent.length, 7, 'refill alone sends nothing')
+  } finally {
+    await h.close()
+  }
+})
+
+test('reaching the pending-buffer cap flushes the window early as one message', async () => {
+  const h = await harness({ config: { coalesce: { maxEvents: 2 } } })
+  try {
+    await h.subscribe()
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(h.sent.length, 0)
+    const result = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-3', ['02-second']))
+
+    assert.equal(result.outcome, 'sent')
+    assert.equal(h.sent.length, 1)
+    assert.match(h.sent[0].text, /01-first/u)
+    assert.match(h.sent[0].text, /02-second/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a Config-overridden window changes when the coalesced message goes out', async () => {
+  const h = await harness({ config: { coalesce: { windowMs: 1_000 } } })
+  try {
+    await h.subscribe()
+    await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal((await h.store.read()).pending[0].dueAt, new Date(NOW + 1_000).toISOString())
+
+    await h.policy.tick({ now: NOW + 999 })
+    assert.equal(h.sent.length, 0)
+    await h.policy.tick({ now: NOW + 1_000 })
+    assert.equal(h.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('a Config-overridden bucket capacity folds the next message earlier', async () => {
+  const h = await harness({ config: { bucket: { capacity: 2 } } })
+  try {
+    const features = ['one', 'two', 'three']
+    for (const feature of features) await h.subscribe(feature)
+    for (const feature of features) {
+      await h.policy.submit(needsHumanEvent(
+        h.workspace,
+        feature,
+        `${feature}-ticket`,
+        `needs-human:${feature}-ticket@blocked#1`,
+      ))
+    }
+    assert.equal(h.sent.length, 2, 'the overridden capacity is two')
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(h.sent.length, 3, 'the third message is one digest, not one more per-event send')
+    assert.match(h.sent[2].text, /three-ticket/u)
+  } finally {
+    await h.close()
+  }
+})
+
+test('an unsubscribed feature produces no send and no pending entry', async () => {
+  const h = await harness()
+  try {
+    const result = await h.policy.submit(completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first']))
+    assert.equal(result.outcome, 'suppressed')
+    assert.equal(h.sent.length, 0)
+    const state = await h.store.read()
+    assert.equal(state.pending.length, 0)
+    assert.deepEqual(state.lastSent, {})
+  } finally {
+    await h.close()
+  }
+})
+
+test('the same state version is buffered and sent only once', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const event = completedEvent(h.workspace, FEATURE, 'completed:review-2', ['01-first'])
+    assert.equal((await h.policy.submit(event)).buffered, 1)
+    const duplicate = await h.policy.submit(event)
+    assert.equal(duplicate.buffered, 0)
+    assert.equal((await h.store.read()).pending.length, 1)
+
+    await h.policy.tick({ now: NOW + 10 * MINUTE })
+    assert.equal(h.sent.length, 1)
+    const again = await h.policy.submit(event)
+    assert.equal(again.outcome, 'suppressed')
+    assert.equal(h.sent.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the coalesced template names every event and the digest caps each feature at two lines', () => {
+  const events = [
+    completedEvent('/workspace/demo', FEATURE, 'completed:review-2', ['01-first']),
+    completedEvent('/workspace/demo', FEATURE, 'completed:review-3', ['02-second', '03-third']),
+    completedEvent('/workspace/demo', FEATURE, 'completed:review-4', ['04-fourth']),
+  ]
+  const coalesced = renderCoalescedNotification(events, 'en')
+  assert.match(coalesced, /has 3 event\(s\)/u)
+  assert.match(coalesced, /01-first/u)
+  assert.match(coalesced, /02-second/u)
+  assert.match(coalesced, /04-fourth/u)
+
+  const digest = renderDigestNotification(events, 'en')
+  assert.match(digest, /3 more event\(s\) were folded into this single digest/u)
+  assert.match(digest, /1 more event\(s\) of this feature were folded/u)
+  assert.equal((digest.match(/^- \[/gmu) ?? []).length, 2, 'a feature shows at most two event lines')
+})

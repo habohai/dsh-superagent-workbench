@@ -25,6 +25,7 @@ export type RepositoryAddErrorCode =
   | 'repository-add-invalid'
   | 'repository-add-conflict'
   | 'repository-add-failed'
+  | 'repository-add-branch-mismatch'
 
 /** Typed bulk repository add failure carrying a stable code for callers. */
 export class RepositoryAddError extends Error {
@@ -51,6 +52,12 @@ export interface AddWorkspaceRepositoriesInput {
   repositories: readonly RepositoryAddRequest[]
   /** Shared local Git runner (the only credential path used). */
   git: GitRunner
+  /**
+   * Migration applies set this: every row must carry the branch the preview
+   * resolved, and a row without one is refused instead of silently cloning the
+   * source's default branch.
+   */
+  requireBranch?: boolean
   signal?: AbortSignal
 }
 
@@ -236,6 +243,50 @@ function defaultBranchOf(abbreviatedRef: string): string | undefined {
   return branch
 }
 
+/** Read the branch a cloned worktree actually has checked out. */
+async function checkedOutBranch(
+  git: GitRunner,
+  target: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const head = await git.run(['rev-parse', '--abbrev-ref', 'HEAD'], {
+    cwd: target,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  return head.stdout.trim()
+}
+
+/**
+ * The mismatch a requested branch must never survive: `git clone --branch`
+ * accepted the value (a tag, for example, clones into a detached HEAD) but the
+ * checkout is not the requested branch. Writing the table would then record a
+ * branch the worktree is not on.
+ */
+function branchMismatchError(
+  plan: RepositoryPlan,
+  actual: string,
+  phase: 'clone' | 'table',
+): RepositoryAddError {
+  const expected = plan.branch ?? ''
+  const actualLabel = actual === '' || actual === 'HEAD'
+    ? `detached HEAD (${actual || 'unreadable'})`
+    : JSON.stringify(actual)
+  return new RepositoryAddError(
+    'repository-add-branch-mismatch',
+    `Repository ${JSON.stringify(plan.sourceInput)} (slot ${JSON.stringify(plan.slot)}, row ${plan.index + 1}) `
+      + `was requested for branch ${JSON.stringify(expected)} but its HEAD is ${actualLabel} `
+      + (phase === 'clone' ? 'right after cloning' : 'right before writing WORKSPACE.md')
+      + '; refusing to write a table that would disagree with the checkout.',
+    {
+      row: plan.index + 1,
+      slot: plan.slot,
+      source: plan.sourceInput,
+      requestedBranch: expected,
+      actualBranch: actual,
+    },
+  )
+}
+
 async function cloneOne(
   git: GitRunner,
   workspaceRoot: string,
@@ -249,12 +300,15 @@ async function cloneOne(
     cwd: workspaceRoot,
     ...(signal === undefined ? {} : { signal }),
   })
-  if (plan.branch !== undefined) return
-  const head = await git.run(['rev-parse', '--abbrev-ref', 'HEAD'], {
-    cwd: plan.target,
-    ...(signal === undefined ? {} : { signal }),
-  })
-  const branch = defaultBranchOf(head.stdout)
+  const actual = await checkedOutBranch(git, plan.target, signal)
+  if (plan.branch !== undefined) {
+    // Assert the checkout really is the requested branch. A tag (or any other
+    // non-branch ref) named in `--branch` clones into a detached HEAD, so
+    // trusting the command line would let the table and the worktree diverge.
+    if (actual !== plan.branch) throw branchMismatchError(plan, actual, 'clone')
+    return
+  }
+  const branch = defaultBranchOf(actual)
   if (branch === undefined) {
     throw new RepositoryAddError(
       'repository-add-invalid',
@@ -366,6 +420,15 @@ export async function addWorkspaceRepositories(
   const plans: RepositoryPlan[] = []
   for (let index = 0; index < requests.length; index += 1) {
     const validated = validateRequest(requests[index] as RepositoryAddRequest, index)
+    if (validated.branch === undefined && input.requireBranch === true) {
+      throw new RepositoryAddError(
+        'repository-add-invalid',
+        `Repository row ${index + 1} (${JSON.stringify(validated.sourceInput)}) has no resolved branch; a migration `
+          + "never falls back to the source's default branch. Check out a branch in the old worktree (or record one "
+          + 'in its table / .dsh-workspace.json) and preview the migration again. Nothing was written.',
+        { row: index + 1, source: validated.sourceInput },
+      )
+    }
     if (validated.branch !== undefined) {
       await validateBranch(input.git, workspaceRoot, validated.branch, input.signal)
     }
@@ -432,6 +495,22 @@ export async function addWorkspaceRepositories(
         'repository-add-conflict',
         'WORKSPACE.md changed while repositories were being fetched; nothing was written and the fetched worktrees were removed.',
       )
+    }
+    // Last gate before the table write: re-read every slot's actual HEAD and
+    // refuse to record a branch the checkout does not have. This also catches
+    // a branch that moved between the clone and this line.
+    for (const plan of plans) {
+      if (plan.branch === undefined) {
+        throw new RepositoryAddError(
+          'repository-add-branch-mismatch',
+          `Repository ${JSON.stringify(plan.sourceInput)} (slot ${JSON.stringify(plan.slot)}, row ${plan.index + 1}) `
+            + 'has no resolved branch right before writing WORKSPACE.md; refusing to record a branch the checkout '
+            + 'does not prove.',
+          { row: plan.index + 1, slot: plan.slot, source: plan.sourceInput },
+        )
+      }
+      const actual = await checkedOutBranch(input.git, plan.target, input.signal)
+      if (actual !== plan.branch) throw branchMismatchError(plan, actual, 'table')
     }
     const rows: RepositoryTableRow[] = [
       ...parsed.rows,

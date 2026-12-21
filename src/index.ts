@@ -35,6 +35,7 @@ import { registerTasks } from './register/tasks.js'
 import { registerRuns } from './register/runs.js'
 import { registerPortfolio } from './register/portfolio.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
+import { hostLanguage } from './host-language.js'
 import {
   orchestratorScopes,
   refreshOrchestratorScopesFromGrants,
@@ -47,6 +48,18 @@ import {
 import { workspaceRunStateKey } from './workspace-run.js'
 import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
+import { NotificationStore } from './notification-store.js'
+import { createEmptyConversationDirectory } from './conversation-directory.js'
+import { createNotifyOperations } from './notify-operations.js'
+import { registerNotifyTools } from './notification-tools.js'
+import { createToolNotifyTransport } from './notification-transport.js'
+import type { NotifyTransportMessage } from './notification-transport.js'
+import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
+import {
+  createNotificationSummaryGenerator,
+  createSubagentNotificationSummaryRunner,
+} from './notification-summary.js'
+import { createNotificationPolicy, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -55,6 +68,12 @@ export * from './register/runs.js'
 export * from './register/portfolio.js'
 export * from './feature-state.js'
 export * from './feature-state-tools.js'
+export * from './notification-events.js'
+export * from './notification-policy.js'
+export * from './notification-render.js'
+export * from './notification-send.js'
+export * from './notification-summary.js'
+export * from './notification-transport.js'
 
 /** Cordis plugin name. */
 export const name = 'superagent-workbench'
@@ -129,9 +148,100 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     tasks: requireTasksRegistration(shared).taskOperations,
   }))
 
+  // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
+  // ticket 02's event sender and the Feishu gateway transport (implementation
+  // A), and ticket 04's model-written sentence for the delivery-complete
+  // kinds. Coalescing (03) and quiet hours (05) live in the policy provided
+  // below; they publish through this sender.
+  //
+  // The conversation directory is the unbound default until a gateway binding
+  // adapter exists, so `on` fails readably and every send reports that it
+  // could not resolve a Session instead of inventing a recipient. The sender
+  // never throws: with no `feishu_send_to_chat` tool (or no owning Agent) it
+  // logs one warning, records no state version and leaves run/ticket state
+  // untouched, so a later attempt can still deliver.
+  const language = hostLanguage(ctx)
+  const conversationDirectory = createEmptyConversationDirectory()
+  const notificationStore = new NotificationStore()
+  const notificationOperations = createNotifyOperations({
+    store: notificationStore,
+    directory: conversationDirectory,
+    language,
+  })
+  registerNotifyTools(ctx, {
+    operations: notificationOperations,
+    workspace: requireWorkspaceRegistration(shared).workspaceOperations,
+    language,
+  })
+  const notificationTransport = createToolNotifyTransport({
+    tools: ctx.tools,
+    agent: async (message: NotifyTransportMessage) => {
+      const binding = await conversationDirectory.resolve(message)
+      if (binding !== undefined) {
+        const bound = ctx.agents.get(SessionId(binding.sessionId))
+        if (bound !== undefined) return bound
+      }
+      // The controller is the Host's fallback sender identity; the gateway
+      // still refuses a chat it has not bound to that Session.
+      const controller = await shared.portfolioControllerStore.read()
+      const controllerSessionId = controller.controller?.sessionId
+      return controllerSessionId === undefined
+        ? undefined
+        : ctx.agents.get(SessionId(controllerSessionId))
+    },
+  })
+  // `run.completed` / `batch.advanced` may carry one sentence written by a
+  // cheap subagent. The helper is a read-only auxiliary child with an empty
+  // tool allowlist (no Feishu send tool, no `superagent_notify`), it only
+  // returns text, and every failure degrades to the plain template. It is
+  // parented to the feature's bound Domain Lead; with no live Domain Lead the
+  // template is sent instead of waking another Session.
+  const notificationSummary = createNotificationSummaryGenerator({
+    runner: createSubagentNotificationSummaryRunner({
+      subagents: ctx.subagents,
+      policies: requireTasksRegistration(shared).workerPolicies,
+      parent: async (facts) => {
+        const state = await shared.store.read()
+        const record = state.workspaces[facts.workspace]
+          ?? Object.values(state.workspaces).find(entry => entry.root === facts.workspace)
+        const sessionId = record?.planningSessionId
+        if (sessionId === undefined || sessionId === '') return undefined
+        return ctx.agents.get(SessionId(sessionId))
+      },
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    }),
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  const notificationSender = createNotificationSender({
+    store: notificationStore,
+    operations: notificationOperations,
+    transport: notificationTransport,
+    language,
+    summary: notificationSummary,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
+
+  // Ticket 03's policy sits between detection and that sender: a ten-minute
+  // coalescing window per feature plus a per-chat token bucket. Ticket 05
+  // adds the quiet-hours window on the same pending buffer. It starts no
+  // timer of its own; `startPortfolioAutoScheduler` hands its `tick` to the
+  // already-running scheduler interval below, so due windows, token refill and
+  // the morning digest follow the Host's existing cadence.
+  const notificationPolicy = createNotificationPolicy({
+    store: notificationStore,
+    operations: notificationOperations,
+    sender: notificationSender,
+    config: effective.notify,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  ctx.provide(NOTIFY_POLICY_SERVICE_NAME, notificationPolicy)
+
   // The auto-scheduler reads all four domains' operations, so it starts after
-  // they registered; the portfolio operations read its snapshot on demand.
-  startPortfolioAutoScheduler(ctx, shared)
+  // they registered; the portfolio operations read its snapshot on demand. Its
+  // existing tick also drives the notification policy, which is why the policy
+  // never creates a timer.
+  startPortfolioAutoScheduler(ctx, shared, () => notificationPolicy.tick())
   installOrchestratorScopeLifecycle(ctx, shared)
 }
 
@@ -186,7 +296,11 @@ async function installRolePolicyBootstrap(ctx: Context): Promise<void> {
  * @param ctx - real DSH Host context.
  * @param shared - shared handles and the domain registrations.
  */
-function startPortfolioAutoScheduler(ctx: Context, shared: RegisterShared): void {
+function startPortfolioAutoScheduler(
+  ctx: Context,
+  shared: RegisterShared,
+  onTick?: () => Promise<unknown> | void,
+): void {
   const workspace = requireWorkspaceRegistration(shared).workspaceOperations
   const tasks = requireTasksRegistration(shared).taskOperations
   // Once the authority is active, the Host sweeps the authorized scope while the
@@ -204,6 +318,9 @@ function startPortfolioAutoScheduler(ctx: Context, shared: RegisterShared): void
       const snapshot = await shared.runActivity.snapshot(workspaceRoot, feature)
       return snapshot?.valid === true
     },
+    // The readable unschedulable lines use the same zh/en copy as the panel.
+    language: hostLanguage(ctx),
+    ...(onTick === undefined ? {} : { onTick }),
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
       prompt: (request, signal) => ctx.sessionController.prompt(request, signal),

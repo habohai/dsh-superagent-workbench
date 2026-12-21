@@ -22,8 +22,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
-import type {} from '@deepseek-ai/dsh-subagent'
+import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
+import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceResult } from './workspace-operations.js'
 import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
@@ -769,6 +770,22 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
 }
 
 /**
+ * Whether a caller is a subagent-origin Session.
+ *
+ * The Host itself constructs minimal, Agent-shaped principals that carry only
+ * `id`: the planning wake-up scan Agent (`planning-wakeup.ts`) and the cold
+ * auto-scheduler controller (`portfolio-auto-schedule.ts`). They are Host
+ * internal scanners, never subagents, so a missing `session` must delegate to
+ * the base Workspace binding instead of being treated as an orchestrator.
+ * @param agent - the caller, which may be one of those minimal principals.
+ * @returns true only for a real Agent whose Session origin is `subagent`.
+ */
+function isSubagentSession(agent: Agent): boolean {
+  const session = (agent as { session?: Agent['session'] }).session
+  return session !== undefined && session.header.origin === 'subagent'
+}
+
+/**
  * Make Workspace operations accept a live orchestrator Session through the
  * grant's Workspace root. The orchestrator itself is a subagent-origin Session
  * and is never bound as a Domain Lead; every operation it performs (Task
@@ -782,7 +799,34 @@ export function withOrchestratorWorkspaceBinding(workspace: WorkspaceOperations)
   return {
     ...workspace,
     async requireBoundMain(input): Promise<WorkspaceResult> {
-      const scope = orchestratorScopes.get(String(input.agent.id))
+      const agent = input.agent
+      const sessionId = String(agent.id)
+      let scope = orchestratorScopes.get(sessionId)
+      if (scope === undefined && isSubagentSession(agent)) {
+        // The scope registry is process memory and can legitimately drop while
+        // its Session is still alive (a settle race, a suspension boundary, a
+        // Host restart). The durable run grant still names the exact Session,
+        // so re-derive the role by agent id before concluding it cannot be
+        // bound; otherwise a temporary state loss becomes a dispatch failure.
+        scope = await restoreOrchestratorScope(sessionId)
+        if (scope === undefined) {
+          // A genuine Worker sits below the orchestrator depth and keeps the
+          // base refusal unchanged. A Session at orchestrator depth without
+          // any durable grant is a missing-role state, not a Worker, so it
+          // must not reuse the misleading worker-not-eligible wording.
+          if (delegationDepthOf(agent) >= ORCHESTRATOR_MIN_SUBAGENT_DEPTH) {
+            return workspace.requireBoundMain(input)
+          }
+          throw new WorkspaceOperationError(
+            'orchestrator-scope-missing',
+            `orchestrator-scope-missing: Session ${sessionId} is at the orchestrator delegation depth but has `
+              + 'neither an in-memory orchestrator scope nor a durable run grant naming it as an orchestrator. '
+              + 'The grant was revoked or never issued, so the Portfolio Controller must delegate the run again. '
+              + 'No Workspace operation was performed.',
+            { sessionId },
+          )
+        }
+      }
       if (scope === undefined) return workspace.requireBoundMain(input)
       return {
         workspace: {

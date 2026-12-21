@@ -105,7 +105,9 @@ ${body}
 /**
  * Materialize a minimal existing Workbench layout.
  * @param root - workspace directory to create.
- * @param options - title, omitted layout items, and repository rows to create.
+ * @param options - title, omitted layout items, repository rows to create, and
+ *   `v2: true` to write the current v2-marked repository table (the default is
+ *   the legacy four-column table that old Workbench directories carry).
  * @returns canonical-ish root and the created workspace metadata.
  */
 export async function createWorkbenchWorkspace(root, options = {}) {
@@ -122,7 +124,8 @@ export async function createWorkbenchWorkspace(root, options = {}) {
     rows.push({ slot: repo.slot, repository: basename(main), branch: repo.branch })
   }
   if (!omit.has('WORKSPACE.md')) {
-    await writeFile(join(root, 'WORKSPACE.md'), workspaceIndex(title, rows), 'utf8')
+    const index = options.v2 === true ? workspaceIndexV2(title, rows) : workspaceIndex(title, rows)
+    await writeFile(join(root, 'WORKSPACE.md'), index, 'utf8')
   }
   return { root, title, rows }
 }

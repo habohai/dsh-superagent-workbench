@@ -26,6 +26,36 @@ export const EXECUTION_STATES = [
 export type ExecutionState = (typeof EXECUTION_STATES)[number]
 
 /**
+ * The six documentation domains a ticket's mandatory `**Docs domain:**` line
+ * may name. A cross-domain ticket lists several, comma-separated.
+ */
+export const TICKET_DOCS_DOMAINS = ['runs', 'tasks', 'portfolio', 'verify', 'repos', 'client'] as const
+
+/** One documentation domain recorded by a ticket's `**Docs domain:**` line. */
+export type TicketDocsDomain = (typeof TICKET_DOCS_DOMAINS)[number]
+
+/**
+ * Parse one `**Docs domain:**` value.
+ *
+ * Splits on commas (ASCII or full width), semicolons, slashes and whitespace,
+ * lowercases each token and keeps only the six known domains, in the order
+ * written and without duplicates. An empty result means the line is missing or
+ * names no legal domain; the value is never guessed from the ticket title.
+ * @param value - the text after the `**Docs domain:**` marker.
+ * @returns the recognized domains, possibly empty.
+ */
+export function parseDocsDomains(value: string): string[] {
+  const domains: string[] = []
+  for (const token of value.split(/[,，;；、/\s]+/u)) {
+    const normalized = token.trim().toLowerCase()
+    if (normalized === '') continue
+    if (!(TICKET_DOCS_DOMAINS as readonly string[]).includes(normalized)) continue
+    if (!domains.includes(normalized)) domains.push(normalized)
+  }
+  return domains
+}
+
+/**
  * The state a ticket is read as when it has no `**Execution:**` field yet.
  * A newly created ticket starts as a draft: it is not dispatchable until the
  * Domain Lead finalises it with `set_execution` (draft -> pending).
@@ -114,6 +144,8 @@ export interface ParsedTicket {
   heading?: string
   title: string
   whatToBuild?: string
+  /** Parsed `**Docs domain:**` values, limited to the six documentation domains. */
+  docsDomain?: string[]
   blockedBy: string
   triageStatus?: string
   kind?: string
@@ -561,6 +593,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
   const document = splitDocument(content)
   let heading: string | undefined
   let whatToBuild: string | undefined
+  let docsDomain: string[] | undefined
   let blockedBy = ''
   let triageStatus: string | undefined
   let kind: string | undefined
@@ -614,12 +647,15 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
         continue
       }
     }
-    const fieldMatch = /^\*\*(What to build|Blocked by|Status|Kind|Regression of|Phenomenon|Reproduction|Expected|Actual|Originating Task|Discovery source|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
+    const fieldMatch = /^\*\*(What to build|Docs domain|Blocked by|Status|Kind|Regression of|Phenomenon|Reproduction|Expected|Actual|Originating Task|Discovery source|Execution|Worker|Reports):\*\*\s*(.*)$/u.exec(line)
     if (fieldMatch === null) continue
     const key = fieldMatch[1]
     const value = (fieldMatch[2] ?? '').trim()
     switch (key) {
       case 'What to build': if (whatToBuild === undefined) whatToBuild = value; break
+      case 'Docs domain':
+        if (docsDomain === undefined) docsDomain = parseDocsDomains(value)
+        break
       case 'Blocked by': if (blockedBy === '') blockedBy = value; break
       case 'Status': if (triageStatus === undefined && value !== '') triageStatus = value; break
       case 'Kind': if (kind === undefined && value !== '') kind = value; break
@@ -639,6 +675,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
     ...(heading === undefined ? {} : { heading }),
     title: titleFromHeading(heading, fileName),
     ...(whatToBuild === undefined ? {} : { whatToBuild }),
+    ...(docsDomain === undefined ? {} : { docsDomain }),
     blockedBy,
     ...(triageStatus === undefined ? {} : { triageStatus }),
     ...(kind === undefined ? {} : { kind }),

@@ -1,6 +1,8 @@
 /**
- * Right-sidebar panel body: Workspace create/import/enter entries plus the
- * fixed initialization-range form and its prompt lifecycle.
+ * Right-sidebar panel body: the controller's single-entry Workspace area
+ * (one path input, Host shape detection, and only the inputs the detected
+ * shape needs), the Workspace entry/enter cards, and the fixed
+ * initialization-range form and its prompt lifecycle.
  *
  * The panel only renders returned facts and explicit user input. It never
  * reads the filesystem, asks Agent questions, or invents a default range.
@@ -15,23 +17,34 @@ import type { WorkspaceRepositoryState } from '../repository-state-contract.js'
 import {
   WorkspaceClientError,
   needYouKind,
+  readControllerSession,
+  readDomainLeadBinding,
   readInitClaim,
   readInitSelect,
-  readControllerSession,
   readInitStatus,
   readNeedYou,
   readPortfolioAuthorityGrant,
   readPortfolioAuthorityRevoke,
+  readWorkspaceDetectResult,
+  readWorkspaceMigrationApply,
+  readWorkspaceMigrationPreview,
   readWorkspacePanelAuthority,
 } from './api.js'
 import type {
+  DomainLeadBindingView,
+  DomainLeadChoice,
+  NeedYouKind,
   NeedYouResult,
+  NeedYouTaskRow,
   PortfolioAuthorityFeatureOption,
   PortfolioAuthorityItem,
   PortfolioAuthorityRequest,
   PortfolioAuthorityScope,
   PortfolioAuthorityStatusResult,
   PortfolioAuthorityWorkspaceOption,
+  WorkspaceEntryDetection,
+  WorkspaceMigrationPreviewView,
+  WorkspaceMigrationRow,
   WorkspaceRequest,
   WorkspaceRunStopRequest,
   WorkspaceSummary,
@@ -40,6 +53,11 @@ import { fallbackTranslator } from './messages.js'
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import {
+  FEATURE_SCHEDULABILITY_NEXT_STEPS,
+  FEATURE_SCHEDULABILITY_REASONS,
+} from '../feature-schedulability.js'
+import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -101,6 +119,194 @@ const featureStateBadge = {
 }
 
 type PanelError = { key: string; params?: Record<string, string | number> } | { text: string }
+
+/** The Host's entry detection for the path currently typed in the panel. */
+interface EntryDetectionState {
+  detection: WorkspaceEntryDetection
+  message: string
+}
+
+/** The Host's read-only migration preview for the detected old workbench. */
+interface MigrationPreviewState {
+  /** Target path the preview was requested with; editing it drops the token. */
+  target: string
+  /** Title the preview was requested with; editing it drops the token. */
+  title: string
+  preview: WorkspaceMigrationPreviewView
+  message: string
+  /**
+   * The preview's content-bound approval token. It is dropped when the target
+   * or title changes, so a stale token is never sent to the Host.
+   */
+  approvalToken?: string
+}
+
+/** The Host's confirmed migration: the new Workspace plus its resolved Domain Lead. */
+interface MigrationAppliedState {
+  workspace: WorkspaceSummary
+  binding?: DomainLeadBindingView
+  message: string
+}
+
+/**
+ * Default migration target: the old directory plus `-v2`, without trailing
+ * separators. The human can edit it before previewing the migration.
+ * @param source - detected old workbench directory.
+ * @returns the default new Workspace path.
+ */
+function defaultMigrationTarget(source: string): string {
+  return `${source.replace(/[/\\]+$/, '')}-v2`
+}
+
+/** A migration row cell; the Host may leave the source or branch empty. */
+function migrationCell(value: string): string {
+  return value === '' ? '-' : value
+}
+
+/**
+ * The branch cell of one migration row. A row resolved from the old metadata's
+ * `integrationBranch` is labelled as such, so the preview never shows the
+ * integration branch as if it were the old worktree's current branch.
+ * @param row - one recognized repository row.
+ * @param t - active translator.
+ * @returns the branch text, or `-` when the Host resolved none.
+ */
+function migrationBranchCell(row: WorkspaceMigrationRow, t: Translator): string {
+  if (row.branch === '') return '-'
+  if (row.branchSource === 'integration-branch') {
+    return t('workspace.migrateIntegrationBranch', { branch: row.branch })
+  }
+  return row.branch
+}
+
+/**
+ * Id prefixes of the derived `need-you` rows. An older Host sends no
+ * `rowKind`, so the Client classifies those rows by prefix exactly as the Host
+ * derives them.
+ */
+const NEED_YOU_DERIVED_PREFIXES = [
+  'run-dispatch-failed:',
+  'run-needs-decision:',
+  'orchestrator-failure:',
+  'orchestrator-report-missing:',
+  'contract-tag-missing:',
+] as const
+
+/**
+ * The Host's additive row kind and hint, each validated independently: an
+ * older Host sends neither, a newer one may send only one.
+ */
+function needYouRowAdditions(task: NeedYouTaskRow): Pick<NeedYouTaskRow, 'rowKind' | 'hint'> {
+  return {
+    ...(task.rowKind === 'derived' || task.rowKind === 'ticket' ? { rowKind: task.rowKind } : {}),
+    ...(typeof task.hint === 'string' && task.hint.trim() !== '' ? { hint: task.hint } : {}),
+  }
+}
+
+/** Whether one row is derived run / orchestrator state or a ticket row. */
+function needYouRowKind(task: NeedYouTaskRow): 'derived' | 'ticket' {
+  const explicit = needYouRowAdditions(task).rowKind
+  if (explicit !== undefined) return explicit
+  return NEED_YOU_DERIVED_PREFIXES.some(prefix => task.id.startsWith(prefix))
+    ? 'derived'
+    : 'ticket'
+}
+
+/**
+ * The text instruction for one row. A Host-provided `hint` wins; otherwise the
+ * Client explains what the person can do, and derived rows say they come from
+ * the run record and disappear on a retry or the next run.
+ */
+function needYouRowHint(
+  task: NeedYouTaskRow,
+  kind: NeedYouKind,
+  rowKind: 'derived' | 'ticket',
+  t: Translator,
+): { text: string; fromHost: boolean } {
+  const explicit = needYouRowAdditions(task).hint
+  if (explicit !== undefined) return { text: explicit, fromHost: true }
+  if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
+  if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
+  if (kind === 'failed') return { text: t('needYou.hint.failed'), fromHost: false }
+  if (kind === 'review') return { text: t('needYou.hint.review'), fromHost: false }
+  return { text: t('needYou.hint.blocked'), fromHost: false }
+}
+
+function needYouTicketNumber(id: string): number | undefined {
+  const match = /(\d+)$/u.exec(id)
+  if (match === null) return undefined
+  const value = Number(match[1])
+  return Number.isFinite(value) ? value : undefined
+}
+
+/** Derived rows first, then tickets by their numeric ticket number. */
+function compareNeedYouRows(left: NeedYouTaskRow, right: NeedYouTaskRow): number {
+  const leftKind = needYouRowKind(left)
+  const rightKind = needYouRowKind(right)
+  if (leftKind !== rightKind) return leftKind === 'derived' ? -1 : 1
+  if (leftKind === 'derived') return left.id.localeCompare(right.id)
+  const leftNumber = needYouTicketNumber(left.id)
+  const rightNumber = needYouTicketNumber(right.id)
+  if (leftNumber !== undefined && rightNumber !== undefined && leftNumber !== rightNumber) {
+    return leftNumber - rightNumber
+  }
+  return left.id.localeCompare(right.id)
+}
+
+/** One rendered need-you group. */
+interface NeedYouGroup {
+  key: string
+  title: string
+  planningSessionId?: string
+  rows: NeedYouTaskRow[]
+}
+
+/**
+ * Group the role-scoped need-you rows. The controller groups by each row's
+ * Workspace root (its aggregate carries one root per row), while a Domain Lead
+ * groups by feature. Groups sort by name; rows sort derived first, then by
+ * ticket number. Only non-empty groups exist.
+ */
+function groupNeedYouTasks(
+  tasks: readonly NeedYouTaskRow[],
+  by: 'workspace' | 'feature',
+  workspaces: readonly WorkspaceSummary[],
+  fallbackWorkspace: string,
+): NeedYouGroup[] {
+  const groups = new Map<string, NeedYouGroup>()
+  for (const task of tasks) {
+    if (by === 'feature') {
+      const existing = groups.get(task.feature)
+      if (existing === undefined) {
+        groups.set(task.feature, { key: task.feature, title: task.feature, rows: [task] })
+      } else {
+        existing.rows.push(task)
+      }
+      continue
+    }
+    const root = task.workspace ?? fallbackWorkspace
+    const workspace = workspaces.find(candidate => candidate.root === root)
+    const existing = groups.get(root)
+    if (existing === undefined) {
+      groups.set(root, {
+        key: root,
+        title: workspace?.title ?? root,
+        ...(workspace?.planningSessionId === undefined
+          ? {}
+          : { planningSessionId: workspace.planningSessionId }),
+        rows: [task],
+      })
+    } else {
+      existing.rows.push(task)
+    }
+  }
+  const result = [...groups.values()]
+  for (const group of result) group.rows.sort(compareNeedYouRows)
+  result.sort((left, right) => (
+    left.title.localeCompare(right.title) || left.key.localeCompare(right.key)
+  ))
+  return result
+}
 
 /**
  * The five durable Session roles plus the pre-role `legacy` panel used only
@@ -244,6 +450,113 @@ function errorOf(error: unknown): PanelError {
 }
 
 /**
+ * Render the Host's read-only migration preview: the new Workspace plan, one
+ * row per recognized repository (type / source / branch / slot), and the
+ * warnings. The apply control lives beside it; applying the preview is still
+ * a Host operation, and the panel never changes a binding itself.
+ * @param props - the detected preview and the active translator.
+ * @returns the preview block.
+ */
+function MigrationPreviewSection({ preview, t }: {
+  preview: WorkspaceMigrationPreviewView
+  t: Translator
+}): ReactNode {
+  return (
+    <div data-workspace-migration style={{ marginTop: 10 }}>
+      <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>{t('workspace.migrateTitle')}</div>
+      <div data-workspace-migration-workspace style={{ fontSize: 12, marginBottom: 2, overflowWrap: 'anywhere' }}>
+        {t('workspace.migrateWorkspace', {
+          title: preview.workspace.title,
+          path: preview.workspace.path ?? '',
+        })}
+      </div>
+      {preview.targetExists
+        ? (
+          <div data-workspace-migration-target-exists style={{ color: danger, fontSize: 12, marginBottom: 4 }}>
+            {t('workspace.migrateTargetExists')}
+          </div>
+        )
+        : null}
+      <div data-workspace-migration-note style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+        {t('workspace.migrateNote')}
+      </div>
+      <div data-workspace-migration-rows style={{ fontSize: 12, marginBottom: 6 }}>
+        <div style={{ color: labelSecondary }}>{t('workspace.migrateRows', { count: preview.rows.length })}</div>
+        {preview.rows.length === 0
+          ? (
+            <div data-workspace-migration-empty style={{ color: labelSecondary }}>
+              {t('workspace.migrateNoRows')}
+            </div>
+          )
+          : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 4 }}>
+              <thead>
+                <tr style={{ textAlign: 'left', color: labelSecondary }}>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateType')}</th>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateSource')}</th>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateBranch')}</th>
+                  <th style={{ fontWeight: 500 }}>{t('workspace.migrateSlot')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.map((row, index) => (
+                  <tr
+                    key={`${row.slot}:${index}`}
+                    data-workspace-migration-row={row.slot}
+                    data-workspace-migration-type={row.type}
+                  >
+                    <td data-workspace-migration-cell="type">{row.type}</td>
+                    <td data-workspace-migration-cell="source" style={{ overflowWrap: 'anywhere' }}>
+                      {migrationCell(row.source)}
+                    </td>
+                    <td data-workspace-migration-cell="branch">{migrationBranchCell(row, t)}</td>
+                    <td data-workspace-migration-cell="slot">{row.slot}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+      </div>
+      {preview.warnings.length === 0
+        ? null
+        : (
+          <div data-workspace-migration-warnings style={{ color: labelSecondary, fontSize: 12 }}>
+            <div>{t('workspace.migrateWarnings')}</div>
+            <ul style={{ margin: '2px 0 0 16px', padding: 0 }}>
+              {preview.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+            </ul>
+          </div>
+        )}
+    </div>
+  )
+}
+
+/**
+ * Render the Domain Lead the Host resolved after a confirmed migration.
+ * The panel only displays that resolution; it never writes a binding.
+ * @param binding - the Host's binding result.
+ * @param t - active translator.
+ * @returns one readable line naming the bound Session and any earlier one.
+ */
+function migrationLeadText(binding: DomainLeadBindingView, t: Translator): string {
+  if (binding.status === 'choice-required') {
+    return t('workspace.migrateLeadChoice', {
+      sessionId: binding.planningSessionId ?? '',
+    })
+  }
+  if (binding.status === 'reused') {
+    return t('workspace.migrateLeadReused', { sessionId: binding.planningSessionId ?? '' })
+  }
+  if (binding.status === 'rebound') {
+    return t('workspace.migrateLeadRebound', {
+      sessionId: binding.planningSessionId ?? '',
+      previous: binding.previousPlanningSessionId ?? '',
+    })
+  }
+  return t('workspace.migrateLeadCreated', { sessionId: binding.planningSessionId ?? '' })
+}
+
+/**
  * The read-only workbench status of an orchestrator (its own run) or a Worker
  * (its own ticket). It renders only returned facts: no input, no button and
  * no command path. `view` is undefined when the Host could not build the
@@ -358,6 +671,131 @@ function RoleViewSection({
 }
 
 /**
+ * The Host's schedulability verdict, when the response carries a well-formed
+ * one. An older Host (or a degraded projection) omits it; the panel then shows
+ * the state badges alone instead of inventing a reason.
+ * @param state - one feature-state projection.
+ * @returns the verdict, or undefined when it is absent or malformed.
+ */
+function schedulabilityVerdictOf(
+  state: { schedulability?: FeatureSchedulability },
+): FeatureSchedulability | undefined {
+  const verdict = state.schedulability
+  if (verdict === undefined) return undefined
+  if (!(FEATURE_SCHEDULABILITY_REASONS as readonly string[]).includes(verdict.reason)) return undefined
+  if (!(FEATURE_SCHEDULABILITY_NEXT_STEPS as readonly string[]).includes(verdict.nextStep)) return undefined
+  return verdict
+}
+
+/**
+ * Render the one schedulability verdict per feature, straight from the Host's
+ * projection: the same check and the same copy the Portfolio Controller
+ * prints. This is what keeps a migrated / spec-less feature from turning into
+ * a silent "nothing to run": the reason and the next step are always shown.
+ * @param props - the Workspace options the role may read and the translator.
+ * @returns the section, or null while the role-scoped read is still loading.
+ */
+function SchedulabilitySection({ workspaces, loaded, t }: {
+  workspaces: readonly PortfolioAuthorityWorkspaceOption[]
+  loaded: boolean
+  t: Translator
+}): ReactNode {
+  if (!loaded) return null
+  const projected = workspaces.filter(workspace => workspace.featureStates !== undefined)
+  if (projected.length === 0) return null
+  return (
+    <section
+      data-schedulability
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('schedulability.title')}</div>
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('schedulability.hint')}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {projected.map((workspace) => {
+          const states = workspace.featureStates ?? []
+          const withSpec = states.filter(state => state.hasSpec).length
+          const rows = states
+            .map(state => ({ feature: state.name, verdict: schedulabilityVerdictOf(state) }))
+            .filter(row => row.verdict !== undefined)
+          return (
+            <div key={workspace.root} data-schedulability-workspace={workspace.root}>
+              <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
+                {workspace.title} · {workspace.root}
+              </div>
+              {states.length === 0
+                ? (
+                  <div
+                    data-schedulability-workspace-empty
+                    style={{ fontSize: 12, color: labelSecondary, marginTop: 2, overflowWrap: 'anywhere' }}
+                  >
+                    {t('schedulability.workspace.empty')}
+                  </div>
+                )
+                : withSpec === 0
+                  ? (
+                    <div
+                      data-schedulability-workspace-no-spec
+                      style={{ fontSize: 12, color: labelSecondary, marginTop: 2, overflowWrap: 'anywhere' }}
+                    >
+                      {t('schedulability.workspace.noSpec', { count: states.length })}
+                    </div>
+                  )
+                  : null}
+              {rows.length === 0
+                ? null
+                : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                    {rows.map(({ feature, verdict }) => (
+                      <div
+                        key={feature}
+                        data-schedulability-row={feature}
+                        data-schedulability-reason={verdict!.reason}
+                        style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                      >
+                        <span style={{ fontWeight: 500 }}>{feature}</span>
+                        {' '}
+                        <span
+                          data-schedulability-verdict={verdict!.schedulable ? 'schedulable' : 'unschedulable'}
+                          style={featureStateBadge}
+                        >
+                          {t(verdict!.schedulable ? 'schedulability.schedulable' : 'schedulability.notSchedulable')}
+                        </span>
+                        {' '}
+                        <span data-schedulability-reason-label style={{ color: labelSecondary }}>
+                          {verdict!.reason === 'runnable'
+                            ? t('schedulability.reason.runnable')
+                            : t(`schedulability.reason.${verdict!.reason}`)}
+                        </span>
+                        <div data-schedulability-next-step style={{ color: labelSecondary }}>
+                          {t(`schedulability.next.${verdict!.nextStep}`)}
+                        </div>
+                        {verdict!.problems === undefined || verdict!.problems.length === 0
+                          ? null
+                          : (
+                            <div data-schedulability-problems style={{ color: labelSecondary }}>
+                              {t('schedulability.problems', {
+                                problems: verdict!.problems.map(problem => (
+                                  t(`schedulability.problem.${problem.code}`, {
+                                    ticket: problem.ticket,
+                                    detail: problem.detail ?? '',
+                                  })
+                                )).join(' '),
+                              })}
+                            </div>
+                          )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+/**
  * Render the Workspace entry and initialization panel.
  * @param props - session scope, command runner, and shared overview store.
  * @returns the panel content.
@@ -380,6 +818,19 @@ export function WorkspacePanel({
   const [busy, setBusy] = useState<string | undefined>()
   const [path, setPath] = useState('')
   const [title, setTitle] = useState('')
+  // The Host's entry detection for the typed path, plus the read-only
+  // migration target and preview of a detected old workbench. The panel only
+  // renders what the Host returned; it never derives a shape itself.
+  const [entry, setEntry] = useState<EntryDetectionState | undefined>()
+  const [migrateTarget, setMigrateTarget] = useState('')
+  const [migration, setMigration] = useState<MigrationPreviewState | undefined>()
+  // The last confirmed apply's result and the readable reason of a failed
+  // one. A failure keeps `migration` as the still-unapplied preview.
+  const [migrationApplied, setMigrationApplied] = useState<MigrationAppliedState | undefined>()
+  const [migrationError, setMigrationError] = useState<string | undefined>()
+  // Set only when the Host answered `choice-required`: the human's reuse / new
+  // answer goes back to the Host, which owns the binding change.
+  const [bindingChoice, setBindingChoice] = useState<{ planningSessionId?: string } | undefined>()
   const [initTarget, setInitTarget] = useState<string | undefined>()
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
   const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
@@ -680,13 +1131,67 @@ export function WorkspacePanel({
     }
   }
 
-  const perform = async (key: string, request: WorkspaceRequest): Promise<void> => {
+  /** Clear everything derived from the previously detected path. */
+  const clearEntry = useCallback(() => {
+    setEntry(undefined)
+    setMigrateTarget('')
+    setMigration(undefined)
+    setMigrationApplied(undefined)
+    setMigrationError(undefined)
+    setBindingChoice(undefined)
+  }, [])
+
+  const perform = async (key: string, request: WorkspaceRequest): Promise<unknown | undefined> => {
     setBusy(key)
     setError(undefined)
     try {
-      await run(sessionId, request)
+      const value = await run(sessionId, request)
       setInitTarget(undefined)
       await refresh(true)
+      return value
+    } catch (caught) {
+      setError(errorOf(caught))
+      return undefined
+    } finally {
+      setBusy(undefined)
+    }
+  }
+
+  // The preview is bound to the target and title it was read with. Editing
+  // either drops the stored token, so the panel can never send a stale token
+  // (the Host would refuse it) and the apply button waits for a fresh preview.
+  const migrationTargetValue = migrateTarget.trim()
+  const migrationTitleValue = title.trim()
+  const migrationMatchesInputs = migration !== undefined
+    && migration.target === migrationTargetValue
+    && migration.title === migrationTitleValue
+  const migrationToken = migration !== undefined && migrationMatchesInputs
+    ? migration.approvalToken
+    : undefined
+  const canApplyMigration = migration !== undefined
+    && migrationToken !== undefined
+    && !migration.preview.targetExists
+    && busy === undefined
+
+  /**
+   * Ask the Host to detect the typed path's shape (empty / v2 / v1 / other).
+   * Detection is read-only: it creates nothing and changes no binding.
+   */
+  const detectEntry = async (): Promise<void> => {
+    const target = path.trim()
+    if (target === '') {
+      setError({ key: 'error.workspacePathRequired' })
+      return
+    }
+    setBusy('detect')
+    setError(undefined)
+    clearEntry()
+    try {
+      const read = readWorkspaceDetectResult(await run(sessionId, { action: 'detect', path: target }))
+      setEntry({ detection: read.entry, message: read.message })
+      // A v1 old workbench only migrates to a new Workspace: offer the
+      // `<old>-v2` default and let the human edit it before previewing.
+      if (read.entry.shape === 'v1') setMigrateTarget(defaultMigrationTarget(read.entry.path))
     } catch (caught) {
       setError(errorOf(caught))
     } finally {
@@ -694,18 +1199,143 @@ export function WorkspacePanel({
     }
   }
 
-  const submitNew = (action: 'create' | 'import'): void => {
-    const target = path.trim()
+  /** Create the Workspace the Host detected as empty (Host scaffolds and binds). */
+  const createWorkspace = async (): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'empty') return
+    const displayTitle = title.trim()
+    const value = await perform('create', {
+      action: 'create',
+      path: entry.detection.path,
+      ...(displayTitle === '' ? {} : { title: displayTitle }),
+    })
+    if (value === undefined) return
+    setPath('')
+    setTitle('')
+    clearEntry()
+  }
+
+  /**
+   * Reuse the detected v2 Workspace through the Host's `import` action.
+   *
+   * When the Host answers `choice-required` (a live Domain Lead exists), the
+   * panel shows the reuse / new choice and sends the human's answer back; the
+   * Host performs the binding and never the panel.
+   * @param choice - the human's answer to a `choice-required` resolution.
+   */
+  const reuseWorkspace = async (choice?: DomainLeadChoice): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'v2') return
+    const displayTitle = title.trim()
+    const value = await perform(choice === undefined ? 'reuse' : `binding:${choice}`, {
+      action: 'import',
+      path: entry.detection.path,
+      ...(displayTitle === '' ? {} : { title: displayTitle }),
+      ...(choice === undefined ? {} : { binding: choice }),
+    })
+    if (value === undefined) return
+    const binding = readDomainLeadBinding(value)
+    if (choice === undefined && binding?.status === 'choice-required') {
+      setBindingChoice({ planningSessionId: binding.planningSessionId })
+      return
+    }
+    // Reusing the live Domain Lead follows the spec's "jump to that Session".
+    if (choice === 'reuse' && binding?.planningSessionId !== undefined && openSession !== undefined) {
+      openSession(binding.planningSessionId)
+    }
+    setPath('')
+    setTitle('')
+    clearEntry()
+  }
+
+  /**
+   * Preview a migration from the detected v1 old workbench. The preview is
+   * read-only; the Host applies the confirmed rows afterwards through the
+   * separate apply control, and the panel changes no binding.
+   */
+  const previewMigration = async (): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'v1') return
+    const target = migrateTarget.trim()
     if (target === '') {
-      setError({ key: 'error.workspacePathRequired' })
+      setError({ key: 'error.migrationTargetRequired' })
       return
     }
     const displayTitle = title.trim()
-    void perform(action, {
-      action,
-      path: target,
-      ...(displayTitle === '' ? {} : { title: displayTitle }),
-    })
+    setBusy('migrate')
+    setError(undefined)
+    setMigration(undefined)
+    setMigrationApplied(undefined)
+    setMigrationError(undefined)
+    try {
+      const read = readWorkspaceMigrationPreview(await run(sessionId, {
+        action: 'migrate',
+        path: entry.detection.path,
+        target,
+        ...(displayTitle === '' ? {} : { title: displayTitle }),
+      }))
+      setMigration({
+        target,
+        title: displayTitle,
+        preview: read.preview,
+        message: read.message,
+        ...(read.preview.approvalToken === undefined ? {} : { approvalToken: read.preview.approvalToken }),
+      })
+    } catch (caught) {
+      setError(errorOf(caught))
+    } finally {
+      setBusy(undefined)
+    }
+  }
+
+  /**
+   * Apply the previewed migration through the same `migrate` action with
+   * `confirmed: true` and the preview's approvalToken. The Host re-recognizes
+   * the rows, creates the new Workspace, lands them all-or-nothing, and
+   * resolves its Domain Lead; the panel never writes a binding itself.
+   */
+  const applyMigration = async (): Promise<void> => {
+    if (entry === undefined || entry.detection.shape !== 'v1') return
+    // One apply at a time: the control is disabled while it runs, and this
+    // guard also stops a queued second click from sending another request.
+    if (busy !== undefined) return
+    if (migration === undefined || migrationToken === undefined) return
+    setBusy('migrate-apply')
+    setError(undefined)
+    setMigrationApplied(undefined)
+    setMigrationError(undefined)
+    try {
+      const read = readWorkspaceMigrationApply(await run(sessionId, {
+        action: 'migrate',
+        path: entry.detection.path,
+        target: migration.target,
+        ...(migration.title === '' ? {} : { title: migration.title }),
+        confirmed: true,
+        approvalToken: migrationToken,
+      }))
+      setMigrationApplied({
+        workspace: read.workspace,
+        ...(read.binding === undefined ? {} : { binding: read.binding }),
+        message: read.message,
+      })
+      // The rows are applied now: drop the preview so it can never be shown
+      // as pending (or be applied a second time) after the success.
+      setMigration(undefined)
+      // The new Workspace belongs in the overview (and its Domain Lead in the
+      // Workspace list) without waiting for another read.
+      await refresh(true)
+    } catch (caught) {
+      // Nothing was applied. Keep the rows as the preview they still are,
+      // drop the token (a retry needs a fresh preview), and show the Host's
+      // readable reason verbatim.
+      setMigration(current => current === undefined
+        ? current
+        : { ...current, approvalToken: undefined })
+      setMigrationError(
+        caught instanceof WorkspaceClientError && caught.code === 'unexpectedMigrateApply'
+          ? t('error.unexpectedMigrateApply')
+          : caught instanceof Error ? caught.message : String(caught),
+      )
+    } finally {
+      setBusy(undefined)
+    }
   }
 
   /**
@@ -916,7 +1546,30 @@ export function WorkspacePanel({
   const boundWorkspace = activeRole === 'domain-lead' || activeRole === 'legacy'
     ? visibleWorkspaces.find(workspace => workspace.planningSessionId === sessionId)
     : undefined
+  // A detected v2 Workspace that the controller already knows with a Domain
+  // Lead shows the reuse / new choice immediately; otherwise the Host's
+  // `choice-required` answer after reuse turns the same choice on. The Client
+  // never decides or writes a binding.
+  const detectedLeadSessionId = entry === undefined || entry.detection.shape !== 'v2'
+    ? undefined
+    : workspaces.find(workspace => workspace.root === entry.detection.path
+      && workspace.planningSessionId !== undefined)?.planningSessionId
+  const pendingBinding = bindingChoice !== undefined
+    ? bindingChoice
+    : detectedLeadSessionId === undefined
+      ? undefined
+      : { planningSessionId: detectedLeadSessionId }
   const activeView = roleView !== undefined && roleView.sessionId === sessionId ? roleView.view : undefined
+  // The role-graded "Needs you" grouping: the controller groups its
+  // cross-Workspace rows by Workspace, a Domain Lead (and the legacy panel) by
+  // feature. The Client groups only rows the Host already read: it adds no
+  // read, no write path and never creates a Domain Lead.
+  const needYouViewMode: 'workspace' | 'feature' = activeRole === 'controller'
+    ? 'workspace'
+    : 'feature'
+  const needYouGroups = needYou === undefined || needYou.tasks.length === 0
+    ? []
+    : groupNeedYouTasks(needYou.tasks, needYouViewMode, workspaces, needYou.workspace)
   const roleTitle = activeRole === 'controller'
     ? t('panel.title.controller')
     : activeRole === 'domain-lead'
@@ -1577,59 +2230,118 @@ export function WorkspacePanel({
                     {needYou.tasks.length}
                   </span>
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {needYou.tasks.map((task) => {
-                    const kind = needYouKind(task)
-                    const rowWorkspace = task.workspace ?? needYou.workspace
-                    const planningSessionId = workspaces.find(
-                      workspace => workspace.root === rowWorkspace,
-                    )?.planningSessionId
-                    const rowWorkspaceTitle = task.workspace === undefined
-                      ? undefined
-                      : workspaces.find(workspace => workspace.root === task.workspace)?.title
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {needYouGroups.map((group) => {
+                    const isWorkspaceGroup = needYouViewMode === 'workspace'
+                    const planningSessionId = group.planningSessionId
+                    const hasDomainLead = planningSessionId !== undefined && planningSessionId !== ''
                     return (
                       <div
-                        key={`${task.feature}/${task.id}`}
-                        data-need-you-row
-                        data-need-you-kind={kind}
-                        data-need-you-waits-for={task.waitsFor}
-                        style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                        key={group.key}
+                        data-need-you-group={group.key}
+                        data-need-you-group-kind={needYouViewMode}
+                        style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
                       >
                         <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                          <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
-                            {task.id}
+                          <span
+                            data-need-you-group-title
+                            {...(isWorkspaceGroup ? { 'data-need-you-workspace': group.key } : {})}
+                            style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+                          >
+                            {group.title}
+                            {isWorkspaceGroup && !hasDomainLead
+                              ? (
+                                <>
+                                  {' · '}
+                                  <span
+                                    data-need-you-no-domain-lead
+                                    style={{ color: labelSecondary, fontSize: 11.5, fontWeight: 400 }}
+                                  >
+                                    {t('needYou.group.noDomainLead')}
+                                  </span>
+                                </>
+                              )
+                              : null}
                           </span>
-                          <span style={{ fontWeight: 500 }}>{task.title}</span>
+                          <span data-need-you-group-count style={featureStateBadge}>
+                            {group.rows.length}
+                          </span>
+                          {isWorkspaceGroup && hasDomainLead
+                            ? (openSession !== undefined
+                              ? (
+                                <button
+                                  type="button"
+                                  data-need-you-open-domain-lead={planningSessionId}
+                                  aria-label={t('needYou.group.openAria', { workspace: group.title })}
+                                  onClick={() => {
+                                    if (planningSessionId !== undefined) openSession(planningSessionId)
+                                  }}
+                                  style={quietButton}
+                                >
+                                  {t('needYou.group.open')}
+                                </button>
+                              )
+                              : (
+                                <span data-need-you-navigation-unavailable>
+                                  {t('needYou.navigationUnavailable')}
+                                </span>
+                              ))
+                            : null}
                         </div>
-                        {task.workspace === undefined
-                          ? null
-                          : (
+                        {isWorkspaceGroup && !hasDomainLead
+                          ? (
                             <div
-                              data-need-you-workspace={task.workspace}
+                              data-need-you-no-domain-lead-hint
                               style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
                             >
-                              {rowWorkspaceTitle ?? task.workspace}
+                              {t('needYou.group.noDomainLeadHint')}
                             </div>
-                          )}
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
-                          <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
-                          <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
-                          {openSession !== undefined && planningSessionId !== undefined
-                            ? (
-                              <button
-                                type="button"
-                                aria-label={t('needYou.aria.open', { title: task.title })}
-                                onClick={() => openSession(planningSessionId)}
-                                style={quietButton}
+                          )
+                          : null}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {group.rows.map((task, index) => {
+                            const kind = needYouKind(task)
+                            const rowKind = needYouRowKind(task)
+                            const hint = needYouRowHint(task, kind, rowKind, t)
+                            // The Domain Lead gets a text instruction on every row;
+                            // the controller only explains where a derived row came
+                            // from (its group action is the Domain Lead jump).
+                            const showHint = needYouViewMode === 'feature'
+                              || rowKind === 'derived'
+                              || hint.fromHost
+                            return (
+                              <div
+                                key={`${group.key}/${task.id}/${index}`}
+                                data-need-you-row
+                                data-need-you-kind={kind}
+                                data-need-you-waits-for={task.waitsFor}
+                                data-need-you-row-kind={rowKind}
+                                {...(rowKind === 'derived' ? { 'data-need-you-derived': 'true' } : {})}
+                                style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
                               >
-                                {t('needYou.action.open')}
-                              </button>
+                                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                                  <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                                    {task.id}
+                                  </span>
+                                  <span style={{ fontWeight: 500 }}>{task.title}</span>
+                                </div>
+                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
+                                  <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
+                                  <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
+                                </div>
+                                {showHint
+                                  ? (
+                                    <div
+                                      data-need-you-hint
+                                      style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
+                                    >
+                                      {hint.text}
+                                    </div>
+                                  )
+                                  : null}
+                              </div>
                             )
-                            : (
-                              <span data-need-you-navigation-unavailable>
-                                {t('needYou.navigationUnavailable')}
-                              </span>
-                            )}
+                          })}
                         </div>
                       </div>
                     )
@@ -1704,55 +2416,287 @@ export function WorkspacePanel({
         ? (
           <section
             data-workspace-create-import
+            data-workspace-entry
             style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
           >
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('workspace.createTitle')}</div>
-      {sessionId === undefined || sessionId === ''
-        ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
-        : (
-          <>
-            <label style={{ display: 'block', marginBottom: 6 }}>
-              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.pathLabel')}</span>
-              <input
-                aria-label={t('workspace.pathLabel')}
-                value={path}
-                onChange={event => setPath(event.target.value)}
-                placeholder={t('workspace.pathPlaceholder')}
-                style={inputStyle}
-              />
-            </label>
-            <label style={{ display: 'block', marginBottom: 8 }}>
-              <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.titleLabel')}</span>
-              <input
-                aria-label={t('workspace.titleAria')}
-                value={title}
-                onChange={event => setTitle(event.target.value)}
-                style={inputStyle}
-              />
-              <span data-workspace-title-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
-                {t('workspace.titleHint')}
-              </span>
-            </label>
-            <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
-              <button
-                type="button"
-                disabled={busy !== undefined}
-                onClick={() => submitNew('create')}
-                style={secondaryButton}
-              >
-                {busy === 'create' ? t('action.creating') : t('action.create')}
-              </button>
-              <button
-                type="button"
-                disabled={busy !== undefined}
-                onClick={() => submitNew('import')}
-                style={secondaryButton}
-              >
-                {busy === 'import' ? t('action.importing') : t('action.import')}
-              </button>
-            </div>
-          </>
-        )}
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('workspace.entryTitle')}</div>
+            {sessionId === undefined || sessionId === ''
+              ? <div style={{ color: labelSecondary }}>{t('session.openToManage')}</div>
+              : (
+                <>
+                  <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+                    {t('workspace.entryHint')}
+                  </div>
+                  <label style={{ display: 'block', marginBottom: 6 }}>
+                    <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.pathLabel')}</span>
+                    <input
+                      aria-label={t('workspace.pathLabel')}
+                      value={path}
+                      onChange={event => { setPath(event.target.value); clearEntry(); setError(undefined) }}
+                      placeholder={t('workspace.pathPlaceholder')}
+                      style={inputStyle}
+                    />
+                  </label>
+                  <label style={{ display: 'block', marginBottom: 8 }}>
+                    <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>{t('workspace.titleLabel')}</span>
+                    <input
+                      aria-label={t('workspace.titleAria')}
+                      value={title}
+                      onChange={event => {
+                        setTitle(event.target.value)
+                        // The preview's token is bound to the title it was read
+                        // with, so editing the title drops it (and the Host
+                        // would refuse the stale token anyway).
+                        setMigration(current => current === undefined
+                          ? current
+                          : { ...current, approvalToken: undefined })
+                        setMigrationApplied(undefined)
+                        setMigrationError(undefined)
+                      }}
+                      style={inputStyle}
+                    />
+                    <span data-workspace-title-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                      {t('workspace.titleHint')}
+                    </span>
+                  </label>
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                    <button
+                      type="button"
+                      data-workspace-detect
+                      disabled={busy !== undefined}
+                      onClick={() => { void detectEntry() }}
+                      style={secondaryButton}
+                    >
+                      {busy === 'detect' ? t('workspace.detecting') : t('workspace.detect')}
+                    </button>
+                  </div>
+                  {entry === undefined
+                    ? null
+                    : (
+                      <div
+                        data-workspace-detection
+                        data-workspace-shape={entry.detection.shape}
+                        style={{ borderTop: '1px solid var(--dsw-alias-border-l2)', paddingTop: 8 }}
+                      >
+                        <div data-workspace-shape-line style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>
+                          {t(`workspace.shape.${entry.detection.shape}`)}
+                        </div>
+                        <div
+                          data-workspace-shape-reason
+                          style={{ color: labelSecondary, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                        >
+                          {entry.detection.reason}
+                        </div>
+                        {entry.detection.shape === 'empty'
+                          ? (
+                            <button
+                              type="button"
+                              data-workspace-submit="create"
+                              disabled={busy !== undefined}
+                              onClick={() => { void createWorkspace() }}
+                              style={secondaryButton}
+                            >
+                              {busy === 'create' ? t('action.creating') : t('action.create')}
+                            </button>
+                          )
+                          : null}
+                        {entry.detection.shape === 'v2'
+                          ? (
+                            <div data-workspace-reuse>
+                              {pendingBinding === undefined
+                                ? (
+                                  <button
+                                    type="button"
+                                    data-workspace-submit="reuse"
+                                    disabled={busy !== undefined}
+                                    onClick={() => { void reuseWorkspace() }}
+                                    style={secondaryButton}
+                                  >
+                                    {busy === 'reuse' ? t('action.importing') : t('workspace.reuse')}
+                                  </button>
+                                )
+                                : (
+                                  <div data-workspace-binding-choice>
+                                    <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>
+                                      {t('workspace.bindingTitle')}
+                                    </div>
+                                    {pendingBinding.planningSessionId === undefined
+                                      ? null
+                                      : (
+                                        <div data-workspace-binding-lead style={{ fontSize: 12, marginBottom: 2 }}>
+                                          {t('workspace.planningSession', { sessionId: pendingBinding.planningSessionId })}
+                                        </div>
+                                      )}
+                                    <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>
+                                      {t('workspace.bindingHint')}
+                                    </div>
+                                    <div style={{ display: 'flex', gap: 8 }}>
+                                      <button
+                                        type="button"
+                                        data-workspace-submit="reuse-existing"
+                                        disabled={busy !== undefined}
+                                        onClick={() => { void reuseWorkspace('reuse') }}
+                                        style={secondaryButton}
+                                      >
+                                        {busy === 'binding:reuse' ? t('workspace.bindingReusing') : t('workspace.bindingReuse')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-workspace-submit="new-lead"
+                                        disabled={busy !== undefined}
+                                        onClick={() => { void reuseWorkspace('new') }}
+                                        style={secondaryButton}
+                                      >
+                                        {busy === 'binding:new' ? t('workspace.bindingCreating') : t('workspace.bindingNew')}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                            </div>
+                          )
+                          : null}
+                        {entry.detection.shape === 'v1'
+                          ? (
+                            <div data-workspace-migrate>
+                              <label style={{ display: 'block', marginBottom: 6 }}>
+                                <span style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                                  {t('workspace.migrateTargetLabel')}
+                                </span>
+                                <input
+                                  aria-label={t('workspace.migrateTargetLabel')}
+                                  value={migrateTarget}
+                                  onChange={event => {
+                                    setMigrateTarget(event.target.value)
+                                    // Changing the target invalidates the preview's
+                                    // token; keep the old rows visible only as an
+                                    // obviously stale preview until the human
+                                    // previews again.
+                                    setMigration(current => current === undefined
+                                      ? current
+                                      : { ...current, approvalToken: undefined })
+                                    setMigrationApplied(undefined)
+                                    setMigrationError(undefined)
+                                  }}
+                                  style={inputStyle}
+                                />
+                                <span data-workspace-migrate-hint style={{ display: 'block', fontSize: 12, color: labelSecondary }}>
+                                  {t('workspace.migrateTargetHint')}
+                                </span>
+                              </label>
+                              <button
+                                type="button"
+                                data-workspace-submit="migrate-preview"
+                                disabled={busy !== undefined}
+                                onClick={() => { void previewMigration() }}
+                                style={secondaryButton}
+                              >
+                                {busy === 'migrate' ? t('workspace.migratePreviewing') : t('workspace.migratePreview')}
+                              </button>
+                              {migration === undefined ? null : <MigrationPreviewSection preview={migration.preview} t={t} />}
+                              {migration === undefined
+                                ? null
+                                : (
+                                  <div data-workspace-migrate-actions style={{ marginTop: 8 }}>
+                                    {!migrationMatchesInputs
+                                      ? (
+                                        <div
+                                          data-workspace-migrate-stale
+                                          style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}
+                                        >
+                                          {t('workspace.migrateStale')}
+                                        </div>
+                                      )
+                                      : migrationToken === undefined
+                                        ? (
+                                          <div
+                                            data-workspace-migrate-stale
+                                            style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}
+                                          >
+                                            {t('workspace.migrateRepreview')}
+                                          </div>
+                                        )
+                                        : migration.preview.targetExists
+                                          ? (
+                                            <div
+                                              data-workspace-migrate-stale
+                                              style={{ color: danger, fontSize: 12, marginBottom: 6 }}
+                                            >
+                                              {t('workspace.migrateTargetExistsSubmit')}
+                                            </div>
+                                          )
+                                          : null}
+                                    <button
+                                      type="button"
+                                      data-workspace-migrate-apply
+                                      data-workspace-submit="migrate-apply"
+                                      disabled={!canApplyMigration}
+                                      onClick={() => { void applyMigration() }}
+                                      style={secondaryButton}
+                                    >
+                                      {busy === 'migrate-apply'
+                                        ? t('workspace.migrateApplying')
+                                        : t('workspace.migrateApply')}
+                                    </button>
+                                    {busy !== 'migrate-apply'
+                                      ? null
+                                      : (
+                                        <div
+                                          data-workspace-migrate-progress
+                                          style={{ color: labelSecondary, fontSize: 12, marginTop: 6 }}
+                                        >
+                                          {t('workspace.migrateProgress')}
+                                        </div>
+                                      )}
+                                  </div>
+                                )}
+                              {migrationApplied === undefined
+                                ? null
+                                : (
+                                  <div
+                                    data-workspace-migrate-result
+                                    data-workspace-migrate-result-status="applied"
+                                    style={{ marginTop: 10, padding: 8, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+                                  >
+                                    <div data-workspace-migrate-applied style={{ fontSize: 12, fontWeight: 600, overflowWrap: 'anywhere' }}>
+                                      {t('workspace.migrateApplied', {
+                                        title: migrationApplied.workspace.title,
+                                        path: migrationApplied.workspace.root,
+                                      })}
+                                    </div>
+                                    {migrationApplied.binding === undefined
+                                      ? null
+                                      : (
+                                        <div
+                                          data-workspace-migrate-lead
+                                          data-workspace-migrate-lead-status={migrationApplied.binding.status}
+                                          style={{ fontSize: 12, marginTop: 3, overflowWrap: 'anywhere' }}
+                                        >
+                                          {migrationLeadText(migrationApplied.binding, t)}
+                                        </div>
+                                      )}
+                                    <div style={{ color: labelSecondary, fontSize: 12, marginTop: 3, overflowWrap: 'anywhere' }}>
+                                      {migrationApplied.message}
+                                    </div>
+                                  </div>
+                                )}
+                              {migrationError === undefined
+                                ? null
+                                : (
+                                  <div
+                                    data-workspace-migrate-error
+                                    role="alert"
+                                    style={{ color: danger, fontSize: 12, marginTop: 8, overflowWrap: 'anywhere' }}
+                                  >
+                                    {t('workspace.migrateFailed', { message: migrationError })}
+                                  </div>
+                                )}
+                            </div>
+                          )
+                          : null}
+                      </div>
+                    )}
+                </>
+              )}
           </section>
         )
         : null}
@@ -2116,6 +3060,18 @@ export function WorkspacePanel({
               : null}
           </section>
         )}
+
+      {activeRole === 'controller' || activeRole === 'domain-lead'
+        ? (
+          <SchedulabilitySection
+            workspaces={activeRole === 'controller'
+              ? authorityOptions
+              : requirementOption === undefined ? [] : [requirementOption]}
+            loaded={authorityLoaded}
+            t={t}
+          />
+        )
+        : null}
 
       <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 6 }}>
         {loaded ? t('workspace.count', { count: visibleWorkspaces.length }) : t('workspace.loading')}

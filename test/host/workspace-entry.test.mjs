@@ -14,6 +14,7 @@ import {
   runGit,
   snapshotDirectory,
   workspaceIndex,
+  workspaceIndexV2,
 } from './helpers/workspace-fixture.mjs'
 
 const TOOL = 'superagent_workspace'
@@ -21,6 +22,7 @@ const TOOL = 'superagent_workspace'
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -28,9 +30,26 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // The Host binds a fresh Domain Lead Session for create / import / migrate.
+  // That Session receives the queued handover prompt, so the fake model must
+  // answer instead of leaving a failing turn behind.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
@@ -57,6 +76,28 @@ async function pathExists(path) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
     throw error
   }
+}
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+function userMessages(agent) {
+  return agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => event.data.content.map(block => block.text ?? '').join(''))
+}
+
+async function domainLeadOf(record) {
+  assert.ok(record.planningSessionId, 'the Workspace has a Domain Lead')
+  const agent = ctx.agents.get(record.planningSessionId)
+  assert.ok(agent, `the recorded Domain Lead ${record.planningSessionId} is live`)
+  await waitIdle(agent)
+  return agent
 }
 
 test('the official bundle replaces the probe with the real workspace tool and panel entry point', async () => {
@@ -96,6 +137,7 @@ test('recognizes a real Workbench layout, reports missing items, and imports wit
   const workspace = join(base, 'feat-import')
   await createWorkbenchWorkspace(workspace, {
     title: 'Import Me',
+    v2: true,
     repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/import' }],
   })
   const before = await snapshotDirectory(workspace)
@@ -125,9 +167,21 @@ test('recognizes a real Workbench layout, reports missing items, and imports wit
   assert.equal(record.title, 'Import Me')
   assert.equal(record.initEligible, false)
   assert.equal(record.origin, 'imported')
-  assert.equal(record.planningSessionId, undefined)
   assert.equal(record.registered, true)
   assert.ok(record.projectId)
+  // Reuse with no Domain Lead: the Host creates and binds a new Session, not
+  // the importing caller, and queues a handover prompt for it.
+  assert.notEqual(record.planningSessionId, undefined)
+  assert.notEqual(record.planningSessionId, 'entry-import-agent')
+  assert.equal(ctx.workingDirectory.get(agent.session), base, 'the importing Session keeps its cwd')
+  const lead = await domainLeadOf(record)
+  assert.equal(ctx.workingDirectory.get(lead.session), canonical, 'the created Domain Lead starts in the Workspace')
+  assert.ok(
+    userMessages(lead).some(text => text.includes('SUPERAGENT_DOMAIN_LEAD_HANDOVER') && text.includes('Import Me')),
+    'the created Domain Lead received the handover prompt',
+  )
+  assert.equal(imported.result.value.binding.status, 'created')
+  assert.equal(imported.result.value.binding.handoverPrompted, true)
 })
 
 test('incomplete or inconsistent layout is reported and rejected without side effects', async () => {
@@ -135,9 +189,10 @@ test('incomplete or inconsistent layout is reported and rejected without side ef
   const workspace = join(base, 'feat-incomplete')
   await createWorkbenchWorkspace(workspace, {
     title: 'Incomplete',
+    v2: true,
     omit: ['AGENTS.md', 'GLOSSARY.md'],
   })
-  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndex('Incomplete', [
+  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndexV2('Incomplete', [
     { slot: 'ghost', repository: 'ghost', branch: 'feature/ghost' },
   ]), 'utf8')
   const before = await snapshotDirectory(workspace)
@@ -161,7 +216,131 @@ test('incomplete or inconsistent layout is reported and rejected without side ef
   )
 })
 
-test('creates a minimal workspace, registers the DSH project, binds the Session, and marks it initialization-eligible', async () => {
+test('detect classifies empty, v2, v1, and other entries with a suggested action', async () => {
+  const base = await freshDir('entry-shape')
+  const agent = await newAgent('entry-shape-agent', base)
+
+  const missingPath = join(base, 'not-created-yet')
+  const emptyPath = join(base, 'empty-dir')
+  await mkdir(emptyPath, { recursive: true })
+
+  const v2Path = join(base, 'v2-workspace')
+  await createWorkbenchWorkspace(v2Path, { title: 'V2 Workspace', v2: true })
+
+  const legacyTablePath = join(base, 'v1-legacy-table')
+  await createWorkbenchWorkspace(legacyTablePath, { title: 'V1 Legacy Table' })
+
+  const metadataPath = join(base, 'v1-metadata')
+  await mkdir(metadataPath, { recursive: true })
+  await writeFile(join(metadataPath, '.dsh-workspace.json'), '{}\n', 'utf8')
+
+  const referenceTablePath = join(base, 'v1-reference-table')
+  await mkdir(referenceTablePath, { recursive: true })
+  await writeFile(join(referenceTablePath, 'WORKSPACE.md'), `# V1 Reference Table
+
+## 参考仓库（只读）
+
+| 名称 | 分支 | 真实仓库 | 说明 |
+| --- | --- | --- | --- |
+| \`upstream\` | \`main\` | \`-\` | 只读参考 |
+`, 'utf8')
+
+  const refsPath = join(base, 'v1-refs')
+  await mkdir(join(refsPath, 'refs'), { recursive: true })
+
+  const otherPath = join(base, 'plain-git-directory')
+  await mkdir(join(otherPath, '.git'), { recursive: true })
+
+  const cases = [
+    [missingPath, 'empty', 'create', []],
+    [emptyPath, 'empty', 'create', []],
+    [v2Path, 'v2', 'reuse', []],
+    [legacyTablePath, 'v1', 'migrate', ['legacy-repository-table']],
+    [metadataPath, 'v1', 'migrate', ['workspace-metadata-json']],
+    [referenceTablePath, 'v1', 'migrate', ['legacy-reference-table']],
+    [refsPath, 'v1', 'migrate', ['refs-directory']],
+    [otherPath, 'other', 'reject', []],
+  ]
+  for (const [path, shape, suggestedAction, traits] of cases) {
+    const detected = await callTool(ctx, agent, TOOL, { action: 'detect', path })
+    assert.equal(detected.isError, false, detected.text)
+    const entry = detected.result.value.entry
+    assert.equal(entry.shape, shape, path)
+    assert.equal(entry.suggestedAction, suggestedAction, path)
+    assert.deepEqual(entry.traits, traits, path)
+    assert.equal(typeof entry.reason, 'string')
+    assert.notEqual(entry.reason, '')
+
+    const panel = await callPanel(ctx, agent, { action: 'detect', path })
+    assert.equal(panel.ok, true, panel.text)
+    assert.deepEqual(panel.value.entry, entry, 'the panel and the Agent tool share one detection')
+  }
+
+  const missingEntry = (await callTool(ctx, agent, TOOL, { action: 'detect', path: missingPath })).result.value.entry
+  assert.equal(missingEntry.exists, false)
+  assert.equal(await pathExists(missingPath), false, 'detect never creates the path it classifies')
+  const emptyEntry = (await callTool(ctx, agent, TOOL, { action: 'detect', path: emptyPath })).result.value.entry
+  assert.equal(emptyEntry.exists, true)
+  assert.equal(await realpath(emptyPath), emptyEntry.path)
+
+  const noPath = await callTool(ctx, agent, TOOL, { action: 'detect' })
+  assert.equal(noPath.isError, true)
+  assert.match(noPath.text, /path is required for detect/u)
+})
+
+test('import refuses every v1 old workbench shape with a readable reason and writes nothing', async () => {
+  const base = await freshDir('entry-v1-import')
+  const agent = await newAgent('entry-v1-import-agent', base)
+
+  const legacyTablePath = join(base, 'import-v1-legacy-table')
+  await createWorkbenchWorkspace(legacyTablePath, {
+    title: 'Old Legacy Table',
+    repos: [{ slot: 'api', main: join(base, 'api-main'), branch: 'feature/old' }],
+  })
+
+  const metadataPath = join(base, 'import-v1-metadata')
+  await mkdir(metadataPath, { recursive: true })
+  await writeFile(join(metadataPath, '.dsh-workspace.json'), JSON.stringify({ refs: [] }, null, 2), 'utf8')
+
+  const referenceTablePath = join(base, 'import-v1-reference-table')
+  await mkdir(referenceTablePath, { recursive: true })
+  await writeFile(join(referenceTablePath, 'WORKSPACE.md'), `# Old Reference Table
+
+## 参考仓库（只读）
+
+| 名称 | 分支 | 真实仓库 | 说明 |
+| --- | --- | --- | --- |
+| \`upstream\` | \`main\` | \`-\` | 只读参考 |
+`, 'utf8')
+
+  const refsPath = join(base, 'import-v1-refs')
+  await mkdir(join(refsPath, 'refs'), { recursive: true })
+
+  for (const path of [legacyTablePath, metadataPath, referenceTablePath, refsPath]) {
+    const before = await snapshotDirectory(path)
+    const refused = await callTool(ctx, agent, TOOL, { action: 'import', path })
+    assert.equal(refused.isError, true, path)
+    assert.match(refused.text, /old workbench|v1/iu, path)
+    assert.match(refused.text, /migrate/iu, path)
+    assert.match(refused.text, /contract repositories/iu, path)
+    assert.match(refused.text, /reference repositories/iu, path)
+    assert.match(refused.text, /Nothing was written/iu, path)
+    assert.deepEqual(await snapshotDirectory(path), before, `${path} stays byte-identical`)
+    const canonical = await realpath(path)
+    assert.equal(
+      ctx.workspaceRegistry.list().some(project => project.path === canonical),
+      false,
+      `${path} is not registered`,
+    )
+
+    const panelRefused = await callPanel(ctx, agent, { action: 'import', path })
+    assert.equal(panelRefused.ok, false, path)
+    assert.match(panelRefused.text, /old workbench|v1/iu, path)
+    assert.deepEqual(await snapshotDirectory(path), before)
+  }
+})
+
+test('creates a minimal workspace, registers the DSH project, binds a new Domain Lead, and leaves the initiator unbound', async () => {
   const base = await freshDir('entry-create')
   const workspace = join(base, 'feat-created')
   const agent = await newAgent('entry-create-agent', base)
@@ -186,24 +365,43 @@ test('creates a minimal workspace, registers the DSH project, binds the Session,
   const project = ctx.workspaceRegistry.list().find(row => row.path === canonical)
   assert.ok(project, 'created Workspace is a DSH project')
   assert.equal(project.title, 'Created Workbench')
-  assert.equal(ctx.workingDirectory.get(agent.session), canonical)
+  assert.equal(ctx.workingDirectory.get(agent.session), base, 'the initiating Session keeps its cwd')
 
   const listed = await callPanel(ctx, agent, { action: 'list' })
   const record = listed.value.workspaces.find(row => row.root === canonical)
   assert.equal(record.title, 'Created Workbench')
   assert.equal(record.initEligible, true)
   assert.equal(record.origin, 'created')
-  assert.equal(record.planningSessionId, 'entry-create-agent')
   assert.equal(record.registered, true)
   assert.equal(record.projectId, String(project.id))
+  assert.notEqual(record.planningSessionId, undefined)
+  assert.notEqual(record.planningSessionId, 'entry-create-agent', 'the initiator is never bound')
+  assert.equal(created.result.value.workspace.planningSessionId, record.planningSessionId)
+  assert.equal(created.result.value.binding.status, 'created')
+  assert.equal(created.result.value.binding.handoverPrompted, true)
 
-  const overview = await callPanel(ctx, agent, { action: 'overview' })
-  assert.equal(overview.ok, true, overview.text)
-  assert.equal(overview.value.workspaces.some(row => row.root === canonical), true)
-  assert.equal(overview.value.init.found, true)
-  assert.equal(overview.value.init.workspace.root, canonical)
-  assert.equal(overview.value.init.init?.promptShown, true)
-  assert.equal(overview.value.init.init?.autoPrompt, false)
+  const lead = await domainLeadOf(record)
+  assert.equal(ctx.workingDirectory.get(lead.session), canonical, 'the created Domain Lead starts in the Workspace')
+  const handover = userMessages(lead).find(text => text.includes('SUPERAGENT_DOMAIN_LEAD_HANDOVER'))
+  assert.ok(handover, 'the new Domain Lead received the handover prompt')
+  assert.match(handover, /Created Workbench/)
+  assert.match(handover, /initialization eligible/)
+  assert.match(handover, /superagent_init/)
+
+  const initiatorOverview = await callPanel(ctx, agent, { action: 'overview' })
+  assert.equal(initiatorOverview.ok, true, initiatorOverview.text)
+  assert.equal(
+    initiatorOverview.value.workspaces.some(row => row.root === canonical),
+    false,
+    'the initiating Session is not the Domain Lead',
+  )
+  const leadOverview = await callPanel(ctx, lead, { action: 'overview' })
+  assert.equal(leadOverview.ok, true, leadOverview.text)
+  assert.equal(leadOverview.value.workspaces.some(row => row.root === canonical), true)
+  assert.equal(leadOverview.value.init.found, true)
+  assert.equal(leadOverview.value.init.workspace.root, canonical)
+  assert.equal(leadOverview.value.init.init?.promptShown, false)
+  assert.equal(leadOverview.value.init.init?.autoPrompt, true)
 })
 
 test('create refuses an existing non-empty directory without touching it', async () => {
@@ -240,7 +438,7 @@ test('a Worker Session can never create a workspace as its Domain Lead', async (
   )
 })
 
-test('enter binds an unowned existing Workspace, requires human takeover, keeps one Domain Lead, and allows one Session to own several Workspaces', async () => {
+test('enter binds an unowned existing Workspace, requires human takeover, and keeps one Domain Lead Session bound to one Workspace', async () => {
   const base = await freshDir('entry-enter')
   const one = join(base, 'feat-enter-one')
   await createWorkbenchWorkspace(one, { title: 'Enter One' })
@@ -294,10 +492,13 @@ test('enter binds an unowned existing Workspace, requires human takeover, keeps 
   const thirdCreate = await callTool(ctx, sessionA, TOOL, { action: 'create', path: three })
   assert.equal(thirdCreate.isError, false, thirdCreate.text)
   const canonicalThree = await realpath(three)
+  const thirdLeadId = thirdCreate.result.value.workspace.planningSessionId
+  assert.ok(thirdLeadId, 'create bound a new Domain Lead')
+  assert.notEqual(thirdLeadId, 'entry-enter-a', 'create never binds the initiating Session')
 
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   assert.equal(listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId, 'entry-enter-a')
-  assert.equal(listed.value.workspaces.find(row => row.root === canonicalThree).planningSessionId, 'entry-enter-a')
+  assert.equal(listed.value.workspaces.find(row => row.root === canonicalThree).planningSessionId, thirdLeadId)
   assert.equal(listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId, 'entry-enter-b')
 
   await newAgent('entry-enter-c', canonicalOne)
@@ -321,12 +522,73 @@ test('enter binds an unowned existing Workspace, requires human takeover, keeps 
   assert.equal(released.isError, false, released.text)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   assert.equal(listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId, undefined)
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === canonicalOne).title,
+    'Enter One',
+    'unbinding keeps the Workspace record and its data',
+  )
+  // Releasing only drops the binding: the old Session is an ordinary Session
+  // again, its panel role falls back, and the Workspace itself stays.
+  const releasedOverview = await callPanel(ctx, sessionB, { action: 'overview' })
+  assert.equal(releasedOverview.ok, true, releasedOverview.text)
+  assert.equal(releasedOverview.value.role, 'other', 'after unbinding the old Session is no longer a Domain Lead')
+  assert.deepEqual(releasedOverview.value.workspaces, [])
+
+  // 1:1: sessionA is the Domain Lead of `two`, so it may not also become the
+  // Domain Lead of `one` (now unbound) through either enter or takeover.
+  const reenterBound = await callTool(ctx, sessionA, TOOL, { action: 'enter', path: two })
+  assert.equal(reenterBound.isError, false, 're-entering the Workspace it already leads is allowed')
+  const twoBefore = await snapshotDirectory(two)
+  const secondBinding = await callTool(ctx, sessionA, TOOL, { action: 'enter', path: one })
+  assert.equal(secondBinding.isError, true, 'a Domain Lead Session cannot bind a second Workspace')
+  assert.match(secondBinding.text, /already the Domain Lead/i)
+  assert.match(secondBinding.text, /exactly one Workspace/i)
+  assert.match(secondBinding.text, /release/i)
+  assert.match(secondBinding.text, /feat-enter-two/)
+  assert.equal(ctx.workingDirectory.get(sessionA.session), canonicalTwo, 'a refused second binding leaves cwd unchanged')
+
+  const secondTakeover = await callPanel(ctx, sessionA, { action: 'enter', path: one, takeover: true })
+  assert.equal(secondTakeover.ok, false, 'takeover cannot create a second binding either')
+  assert.match(secondTakeover.text, /already the Domain Lead/i)
+  assert.match(secondTakeover.text, /release/i)
+  listed = await callPanel(ctx, sessionA, { action: 'list' })
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId,
+    undefined,
+    'a refused second binding creates no binding on the target',
+  )
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId,
+    'entry-enter-a',
+    'a refused second binding leaves the old binding untouched',
+  )
+  assert.deepEqual(
+    listed.value.workspaces.filter(row => row.planningSessionId === 'entry-enter-a').map(row => row.root),
+    [canonicalTwo],
+    'the Session is the planning Session of exactly one Workspace',
+  )
+
+  // Releasing the old Workspace first is the supported path to a rebind:
+  // history and Workspace data stay, only the binding moves.
+  const releasedTwo = await callTool(ctx, sessionA, TOOL, { action: 'release', path: two })
+  assert.equal(releasedTwo.isError, false, releasedTwo.text)
+  assert.deepEqual(await snapshotDirectory(two), twoBefore, 'release leaves the Workspace data untouched')
+  const unboundOverview = await callPanel(ctx, sessionA, { action: 'overview' })
+  assert.equal(unboundOverview.value.role, 'other', 'after release the old Session falls back to an ordinary role')
 
   const reentered = await callTool(ctx, sessionA, TOOL, { action: 'enter', path: one })
   assert.equal(reentered.isError, false, reentered.text)
   listed = await callPanel(ctx, sessionA, { action: 'list' })
   assert.equal(listed.value.workspaces.find(row => row.root === canonicalOne).planningSessionId, 'entry-enter-a')
-  assert.equal(listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId, 'entry-enter-a')
+  assert.equal(listed.value.workspaces.find(row => row.root === canonicalTwo).planningSessionId, undefined)
+  assert.deepEqual(
+    listed.value.workspaces.filter(row => row.planningSessionId === 'entry-enter-a').map(row => row.root),
+    [canonicalOne],
+    'after the rebind the Session is still the planning Session of exactly one Workspace',
+  )
+  const leadOverview = await callPanel(ctx, sessionA, { action: 'overview' })
+  assert.equal(leadOverview.value.role, 'domain-lead')
+  assert.deepEqual(leadOverview.value.workspaces.map(row => row.root), [canonicalOne], 'the panel shows only the bound Workspace')
 })
 
 test('the panel session command and Agent tool share the same Host operations and reject untrusted input', async () => {
@@ -348,7 +610,7 @@ test('the panel session command and Agent tool share the same Host operations an
   assert.match(toolList.text, /Command Created/)
 
   const importedPath = join(base, 'feat-command-import')
-  await createWorkbenchWorkspace(importedPath, { title: 'Command Import' })
+  await createWorkbenchWorkspace(importedPath, { title: 'Command Import', v2: true })
   const canonicalImported = await realpath(importedPath)
   const imported = await callPanel(ctx, sessionB, { action: 'import', path: importedPath })
   assert.equal(imported.ok, true, imported.text)
@@ -356,28 +618,37 @@ test('the panel session command and Agent tool share the same Host operations an
   let record = listed.value.workspaces.find(row => row.root === canonicalImported)
   assert.equal(record.origin, 'imported')
   assert.equal(record.initEligible, false)
-  assert.equal(record.planningSessionId, undefined)
+  assert.notEqual(record.planningSessionId, undefined, 'reuse binds a new Domain Lead automatically')
+  assert.notEqual(record.planningSessionId, 'entry-command-b', 'the importing caller is not bound')
+  assert.equal(imported.value.binding.status, 'created')
+  assert.equal(imported.value.workspace.planningSessionId, record.planningSessionId)
+  await domainLeadOf(record)
 
-  const entered = await callPanel(ctx, sessionB, { action: 'enter', path: importedPath })
+  // `enter` stays an explicit binding action for an unowned existing
+  // Workspace, so the takeover checks use a separate v2 layout.
+  const enterPath = join(base, 'feat-command-enter')
+  await createWorkbenchWorkspace(enterPath, { title: 'Command Enter', v2: true })
+  const canonicalEnter = await realpath(enterPath)
+  const entered = await callPanel(ctx, sessionB, { action: 'enter', path: enterPath })
   assert.equal(entered.ok, true, entered.text)
-  assert.equal(ctx.workingDirectory.get(sessionB.session), canonicalImported)
+  assert.equal(ctx.workingDirectory.get(sessionB.session), canonicalEnter)
   listed = await callPanel(ctx, sessionB, { action: 'list' })
-  record = listed.value.workspaces.find(row => row.root === canonicalImported)
+  record = listed.value.workspaces.find(row => row.root === canonicalEnter)
   assert.equal(record.planningSessionId, 'entry-command-b')
 
-  const blocked = await callPanel(ctx, sessionA, { action: 'enter', path: importedPath })
+  const blocked = await callPanel(ctx, sessionA, { action: 'enter', path: enterPath })
   assert.equal(blocked.ok, false)
   assert.match(blocked.text, /user-action-required/i)
   assert.match(blocked.text, /panel/i)
   assert.match(blocked.text, /entry-command-b/)
   listed = await callPanel(ctx, sessionB, { action: 'list' })
-  record = listed.value.workspaces.find(row => row.root === canonicalImported)
+  record = listed.value.workspaces.find(row => row.root === canonicalEnter)
   assert.equal(record.planningSessionId, 'entry-command-b')
 
-  const taken = await callPanel(ctx, sessionA, { action: 'enter', path: importedPath, takeover: true })
+  const taken = await callPanel(ctx, sessionA, { action: 'enter', path: enterPath, takeover: true })
   assert.equal(taken.ok, true, taken.text)
   listed = await callPanel(ctx, sessionB, { action: 'list' })
-  record = listed.value.workspaces.find(row => row.root === canonicalImported)
+  record = listed.value.workspaces.find(row => row.root === canonicalEnter)
   assert.equal(record.planningSessionId, 'entry-command-a')
 
   const badJson = await ctx.commands.execute(
@@ -407,7 +678,7 @@ test('the panel session command and Agent tool share the same Host operations an
   assert.match(workerEnter.text, /Worker|subagent/i)
   listed = await callPanel(ctx, sessionB, { action: 'list' })
   assert.equal(
-    listed.value.workspaces.find(row => row.root === canonicalImported).planningSessionId,
+    listed.value.workspaces.find(row => row.root === canonicalEnter).planningSessionId,
     'entry-command-a',
   )
 })
@@ -459,7 +730,8 @@ test('a duplicate Workspace title is refused on create, and a renamed title can 
     title: 'Renamed Create Title',
   })
   assert.equal(renamed.isError, false, renamed.text)
-  assert.equal(ctx.workingDirectory.get(agent.session), await realpath(duplicatePath))
+  assert.equal(ctx.workingDirectory.get(agent.session), base, 'create never changes the initiating Session cwd')
+  assert.notEqual(renamed.result.value.workspace.planningSessionId, 'entry-title-create-agent')
 
   const listed = await callPanel(ctx, agent, { action: 'list' })
   assert.equal(listed.ok, true, listed.text)
@@ -472,14 +744,14 @@ test('a duplicate Workspace title is refused on create, and a renamed title can 
 test('import and enter apply the duplicate title check, while historic duplicates are not re-validated', async () => {
   const base = await freshDir('entry-title-import')
   const first = join(base, 'feat-title-import-first')
-  await createWorkbenchWorkspace(first, { title: 'Shared Import Title' })
+  await createWorkbenchWorkspace(first, { title: 'Shared Import Title', v2: true })
   const agent = await newAgent('entry-title-import-agent', base)
 
   const imported = await callTool(ctx, agent, TOOL, { action: 'import', path: first })
   assert.equal(imported.isError, false, imported.text)
 
   const second = join(base, 'feat-title-import-second')
-  await createWorkbenchWorkspace(second, { title: 'Shared Import Title' })
+  await createWorkbenchWorkspace(second, { title: 'Shared Import Title', v2: true })
   const secondCanonical = await realpath(second)
   const secondBefore = await snapshotDirectory(second)
   const refusedImport = await callTool(ctx, agent, TOOL, { action: 'import', path: second })
@@ -493,7 +765,7 @@ test('import and enter apply the duplicate title check, while historic duplicate
   )
 
   const third = join(base, 'feat-title-import-third')
-  await createWorkbenchWorkspace(third, { title: 'Different Layout Title' })
+  await createWorkbenchWorkspace(third, { title: 'Different Layout Title', v2: true })
   const thirdCanonical = await realpath(third)
   const panelRefused = await callPanel(ctx, agent, {
     action: 'import',
@@ -534,8 +806,8 @@ test('import and enter apply the duplicate title check, while historic duplicate
   // checked for a duplicate title.
   const historicA = join(base, 'feat-title-historic-a')
   const historicB = join(base, 'feat-title-historic-b')
-  await createWorkbenchWorkspace(historicA, { title: 'Historic Duplicate Title' })
-  await createWorkbenchWorkspace(historicB, { title: 'Historic Duplicate Title' })
+  await createWorkbenchWorkspace(historicA, { title: 'Historic Duplicate Title', v2: true })
+  await createWorkbenchWorkspace(historicB, { title: 'Historic Duplicate Title', v2: true })
   const historicACanonical = await realpath(historicA)
   const historicBCanonical = await realpath(historicB)
   const statePath = join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')
@@ -716,8 +988,20 @@ test('migrate previews without writing and applies only with confirmed: true and
   assert.equal(value.workspace.root, root)
   assert.equal(value.workspace.title, 'Migrated Entry')
   assert.equal(value.workspace.origin, 'created')
-  assert.equal(value.workspace.planningSessionId, 'entry-migrate-main')
-  assert.equal(ctx.workingDirectory.get(agent.session), root)
+  assert.equal(value.workspace.initEligible, false, 'migrated Workspaces stay not initialization eligible')
+  assert.notEqual(value.workspace.planningSessionId, undefined)
+  assert.notEqual(value.workspace.planningSessionId, 'entry-migrate-main', 'the migration caller is never bound')
+  assert.equal(value.binding.status, 'created')
+  assert.equal(value.binding.handoverPrompted, true)
+  assert.equal(ctx.workingDirectory.get(agent.session), base, 'the migration caller keeps its cwd')
+  const migratedLead = await domainLeadOf(value.workspace)
+  assert.equal(ctx.workingDirectory.get(migratedLead.session), root)
+  const migratedHandover = userMessages(migratedLead).find(
+    text => text.includes('SUPERAGENT_DOMAIN_LEAD_HANDOVER'),
+  )
+  assert.ok(migratedHandover, 'the migration-created Domain Lead received the handover prompt')
+  assert.match(migratedHandover, /migrat/i)
+  assert.match(migratedHandover, /svc/)
   assert.equal(value.repositories.length, 1)
   assert.equal(value.repositories[0].slot, 'svc')
   assert.equal(value.repositories[0].type, 'dev')
@@ -725,4 +1009,86 @@ test('migrate previews without writing and applies only with confirmed: true and
   assert.equal(runGit(['rev-parse', '--abbrev-ref', 'HEAD'], join(root, 'svc')).trim(), 'feat/entry')
   assert.ok(ctx.workspaceRegistry.list().some(project => project.path === root))
   assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the old directory is byte-identical after the apply')
+})
+
+test('reuse returns the reuse / new choice, unbinds the old Domain Lead only on new, and replaces a dead binding', async () => {
+  const base = await freshDir('entry-choice')
+  const workspacePath = join(base, 'feat-choice')
+  const initiator = await newAgent('entry-choice-initiator', base)
+  const created = await callTool(ctx, initiator, TOOL, {
+    action: 'create',
+    path: workspacePath,
+    title: 'Choice Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const root = await realpath(workspacePath)
+  const firstLeadId = created.result.value.workspace.planningSessionId
+  assert.ok(firstLeadId)
+  const firstLead = await domainLeadOf(created.result.value.workspace)
+  const firstLeadEvents = firstLead.session.snapshotEvents().length
+  assert.ok(firstLeadEvents > 0, 'the first Domain Lead history is readable')
+
+  const reuseCaller = await newAgent('entry-choice-reuse-caller', base)
+  const choice = await callTool(ctx, reuseCaller, TOOL, { action: 'import', path: root })
+  assert.equal(choice.isError, false, choice.text)
+  assert.equal(choice.result.value.binding.status, 'choice-required')
+  assert.equal(choice.result.value.binding.planningSessionId, firstLeadId)
+  assert.deepEqual(choice.result.value.binding.choices, ['reuse', 'new'])
+  assert.match(choice.text, /binding: "reuse"/)
+  assert.match(choice.text, /binding: "new"/)
+  let listed = await callPanel(ctx, reuseCaller, { action: 'list' })
+  assert.equal(
+    listed.value.workspaces.find(row => row.root === root).planningSessionId,
+    firstLeadId,
+    'the choice point changes no binding',
+  )
+
+  const kept = await callTool(ctx, reuseCaller, TOOL, { action: 'import', path: root, binding: 'reuse' })
+  assert.equal(kept.isError, false, kept.text)
+  assert.equal(kept.result.value.binding.status, 'reused')
+  assert.equal(kept.result.value.workspace.planningSessionId, firstLeadId)
+
+  const replaced = await callTool(ctx, reuseCaller, TOOL, { action: 'import', path: root, binding: 'new' })
+  assert.equal(replaced.isError, false, replaced.text)
+  assert.equal(replaced.result.value.binding.status, 'rebound')
+  const secondLeadId = replaced.result.value.workspace.planningSessionId
+  assert.ok(secondLeadId)
+  assert.notEqual(secondLeadId, firstLeadId)
+  assert.equal(replaced.result.value.binding.previousPlanningSessionId, firstLeadId)
+  assert.equal(replaced.result.value.binding.handoverPrompted, true)
+  listed = await callPanel(ctx, reuseCaller, { action: 'list' })
+  assert.equal(listed.value.workspaces.find(row => row.root === root).planningSessionId, secondLeadId)
+
+  const oldLead = ctx.agents.get(firstLeadId)
+  assert.ok(oldLead, 'the unbound old Domain Lead Session stays live')
+  assert.ok(oldLead.session.snapshotEvents().length >= firstLeadEvents, 'its history stays readable')
+  const oldOverview = await callPanel(ctx, oldLead, { action: 'overview' })
+  assert.equal(
+    oldOverview.value.workspaces.some(row => row.root === root),
+    false,
+    'the old Session is no longer the Domain Lead',
+  )
+  const secondLead = await domainLeadOf(replaced.result.value.workspace)
+  assert.ok(
+    userMessages(secondLead).some(text => text.includes('SUPERAGENT_DOMAIN_LEAD_HANDOVER')),
+    'the new Domain Lead received the handover prompt',
+  )
+  assert.equal(ctx.workingDirectory.get(reuseCaller.session), base, 'the reuse caller keeps its cwd')
+
+  // A recorded planningSessionId whose Session ctx.agents.get cannot find is
+  // treated as no Domain Lead: the Host creates a new one and overwrites it.
+  const statePath = join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')
+  const state = JSON.parse(await readFile(statePath, 'utf8'))
+  state.workspaces[root].planningSessionId = 'session-dead-domain-lead'
+  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+
+  const dead = await callTool(ctx, reuseCaller, TOOL, { action: 'import', path: root })
+  assert.equal(dead.isError, false, dead.text)
+  assert.equal(dead.result.value.binding.status, 'created')
+  const thirdLeadId = dead.result.value.workspace.planningSessionId
+  assert.ok(thirdLeadId)
+  assert.notEqual(thirdLeadId, 'session-dead-domain-lead')
+  assert.ok(ctx.agents.get(thirdLeadId), 'the dead binding is replaced with a live Session')
+  listed = await callPanel(ctx, reuseCaller, { action: 'list' })
+  assert.equal(listed.value.workspaces.find(row => row.root === root).planningSessionId, thirdLeadId)
 })
