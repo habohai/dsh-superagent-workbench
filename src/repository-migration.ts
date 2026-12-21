@@ -41,7 +41,7 @@ import { readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isSafeRepositorySlot } from './repository-add.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
-import { parseRepositoryTable } from './repository-table.js'
+import { parseRepositoryTable, REPOSITORY_TABLE_MARKER } from './repository-table.js'
 import { isRepositoryKind } from './repository-state-contract.js'
 import type { RepositoryKind } from './repository-state-contract.js'
 import { DOCS_DIR, WORKSPACE_INDEX } from './workspace-layout.js'
@@ -681,6 +681,176 @@ export async function canonicalMigrationTargetPath(target: string): Promise<stri
 function setHint(map: Map<string, string>, slot: string, value: string | undefined): void {
   if (value === undefined || value === '') return
   if (!map.has(slot)) map.set(slot, value)
+}
+
+/** Shape of a Workspace entry path, decided only from disk facts. */
+export type WorkspaceEntryShape = 'empty' | 'v2' | 'v1' | 'other'
+
+/** Action an entry path suggests to the panel and the Agent tool. */
+export type WorkspaceEntrySuggestedAction = 'create' | 'reuse' | 'migrate' | 'reject'
+
+/** Stable identifier of one old-workbench (v1) trait. */
+export type WorkspaceEntryV1Trait =
+  | 'legacy-repository-table'
+  | 'workspace-metadata-json'
+  | 'legacy-reference-table'
+  | 'refs-directory'
+
+/** Human-readable title of every old-workbench (v1) trait. */
+export const WORKSPACE_ENTRY_V1_TRAIT_TITLES: Readonly<Record<WorkspaceEntryV1Trait, string>> = {
+  'legacy-repository-table': 'an unmarked four-column WORKSPACE.md repository table',
+  'workspace-metadata-json': `a ${WORKSPACE_METADATA_FILE} metadata file`,
+  'legacy-reference-table': 'a legacy 参考仓库（只读） table in WORKSPACE.md',
+  'refs-directory': `a ${LEGACY_REFS_DIR}/ directory`,
+}
+
+/** Detection result of one Workspace entry path. */
+export interface WorkspaceEntryDetection {
+  /** Resolved path; canonical when something exists there. */
+  path: string
+  /** Whether anything exists at the path. */
+  exists: boolean
+  /** Shape the path has today. */
+  shape: WorkspaceEntryShape
+  /** Action the shape suggests: create, reuse, migrate, or reject. */
+  suggestedAction: WorkspaceEntrySuggestedAction
+  /** Every old-workbench (v1) trait that matched; empty for the other shapes. */
+  traits: WorkspaceEntryV1Trait[]
+  /** One readable sentence explaining the shape and the suggested action. */
+  reason: string
+}
+
+function entryDetection(
+  path: string,
+  exists: boolean,
+  shape: WorkspaceEntryShape,
+  suggestedAction: WorkspaceEntrySuggestedAction,
+  reason: string,
+  traits: WorkspaceEntryV1Trait[] = [],
+): WorkspaceEntryDetection {
+  return { path, exists, shape, suggestedAction, traits: [...traits], reason }
+}
+
+/**
+ * Decide the shape of a Workspace entry path from disk facts only, in the
+ * specification's order: missing/empty → `empty`, a v2-marked repository table
+ * → `v2`, any old-workbench (v1) trait → `v1`, everything else → `other`.
+ *
+ * Detection is strictly read-only: it stats entries and reads `WORKSPACE.md`
+ * and `.dsh-workspace.json`, so it never creates a directory, writes a file,
+ * or repairs an old directory in place. The panel and the Agent tool both call
+ * this one implementation, so their predicates cannot drift.
+ * @param root - Workspace path given by a human; it may not exist yet.
+ * @returns shape, suggested action, matched v1 traits, and a readable reason.
+ */
+export async function detectWorkspaceEntryShape(root: string): Promise<WorkspaceEntryDetection> {
+  const requested = resolve(root)
+  let info
+  try {
+    info = await stat(requested)
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return entryDetection(
+        requested,
+        false,
+        'empty',
+        'create',
+        'The path does not exist; a new Workspace can be created there.',
+      )
+    }
+    throw error
+  }
+  if (!info.isDirectory()) {
+    return entryDetection(
+      requested,
+      true,
+      'other',
+      'reject',
+      'The path is not a directory, so it cannot be a Workspace root.',
+    )
+  }
+  const canonical = await realpath(requested)
+  const entries = await readdir(canonical)
+  if (entries.length === 0) {
+    return entryDetection(
+      canonical,
+      true,
+      'empty',
+      'create',
+      'The directory is empty; a new Workspace can be created there.',
+    )
+  }
+
+  const indexContent = await readTextFile(join(canonical, WORKSPACE_INDEX))
+  let table: ReturnType<typeof parseRepositoryTable> | undefined
+  if (indexContent !== undefined) {
+    try {
+      table = parseRepositoryTable(indexContent)
+    } catch {
+      // An unreadable type cell must not make detection throw: fall through to
+      // the v1 traits and then to `other`, where the caller gets a readable
+      // rejection instead of a parser error.
+      table = undefined
+    }
+  }
+  const v2Marked = indexContent !== undefined && indexContent.includes(REPOSITORY_TABLE_MARKER)
+  if (v2Marked || table?.version === 2) {
+    return entryDetection(
+      canonical,
+      true,
+      'v2',
+      'reuse',
+      'WORKSPACE.md carries the v2 repository-table marker; the existing Workspace can be reused without '
+        + 'rebuilding it.',
+    )
+  }
+
+  const traits: WorkspaceEntryV1Trait[] = []
+  if (table?.present === true && table.version === 1 && !table.hasTypeColumn && !table.hasContractColumn) {
+    traits.push('legacy-repository-table')
+  }
+  if (await entryKind(join(canonical, WORKSPACE_METADATA_FILE)) !== 'missing') {
+    traits.push('workspace-metadata-json')
+  }
+  if (indexContent !== undefined && legacyReferenceRows(indexContent).present) {
+    traits.push('legacy-reference-table')
+  }
+  if (await entryKind(join(canonical, LEGACY_REFS_DIR)) === 'directory') {
+    traits.push('refs-directory')
+  }
+  if (traits.length > 0) {
+    const names = traits.map(trait => WORKSPACE_ENTRY_V1_TRAIT_TITLES[trait]).join('; ')
+    return entryDetection(
+      canonical,
+      true,
+      'v1',
+      'migrate',
+      `This is an old workbench (v1) directory: it has ${names}. Migrate it into a new Workspace; an in-place `
+        + 'takeover would read contract repositories as dev and lose reference repositories.',
+      traits,
+    )
+  }
+
+  return entryDetection(
+    canonical,
+    true,
+    'other',
+    'reject',
+    'The directory is not a Superagent Workspace: its WORKSPACE.md has no v2 repository-table marker and it '
+      + 'shows no old-workbench (v1) trait (for example a directory with only .git and no WORKSPACE.md).',
+  )
+}
+
+/**
+ * Render one entry detection as the human-readable message of the tool and the
+ * panel command.
+ * @param entry - detection returned by {@link detectWorkspaceEntryShape}.
+ * @returns a one-line summary naming the shape and the suggested action.
+ */
+export function renderWorkspaceEntryDetection(entry: WorkspaceEntryDetection): string {
+  const presence = entry.exists ? 'exists' : 'does not exist'
+  return `Workspace entry ${entry.path} ${presence}: shape ${entry.shape}; suggested action `
+    + `${entry.suggestedAction}. ${entry.reason}`
 }
 
 /**

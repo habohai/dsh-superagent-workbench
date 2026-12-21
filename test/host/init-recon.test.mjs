@@ -354,6 +354,7 @@ test('range 3 reconnaissance on an existing imported Workspace preserves its doc
   const existingPath = join(base, 'existing-workspace')
   await createWorkbenchWorkspace(existingPath, {
     title: 'Existing Recon',
+    v2: true,
     repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/existing' }],
   })
   const root = await realpath(existingPath)

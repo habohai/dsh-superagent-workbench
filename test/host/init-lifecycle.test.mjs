@@ -200,7 +200,7 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
 
   const unboundBase = await freshDir('init-range-4-unbound')
   const unboundPath = join(unboundBase, 'old-workspace')
-  await createWorkbenchWorkspace(unboundPath, { title: 'Unbound For Range 4' })
+  await createWorkbenchWorkspace(unboundPath, { title: 'Unbound For Range 4', v2: true })
   const unboundRoot = await realpath(unboundPath)
   const unboundAgent = await newAgent('init-range-4-unbound-agent', unboundBase)
   await callTool(ctx, unboundAgent, WORKSPACE_TOOL, { action: 'import', path: unboundPath })
@@ -220,7 +220,7 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
 test('imported and discovered Workspaces are not auto-prompt eligible while plugin-created ones are', async () => {
   const base = await freshDir('init-eligibility')
   const oldPath = join(base, 'old-workspace')
-  await createWorkbenchWorkspace(oldPath, { title: 'Old Workspace' })
+  await createWorkbenchWorkspace(oldPath, { title: 'Old Workspace', v2: true })
   const oldRoot = await realpath(oldPath)
   const agent = await newAgent('init-eligibility-agent', base)
 
@@ -392,7 +392,7 @@ test('Agent-tool skip and timeout mark the prompt shown without selecting a rang
 test('panel initialization creates or reuses the bound Domain Lead and sends the prompt', async () => {
   const base = await freshDir('init-main-session')
   const oldPath = join(base, 'imported-workspace')
-  await createWorkbenchWorkspace(oldPath, { title: 'Imported For Init' })
+  await createWorkbenchWorkspace(oldPath, { title: 'Imported For Init', v2: true })
   const root = await realpath(oldPath)
   const panelAgent = await newAgent('init-panel-session', base)
 

@@ -31,6 +31,16 @@ The current Workspace `feat-superagent-v2` repository worktrees (from the worksp
 - All-or-nothing rollback: every row is validated first (type, slot, branch name, path), then clones run in submission order. If any row fails, every directory cloned by this submit is removed and `WORKSPACE.md` stays exactly as it was. The table is written atomically (temporary file + rename) only after all clones succeed; if `WORKSPACE.md` changed externally before that write, the submit is cancelled and rolled back. Failure codes are `repository-add-invalid` (bad request), `repository-add-conflict` (slot or table conflict), and `repository-add-failed` (fetch/write failure).
 - A legacy four-column unmarked table is still read as all `dev`; the first bulk add rewrites it as the v2 table (marker plus type and contract-tag columns). Extended tables whose marker is missing or changed externally are still refused by the write guard.
 
+### Entry shape detection (create / reuse / migrate / reject)
+
+- One Host implementation classifies an entry path: the `detect` action of the `superagent_workspace` Agent tool and the `detect` action of the `superagent-workspace` panel command call the same implementation (`detectWorkspaceEntryShape`), and the Client carries no second predicate set. Detection reads disk facts only: it creates no directory and writes no file, and a path that does not exist is reported as empty instead of being created.
+- The order is fixed and the first match wins; the result carries `shape`, `suggestedAction`, the matched v1 `traits`, and a readable reason:
+  1. missing or an empty directory → `empty`, suggested `create`;
+  2. `WORKSPACE.md` containing `<!-- workbench-repo-table: v2 -->` → `v2`, suggested `reuse` (no rebuild);
+  3. any v1 trait → `v1`, suggested `migrate` (migration only): an unmarked four-column `WORKSPACE.md` table, a `.dsh-workspace.json`, a `参考仓库` table in `WORKSPACE.md`, or a `refs/` directory;
+  4. everything else (for example only `.git` and no `WORKSPACE.md`) → `other`, suggested `reject` (with the reason it is not a Workspace).
+- `import` accepts only a reusable Workspace: a `v1` hit is always refused with a readable reason (an old workbench directory is migration-only: an in-place takeover would read contract repositories as `dev` and lose reference repositories). The refusal happens before any write, so the old directory stays byte-identical; `empty` goes through `create`, `v1` through `migrate` (next section), and `other` is not a Workspace directory.
+
 ### Recognizing a migration from an old Workbench directory (read-only preview)
 
 - Entry points: the `superagent_workspace` `migrate` action (the panel uses the `superagent-workspace` command's `migrate` action with the same fields): `path` is the old Workbench directory (for example `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`), `target` is the path of the new Workspace to create (optional; the preview only echoes it and never creates it), and `title` defaults to the old directory name. The result carries the new Workspace (path / title), one row per repository (type / source / branch / slot), the five recognition results, and warnings, plus an `approvalToken` when `target` is given.
