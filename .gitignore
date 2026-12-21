@@ -7,3 +7,4 @@ lib/
 .pnpm-cache/
 .pnpm-store/
 .host-test-*/
+.spike/
