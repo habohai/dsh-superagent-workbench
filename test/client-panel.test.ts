@@ -84,9 +84,16 @@ function commandFailure(text: string): RemoteResult<CommandExecution> {
   }
 }
 
-function createPanelHarness(initial: WorkspaceRecord[]) {
+function createPanelHarness(
+  initial: WorkspaceRecord[],
+  options: { holdMigrateApply?: boolean } = {},
+) {
   const requests: PanelRequest[] = []
   let workspaces = initial.map(record => ({ ...record }))
+  let releaseMigrateApply: (() => void) | undefined
+  const migrateApplyGate = new Promise<void>(resolve => {
+    releaseMigrateApply = resolve
+  })
   const execute = async (
     agentId: string,
     line: string,
@@ -128,43 +135,73 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     }
     if (request.action === 'migrate') {
       assert.equal(request.path, '/w/old', 'the preview reads the detected old workbench')
-      return commandSuccess({
-        preview: {
-          sourceRoot: '/w/old',
-          sourceTitle: 'Old Workbench',
-          workspace: {
-            path: request.target,
-            title: request.title ?? 'Old Workbench',
-          },
-          targetExists: false,
-          rows: [
-            {
-              slot: 'dev-one',
-              type: 'dev',
-              source: 'git@example.com:one.git',
-              branch: 'feat/one',
-              directory: 'dev-one',
-              contractTag: '-',
-              priority: 1,
-              recognizedBy: 'legacy-repository-table',
-            },
-            {
-              slot: 'contract-one',
-              type: 'contract',
-              source: '/src/contract',
-              branch: 'main',
-              directory: 'contract-one',
-              contractTag: '-',
-              priority: 2,
-              recognizedBy: 'dsh-workspace-json',
-            },
-          ],
-          warnings: ['The contract tag is unknown in a preview.'],
-          wrote: false,
-          approvalToken: 'token-1',
+      const preview = {
+        sourceRoot: '/w/old',
+        sourceTitle: 'Old Workbench',
+        workspace: {
+          path: request.target,
+          title: request.title ?? 'Old Workbench',
         },
-        message: 'migration preview',
-      })
+        targetExists: false,
+        rows: [
+          {
+            slot: 'dev-one',
+            type: 'dev',
+            source: 'git@example.com:one.git',
+            branch: 'feat/one',
+            directory: 'dev-one',
+            contractTag: '-',
+            priority: 1,
+            recognizedBy: 'legacy-repository-table',
+          },
+          {
+            slot: 'contract-one',
+            type: 'contract',
+            source: '/src/contract',
+            branch: 'main',
+            directory: 'contract-one',
+            contractTag: '-',
+            priority: 2,
+            recognizedBy: 'dsh-workspace-json',
+          },
+        ],
+        warnings: ['The contract tag is unknown in a preview.'],
+        wrote: false,
+        approvalToken: 'token-1',
+      }
+      if (request.confirmed === true) {
+        assert.equal(request.approvalToken, 'token-1', 'the apply echoes the preview approvalToken')
+        if (request.target === '/w/old-fail') {
+          return commandFailure(JSON.stringify({
+            error: {
+              code: 'repository-add-failed',
+              message: 'Migration row 2 ("contract-one") failed: could not be fetched. '
+                + 'The new Workspace was removed and nothing was registered or bound. '
+                + 'The old Workbench directory was not modified.',
+            },
+          }))
+        }
+        if (options.holdMigrateApply === true && request.target === '/w/old-slow') {
+          await migrateApplyGate
+        }
+        const workspace: WorkspaceRecord = {
+          root: request.target,
+          title: request.title ?? 'Old Workbench',
+          initEligible: false,
+          origin: 'created',
+          planningSessionId: 'lead-migrated',
+          projectId: `project-${workspaces.length + 1}`,
+          registered: true,
+        }
+        workspaces = [...workspaces, workspace]
+        return commandSuccess({
+          preview: { ...preview, wrote: true },
+          workspace,
+          binding: { status: 'created', planningSessionId: 'lead-migrated', handoverPrompted: true },
+          message: `Migrated into ${request.target}.`,
+        })
+      }
+      return commandSuccess({ preview, message: 'migration preview' })
     }
     if (request.action === 'create') {
       if (request.path === '/w/fail-command') return commandFailure('command failed')
@@ -256,7 +293,11 @@ function createPanelHarness(initial: WorkspaceRecord[]) {
     }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
-  return { execute, requests }
+  return {
+    execute,
+    requests,
+    releaseMigrateApply: () => { releaseMigrateApply?.() },
+  }
 }
 
 /**
@@ -575,6 +616,11 @@ test('the panel Client uses one Workspace entry: Host detection first, then the 
     )
     assert.ok(targetInput, 'the v1 shape asks for a target path')
     assert.equal(targetInput.value, '/w/old-v2', 'the target defaults to <old>-v2')
+    assert.equal(
+      entrySection().querySelector('[data-workspace-migrate-apply]'),
+      null,
+      'no apply control exists before any preview',
+    )
     await typeInto(targetInput, '/w/old-next')
     await click(
       entrySection().querySelector<HTMLButtonElement>('[data-workspace-submit="migrate-preview"]') as HTMLButtonElement,
@@ -603,10 +649,65 @@ test('the panel Client uses one Workspace entry: Host detection first, then the 
       entrySection().querySelector('[data-workspace-migration-note]')?.textContent ?? '',
       /Host applies the migration/,
     )
+    const applyButton = () => entrySection().querySelector<HTMLButtonElement>('[data-workspace-migrate-apply]')
+    assert.ok(applyButton(), 'the apply control appears after a successful preview')
+    assert.equal(applyButton()?.disabled, false)
+    assert.equal(applyButton()?.textContent?.trim(), 'Apply migration')
+
+    // Editing the target drops the token: the old rows stay visible only as a
+    // stale preview, the apply control is disabled, and no request goes out.
+    const migrateRequests = () => parsedRequests().filter(request => request.action === 'migrate')
+    const beforeEdit = migrateRequests().length
+    await typeInto(targetInput, '/w/old-other')
+    assert.equal(applyButton()?.disabled, true, 'a changed target disables the apply control')
+    assert.match(
+      entrySection().querySelector('[data-workspace-migrate-stale]')?.textContent ?? '',
+      /preview the migration again/i,
+    )
+    assert.equal(migrateRequests().length, beforeEdit, 'a stale token sends no request')
+
+    await typeInto(targetInput, '/w/old-next')
+    assert.equal(applyButton()?.disabled, true, 'the token stays dropped after restoring the target')
+    assert.match(
+      entrySection().querySelector('[data-workspace-migrate-stale]')?.textContent ?? '',
+      /fresh approvalToken/,
+    )
+
+    // Editing the title drops it too, even when the title is restored.
+    await typeInto(titleInput(), 'Migrated Workbench v2')
+    assert.equal(applyButton()?.disabled, true, 'a changed title disables the apply control')
+    await typeInto(titleInput(), 'Migrated Workbench')
+    assert.equal(applyButton()?.disabled, true, 'the token stays dropped after restoring the title')
+    assert.equal(migrateRequests().length, beforeEdit, 'no stale-token request was sent')
+
+    // A fresh preview restores the control; the apply reuses the same migrate
+    // action with confirmed: true and the preview's approvalToken.
+    await click(
+      entrySection().querySelector<HTMLButtonElement>('[data-workspace-submit="migrate-preview"]') as HTMLButtonElement,
+    )
+    assert.equal(applyButton()?.disabled, false)
+    await click(applyButton() as HTMLButtonElement)
+    assert.deepEqual(lastRequestOf('migrate'), {
+      action: 'migrate',
+      path: '/w/old',
+      target: '/w/old-next',
+      title: 'Migrated Workbench',
+      confirmed: true,
+      approvalToken: 'token-1',
+    })
+    const applied = entrySection().querySelector('[data-workspace-migrate-result]')
+    assert.ok(applied, 'the apply result is presented')
+    assert.match(applied.textContent ?? '', /\/w\/old-next/)
+    assert.match(applied.textContent ?? '', /Migrated Workbench/)
+    assert.match(applied.textContent ?? '', /lead-migrated/)
     assert.equal(
-      entrySection().querySelector('[data-workspace-submit="migrate-apply"]'),
+      entrySection().querySelector('[data-workspace-migration-row]'),
       null,
-      'the panel has no apply control: the Host applies a confirmed migration',
+      'the applied preview rows are no longer shown as a pending preview',
+    )
+    assert.ok(
+      container.querySelector('[data-workspace-root="/w/old-next"]'),
+      'the overview was refreshed with the new Workspace',
     )
     assert.equal(
       parsedRequests().some(request =>
@@ -614,6 +715,13 @@ test('the panel Client uses one Workspace entry: Host detection first, then the 
       false,
       'the panel never creates or reuses the old directory itself',
     )
+    for (const request of parsedRequests()) {
+      assert.equal(
+        'planningSessionId' in request,
+        false,
+        'the panel never writes a binding itself; the Host resolves it',
+      )
+    }
 
     // other -> refusal reason only, no submit entry.
     await typeInto(pathInput(), '/w/repo')
@@ -647,6 +755,171 @@ test('the panel Client uses one Workspace entry: Host detection first, then the 
       assert.equal(request.agentId, 'session-1')
       assert.deepEqual([...request.attachments], [])
     }
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})
+
+test('a failed migration apply shows the Host reason and keeps the rows as an unapplied preview', async () => {
+  const mod = loadClient()
+  const harness = createPanelHarness([])
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    const section = () => container.querySelector<HTMLElement>('[data-workspace-create-import]') as HTMLElement
+    const pathInput = () => container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement
+    const titleInput = () => container.querySelector<HTMLInputElement>('input[aria-label="Workspace title"]') as HTMLInputElement
+    const confirmedRequests = () => harness.requests
+      .map(request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)))
+      .filter(request => request.action === 'migrate' && request.confirmed === true)
+
+    await typeInto(titleInput(), 'Migrated Workbench')
+    await typeInto(pathInput(), '/w/old')
+    await click(buttonByText(section(), 'Detect'))
+    const targetInput = section().querySelector<HTMLInputElement>(
+      'input[aria-label="Migration target path"]',
+    ) as HTMLInputElement
+    await typeInto(targetInput, '/w/old-fail')
+    await click(section().querySelector<HTMLButtonElement>('[data-workspace-submit="migrate-preview"]') as HTMLButtonElement)
+    const apply = () => section().querySelector<HTMLButtonElement>('[data-workspace-migrate-apply]') as HTMLButtonElement
+    assert.equal(apply().disabled, false)
+
+    await click(apply())
+    assert.equal(confirmedRequests().length, 1)
+    assert.deepEqual(confirmedRequests()[0], {
+      action: 'migrate',
+      path: '/w/old',
+      target: '/w/old-fail',
+      title: 'Migrated Workbench',
+      confirmed: true,
+      approvalToken: 'token-1',
+    })
+    const failure = section().querySelector('[data-workspace-migrate-error]')
+    assert.ok(failure, 'the readable Host reason is shown')
+    assert.match(failure.textContent ?? '', /could not be fetched/)
+    assert.match(failure.textContent ?? '', /old Workbench directory was not modified/)
+    assert.equal(section().querySelector('[data-workspace-migrate-result]'), null,
+      'a failed apply presents no applied result')
+    assert.equal(
+      section().querySelectorAll('[data-workspace-migration-row]').length,
+      2,
+      'the rows stay visible as the preview they still are',
+    )
+    assert.equal(apply().disabled, true, 'a retry needs a fresh preview after the failure')
+    assert.match(
+      section().querySelector('[data-workspace-migrate-stale]')?.textContent ?? '',
+      /fresh approvalToken/,
+    )
+    await click(apply())
+    assert.equal(confirmedRequests().length, 1, 'no second request is sent with the dropped token')
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+})
+
+test('the apply control shows loading and blocks duplicate clicks while the Host migrates', async () => {
+  const mod = loadClient()
+  const harness = createPanelHarness([], { holdMigrateApply: true })
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) {
+        return register()
+      },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: { commands: { execute: harness.execute } },
+    effect(callback: () => () => void) {
+      return callback()
+    },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'panel body is registered')
+
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1' }))
+    })
+    await settle()
+
+    const section = () => container.querySelector<HTMLElement>('[data-workspace-create-import]') as HTMLElement
+    const pathInput = () => container.querySelector<HTMLInputElement>('input[aria-label="Workspace path"]') as HTMLInputElement
+    const confirmedRequests = () => harness.requests
+      .map(request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)))
+      .filter(request => request.action === 'migrate' && request.confirmed === true)
+
+    await typeInto(pathInput(), '/w/old')
+    await click(buttonByText(section(), 'Detect'))
+    const targetInput = section().querySelector<HTMLInputElement>(
+      'input[aria-label="Migration target path"]',
+    ) as HTMLInputElement
+    await typeInto(targetInput, '/w/old-slow')
+    await click(section().querySelector<HTMLButtonElement>('[data-workspace-submit="migrate-preview"]') as HTMLButtonElement)
+    const apply = () => section().querySelector<HTMLButtonElement>('[data-workspace-migrate-apply]') as HTMLButtonElement
+
+    await click(apply())
+    assert.equal(confirmedRequests().length, 1)
+    assert.equal(apply().disabled, true, 'the apply control is disabled while the Host works')
+    assert.match(apply().textContent ?? '', /Applying/)
+    assert.match(
+      section().querySelector('[data-workspace-migrate-progress]')?.textContent ?? '',
+      /cloning the repositories/,
+    )
+
+    // A duplicate click while the first request is in flight sends nothing.
+    await click(apply())
+    assert.equal(confirmedRequests().length, 1, 'the second click is blocked')
+
+    harness.releaseMigrateApply()
+    await settle()
+    assert.equal(section().querySelector('[data-workspace-migrate-result]') !== null, true)
   } finally {
     await act(async () => {
       root.unmount()

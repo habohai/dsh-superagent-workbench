@@ -167,5 +167,51 @@ test('the panel command exposes the same read-only migration preview', async () 
   // The preview is a preview: asking it to create the new Workspace is refused.
   const unsupported = await callPanel(ctx, agent, { action: 'migrate', path: oldRoot, target, takeover: true })
   assert.equal(unsupported.ok, false)
-  assert.match(unsupported.text, /migrate accepts only path, target, and title/)
+  assert.match(unsupported.text, /migrate accepts only path, target, title, confirmed, and approvalToken/)
+
+  // The token is mandatory for a confirmed apply and only accepted with it.
+  const missingToken = await callPanel(ctx, agent, { action: 'migrate', path: oldRoot, target, confirmed: true })
+  assert.equal(missingToken.ok, false)
+  assert.match(missingToken.text, /approvalToken is required/)
+  const tokenWithoutConfirmation = await callPanel(ctx, agent, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    approvalToken: panel.value.preview.approvalToken,
+  })
+  assert.equal(tokenWithoutConfirmation.ok, false)
+  assert.match(tokenWithoutConfirmation.text, /approvalToken is only accepted with confirmed: true/)
+})
+
+test('the panel command applies a confirmed migration with the preview approvalToken', async () => {
+  const base = await mkdtemp(join(host.home, 'migration-apply-panel-'))
+  const { oldRoot } = await createOldWorkbench(base)
+  const target = join(base, 'next-workspace')
+  const agent = await newAgent('migration-apply-panel-main', base)
+
+  const before = await snapshotDirectory(oldRoot)
+  const preview = await callPanel(ctx, agent, { action: 'migrate', path: oldRoot, target })
+  assert.equal(preview.ok, true, preview.text)
+  assert.equal(preview.value.preview.wrote, false)
+  assert.match(preview.value.preview.approvalToken, /^migration-apply:v1:[0-9a-f]{64}$/u)
+
+  const applied = await callPanel(ctx, agent, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    confirmed: true,
+    approvalToken: preview.value.preview.approvalToken,
+  })
+  assert.equal(applied.ok, true, applied.text)
+  assert.equal(applied.value.preview.wrote, true)
+  assert.equal(applied.value.workspace.root, await realpath(target))
+  assert.equal(applied.value.workspace.origin, 'created')
+  assert.notEqual(applied.value.workspace.planningSessionId, 'migration-apply-panel-main',
+    'the apply caller is never bound')
+  assert.equal(applied.value.binding.status, 'created')
+  assert.ok(ctx.agents.get(applied.value.workspace.planningSessionId), 'the apply bound a live Domain Lead')
+  assert.match(applied.value.message, /Migrated/u)
+
+  assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the apply leaves the old directory byte-identical')
+  assert.equal(await pathExists(join(target, 'taichu-studio', '.git')), true, 'the rows were cloned into the new Workspace')
 })

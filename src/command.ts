@@ -86,8 +86,12 @@ interface WorkspaceCommandRequest {
   requirementSource?: string
   /** Bulk rows for the add-repositories action. */
   repositories?: RepositoryAddRequest[]
-  /** New Workspace path for the read-only migrate preview (echoed only). */
+  /** New Workspace path for the migrate preview and the confirmed apply. */
   target?: string
+  /** Set true only after the human confirmed the preview: apply, do not preview. */
+  confirmed?: boolean
+  /** The preview's content-bound token the confirmed apply must echo. */
+  approvalToken?: string
   repo?: string
   /** Requirement directory name for run-requirement. */
   feature?: string
@@ -158,7 +162,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
     'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
-    'feature',
+    'feature', 'confirmed', 'approvalToken',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -199,6 +203,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (target !== undefined && (typeof target !== 'string' || target.trim() === '' || target.length > 4096)) {
     throw requestError('target must be a non-empty string of at most 4096 characters.')
   }
+  const confirmed = record.confirmed
+  if (confirmed !== undefined && typeof confirmed !== 'boolean') {
+    throw requestError('confirmed must be a boolean.')
+  }
+  const approvalToken = record.approvalToken
+  if (approvalToken !== undefined
+    && (typeof approvalToken !== 'string' || approvalToken.trim() === '' || approvalToken.length > 4096)) {
+    throw requestError('approvalToken must be a non-empty string of at most 4096 characters.')
+  }
   const repo = record.repo
   if (repo !== undefined && (typeof repo !== 'string' || repo.trim() === '' || repo.length > 200)) {
     throw requestError('repo must be a non-empty string of at most 200 characters.')
@@ -224,7 +237,24 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       throw requestError('path is required for migrate: it names the old Workbench directory to read.')
     }
     if (takeover !== undefined || range !== undefined || requirementSource !== undefined || repositories !== undefined) {
-      throw requestError('migrate accepts only path, target, and title.')
+      throw requestError('migrate accepts only path, target, title, confirmed, and approvalToken.')
+    }
+    if (confirmed === true && target === undefined) {
+      throw requestError(
+        'target is required to apply a migration: it names the new Workspace path the human confirmed.',
+      )
+    }
+    if (confirmed === true && approvalToken === undefined) {
+      throw requestError(
+        'approvalToken is required to apply a migration: run migrate without confirmed first and pass the '
+          + 'token its preview returned.',
+      )
+    }
+    if (confirmed !== true && approvalToken !== undefined) {
+      throw requestError(
+        'approvalToken is only accepted with confirmed: true; without confirmation migrate only previews and '
+          + 'writes nothing.',
+      )
     }
   } else if (INIT_ACTIONS.has(typedAction)) {
     if (typedAction === 'init-select') {
@@ -263,8 +293,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   }
   if (binding !== undefined && typedAction !== 'create' && typedAction !== 'import') {
     throw requestError(
-      `binding is only supported for create or import, not ${typedAction}; migrate resolves the Domain Lead `
-        + 'from the confirmed apply that the Agent tool runs.',
+      `binding is only supported for create or import, not ${typedAction}; a migrate apply resolves the `
+        + 'Domain Lead itself.',
     )
   }
   if (range !== undefined && typedAction !== 'init-select') {
@@ -279,6 +309,12 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (target !== undefined && typedAction !== 'migrate') {
     throw requestError(`target is only supported for migrate, not ${typedAction}.`)
   }
+  if (confirmed !== undefined && typedAction !== 'migrate') {
+    throw requestError(`confirmed is only supported for migrate, not ${typedAction}.`)
+  }
+  if (approvalToken !== undefined && typedAction !== 'migrate') {
+    throw requestError(`approvalToken is only supported for migrate, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
@@ -289,6 +325,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(requirementSource === undefined ? {} : { requirementSource }),
     ...(repositories === undefined ? {} : { repositories }),
     ...(target === undefined ? {} : { target }),
+    ...(confirmed === undefined ? {} : { confirmed }),
+    ...(approvalToken === undefined ? {} : { approvalToken }),
     ...(repo === undefined ? {} : { repo }),
     ...(feature === undefined ? {} : { feature }),
   }
@@ -381,6 +419,17 @@ async function executeRequest(
         signal,
       })
     case 'migrate':
+      if (request.confirmed === true) {
+        return await operations.migrateApply({
+          agent,
+          path: request.path ?? '',
+          target: request.target ?? '',
+          ...(request.title === undefined ? {} : { title: request.title }),
+          ...(request.approvalToken === undefined ? {} : { approvalToken: request.approvalToken }),
+          confirmed: true,
+          signal,
+        })
+      }
       return await operations.migratePreview({
         agent,
         path: request.path ?? '',

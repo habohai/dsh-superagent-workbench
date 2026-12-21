@@ -326,6 +326,18 @@ export interface WorkspaceMigrationPreviewResult {
   message: string
 }
 
+/**
+ * Result of the confirmed `migrate` apply: the Host created the new
+ * Workspace, landed every recognized row and resolved its Domain Lead.
+ * `preview.wrote` is true; the old directory stays read-only.
+ */
+export interface WorkspaceMigrationApplyResult {
+  preview: WorkspaceMigrationPreviewView
+  workspace: WorkspaceSummary
+  binding?: DomainLeadBindingView
+  message: string
+}
+
 /** What one person-stage ticket still waits for. */
 export type NeedYouWaitingFor = 'answer' | 'review' | 'blocked'
 
@@ -506,8 +518,15 @@ export interface WorkspaceRequest {
   repositories?: RepositoryAddRequest[]
   /** Repository slot for remove-repository. */
   repo?: string
-  /** New Workspace path for the read-only `migrate` preview. */
+  /** New Workspace path for the `migrate` preview and the confirmed apply. */
   target?: string
+  /**
+   * Set true only after the human confirmed the preview: `migrate` then
+   * applies it instead of previewing, and requires `approvalToken`.
+   */
+  confirmed?: boolean
+  /** The preview's content-bound token the confirmed apply must echo. */
+  approvalToken?: string
   /** Answer to a `choice-required` Domain Lead resolution for create / import. */
   binding?: DomainLeadChoice
   /** Feature directory name for run-requirement, archive-feature and unarchive-feature. */
@@ -536,6 +555,7 @@ export type WorkspaceClientErrorCode =
   | 'unexpectedRequirementRun'
   | 'unexpectedDetect'
   | 'unexpectedMigrate'
+  | 'unexpectedMigrateApply'
 
 export class WorkspaceClientError extends Error {
   constructor(
@@ -773,6 +793,46 @@ export function readWorkspaceMigrationPreview(value: unknown): WorkspaceMigratio
   throw new WorkspaceClientError(
     'Unexpected response from the migration preview operation.',
     'unexpectedMigrate',
+  )
+}
+
+function isWorkspaceSummary(value: unknown): value is WorkspaceSummary {
+  return isJsonRecord(value)
+    && typeof value.root === 'string' && value.root !== ''
+    && typeof value.title === 'string'
+    && typeof value.initEligible === 'boolean'
+    && typeof value.origin === 'string'
+    && (value.planningSessionId === undefined || typeof value.planningSessionId === 'string')
+    && (value.projectId === undefined || typeof value.projectId === 'string')
+    && typeof value.registered === 'boolean'
+}
+
+/**
+ * Read the confirmed migration result from one `migrate` apply.
+ *
+ * The Host re-recognized the rows on its side, created the new Workspace and
+ * resolved its Domain Lead. A malformed result fails the action instead of
+ * presenting the old preview rows as applied.
+ * @param value - parsed command result.
+ * @returns the new Workspace, its resolution, and the readable summary.
+ */
+export function readWorkspaceMigrationApply(value: unknown): WorkspaceMigrationApplyResult {
+  if (isJsonRecord(value)
+    && isWorkspaceMigrationPreviewView(value.preview)
+    && value.preview.wrote === true
+    && isWorkspaceSummary(value.workspace)
+    && typeof value.message === 'string') {
+    const binding = readDomainLeadBinding(value)
+    return {
+      preview: value.preview,
+      workspace: value.workspace,
+      ...(binding === undefined ? {} : { binding }),
+      message: value.message,
+    }
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the migration apply operation.',
+    'unexpectedMigrateApply',
   )
 }
 

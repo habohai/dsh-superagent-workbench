@@ -51,7 +51,7 @@
 
 ### 从旧 workbench 目录迁移识别（只读预览）
 
-- 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（可选，预览仅回显、不会创建），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」，给了 `target` 时另带 `approvalToken`。
+- 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（预览里可选，仅回显、不会创建；落地时必填），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」，给了 `target` 时另带 `approvalToken`。面板命令还接受落地形态的 `confirmed` / `approvalToken`（见下节）；不带 `confirmed` 时命令只预览并拒绝单独出现的 `approvalToken`。
 - 只读保证：识别阶段只 `stat` 目录、读文本文件（`WORKSPACE.md`、`.dsh-workspace.json`，以及 `.git` 的 gitfile 与 `HEAD`），不建目录、不 clone、不写仓库表、不跑 git 命令，也不原地升级旧目录；解析前后旧目录字节不变。预览本身不落地：人确认仓库行与新 Workspace 路径后，才用带 `confirmed: true` 与 `approvalToken` 的 `migrate` 落地（见下节「迁移落地」）。
 - 识别优先级（冲突时前者胜）：① `WORKSPACE.md` 带 `<!-- workbench-repo-table: v2 -->` 标记的 `类型` 列；② `.dsh-workspace.json`（`refs[]` 每项 = `reference`，含 `slot` / `source` / `branch` / `ref`；`repos{<slot>}.kind` = 该 slot 的类型，`integrationBranch` 作分支线索）；③ 旧 `WORKSPACE.md` 的「参考仓库（只读）」表（表内 slot = `reference`）；④ `refs/` 下的 git 仓库 = `reference`；⑤ 其余工作区根目录下的 git worktree / clone = `dev`。完全没有元数据时按第 ⑤ 条兜底，把根目录 git 仓库逐行列出。
 - 来源反解（每个 slot）：`refs[].source` / `repos{}.source` → 该 slot 的 `.git` 是 gitfile 时从 `gitdir:` 反解真实仓库（`<repo>/.git/worktrees/<name>` 与 `<repo>/.git` 都还原为 `<repo>`）→ 旧表 `真实仓库` 列。分支取旧目录该仓库**当时所在的分支**（读 `.git/HEAD`）；detached HEAD 时回退到 `refs[].branch` / 旧表 `分支` / `integrationBranch`。
@@ -61,7 +61,7 @@
 
 ### 迁移落地（确认后建新 Workspace）
 
-- 入口是同一个 `migrate` action 的落地形态：人看过预览并确认仓库行与新 Workspace 路径后，调用 `superagent_workspace` 的 `migrate` 并带 `confirmed: true` 与预览返回的 `approvalToken`；`target` 此时必填，`title` 仍默认沿用旧目录名。面板命令 `superagent-workspace` 的 `migrate` 只有预览形态（只读），落地必须由领域主责在会话里确认后经 Agent 工具调用。
+- 入口是同一个 `migrate` action 的落地形态：人看过预览并确认仓库行与新 Workspace 路径后，调用 `superagent_workspace` 的 `migrate` 并带 `confirmed: true` 与预览返回的 `approvalToken`；`target` 此时必填，`title` 仍默认沿用旧目录名。面板走同一个 `migrate` action：`superagent-workspace` 命令在 `confirmed: true` 时转调同一个 `migrateApply`，不带确认时仍只做只读预览。面板的「确认迁移」按钮只在预览成功后出现，`target` / `title` 改动会作废已存的 token 并禁用按钮，落地结果（新 Workspace 与 Host 解析的领域主责）回到面板显示；面板不发送 `planningSessionId`。
 - `approvalToken` 是内容绑定的确认凭据：覆盖旧目录规范路径、`target`、`title` 与每一行的 `slot` / `类型` / `source` / `分支` / `目录`。`confirmed` 缺省、token 缺失、或预览已变化（旧目录或目标或行不同）时以 `invalid-request` 拒绝，错误里提示重新预览，且不写任何字节。Host 在落地时重新识别旧目录，落地的永远是当下这一份行，不会采用调用方回传的旧行。
 - 新 Workspace 沿用 `create` 的既有语义：`target` 必须不存在或为空目录（非空以 `workspace-exists` 拒绝，路径是文件以 `invalid-path` 拒绝）、标题须在已知 Workspace 中唯一（`workspace-title-duplicate`）、且必须位于旧目录之外（落在旧目录内以 `invalid-request` 拒绝，旧目录因此保持只读）。命中任一校验时还没有任何写入。
 - 校验通过后先建目录并写最小布局（`AGENTS.md`、`GLOSSARY.md`、`docs/`，以及带 v2 标记的空仓库表），再复用「接入仓库（批量）」的同一实现按识别结果逐行 `git clone` 到新 Workspace 根目录的 `<slot>`：类型沿用识别的 `dev` / `contract` / `reference`，分支沿用旧目录各仓库当时所在的分支，`契约 tag` 记为 `-`。因此同样继承批量接入的全部校验（slot 安全、表冲突、分支存在性）与「任一行失败整体回滚」。
