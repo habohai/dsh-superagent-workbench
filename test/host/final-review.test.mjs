@@ -876,3 +876,129 @@ test('a review can be recorded in the PR review directory when a PR already exis
     true,
   )
 })
+
+test('a pass review converges a stopped verification-failed run, traces it, and clears the closeout Unresolved', async () => {
+  const provider = nextProvider('converge-stopped')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-converge-stopped', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
+  const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
+  const runStore = new runModule.WorkspaceRunStore()
+  const stopMessage = 'The post-integration verification failed for repository "repo-a": exit code 1.'
+  // The historical state this ticket is about: every ticket is done and the
+  // feature is ready for its overall review, but the last run stopped on a
+  // verification race that a later re-run passed.
+  await runStore.run(async (state) => {
+    const record = state.runs[runKey]
+    assert.ok(record, 'the run recorded its record before the review')
+    record.status = 'stopped'
+    record.stoppedAt = '2026-01-02T00:00:00.000Z'
+    record.stopReason = 'verification-failed'
+    record.stopTaskId = 'demo/01'
+    record.stopMessage = stopMessage
+  })
+
+  const before = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(before.isError, false, before.text)
+  assert.ok(
+    before.result.value.closeout.unresolved.some(item => /Last run stopped \(verification-failed/u.test(item)),
+    `without a recorded pass the closeout still reports the stopped run: ${before.text}`,
+  )
+
+  const pass = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    summary: 'The single Task matches the spec; the earlier verification race does not affect the result.',
+  }))
+  assert.equal(pass.isError, false, pass.text)
+  assert.equal(pass.result.value.review.verdict, 'pass')
+  assert.equal(pass.result.value.review.cycle, 1)
+
+  const record = (await runStore.read()).runs[runKey]
+  assert.equal(record?.status, 'completed', 'the stale stopped run record is converged')
+  assert.equal(record?.stopReason, undefined)
+  assert.equal(record?.stopTaskId, undefined)
+  assert.equal(record?.stopMessage, undefined)
+  assert.equal(record?.stoppedAt, undefined)
+  const convergence = record?.convergence
+  assert.ok(convergence, 'convergence leaves a trace on the run record')
+  assert.equal(convergence.by, 'review-pass')
+  assert.equal(convergence.previousStatus, 'stopped')
+  assert.equal(convergence.previousStopReason, 'verification-failed')
+  assert.equal(convergence.previousStopTaskId, 'demo/01')
+  assert.equal(convergence.previousStopMessage, stopMessage)
+  assert.equal(convergence.previousStoppedAt, '2026-01-02T00:00:00.000Z')
+  assert.equal(convergence.reviewCycle, 1)
+  assert.equal(convergence.reviewFile, pass.result.value.review.file)
+  assert.equal(typeof convergence.convergedAt, 'string')
+  assert.ok(!Number.isNaN(Date.parse(convergence.convergedAt)), 'the trace carries the convergence time')
+  assert.match(convergence.reason, /overall review pass for cycle 1/u)
+  assert.match(convergence.reason, /Task ticket Executions/u)
+
+  assert.equal(
+    pass.result.value.closeout.unresolved.some(item => /Last run stopped/u.test(item)),
+    false,
+    `the covered historical failure is no longer Unresolved: ${pass.text}`,
+  )
+  assert.match(pass.result.value.closeout.message, /converged to completed by the overall review pass in cycle 1/u)
+  assert.match(pass.result.value.closeout.message, /previous stopped: verification-failed/u)
+
+  // Reading the closeout again does not redo or re-time the convergence.
+  const after = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(after.isError, false, after.text)
+  assert.equal(
+    after.result.value.closeout.unresolved.some(item => /Last run stopped/u.test(item)),
+    false,
+  )
+  const reread = (await runStore.read()).runs[runKey]
+  assert.equal(reread?.convergence?.convergedAt, convergence.convergedAt)
+})
+
+test('a findings review never converges a stopped verification-failed run', async () => {
+  const provider = nextProvider('findings-stopped')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-findings-stopped', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
+  const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
+  const runStore = new runModule.WorkspaceRunStore()
+  const stopMessage = 'The post-integration verification failed for repository "repo-a".'
+  await runStore.run(async (state) => {
+    const record = state.runs[runKey]
+    assert.ok(record)
+    record.status = 'stopped'
+    record.stoppedAt = '2026-01-02T00:00:00.000Z'
+    record.stopReason = 'verification-failed'
+    record.stopTaskId = 'demo/01'
+    record.stopMessage = stopMessage
+  })
+
+  const findings = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'The overall review still finds a gap.',
+    findings: ['The header validation needs a follow-up Task.'],
+    findingTasks: [{ title: 'Follow up the header validation' }],
+  }))
+  assert.equal(findings.isError, false, findings.text)
+  assert.equal(findings.result.value.review.verdict, 'findings')
+
+  const record = (await runStore.read()).runs[runKey]
+  assert.equal(record?.status, 'stopped', 'a findings verdict never converges the run')
+  assert.equal(record?.stopReason, 'verification-failed')
+  assert.equal(record?.stopMessage, stopMessage)
+  assert.equal(record?.stoppedAt, '2026-01-02T00:00:00.000Z')
+  assert.equal(record?.convergence, undefined)
+
+  // Both the genuinely open review finding and the stopped run stay visible.
+  assert.ok(
+    findings.result.value.closeout.unresolved.some(item => /Review finding: The header validation/u.test(item)),
+    `the real finding is still Unresolved: ${findings.text}`,
+  )
+  assert.ok(
+    findings.result.value.closeout.unresolved.some(item => /Last run stopped \(verification-failed/u.test(item)),
+    `the stopped run is not silently hidden: ${findings.text}`,
+  )
+})

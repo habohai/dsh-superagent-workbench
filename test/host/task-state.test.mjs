@@ -1513,3 +1513,130 @@ test('resolve refuses non-blocked Tasks and keeps the bug regression gate', asyn
   assert.match(bugResolve.text, /regression evidence/i)
   assert.equal(await readFile(bugPath, 'utf8'), bugBefore, 'the bug gate refuses before any ticket write')
 })
+
+const doneIntegratedTicket = `# 01: Build widget
+
+**What to build:** Build the widget.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** 1:done
+
+## Executions
+
+### Execution 1
+
+- **Status:** done
+- **Worker:** none
+- **Summary:** Built the widget.
+- **Reference:** integration:demo/01
+`
+
+async function seedRunAndReview(workspace, options) {
+  const runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
+  const reviewModule = await import(pathToFileURL(join(host.workspace, 'lib', 'final-review.js')).href)
+  const runKey = runModule.workspaceRunStateKey(workspace, 'demo')
+  const at = '2026-01-02T00:00:00.000Z'
+  await new runModule.WorkspaceRunStore().run(async (state) => {
+    state.runs[runKey] = {
+      workspace,
+      feature: 'demo',
+      planningSessionId: 'planning-session',
+      owner: 'run-orchestrator',
+      status: 'stopped',
+      startedAt: at,
+      updatedAt: at,
+      stoppedAt: at,
+      stopReason: options.stopReason,
+      stopTaskId: 'demo/01',
+      stopMessage: options.stopMessage,
+      maxConcurrent: 1,
+      tasks: {},
+    }
+  })
+  const reviewKey = reviewModule.finalReviewStateKey(workspace, 'demo')
+  await new reviewModule.FinalReviewStore().run(async (state) => {
+    state.reviews[reviewKey] = {
+      workspace,
+      feature: 'demo',
+      reviewer: 'code-review',
+      reviewerKind: 'main-controller',
+      verdict: options.verdict,
+      summary: 'The recorded overall review.',
+      findings: options.findings ?? [],
+      findingTaskIds: [],
+      reviewedTaskIds: ['demo/01'],
+      cycle: 1,
+      recordedAt: at,
+      file: '.scratch/demo/reviews/code-review.md',
+      referenceTaskId: 'demo/01',
+      requestFingerprint: 'seeded-review',
+    }
+  })
+  return { runModule, runKey }
+}
+
+test('need_you converges a stale dispatch-failed run covered by a recorded pass and clears its row', async () => {
+  const { workspace, agent } = await createBoundWorkspace('need-you-converge')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', doneIntegratedTicket)
+  const stopMessage = 'The requirement worktree is not clean: README.md has uncommitted modifications.'
+  const { runModule, runKey } = await seedRunAndReview(workspace, {
+    stopReason: 'dispatch-failed',
+    stopMessage,
+    verdict: 'pass',
+  })
+  const stale = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(stale?.status, 'stopped', 'the seeded record starts as the stale stopped run')
+  assert.equal(stale?.convergence, undefined)
+
+  const before = await callTask(agent, { action: 'need_you' })
+  assert.equal(before.isError, false, before.text)
+  assert.equal(
+    before.result.value.tasks.some(task => task.id === 'run-dispatch-failed:demo'),
+    false,
+    `the covered dispatch failure is converged, not listed: ${before.text}`,
+  )
+
+  const record = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(record?.status, 'completed', 'need_you converged the covered stale record')
+  assert.equal(record?.stopReason, undefined)
+  assert.equal(record?.stopMessage, undefined)
+  assert.equal(record?.convergence?.by, 'review-pass')
+  assert.equal(record?.convergence?.previousStopReason, 'dispatch-failed')
+  assert.equal(record?.convergence?.previousStopMessage, stopMessage)
+
+  // It stays converged: a later read neither redraws the row nor re-times it.
+  const again = await callTask(agent, { action: 'need_you' })
+  assert.equal(again.isError, false, again.text)
+  assert.equal(again.result.value.tasks.some(task => task.id === 'run-dispatch-failed:demo'), false)
+  const reread = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(reread?.convergence?.convergedAt, record?.convergence?.convergedAt)
+})
+
+test('need_you keeps the run row when the recorded review is findings and does not cover it', async () => {
+  const { workspace, agent } = await createBoundWorkspace('need-you-findings')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', doneIntegratedTicket)
+  const stopMessage = 'The requirement worktree is not clean.'
+  const { runModule, runKey } = await seedRunAndReview(workspace, {
+    stopReason: 'dispatch-failed',
+    stopMessage,
+    verdict: 'findings',
+    findings: ['The widget still needs a test.'],
+  })
+
+  const result = await callTask(agent, { action: 'need_you' })
+  assert.equal(result.isError, false, result.text)
+  const row = result.result.value.tasks.find(task => task.id === 'run-dispatch-failed:demo')
+  assert.ok(row, `a findings review never clears the run row: ${result.text}`)
+  assert.equal(row.waitsFor, 'blocked')
+
+  const record = (await new runModule.WorkspaceRunStore().read()).runs[runKey]
+  assert.equal(record?.status, 'stopped')
+  assert.equal(record?.stopReason, 'dispatch-failed')
+  assert.equal(record?.stopMessage, stopMessage)
+  assert.equal(record?.convergence, undefined)
+})

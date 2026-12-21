@@ -116,6 +116,37 @@ export interface WorkspaceRunTaskState {
   execution?: string
 }
 
+/**
+ * Trace of a stale terminal run failure that a recorded overall-review `pass`
+ * converged to `completed`.
+ *
+ * The pass proves every current ticket is done and integrated, so a run that
+ * stopped earlier (on a post-integration verification or on preparing a
+ * Worker) or that an earlier findings review left in `needs-decision` is
+ * history, not an open item. The old stop fields move here instead of being
+ * erased: the Task ticket's `## Executions` keeps the failure too, and a reader
+ * of the run record can still see what happened and why the record is now
+ * terminal.
+ */
+export interface WorkspaceRunConvergence {
+  /** What converged the record; a recorded review pass is the only cause today. */
+  by: 'review-pass'
+  /** RFC 3339 time the pass converged the record. */
+  convergedAt: string
+  /** Cycle of the recorded overall review that converged it. */
+  reviewCycle: number
+  /** Review file that recorded the pass, relative to the Workspace root. */
+  reviewFile: string
+  /** Status the record had before convergence. */
+  previousStatus: 'stopped' | 'needs-decision'
+  previousStopReason?: string
+  previousStopTaskId?: string
+  previousStoppedAt?: string
+  previousStopMessage?: string
+  /** Human-readable convergence reason, naming the covering pass. */
+  reason: string
+}
+
 /** Latest run summary for one Workspace feature. */
 export interface WorkspaceRunRecord {
   workspace: string
@@ -152,6 +183,13 @@ export interface WorkspaceRunRecord {
   plan?: WorkspaceRunTaskPlan[]
   /** Accumulated loop summary and pending integration requests across suspensions. */
   progress?: WorkspaceRunProgress
+  /**
+   * Set only when a recorded overall-review pass converged a stale failure to
+   * `completed`. `stopReason` / `stopMessage` are cleared then, so the record
+   * no longer derives a `need_you` row or a closeout Unresolved entry; the
+   * historical failure is preserved here.
+   */
+  convergence?: WorkspaceRunConvergence
 }
 
 /**
