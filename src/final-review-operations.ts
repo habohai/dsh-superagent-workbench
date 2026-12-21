@@ -47,6 +47,7 @@ import { REVIEWER_READ_ONLY_TOOLS } from './worker-policy.js'
 import type { WorkerPolicyRegistry } from './worker-policy.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
+import { convergeRunAfterReviewPass, reviewPassConvergesRun } from './workspace-run/run-state.js'
 import { RunGrantStore, revokeRunGrant } from './run-grant.js'
 
 /** Stable failure codes before a review can be recorded. */
@@ -854,9 +855,16 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   }
   nextActions.push('Final PR/merge remains the human\'s decision; the plugin did not open a PR, push, or merge a trunk branch.')
 
+  const convergence = runRecord?.convergence
   const lines = [
     `Closeout for feature ${feature}:`,
     `Completed Tasks (${completed.length}): ${completed.length === 0 ? 'none' : completed.map(task => `${task.id} — ${task.title}`).join('; ')}.`,
+    ...(convergence === undefined ? [] : [
+      `Run record: converged to completed by the overall review pass in cycle ${convergence.reviewCycle} `
+        + `at ${convergence.convergedAt} (previous ${convergence.previousStatus}`
+        + `${convergence.previousStopReason === undefined ? '' : `: ${convergence.previousStopReason}`}); `
+        + 'the historical failure stays on the Task ticket Executions and is not an open item.',
+    ]),
     unresolved.length === 0
       ? 'Unresolved: none.'
       : `Unresolved (${unresolved.length}):\n${unresolved.map(item => `- ${item}`).join('\n')}`,
@@ -979,13 +987,18 @@ export function createFinalReviewOperations(
    * verdict completes the run; `findings` makes it `needs-decision` and leaves
    * the decision to the human. The run grant is revoked only here, at this real
    * terminal state. A run that is still `running` (or `waiting-integration`) is
-   * left to its own loop; a completed or stopped run is never reopened.
+   * left to its own loop; a `completed` run is never reopened.
    *
-   * A run that an earlier `findings` verdict left in `needs-decision`
-   * (`stopReason: review-findings`) is also settled by a later overall review
-   * that passes and covers every current Task: it becomes `completed`, so no
-   * `run-needs-decision:<feature>` row is derived from the stale run record.
-   * An uncovered pass review, or another findings verdict, leaves it alone.
+   * A run whose failure this pass covers is also converged instead of being
+   * left behind: `needs-decision` from an earlier findings verdict
+   * (`stopReason: review-findings`) and `stopped` on `verification-failed` or
+   * `dispatch-failed`. It becomes `completed` with a `convergence` trace
+   * (`by: 'review-pass'` plus the review cycle/file and the previous stop
+   * fields) and its stop fields are cleared, so no `run-*` row is derived and
+   * the closeout no longer reports the historical failure. The list of
+   * convergible stop reasons is explicit in `run-state.ts`: a person-initiated
+   * stop is never reinterpreted. An uncovered pass review, a findings verdict,
+   * or any other stop reason leaves the record alone.
    */
   async function settleRunAfterReview(
     root: string,
@@ -1012,22 +1025,18 @@ export function createFinalReviewOperations(
         const run = state.runs[workspaceRunStateKey(root, feature)]
         if (run === undefined) return
         const at = new Date().toISOString()
-        if (run.status === 'needs-decision') {
-          // The overall review recorded findings earlier and the run stopped
-          // for a human decision. A new overall review pass that covers every
-          // current Task supersedes that verdict; the stale needs-decision
-          // record must not keep deriving a need_you row.
-          if (run.stopReason !== 'review-findings') return
-          if (record.verdict !== 'pass') return
-          if (!sameIdSet(record.reviewedTaskIds, currentTaskIds)) return
+        if (run.status === 'needs-decision' || run.status === 'stopped') {
+          // The run already reached a terminal failure: an earlier findings
+          // verdict left it in needs-decision, or it stopped on a
+          // post-integration verification / dispatch failure. A pass review
+          // that covers every current Task supersedes that failure, so the
+          // record becomes completed with the trace instead of keeping a
+          // `run-*` need_you row and a false closeout Unresolved. A record
+          // whose reason this pass does not cover is left untouched.
+          const outcome = convergeRunAfterReviewPass(run, record, currentTaskIds, at)
+          if (!outcome.converged) return
           await clearFailures()
-          run.status = 'completed'
-          run.updatedAt = at
-          delete run.stoppedAt
-          delete run.stopReason
-          delete run.stopTaskId
-          delete run.stopMessage
-          if (run.grantId !== undefined) settled.grantId = run.grantId
+          if (outcome.grantId !== undefined) settled.grantId = outcome.grantId
           return
         }
         if (run.status !== 'waiting-review') return
@@ -1065,6 +1074,38 @@ export function createFinalReviewOperations(
     }
   }
 
+  /**
+   * Converge a stale terminal failure on the closeout read path.
+   *
+   * `settleRunAfterReview` runs when a review is recorded, but a `pass` may
+   * already be on disk from an older Host (before run records were converged at
+   * record time) or from a settlement that crashed. Then the closeout would
+   * keep reporting a historical failure as Unresolved while the record can
+   * never be settled by another `record` (the review is recorded once per
+   * Task set). The predicate and the mutation are the same as the settlement's;
+   * only the plugin-owned run record is rewritten, and only when the current
+   * pass covers every current ticket, so a genuine open failure is untouched.
+   */
+  async function reconcileRunAfterRecordedPass(
+    root: string,
+    feature: string,
+    review: FinalReviewRecord | undefined,
+    currentTaskIds: readonly string[],
+  ): Promise<void> {
+    if (review === undefined || review.verdict !== 'pass') return
+    const current = await readRunRecord(root, feature)
+    if (current === undefined || !reviewPassConvergesRun(current, review, currentTaskIds)) return
+    try {
+      await runStore.run(async (state) => {
+        const run = state.runs[workspaceRunStateKey(root, feature)]
+        if (run === undefined) return
+        convergeRunAfterReviewPass(run, review, currentTaskIds, new Date().toISOString())
+      })
+    } catch (error) {
+      ctx.logger.warn('superagent: converging a stale run record on the closeout path failed: %o', error)
+    }
+  }
+
   async function readRunRecord(root: string, feature: string): Promise<WorkspaceRunRecord | undefined> {
     try {
       const state = await runStore.read()
@@ -1086,6 +1127,10 @@ export function createFinalReviewOperations(
     const taskIds = listedTasks.map(task => task.id).sort()
     const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, taskIds)
     const reviewable = readiness.allReady && (review === undefined || reviewStale)
+    // Reconcile before reading the record for the closeout: an already recorded
+    // pass that covers every ticket is the same terminal proof the record path
+    // uses, so the closeout must not report its historical failure either.
+    await reconcileRunAfterRecordedPass(root, feature, review, taskIds)
     const runRecord = await readRunRecord(root, feature)
     const closeout = await buildCloseout({
       workspace: root,

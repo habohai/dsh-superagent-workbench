@@ -54,6 +54,9 @@ import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestra
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
+import type { FinalReviewRecord } from './final-review.js'
+import { convergeRunAfterReviewPass, reviewPassConvergesRun } from './workspace-run/run-state.js'
 import type {
   ExecutionEntry,
   ExecutionState,
@@ -1334,6 +1337,8 @@ export function createTaskOperations(
         const tasks: NeedYouTaskRow[] = []
         /** Features whose every ticket already reached `done`. */
         const completed = new Set<string>()
+        /** Current ticket ids per feature, used to decide run-record convergence. */
+        const featureTaskIds = new Map<string, string[]>()
         for (const name of await featureDirectories(root)) {
           let feature: string
           try {
@@ -1349,6 +1354,7 @@ export function createTaskOperations(
             throw error
           }
           const views = await viewsFor(root, feature, tickets)
+          featureTaskIds.set(feature, views.map(view => view.id))
           if (views.length > 0 && views.every(task => task.execution === 'done')) completed.add(feature)
           for (const task of views) {
             if (task.stage !== 'person') continue
@@ -1384,8 +1390,47 @@ export function createTaskOperations(
         } catch (error) {
           ctx.logger.warn('superagent: reading orchestrator failure state failed: %o', error)
         }
+        // A stale `run-*` row is derived from a terminal run failure that the
+        // recorded overall-review pass already covers (every ticket is done and
+        // the pass reviewed exactly that set). Converge such a record here, on
+        // the same read path that already clears stale orchestrator-failure
+        // rows: otherwise an old Host's stale failure would keep deriving its
+        // row forever, because a recorded review cannot be recorded twice for
+        // the same Task set. The predicate is the review settlement's; a record
+        // the current pass does not cover (findings, a partial review, a
+        // person-initiated stop) is left untouched and keeps its row.
+        let reviews: Record<string, FinalReviewRecord> = {}
         try {
-          const runState = await new WorkspaceRunStore().read()
+          reviews = (await new FinalReviewStore().read()).reviews
+        } catch (error) {
+          ctx.logger.warn('superagent: reading review state for need_you failed: %o', error)
+        }
+        try {
+          const runStore = new WorkspaceRunStore()
+          let runState = await runStore.read()
+          const covered = Object.entries(runState.runs).filter(([, record]) => {
+            if (record.workspace !== root) return false
+            const review = reviews[finalReviewStateKey(root, record.feature)]
+            const taskIds = featureTaskIds.get(record.feature)
+            return review !== undefined && taskIds !== undefined
+              && reviewPassConvergesRun(record, review, taskIds)
+          })
+          if (covered.length > 0) {
+            await runStore.run(async (state) => {
+              const at = new Date().toISOString()
+              for (const [key] of covered) {
+                const record = state.runs[key]
+                if (record === undefined) continue
+                // Re-check against the freshly read state: a run that started
+                // between this read and the write is not a stale failure.
+                const review = reviews[finalReviewStateKey(root, record.feature)]
+                const taskIds = featureTaskIds.get(record.feature)
+                if (review === undefined || taskIds === undefined) continue
+                convergeRunAfterReviewPass(record, review, taskIds, at)
+              }
+            })
+            runState = await runStore.read()
+          }
           for (const record of Object.values(runState.runs)) {
             if (record.workspace !== root) continue
             if (record.status === 'needs-decision') {

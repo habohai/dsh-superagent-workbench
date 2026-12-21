@@ -4,7 +4,8 @@
  * Responsibility: the `WorkspaceRunExecution` object shared by the run-loop
  * domains (progress accumulators, pending requests, attempts, stop state),
  * plus the small state mutations: Task result summary, persisted progress,
- * Task state patches and the global Worker-cap wait reason.
+ * Task state patches, the global Worker-cap wait reason and the run-record
+ * convergence a recorded overall-review pass performs on a stale failure.
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -14,6 +15,7 @@ import type {
   WorkspaceRunPendingRequest,
   WorkspaceRunProgress,
   WorkspaceRunProgressTaskResult,
+  WorkspaceRunRecord,
   WorkspaceRunTaskState,
 } from '../workspace-run.js'
 import type { WorkspaceRunActivityLease } from '../workspace-run-activity.js'
@@ -167,4 +169,117 @@ export function createRunStateHelpers(run: WorkspaceRunExecution): RunStateHelpe
 
 
   return { syncCapacityWaitReason, updateRunTask, persistProgress, recordTaskResult }
+}
+
+/**
+ * The parts of a recorded overall review that decide run-record convergence.
+ *
+ * Structural on purpose: the review settlement, the closeout and `need_you`
+ * share one predicate without this module importing the review domain.
+ */
+export interface ReviewPassCoverage {
+  /** `pass` is the only verdict that may converge a stale failure. */
+  verdict: string
+  /** Cycle of the recorded review the pass belongs to. */
+  cycle: number
+  /** Review file that recorded the pass, relative to the Workspace root. */
+  file: string
+  /** Task ids the review covered; it must be the whole current ticket set. */
+  reviewedTaskIds: readonly string[]
+}
+
+/**
+ * `stopped` reasons whose historical failure a recorded overall-review pass
+ * covers.
+ *
+ * The pass proves every current ticket is done and integrated, so
+ * `verification-failed` (a post-integration verification that a later retry
+ * passed) and `dispatch-failed` (a Worker that could not be prepared before a
+ * later run finished the Task) are history.
+ *
+ * The list is deliberately explicit. A person-initiated stop (`soft-stop`,
+ * `hard-stop`, `aborted`) is never converged: a person ended that run on
+ * purpose, and a pass review does not reinterpret their decision. Adding any
+ * other reason is a product decision, not a default.
+ */
+export const REVIEW_PASS_CONVERGIBLE_STOP_REASONS = ['verification-failed', 'dispatch-failed'] as const
+
+/** Whether a review pass reviewed exactly the current ticket set. */
+function coversEveryTask(reviewed: readonly string[], currentTaskIds: readonly string[]): boolean {
+  if (reviewed.length !== currentTaskIds.length) return false
+  const covered = new Set(reviewed)
+  return currentTaskIds.every(id => covered.has(id))
+}
+
+/**
+ * Whether a run record is a stale terminal failure that this review pass
+ * covers: a `stopped` run with one of the convergible reasons, or the
+ * `needs-decision` record an earlier findings verdict left behind.
+ * @param record - the persisted run record.
+ * @param review - the just-recorded (or currently recorded) overall review.
+ * @param currentTaskIds - ids of every current ticket of the feature.
+ * @returns true only for a pass that covers every current ticket.
+ */
+export function reviewPassConvergesRun(
+  record: Pick<WorkspaceRunRecord, 'status' | 'stopReason'>,
+  review: ReviewPassCoverage,
+  currentTaskIds: readonly string[],
+): boolean {
+  if (review.verdict !== 'pass') return false
+  if (!coversEveryTask(review.reviewedTaskIds, currentTaskIds)) return false
+  if (record.status === 'needs-decision') return record.stopReason === 'review-findings'
+  if (record.status !== 'stopped') return false
+  return (REVIEW_PASS_CONVERGIBLE_STOP_REASONS as readonly string[])
+    .includes(record.stopReason ?? '')
+}
+
+/**
+ * Converge one covered run record to `completed` and leave the trace on it.
+ *
+ * The stop fields are cleared so the record stops deriving a `need_you` row and
+ * a closeout Unresolved entry; the previous status/reason/time/message move to
+ * `convergence` so the history stays readable. No other field is touched, and
+ * a record that does not match `reviewPassConvergesRun` is left exactly as is.
+ * @param record - the persisted run record, mutated in place.
+ * @param review - the recorded overall review that may cover it.
+ * @param currentTaskIds - ids of every current ticket of the feature.
+ * @param at - RFC 3339 time to record as the convergence time.
+ * @returns whether the record changed, and its grant id when it did.
+ */
+export function convergeRunAfterReviewPass(
+  record: WorkspaceRunRecord,
+  review: ReviewPassCoverage,
+  currentTaskIds: readonly string[],
+  at: string,
+): { converged: boolean; grantId?: string } {
+  if (!reviewPassConvergesRun(record, review, currentTaskIds)) return { converged: false }
+  const previousStatus = record.status as 'stopped' | 'needs-decision'
+  const previousLabel = record.stopReason === undefined
+    ? previousStatus
+    : `${previousStatus} (${record.stopReason})`
+  record.status = 'completed'
+  record.updatedAt = at
+  record.convergence = {
+    by: 'review-pass',
+    convergedAt: at,
+    reviewCycle: review.cycle,
+    reviewFile: review.file,
+    previousStatus,
+    ...(record.stopReason === undefined ? {} : { previousStopReason: record.stopReason }),
+    ...(record.stopTaskId === undefined ? {} : { previousStopTaskId: record.stopTaskId }),
+    ...(record.stoppedAt === undefined ? {} : { previousStoppedAt: record.stoppedAt }),
+    ...(record.stopMessage === undefined ? {} : { previousStopMessage: record.stopMessage }),
+    reason: `Converged to completed by the overall review pass for cycle ${review.cycle} (${review.file}): `
+      + `the pass covers every current ticket, so the earlier ${previousLabel} failure is historical. `
+      + 'Its detail stays in the Task ticket Executions and on this record.',
+  }
+  delete record.stoppedAt
+  delete record.stopReason
+  delete record.stopTaskId
+  delete record.stopMessage
+  delete record.waitReason
+  return {
+    converged: true,
+    ...(record.grantId === undefined ? {} : { grantId: record.grantId }),
+  }
 }

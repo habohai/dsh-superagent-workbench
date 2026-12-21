@@ -473,3 +473,233 @@ test('the waiting-review path is unchanged: findings marks needs-decision and re
     await rm(h.root, { recursive: true, force: true })
   }
 })
+
+test('a pass review converges a stopped verification-failed run and records the trace', async () => {
+  const h = await harness({
+    tasks: [doneTask('01'), doneTask('02')],
+    run: {
+      status: 'stopped',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'verification-failed',
+      stopTaskId: 'demo/02',
+      stopMessage: 'The post-integration verification failed for repository "repo-a".',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    },
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'verification-failed' },
+  })
+  try {
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.review?.verdict, 'pass')
+    assert.equal(result.review?.cycle, 1)
+
+    const run = runOf(h)
+    assert.equal(run.status, 'completed', 'the stale stopped run record is converged')
+    assert.equal(run.stopReason, undefined)
+    assert.equal(run.stopTaskId, undefined)
+    assert.equal(run.stopMessage, undefined)
+    assert.equal(run.stoppedAt, undefined)
+    assert.notEqual(run.updatedAt, '2026-01-02T00:00:00.000Z')
+    const convergence = run.convergence
+    assert.ok(convergence, 'the converged record carries its trace')
+    assert.equal(convergence.by, 'review-pass')
+    assert.equal(convergence.convergedAt, run.updatedAt)
+    assert.equal(convergence.reviewCycle, 1)
+    assert.equal(convergence.reviewFile, result.review!.file)
+    assert.equal(convergence.previousStatus, 'stopped')
+    assert.equal(convergence.previousStopReason, 'verification-failed')
+    assert.equal(convergence.previousStopTaskId, 'demo/02')
+    assert.equal(convergence.previousStoppedAt, '2026-01-02T00:00:00.000Z')
+    assert.equal(convergence.previousStopMessage, 'The post-integration verification failed for repository "repo-a".')
+    assert.match(convergence.reason, /overall review pass for cycle 1/u)
+    assert.match(convergence.reason, /verification-failed/u)
+    assert.ok(convergence.reason.includes(result.review!.file), 'the trace names the review file')
+    // The earlier terminal state already revoked the grant; converging keeps it.
+    assert.equal(h.grantState.grants['grant-1']?.status, 'revoked')
+    assert.equal(h.grantState.grants['grant-1']?.revokedReason, 'verification-failed')
+
+    // The closeout no longer lists the covered failure as unresolved and it
+    // surfaces the trace instead.
+    assert.equal(result.closeout.unresolved.some(item => /Last run stopped/u.test(item)), false)
+    assert.match(result.closeout.message, /converged to completed by the overall review pass in cycle 1/u)
+    assert.match(result.closeout.message, /previous stopped: verification-failed/u)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a pass review converges a stopped dispatch-failed run', async () => {
+  const h = await harness({
+    tasks: [doneTask('01')],
+    run: {
+      status: 'stopped',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'dispatch-failed',
+      stopTaskId: 'demo/01',
+      stopMessage: 'The requirement worktree is not clean.',
+    },
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'dispatch-failed' },
+  })
+  try {
+    await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    const run = runOf(h)
+    assert.equal(run.status, 'completed')
+    assert.equal(run.convergence?.previousStopReason, 'dispatch-failed')
+    assert.equal(run.convergence?.previousStopTaskId, 'demo/01')
+    assert.equal(run.convergence?.previousStopMessage, 'The requirement worktree is not clean.')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a findings review never converges a stopped verification-failed run', async () => {
+  const h = await harness({
+    tasks: [doneTask('01')],
+    run: {
+      status: 'stopped',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'verification-failed',
+      stopTaskId: 'demo/01',
+      stopMessage: 'The earlier verification failed.',
+    },
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'verification-failed' },
+  })
+  try {
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'The review still finds a gap.',
+      findings: ['The header test is missing.'],
+      findingTasks: [{ title: 'Add the header test' }],
+    })
+    assert.equal(result.review?.verdict, 'findings')
+    const run = runOf(h)
+    assert.equal(run.status, 'stopped', 'a findings verdict does not converge the run')
+    assert.equal(run.stopReason, 'verification-failed')
+    assert.equal(run.stopMessage, 'The earlier verification failed.')
+    assert.equal(run.stoppedAt, '2026-01-02T00:00:00.000Z')
+    assert.equal(run.convergence, undefined)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a pass review leaves a person-initiated stop alone', async () => {
+  const h = await harness({
+    tasks: [doneTask('01')],
+    run: {
+      status: 'stopped',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'hard-stop',
+      stopMessage: 'A person hard-stopped this run.',
+    },
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'hard-stop' },
+  })
+  try {
+    await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    const run = runOf(h)
+    assert.equal(run.status, 'stopped', 'a human stop is not reinterpreted by a review pass')
+    assert.equal(run.stopReason, 'hard-stop')
+    assert.equal(run.convergence, undefined)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('the status path converges a stale failure covered by an already recorded pass', async () => {
+  const pass: FinalReviewRecord = {
+    workspace: '',
+    feature: 'demo',
+    reviewer: 'code-review',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: PASS_SUMMARY,
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['demo/01'],
+    cycle: 1,
+    recordedAt: '2026-01-02T00:00:00.000Z',
+    file: '.scratch/demo/reviews/code-review.md',
+    referenceTaskId: 'demo/01',
+    requestFingerprint: 'earlier-pass-review',
+  }
+  const h = await harness({
+    tasks: [doneTask('01')],
+    run: {
+      status: 'stopped',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'verification-failed',
+      stopTaskId: 'demo/01',
+      stopMessage: 'The earlier verification failed.',
+    },
+    review: pass,
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'verification-failed' },
+  })
+  try {
+    const result = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(result.review?.verdict, 'pass')
+    assert.equal(
+      result.closeout.unresolved.some(item => /Last run stopped/u.test(item)),
+      false,
+      'a pass recorded before this rule existed must not keep a false Unresolved',
+    )
+    const run = runOf(h)
+    assert.equal(run.status, 'completed', 'the closeout read path converges the stale record')
+    assert.equal(run.convergence?.reviewCycle, 1)
+    assert.equal(run.convergence?.previousStopReason, 'verification-failed')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('the status path leaves a stale failure the recorded findings review does not cover', async () => {
+  const findings = earlierFindingsReview(['01'], [])
+  const h = await harness({
+    tasks: [doneTask('01')],
+    run: {
+      status: 'stopped',
+      stoppedAt: '2026-01-02T00:00:00.000Z',
+      stopReason: 'verification-failed',
+      stopMessage: 'The earlier verification failed.',
+    },
+    review: findings,
+    grant: { status: 'revoked', revokedAt: '2026-01-02T00:00:00.000Z', revokedReason: 'verification-failed' },
+  })
+  try {
+    const result = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(result.review?.verdict, 'findings')
+    assert.equal(
+      result.closeout.unresolved.some(item => /Last run stopped/u.test(item)),
+      true,
+      'a findings review never hides the stopped run',
+    )
+    const run = runOf(h)
+    assert.equal(run.status, 'stopped')
+    assert.equal(run.stopReason, 'verification-failed')
+    assert.equal(run.convergence, undefined)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
