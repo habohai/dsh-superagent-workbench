@@ -7,8 +7,11 @@
  * and applying worktree-queue terminal results to the run state.
  */
 
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { randomUUID } from 'node:crypto'
 import { isIntegrationQueueTerminal } from '../integration-queue.js'
 import type { IntegrationQueueRequest } from '../integration-queue.js'
+import { orchestratorScopes } from '../orchestrator.js'
 import { integrationQueueFailure } from '../task-integration-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkerDispatchResult } from '../worker-operations.js'
@@ -182,6 +185,90 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     await updateRunTask(taskId, { execution: result.execution, lastOutcome: result.outcome })
   }
 
+  /**
+   * The run already validated its Workspace root from its grant. When the
+   * caller's own binding disappears mid-dispatch (scope gone and no durable
+   * grant left), this short-lived internal principal still lets the ghost-row
+   * correction read and settle the Ticket. It is keyed by a random Session id,
+   * never reaches a model, and is released in `finally`.
+   */
+  const withRunPrincipal = async <T>(work: (principal: Agent) => Promise<T>): Promise<T> => {
+    const sessionId = `superagent-run-recovery:${randomUUID()}`
+    orchestratorScopes.register({
+      sessionId,
+      workspace: run.root,
+      feature: run.feature,
+      grantId: run.runGrantId,
+      authorizedBy: '',
+      name: sessionId,
+      plan: [],
+      startedAt: new Date().toISOString(),
+      started: true,
+    })
+    try {
+      return await work({ id: sessionId, session: { header: { id: sessionId } } } as unknown as Agent)
+    } finally {
+      orchestratorScopes.release(sessionId)
+    }
+  }
+
+  /**
+   * A dispatch failure can arrive after the Worker reservation already moved
+   * the Ticket to `running` (the activation, the Report write or the
+   * reservation observer failed). Nothing else would ever settle that ghost
+   * row: it holds a ready-frontier slot and never reaches need_you. Move
+   * exactly `running` to `blocked`, preserving the scene, and report the
+   * execution the run should record. The correction deliberately runs without
+   * the caller abort signal: a stop must not preserve a ghost running row.
+   */
+  const blockTaskLeftRunning = async (
+    taskId: string,
+    known?: TaskView,
+  ): Promise<{ task: TaskView | undefined; execution: string }> => {
+    let task = known
+    if (task === undefined) {
+      try {
+        task = (await tasks.read({ agent, feature, task: taskId })).task
+      } catch {
+        try {
+          task = (await withRunPrincipal(principal => tasks.read({ agent: principal, feature, task: taskId }))).task
+        } catch {
+          task = undefined
+        }
+      }
+    }
+    if (task === undefined) return { task, execution: 'pending' }
+    if (task.execution !== 'running') return { task, execution: task.execution }
+    try {
+      const blocked = await tasks.setExecution({ agent, feature, task: taskId, state: 'blocked' })
+      warnings.push(
+        `Task ${taskId} was still running when its dispatch failed; it is now blocked with its scene preserved `
+          + 'and enters need_you.',
+      )
+      return { task: blocked.task, execution: blocked.task.execution ?? 'blocked' }
+    } catch (error) {
+      try {
+        const blocked = await withRunPrincipal(principal => tasks.setExecution({
+          agent: principal,
+          feature,
+          task: taskId,
+          state: 'blocked',
+        }))
+        warnings.push(
+          `Task ${taskId} was still running when its dispatch failed; it is now blocked with its scene preserved `
+            + 'and enters need_you.',
+        )
+        return { task: blocked.task, execution: blocked.task.execution ?? 'blocked' }
+      } catch (fallbackError) {
+        warnings.push(
+          `Task ${taskId} was still running when its dispatch failed and could not be moved to blocked: `
+            + `${errorText(error)}; the internal recovery also failed: ${errorText(fallbackError)}`,
+        )
+        return { task, execution: task.execution }
+      }
+    }
+  }
+
   /** Record the failure of the one pre-authorized bounded repair retry. */
   const recordRepairDispatchFailure = async (
     taskId: string,
@@ -191,17 +278,11 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
   ): Promise<void> => {
     const message = `Bounded repair retry for Task ${taskId} could not be dispatched without new authorization: ${errorText(error)}`
     run.stop = run.stop ?? { reason: 'repair-failed', taskId, message }
-    let file: string | undefined
-    try {
-      file = (await tasks.read({
-        agent,
-        feature,
-        task: taskId,
-        ...signalOption(input.signal),
-      })).task.file
-    } catch {
-      file = undefined
-    }
+    const ghost = await blockTaskLeftRunning(taskId)
+    // A Ticket that could not even be read keeps the retry result's state;
+    // a readable Ticket reports the state the correction actually left.
+    const execution = ghost.task === undefined ? retryResult.execution : ghost.execution
+    const file = ghost.task?.file
     const contextRecordId = await recordContext(context,
       agent,
       feature,
@@ -217,7 +298,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     )
     recordTaskResult({
       taskId,
-      execution: retryResult.execution,
+      execution,
       outcome: retryResult.outcome,
       attempts: attempts.get(taskId) ?? 1,
       retried: true,
@@ -229,7 +310,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     await updateRunTask(taskId, {
       attempts: attempts.get(taskId) ?? 1,
       lastOutcome: 'repair-failed',
-      execution: retryResult.execution,
+      execution,
     })
   }
 
@@ -371,20 +452,10 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       }
       const message = `Task ${item.taskId} could not be prepared or dispatched: ${errorText(item.error)}`
       run.stop = run.stop ?? { reason: 'dispatch-failed', taskId: item.taskId, message }
-      let task: TaskView | undefined
-      try {
-        task = (await tasks.read({
-          agent,
-          feature,
-          task: item.taskId,
-          ...signalOption(input.signal),
-        })).task
-      } catch {
-        task = undefined
-      }
+      const ghost = await blockTaskLeftRunning(item.taskId)
       recordTaskResult({
         taskId: item.taskId,
-        execution: task?.execution ?? 'pending',
+        execution: ghost.execution,
         outcome: 'dispatch-error',
         attempts: attempts.get(item.taskId) ?? 1,
         retried: (attempts.get(item.taskId) ?? 1) > 1,
@@ -393,7 +464,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       await updateRunTask(item.taskId, {
         attempts: attempts.get(item.taskId) ?? 1,
         lastOutcome: 'dispatch-error',
-        ...(task === undefined ? {} : { execution: task.execution }),
+        execution: ghost.execution,
       })
       return
     }

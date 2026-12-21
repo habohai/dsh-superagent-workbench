@@ -383,6 +383,7 @@ function statusForCode(code: WorkspaceOperationErrorCode): number {
     case 'workspace-title-duplicate':
       return 409
     case 'worker-not-eligible':
+    case 'orchestrator-scope-missing':
     case 'user-action-required':
     case 'not-main-session':
       return 403

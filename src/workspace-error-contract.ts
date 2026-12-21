@@ -15,6 +15,7 @@ export const WORKSPACE_OPERATION_ERROR_CODES = [
   'session-required',
   'session-not-live',
   'worker-not-eligible',
+  'orchestrator-scope-missing',
   'user-action-required',
   'not-main-session',
   'repository-add-invalid',
