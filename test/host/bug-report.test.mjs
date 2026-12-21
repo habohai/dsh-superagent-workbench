@@ -171,6 +171,10 @@ test('reports a bug into a draft local ticket and lists near matches without blo
   assert.match(created.result.value.file, /^\.scratch\/demo\/issues\/05-.+\.md$/)
   assert.match(created.result.value.message, /Execution: draft/,
     'the report_bug success message says the new ticket is a draft')
+  assert.match(created.result.value.message, /stays draft until the human explicitly says/,
+    'the report_bug success message keeps the ticket draft until the human approves')
+  assert.match(created.result.value.message, /ask the human whether/,
+    'the report_bug success message tells the Domain Lead to ask the human first')
   assert.match(created.result.value.message, /superagent_task action set_execution/)
   assert.ok(created.result.value.message.includes(`task ${created.result.value.task.id} and state pending`),
     'the report_bug success message tells the Domain Lead which set_execution pending call finalises the ticket')

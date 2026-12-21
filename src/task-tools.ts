@@ -456,7 +456,7 @@ export function registerTaskTools(
       state: {
         type: 'string',
         enum: [...EXECUTION_STATES],
-        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only. draft is the initial state; setting a draft to pending finalises it onto the ready frontier.', "set_execution 的目标执行状态。仅限合法转换。draft 是初始状态；把 draft 设为 pending 即完成定稿，使其进入就绪前沿。"),
+        description: localizeHostText(ctx, 'Target execution state for set_execution. Legal transitions only. draft is the initial state; setting a draft to pending finalises it onto the ready frontier. Finalise a Domain Lead-created ticket only after the human explicitly says it is OK to run it.', "set_execution 的目标执行状态。仅限合法转换。draft 是初始状态；把 draft 设为 pending 即完成定稿，使其进入就绪前沿。领域主责自建的票只有在用户明确说可以跑之后才定稿。"),
       },
       worker: {
         type: 'string',
@@ -791,9 +791,10 @@ export function registerTaskTools(
           action,
           message: `Created bug ticket ${result.task.id} (${result.file}) with Kind: bug and `
             + `Regression of: ${result.task.regressionOf ?? '无'}; Status: ready-for-agent and an empty Blocked by. `
-            + `The ticket is Execution: draft: as the Domain Lead, call superagent_task action set_execution with `
-            + `task ${result.task.id} and state pending to finalise it; do not present /workspace-dispatch as `
-            + `the next step until it is pending. `
+            + `The ticket is Execution: draft, and it stays draft until the human explicitly says it is OK `
+            + `to run it: ask the human whether ${result.task.id} is OK to finalise, and only after an `
+            + `explicit yes call superagent_task action set_execution with task ${result.task.id} and state `
+            + `pending to finalise it; do not present /workspace-dispatch as the next step until it is pending. `
             + matchNote,
           workspace: result.workspace,
           feature: result.feature,
@@ -904,9 +905,10 @@ export function registerTaskTools(
             message = `Created local bug ticket ${result.task?.id ?? '(unknown)'} (${result.file ?? '(unknown)'}) `
               + `with Kind: bug and External ${result.external.platform}:${result.external.ownerRepo}`
               + `#${result.external.number} ${result.external.url} after human confirmation. `
-              + 'The ticket is Execution: draft: as the Domain Lead, call superagent_task action set_execution '
-              + `with task ${result.task?.id ?? '(unknown)'} and state pending to finalise it; do not present `
-              + '/workspace-dispatch as the next step until it is pending.'
+              + 'The ticket is Execution: draft, and it stays draft until the human explicitly says it is OK '
+              + 'to run it: ask the human whether it is OK to finalise, and only after an explicit yes call '
+              + `superagent_task action set_execution with task ${result.task?.id ?? '(unknown)'} and state `
+              + 'pending to finalise it; do not present /workspace-dispatch as the next step until it is pending.'
             break
           case 'wontfix':
             message = `Recorded ${label} issue ${result.ownerRepo}#${result.number} as wontfix at `

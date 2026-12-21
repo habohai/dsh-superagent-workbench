@@ -443,8 +443,12 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.ok(value.closeout.nextActions.some(action => /new Task|finding|review/i.test(action)))
   assert.ok(value.closeout.nextActions.some(action => /PR|merge/i.test(action)))
   const finaliseAction = value.closeout.nextActions.find(action => action.includes('set_execution'))
-  assert.ok(finaliseAction, 'the finding-task nextActions tell the Domain Lead to finalise the draft Tasks')
+  assert.ok(finaliseAction, 'the finding-task nextActions tell the Domain Lead how to finalise the draft Tasks')
   assert.match(finaliseAction, /draft Tasks \(demo\/02, demo\/03\)/)
+  assert.match(finaliseAction, /asks? the human whether those tickets are OK to finalise/,
+    'the nextActions tell the Domain Lead to ask the human before finalising')
+  assert.match(finaliseAction, /only after an explicit yes/,
+    'the nextActions finalise the draft Tasks only after explicit human approval')
   assert.match(finaliseAction, /state pending/)
   assert.match(finaliseAction, /\/workspace-dispatch/)
   assert.ok(
