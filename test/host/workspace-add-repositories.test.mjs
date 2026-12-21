@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -367,6 +367,189 @@ test('the confirmed migrate apply clones every recognized row into the new Works
   assert.equal(await pathExists(taskRoot), false, 'no task worktree is allocated for a reference row')
 
   assert.deepEqual(await snapshotDirectory(oldRoot), before, 'the old directory is byte-identical after the apply')
+})
+
+/** Attach an integrationBranch to a slot of an old workbench's metadata. */
+async function patchMetadataRepos(oldRoot, patch) {
+  const metadataPath = join(oldRoot, '.dsh-workspace.json')
+  const metadata = JSON.parse(await readFile(metadataPath, 'utf8'))
+  metadata.repos = { ...metadata.repos, ...patch }
+  await writeFile(metadataPath, JSON.stringify(metadata, null, 2), 'utf8')
+}
+
+test('an integrationBranch never overrides the worktree branch the preview and the clone use', async () => {
+  const { oldRoot, target, agent, studioSource } = await createMigratableWorkbench('migrate-integration-physical')
+  runGit(['branch', 'dev'], studioSource)
+  await patchMetadataRepos(oldRoot, { studio: { kind: 'dev', integrationBranch: 'dev' } })
+
+  const preview = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'migrate', path: oldRoot, target })
+  assert.equal(preview.isError, false, preview.text)
+  const previewValue = preview.result.value.migration
+  const studio = previewValue.rows.find(row => row.slot === 'studio')
+  assert.ok(studio)
+  assert.equal(studio.branch, 'feat/migrate-studio', 'the preview shows the old worktree branch, not integrationBranch')
+  assert.equal(studio.branchSource, 'worktree')
+  assert.ok(
+    previewValue.warnings.some(warning => /studio".*integrationBranch "dev" was not used/.test(warning)),
+    'the preview says the recorded integrationBranch was not used',
+  )
+
+  const applied = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    confirmed: true,
+    approvalToken: previewValue.approvalToken,
+  })
+  assert.equal(applied.isError, false, applied.text)
+  const root = await realpath(target)
+  assert.equal(runGit(['rev-parse', '--abbrev-ref', 'HEAD'], join(root, 'studio')).trim(), 'feat/migrate-studio')
+  const table = await readFile(join(root, 'WORKSPACE.md'), 'utf8')
+  assert.match(table, /\| `studio` \| dev \| [^\n|]+ \| `feat\/migrate-studio` \| - \| `studio` \|/u)
+  assert.doesNotMatch(table, /\| `studio` \| dev \| [^\n|]+ \| `dev` \|/u,
+    'the table never records the unused integrationBranch')
+})
+
+test('a detached worktree falls back to integrationBranch, and the preview and checkout agree', async () => {
+  const base = await freshDir('migrate-integration-fallback')
+  const sources = join(base, 'sources')
+  await mkdir(sources, { recursive: true })
+  const svcSource = await createGitRepo(join(sources, 'svc-source'))
+  runGit(['branch', 'dev'], svcSource)
+  const oldRoot = join(base, 'old-workbench')
+  await mkdir(oldRoot, { recursive: true })
+  runGit(['worktree', 'add', '-q', '--detach', join(oldRoot, 'svc'), 'main'], svcSource)
+  await writeFile(join(oldRoot, '.dsh-workspace.json'), JSON.stringify({
+    version: 1,
+    repos: { svc: { kind: 'dev', integrationBranch: 'dev' } },
+  }, null, 2), 'utf8')
+  const target = join(base, 'next-workspace')
+  const agent = await newAgent('migrate-integration-fallback-main', base)
+
+  const preview = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'migrate', path: oldRoot, target })
+  assert.equal(preview.isError, false, preview.text)
+  const previewValue = preview.result.value.migration
+  const svc = previewValue.rows.find(row => row.slot === 'svc')
+  assert.ok(svc)
+  assert.equal(svc.branch, 'dev')
+  assert.equal(svc.branchSource, 'integration-branch', 'the preview marks the integration-branch fallback')
+  assert.match(preview.result.value.message, /integration branch: will check out integration branch dev/u)
+
+  const applied = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'migrate',
+    path: oldRoot,
+    target,
+    confirmed: true,
+    approvalToken: previewValue.approvalToken,
+  })
+  assert.equal(applied.isError, false, applied.text)
+  const root = await realpath(target)
+  assert.equal(runGit(['rev-parse', '--abbrev-ref', 'HEAD'], join(root, 'svc')).trim(), 'dev')
+  const table = await readFile(join(root, 'WORKSPACE.md'), 'utf8')
+  assert.match(table, /\| `svc` \| dev \| [^\n|]+ \| `dev` \| - \| `svc` \|/u)
+})
+
+test('a tag named as the branch fails the HEAD assertion, reports repository-add-branch-mismatch and rolls back', async () => {
+  const { base, workspace, agent } = await createAddableWorkspace('add-branch-mismatch')
+  const sources = join(base, 'sources')
+  await mkdir(sources, { recursive: true })
+  const good = await createSource(sources, 'mismatch-good')
+  const tagged = await createSource(sources, 'mismatch-tagged')
+  runGit(['tag', 'release-tag'], tagged)
+  const beforeTable = await readFile(join(workspace, 'WORKSPACE.md'), 'utf8')
+  const entriesBefore = (await readdir(workspace)).sort()
+
+  const failed = await callPanel(ctx, agent, {
+    action: 'add-repositories',
+    path: workspace,
+    repositories: [
+      { type: 'dev', source: good, slot: 'good' },
+      { type: 'dev', source: tagged, branch: 'release-tag', slot: 'tagged' },
+    ],
+  })
+  assert.equal(failed.ok, false)
+  const envelope = JSON.parse(failed.text)
+  assert.equal(envelope.error.code, 'repository-add-branch-mismatch')
+  assert.match(envelope.error.message, /release-tag/u)
+  assert.match(envelope.error.message, /detached HEAD/u)
+  assert.match(envelope.error.message, /not written/u)
+
+  assert.equal(await readFile(join(workspace, 'WORKSPACE.md'), 'utf8'), beforeTable)
+  assert.deepEqual((await readdir(workspace)).sort(), entriesBefore)
+  assert.equal(await pathExists(join(workspace, 'good')), false, 'the good row does not survive the rollback')
+  assert.equal(await pathExists(join(workspace, 'tagged')), false)
+})
+
+test('the table write re-checks every slot HEAD and refuses a branch that moved after cloning', async () => {
+  const { base, workspace, agent } = await createAddableWorkspace('add-prewrite-guard')
+  const sources = join(base, 'sources')
+  await mkdir(sources, { recursive: true })
+  const first = await createSource(sources, 'prewrite-first', ['stable', 'other-branch'])
+  const second = await createSource(sources, 'prewrite-second')
+
+  // A test-only post-checkout hook: while the second clone runs, move the first
+  // clone off its requested branch. The post-clone assertion has already passed
+  // by then, so only the gate right before the table write can notice it.
+  const hooks = join(base, 'hooks')
+  await mkdir(hooks, { recursive: true })
+  await writeFile(join(hooks, 'post-checkout'), [
+    '#!/bin/sh',
+    '[ -n "$DSH_TEST_PREWRITE_FIRST" ] || exit 0',
+    '[ -n "$DSH_TEST_PREWRITE_BUSY" ] && exit 0',
+    'top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0',
+    '[ "$top" = "$DSH_TEST_PREWRITE_FIRST" ] && exit 0',
+    'export DSH_TEST_PREWRITE_BUSY=1',
+    'env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE '
+      + 'git -C "$DSH_TEST_PREWRITE_FIRST" checkout -q other-branch || exit 0',
+    '',
+  ].join('\n'), 'utf8')
+  await chmod(join(hooks, 'post-checkout'), 0o755)
+
+  const saved = {
+    count: process.env.GIT_CONFIG_COUNT,
+    key: process.env.GIT_CONFIG_KEY_0,
+    value: process.env.GIT_CONFIG_VALUE_0,
+    first: process.env.DSH_TEST_PREWRITE_FIRST,
+    busy: process.env.DSH_TEST_PREWRITE_BUSY,
+  }
+  process.env.GIT_CONFIG_COUNT = '1'
+  process.env.GIT_CONFIG_KEY_0 = 'core.hooksPath'
+  process.env.GIT_CONFIG_VALUE_0 = hooks
+  process.env.DSH_TEST_PREWRITE_FIRST = join(workspace, 'first')
+  delete process.env.DSH_TEST_PREWRITE_BUSY
+  const beforeTable = await readFile(join(workspace, 'WORKSPACE.md'), 'utf8')
+  const entriesBefore = (await readdir(workspace)).sort()
+  try {
+    const failed = await callPanel(ctx, agent, {
+      action: 'add-repositories',
+      path: workspace,
+      repositories: [
+        { type: 'dev', source: first, branch: 'stable', slot: 'first' },
+        { type: 'dev', source: second, branch: 'main', slot: 'second' },
+      ],
+    })
+    assert.equal(failed.ok, false, failed.text)
+    const envelope = JSON.parse(failed.text)
+    assert.equal(envelope.error.code, 'repository-add-branch-mismatch')
+    assert.match(envelope.error.message, /right before writing WORKSPACE\.md/u)
+    assert.match(envelope.error.message, /"other-branch"/u)
+  } finally {
+    for (const [key, value] of [
+      ['GIT_CONFIG_COUNT', saved.count],
+      ['GIT_CONFIG_KEY_0', saved.key],
+      ['GIT_CONFIG_VALUE_0', saved.value],
+      ['DSH_TEST_PREWRITE_FIRST', saved.first],
+      ['DSH_TEST_PREWRITE_BUSY', saved.busy],
+    ]) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+
+  assert.equal(await readFile(join(workspace, 'WORKSPACE.md'), 'utf8'), beforeTable)
+  assert.deepEqual((await readdir(workspace)).sort(), entriesBefore)
+  assert.equal(await pathExists(join(workspace, 'first')), false)
+  assert.equal(await pathExists(join(workspace, 'second')), false)
 })
 
 test('a failed migration row rolls the whole apply back: no new Workspace, no table, no registration', async () => {

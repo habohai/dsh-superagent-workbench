@@ -30,10 +30,25 @@
  *
  * Source resolution follows the specification too: `repos{}.source` /
  * `refs[].source` first, then the real repository a `gitdir:` gitfile points
- * at, then the old table's `真实仓库` column. The branch is the one the old
- * directory's repository stood on at read time (its `HEAD`), falling back to
- * the recorded `refs[].branch` / table branch / `integrationBranch` when the
- * repository is on a detached HEAD.
+ * at, then the old table's `真实仓库` column.
+ *
+ * The branch is resolved exactly once per row, in this order, and that one
+ * result is what the preview renders, what `git clone --branch` receives, and
+ * what the new `WORKSPACE.md` records:
+ *
+ * 1. the branch the old directory's repository stood on at read time (its
+ *    `HEAD`; a migration reuses the branch of the old worktree);
+ * 2. an explicit `repos{}.branch` / `refs[].branch` in `.dsh-workspace.json`;
+ * 3. the old v2-marked table's `分支` column;
+ * 4. the legacy `参考仓库（只读）` table's branch cell;
+ * 5. `repos{}.integrationBranch`, only when no other source names a branch.
+ *
+ * A row resolved from `integrationBranch` is marked as such
+ * (`branchSource: 'integration-branch'`) and the preview says it will check
+ * out the integration branch, so it is never mixed unlabelled into the same
+ * branch column as the worktree's current branch. A row with no resolved
+ * branch stays empty and is refused by the apply instead of silently cloning
+ * the source's default branch.
  */
 
 import { createHash } from 'node:crypto'
@@ -128,6 +143,14 @@ export interface MigrationRecognition {
   candidates: MigrationCandidate[]
 }
 
+/** Where a preview row's checkout branch was resolved from. */
+export type MigrationBranchSource =
+  | 'worktree'
+  | 'metadata-branch'
+  | 'v2-table'
+  | 'legacy-table'
+  | 'integration-branch'
+
 /** One repository row of the migration preview (and of a later apply). */
 export interface MigrationRepositoryRow {
   /** Flat slot the new Workspace would use. */
@@ -135,8 +158,14 @@ export interface MigrationRepositoryRow {
   type: RepositoryKind
   /** Clone source (URL or local path); empty when the old directory has no clue. */
   source: string
-  /** Branch the repository stood on in the old directory; empty when unknown. */
+  /**
+   * The one branch this row is checked out on: the branch the preview shows,
+   * `git clone --branch` receives, and `WORKSPACE.md` records. Empty when no
+   * source named a branch.
+   */
   branch: string
+  /** Where {@link branch} came from; absent when no branch could be resolved. */
+  branchSource?: MigrationBranchSource
   /** Path of the repository inside the old directory. */
   directory: string
   /** The contract tag is unknown in a preview, so it is always `-`. */
@@ -854,6 +883,23 @@ export function renderWorkspaceEntryDetection(entry: WorkspaceEntryDetection): s
 }
 
 /**
+ * Resolve a row's one checkout branch from the ordered candidates. The first
+ * non-empty candidate wins, and its source is carried along so the preview can
+ * label an integration-branch checkout explicitly.
+ * @param candidates - branch values with their provenance, highest priority first.
+ * @returns the resolved branch and where it came from (empty/absent when none).
+ */
+function resolveMigrationBranch(
+  candidates: ReadonlyArray<readonly [string | undefined, MigrationBranchSource]>,
+): { branch: string; branchSource?: MigrationBranchSource } {
+  for (const [branch, source] of candidates) {
+    if (branch === undefined || branch === '') continue
+    return { branch, branchSource: source }
+  }
+  return { branch: '' }
+}
+
+/**
  * Recognize the repositories of an old Workbench directory without writing
  * anything. Every priority level is reported, and each final row records the
  * level that decided its type.
@@ -890,6 +936,7 @@ export async function inspectWorkbenchMigration(
   const merged = new Map<string, MergedCandidate>()
   const metadataSources = new Map<string, string>()
   const metadataBranches = new Map<string, string>()
+  const metadataIntegrationBranches = new Map<string, string>()
   const metadataRefs = new Map<string, string>()
   const v2Sources = new Map<string, string>()
   const v2Branches = new Map<string, string>()
@@ -948,7 +995,11 @@ export async function inspectWorkbenchMigration(
     for (const repo of metadata.repos) {
       const slot = flattenMigrationSlot(repo.slot)
       setHint(metadataSources, slot, repo.source)
-      setHint(metadataBranches, slot, repo.branch ?? repo.integrationBranch)
+      // An explicit branch and the old metadata's integrationBranch are two
+      // different facts: keep them in separate hints so the preview can mark
+      // an integration-branch checkout instead of silently mixing it in.
+      setHint(metadataBranches, slot, repo.branch)
+      setHint(metadataIntegrationBranches, slot, repo.integrationBranch)
     }
   }
   record(2, 'dsh-workspace-json', metadata !== undefined, metadata === undefined ? [] : metadataCandidates(metadata))
@@ -1001,6 +1052,33 @@ export async function inspectWorkbenchMigration(
     }
     const directory = candidate.directory ?? found?.directory ?? candidate.slot
     const ref = candidate.ref ?? metadataRefs.get(candidate.slot)
+    const resolved = resolveMigrationBranch([
+      [found?.branch, 'worktree'],
+      [metadataBranches.get(candidate.slot), 'metadata-branch'],
+      [v2Branches.get(candidate.slot), 'v2-table'],
+      [legacyBranches.get(candidate.slot), 'legacy-table'],
+      [metadataIntegrationBranches.get(candidate.slot), 'integration-branch'],
+    ])
+    const recordedIntegration = metadataIntegrationBranches.get(candidate.slot)
+    if (resolved.branch === '') {
+      warnings.push(
+        `Row ${JSON.stringify(candidate.slot)} has no resolvable branch: the old worktree has no current branch and `
+          + `neither the old table nor ${WORKSPACE_METADATA_FILE} names one. A migration apply refuses to fall back to `
+          + "the source's default branch, so check out a branch in the old directory or record one before applying.",
+      )
+    } else if (resolved.branchSource === 'integration-branch') {
+      warnings.push(
+        `Row ${JSON.stringify(candidate.slot)} will check out the integration branch `
+          + `${JSON.stringify(resolved.branch)} recorded as integrationBranch in ${WORKSPACE_METADATA_FILE}; the preview `
+          + 'marks it as an integration branch instead of the old worktree\'s current branch.',
+      )
+    } else if (recordedIntegration !== undefined && recordedIntegration !== resolved.branch) {
+      warnings.push(
+        `Row ${JSON.stringify(candidate.slot)} stays on the old worktree's branch ${JSON.stringify(resolved.branch)}; `
+          + `the recorded integrationBranch ${JSON.stringify(recordedIntegration)} was not used because a migration `
+          + 'reuses the branch the old worktree was on.',
+      )
+    }
     rows.push({
       slot: candidate.slot,
       type: candidate.type,
@@ -1009,11 +1087,8 @@ export async function inspectWorkbenchMigration(
         ?? v2Sources.get(candidate.slot)
         ?? legacySources.get(candidate.slot)
         ?? '',
-      branch: found?.branch
-        ?? metadataBranches.get(candidate.slot)
-        ?? v2Branches.get(candidate.slot)
-        ?? legacyBranches.get(candidate.slot)
-        ?? '',
+      branch: resolved.branch,
+      ...(resolved.branchSource === undefined ? {} : { branchSource: resolved.branchSource }),
       directory,
       contractTag: '-',
       priority: candidate.priority,
@@ -1103,8 +1178,12 @@ export function migrationApprovalToken(
 /**
  * Turn recognized migration rows into the bulk add-repositories rows the
  * confirmed apply submits: type, source, branch, and the flat new slot.
+ * The branch is the row's resolved `branch`, never a second read of the old
+ * metadata: this request list is exactly what the preview showed.
  * @param rows - recognized rows, in recognition order.
- * @returns one bulk add request per row (a branch is omitted when unknown).
+ * @returns one bulk add request per row (a branch is omitted only when the old
+ *   directory named none, which a migration apply refuses rather than silently
+ *   cloning the source's default branch).
  */
 export function migrationRepositoryRequests(
   rows: readonly MigrationRepositoryRow[],
@@ -1137,7 +1216,11 @@ export function renderMigrationPreview(preview: WorkspaceMigrationPreview): stri
     lines.push(`${preview.rows.length} repository row(s) recognized:`)
     for (const row of preview.rows) {
       const source = row.source === '' ? 'unknown source' : row.source
-      const branch = row.branch === '' ? 'unknown branch' : row.branch
+      const branch = row.branch === ''
+        ? 'unknown branch'
+        : row.branchSource === 'integration-branch'
+          ? `${row.branch} (integration branch: will check out integration branch ${row.branch})`
+          : row.branch
       const ref = row.ref === undefined ? '' : ` [ref ${row.ref}]`
       lines.push(
         `- ${row.slot} (${row.type}) ← ${source} @ ${branch}${ref} `

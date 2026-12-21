@@ -1090,6 +1090,20 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
             + 'path outside it so the old directory stays untouched. Nothing was written.',
         )
       }
+      // Every row must already carry the one branch the preview showed. A
+      // missing branch is not silently replaced by the source's default
+      // branch: that is exactly the preview/checkout divergence this apply
+      // must never produce.
+      const branchless = preview.rows.filter(row => row.branch === '').map(row => row.slot)
+      if (branchless.length > 0) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `The migration preview resolves no branch for ${branchless.map(slot => JSON.stringify(slot)).join(', ')}; `
+            + "a migration never falls back to a source's default branch. Check out a branch in the old worktree (or "
+            + 'record one in its table / .dsh-workspace.json) and preview the migration again. Nothing was written.',
+          { slots: branchless, name: 'migration-branch-unresolved' },
+        )
+      }
       let existed = false
       try {
         const info = await stat(target)
@@ -1123,6 +1137,9 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
               workspaceRoot: root,
               repositories: migrationRepositoryRequests(preview.rows),
               git,
+              // The apply carries the preview's resolved branches only; never
+              // let a row fall through to the source's default branch.
+              requireBranch: true,
               ...(input.signal === undefined ? {} : { signal: input.signal }),
             })
         await store.run(async (state) => {

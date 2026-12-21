@@ -44,6 +44,7 @@ import type {
   PortfolioAuthorityWorkspaceOption,
   WorkspaceEntryDetection,
   WorkspaceMigrationPreviewView,
+  WorkspaceMigrationRow,
   WorkspaceRequest,
   WorkspaceRunStopRequest,
   WorkspaceSummary,
@@ -155,6 +156,22 @@ function defaultMigrationTarget(source: string): string {
 /** A migration row cell; the Host may leave the source or branch empty. */
 function migrationCell(value: string): string {
   return value === '' ? '-' : value
+}
+
+/**
+ * The branch cell of one migration row. A row resolved from the old metadata's
+ * `integrationBranch` is labelled as such, so the preview never shows the
+ * integration branch as if it were the old worktree's current branch.
+ * @param row - one recognized repository row.
+ * @param t - active translator.
+ * @returns the branch text, or `-` when the Host resolved none.
+ */
+function migrationBranchCell(row: WorkspaceMigrationRow, t: Translator): string {
+  if (row.branch === '') return '-'
+  if (row.branchSource === 'integration-branch') {
+    return t('workspace.migrateIntegrationBranch', { branch: row.branch })
+  }
+  return row.branch
 }
 
 /**
@@ -487,7 +504,7 @@ function MigrationPreviewSection({ preview, t }: {
                     <td data-workspace-migration-cell="source" style={{ overflowWrap: 'anywhere' }}>
                       {migrationCell(row.source)}
                     </td>
-                    <td data-workspace-migration-cell="branch">{migrationCell(row.branch)}</td>
+                    <td data-workspace-migration-cell="branch">{migrationBranchCell(row, t)}</td>
                     <td data-workspace-migration-cell="slot">{row.slot}</td>
                   </tr>
                 ))}
