@@ -329,7 +329,7 @@ export interface WorkspaceMigrationPreviewResult {
 /** What one person-stage ticket still waits for. */
 export type NeedYouWaitingFor = 'answer' | 'review' | 'blocked'
 
-/** One person-stage ticket row returned by the need-you read. */
+/** One person-stage ticket or derived row returned by the need-you read. */
 export interface NeedYouTaskRow {
   id: string
   feature: string
@@ -338,6 +338,18 @@ export interface NeedYouTaskRow {
   execution: string
   /** Workspace root of a controller's cross-Workspace row. Absent for the Domain Lead read. */
   workspace?: string
+  /**
+   * Structural row kind from the Host: `derived` for the synthetic run /
+   * orchestrator rows and `ticket` for a real ticket. An older Host omits it,
+   * so the Client falls back to the derived id prefixes.
+   */
+  rowKind?: 'derived' | 'ticket'
+  /**
+   * One-sentence "why a person + what to do" guidance from the Host, already
+   * in the Host language. An older Host omits it, so the Client falls back to
+   * its own localized copy.
+   */
+  hint?: string
 }
 
 /** Result of the read-only need-you action. */

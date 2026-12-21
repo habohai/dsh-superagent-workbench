@@ -90,6 +90,8 @@ const PORTFOLIO_NEED_YOU_ROW_SCHEMA = {
     kind: { type: 'string' },
     risk: { type: 'string' },
     approvalRequired: { type: 'boolean' },
+    rowKind: { type: 'string', enum: ['derived', 'ticket'], required: true },
+    hint: { type: 'string', required: true },
   },
 } as const
 

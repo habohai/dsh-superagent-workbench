@@ -200,6 +200,8 @@ const TASK_SCHEMA = {
     stage: { type: 'string', required: true },
     waitsFor: { type: 'string' },
     needs: { type: 'array', items: { type: 'string' } },
+    rowKind: { type: 'string' },
+    hint: { type: 'string' },
   },
 } as const
 

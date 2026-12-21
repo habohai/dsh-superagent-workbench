@@ -254,6 +254,13 @@ test('the read route answers need-you for the current Workspace and the command 
   assert.equal(byId.get('demo/03').waitsFor, 'answer')
   assert.equal(byId.get('demo/04').waitsFor, 'blocked')
   assert.equal(byId.get('demo/04').execution, 'failed')
+  for (const row of route.value.tasks) {
+    assert.equal(row.rowKind, 'ticket', `${row.id}: the Host marks a real ticket row as ticket`)
+    assert.equal(typeof row.hint, 'string', `${row.id}: the Host sends a guidance hint`)
+    assert.notEqual(row.hint.trim(), '', `${row.id}: the hint is readable guidance`)
+  }
+  assert.match(byId.get('demo/02').hint, /resolve|处置/iu, 'the blocked hint explains how to handle the row')
+  assert.match(byId.get('demo/03').hint, /answer|回答/iu, 'the needs-decision hint explains the answer path')
   assert.deepEqual(await snapshotDirectory(root), before, 'the need-you read changes nothing')
 
   const eventsAfterRoute = await agent.session.readEvents()
@@ -1005,6 +1012,16 @@ test('the overview read scopes the five Session-role workbench views without lea
     controllerRows.every(row => typeof row.workspace === 'string' && row.workspace !== ''),
     true,
     'every controller need-you row names its own Workspace root',
+  )
+  assert.equal(
+    controllerRows.every(row => row.rowKind === 'ticket' || row.rowKind === 'derived'),
+    true,
+    'the controller aggregate carries a structural rowKind on every row',
+  )
+  assert.equal(
+    controllerRows.every(row => typeof row.hint === 'string' && row.hint.trim() !== ''),
+    true,
+    'the controller aggregate carries a readable hint on every row',
   )
   const leadNeedYou = await readRoute({ sessionId: lead.id, action: 'need-you' })
   assert.equal(leadNeedYou.status, 200, leadNeedYou.text)

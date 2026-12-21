@@ -40,11 +40,15 @@ import {
   deriveTaskStage,
   isWorkerReportEntry,
   latestWorkerReportEntry,
+  needYouRowHint,
+  needYouTicketKind,
   orchestratorFailureNeedYouRow,
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { TaskStage } from './task-stage.js'
+import type { NeedYouRowKind, TaskStage } from './task-stage.js'
+import { hostLanguage } from './host-language.js'
+import type { HostLanguage } from './host-language.js'
 import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
@@ -150,6 +154,18 @@ export interface TaskView {
   waitsFor?: ReportNeed
   /** Structured needs declared by the latest Worker Report, when any. */
   needs?: ReportNeed[]
+}
+
+/**
+ * One `need-you` row: a person-stage Task plus the Host's structural row kind
+ * and its one-sentence guidance. `rowKind` and `hint` are additive fields the
+ * Client prefers; an older Host simply omits them.
+ */
+export interface NeedYouTaskRow extends TaskView {
+  /** Whether the row is a real ticket or derived run / orchestrator state. */
+  rowKind: NeedYouRowKind
+  /** "Why a person + what to do", generated in the Host language. */
+  hint: string
 }
 
 /** Input common to read operations. */
@@ -296,8 +312,11 @@ export function featureNeedsRun(readiness: Pick<TaskReadinessResult, 'ready' | '
 /** Result of the workspace-wide person-stage query. */
 export interface TaskNeedYouResult {
   workspace: string
-  /** Every ticket whose derived stage is `person`, across all features. */
-  tasks: TaskView[]
+  /**
+   * Every person-stage row across all features: real tickets and the synthetic
+   * run / orchestrator rows, each carrying `rowKind` and `hint`.
+   */
+  tasks: NeedYouTaskRow[]
 }
 
 /** Input for reading one Task's execution state. */
@@ -945,11 +964,15 @@ function buildTaskView(
  * `blocked` wait reason so the existing need-you query and tool output show
  * "re-authorize or retry" without adding a parallel table.
  */
-function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
+function orchestratorFailureView(
+  record: OrchestratorFailureRecord,
+  language: HostLanguage,
+): NeedYouTaskRow {
   const row = orchestratorFailureNeedYouRow({
     feature: record.feature,
     kind: record.kind,
     message: record.message,
+    language,
   })
   return {
     id: row.id,
@@ -972,6 +995,8 @@ function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
     stage: 'person',
     waitsFor: row.waitsFor,
     needs: ['blocked'],
+    rowKind: row.rowKind,
+    hint: row.hint,
   }
 }
 
@@ -982,10 +1007,11 @@ function orchestratorFailureView(record: OrchestratorFailureRecord): TaskView {
  * ticket: the id comes from the run row prefix and the message is the run's
  * stopMessage, so the dirty paths reach the person without any ticket change.
  */
-function runDispatchFailedView(record: WorkspaceRunRecord): TaskView {
+function runDispatchFailedView(record: WorkspaceRunRecord, language: HostLanguage): NeedYouTaskRow {
   const row = runDispatchFailedNeedYouRow({
     feature: record.feature,
     message: record.stopMessage ?? '',
+    language,
   })
   return {
     id: row.id,
@@ -1008,6 +1034,8 @@ function runDispatchFailedView(record: WorkspaceRunRecord): TaskView {
     stage: 'person',
     waitsFor: row.waitsFor,
     needs: ['blocked'],
+    rowKind: row.rowKind,
+    hint: row.hint,
   }
 }
 
@@ -1017,10 +1045,11 @@ function runDispatchFailedView(record: WorkspaceRunRecord): TaskView {
  * state, never a ticket: the id comes from the run row prefix and no ticket
  * file is written or changed.
  */
-function runNeedsDecisionView(record: WorkspaceRunRecord): TaskView {
+function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage): NeedYouTaskRow {
   const row = runNeedsDecisionNeedYouRow({
     feature: record.feature,
     message: record.stopMessage ?? '',
+    language,
   })
   return {
     id: row.id,
@@ -1043,6 +1072,8 @@ function runNeedsDecisionView(record: WorkspaceRunRecord): TaskView {
     stage: 'person',
     waitsFor: row.waitsFor,
     needs: ['answer'],
+    rowKind: row.rowKind,
+    hint: row.hint,
   }
 }
 
@@ -1298,8 +1329,9 @@ export function createTaskOperations(
     },
 
     async needYou(input) {
+      const language = hostLanguage(ctx)
       return await locked(input, async (root) => {
-        const tasks: TaskView[] = []
+        const tasks: NeedYouTaskRow[] = []
         /** Features whose every ticket already reached `done`. */
         const completed = new Set<string>()
         for (const name of await featureDirectories(root)) {
@@ -1319,7 +1351,12 @@ export function createTaskOperations(
           const views = await viewsFor(root, feature, tickets)
           if (views.length > 0 && views.every(task => task.execution === 'done')) completed.add(feature)
           for (const task of views) {
-            if (task.stage === 'person') tasks.push(task)
+            if (task.stage !== 'person') continue
+            tasks.push({
+              ...task,
+              rowKind: 'ticket',
+              hint: needYouRowHint(needYouTicketKind(task), language),
+            })
           }
         }
         try {
@@ -1335,7 +1372,7 @@ export function createTaskOperations(
               stale.push(failure)
               continue
             }
-            tasks.push(orchestratorFailureView(failure))
+            tasks.push(orchestratorFailureView(failure, language))
           }
           for (const failure of stale) {
             try {
@@ -1352,9 +1389,9 @@ export function createTaskOperations(
           for (const record of Object.values(runState.runs)) {
             if (record.workspace !== root) continue
             if (record.status === 'needs-decision') {
-              tasks.push(runNeedsDecisionView(record))
+              tasks.push(runNeedsDecisionView(record, language))
             } else if (record.status === 'stopped' && record.stopReason === 'dispatch-failed') {
-              tasks.push(runDispatchFailedView(record))
+              tasks.push(runDispatchFailedView(record, language))
             }
           }
         } catch (error) {

@@ -29,6 +29,10 @@ import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import type { TaskOperations } from './task-operations.js'
 import { featureRunIntent, normalizeTaskFeature } from './task-operations.js'
 import type { FeatureRunTrigger } from './task-operations.js'
+import { needYouRowHint } from './task-stage.js'
+import type { NeedYouRowKind } from './task-stage.js'
+import { hostLanguage } from './host-language.js'
+import type { HostLanguage } from './host-language.js'
 import { isFeatureArchived } from './feature-archive.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import { uniqueBoundWorkspace } from './domain-lead-binding.js'
@@ -557,6 +561,10 @@ export interface PortfolioControllerNeedYouRow {
   risk?: string
   /** True when the row cannot proceed before a human approves it. */
   approvalRequired?: boolean
+  /** Whether the row is a real ticket or derived (run / repair-request) state. */
+  rowKind: NeedYouRowKind
+  /** One-sentence Host guidance, generated in the Host language. */
+  hint: string
 }
 
 /** The fields the plan-frontier check reads from a Task view or run-status summary. */
@@ -1067,7 +1075,10 @@ function workspaceRow(workspace: WorkspaceSummary): PortfolioControllerWorkspace
  * row is derived, never a ticket: it carries `needs-approval` so no scheduler
  * or Domain Lead can mistake it for executable work.
  */
-function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNeedYouRow {
+function repairRequestNeedYouRow(
+  request: RepairRequest,
+  language: HostLanguage,
+): PortfolioControllerNeedYouRow {
   return {
     workspace: request.workspace,
     feature: request.feature,
@@ -1079,6 +1090,8 @@ function repairRequestNeedYouRow(request: RepairRequest): PortfolioControllerNee
     kind: request.kind,
     risk: request.risk,
     approvalRequired: true,
+    rowKind: 'derived',
+    hint: needYouRowHint('repair-request', language),
   }
 }
 
@@ -2058,6 +2071,7 @@ export function createPortfolioControllerOperations(
     async needYou(input) {
       assertController(input.agent)
       input.signal?.throwIfAborted()
+      const language = hostLanguage(ctx)
       const listing = await targets(input.workspace)
       const rows: PortfolioControllerNeedYouRow[] = []
       const warnings: string[] = []
@@ -2076,6 +2090,8 @@ export function createPortfolioControllerOperations(
               title: task.title,
               execution: task.execution,
               ...(task.waitsFor === undefined ? {} : { waitsFor: task.waitsFor }),
+              rowKind: task.rowKind,
+              hint: task.hint,
             })
           }
         } catch (error) {
@@ -2091,7 +2107,7 @@ export function createPortfolioControllerOperations(
         for (const target of listing) {
           input.signal?.throwIfAborted()
           for (const request of openMajorRepairRequests(ledger, target.root)) {
-            rows.push(repairRequestNeedYouRow(request))
+            rows.push(repairRequestNeedYouRow(request, language))
             repairRows += 1
           }
         }
@@ -2180,7 +2196,9 @@ export function createPortfolioControllerOperations(
         actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
       }))
       const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'
-      const needYou = approvalRequired ? repairRequestNeedYouRow(outcome.request) : undefined
+      const needYou = approvalRequired
+        ? repairRequestNeedYouRow(outcome.request, hostLanguage(ctx))
+        : undefined
       const action = outcome.created ? 'Recorded' : 'Updated the open'
       const lines = [
         `${action} repair request ${outcome.request.id} for ${workspaceRoot} ${feature} ${task} `

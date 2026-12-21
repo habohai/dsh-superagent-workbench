@@ -141,14 +141,6 @@ function migrationCell(value: string): string {
   return value === '' ? '-' : value
 }
 
-/** Optional additive fields a newer Host may put on one need-you row. */
-interface NeedYouRowAdditions {
-  /** Whether the row is derived run state or a real ticket. */
-  rowKind?: 'derived' | 'ticket'
-  /** Human-readable instruction the Client prefers over its own copy. */
-  hint?: string
-}
-
 /**
  * Id prefixes of the derived `need-you` rows. An older Host sends no
  * `rowKind`, so the Client classifies those rows by prefix exactly as the Host
@@ -162,11 +154,14 @@ const NEED_YOU_DERIVED_PREFIXES = [
   'contract-tag-missing:',
 ] as const
 
-function needYouRowAdditions(task: NeedYouTaskRow): NeedYouRowAdditions {
-  const row = task as NeedYouTaskRow & NeedYouRowAdditions
+/**
+ * The Host's additive row kind and hint, each validated independently: an
+ * older Host sends neither, a newer one may send only one.
+ */
+function needYouRowAdditions(task: NeedYouTaskRow): Pick<NeedYouTaskRow, 'rowKind' | 'hint'> {
   return {
-    ...(row.rowKind === 'derived' || row.rowKind === 'ticket' ? { rowKind: row.rowKind } : {}),
-    ...(typeof row.hint === 'string' && row.hint.trim() !== '' ? { hint: row.hint } : {}),
+    ...(task.rowKind === 'derived' || task.rowKind === 'ticket' ? { rowKind: task.rowKind } : {}),
+    ...(typeof task.hint === 'string' && task.hint.trim() !== '' ? { hint: task.hint } : {}),
   }
 }
 

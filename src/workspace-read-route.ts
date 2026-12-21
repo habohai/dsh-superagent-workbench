@@ -255,7 +255,9 @@ async function readPanelAuthority(
  * One controller need-you row mapped onto the panel's need-you row shape.
  * The controller's cross-Workspace read may also produce a derived major
  * repair-request approval row; it has no ticket wait kind, so it is shown as
- * a blocked row and never classified as an answer or a review.
+ * a blocked row and never classified as an answer or a review. The Host's
+ * `rowKind` / `hint` are passed through unchanged so the Client never has to
+ * guess the row kind from an id prefix.
  */
 function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
   id: string
@@ -264,6 +266,8 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
   waitsFor: 'answer' | 'review' | 'blocked'
   execution: string
   workspace: string
+  rowKind: PortfolioControllerNeedYouRow['rowKind']
+  hint: string
 } {
   const waitsFor = row.waitsFor === 'answer' || row.waitsFor === 'review' || row.waitsFor === 'blocked'
     ? row.waitsFor
@@ -275,6 +279,8 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
     waitsFor,
     execution: row.execution,
     workspace: row.workspace,
+    rowKind: row.rowKind,
+    hint: row.hint,
   }
 }
 
