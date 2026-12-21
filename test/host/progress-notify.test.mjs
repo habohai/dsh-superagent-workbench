@@ -34,6 +34,7 @@ before(async () => {
     events: await load('notification-events.js'),
     operations: await load('notify-operations.js'),
     send: await load('notification-send.js'),
+    summary: await load('notification-summary.js'),
     store: await load('notification-store.js'),
     transport: await load('notification-transport.js'),
   }
@@ -43,7 +44,7 @@ after(async () => {
   await host?.close()
 })
 
-async function createRuntime(workspace) {
+async function createRuntime(workspace, options = {}) {
   const root = await mkdtemp(join(host.home, 'progress-notify-'))
   const file = join(root, 'notifications.json')
   const directory = modules.directory.createMemoryConversationDirectory([
@@ -66,6 +67,7 @@ async function createRuntime(workspace) {
     operations,
     transport,
     language: 'en',
+    ...(options.summary === undefined ? {} : { summary: options.summary }),
     warn: message => warnings.push(message),
   })
   return { root, file, directory, store, operations, transport, sender, warnings }
@@ -111,6 +113,50 @@ function needsHumanEvent(workspace, version) {
       file: `.scratch/${FEATURE}/issues/01-first.md`,
     }],
   }
+}
+
+function completedEvent(workspace, version) {
+  return {
+    kind: 'run.completed',
+    workspace,
+    feature: FEATURE,
+    stateVersion: version,
+    tickets: [{
+      id: '01-first',
+      title: 'First ticket',
+      execution: 'done',
+      file: `.scratch/${FEATURE}/issues/01-first.md`,
+    }],
+    review: { verdict: 'pass', cycle: 1 },
+  }
+}
+
+async function fakeGateway(calls) {
+  const { defineTool } = await import('@deepseek-ai/dsh-tools')
+  return host.ctx.tools.register(defineTool({
+    name: modules.transport.FEISHU_SEND_TOOL_NAME,
+    description: 'Fake Feishu gateway used by the progress-notify host test.',
+    parameters: {
+      chat: { type: 'string', required: true },
+      text: { type: 'string', required: true },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          chat: { type: 'string' },
+          messageId: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `sent to ${String(value.chat)}` }],
+    },
+    async execute(args) {
+      calls.push(args)
+      return { ok: true, chat: args.chat, messageId: 'om_fake_message' }
+    },
+  }))
 }
 
 test('the plugin provides one Host notification sender under superagentNotify', () => {
@@ -216,6 +262,69 @@ test('a fake feishu_send_to_chat delivers the rendered template once and dedupes
     const fourth = await runtime.sender.publish(needsHumanEvent(workspace, 'needs-human:01-first@blocked#4'))
     assert.deepEqual(fourth.results, [])
     assert.equal(calls.length, 2)
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a completed message splices one model sentence into the template and still sends', async () => {
+  const calls = []
+  const dispose = await fakeGateway(calls)
+  const sentence = '这批票都做完了，评审通过，可以切到下一批'
+  const requests = []
+  const summary = modules.summary.createNotificationSummaryGenerator({
+    runner: {
+      async run(request) {
+        requests.push(request)
+        return sentence
+      },
+    },
+    warn: message => host.ctx.logger.warn(message),
+  })
+  const { workspace } = await createFeatureWorkspace('summary-splice')
+  const runtime = await createRuntime(workspace, { summary })
+  try {
+    await subscribe(runtime, workspace)
+    const result = await runtime.sender.publish(completedEvent(workspace, 'completed:review-1'))
+    assert.equal(result.results[0].outcome, 'sent')
+    assert.equal(requests.length, 1, 'the cheap helper ran once')
+    assert.equal(calls.length, 1)
+    assert.ok(calls[0].text.includes(sentence), 'the delivered message carries the model sentence')
+    assert.ok(
+      calls[0].text.indexOf(sentence) < calls[0].text.indexOf('feature: demo'),
+      'the sentence precedes the template facts',
+    )
+    assert.match(calls[0].text, /all 1 tickets of this feature are done/u)
+    assert.match(calls[0].text, /overall review cycle 1 passed/u)
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('a failing summary degrades to the plain template and the message is still delivered', async () => {
+  const calls = []
+  const dispose = await fakeGateway(calls)
+  const summaryWarnings = []
+  const summary = modules.summary.createNotificationSummaryGenerator({
+    runner: {
+      async run() {
+        throw new Error('the cheap model is unavailable')
+      },
+    },
+    warn: message => summaryWarnings.push(message),
+  })
+  const { workspace } = await createFeatureWorkspace('summary-fallback')
+  const runtime = await createRuntime(workspace, { summary })
+  try {
+    await subscribe(runtime, workspace)
+    const event = completedEvent(workspace, 'completed:review-1')
+    const result = await runtime.sender.publish(event)
+    assert.equal(result.results[0].outcome, 'sent', 'a failed polish never suppresses the delivery')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'))
+    assert.ok(summaryWarnings.some(message => /cheap model is unavailable/u.test(message)))
   } finally {
     dispose()
     await rm(runtime.root, { recursive: true, force: true })

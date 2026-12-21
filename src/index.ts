@@ -55,6 +55,10 @@ import { registerNotifyTools } from './notification-tools.js'
 import { createToolNotifyTransport } from './notification-transport.js'
 import type { NotifyTransportMessage } from './notification-transport.js'
 import { createNotificationSender, NOTIFY_SENDER_SERVICE_NAME } from './notification-send.js'
+import {
+  createNotificationSummaryGenerator,
+  createSubagentNotificationSummaryRunner,
+} from './notification-summary.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -65,6 +69,7 @@ export * from './feature-state.js'
 export * from './feature-state-tools.js'
 export * from './notification-events.js'
 export * from './notification-send.js'
+export * from './notification-summary.js'
 export * from './notification-transport.js'
 
 /** Cordis plugin name. */
@@ -142,8 +147,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   // The progress-notify runtime: ticket 01's subscriptions and dedupe memory,
   // ticket 02's event sender and the Feishu gateway transport (implementation
-  // A). Coalescing (03), model summaries (04) and quiet hours (05) are not
-  // installed here; they publish through the sender provided below.
+  // A), and ticket 04's model-written sentence for the delivery-complete
+  // kinds. Coalescing (03) and quiet hours (05) are not installed here; they
+  // publish through the sender provided below.
   //
   // The conversation directory is the unbound default until a gateway binding
   // adapter exists, so `on` fails readably and every send reports that it
@@ -181,11 +187,34 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         : ctx.agents.get(SessionId(controllerSessionId))
     },
   })
+  // `run.completed` / `batch.advanced` may carry one sentence written by a
+  // cheap subagent. The helper is a read-only auxiliary child with an empty
+  // tool allowlist (no Feishu send tool, no `superagent_notify`), it only
+  // returns text, and every failure degrades to the plain template. It is
+  // parented to the feature's bound Domain Lead; with no live Domain Lead the
+  // template is sent instead of waking another Session.
+  const notificationSummary = createNotificationSummaryGenerator({
+    runner: createSubagentNotificationSummaryRunner({
+      subagents: ctx.subagents,
+      policies: requireTasksRegistration(shared).workerPolicies,
+      parent: async (facts) => {
+        const state = await shared.store.read()
+        const record = state.workspaces[facts.workspace]
+          ?? Object.values(state.workspaces).find(entry => entry.root === facts.workspace)
+        const sessionId = record?.planningSessionId
+        if (sessionId === undefined || sessionId === '') return undefined
+        return ctx.agents.get(SessionId(sessionId))
+      },
+      warn: (message, detail) => ctx.logger.warn(message, detail),
+    }),
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
   const notificationSender = createNotificationSender({
     store: notificationStore,
     operations: notificationOperations,
     transport: notificationTransport,
     language,
+    summary: notificationSummary,
     warn: (message, detail) => ctx.logger.warn(message, detail),
   })
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)

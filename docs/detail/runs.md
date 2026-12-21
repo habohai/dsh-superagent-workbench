@@ -56,6 +56,15 @@
 - **Host 接线**：`src/index.ts` 用同一个 `NotificationStore` 构造 `createNotifyOperations`、`createToolNotifyTransport`（`tools: ctx.tools`）与 `createNotificationSender`，并把 sender 以 `ctx.provide('superagentNotify', sender)` 暴露给后续 tickets；transport 的 Agent 解析走 `ConversationDirectory`（当前仍是「全部未绑定」的默认实现，解析不到时退回总控会话）。真实 Host 测试 `test/host/progress-notify.test.mjs` 注册一个假 `feishu_send_to_chat`，经真实 `ctx.tools.execute` 验证：有工具时消息按模板送达并记录版本、同版本第二次被抑制、退订后不再发送；没有工具时只记 warning、不写 `lastSent`、票文件逐字节不变。
 - **测试**：`test/notification-events.test.ts` 覆盖四类触发、验证失败阈值（1 次不发）、review 覆盖校验、批次归属、版本稳定 / 变化与全部噪声条目；`test/notification-send.test.ts` 覆盖 zh / en 模板、订阅去重、跨群 / 同群多话题、transport 各种失败与重试、`markSent` 失败、`ctx.tools` 缺失与假工具调用；真实 Host 用例见上。
 
+### 关键节点由模型写一句话（progress-notify/04）
+
+- **只润色两类「交付完成」**：`run.completed` 与 `batch.advanced` 的消息在模板事实之前多一句人话；`run.needs-human` / `run.failed` 是紧急消息，不等待模型，仍走纯模板（测试断言这两类完全不调用润色）。
+- **输入只有事实 JSON**：`src/notification-summary.ts` 的 `notificationSummaryFacts` 把事件收敛成 `{ event, feature, workspace, language, tickets: { total, done, blocked, needsDecision }, review?: { verdict, cycle }, batch?: { batchId }, elapsedMs? }`，`notificationSummaryPrompt` 再包上「只回一句、≤ 40 字、不寒暄 / 不承诺 / 不加 emoji、只用 `structured_output` 返回 `{ sentence }`」的指令。Helper 看不到票文件、Workspace 内容或任何工具说明；`elapsedMs` 只有在 Host 通过 `publish(event, { elapsedMs })` 给出时才出现。
+- **发送权始终在 Host**：`createNotificationSender` 只把 summarizer 当文本来源，去重、渲染、发送、`markSent` 全在 `notification-send.ts`；`renderNotification(event, language, sentence?)` 把「标题 / 一句话 / 模板事实」拼成一条消息，没有句子时输出与 02 完全一致的纯模板。`publish` 里一句话按事件记忆化：多群共享一次模型调用，且只有真正通过 `needsSend` 的目标才触发模型（重复版本不烧 token）。
+- **Helper 没有发送权与订阅写权**：生产实现 `createSubagentNotificationSummaryRunner` 用一个 `spawn` 子会话（`delivery: 'caller'`，结果只回 Host），并把它的 Session 注册为只读辅助子会话，工具白名单是**空数组**（`NOTIFICATION_SUMMARY_ALLOWED_TOOLS`）：`feishu_send_to_chat` 与 `superagent_notify` 都被 deny 遮住，且 subagent 来源本来就被插件工具 guard 拒绝；`NOTIFICATION_SUMMARY_FORBIDDEN_TOOLS` 镜像这两个真实工具名并有测试对齐。子会话挂在事件 Workspace 绑定的领域主责下；没有活的领域主责时直接退回模板，不唤醒别的会话。
+- **失败即降级**：`createNotificationSummaryGenerator` 默认 8s 超时（`NOTIFICATION_SUMMARY_TIMEOUT_MS`），用 `Promise.race` 兜住不响应取消的 helper 并在超时后 abort；报错、空串、超过 80 字（`NOTIFICATION_SUMMARY_MAX_CHARS`，按字符计）一律返回 `undefined`、记一条 warning，然后**照常发送纯模板**。四条测试分别覆盖超时 / 报错 / 空串 / 超长，断言 transport 收到的文本与 `renderNotification` 完全一致且结果为 `sent`。
+- **Host 接线与测试**：`src/index.ts` 构造 `createNotificationSummaryGenerator({ runner: createSubagentNotificationSummaryRunner(...) })` 并注入 sender；单测 `test/notification-summary.test.ts` 覆盖拼接顺序、只读能力断言、四种降级、紧急事件零调用、多群一次调用与重复版本零调用；真实 Host 用例见 `test/host/progress-notify.test.mjs`。
+
 ### 停止：柔和停与硬停
 
 - 人可随时停：`superagent_run` 的 action `stop`（参数 `mode: "soft" | "hard"`，省略即默认 `soft`），或面板中的停止区（柔和/硬两种模式显式可选，默认柔和）。面板命令 `superagent-run`（`{ action: "stop", mode?, feature? }`）与工具 action 调用同一个 `operations.stop`、同一套拥有者/祖先校验。同一 Workspace 有多个 feature 的 run 同时活跃时，stop 必须给出 `feature`；省略会以 `feature-required` 拒绝并列出活跃 feature（只停指定 feature，不影响其它 feature 的 run）。
