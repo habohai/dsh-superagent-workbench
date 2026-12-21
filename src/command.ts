@@ -27,7 +27,7 @@ import { readWorkspacePanelOverview } from './panel-overview.js'
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，或把一条可运行需求交给总控"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
 
 type WorkspaceAction =
   | 'list'
@@ -43,6 +43,7 @@ type WorkspaceAction =
   | 'need-you'
   | 'controller-session'
   | 'add-repositories'
+  | 'migrate'
   | 'remove-repository'
   | 'run-requirement'
   | 'archive-feature'
@@ -62,6 +63,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'need-you',
   'controller-session',
   'add-repositories',
+  'migrate',
   'remove-repository',
   'run-requirement',
   'archive-feature',
@@ -79,6 +81,8 @@ interface WorkspaceCommandRequest {
   requirementSource?: string
   /** Bulk rows for the add-repositories action. */
   repositories?: RepositoryAddRequest[]
+  /** New Workspace path for the read-only migrate preview (echoed only). */
+  target?: string
   repo?: string
   /** Requirement directory name for run-requirement. */
   feature?: string
@@ -147,7 +151,9 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     throw requestError('Workspace command input must be a JSON object.')
   }
   const record = parsed as Record<string, unknown>
-  const allowed = new Set(['action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'repo', 'feature'])
+  const allowed = new Set([
+    'action', 'path', 'title', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo', 'feature',
+  ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
   }
@@ -179,6 +185,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     }
   }
   const repositories = record.repositories === undefined ? undefined : parseRepositoryAddRows(record.repositories)
+  const target = record.target
+  if (target !== undefined && (typeof target !== 'string' || target.trim() === '' || target.length > 4096)) {
+    throw requestError('target must be a non-empty string of at most 4096 characters.')
+  }
   const repo = record.repo
   if (repo !== undefined && (typeof repo !== 'string' || repo.trim() === '' || repo.length > 200)) {
     throw requestError('repo must be a non-empty string of at most 200 characters.')
@@ -198,6 +208,13 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     if (repositories === undefined) throw requestError('repositories is required for add-repositories.')
     if (title !== undefined || takeover !== undefined || range !== undefined || requirementSource !== undefined) {
       throw requestError('add-repositories accepts only path and repositories.')
+    }
+  } else if (typedAction === 'migrate') {
+    if (path === undefined) {
+      throw requestError('path is required for migrate: it names the old Workbench directory to read.')
+    }
+    if (takeover !== undefined || range !== undefined || requirementSource !== undefined || repositories !== undefined) {
+      throw requestError('migrate accepts only path, target, and title.')
     }
   } else if (INIT_ACTIONS.has(typedAction)) {
     if (typedAction === 'init-select') {
@@ -228,8 +245,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     && typedAction !== 'unarchive-feature') {
     throw requestError(`feature is only supported for run-requirement, archive-feature or unarchive-feature, not ${typedAction}.`)
   }
-  if (title !== undefined && typedAction !== 'create' && typedAction !== 'import') {
-    throw requestError(`title is only supported for create or import, not ${typedAction}.`)
+  if (title !== undefined && typedAction !== 'create' && typedAction !== 'import' && typedAction !== 'migrate') {
+    throw requestError(`title is only supported for create, import or migrate, not ${typedAction}.`)
   }
   if (takeover !== undefined && typedAction !== 'enter') {
     throw requestError(`takeover is only supported for enter, not ${typedAction}.`)
@@ -243,6 +260,9 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (repositories !== undefined && typedAction !== 'add-repositories') {
     throw requestError(`repositories is only supported for add-repositories, not ${typedAction}.`)
   }
+  if (target !== undefined && typedAction !== 'migrate') {
+    throw requestError(`target is only supported for migrate, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
@@ -251,6 +271,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(range === undefined ? {} : { range }),
     ...(requirementSource === undefined ? {} : { requirementSource }),
     ...(repositories === undefined ? {} : { repositories }),
+    ...(target === undefined ? {} : { target }),
     ...(repo === undefined ? {} : { repo }),
     ...(feature === undefined ? {} : { feature }),
   }
@@ -338,6 +359,14 @@ async function executeRequest(
         repositories: request.repositories ?? [],
         signal,
       })
+    case 'migrate':
+      return await operations.migratePreview({
+        agent,
+        path: request.path ?? '',
+        ...(request.target === undefined ? {} : { target: request.target }),
+        ...(request.title === undefined ? {} : { title: request.title }),
+        signal,
+      })
     case 'remove-repository':
       return await repositoryRemovals.remove({ agent, repo: request.repo ?? '', signal })
     case 'run-requirement':
@@ -378,7 +407,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {
