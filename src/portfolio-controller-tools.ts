@@ -95,6 +95,43 @@ const PORTFOLIO_NEED_YOU_ROW_SCHEMA = {
   },
 } as const
 
+/**
+ * The one shared schedulability verdict a run row carries. Its `reason` and
+ * `nextStep` are open strings so a newer Host value never invalidates an older
+ * output schema; the panel and the controller render the same copy for it.
+ */
+const PORTFOLIO_SCHEDULABILITY_PROBLEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ticket: { type: 'string', required: true },
+    code: { type: 'string', required: true },
+    detail: { type: 'string' },
+  },
+} as const
+
+const PORTFOLIO_SCHEDULABILITY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    feature: { type: 'string', required: true },
+    schedulable: { type: 'boolean', required: true },
+    reason: { type: 'string', required: true },
+    nextStep: { type: 'string', required: true },
+    problems: { type: 'array', items: PORTFOLIO_SCHEDULABILITY_PROBLEM_SCHEMA },
+  },
+} as const
+
+const PORTFOLIO_AUTO_SCHEDULE_UNSCHEDULABLE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspace: { type: 'string', required: true },
+    feature: { type: 'string', required: true },
+    schedulability: PORTFOLIO_SCHEDULABILITY_SCHEMA,
+  },
+} as const
+
 const PORTFOLIO_RUN_ROW_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -110,6 +147,7 @@ const PORTFOLIO_RUN_ROW_SCHEMA = {
     review: { type: 'array', required: true, items: { type: 'string' } },
     unfinished: { type: 'array', required: true, items: { type: 'string' } },
     runTriggers: { type: 'array', items: { type: 'string' } },
+    schedulability: PORTFOLIO_SCHEDULABILITY_SCHEMA,
     planRequired: { type: 'array', required: true, items: { type: 'string' } },
     message: { type: 'string', required: true },
   },
@@ -259,6 +297,7 @@ const PORTFOLIO_AUTO_SCHEDULE_STATE_SCHEMA = {
     lastWokenAt: { type: 'string' },
     nextRetryAt: { type: 'string' },
     candidates: { type: 'array', required: true, items: PORTFOLIO_AUTO_SCHEDULE_CANDIDATE_SCHEMA },
+    unschedulable: { type: 'array', items: PORTFOLIO_AUTO_SCHEDULE_UNSCHEDULABLE_SCHEMA },
     message: { type: 'string', required: true },
   },
 } as const

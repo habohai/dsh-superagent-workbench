@@ -76,6 +76,33 @@ const RUN_TASK_RESULT_SCHEMA = {
   },
 } as const
 
+/**
+ * The one shared schedulability verdict the run status returns. `reason` and
+ * `nextStep` stay open strings; the controller message and the panel render
+ * the same copy for them.
+ */
+const RUN_SCHEDULABILITY_PROBLEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ticket: { type: 'string', required: true },
+    code: { type: 'string', required: true },
+    detail: { type: 'string' },
+  },
+} as const
+
+const RUN_SCHEDULABILITY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    feature: { type: 'string', required: true },
+    schedulable: { type: 'boolean', required: true },
+    reason: { type: 'string', required: true },
+    nextStep: { type: 'string', required: true },
+    problems: { type: 'array', items: RUN_SCHEDULABILITY_PROBLEM_SCHEMA },
+  },
+} as const
+
 const RUN_TASK_SUMMARY_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -142,6 +169,7 @@ const RUN_RESULT_SCHEMA = {
     review: { type: 'array', items: { type: 'string' } },
     unfinished: { type: 'array', items: { type: 'string' } },
     runTriggers: { type: 'array', items: { type: 'string' } },
+    schedulability: RUN_SCHEDULABILITY_SCHEMA,
   },
 } as const
 
@@ -326,6 +354,7 @@ export function registerWorkspaceRunTools(ctx: Context, operations: WorkspaceRun
           review: result.review,
           unfinished: result.unfinished,
           runTriggers: result.runTriggers,
+          schedulability: result.schedulability,
         }
       }
       if (args.action === 'issue') {

@@ -8,6 +8,7 @@
  * Host's read-only HTTP route and fall back to that same command.
  */
 
+import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
@@ -100,6 +101,12 @@ export interface PortfolioAuthorityFeatureOption {
   counts: FeatureStateCounts
   /** Readable reason when the projection could not be computed. */
   degraded?: string
+  /**
+   * The one shared schedulability verdict of this feature. Absent only for a
+   * degraded projection and for an older Host response; the panel then shows
+   * the state badges alone and never guesses a reason.
+   */
+  schedulability?: FeatureSchedulability
 }
 
 /**
@@ -122,6 +129,8 @@ export interface PortfolioAuthorityArchivedFeature {
   counts: FeatureStateCounts
   /** Readable reason when the projection could not be computed. */
   degraded?: string
+  /** The one shared schedulability verdict, when the projection computed one. */
+  schedulability?: FeatureSchedulability
 }
 
 /** One Workspace and its known feature directories. */

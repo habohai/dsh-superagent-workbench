@@ -576,7 +576,8 @@ test('a needs-decision-only feature is refused as having no ready Task until the
     workspace,
     'demo',
     '01-needs-answer.md',
-    '# 01: Needs a human answer\n\n**What to build:** Finish the widget.\n\n**Blocked by:** None\n\n'
+    '# 01: Needs a human answer\n\n**What to build:** Finish the widget.\n\n**Docs domain:** tasks\n\n'
+      + '**Blocked by:** None\n\n'
       + '**Status:** ready-for-agent\n\n**Execution:** needs-decision\n**Worker:** none\n'
       + '**Reports:** 1:needs-decision\n\n## Executions\n\n'
       + '<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
@@ -590,7 +591,10 @@ test('a needs-decision-only feature is refused as having no ready Task until the
     items: [{ workspace, feature: 'demo' }],
   })
   assert.equal(refused.isError, true)
-  assert.match(refused.text, /has no ready Task to schedule/)
+  // The refusal names the one shared reason and the next step, not a bare
+  // "no ready Task".
+  assert.match(refused.text, /no ticket can start now/)
+  assert.match(refused.text, /finalise a draft|advance/)
 
   // The Workspace Domain Lead records the human answer and reopens the Task.
   const answered = await callTool(ctx, workspaceMain, TASK_TOOL, {

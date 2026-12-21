@@ -35,6 +35,7 @@ import { registerTasks } from './register/tasks.js'
 import { registerRuns } from './register/runs.js'
 import { registerPortfolio } from './register/portfolio.js'
 import { createPortfolioAutoScheduler } from './portfolio-auto-schedule.js'
+import { hostLanguage } from './host-language.js'
 import {
   orchestratorScopes,
   refreshOrchestratorScopesFromGrants,
@@ -204,6 +205,8 @@ function startPortfolioAutoScheduler(ctx: Context, shared: RegisterShared): void
       const snapshot = await shared.runActivity.snapshot(workspaceRoot, feature)
       return snapshot?.valid === true
     },
+    // The readable unschedulable lines use the same zh/en copy as the panel.
+    language: hostLanguage(ctx),
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
       prompt: (request, signal) => ctx.sessionController.prompt(request, signal),

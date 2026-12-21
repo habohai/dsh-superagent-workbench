@@ -176,7 +176,7 @@ test('a selected scope only scans its pairs and names ready features with no act
   ])
   const reasons = new Map(scan.skipped.map(row => [`${row.workspace}|${row.feature}`, row.reason]))
   assert.equal(reasons.get(`${inside}|no-spec`), 'spec-missing')
-  assert.equal(reasons.get(`${inside}|not-ready`), 'no-ready-task')
+  assert.equal(reasons.get(`${inside}|not-ready`), 'no-tickets', 'a spec with no ticket files is missing tickets')
   assert.equal(reasons.get(`${inside}|missing`), 'spec-missing')
   assert.equal(reasons.get(`${join(outside, 'unknown')}|gamma`), 'workspace-not-found')
   assert.equal(
@@ -799,7 +799,8 @@ test('a draft ticket makes a feature ready only after set_execution pending', as
   await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo\n', 'utf8')
   await writeFile(
     join(issues, '01-draft.md'),
-    '# 01: Draft task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+    '# 01: Draft task\n\n**What to build:** Build it.\n\n**Docs domain:** tasks\n\n'
+      + '**Blocked by:** None\n\n**Status:** ready-for-agent\n',
     'utf8',
   )
   const ctx = { logger: { warn() {} } } as unknown as Context
@@ -951,7 +952,7 @@ test('a conflict-blocked feature needs no run until requeue_integration moves it
   // block.
   await writeFile(
     join(conflictDir, '01-conflict.md'),
-    '# 01: Conflict task\n\n**What to build:** Build it.\n\n**Blocked by:** None\n\n'
+    '# 01: Conflict task\n\n**What to build:** Build it.\n\n**Docs domain:** tasks\n\n**Blocked by:** None\n\n'
       + '**Status:** ready-for-agent\n\n**Execution:** blocked\n**Worker:** none\n**Reports:** 1:done; 2:blocked\n\n'
       + '## Executions\n\n<!-- Execution reports append below this line. -->\n\n### Execution 1\n\n'
       + '- **Status:** done\n- **Worker:** worker-1\n- **Summary:** Built it.\n'
@@ -1126,5 +1127,296 @@ test('the auto-schedule scan skips archived features in both all and selected sc
   assert.deepEqual(selected.candidates.map(candidate => candidate.feature), ['beta'])
   assert.deepEqual(selected.skipped.filter(skip => skip.reason === 'archived'), [
     { workspace: root, feature: 'alpha', reason: 'archived' },
+  ])
+})
+
+/**
+ * The workspace-bound Task operations used by the schedulability tests: the
+ * real ticket parser reads the real `.scratch/` files, so the verdict is
+ * computed from the same inputs the controller uses.
+ */
+function realTasks(root: string) {
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  return createTaskOperations(ctx, workspace)
+}
+
+function ticket(options: {
+  number: string
+  title: string
+  docsDomain?: string
+  execution?: string
+}): string {
+  return [
+    `# ${options.number}: ${options.title}`,
+    '',
+    `**What to build:** Build ${options.title}.`,
+    '',
+    ...(options.docsDomain === undefined ? [] : [`**Docs domain:** ${options.docsDomain}`, '']),
+    '**Blocked by:** None (can start immediately)',
+    '',
+    '**Status:** ready-for-agent',
+    '',
+    ...(options.execution === undefined ? [] : [`**Execution:** ${options.execution}`, '']),
+  ].join('\n')
+}
+
+test('a migrated feature with tickets but no spec.md is reported as missing its spec, not silently skipped', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-migrated-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  for (const number of ['01', '02', '03', '04']) {
+    await writeFile(
+      join(issues, `${number}-task.md`),
+      ticket({ number, title: `Migrated task ${number}`, execution: 'pending' }),
+      'utf8',
+    )
+  }
+  const deps: PortfolioAutoSchedulerDeps = {
+    ...schedulerDeps({
+      authority: authority({ kind: 'all' }),
+      candidates: [
+        { workspace: root, feature: 'demo', ready: ['demo/01', 'demo/02', 'demo/03', 'demo/04'] },
+      ],
+    }),
+    workspace: { list: async () => workspaceList([root]) },
+    hasSpec: async () => false,
+  }
+
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: deps.workspace,
+    tasks: deps.tasks,
+    runs: deps.runs,
+    grants: deps.grants,
+    hasSpec: async () => false,
+  })
+  assert.deepEqual(scan.candidates, [], 'four pending tickets are not enough without a spec')
+  assert.equal(scan.skipped[0]?.reason, 'spec-missing')
+  assert.match(scan.skipped[0]?.detail ?? '', /demo.*no spec\.md.*\/workspace-to-spec/u)
+  assert.deepEqual(scan.unschedulable, [{
+    workspace: root,
+    feature: 'demo',
+    schedulability: {
+      feature: 'demo',
+      schedulable: false,
+      reason: 'spec-missing',
+      nextStep: 'write-spec',
+    },
+  }])
+  assert.match(scan.message, /Not schedulable/u)
+  assert.match(scan.message, /spec\.md/u)
+  assert.match(scan.message, /\/workspace-to-spec/u)
+
+  // The scheduler's readable state carries the same verdict instead of the
+  // old silent "No feature ... needs a run right now".
+  const warnings: unknown[] = []
+  deps.runtime.warn = (...args) => { warnings.push(args) }
+  let clock = NOW
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
+  const first = await scheduler.tick()
+  assert.equal(first.status, 'no-candidates')
+  assert.match(first.message, /Not schedulable/u)
+  assert.match(first.message, /\/workspace-to-spec/u)
+  assert.deepEqual(first.unschedulable.map(row => row.schedulability.reason), ['spec-missing'])
+  assert.deepEqual(scheduler.snapshot()?.unschedulable.map(row => row.feature), ['demo'])
+  assert.equal(warnings.length, 1, 'the unschedulable feature is logged once')
+  clock += 1000
+  await scheduler.tick()
+  assert.equal(warnings.length, 1, 'the same unschedulable set is not re-logged every tick')
+  scheduler.stop()
+})
+
+test('an empty Workspace says the missing piece is the spec, not the tickets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-empty-workspace-'))
+  await mkdir(join(root, '.scratch'), { recursive: true })
+  const authorityRecord = authority({ kind: 'all' })
+  const deps: PortfolioAutoSchedulerDeps = {
+    controller: {
+      read: async () => ({
+        version: 1,
+        controller: {
+          sessionId: 'portfolio-controller',
+          name: 'portfolio-controller',
+          createdAt: new Date(NOW).toISOString(),
+          updatedAt: new Date(NOW).toISOString(),
+        },
+      }),
+    },
+    authorities: { read: async () => ({ version: 1, authority: authorityRecord }) },
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({}) },
+    runs: runStore(),
+    grants: grantStore(),
+    runtime: {
+      agent: () => undefined,
+      prompt: async () => {
+        throw new Error('an empty Workspace must never be woken for a run')
+      },
+      warn: () => {},
+    },
+  }
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authorityRecord,
+    agent: AGENT,
+    workspace: deps.workspace,
+    tasks: deps.tasks,
+    runs: deps.runs,
+    grants: deps.grants,
+  })
+  assert.deepEqual(scan.candidates, [])
+  assert.deepEqual(scan.unschedulable.map(row => [row.workspace, row.feature, row.schedulability.reason]), [
+    [root, '*', 'spec-missing'],
+  ])
+  assert.match(scan.message, /no feature\/spec under \.scratch\//u)
+  assert.match(scan.message, /missing piece is the spec, not the tickets/u)
+  assert.match(scan.message, /\/workspace-to-spec/u)
+
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => NOW })
+  const tick = await scheduler.tick()
+  assert.equal(tick.status, 'no-candidates')
+  assert.match(tick.message, /missing piece is the spec, not the tickets/u)
+  assert.deepEqual(tick.unschedulable.map(row => row.feature), ['*'])
+  scheduler.stop()
+})
+
+test('non-compliant tickets are reported by field, not merged into "no ready task"', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-non-compliant-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  // An illegal Execution value and no Docs domain line: two named defects.
+  await writeFile(
+    join(issues, '01-broken.md'),
+    ticket({ number: '01', title: 'Broken task', execution: 'started' }),
+    'utf8',
+  )
+  const tasks = realTasks(root)
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [])
+  assert.equal(scan.skipped[0]?.reason, 'tickets-non-compliant')
+  const verdict = scan.unschedulable[0]?.schedulability
+  assert.equal(verdict?.reason, 'tickets-non-compliant')
+  assert.equal(verdict?.nextStep, 'fix-tickets')
+  assert.deepEqual(verdict?.problems, [
+    { ticket: 'demo/01', code: 'invalid-execution' },
+    { ticket: 'demo/01', code: 'missing-docs-domain' },
+  ])
+  assert.match(scan.message, /Docs domain/u)
+  assert.match(scan.message, /Execution/u)
+})
+
+test('a spec with no ticket files is reported as missing tickets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-no-tickets-'))
+  await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.equal(scan.skipped[0]?.reason, 'no-tickets')
+  assert.equal(scan.unschedulable[0]?.schedulability.reason, 'no-tickets')
+  assert.match(scan.message, /no tickets/u)
+  assert.match(scan.message, /\/workspace-to-tickets/u)
+})
+
+test('a spec-only feature without an issues directory is listed and reported as missing tickets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-spec-only-'))
+  await mkdir(join(root, '.scratch', 'spec-only'), { recursive: true })
+  await writeFile(join(root, '.scratch', 'spec-only', 'spec.md'), '# spec-only spec\n', 'utf8')
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [])
+  assert.equal(scan.skipped[0]?.reason, 'no-tickets')
+  assert.equal(scan.unschedulable[0]?.schedulability.reason, 'no-tickets')
+  assert.match(scan.message, /\/workspace-to-tickets/u)
+})
+
+test('a compliant pending ticket keeps scheduling unchanged and its Docs domain is not a gate', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-compliant-'))
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  await writeFile(
+    join(issues, '01-ready.md'),
+    ticket({ number: '01', title: 'Ready task', docsDomain: 'tasks', execution: 'pending' }),
+    'utf8',
+  )
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(scan.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/01'] },
+  ], 'a spec plus one ready compliant ticket is still exactly what admission requires')
+  assert.deepEqual(scan.unschedulable, [])
+})
+
+test('the wake message names the unschedulable features without making them candidates', () => {
+  const record = authority({
+    kind: 'selected',
+    items: [{ workspace: '/ws/one', feature: 'alpha' }],
+  })
+  const text = buildPortfolioAutoSchedulePrompt({
+    authority: record,
+    candidates: [{ workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] }],
+    unschedulable: [{
+      workspace: '/ws/one',
+      feature: 'demo',
+      schedulability: {
+        feature: 'demo',
+        schedulable: false,
+        reason: 'spec-missing',
+        nextStep: 'write-spec',
+      },
+    }],
+    language: 'zh',
+  })
+  assert.match(text, /cannot start a run right now/u)
+  assert.match(text, /demo/u)
+  assert.match(text, /workspace-to-spec/u)
+  assert.doesNotMatch(
+    text,
+    /- \/ws\/one demo \(/u,
+    'the candidate block names ready pairs only; the unschedulable pair appears in its own block',
+  )
+  const line = text.split('\n').find(row => row.startsWith(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX))
+  assert.deepEqual(JSON.parse(line!.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
+    { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ])
 })

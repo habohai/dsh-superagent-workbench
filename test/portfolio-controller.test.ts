@@ -23,6 +23,7 @@ import {
   syncPortfolioControllerDshWorkspace,
 } from '../src/portfolio-controller.js'
 import { resolvePlanEntries } from '../src/workspace-run/plan.js'
+import { renderSchedulabilityLine } from '../src/feature-schedulability.js'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceRunTaskPlan } from '../src/workspace-run/contracts.js'
 
@@ -447,6 +448,72 @@ test('dispatch_options skips archived features and cannot resolve their short id
       true,
       'the unresolved archived short id is reported, never resolved to a dispatchable option',
     )
+  } finally {
+    portfolioControllerScopes.set(previousController)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('controller status names the one schedulability reason with the shared panel copy', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'portfolio-controller-status-schedulability-'))
+  const previousController = portfolioControllerScopes.sessionId()
+  try {
+    // A migrated feature: four pending tickets, no spec.md.
+    await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
+    const controller = { id: 'status-schedulability-controller' } as unknown as Agent
+    portfolioControllerScopes.set(String(controller.id))
+    const verdict = {
+      feature: 'demo',
+      schedulable: false as const,
+      reason: 'spec-missing' as const,
+      nextStep: 'write-spec' as const,
+    }
+    const operations = createPortfolioControllerOperations({} as Context, {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root: await realpath(root),
+              title: 'Status Fixture',
+              initEligible: false,
+              origin: 'imported',
+              registered: true,
+            }],
+          }
+        },
+      } as never,
+      tasks: {
+        async readiness() {
+          return { workspace: root, feature: 'demo', tasks: [], ready: [], ineligible: [] }
+        },
+      } as never,
+      runs: {
+        async status(input: { workspace: string; feature: string }) {
+          return {
+            workspace: input.workspace,
+            feature: input.feature,
+            taskSummaries: [],
+            ready: [],
+            running: [],
+            review: [],
+            unfinished: [],
+            runTriggers: [],
+            schedulability: verdict,
+            message: `Feature ${input.feature}: 0 ready.`,
+          }
+        },
+      } as never,
+    })
+
+    const status = await operations.status({ agent: controller })
+    assert.equal(status.runs.length, 1)
+    assert.deepEqual(status.runs[0]?.schedulability, verdict)
+    // The controller message repeats the exact sentence the panel renders.
+    assert.ok(
+      status.message.includes(renderSchedulabilityLine(verdict, 'en')),
+      `the status message names the reason with the shared copy: ${status.message}`,
+    )
+    assert.match(status.message, /workspace-to-spec/u)
   } finally {
     portfolioControllerScopes.set(previousController)
     await rm(root, { recursive: true, force: true })

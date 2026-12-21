@@ -320,6 +320,16 @@ test('the option query lists known feature directories and ignores hidden or non
   })
 })
 
+/**
+ * The projection fields without the schedulability verdict. The verdict is
+ * asserted separately so these tests keep their focus on stage / flags /
+ * counts while still proving the shared verdict rides along.
+ */
+function withoutSchedulability<T extends { schedulability?: unknown }>(state: T): Omit<T, 'schedulability'> {
+  const { schedulability: _verdict, ...rest } = state
+  return rest
+}
+
 function optionTask(
   feature: string,
   number: string,
@@ -331,6 +341,7 @@ function optionTask(
     number,
     title: `Task ${number}`,
     file: `.scratch/${feature}/issues/${number}-task.md`,
+    docsDomain: ['tasks'],
     execution: 'pending',
     worker: 'none',
     reportsSummary: 'none',
@@ -444,7 +455,7 @@ test('option feature projections carry stage, flags and counts from feature-stat
       const options = await operations.options({ agent: AGENT })
       const option = options.workspaces[0]
       assert.deepEqual(option?.features, ['blocked-feature', 'done-feature', 'mixed-feature'])
-      assert.deepEqual(option?.featureStates, [
+      assert.deepEqual(option?.featureStates.map(withoutSchedulability), [
         {
           name: 'blocked-feature',
           hasSpec: true,
@@ -467,6 +478,11 @@ test('option feature projections carry stage, flags and counts from feature-stat
           counts: { total: 2, done: 0, blocked: 1, ready: 1 },
         },
       ])
+      // The same projection also carries the shared schedulability verdict.
+      assert.deepEqual(
+        option?.featureStates.map(state => state.schedulability?.reason),
+        ['no-ready-ticket', 'no-ready-ticket', 'runnable'],
+      )
       assert.equal(
         option?.featureStates.some(candidate => candidate.degraded !== undefined),
         false,
@@ -517,13 +533,14 @@ test('option counts use the ticket total and the done / blocked / ready predicat
       const option = options.workspaces[0]
       assert.equal(option?.featureStates?.length, option?.features.length)
       assert.equal(option?.featureStates?.[0]?.name, option?.features[0])
-      assert.deepEqual(option?.featureStates, [{
+      assert.deepEqual(option?.featureStates.map(withoutSchedulability), [{
         name: 'counts-feature',
         hasSpec: true,
         stage: 'ready',
         flags: ['blocked', 'awaiting-human'],
         counts: { total: 4, done: 1, blocked: 1, ready: 2 },
       }])
+      assert.equal(option?.featureStates[0]?.schedulability?.reason, 'runnable')
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -605,7 +622,7 @@ test('options projects a non-bound Workspace through the read-only cross-Workspa
       assert.ok(other, 'the non-bound Workspace is listed')
 
       // The bound Workspace keeps the projection the bound path returned before.
-      assert.deepEqual(bound.featureStates, [
+      assert.deepEqual(bound.featureStates.map(withoutSchedulability), [
         {
           name: 'bound-feature',
           hasSpec: true,
@@ -624,7 +641,7 @@ test('options projects a non-bound Workspace through the read-only cross-Workspa
 
       // The non-bound Workspace gets the real projection, not a misleading
       // empty with a swallowed `not-main-session` reason.
-      assert.deepEqual(other.featureStates, [
+      assert.deepEqual(other.featureStates.map(withoutSchedulability), [
         {
           name: 'bound-feature',
           hasSpec: true,
@@ -644,6 +661,11 @@ test('options projects a non-bound Workspace through the read-only cross-Workspa
         other.featureStates.some(feature => feature.degraded !== undefined),
         false,
         'a computed cross-Workspace projection carries no degradation reason',
+      )
+      // A ready ticket is schedulable; an empty / blocked one names its reason.
+      assert.deepEqual(
+        [...bound.featureStates, ...other.featureStates].map(state => state.schedulability?.reason),
+        ['runnable', 'no-tickets', 'no-tickets', 'no-ready-ticket'],
       )
       // Every feature of both Workspaces went through the read-only explicit
       // projection path, never through a bound `list` that would refuse it.
@@ -699,13 +721,22 @@ test('one unreadable feature degrades to empty without failing the whole options
       assert.deepEqual(option?.featureStates[0]?.flags, [])
       assert.deepEqual(option?.featureStates[0]?.counts, { total: 0, done: 0, blocked: 0, ready: 0 })
       assert.match(option?.featureStates[0]?.degraded ?? '', /could not be computed.*EACCES/u)
-      assert.deepEqual(option?.featureStates[1], {
-        name: 'healthy-feature',
-        hasSpec: true,
-        stage: 'ready',
-        flags: [],
-        counts: { total: 1, done: 0, blocked: 0, ready: 1 },
-      })
+      assert.deepEqual(
+        option?.featureStates[1] === undefined ? undefined : withoutSchedulability(option.featureStates[1]),
+        {
+          name: 'healthy-feature',
+          hasSpec: true,
+          stage: 'ready',
+          flags: [],
+          counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+        },
+      )
+      assert.equal(option?.featureStates[1]?.schedulability?.reason, 'runnable')
+      assert.equal(
+        option?.featureStates[0]?.schedulability,
+        undefined,
+        'a degraded projection never guesses a verdict',
+      )
     } finally {
       await rm(root, { recursive: true, force: true })
     }

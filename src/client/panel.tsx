@@ -53,6 +53,11 @@ import { fallbackTranslator } from './messages.js'
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import {
+  FEATURE_SCHEDULABILITY_NEXT_STEPS,
+  FEATURE_SCHEDULABILITY_REASONS,
+} from '../feature-schedulability.js'
+import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -660,6 +665,131 @@ function RoleViewSection({
         <span style={{ color: labelSecondary }}>{t('panel.roleView.ticketStatus')}</span>
         {': '}
         <span style={featureStateBadge}>{ticket.execution}</span>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * The Host's schedulability verdict, when the response carries a well-formed
+ * one. An older Host (or a degraded projection) omits it; the panel then shows
+ * the state badges alone instead of inventing a reason.
+ * @param state - one feature-state projection.
+ * @returns the verdict, or undefined when it is absent or malformed.
+ */
+function schedulabilityVerdictOf(
+  state: { schedulability?: FeatureSchedulability },
+): FeatureSchedulability | undefined {
+  const verdict = state.schedulability
+  if (verdict === undefined) return undefined
+  if (!(FEATURE_SCHEDULABILITY_REASONS as readonly string[]).includes(verdict.reason)) return undefined
+  if (!(FEATURE_SCHEDULABILITY_NEXT_STEPS as readonly string[]).includes(verdict.nextStep)) return undefined
+  return verdict
+}
+
+/**
+ * Render the one schedulability verdict per feature, straight from the Host's
+ * projection: the same check and the same copy the Portfolio Controller
+ * prints. This is what keeps a migrated / spec-less feature from turning into
+ * a silent "nothing to run": the reason and the next step are always shown.
+ * @param props - the Workspace options the role may read and the translator.
+ * @returns the section, or null while the role-scoped read is still loading.
+ */
+function SchedulabilitySection({ workspaces, loaded, t }: {
+  workspaces: readonly PortfolioAuthorityWorkspaceOption[]
+  loaded: boolean
+  t: Translator
+}): ReactNode {
+  if (!loaded) return null
+  const projected = workspaces.filter(workspace => workspace.featureStates !== undefined)
+  if (projected.length === 0) return null
+  return (
+    <section
+      data-schedulability
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('schedulability.title')}</div>
+      <div style={{ color: labelSecondary, fontSize: 12, marginBottom: 6 }}>{t('schedulability.hint')}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {projected.map((workspace) => {
+          const states = workspace.featureStates ?? []
+          const withSpec = states.filter(state => state.hasSpec).length
+          const rows = states
+            .map(state => ({ feature: state.name, verdict: schedulabilityVerdictOf(state) }))
+            .filter(row => row.verdict !== undefined)
+          return (
+            <div key={workspace.root} data-schedulability-workspace={workspace.root}>
+              <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
+                {workspace.title} · {workspace.root}
+              </div>
+              {states.length === 0
+                ? (
+                  <div
+                    data-schedulability-workspace-empty
+                    style={{ fontSize: 12, color: labelSecondary, marginTop: 2, overflowWrap: 'anywhere' }}
+                  >
+                    {t('schedulability.workspace.empty')}
+                  </div>
+                )
+                : withSpec === 0
+                  ? (
+                    <div
+                      data-schedulability-workspace-no-spec
+                      style={{ fontSize: 12, color: labelSecondary, marginTop: 2, overflowWrap: 'anywhere' }}
+                    >
+                      {t('schedulability.workspace.noSpec', { count: states.length })}
+                    </div>
+                  )
+                  : null}
+              {rows.length === 0
+                ? null
+                : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                    {rows.map(({ feature, verdict }) => (
+                      <div
+                        key={feature}
+                        data-schedulability-row={feature}
+                        data-schedulability-reason={verdict!.reason}
+                        style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                      >
+                        <span style={{ fontWeight: 500 }}>{feature}</span>
+                        {' '}
+                        <span
+                          data-schedulability-verdict={verdict!.schedulable ? 'schedulable' : 'unschedulable'}
+                          style={featureStateBadge}
+                        >
+                          {t(verdict!.schedulable ? 'schedulability.schedulable' : 'schedulability.notSchedulable')}
+                        </span>
+                        {' '}
+                        <span data-schedulability-reason-label style={{ color: labelSecondary }}>
+                          {verdict!.reason === 'runnable'
+                            ? t('schedulability.reason.runnable')
+                            : t(`schedulability.reason.${verdict!.reason}`)}
+                        </span>
+                        <div data-schedulability-next-step style={{ color: labelSecondary }}>
+                          {t(`schedulability.next.${verdict!.nextStep}`)}
+                        </div>
+                        {verdict!.problems === undefined || verdict!.problems.length === 0
+                          ? null
+                          : (
+                            <div data-schedulability-problems style={{ color: labelSecondary }}>
+                              {t('schedulability.problems', {
+                                problems: verdict!.problems.map(problem => (
+                                  t(`schedulability.problem.${problem.code}`, {
+                                    ticket: problem.ticket,
+                                    detail: problem.detail ?? '',
+                                  })
+                                )).join(' '),
+                              })}
+                            </div>
+                          )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+            </div>
+          )
+        })}
       </div>
     </section>
   )
@@ -2930,6 +3060,18 @@ export function WorkspacePanel({
               : null}
           </section>
         )}
+
+      {activeRole === 'controller' || activeRole === 'domain-lead'
+        ? (
+          <SchedulabilitySection
+            workspaces={activeRole === 'controller'
+              ? authorityOptions
+              : requirementOption === undefined ? [] : [requirementOption]}
+            loaded={authorityLoaded}
+            t={t}
+          />
+        )
+        : null}
 
       <div style={{ fontSize: 12, color: labelSecondary, marginBottom: 6 }}>
         {loaded ? t('workspace.count', { count: visibleWorkspaces.length }) : t('workspace.loading')}
