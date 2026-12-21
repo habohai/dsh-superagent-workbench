@@ -2,7 +2,7 @@
 
 [English](runs.en.md) | 中文
 
-返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「`/workspace-dispatch` 入口与 run 编排、柔和停与硬停、编排者会话与 run grant、恢复、整体 review 与收尾」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
+返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「`/workspace-dispatch` 入口与 run 编排、柔和停与硬停、编排者会话与 run grant、恢复、整体 review 与收尾、通知订阅与去重（数据层）」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
 ### `/workspace-dispatch` 与 run 编排
 
@@ -33,6 +33,14 @@
 - **新鲜度与版本**：事件只把该 Workspace 标记为待办，事件里的旧状态不会被读回（`task` / `feature` / `execution` / `requestId` 都不参与生成消息）；消息里的每个状态值都在生成消息的同一轮 flush 里从投影（`needYou()` 与修复请求台账）实时读取。因此「事件触发 → 状态变化 → 消息投递」带的是**变化后**的值，投递前已结算的请求不会出现在 open 清单里。`version` 恰好是这份条目快照的确定性 SHA-256 内容指纹（`planningWakeupStateVersion`，与条目顺序无关；任一 `execution` / `waitsFor` / `status` / `risk` 变化都会得到不同版本），`capturedAt` 是读取这些值的 ISO 时间。收到消息的一方重新读取当前 `need_you` 清单与 open 修复请求，用同一函数即可重算版本：版本相同说明该快照仍是最新，不同则说明消息已过时。清单未变时版本不变、也不会重复投递，所以再次触发同一条唤醒保持幂等。
 - **启动兜底**：`ctx.effect` 在插件启动时做一次全量盘点：重建每 Workspace 的进程内快照，并把停机期间错过、当前仍非空的清单补发一次；之后完全事件驱动，不增加周期扫描 tick。进程内快照不落盘，所以重启后的首次盘点把每个非空清单当作可能漏发处理（幂等的信息汇总，重复一次无害）；空清单仍然保持静默。
 - **边界与测试**：扫描经 `withPlanningWakeupScanBinding` 走 `TaskOperations.needYou`，该绑定只接受 wake-up 自己的内部 scan Agent，并复核 Workspace 记录的 `planningSessionId`，因此领域主责冷启动的 Workspace 也能盘点而普通调用者的绑定不被放宽。`src/planning-wakeup.ts` 是唯一实现；单测 `test/planning-wakeup.test.ts` 覆盖三个事件源、去抖合并、空清单、忙时 queue 与清单去重，并覆盖新鲜度契约（「事件触发 → 状态变化 → 消息投递」带变化后的值，且版本可从当前清单重算；同一清单的重复投递保持幂等）。真实 Host 契约测试 `test/host/planning-wakeup.test.mjs` 覆盖「票转 blocked → 领域主责恰好收到一条含该票的消息」、去抖窗口内状态再次变化后的唤醒（带变化后的 `needs-decision` 值与相符的 version 状态行），以及回到同一清单不会再次投递同一条唤醒。
+
+### 通知订阅与去重（progress-notify/01）
+
+- **只做数据层，默认关**：`src/notification-store.ts` 把「谁能收到、发过什么」落盘，`src/notify-operations.ts` 负责订阅策略；事件检测、渲染、合并窗口、令牌桶和勿扰时段是 tickets 02–05，本层不检测事件、不发消息、也不渲染文案。没有任何订阅记录时 `needsSend(...)` 为 false，且只读状态、不写 `lastSent`，因此不产生任何发送副作用。
+- **状态文件**：`$DSH_HOME/data/dsh-superagent-workbench/notifications.json` 写四个段：`subscriptions`（`chatId` / `threadId?` / `workspace` / `feature` / `by` / `at`）、`lastSent`（去重键 → 状态版本）、`bucket`（令牌桶，ticket 04 使用）、`pending`（合并 / 勿扰缓冲，tickets 03/05 使用；本票只持久化空结构）。写入沿用插件既有约定：`NotificationStore.run` 串行读改写 + 临时文件 rename；连续两次写入与并发写入都不丢记录（`test/notification-store.test.ts` 覆盖）。文件损坏时给可读错误而不是静默重置，避免把去重记忆清空后重发。
+- **`superagent_notify` 的 `on` / `off` / `status`**：`superagent_notify` 先经 `requireBoundMain` 取当前会话绑定的 Workspace。`on` 需要 `feature` 与显式 `by: "human"`，Host 观察到的来源是 subagent 会话（或 `by` 不是 human）时以 `notify-non-human-source` 拒绝并给出可读原因——agent 不能自己订阅；feature 必须真实存在于 `.scratch/`；当前会话未绑定群/话题、指定群未绑定到当前会话、或一个会话绑定了多个群而未指定 `chatId` 时报可读错误。`off` 关掉该 feature 的订阅（给出 `chatId` / `threadId` 时只关一个群/话题），`status` 只读返回订阅列表与每个事件最近记录的状态版本，并说明无订阅时通知保持默认关闭。工具输出与拒绝原因都按 Host 语言（zh / en）本地化。
+- **`ConversationDirectory` 接缝**：订阅只存抽象的 `{ chatId, threadId }`；解析「这个会话能发到哪些群」与发送前校验「这个群现在能不能发」一律走 `src/conversation-directory.ts` 的独立接口（`listBySession` / `resolve` / `canSend`），不在本 feature 的数据模型里假设绑定住在哪个插件。默认安装的是报告「全部未绑定」的目录实现，所以在 Feishu 网关适配器接上之前 `on` 会给出可读失败而不是写一条永远发不出去的订阅；`createMemoryConversationDirectory` 是测试用的假实现，可模拟「未绑定 / 已绑定」。把绑定来源换成 `habo-assistant` 或自有绑定表都不需要改通知状态。
+- **按状态版本去重**：`lastSent` 的键是 `(chatId, workspace, feature, eventKind)`，值是状态版本（`run.updatedAt`、评审 cycle、`need_you` 内容哈希），不是时间戳；`threadId` 不参与去重键（同一个群的多个话题仍算同一个人，一笔事件只发一次）。同一版本 `needsSend` 为 false，版本变化后为 true，结论写在文件里，所以模拟重启（重新读文件）后不变。代码结构：`src/notification-store.ts`（状态与去重）、`src/conversation-directory.ts`（绑定接缝）、`src/notify-operations.ts`（策略）、`src/notification-tools.ts`（工具）；单测 `test/notification-store.test.ts` 与 `test/notify-operations.test.ts` 覆盖并发写入、默认关抑制、非人类来源拒绝、去重跨重启；`test/host/host-i18n.test.mjs` 覆盖新增工具的中英文描述。
 
 ### 停止：柔和停与硬停
 

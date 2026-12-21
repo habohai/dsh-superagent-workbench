@@ -34,7 +34,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
   const host = await openRealHost({ bundle: true, extraPatch: ZH_LOCALE_PATCH })
   try {
     const tools = superagentTools(host.ctx)
-    assert.equal(tools.length, 16, 'the plugin registers fourteen existing tools plus superagent_git, superagent_repository and superagent_contract_tag')
+    assert.equal(tools.length, 17, 'the plugin registers fourteen existing tools plus superagent_git, superagent_repository and superagent_contract_tag')
     for (const tool of tools) {
       assert.match(tool.description, CJK, `${tool.name} description is Chinese`)
       const parameters = descriptions(tool.parameters)
@@ -52,6 +52,19 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
       workspace.parameters.properties.binding.enum,
       ['reuse', 'new'],
       'the binding parameter carries the reuse / new Domain Lead choice',
+    )
+
+    const notify = tools.find(tool => tool.name === 'superagent_notify')
+    assert.equal(notify.name, 'superagent_notify')
+    assert.deepEqual(
+      notify.parameters.properties.action.enum,
+      ['on', 'off', 'status'],
+      'the notify action enum lists the three subscription operations',
+    )
+    assert.deepEqual(
+      notify.parameters.properties.by.enum,
+      ['human', 'agent'],
+      'the notify source enum lets the Host refuse an agent subscription',
     )
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
@@ -87,6 +100,9 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
   try {
     const workspace = host.ctx.tools.get('superagent_workspace')
     assert.match(workspace.description, /^Recognize, create, import/)
+    const notify = host.ctx.tools.get('superagent_notify')
+    assert.match(notify.description, /^Manage Superagent progress-notification subscriptions/)
+    assert.equal(descriptions(notify.parameters).some(description => CJK.test(description)), false)
     assert.equal(descriptions(workspace.parameters).some(description => CJK.test(description)), false)
     assert.match(workspace.parameters.properties.binding.description, /reuse.*new/i)
     const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
