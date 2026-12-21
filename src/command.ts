@@ -27,12 +27,13 @@ import { readWorkspacePanelOverview } from './panel-overview.js'
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
 
 /** Chinese text for the `superagent-workspace` command description. */
-export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
+export const WORKSPACE_COMMAND_DESCRIPTION_ZH = "查看、创建、导入、进入、释放 Superagent Workspace，批量接入仓库，判别一个入口路径的形态并给出建议动作，只读预览从旧 workbench 目录迁移，或把一条可运行需求交给总控"
 
 type WorkspaceAction =
   | 'list'
   | 'overview'
   | 'inspect'
+  | 'detect'
   | 'create'
   | 'import'
   | 'enter'
@@ -53,6 +54,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'list',
   'overview',
   'inspect',
+  'detect',
   'create',
   'import',
   'enter',
@@ -305,6 +307,8 @@ async function executeRequest(
     }
     case 'inspect':
       return await operations.inspect({ path: request.path ?? '', agent, signal })
+    case 'detect':
+      return await operations.detectEntry({ path: request.path ?? '', agent, signal })
     case 'create':
       return await operations.create({
         path: request.path ?? '',
@@ -407,7 +411,7 @@ export function registerWorkspaceCommand(
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
-    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Inspect, create, import, enter, release, or add repositories to Superagent Workspaces, detect the shape of a Workspace entry path with a suggested action, or preview a migration from an old Workbench directory (read-only)', WORKSPACE_COMMAND_DESCRIPTION_ZH),
     input: { hint: '<json>' },
     handler: async (invocation): Promise<CommandResult> => {
       try {

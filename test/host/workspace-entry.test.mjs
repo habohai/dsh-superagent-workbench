@@ -14,6 +14,7 @@ import {
   runGit,
   snapshotDirectory,
   workspaceIndex,
+  workspaceIndexV2,
 } from './helpers/workspace-fixture.mjs'
 
 const TOOL = 'superagent_workspace'
@@ -96,6 +97,7 @@ test('recognizes a real Workbench layout, reports missing items, and imports wit
   const workspace = join(base, 'feat-import')
   await createWorkbenchWorkspace(workspace, {
     title: 'Import Me',
+    v2: true,
     repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/import' }],
   })
   const before = await snapshotDirectory(workspace)
@@ -135,9 +137,10 @@ test('incomplete or inconsistent layout is reported and rejected without side ef
   const workspace = join(base, 'feat-incomplete')
   await createWorkbenchWorkspace(workspace, {
     title: 'Incomplete',
+    v2: true,
     omit: ['AGENTS.md', 'GLOSSARY.md'],
   })
-  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndex('Incomplete', [
+  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndexV2('Incomplete', [
     { slot: 'ghost', repository: 'ghost', branch: 'feature/ghost' },
   ]), 'utf8')
   const before = await snapshotDirectory(workspace)
@@ -159,6 +162,130 @@ test('incomplete or inconsistent layout is reported and rejected without side ef
     ctx.workspaceRegistry.list().some(project => project.path === canonical),
     false,
   )
+})
+
+test('detect classifies empty, v2, v1, and other entries with a suggested action', async () => {
+  const base = await freshDir('entry-shape')
+  const agent = await newAgent('entry-shape-agent', base)
+
+  const missingPath = join(base, 'not-created-yet')
+  const emptyPath = join(base, 'empty-dir')
+  await mkdir(emptyPath, { recursive: true })
+
+  const v2Path = join(base, 'v2-workspace')
+  await createWorkbenchWorkspace(v2Path, { title: 'V2 Workspace', v2: true })
+
+  const legacyTablePath = join(base, 'v1-legacy-table')
+  await createWorkbenchWorkspace(legacyTablePath, { title: 'V1 Legacy Table' })
+
+  const metadataPath = join(base, 'v1-metadata')
+  await mkdir(metadataPath, { recursive: true })
+  await writeFile(join(metadataPath, '.dsh-workspace.json'), '{}\n', 'utf8')
+
+  const referenceTablePath = join(base, 'v1-reference-table')
+  await mkdir(referenceTablePath, { recursive: true })
+  await writeFile(join(referenceTablePath, 'WORKSPACE.md'), `# V1 Reference Table
+
+## 参考仓库（只读）
+
+| 名称 | 分支 | 真实仓库 | 说明 |
+| --- | --- | --- | --- |
+| \`upstream\` | \`main\` | \`-\` | 只读参考 |
+`, 'utf8')
+
+  const refsPath = join(base, 'v1-refs')
+  await mkdir(join(refsPath, 'refs'), { recursive: true })
+
+  const otherPath = join(base, 'plain-git-directory')
+  await mkdir(join(otherPath, '.git'), { recursive: true })
+
+  const cases = [
+    [missingPath, 'empty', 'create', []],
+    [emptyPath, 'empty', 'create', []],
+    [v2Path, 'v2', 'reuse', []],
+    [legacyTablePath, 'v1', 'migrate', ['legacy-repository-table']],
+    [metadataPath, 'v1', 'migrate', ['workspace-metadata-json']],
+    [referenceTablePath, 'v1', 'migrate', ['legacy-reference-table']],
+    [refsPath, 'v1', 'migrate', ['refs-directory']],
+    [otherPath, 'other', 'reject', []],
+  ]
+  for (const [path, shape, suggestedAction, traits] of cases) {
+    const detected = await callTool(ctx, agent, TOOL, { action: 'detect', path })
+    assert.equal(detected.isError, false, detected.text)
+    const entry = detected.result.value.entry
+    assert.equal(entry.shape, shape, path)
+    assert.equal(entry.suggestedAction, suggestedAction, path)
+    assert.deepEqual(entry.traits, traits, path)
+    assert.equal(typeof entry.reason, 'string')
+    assert.notEqual(entry.reason, '')
+
+    const panel = await callPanel(ctx, agent, { action: 'detect', path })
+    assert.equal(panel.ok, true, panel.text)
+    assert.deepEqual(panel.value.entry, entry, 'the panel and the Agent tool share one detection')
+  }
+
+  const missingEntry = (await callTool(ctx, agent, TOOL, { action: 'detect', path: missingPath })).result.value.entry
+  assert.equal(missingEntry.exists, false)
+  assert.equal(await pathExists(missingPath), false, 'detect never creates the path it classifies')
+  const emptyEntry = (await callTool(ctx, agent, TOOL, { action: 'detect', path: emptyPath })).result.value.entry
+  assert.equal(emptyEntry.exists, true)
+  assert.equal(await realpath(emptyPath), emptyEntry.path)
+
+  const noPath = await callTool(ctx, agent, TOOL, { action: 'detect' })
+  assert.equal(noPath.isError, true)
+  assert.match(noPath.text, /path is required for detect/u)
+})
+
+test('import refuses every v1 old workbench shape with a readable reason and writes nothing', async () => {
+  const base = await freshDir('entry-v1-import')
+  const agent = await newAgent('entry-v1-import-agent', base)
+
+  const legacyTablePath = join(base, 'import-v1-legacy-table')
+  await createWorkbenchWorkspace(legacyTablePath, {
+    title: 'Old Legacy Table',
+    repos: [{ slot: 'api', main: join(base, 'api-main'), branch: 'feature/old' }],
+  })
+
+  const metadataPath = join(base, 'import-v1-metadata')
+  await mkdir(metadataPath, { recursive: true })
+  await writeFile(join(metadataPath, '.dsh-workspace.json'), JSON.stringify({ refs: [] }, null, 2), 'utf8')
+
+  const referenceTablePath = join(base, 'import-v1-reference-table')
+  await mkdir(referenceTablePath, { recursive: true })
+  await writeFile(join(referenceTablePath, 'WORKSPACE.md'), `# Old Reference Table
+
+## 参考仓库（只读）
+
+| 名称 | 分支 | 真实仓库 | 说明 |
+| --- | --- | --- | --- |
+| \`upstream\` | \`main\` | \`-\` | 只读参考 |
+`, 'utf8')
+
+  const refsPath = join(base, 'import-v1-refs')
+  await mkdir(join(refsPath, 'refs'), { recursive: true })
+
+  for (const path of [legacyTablePath, metadataPath, referenceTablePath, refsPath]) {
+    const before = await snapshotDirectory(path)
+    const refused = await callTool(ctx, agent, TOOL, { action: 'import', path })
+    assert.equal(refused.isError, true, path)
+    assert.match(refused.text, /old workbench|v1/iu, path)
+    assert.match(refused.text, /migrate/iu, path)
+    assert.match(refused.text, /contract repositories/iu, path)
+    assert.match(refused.text, /reference repositories/iu, path)
+    assert.match(refused.text, /Nothing was written/iu, path)
+    assert.deepEqual(await snapshotDirectory(path), before, `${path} stays byte-identical`)
+    const canonical = await realpath(path)
+    assert.equal(
+      ctx.workspaceRegistry.list().some(project => project.path === canonical),
+      false,
+      `${path} is not registered`,
+    )
+
+    const panelRefused = await callPanel(ctx, agent, { action: 'import', path })
+    assert.equal(panelRefused.ok, false, path)
+    assert.match(panelRefused.text, /old workbench|v1/iu, path)
+    assert.deepEqual(await snapshotDirectory(path), before)
+  }
 })
 
 test('creates a minimal workspace, registers the DSH project, binds the Session, and marks it initialization-eligible', async () => {
@@ -348,7 +475,7 @@ test('the panel session command and Agent tool share the same Host operations an
   assert.match(toolList.text, /Command Created/)
 
   const importedPath = join(base, 'feat-command-import')
-  await createWorkbenchWorkspace(importedPath, { title: 'Command Import' })
+  await createWorkbenchWorkspace(importedPath, { title: 'Command Import', v2: true })
   const canonicalImported = await realpath(importedPath)
   const imported = await callPanel(ctx, sessionB, { action: 'import', path: importedPath })
   assert.equal(imported.ok, true, imported.text)
@@ -472,14 +599,14 @@ test('a duplicate Workspace title is refused on create, and a renamed title can 
 test('import and enter apply the duplicate title check, while historic duplicates are not re-validated', async () => {
   const base = await freshDir('entry-title-import')
   const first = join(base, 'feat-title-import-first')
-  await createWorkbenchWorkspace(first, { title: 'Shared Import Title' })
+  await createWorkbenchWorkspace(first, { title: 'Shared Import Title', v2: true })
   const agent = await newAgent('entry-title-import-agent', base)
 
   const imported = await callTool(ctx, agent, TOOL, { action: 'import', path: first })
   assert.equal(imported.isError, false, imported.text)
 
   const second = join(base, 'feat-title-import-second')
-  await createWorkbenchWorkspace(second, { title: 'Shared Import Title' })
+  await createWorkbenchWorkspace(second, { title: 'Shared Import Title', v2: true })
   const secondCanonical = await realpath(second)
   const secondBefore = await snapshotDirectory(second)
   const refusedImport = await callTool(ctx, agent, TOOL, { action: 'import', path: second })
@@ -493,7 +620,7 @@ test('import and enter apply the duplicate title check, while historic duplicate
   )
 
   const third = join(base, 'feat-title-import-third')
-  await createWorkbenchWorkspace(third, { title: 'Different Layout Title' })
+  await createWorkbenchWorkspace(third, { title: 'Different Layout Title', v2: true })
   const thirdCanonical = await realpath(third)
   const panelRefused = await callPanel(ctx, agent, {
     action: 'import',
@@ -534,8 +661,8 @@ test('import and enter apply the duplicate title check, while historic duplicate
   // checked for a duplicate title.
   const historicA = join(base, 'feat-title-historic-a')
   const historicB = join(base, 'feat-title-historic-b')
-  await createWorkbenchWorkspace(historicA, { title: 'Historic Duplicate Title' })
-  await createWorkbenchWorkspace(historicB, { title: 'Historic Duplicate Title' })
+  await createWorkbenchWorkspace(historicA, { title: 'Historic Duplicate Title', v2: true })
+  await createWorkbenchWorkspace(historicB, { title: 'Historic Duplicate Title', v2: true })
   const historicACanonical = await realpath(historicA)
   const historicBCanonical = await realpath(historicB)
   const statePath = join(host.home, 'data', 'dsh-superagent-workbench', 'workspaces.json')

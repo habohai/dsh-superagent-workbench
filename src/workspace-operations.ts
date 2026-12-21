@@ -31,13 +31,15 @@ import type { AddWorkspaceRepositoriesResult } from './repository-add.js'
 import type { AddedRepository, RepositoryAddRequest } from './repository-add-contract.js'
 import {
   canonicalMigrationTargetPath,
+  detectWorkspaceEntryShape,
   inspectWorkbenchMigration,
   isWithinMigrationRoot,
   migrationApprovalToken,
   migrationRepositoryRequests,
   renderMigrationPreview,
+  renderWorkspaceEntryDetection,
 } from './repository-migration.js'
-import type { WorkspaceMigrationPreview } from './repository-migration.js'
+import type { WorkspaceEntryDetection, WorkspaceMigrationPreview } from './repository-migration.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -84,6 +86,14 @@ export interface WorkspacePathInput {
 /** Result of inspecting one layout. */
 export interface WorkspaceInspectResult {
   layout: WorkspaceLayoutReport
+}
+
+/** Result of classifying one Workspace entry path. */
+export interface WorkspaceDetectEntryResult {
+  /** Shape, suggested action, matched v1 traits, and a readable reason. */
+  entry: WorkspaceEntryDetection
+  /** Human-readable summary of the detection. */
+  message: string
 }
 
 /** Result of creating, importing, entering, or releasing one Workspace. */
@@ -200,6 +210,18 @@ export interface MigrateApplyResult {
 export interface WorkspaceOperations {
   list(): Promise<WorkspaceListResult>
   inspect(input: WorkspacePathInput): Promise<WorkspaceInspectResult>
+  /**
+   * Classify one entry path as empty / v2 / v1 / other with a suggested action
+   * (create / reuse / migrate / reject). Read-only: a missing path is reported
+   * as `empty` and never created. The panel command and the Agent tool both
+   * call this one implementation, so no second predicate set exists.
+   */
+  detectEntry(input: WorkspacePathInput): Promise<WorkspaceDetectEntryResult>
+  /**
+   * Import an existing v2 Workspace. A v1 old workbench directory is refused
+   * with a readable migration reason before anything is written, so in-place
+   * takeover cannot silently degrade its contract/reference rows.
+   */
   importWorkspace(input: WorkspacePathInput & { title?: string }): Promise<WorkspaceResult>
   create(input: WorkspaceCreateInput): Promise<WorkspaceResult>
   enter(input: WorkspaceEnterInput): Promise<WorkspaceResult>
@@ -543,8 +565,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       return { layout }
     },
 
+    async detectEntry(input) {
+      const target = requestPath(input)
+      const entry = await detectWorkspaceEntryShape(target)
+      return { entry, message: renderWorkspaceEntryDetection(entry) }
+    },
+
     async importWorkspace(input) {
       const root = await existingDirectory(input)
+      const entry = await detectWorkspaceEntryShape(root)
+      if (entry.shape === 'v1') {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `import refused: ${entry.reason} Nothing was written; the old directory is unchanged.`,
+          { shape: entry.shape, traits: entry.traits, suggestedAction: entry.suggestedAction },
+        )
+      }
       const layout = await inspectWorkspaceLayout(root)
       if (!layout.valid) {
         throw new WorkspaceOperationError(

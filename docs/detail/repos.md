@@ -31,6 +31,16 @@
 - 整体回滚：先校验所有行（类型、slot、分支名、路径）再开始克隆；克隆按提交顺序执行；任一行失败时，本次已克隆出的目录全部删除，`WORKSPACE.md` 保持原样不写。只有全部克隆成功才原子写入仓库表（临时文件 + rename）；写入前发现 `WORKSPACE.md` 被外部改动则取消并回滚。失败使用 `repository-add-invalid`（请求无效）、`repository-add-conflict`（slot 或表冲突）或 `repository-add-failed`（拉取/写入失败）错误码。
 - 旧四列无标记表照常读为全 `dev`，第一次批量接入会按 v2 表重写（加标记与类型 / 契约 tag 列）；外部改过或缺标记的扩展表仍由写保护拒绝。
 
+### 入口形态判别（新建 / 复用 / 迁移 / 拒绝）
+
+- 入口统一由 Host 判别一个路径的形态：Agent 工具 `superagent_workspace` 的 `detect` action 与面板命令 `superagent-workspace` 的 `detect` action 调同一份实现（`detectWorkspaceEntryShape`），Client 不另写判据。判别只读磁盘事实，不创建目录、不写任何文件；路径不存在也按「空」返回，不会顺手建目录。
+- 判别顺序固定，先命中先返回；结果带 `shape`、`suggestedAction`、命中的 v1 `traits` 与可读理由：
+  1. 不存在或空目录 → `empty`，建议 `create`（新建）；
+  2. `WORKSPACE.md` 含 `<!-- workbench-repo-table: v2 -->` → `v2`，建议 `reuse`（复用，不重建）；
+  3. 命中任一 v1 特征 → `v1`，建议 `migrate`（只允许迁移）：`WORKSPACE.md` 是无标记四列表、存在 `.dsh-workspace.json`、`WORKSPACE.md` 含「参考仓库」表、存在 `refs/` 目录；
+  4. 其余（如只有 `.git` 而没有 `WORKSPACE.md`）→ `other`，建议 `reject`（拒绝并说明不是 ws 目录）。
+- `import` 只接受可复用的 Workspace：命中 `v1` 时一律拒绝并给出可读理由（旧 workbench 目录只允许迁移：原地接管会把契约仓读成 `dev`、丢失参考仓），拒绝发生在任何写入之前，旧目录字节不变；`empty` 走 `create`，`v1` 走 `migrate`（见下节），`other` 不是 Workspace 目录。
+
 ### 从旧 workbench 目录迁移识别（只读预览）
 
 - 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（可选，预览仅回显、不会创建），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」，给了 `target` 时另带 `approvalToken`。
