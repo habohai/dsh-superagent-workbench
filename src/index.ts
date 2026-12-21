@@ -59,6 +59,7 @@ import {
   createNotificationSummaryGenerator,
   createSubagentNotificationSummaryRunner,
 } from './notification-summary.js'
+import { createNotificationPolicy, NOTIFY_POLICY_SERVICE_NAME } from './notification-policy.js'
 
 export { Config } from './config.js'
 export * from './register/workspace.js'
@@ -68,6 +69,8 @@ export * from './register/portfolio.js'
 export * from './feature-state.js'
 export * from './feature-state-tools.js'
 export * from './notification-events.js'
+export * from './notification-policy.js'
+export * from './notification-render.js'
 export * from './notification-send.js'
 export * from './notification-summary.js'
 export * from './notification-transport.js'
@@ -219,9 +222,25 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   ctx.provide(NOTIFY_SENDER_SERVICE_NAME, notificationSender)
 
+  // Ticket 03's policy sits between detection and that sender: a ten-minute
+  // coalescing window per feature plus a per-chat token bucket. It starts no
+  // timer of its own; `startPortfolioAutoScheduler` hands its `tick` to the
+  // already-running scheduler interval below, so due windows and token refill
+  // follow the Host's existing cadence.
+  const notificationPolicy = createNotificationPolicy({
+    store: notificationStore,
+    operations: notificationOperations,
+    sender: notificationSender,
+    config: effective.notify,
+    warn: (message, detail) => ctx.logger.warn(message, detail),
+  })
+  ctx.provide(NOTIFY_POLICY_SERVICE_NAME, notificationPolicy)
+
   // The auto-scheduler reads all four domains' operations, so it starts after
-  // they registered; the portfolio operations read its snapshot on demand.
-  startPortfolioAutoScheduler(ctx, shared)
+  // they registered; the portfolio operations read its snapshot on demand. Its
+  // existing tick also drives the notification policy, which is why the policy
+  // never creates a timer.
+  startPortfolioAutoScheduler(ctx, shared, () => notificationPolicy.tick())
   installOrchestratorScopeLifecycle(ctx, shared)
 }
 
@@ -276,7 +295,11 @@ async function installRolePolicyBootstrap(ctx: Context): Promise<void> {
  * @param ctx - real DSH Host context.
  * @param shared - shared handles and the domain registrations.
  */
-function startPortfolioAutoScheduler(ctx: Context, shared: RegisterShared): void {
+function startPortfolioAutoScheduler(
+  ctx: Context,
+  shared: RegisterShared,
+  onTick?: () => Promise<unknown> | void,
+): void {
   const workspace = requireWorkspaceRegistration(shared).workspaceOperations
   const tasks = requireTasksRegistration(shared).taskOperations
   // Once the authority is active, the Host sweeps the authorized scope while the
@@ -296,6 +319,7 @@ function startPortfolioAutoScheduler(ctx: Context, shared: RegisterShared): void
     },
     // The readable unschedulable lines use the same zh/en copy as the panel.
     language: hostLanguage(ctx),
+    ...(onTick === undefined ? {} : { onTick }),
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
       prompt: (request, signal) => ctx.sessionController.prompt(request, signal),

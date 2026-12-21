@@ -2,7 +2,7 @@
 
 [English](runs.en.md) | 中文
 
-返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「`/workspace-dispatch` 入口与 run 编排、柔和停与硬停、编排者会话与 run grant、恢复、整体 review 与收尾、通知订阅与去重（数据层）」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
+返回 [DETAIL 索引](../DETAIL.md)。本文件只覆盖「`/workspace-dispatch` 入口与 run 编排、柔和停与硬停、编排者会话与 run grant、恢复、整体 review 与收尾、通知订阅、去重、合并窗口与限流（数据层与策略层）」；跨域通识（工具与 skill、数据与状态、权限与安全边界、Host 配置要求、已知限制）见索引页。
 
 ### `/workspace-dispatch` 与 run 编排
 
@@ -37,7 +37,7 @@
 ### 通知订阅与去重（progress-notify/01）
 
 - **只做数据层，默认关**：`src/notification-store.ts` 把「谁能收到、发过什么」落盘，`src/notify-operations.ts` 负责订阅策略；事件检测、渲染、合并窗口、令牌桶和勿扰时段是 tickets 02–05，本层不检测事件、不发消息、也不渲染文案。没有任何订阅记录时 `needsSend(...)` 为 false，且只读状态、不写 `lastSent`，因此不产生任何发送副作用。
-- **状态文件**：`$DSH_HOME/data/dsh-superagent-workbench/notifications.json` 写四个段：`subscriptions`（`chatId` / `threadId?` / `workspace` / `feature` / `by` / `at`）、`lastSent`（去重键 → 状态版本）、`bucket`（令牌桶，ticket 04 使用）、`pending`（合并 / 勿扰缓冲，tickets 03/05 使用；本票只持久化空结构）。写入沿用插件既有约定：`NotificationStore.run` 串行读改写 + 临时文件 rename；连续两次写入与并发写入都不丢记录（`test/notification-store.test.ts` 覆盖）。文件损坏时给可读错误而不是静默重置，避免把去重记忆清空后重发。
+- **状态文件**：`$DSH_HOME/data/dsh-superagent-workbench/notifications.json` 写四个段：`subscriptions`（`chatId` / `threadId?` / `workspace` / `feature` / `by` / `at`）、`lastSent`（去重键 → 状态版本）、`bucket`（令牌桶，ticket 03 使用）、`pending`（合并 / 限流 / 勿扰缓冲，tickets 03/05 使用；本票只持久化空结构）。写入沿用插件既有约定：`NotificationStore.run` 串行读改写 + 临时文件 rename；连续两次写入与并发写入都不丢记录（`test/notification-store.test.ts` 覆盖）。文件损坏时给可读错误而不是静默重置，避免把去重记忆清空后重发。
 - **`superagent_notify` 的 `on` / `off` / `status`**：`superagent_notify` 先经 `requireBoundMain` 取当前会话绑定的 Workspace。`on` 需要 `feature` 与显式 `by: "human"`，Host 观察到的来源是 subagent 会话（或 `by` 不是 human）时以 `notify-non-human-source` 拒绝并给出可读原因——agent 不能自己订阅；feature 必须真实存在于 `.scratch/`；当前会话未绑定群/话题、指定群未绑定到当前会话、或一个会话绑定了多个群而未指定 `chatId` 时报可读错误。`off` 关掉该 feature 的订阅（给出 `chatId` / `threadId` 时只关一个群/话题），`status` 只读返回订阅列表与每个事件最近记录的状态版本，并说明无订阅时通知保持默认关闭。工具输出与拒绝原因都按 Host 语言（zh / en）本地化。
 - **`ConversationDirectory` 接缝**：订阅只存抽象的 `{ chatId, threadId }`；解析「这个会话能发到哪些群」与发送前校验「这个群现在能不能发」一律走 `src/conversation-directory.ts` 的独立接口（`listBySession` / `resolve` / `canSend`），不在本 feature 的数据模型里假设绑定住在哪个插件。默认安装的是报告「全部未绑定」的目录实现，所以在 Feishu 网关适配器接上之前 `on` 会给出可读失败而不是写一条永远发不出去的订阅；`createMemoryConversationDirectory` 是测试用的假实现，可模拟「未绑定 / 已绑定」。把绑定来源换成 `habo-assistant` 或自有绑定表都不需要改通知状态。
 - **按状态版本去重**：`lastSent` 的键是 `(chatId, workspace, feature, eventKind)`，值是状态版本（`run.updatedAt`、评审 cycle、`need_you` 内容哈希），不是时间戳；`threadId` 不参与去重键（同一个群的多个话题仍算同一个人，一笔事件只发一次）。同一版本 `needsSend` 为 false，版本变化后为 true，结论写在文件里，所以模拟重启（重新读文件）后不变。代码结构：`src/notification-store.ts`（状态与去重）、`src/conversation-directory.ts`（绑定接缝）、`src/notify-operations.ts`（策略）、`src/notification-tools.ts`（工具）；单测 `test/notification-store.test.ts` 与 `test/notify-operations.test.ts` 覆盖并发写入、默认关抑制、非人类来源拒绝、去重跨重启；`test/host/host-i18n.test.mjs` 覆盖新增工具的中英文描述。
@@ -56,6 +56,7 @@
 - **Host 接线**：`src/index.ts` 用同一个 `NotificationStore` 构造 `createNotifyOperations`、`createToolNotifyTransport`（`tools: ctx.tools`）与 `createNotificationSender`，并把 sender 以 `ctx.provide('superagentNotify', sender)` 暴露给后续 tickets；transport 的 Agent 解析走 `ConversationDirectory`（当前仍是「全部未绑定」的默认实现，解析不到时退回总控会话）。真实 Host 测试 `test/host/progress-notify.test.mjs` 注册一个假 `feishu_send_to_chat`，经真实 `ctx.tools.execute` 验证：有工具时消息按模板送达并记录版本、同版本第二次被抑制、退订后不再发送；没有工具时只记 warning、不写 `lastSent`、票文件逐字节不变。
 - **测试**：`test/notification-events.test.ts` 覆盖四类触发、验证失败阈值（1 次不发）、review 覆盖校验、批次归属、版本稳定 / 变化与全部噪声条目；`test/notification-send.test.ts` 覆盖 zh / en 模板、订阅去重、跨群 / 同群多话题、transport 各种失败与重试、`markSent` 失败、`ctx.tools` 缺失与假工具调用；真实 Host 用例见上。
 
+<<<<<<< HEAD
 ### 关键节点由模型写一句话（progress-notify/04）
 
 - **只润色两类「交付完成」**：`run.completed` 与 `batch.advanced` 的消息在模板事实之前多一句人话；`run.needs-human` / `run.failed` 是紧急消息，不等待模型，仍走纯模板（测试断言这两类完全不调用润色）。
@@ -64,6 +65,17 @@
 - **Helper 没有发送权与订阅写权**：生产实现 `createSubagentNotificationSummaryRunner` 用一个 `spawn` 子会话（`delivery: 'caller'`，结果只回 Host），并把它的 Session 注册为只读辅助子会话，工具白名单是**空数组**（`NOTIFICATION_SUMMARY_ALLOWED_TOOLS`）：`feishu_send_to_chat` 与 `superagent_notify` 都被 deny 遮住，且 subagent 来源本来就被插件工具 guard 拒绝；`NOTIFICATION_SUMMARY_FORBIDDEN_TOOLS` 镜像这两个真实工具名并有测试对齐。子会话挂在事件 Workspace 绑定的领域主责下；没有活的领域主责时直接退回模板，不唤醒别的会话。
 - **失败即降级**：`createNotificationSummaryGenerator` 默认 8s 超时（`NOTIFICATION_SUMMARY_TIMEOUT_MS`），用 `Promise.race` 兜住不响应取消的 helper 并在超时后 abort；报错、空串、超过 80 字（`NOTIFICATION_SUMMARY_MAX_CHARS`，按字符计）一律返回 `undefined`、记一条 warning，然后**照常发送纯模板**。四条测试分别覆盖超时 / 报错 / 空串 / 超长，断言 transport 收到的文本与 `renderNotification` 完全一致且结果为 `sent`。
 - **Host 接线与测试**：`src/index.ts` 构造 `createNotificationSummaryGenerator({ runner: createSubagentNotificationSummaryRunner(...) })` 并注入 sender；单测 `test/notification-summary.test.ts` 覆盖拼接顺序、只读能力断言、四种降级、紧急事件零调用、多群一次调用与重复版本零调用；真实 Host 用例见 `test/host/progress-notify.test.mjs`。
+=======
+### 通知合并窗口与令牌桶（progress-notify/03）
+
+- **策略层的位置**：`src/notification-policy.ts` 位于事件检测（02）与发送（02 的 sender）之间，只决定「现在发、等窗口、还是折叠成摘要」，不检测事件、不改票/run。渲染在 `src/notification-render.ts`：`renderNotification`（单条，02 原模板）、`renderCoalescedNotification`（同一 feature 的多事件一条）、`renderDigestNotification`（限流溢出摘要）。`notification-send.ts` 新增 `sendMany(events, target, { mode })`，一次 transport 调用覆盖多条事件，并逐条做 `needsSend` / `markSent`，所以合并不削弱 01 的「同状态不重发」。
+- **合并窗口**：`run.completed` 与 `batch.advanced` 先写入 `notifications.json` 的 `pending`，`dueAt = now + notify.coalesce.windowMs`（默认 10 分钟）；同一 `(chat, workspace, feature)` 的后续事件沿用第一条的 `dueAt`，不会因为持续有新事件而永远不发。窗口到期由 Host tick 一次性渲染成一条消息，消息逐条列出全部事件（kind、事实、票号）；`pending` 条数达到 `notify.coalesce.maxEvents`（默认 10）时提前 flush。`run.needs-human` / `run.failed` **跳过窗口**立即发——人等着处理；但它们仍受下面的每群令牌桶约束，桶空时同样进 `rate-limit` 摘要，不会被静默丢弃。
+- **令牌桶**：每个 `chatId` 容量 `notify.bucket.capacity`（默认 6），每 `notify.bucket.refillMs`（默认 10 分钟，即 6 条/小时）补 1 个 token；只有 transport 真正送达才扣 token，发送失败或去重抑制会退回。桶空时到期的消息不再逐条发：事件保留在 `pending` 并标记 `reason: "rate-limit"`、`dueAt` 推到下一个窗口；下个窗口把同一群的溢出事件压成**一条** digest，正文写明 `另有 N 条事件被折叠`，每个 feature 最多展开 2 行（05 的勿扰 digest 复用同一形状）。
+- **不额外起定时器**：policy 只暴露 `submit(event)` 与 `tick(now?)`。`src/index.ts` 把 `tick` 接到 `portfolioAutoScheduler` 已有的 1 秒 interval 的 `onTick` 钩子上（`createPortfolioAutoScheduler` 的可选依赖）；tick 负责补桶和 flush 到期窗口，空闲时不写文件（只有整 token 补充或真正发送时才落盘）。事件检测侧调用 `submit`；策略不自己读票/run，pending 条目保存提交时的 `NotifyEvent` 快照，窗口到期时按快照渲染。
+- **Config**：`notify.coalesce.windowMs`（默认 `600000`）、`notify.coalesce.maxEvents`（默认 `10`）、`notify.bucket.capacity`（默认 `6`）、`notify.bucket.refillMs`（默认 `600000`）；schema 校验并在插件加载时填默认值，改参数不需要改代码。05 会在同一个 `notify` 段下增加 `quietHours`。
+- **状态与去重**：`pending` 条目记录 `chatId` / `threadId?` / `workspace` / `feature` / `eventKind` / `stateVersion` / `createdAt` / `dueAt` / 事件快照 / `reason`；`bucket` 记录每群的 `tokens` 与 `updatedAt`。发出一条合并消息或摘要前，对其中每个 state version 都执行 `needsSend`；transport 成功后才逐个 `markSent`。退订或版本已发送的 pending 条目在 flush 时直接丢弃，避免永远重试。
+- **Host 接线与测试**：`src/index.ts` 用同一个 `NotificationStore` / `NotifyOperations` / sender 构造 policy，并以 `ctx.provide('superagentNotifyPolicy', policy)` 暴露；`startPortfolioAutoScheduler` 把 `policy.tick` 传给已有的周期 tick。`test/notification-policy.test.ts` 覆盖 10 分钟合并为 1 条且文本含全部事件、`needs-human` / `failed` 立即发、第 7 条起折叠为 1 条 digest 并随 tick 补桶、窗口 / 容量 Config 覆盖、未订阅不发送、同版本不重发、digest 每 feature ≤ 2 行；`test/host/progress-notify.test.mjs` 用真实 Host 的 `ctx.tools.execute` + 假 `feishu_send_to_chat` 验证同样的合并、立即发送与 digest 路径；`test/config.test.ts` 覆盖默认值与非法值拒绝。
+>>>>>>> task/progress-notify/03-coalesce-and-throttle
 
 ### 停止：柔和停与硬停
 

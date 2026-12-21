@@ -14,11 +14,13 @@
  *   `updatedAt`, a review cycle, a `need_you` content hash), never a wall
  *   clock, so the same state stays suppressed after a restart and only a real
  *   state change re-enables a send.
- * - `bucket`: the per-chat token bucket (rate limiting belongs to ticket 04).
- * - `pending`: the coalescing / quiet-hours buffer (tickets 03 and 05).
+ * - `bucket`: the per-chat token bucket ticket 03 refills on the Host tick.
+ * - `pending`: the coalescing / rate-limit / quiet-hours buffer (tickets 03
+ *   and 05). Ticket 03 stores the captured event facts and a readable reason
+ *   so a window or digest can be rendered after the live state has moved on.
  *
- * Ticket 01 only persists the `bucket` and `pending` shapes as empty defaults;
- * no code path in this file fills or consumes them yet.
+ * This module owns the durable shapes; the policy that fills and consumes
+ * `bucket` / `pending` lives in `notification-policy.ts`.
  *
  * Writes use the plugin's existing convention: serialized read-modify-write
  * (`NotificationStore.run`) plus a temporary file renamed over the target, so
@@ -29,6 +31,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type { ConversationRef } from './conversation-directory.js'
+import type { NotifyEvent } from './notification-events.js'
 
 /** The four event kinds the notification feature may ever send. */
 export const NOTIFY_EVENT_KINDS = [
@@ -79,7 +82,7 @@ export interface NotificationKey {
   eventKind: NotifyEventKind
 }
 
-/** Per-chat token bucket record (reserved for ticket 04). */
+/** Per-chat token bucket record (ticket 03 rate limiting). */
 export interface NotificationBucket {
   /** Tokens currently available to the chat. */
   tokens: number
@@ -87,7 +90,10 @@ export interface NotificationBucket {
   updatedAt: string
 }
 
-/** One buffered event waiting for its coalescing window / quiet-hours digest. */
+/** Why one buffered event is waiting instead of having been sent. */
+export type PendingNotificationReason = 'coalesce-window' | 'rate-limit'
+
+/** One buffered event waiting for its coalescing window, rate-limit digest or quiet hours. */
 export interface PendingNotification extends ConversationRef {
   workspace: string
   feature: string
@@ -96,6 +102,19 @@ export interface PendingNotification extends ConversationRef {
   stateVersion: string
   createdAt: string
   dueAt: string
+  /**
+   * The event facts captured at submission. Rendering a coalesced message or a
+   * digest must not re-read run / ticket state, because the state may have
+   * moved on by the time the window expires; the captured version is also what
+   * dedupe records when the message is finally sent.
+   */
+  event?: NotifyEvent
+  /**
+   * Why this entry waits. Absent (or `coalesce-window`) is ticket 03's
+   * ten-minute window; `rate-limit` marks overflow the token bucket folded and
+   * will send as one digest. Ticket 05 adds its quiet-hours value.
+   */
+  reason?: PendingNotificationReason
 }
 
 /** The whole notification state file. */
@@ -104,9 +123,9 @@ export interface NotificationState {
   subscriptions: NotificationSubscription[]
   /** Dedupe key (`dedupeKey`) -> the last state version sent for it. */
   lastSent: Record<string, string>
-  /** Per-chat buckets, keyed by chatId (reserved for ticket 04). */
+  /** Per-chat buckets, keyed by chatId, refilled by the notification policy. */
   bucket: Record<string, NotificationBucket>
-  /** Buffered events (reserved for tickets 03 and 05). */
+  /** Buffered events waiting for a coalescing window, rate-limit digest or quiet hours. */
   pending: PendingNotification[]
 }
 

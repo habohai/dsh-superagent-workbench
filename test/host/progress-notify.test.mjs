@@ -33,6 +33,8 @@ before(async () => {
     directory: await load('conversation-directory.js'),
     events: await load('notification-events.js'),
     operations: await load('notify-operations.js'),
+    policy: await load('notification-policy.js'),
+    render: await load('notification-render.js'),
     send: await load('notification-send.js'),
     summary: await load('notification-summary.js'),
     store: await load('notification-store.js'),
@@ -70,7 +72,14 @@ async function createRuntime(workspace, options = {}) {
     ...(options.summary === undefined ? {} : { summary: options.summary }),
     warn: message => warnings.push(message),
   })
-  return { root, file, directory, store, operations, transport, sender, warnings }
+  const policy = modules.policy.createNotificationPolicy({
+    store,
+    operations,
+    sender,
+    now: () => Date.parse(NOW),
+    warn: message => warnings.push(message),
+  })
+  return { root, file, directory, store, operations, transport, sender, policy, warnings }
 }
 
 async function createFeatureWorkspace(label) {
@@ -89,15 +98,43 @@ async function createFeatureWorkspace(label) {
   return { workspace, ticketPath, ticket }
 }
 
-async function subscribe(runtime, workspace) {
+async function subscribe(runtime, workspace, feature = FEATURE) {
   await runtime.store.run(state => modules.store.subscribe(state, {
     chatId: CHAT,
     threadId: THREAD,
     workspace,
-    feature: FEATURE,
+    feature,
     by: 'human',
     at: NOW,
   }))
+}
+
+function completedEvent(workspace, version, tickets = ['01-first']) {
+  return {
+    kind: 'run.completed',
+    workspace,
+    feature: FEATURE,
+    stateVersion: version,
+    tickets: tickets.map(id => ({
+      id,
+      title: `${id} title`,
+      execution: 'done',
+      file: `.scratch/${FEATURE}/issues/${id}.md`,
+    })),
+    review: { verdict: 'pass', cycle: tickets.length === 1 ? 1 : 2 },
+  }
+}
+
+async function addTicket(workspace, id) {
+  const path = join(workspace, '.scratch', FEATURE, 'issues', `${id}.md`)
+  await writeFile(path, [
+    `# ${id}: ${id} ticket`,
+    '',
+    '**Status:** ready-for-agent',
+    '**Execution:** done',
+    '',
+  ].join('\n'), 'utf8')
+  return path
 }
 
 function needsHumanEvent(workspace, version) {
@@ -112,22 +149,6 @@ function needsHumanEvent(workspace, version) {
       execution: 'blocked',
       file: `.scratch/${FEATURE}/issues/01-first.md`,
     }],
-  }
-}
-
-function completedEvent(workspace, version) {
-  return {
-    kind: 'run.completed',
-    workspace,
-    feature: FEATURE,
-    stateVersion: version,
-    tickets: [{
-      id: '01-first',
-      title: 'First ticket',
-      execution: 'done',
-      file: `.scratch/${FEATURE}/issues/01-first.md`,
-    }],
-    review: { verdict: 'pass', cycle: 1 },
   }
 }
 
@@ -303,6 +324,72 @@ test('a completed message splices one model sentence into the template and still
   }
 })
 
+test('the plugin provides one notification policy under superagentNotifyPolicy', () => {
+  const provided = host.ctx.get(modules.policy.NOTIFY_POLICY_SERVICE_NAME)
+  assert.ok(provided, 'the plugin provides the notification policy service')
+  assert.equal(typeof provided.submit, 'function')
+  assert.equal(typeof provided.tick, 'function')
+})
+
+async function registerFakeGateway(calls) {
+  const { defineTool } = await import('@deepseek-ai/dsh-tools')
+  return host.ctx.tools.register(defineTool({
+    name: modules.transport.FEISHU_SEND_TOOL_NAME,
+    description: 'Fake Feishu gateway used by the progress-notify policy host test.',
+    parameters: {
+      chat: { type: 'string', required: true },
+      text: { type: 'string', required: true },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          chat: { type: 'string' },
+          messageId: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `sent to ${String(value.chat)}` }],
+    },
+    async execute(args) {
+      calls.push(args)
+      return { ok: true, chat: args.chat, messageId: 'om_fake_policy_message' }
+    },
+  }))
+}
+
+test('the coalescing window sends one message containing every event of one feature', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace } = await createFeatureWorkspace('policy-coalesce')
+  await addTicket(workspace, '02-second')
+  const runtime = await createRuntime(workspace)
+  try {
+    await subscribe(runtime, workspace)
+    await runtime.policy.submit(completedEvent(workspace, 'completed:review-2', ['01-first']))
+    await runtime.policy.submit(completedEvent(workspace, 'completed:review-3', ['02-second']))
+
+    const early = await runtime.policy.tick({ now: Date.parse(NOW) + 9 * 60_000 })
+    assert.equal(early.sent.length, 0)
+    assert.equal(calls.length, 0, 'nothing goes out before the ten-minute window expires')
+
+    const due = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
+    assert.equal(due.sent.length, 1, 'one coalesced message covers both events')
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].text, /has 2 event\(s\)/u)
+    assert.match(calls[0].text, /01-first/u)
+    assert.match(calls[0].text, /02-second/u)
+
+    const state = await runtime.store.read()
+    assert.equal(state.pending.length, 0)
+    assert.equal(Object.keys(state.lastSent).length, 1, 'the coalesced send records the dedupe version')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
 test('a failing summary degrades to the plain template and the message is still delivered', async () => {
   const calls = []
   const dispose = await fakeGateway(calls)
@@ -325,6 +412,46 @@ test('a failing summary degrades to the plain template and the message is still 
     assert.equal(calls.length, 1)
     assert.equal(calls[0].text, modules.send.renderNotification(event, 'en'))
     assert.ok(summaryWarnings.some(message => /cheap model is unavailable/u.test(message)))
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
+test('the token bucket folds the seventh message into one digest delivered on the Host tick', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace } = await createFeatureWorkspace('policy-bucket')
+  const runtime = await createRuntime(workspace)
+  try {
+    const features = Array.from({ length: 7 }, (_, index) => `bucket-${index}`)
+    for (const feature of features) await subscribe(runtime, workspace, feature)
+    for (const feature of features) {
+      await runtime.policy.submit({
+        kind: 'run.needs-human',
+        workspace,
+        feature,
+        stateVersion: `needs-human:${feature}-ticket@blocked#1`,
+        tickets: [{
+          id: `${feature}-ticket`,
+          title: `${feature} ticket`,
+          execution: 'blocked',
+          file: `.scratch/${feature}/issues/${feature}-ticket.md`,
+        }],
+      })
+    }
+
+    assert.equal(calls.length, 6, 'the first six messages spend the per-chat bucket')
+    const waiting = await runtime.store.read()
+    assert.equal(waiting.pending.length, 1)
+    assert.equal(waiting.pending[0].reason, 'rate-limit')
+
+    const tick = await runtime.policy.tick({ now: Date.parse(NOW) + 10 * 60_000 })
+    assert.equal(tick.digests.length, 1)
+    assert.equal(calls.length, 7)
+    assert.match(calls[6].text, /folded into this single digest/u)
+    assert.match(calls[6].text, /bucket-6-ticket/u)
+    assert.equal((await runtime.store.read()).pending.length, 0)
   } finally {
     dispose()
     await rm(runtime.root, { recursive: true, force: true })

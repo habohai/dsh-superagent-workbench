@@ -8,11 +8,19 @@
  * version through ticket 01's `needsSend`/`markSent` dedupe and a standalone
  * `NotifyTransport`.
  *
+ * Ticket 03 adds {@link NotificationSender.sendMany}: the coalescing window
+ * and the token bucket send several events as one message (or one digest), so
+ * delivery has to check every contained version and record every version after
+ * a single successful transport call. Rendering lives in
+ * `notification-render.ts`; this module keeps the delivery mechanics and
+ * re-exports the single-event template for existing imports.
+ *
  * The sender never throws and never changes run or ticket state. A transport
  * failure logs one warning and leaves the version unsent, so a later attempt
  * (for example after the Feishu gateway is installed) can deliver it. The
- * coalescing window, the per-chat token bucket and quiet hours belong to
- * tickets 03–05; this module sends immediately when asked.
+ * coalescing window and the per-chat token bucket live in
+ * `src/notification-policy.ts`; quiet hours belong to ticket 05. This module
+ * sends whatever the policy asks for.
  *
  * `run.completed` / `batch.advanced` may also carry one model-written sentence
  * (`src/notification-summary.ts`): the injected summarizer only returns text,
@@ -20,9 +28,13 @@
  * degrades to the plain template. The urgent kinds never call the summarizer.
  */
 
-import { join } from 'node:path'
 import type { HostLanguage } from './host-language.js'
 import type { NotifyEvent } from './notification-events.js'
+import {
+  renderCoalescedNotification,
+  renderDigestNotification,
+  renderNotification,
+} from './notification-render.js'
 import type {
   NotificationKey,
   NotificationState,
@@ -34,6 +46,8 @@ import type { NotifyOperations } from './notify-operations.js'
 import type { NotifyTransport } from './notification-transport.js'
 import { summaryAppliesTo } from './notification-summary.js'
 import type { NotificationSummarizer, NotificationSummaryInput } from './notification-summary.js'
+
+export { renderCoalescedNotification, renderDigestNotification, renderNotification } from './notification-render.js'
 
 /**
  * Host service name under which the plugin provides this sender
@@ -62,6 +76,25 @@ export interface NotificationSendResult {
   code?: string
 }
 
+/** Which grouped template {@link NotificationSender.sendMany} should use. */
+export type NotificationBatchMode = 'coalesced' | 'digest'
+
+/** Outcome of delivering several events as one message to one conversation. */
+export interface NotificationBatchSendResult {
+  chatId: string
+  threadId?: string
+  /** Event kinds the caller asked to deliver. */
+  eventKinds: NotifyEventKind[]
+  /** State versions the caller asked to deliver. */
+  stateVersions: string[]
+  /** `sent` after one delivered transport call, `suppressed` when none needed, `failed` otherwise. */
+  outcome: 'sent' | 'suppressed' | 'failed'
+  /** Stable reason for a suppressed or failed attempt. */
+  reason?: string
+  /** Transport failure code, when the transport reported one. */
+  code?: string
+}
+
 /** Outcome of publishing one event to every subscribed conversation. */
 export interface NotifyPublishResult {
   event: NotifyEvent
@@ -76,6 +109,21 @@ export interface NotificationSender {
     target: NotificationTarget,
     input?: NotificationSummaryInput,
   ): Promise<NotificationSendResult>
+  /**
+   * Deliver several events as one message to one conversation.
+   *
+   * Every event's state version is checked before the single transport call and
+   * recorded only after it succeeds, so a coalesced message is one send and a
+   * retry can still deliver the events a failed attempt did not record.
+   * @param events - events covered by the message (at least one).
+   * @param target - conversation to deliver to.
+   * @param options - `coalesced` for a window, `digest` for rate-limited overflow.
+   */
+  sendMany(
+    events: readonly NotifyEvent[],
+    target: NotificationTarget,
+    options?: { mode?: NotificationBatchMode },
+  ): Promise<NotificationBatchSendResult>
   /** Deliver one event to every subscribed conversation of its feature. Never throws. */
   publish(event: NotifyEvent, input?: NotificationSummaryInput): Promise<NotifyPublishResult>
 }
@@ -220,10 +268,99 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
     return { ...base, outcome: 'sent' }
   };
 
+  const sendMany: NotificationSender['sendMany'] = async (events, target, options = {}) => {
+    const unique = uniqueEvents(events)
+    const base: Omit<NotificationBatchSendResult, 'outcome'> = {
+      chatId: target?.chatId ?? '',
+      ...(target?.threadId === undefined ? {} : { threadId: target.threadId }),
+      eventKinds: unique.map(event => event.kind),
+      stateVersions: unique.map(event => event.stateVersion),
+    }
+    if (target === undefined || target === null
+      || typeof target.chatId !== 'string' || target.chatId.trim() === '') {
+      return { ...base, outcome: 'failed', reason: 'a notification send requires a non-empty chatId' }
+    }
+    if (unique.length === 0) {
+      return { ...base, outcome: 'failed', reason: 'a grouped notification requires at least one event' }
+    }
+    const feature = unique[0].feature
+    const needed: NotifyEvent[] = []
+    for (const event of unique) {
+      let neededForEvent: boolean
+      try {
+        neededForEvent = await deps.operations.needsSend(eventKey(event, target), event.stateVersion)
+      } catch (error) {
+        const reason = `the notification dedupe check failed: ${errorText(error)}`
+        warn(`superagent-workbench: the ${event.kind} notification for feature ${event.feature} was not sent: ${reason}.`)
+        return { ...base, outcome: 'failed', reason }
+      }
+      if (neededForEvent) needed.push(event)
+    }
+    if (needed.length === 0) {
+      return {
+        ...base,
+        outcome: 'suppressed',
+        reason: 'not subscribed, conversation not sendable, or every state version was already sent',
+      }
+    }
+
+    let text: string
+    try {
+      text = options.mode === 'digest'
+        ? renderDigestNotification(needed, deps.language)
+        : (needed.length === 1
+          ? renderNotification(needed[0], deps.language)
+          : renderCoalescedNotification(needed, deps.language))
+    } catch (error) {
+      const reason = `the notification template could not be rendered: ${errorText(error)}`
+      warn(`superagent-workbench: the ${needed[0].kind} notification for feature ${feature} was not sent: ${reason}.`)
+      return { ...base, outcome: 'failed', reason }
+    }
+    let receipt
+    try {
+      receipt = await deps.transport.send({
+        chatId: target.chatId,
+        ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
+        text,
+      })
+    } catch (error) {
+      const reason = `the notification transport threw: ${errorText(error)}`
+      warn(
+        `superagent-workbench: the ${needed.length} notification(s) for feature ${feature} to chat ${target.chatId} `
+          + `failed: ${reason}.`,
+      )
+      return { ...base, outcome: 'failed', reason }
+    }
+    if (!receipt.delivered) {
+      const reason = receipt.detail ?? receipt.code ?? 'the notification transport did not deliver the message'
+      warn(
+        `superagent-workbench: the ${needed.length} notification(s) for feature ${feature} to chat ${target.chatId} `
+          + `were not delivered (${receipt.code ?? 'unknown'}): ${reason}.`,
+        { chatId: target.chatId, eventKinds: base.eventKinds, code: receipt.code },
+      )
+      return { ...base, outcome: 'failed', reason, ...(receipt.code === undefined ? {} : { code: receipt.code }) }
+    }
+
+    for (const event of needed) {
+      try {
+        await deps.operations.markSent(eventKey(event, target), event.stateVersion)
+      } catch (error) {
+        // One message is out; a failed bookkeeping write may repeat one event
+        // later, which is less harmful than claiming it was never sent.
+        warn(
+          `superagent-workbench: the ${event.kind} notification for feature ${event.feature} was delivered but `
+            + `recording its state version failed: ${errorText(error)}. The same version may be sent again.`,
+        )
+      }
+    }
+    return { ...base, outcome: 'sent' }
+  };
+
   return {
     async send(event, target, input) {
       return await deliver(event, target, summaryFactory(event, input))
     },
+    sendMany,
     async publish(event, input) {
       let state: NotificationState
       try {
@@ -254,12 +391,14 @@ export function createNotificationSender(deps: NotificationSenderDeps): Notifica
  * Ticket 01's dedupe identity is `(chat, workspace, feature, kind)` and
  * deliberately omits the thread, so several threads subscribed in one chat are
  * still one recipient: only the first subscription (file order) is used and
- * the dedupe then suppresses the rest.
+ * the dedupe then suppresses the rest. Ticket 03's policy uses the same rule,
+ * so the coalescing window and the token bucket see exactly the recipients the
+ * single-event sender would.
  * @param state - loaded notification state.
  * @param event - the event to address.
  * @returns the distinct delivery targets.
  */
-function subscribedTargets(
+export function subscribedTargets(
   state: NotificationState,
   event: NotifyEvent,
 ): NotificationSubscription[] {
@@ -274,7 +413,20 @@ function subscribedTargets(
   return targets
 }
 
-function eventKey(event: NotifyEvent, target: NotificationTarget): NotificationKey {
+/** Drop duplicate `(kind, stateVersion)` pairs; one message never names one event twice. */
+function uniqueEvents(events: readonly NotifyEvent[]): NotifyEvent[] {
+  const seen = new Set<string>()
+  const unique: NotifyEvent[] = []
+  for (const event of events) {
+    const key = [event.workspace, event.feature, event.kind, event.stateVersion].join('\u0000')
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(event)
+  }
+  return unique
+}
+
+export function eventKey(event: NotifyEvent, target: NotificationTarget): NotificationKey {
   return {
     chatId: target.chatId,
     ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
@@ -282,148 +434,6 @@ function eventKey(event: NotifyEvent, target: NotificationTarget): NotificationK
     feature: event.feature,
     eventKind: event.kind,
   }
-}
-
-/**
- * Render one event as a self-contained plain-text message.
- *
- * The template always states the feature, what happened, what a human must do
- * (or that nothing is required) and one entry hint; `zh` and `en` have their
- * own copy. Ticket text (titles) is rendered verbatim. Ticket 04's optional
- * sentence is placed between the title and the facts, so the template still
- * reads on its own when no sentence is available.
- * @param event - the detected event.
- * @param language - Host output language.
- * @param summary - accepted model sentence for a delivery-complete event.
- * @returns the message body.
- */
-export function renderNotification(
-  event: NotifyEvent,
-  language: HostLanguage,
-  summary?: string,
-): string {
-  const zh = language === 'zh'
-  const title = zh ? zhTitle(event) : enTitle(event)
-  const lines: string[] = [title, '']
-  const sentence = summary === undefined ? '' : summary.trim()
-  if (sentence !== '') lines.push(sentence, '')
-  lines.push(zh ? `feature：${event.feature}` : `feature: ${event.feature}`)
-  lines.push(zh ? `发生了什么：${whatHappened(event, language)}` : `What happened: ${whatHappened(event, language)}`)
-  lines.push(zh ? `需要你做什么：${whatToDo(event, language)}` : `What you need to do: ${whatToDo(event, language)}`)
-  lines.push(zh ? `入口：${entryHint(event, language)}` : `Entry: ${entryHint(event, language)}`)
-  return `${lines.join('\n')}\n`
-}
-
-function zhTitle(event: NotifyEvent): string {
-  switch (event.kind) {
-    case 'run.needs-human': return `[Superagent 需要人处理] ${event.feature}`
-    case 'run.completed': return `[Superagent 交付完成] ${event.feature}`
-    case 'batch.advanced': return `[Superagent 批次推进] ${event.feature}`
-    case 'run.failed': return `[Superagent 连续验证失败] ${event.feature}`
-  }
-}
-
-function enTitle(event: NotifyEvent): string {
-  switch (event.kind) {
-    case 'run.needs-human': return `[Superagent needs a human] ${event.feature}`
-    case 'run.completed': return `[Superagent delivery complete] ${event.feature}`
-    case 'batch.advanced': return `[Superagent batch advanced] ${event.feature}`
-    case 'run.failed': return `[Superagent verification failed twice] ${event.feature}`
-  }
-}
-
-function whatHappened(event: NotifyEvent, language: HostLanguage): string {
-  const zh = language === 'zh'
-  if (event.kind === 'run.needs-human') {
-    const parts: string[] = []
-    for (const ticket of event.tickets) {
-      const label = executionLabel(ticket.execution, language)
-      parts.push(zh ? `票 ${ticketLabel(ticket)} 的执行状态为 ${label}` : `ticket ${ticketLabel(ticket)} is ${label}`)
-    }
-    if (event.run?.stopReason === 'dispatch-failed') {
-      const detail = event.run.detail === undefined ? '' : `：${event.run.detail}`
-      parts.push(zh
-        ? `run 在派发 Worker 之前失败并停下（dispatch-failed）${detail}`
-        : `the run stopped before dispatching a Worker (dispatch-failed)${detail === '' ? '' : `: ${event.run.detail}`}`)
-    }
-    return `${parts.join(zh ? '；' : '; ')}${zh ? '。' : '.'}`
-  }
-  if (event.kind === 'run.completed') {
-    const total = event.tickets.length
-    const cycle = event.review?.cycle
-    if (zh) {
-      return cycle === undefined
-        ? `该 feature 的 ${total} 张票全部为 done，整体评审为 pass。`
-        : `该 feature 的 ${total} 张票全部为 done，第 ${cycle} 轮整体评审为 pass。`
-    }
-    return cycle === undefined
-      ? `all ${total} tickets of this feature are done and the overall review passed.`
-      : `all ${total} tickets of this feature are done and overall review cycle ${cycle} passed.`
-  }
-  if (event.kind === 'batch.advanced') {
-    const batchId = event.batch?.batchId ?? '(unknown batch)'
-    return zh
-      ? `批次 ${batchId} 中的该 feature 已通过整体验收（review pass），批次继续推进。`
-      : `the feature passed its overall review (review pass) in batch ${batchId}; the batch continues.`
-  }
-  const ticket = event.tickets[0]
-  const failures = event.verificationFailures ?? 2
-  return zh
-    ? `票 ${ticket === undefined ? '(unknown)' : ticketLabel(ticket)} 已连续 ${failures} 次集成后验证失败。`
-    : `ticket ${ticket === undefined ? '(unknown)' : ticketLabel(ticket)} failed post-integration verification ${failures} times in a row.`
-}
-
-function whatToDo(event: NotifyEvent, language: HostLanguage): string {
-  const zh = language === 'zh'
-  if (event.kind === 'run.needs-human') {
-    if (event.tickets.length === 0 && event.run?.stopReason === 'dispatch-failed') {
-      return zh
-        ? '请按上面的失败原因处理后，在这个群里回一句继续；不需要改动任何票。'
-        : 'fix the cause above, then reply in this chat to continue; no ticket needs to change.'
-    }
-    return zh
-      ? '请在这个群里回一句你的处置意见；问题解决后把票放回可调度状态（领域主责会把处置记录写进票里）。'
-      : 'reply in this chat with what you want done; once it is resolved the ticket can go back to a schedulable state (the Domain Lead records the resolution in the ticket).'
-  }
-  if (event.kind === 'run.completed') {
-    return zh
-      ? '无需处理；这次交付已经收尾。'
-      : 'nothing to do; this delivery is complete.'
-  }
-  if (event.kind === 'batch.advanced') {
-    return zh
-      ? '无需处理；总控会继续开工批次里的下一个待办条目。'
-      : 'nothing to do; the Portfolio Controller continues with the next pending item of the batch.'
-  }
-  return zh
-    ? '请查看失败证据，决定是修代码还是只重跑验证；在这个群里回一句你的决定即可。'
-    : 'review the failure evidence and decide whether to fix the code or only re-run verification; reply in this chat with your decision.'
-}
-
-function executionLabel(execution: string, language: HostLanguage): string {
-  if (language === 'zh') {
-    if (execution === 'blocked') return '被阻塞（blocked）'
-    if (execution === 'needs-decision') return '等待决策（needs-decision）'
-    return execution
-  }
-  if (execution === 'needs-decision') return 'awaiting a human decision (needs-decision)'
-  return execution
-}
-
-function ticketLabel(ticket: NotifyEvent['tickets'][number]): string {
-  return ticket.title === undefined || ticket.title.trim() === ''
-    ? ticket.id
-    : `${ticket.id}（${ticket.title}）`
-}
-
-function entryHint(event: NotifyEvent, language: HostLanguage): string {
-  const first = event.tickets[0]
-  const path = first?.file === undefined || first.file.trim() === ''
-    ? join(event.workspace, '.scratch', event.feature)
-    : join(event.workspace, first.file)
-  return language === 'zh'
-    ? `${path}（也可直接在这个群里回复）`
-    : `${path} (or just reply in this chat)`
 }
 
 function errorText(error: unknown): string {
