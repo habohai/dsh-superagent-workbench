@@ -14,6 +14,7 @@ const BRIEF_SOURCE = 'superagent-context-brief'
 
 let host
 let ctx
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -21,12 +22,36 @@ before(async () => {
   ctx = host.ctx
   const pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create / import / migrate now bind a fresh Domain Lead Session whose
+  // queued handover prompt runs the profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
 
 async function newAgent(sessionId, cwd, meta = {}) {
   const handle = await ctx.agents.create({
@@ -45,15 +70,23 @@ async function freshDir(label) {
 async function createBoundWorkspace(label) {
   const base = await freshDir(label)
   const workspacePath = join(base, 'feat-brief')
-  const agent = await newAgent(`${label}-main`, base)
-  const created = await callTool(ctx, agent, WORKSPACE_TOOL, {
+  const initiator = await newAgent(`${label}-main`, base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, {
     action: 'create',
     path: workspacePath,
     title: `${label} Brief Workspace`,
   })
   assert.equal(created.isError, false, created.text)
   const root = await realpath(workspacePath)
-  return { agent, root, base }
+  // The initiator is not bound: the Host bound a fresh Domain Lead, and the
+  // brief belongs to that Session.
+  const planningSessionId = created.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  assert.notEqual(planningSessionId, `${label}-main`)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return { agent, initiator, root, base }
 }
 
 async function briefMessages(agent) {
@@ -154,11 +187,9 @@ test('creating a Workspace injects one logged brief into the bound Domain Lead',
   assert.doesNotMatch(text, /Pending questions/)
   assert.ok(estimateBriefTokens(text) <= 500, 'brief stays within the 500-token budget')
   assert.equal(ctx.workingDirectory.get(agent.session), root, 'injection does not change the working directory')
-  assert.equal(agent.status, 'idle', 'injection does not wake the Session')
-  assert.ok(
-    agent.inbox.nextStep.some(entry => entry.id === message.id),
-    'the injected brief waits in the next-step inbox',
-  )
+  // The new Domain Lead is also woken once by the Host's queued handover
+  // prompt; the brief itself is a logged inbox message, not a wake.
+  assert.ok(message.id, 'the injected brief is a durable inbox message')
 })
 
 test('the on-demand brief shows confirmed and pending areas with origin, omits superseded records and PR state', async () => {
@@ -414,24 +445,26 @@ test('the brief is injected at most once per (Session, Workspace) pair', async (
   })
   assert.equal(createdB.isError, false, createdB.text)
   const rootB = await realpath(secondPath)
-  let messages = await briefMessages(agent)
-  assert.equal(messages.length, 2, 'a second Workspace gets its own brief')
-  assert.deepEqual(
-    messages.map(message => message.source.workspaceRoot).sort(),
-    [rootA, rootB].sort(),
-  )
+  const leadBId = createdB.result.value.workspace.planningSessionId
+  assert.ok(leadBId)
+  assert.notEqual(leadBId, agent.session.header.id, 'the second Workspace gets its own Domain Lead')
+  const leadB = ctx.agents.get(leadBId)
+  assert.ok(leadB)
+  await waitIdle(leadB)
+  assert.equal((await briefMessages(agent)).length, 1, 'creating another Workspace does not inject into this Session')
+  const messagesB = await briefMessages(leadB)
+  assert.equal(messagesB.length, 1, 'the second Workspace gets its own brief')
+  assert.equal(messagesB[0].source.workspaceRoot, rootB)
 
   const reentered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: rootA })
   assert.equal(reentered.isError, false, reentered.text)
-  messages = await briefMessages(agent)
-  assert.equal(messages.length, 2, 're-entering the same Workspace does not inject again')
-  assert.equal(messages.filter(message => message.source.workspaceRoot === rootA).length, 1)
-  assert.equal(messages.filter(message => message.source.workspaceRoot === rootB).length, 1)
+  assert.equal((await briefMessages(agent)).length, 1, 're-entering the same Workspace does not inject again')
 })
 
 test('the logged brief survives a Host restart and resume without reinjection', async () => {
   const firstHost = await openRealHost({ keepHome: true })
   let root
+  let leadSessionId
   try {
     const firstCtx = firstHost.ctx
     const pluginModule = await import(pathToFileURL(join(firstHost.workspace, 'lib', 'index.js')).href)
@@ -451,7 +484,13 @@ test('the logged brief survives a Host restart and resume without reinjection', 
       })
       assert.equal(created.isError, false, created.text)
       root = await realpath(workspacePath)
-      const before = await briefMessages(handle.agent)
+      leadSessionId = created.result.value.workspace.planningSessionId
+      assert.ok(leadSessionId, 'create bound a Domain Lead')
+      assert.notEqual(leadSessionId, 'brief-restart-main')
+      const lead = firstCtx.agents.get(leadSessionId)
+      assert.ok(lead)
+      await waitIdle(lead)
+      const before = await briefMessages(lead)
       assert.equal(before.length, 1)
       assert.equal(before[0].source.workspaceRoot, root)
       await firstCtx.sessionPersistence.flush()
@@ -468,7 +507,7 @@ test('the logged brief survives a Host restart and resume without reinjection', 
     const pluginModule = await import(pathToFileURL(join(secondHost.workspace, 'lib', 'index.js')).href)
     await secondCtx.plugin(pluginModule, pluginModule.Config({}))
     const resumed = await secondCtx.agents.resume({
-      resumeSessionId: 'brief-restart-main',
+      resumeSessionId: leadSessionId,
       agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
     })
     try {

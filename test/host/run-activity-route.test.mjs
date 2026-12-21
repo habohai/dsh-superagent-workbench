@@ -19,6 +19,7 @@ const WEBSERVER_PATCH = `- insert:
 let host
 let ctx
 let pluginModule
+let adapterDispose
 const handles = []
 
 before(async () => {
@@ -26,13 +27,37 @@ before(async () => {
   ctx = host.ctx
   pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
   await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
   await waitForRoute()
 })
 
 after(async () => {
+  adapterDispose?.()
   for (const handle of handles.reverse()) await handle.dispose()
   await host?.close()
 })
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
 
 async function newAgent(sessionId, cwd) {
   const handle = await ctx.agents.create({
@@ -137,13 +162,16 @@ function progress(pending) {
 test('the activity read projects this Session\'s runs with the shared state projection, ticket rows, and the real suspension wait', async () => {
   const base = await freshDir('run-activity-route')
   const root = join(base, 'run-activity')
-  const agent = await newAgent('run-activity-agent', base)
-  const created = await callTool(ctx, agent, TOOL, {
+  const initiator = await newAgent('run-activity-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
     action: 'create',
     path: root,
     title: 'Run Activity Workspace',
   })
   assert.equal(created.isError, false, created.text)
+  const agent = ctx.agents.get(created.result.value.workspace.planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
   const canonical = await realpath(root)
 
   await writeFeature(root, 'demo', [
@@ -347,13 +375,16 @@ test('the activity read keeps the read-route admission and rejects malformed que
   const base = await freshDir('run-activity-validation')
   const root = join(base, 'run-activity-validation')
   await mkdir(root, { recursive: true })
-  const agent = await newAgent('run-activity-validation-agent', base)
-  const created = await callTool(ctx, agent, TOOL, {
+  const initiator = await newAgent('run-activity-validation-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
     action: 'create',
     path: root,
     title: 'Run Activity Validation Workspace',
   })
   assert.equal(created.isError, false, created.text)
+  const agent = ctx.agents.get(created.result.value.workspace.planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
   const canonical = await realpath(root)
 
   const missingSession = await readRoute({ action: 'activity' })

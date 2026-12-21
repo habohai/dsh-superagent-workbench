@@ -74,7 +74,16 @@ async function createWorkspace(label, title = `${label} workbench`) {
   const agent = await newAgent(`${label}-main`, base)
   const created = await callPanel(ctx, agent, { action: 'create', path: workspace, title })
   assert.equal(created.ok, true, created.text)
-  return { workspace: await realpath(workspace), agent, base }
+  const root = await realpath(workspace)
+  // The initiator is not bound: create binds a fresh Domain Lead Session and
+  // queues its handover prompt. Initialization then runs in that Session.
+  assert.notEqual(created.value.workspace.planningSessionId, `${label}-main`)
+  const planningSessionId = created.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  const mainAgent = ctx.agents.get(planningSessionId)
+  assert.ok(mainAgent, 'the created Domain Lead is live')
+  await waitIdle(mainAgent)
+  return { workspace: root, agent, base, mainAgent, planningSessionId }
 }
 
 async function pathExists(path) {
@@ -92,6 +101,7 @@ async function waitIdle(agent, timeoutMs = 5000) {
   while (agent.status !== 'idle' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
+  await agent.whenIdle()
 }
 
 function promptTexts(agent) {
@@ -141,7 +151,7 @@ test('panel initialization status starts unshown, claims the prompt once, and re
 
 test('panel selection records all four fixed ranges, sends the fixed prompt for 1-3, and keeps range 4 side-effect free', async () => {
   for (const range of [1, 2, 3]) {
-    const { workspace, agent } = await createWorkspace(`init-range-${range}`)
+    const { workspace, agent, mainAgent, planningSessionId } = await createWorkspace(`init-range-${range}`)
     const selected = await callPanel(ctx, agent, {
       action: 'init-select',
       path: workspace,
@@ -151,6 +161,7 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
     assert.equal(selected.ok, true, selected.text)
     assert.equal(selected.value.range, range)
     assert.equal(selected.value.prompted, true)
+    assert.equal(selected.value.planningSessionId, planningSessionId, 'the auto-bound Domain Lead is reused')
     assert.equal(selected.value.init.range, range)
     assert.equal(selected.value.init.promptShown, true)
     assert.match(selected.value.selectedAt, /^\d{4}-\d{2}-\d{2}T/)
@@ -161,8 +172,8 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
       assert.equal(selected.value.init.requirementSource, undefined)
     }
 
-    await waitIdle(agent)
-    const prompts = promptTexts(agent)
+    await waitIdle(mainAgent)
+    const prompts = promptTexts(mainAgent)
     const fixed = prompts.find(text => text.includes('Superagent Workbench initialization is ready.'))
     assert.ok(fixed, `range ${range} sent the fixed initialization prompt`)
     assert.match(fixed, new RegExp(`Selected initialization range: ${range}`))
@@ -176,9 +187,9 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
     )
   }
 
-  const { workspace, agent } = await createWorkspace('init-range-4')
+  const { workspace, agent, mainAgent, planningSessionId } = await createWorkspace('init-range-4')
   const before = await snapshotDirectory(workspace)
-  const beforeEvents = agent.session.snapshotEvents().length
+  const beforeEvents = mainAgent.session.snapshotEvents().length
   const selected = await callPanel(ctx, agent, {
     action: 'init-select',
     path: workspace,
@@ -187,13 +198,14 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
   assert.equal(selected.ok, true, selected.text)
   assert.equal(selected.value.range, 4)
   assert.equal(selected.value.prompted, false)
+  assert.equal(selected.value.planningSessionId, planningSessionId, 'range 4 creates no new Domain Lead')
   assert.equal(selected.value.init.range, 4)
   assert.equal(selected.value.init.promptShown, true)
   assert.deepEqual(await snapshotDirectory(workspace), before, 'range 4 changes no Workspace file')
   assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
-  await waitIdle(agent)
+  await waitIdle(mainAgent)
   assert.equal(
-    agent.session.snapshotEvents().slice(beforeEvents).some(event => event.type === 'user/message'),
+    mainAgent.session.snapshotEvents().slice(beforeEvents).some(event => event.type === 'user/message'),
     false,
     'range 4 sends no initialization prompt',
   )
@@ -203,7 +215,11 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
   await createWorkbenchWorkspace(unboundPath, { title: 'Unbound For Range 4', v2: true })
   const unboundRoot = await realpath(unboundPath)
   const unboundAgent = await newAgent('init-range-4-unbound-agent', unboundBase)
-  await callTool(ctx, unboundAgent, WORKSPACE_TOOL, { action: 'import', path: unboundPath })
+  const imported = await callTool(ctx, unboundAgent, WORKSPACE_TOOL, { action: 'import', path: unboundPath })
+  assert.equal(imported.isError, false, imported.text)
+  const reusedLeadId = imported.result.value.workspace.planningSessionId
+  assert.ok(reusedLeadId, 'reusing a v2 Workspace binds a new Domain Lead automatically')
+  const sessionsBefore = ctx.agents.list().length
   const unboundSelected = await callPanel(ctx, unboundAgent, {
     action: 'init-select',
     path: unboundRoot,
@@ -211,9 +227,10 @@ test('panel selection records all four fixed ranges, sends the fixed prompt for 
   })
   assert.equal(unboundSelected.ok, true, unboundSelected.text)
   assert.equal(unboundSelected.value.prompted, false)
-  assert.equal(unboundSelected.value.planningSessionId, undefined, 'range 4 creates no Domain Lead')
+  assert.equal(unboundSelected.value.planningSessionId, reusedLeadId, 'range 4 creates no Domain Lead')
+  assert.equal(ctx.agents.list().length, sessionsBefore, 'range 4 creates no Session')
   const unboundStatus = await callPanel(ctx, unboundAgent, { action: 'init-status', path: unboundRoot })
-  assert.equal(unboundStatus.value.workspace.planningSessionId, undefined)
+  assert.equal(unboundStatus.value.workspace.planningSessionId, reusedLeadId)
   assert.equal(unboundStatus.value.init.range, 4)
 })
 
@@ -226,12 +243,19 @@ test('imported and discovered Workspaces are not auto-prompt eligible while plug
 
   const imported = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'import', path: oldPath })
   assert.equal(imported.isError, false, imported.text)
+  const importedLeadId = imported.result.value.workspace.planningSessionId
+  assert.ok(importedLeadId, 'reuse binds a Domain Lead automatically')
   const importedStatus = await callPanel(ctx, agent, { action: 'init-status', path: oldRoot })
   assert.equal(importedStatus.ok, true, importedStatus.text)
+  assert.equal(importedStatus.value.workspace.planningSessionId, importedLeadId)
   assert.equal(importedStatus.value.init.eligible, false)
   assert.equal(importedStatus.value.init.autoPrompt, false)
 
-  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: oldPath })
+  // `enter` remains the explicit binding action for a Workspace nobody owns
+  // yet, so it uses a separate layout instead of the already-bound import.
+  const enterPath = join(base, 'entered-workspace')
+  await createWorkbenchWorkspace(enterPath, { title: 'Entered Workspace', v2: true })
+  const entered = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'enter', path: enterPath })
   assert.equal(entered.isError, false, entered.text)
   const enteredStatus = await callPanel(ctx, agent, { action: 'init-status' })
   assert.equal(enteredStatus.ok, true, enteredStatus.text)
@@ -241,13 +265,14 @@ test('imported and discovered Workspaces are not auto-prompt eligible while plug
   const createdAgent = await newAgent('init-eligibility-new-agent', base)
   const created = await callPanel(ctx, createdAgent, { action: 'create', path: createdPath })
   assert.equal(created.ok, true, created.text)
+  assert.notEqual(created.value.workspace.planningSessionId, 'init-eligibility-new-agent')
   const createdRoot = await realpath(createdPath)
   const createdStatus = await callPanel(ctx, createdAgent, { action: 'init-status', path: createdRoot })
   assert.equal(createdStatus.value.init.eligible, true)
   assert.equal(createdStatus.value.init.autoPrompt, true)
 })
 
-test('the Agent workspace create tool asks the fixed range question and returns the skill instruction', async () => {
+test('the Agent workspace create tool binds a new Domain Lead and leaves initialization to that Session', async () => {
   const base = await freshDir('init-agent-create')
   const workspace = join(base, 'created-in-tool')
   const agent = await newAgent('init-agent-create-main', base)
@@ -264,17 +289,27 @@ test('the Agent workspace create tool asks the fixed range question and returns 
     })
     assert.equal(created.isError, false, created.text)
     assert.match(created.text, /Created Workspace Created In Tool/)
-    assert.match(created.text, /Selected initialization range: 1/)
-    assert.match(created.text, /workspace-init/)
-    assert.equal(questions.length, 1)
-    assert.equal(questions[0].questions.length, 1)
-    assert.equal(questions[0].questions[0].id, 'workspace-init-range')
-    assert.equal(questions[0].agent?.id, agent.id)
+    assert.match(created.text, /Bound new Domain Lead/)
+    assert.equal(questions.length, 0, 'the create caller is not the Domain Lead, so it asks no initialization question')
+
     const root = await realpath(workspace)
+    assert.equal(ctx.workingDirectory.get(agent.session), base, 'the create caller keeps its cwd')
+    const leadId = created.result.value.workspace.planningSessionId
+    assert.ok(leadId)
+    assert.notEqual(leadId, 'init-agent-create-main')
+    const lead = ctx.agents.get(leadId)
+    assert.ok(lead, 'the created Domain Lead is live')
+    await waitIdle(lead)
+    const handover = promptTexts(lead).find(text => text.includes('SUPERAGENT_DOMAIN_LEAD_HANDOVER'))
+    assert.ok(handover, 'the new Domain Lead received the handover prompt')
+    assert.match(handover, /initialization eligible/)
+    assert.match(handover, /superagent_init/)
+
     const status = await callPanel(ctx, agent, { action: 'init-status', path: root })
     assert.equal(status.ok, true, status.text)
-    assert.equal(status.value.init.range, 1)
-    assert.equal(status.value.init.promptShown, true)
+    assert.equal(status.value.init.range, undefined, 'the create action selects no initialization range')
+    assert.equal(status.value.init.promptShown, false)
+    assert.equal(status.value.init.autoPrompt, true)
   } finally {
     off()
   }
@@ -297,7 +332,7 @@ test('the workspace-init skill is registered for both model and user invocation'
 })
 
 test('the Agent tool asks the fixed range and requirement-source questions and continues the skill', async () => {
-  const { workspace, agent } = await createWorkspace('init-agent-tool')
+  const { workspace, agent, mainAgent } = await createWorkspace('init-agent-tool')
   const questions = []
   const off = ctx.on('user-questions/request', async (request) => {
     questions.push(request)
@@ -307,7 +342,7 @@ test('the Agent tool asks the fixed range and requirement-source questions and c
     return { answers: [{ id: 'workspace-init-requirement-source', selected: [], custom: 'design doc link' }] }
   })
   try {
-    const result = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    const result = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
     assert.equal(result.isError, false, result.text)
     assert.match(result.text, /Initialization range 2 \(Basic info \+ PRD\/design draft\) is selected/)
     assert.match(result.text, /Selected initialization range: 2/)
@@ -341,25 +376,25 @@ test('the Agent tool asks the fixed range and requirement-source questions and c
     off()
   }
 
-  const inspected = await callTool(ctx, agent, INIT_TOOL, { action: 'status' })
+  const inspected = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'status' })
   assert.equal(inspected.isError, false, inspected.text)
   assert.match(inspected.text, /Initialization range 2/)
   assert.match(inspected.text, /Requirement source: design doc link/)
 
   const questionsBefore = questions.length
-  const again = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+  const again = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
   assert.equal(again.isError, false, again.text)
   assert.equal(questions.length, questionsBefore, 'an existing selection is executed without asking again')
   assert.match(again.text, /Selected initialization range: 2/)
 })
 
 test('Agent-tool skip and timeout mark the prompt shown without selecting a range', async () => {
-  const { workspace, agent } = await createWorkspace('init-agent-skip')
+  const { workspace, agent, mainAgent } = await createWorkspace('init-agent-skip')
   let off = ctx.on('user-questions/request', async (request) => ({
     answers: [{ id: request.questions[0].id, selected: [] }],
   }))
   try {
-    const skipped = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    const skipped = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
     assert.equal(skipped.isError, false, skipped.text)
     assert.match(skipped.text, /skipped or timed out/i)
     const status = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
@@ -370,7 +405,7 @@ test('Agent-tool skip and timeout mark the prompt shown without selecting a rang
     off()
   }
 
-  const { workspace: timeoutWorkspace, agent: timeoutAgent } = await createWorkspace('init-agent-timeout')
+  const { workspace: timeoutWorkspace, agent: timeoutAgent, mainAgent: timeoutMain } = await createWorkspace('init-agent-timeout')
   const { UserQuestionError } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-user-questions', 'lib', 'index.js')).href
   )
@@ -378,7 +413,7 @@ test('Agent-tool skip and timeout mark the prompt shown without selecting a rang
     throw new UserQuestionError('timed out', 'ASK_TIMED_OUT')
   })
   try {
-    const timedOut = await callTool(ctx, timeoutAgent, INIT_TOOL, { action: 'prepare' })
+    const timedOut = await callTool(ctx, timeoutMain, INIT_TOOL, { action: 'prepare' })
     assert.equal(timedOut.isError, false, timedOut.text)
     assert.match(timedOut.text, /skipped or timed out/i)
     const status = await callPanel(ctx, timeoutAgent, { action: 'init-status', path: timeoutWorkspace })
@@ -455,7 +490,7 @@ test('panel initialization creates or reuses the bound Domain Lead and sends the
 })
 
 test('initialization state and the latest initialization context record are compared and conflicts keep file facts', async () => {
-  const { workspace, agent } = await createWorkspace('init-consistency')
+  const { workspace, agent, mainAgent } = await createWorkspace('init-consistency')
   const selected = await callPanel(ctx, agent, {
     action: 'init-select',
     path: workspace,
@@ -463,11 +498,11 @@ test('initialization state and the latest initialization context record are comp
     requirementSource: 'first source',
   })
   assert.equal(selected.ok, true, selected.text)
-  await waitIdle(agent)
+  await waitIdle(mainAgent)
 
   const now = new Date()
   const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-  const appended = await callTool(ctx, agent, 'superagent_context', {
+  const appended = await callTool(ctx, mainAgent, 'superagent_context', {
     id: 'init-2026-12-15-001',
     date,
     author: 'workspace-init',
@@ -492,7 +527,7 @@ test('initialization state and the latest initialization context record are comp
     range: 3,
   })
   assert.equal(reinitialize.ok, true, reinitialize.text)
-  await waitIdle(agent)
+  await waitIdle(mainAgent)
 
   const conflicted = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
   assert.equal(conflicted.ok, true, conflicted.text)
@@ -506,7 +541,7 @@ test('initialization state and the latest initialization context record are comp
 })
 
 test('re-initialization executes the latest user selection while status keeps file facts and conflict', async () => {
-  const { workspace, agent } = await createWorkspace('init-reinit-latest')
+  const { workspace, agent, mainAgent } = await createWorkspace('init-reinit-latest')
   const questions = []
   const off = ctx.on('user-questions/request', async (request) => {
     questions.push(request)
@@ -519,13 +554,13 @@ test('re-initialization executes the latest user selection while status keeps fi
 
     const first = await callPanel(ctx, agent, { action: 'init-select', path: workspace, range: 1 })
     assert.equal(first.ok, true, first.text)
-    await waitIdle(agent)
+    await waitIdle(mainAgent)
     const selectedDate = new Date(first.value.selectedAt)
     const date = `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, '0')}-${String(selectedDate.getDate()).padStart(2, '0')}`
 
     const contextOperations = await createSharedContextOperations()
     const recordA = await pluginModule.appendInitializationRecord(contextOperations, {
-      agent,
+      agent: mainAgent,
       id: 'init-reinit-a',
       date,
       range: 1,
@@ -560,7 +595,7 @@ test('re-initialization executes the latest user selection while status keeps fi
     )
     await assert.rejects(
       async () => await pluginModule.appendInitializationRecord(contextOperations, {
-        agent,
+        agent: mainAgent,
         id: 'init-reinit-range4',
         date,
         range: 4,
@@ -577,7 +612,7 @@ test('re-initialization executes the latest user selection while status keeps fi
     assert.equal(afterA.value.init.selection.range, 1)
 
     const questionsBeforeA = questions.length
-    const manualA = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    const manualA = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
     assert.equal(manualA.isError, false, manualA.text)
     assert.match(manualA.text, /Selected initialization range: 1/)
     assert.equal(questions.length, questionsBeforeA, 'an existing selection executes without asking again')
@@ -590,7 +625,7 @@ test('re-initialization executes the latest user selection while status keeps fi
     })
     assert.equal(reselect.ok, true, reselect.text)
     assert.equal(reselect.value.prompted, true)
-    await waitIdle(agent)
+    await waitIdle(mainAgent)
 
     const conflicted = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
     assert.equal(conflicted.ok, true, conflicted.text)
@@ -604,7 +639,7 @@ test('re-initialization executes the latest user selection while status keeps fi
     assert.ok(conflicted.value.init.conflict.fields.includes('requirementSource'))
 
     const questionsBeforeB = questions.length
-    const manualB = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    const manualB = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
     assert.equal(manualB.isError, false, manualB.text)
     assert.match(manualB.text, /Initialization range 2 \(Basic info \+ PRD\/design draft\) is selected/)
     assert.match(manualB.text, /Selected initialization range: 2/)
@@ -613,14 +648,14 @@ test('re-initialization executes the latest user selection while status keeps fi
     assert.equal(questions.length, questionsBeforeB, 'prepare does not ask again for a stored selection')
 
     assert.ok(
-      promptTexts(agent).some(text => (
+      promptTexts(mainAgent).some(text => (
         text.includes('Selected initialization range: 2')
         && text.includes('Requirement source: source B')
       )),
       'the panel prompt sent for the re-selection uses range B and its source',
     )
 
-    const statusTool = await callTool(ctx, agent, INIT_TOOL, { action: 'status' })
+    const statusTool = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'status' })
     assert.equal(statusTool.isError, false, statusTool.text)
     assert.match(statusTool.text, /Initialization range 1/)
     assert.match(statusTool.text, /Latest user selection: range 2/)
@@ -635,7 +670,7 @@ test('re-initialization executes the latest user selection while status keeps fi
 })
 
 test('unexpected user-question failures surface while close and timeout remain normal skips', async () => {
-  const { workspace, agent } = await createWorkspace('init-question-errors')
+  const { workspace, agent, mainAgent } = await createWorkspace('init-question-errors')
   const { UserQuestionError } = await import(
     pathToFileURL(join(host.install, '..', 'dsh-user-questions', 'lib', 'index.js')).href
   )
@@ -643,7 +678,7 @@ test('unexpected user-question failures surface while close and timeout remain n
     throw new UserQuestionError('question UI failed to render', 'PROVIDER_ERROR')
   })
   try {
-    const failed = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+    const failed = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
     assert.equal(failed.isError, true, 'a broken question provider is not a silent skip')
     assert.match(failed.text, /question UI failed to render/)
     const status = await callPanel(ctx, agent, { action: 'init-status', path: workspace })
@@ -652,7 +687,7 @@ test('unexpected user-question failures surface while close and timeout remain n
     off()
   }
 
-  const noProvider = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+  const noProvider = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
   assert.equal(noProvider.isError, true, 'a missing question answerer is reported')
   assert.match(noProvider.text, /answerer/i)
 
@@ -661,7 +696,7 @@ test('unexpected user-question failures surface while close and timeout remain n
       throw new UserQuestionError(`normal no-answer: ${code}`, code)
     })
     try {
-      const skipped = await callTool(ctx, agent, INIT_TOOL, { action: 'prepare' })
+      const skipped = await callTool(ctx, mainAgent, INIT_TOOL, { action: 'prepare' })
       assert.equal(skipped.isError, false, skipped.text)
       assert.match(skipped.text, /skipped or timed out/i)
     } finally {

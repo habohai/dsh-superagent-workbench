@@ -72,6 +72,15 @@
 - 同一 (Session, Workspace) 只注入一次，Host 重启/恢复后不重复；注入不唤醒会话、不改变工作目录；Worker 永不接收。
 - `superagent_context_brief` 可按需读取同一份规则生成的 brief。
 
+### 领域主责绑定（Domain Lead）
+
+- 绑定解析只发生在 Host（`src/workspace-operations.ts` 的 `resolveDomainLead`），面板命令与 `superagent_workspace` 工具触发同一实现，Client 不自行改绑定。`create` / `import`（复用）/ `migrate` 的 `confirmed: true` 落地完成后都会解析该 Workspace 的领域主责；**发起这些动作的会话永不被写入 `planningSessionId`，cwd 也不变**（总控因此不会被绑成领域主责）。
+- 没有领域主责（`planningSessionId` 为空，或它指向的会话已不存在、`ctx.agents.get` 取不到）→ 新建一个领域主责会话（`ctx.sessionController.create({ workspaceId })`）、写入绑定、`notifyBound`，并给该会话排队一条接手提示：新建 / 复用 / 迁移来源、仓库表与契约 tag 现状；`initEligible` 的 Workspace 还提示在该会话里用 `superagent_init` 的 `prepare` 选初始化范围（初始化范围的选择不移到发起者会话）。
+- 已有存活领域主责 → 动作返回「复用 / 新立」选择点（`binding.status = "choice-required"`、`planningSessionId` 为现有会话、`choices = ["reuse", "new"]`），此时不改绑定；调用方把用户选择作为 `binding: "reuse"` 或 `binding: "new"` 再调一次。`reuse` 沿用（`status = "reused"`）；`new` 新建并绑定一个会话（`status = "rebound"`、带 `previousPlanningSessionId`），旧会话从记录解绑、降为普通会话，**历史保留可读**，Workspace 数据不删除。
+- `planningSessionId` 指向的会话已不存在时按「没有领域主责」处理：新建会话并覆盖旧值，不把失效 id 当成可复用对象。
+- `create` / `import` / `migrate` 的可选参数 `binding`（`reuse` / `new`）只用于回答上述选择点；`migrate` 只有落地形态解析绑定（预览形态不解析）。`enter` / 面板 Take over 仍是显式绑定动作（调用者把自己绑上）。领域主责不因解绑而丢失历史：解绑只改 Workspace 记录的 `planningSessionId`。
+- 1:1 不变量（一个领域主责会话只绑一个 Workspace）由后续的 `enter` / `takeOver` 校验与读取侧解析保证；解绑后旧会话的面板角色回落到普通会话，不再出现在该 Workspace 的领域主责读取里。
+
 ### Task 与 Worker
 
 - Task 复用 `.scratch/<feature>/issues` 的票；triage `Status` 永不改动，插件只追加 `Execution` / `Worker` / `Reports`、`## Executions` 区，以及人显式推送或导入时写入的 `External`。

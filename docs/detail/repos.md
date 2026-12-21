@@ -41,6 +41,14 @@
   4. 其余（如只有 `.git` 而没有 `WORKSPACE.md`）→ `other`，建议 `reject`（拒绝并说明不是 ws 目录）。
 - `import` 只接受可复用的 Workspace：命中 `v1` 时一律拒绝并给出可读理由（旧 workbench 目录只允许迁移：原地接管会把契约仓读成 `dev`、丢失参考仓），拒绝发生在任何写入之前，旧目录字节不变；`empty` 走 `create`，`v1` 走 `migrate`（见下节），`other` 不是 Workspace 目录。
 
+### 领域主责绑定（新建 / 复用 / 迁移后）
+
+- 三条入口动作完成后都由 Host 统一解析该 Workspace 的领域主责，**发起动作的会话永不被写入 `planningSessionId`、cwd 不变**：`create`、`import`（复用）、`migrate` 的 `confirmed: true` 落地都会在同一个 `resolveDomainLead` 实现里完成绑定，面板与 Agent 工具共用，Client 不自行改绑定。
+- 没有领域主责（`planningSessionId` 为空，或它指向的会话已不存在、`ctx.agents.get` 取不到）→ Host 新建一个领域主责会话（`ctx.sessionController.create({ workspaceId })`）、写入绑定、`notifyBound`，并给该会话排队一条接手提示：说明这是新建 / 复用 / 迁移来的 Workspace，以及仓库表与契约 tag 现状（新建且尚无仓库时写明；初始化可用的 Workspace 另外提示调用 `superagent_init` 的 `prepare` 选择初始化范围）。
+- 已有存活领域主责 → 动作返回「复用 / 新立」选择点（结果里的 `binding.status` 为 `choice-required`、带现有 `planningSessionId` 与 `choices: ["reuse", "new"]`），此时不改任何绑定；调用方带上用户的选择重新调用该动作：`binding: "reuse"` 沿用现有会话（`status: "reused"`），`binding: "new"` 新建并绑定一个会话（`status: "rebound"`，`previousPlanningSessionId` 给出旧会话）。旧会话只是从记录里解绑、降为普通会话，**历史保留可读**，Workspace 数据不删除。
+- `planningSessionId` 指向的会话已不存在时按「没有领域主责」处理：新建会话并覆盖旧值，不把已失效的 id 当作可复用对象。
+- `create` / `import` / `migrate` 新增可选参数 `binding`（取值 `reuse` / `new`），只用来回答上述选择点；`migrate` 的预览形态不解析绑定，落地形态才解析。`enter` / 面板的 Take over 仍是显式绑定动作，由调用者把自己绑上；解绑与 1:1 约束见 tasks 域文档。
+
 ### 从旧 workbench 目录迁移识别（只读预览）
 
 - 入口：`superagent_workspace` 的 `migrate` action（面板走 `superagent-workspace` 命令的 `migrate` action，字段相同）：`path` 指旧 workbench 目录（如 `/Users/habo.hai/zdtc/code/ai-platform/feat-llm-evaluation-v2`），`target` 指将建的新 Workspace 路径（可选，预览仅回显、不会创建），`title` 默认沿用旧目录名。返回「新 Workspace（路径 / 标题）+ 每个仓库行（类型 / 来源 / 分支 / slot）+ 五级识别结果 + 警告」，给了 `target` 时另带 `approvalToken`。
@@ -57,8 +65,8 @@
 - `approvalToken` 是内容绑定的确认凭据：覆盖旧目录规范路径、`target`、`title` 与每一行的 `slot` / `类型` / `source` / `分支` / `目录`。`confirmed` 缺省、token 缺失、或预览已变化（旧目录或目标或行不同）时以 `invalid-request` 拒绝，错误里提示重新预览，且不写任何字节。Host 在落地时重新识别旧目录，落地的永远是当下这一份行，不会采用调用方回传的旧行。
 - 新 Workspace 沿用 `create` 的既有语义：`target` 必须不存在或为空目录（非空以 `workspace-exists` 拒绝，路径是文件以 `invalid-path` 拒绝）、标题须在已知 Workspace 中唯一（`workspace-title-duplicate`）、且必须位于旧目录之外（落在旧目录内以 `invalid-request` 拒绝，旧目录因此保持只读）。命中任一校验时还没有任何写入。
 - 校验通过后先建目录并写最小布局（`AGENTS.md`、`GLOSSARY.md`、`docs/`，以及带 v2 标记的空仓库表），再复用「接入仓库（批量）」的同一实现按识别结果逐行 `git clone` 到新 Workspace 根目录的 `<slot>`：类型沿用识别的 `dev` / `contract` / `reference`，分支沿用旧目录各仓库当时所在的分支，`契约 tag` 记为 `-`。因此同样继承批量接入的全部校验（slot 安全、表冲突、分支存在性）与「任一行失败整体回滚」。
-- 失败回滚：已克隆出的目录全部删除、仓库表不写；随后连新建的 Workspace 一起移除（若 `target` 原本是空目录，则清回空目录），插件记录、DSH 项目登记与会话绑定都不落地，会话工作目录还原。错误可读并指明哪一行（`Migration row <n> ("<slot>") failed: …`，如 `repository-add-failed` 的 `could not be fetched`），并说明旧 workbench 目录未被修改。
-- 成功：新 Workspace 已登记并绑定当前领域主责会话（`origin` 为 `created`、`initEligible` 为 false），仓库表是 v2 且每行 `类型` / `分支` 正确、`契约 tag` 为 `-`；契约仓的 tag 之后由人用 `superagent_contract_tag` 的 `set` 补，缺 tag 仍由 run 启动预检拦截；参考仓只读，不进入 `create_worktree` 的可写分配。旧目录（`WORKSPACE.md`、`.dsh-workspace.json`、各 worktree 状态）在预览与落地前后字节不变。
+- 失败回滚：已克隆出的目录全部删除、仓库表不写；随后连新建的 Workspace 一起移除（若 `target` 原本是空目录，则清回空目录），插件记录、DSH 项目登记与会话绑定都不落地。发起迁移的会话从未切换工作目录，因此无需还原。错误可读并指明哪一行（`Migration row <n> ("<slot>") failed: …`，如 `repository-add-failed` 的 `could not be fetched`），并说明旧 workbench 目录未被修改。
+- 成功：新 Workspace 已登记（`origin` 为 `created`、`initEligible` 为 false），并由 Host 新建并绑定一个领域主责会话——发起迁移的会话不绑定、cwd 不变，新领域主责收到接手提示（见「领域主责绑定」）。仓库表是 v2 且每行 `类型` / `分支` 正确、`契约 tag` 为 `-`；契约仓的 tag 之后由人用 `superagent_contract_tag` 的 `set` 补，缺 tag 仍由 run 启动预检拦截；参考仓只读，不进入 `create_worktree` 的可写分配。旧目录（`WORKSPACE.md`、`.dsh-workspace.json`、各 worktree 状态）在预览与落地前后字节不变。
 
 ### 移除仓库
 
