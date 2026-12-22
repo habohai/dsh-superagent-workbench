@@ -1056,6 +1056,56 @@ test('configuredFeishuGateway reads the active habo-assistant loader entry', () 
   assert.deepEqual(configuredFeishuGateway({} as Context), {})
 })
 
+test('a fiber-less disabled habo-assistant loader entry is unbound, not sendable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-disabled-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [gatewayBind('oc_p2p', SESSION)], { oc_p2p: { kind: 'p2p' } })
+    const fakeContext = (entries: readonly unknown[]): Context => ({
+      get: (name: string) => name === 'loader' ? { entries: () => entries } : undefined,
+    }) as unknown as Context
+    const configured = { botOpenId: GATEWAY_BOT, stateDir }
+    const directoryFor = (entries: readonly unknown[]): ConversationDirectory =>
+      createFeishuConversationDirectory({
+        controllerSessionId: SESSION,
+        gatewayConfig: () => configuredFeishuGateway(fakeContext(entries)),
+      })
+    const active = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', config: configured },
+      fiber: { state: FiberState.ACTIVE, effectiveConfig: configured },
+    }
+    // The active entry still resolves botOpenId / stateDir, so the grant is sendable.
+    assert.deepEqual(configuredFeishuGateway(fakeContext([active])), configured)
+    assert.equal(await directoryFor([active]).canSend({ chatId: 'oc_p2p' }), true)
+    // A disabled entry is never instantiated: no fiber, but its raw options still carry stale config.
+    const disabled = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', disabled: true, config: configured },
+      disabled: true,
+    }
+    assert.deepEqual(configuredFeishuGateway(fakeContext([disabled])), {})
+    const disabledDirectory = directoryFor([disabled])
+    assert.deepEqual(await disabledDirectory.listBySession(SESSION), [])
+    assert.equal(await disabledDirectory.resolve({ chatId: 'oc_p2p' }), undefined)
+    assert.equal(await disabledDirectory.canSend({ chatId: 'oc_p2p' }), false)
+    // Inherited disabled: the entry's own options stay enabled, and the loader's
+    // computed getter reports the owning group's disabled flag.
+    const inheritedDisabled = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', config: configured },
+      get disabled() { return true },
+    }
+    assert.deepEqual(configuredFeishuGateway(fakeContext([inheritedDisabled])), {})
+    assert.equal(await directoryFor([inheritedDisabled]).canSend({ chatId: 'oc_p2p' }), false)
+    // A fiber that is not ACTIVE (e.g. disposed after disabling) also does not count.
+    const disposed = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', config: configured },
+      fiber: { state: FiberState.DISPOSED, effectiveConfig: configured },
+    }
+    assert.deepEqual(configuredFeishuGateway(fakeContext([disposed])), {})
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('the gateway directory reads the default state dir and portfolio-controller.json', async () => {
   await withHome('notify-gateway-defaults', async (_root, home) => {
     await writeGatewayState(join(home, 'feishu-bot'), [gatewayBind('oc_p2p', SESSION)], {
