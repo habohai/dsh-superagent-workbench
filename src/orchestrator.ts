@@ -438,12 +438,15 @@ export async function refreshOrchestratorScopesFromGrants(): Promise<string[]> {
 }
 
 /**
- * The orchestrator Session naming rule: `orchestrator-<feature-slug>-<grant8>`.
+ * The orchestrator Session naming rule: `orchestrator-<feature-slug>-<id8>`.
  * Lower-case letters, digits and hyphens only, 1–32 characters, starting with
- * a letter, and never `lead`. The grant id suffix makes the name stable and
- * unique for the one grant the orchestrator holds.
+ * a letter, and never `lead`. The suffix is the first 8 characters of the id
+ * the name is derived from: the fixed orchestrator's Session id (pinned at
+ * first finalisation; stable for every later run of the feature), or the
+ * grant id on the grant-derived path.
  * @param feature - feature directory name.
- * @param grantId - id of the run grant bound to the orchestrator.
+ * @param grantId - the fixed orchestrator Session id (or a grant id on the
+ *   grant-derived path).
  * @returns a valid, deterministic orchestrator Session name.
  */
 export function orchestratorSessionName(feature: string, grantId: string): string {
