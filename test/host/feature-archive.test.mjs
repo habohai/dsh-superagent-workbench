@@ -612,3 +612,126 @@ test('legacy markers without Session ids: the migration backfills an archived fe
   assert.deepEqual([...afterRestore].sort(), [...archivedBefore].sort(),
     'unarchive after the backfill restores exactly the pre-archive set')
 })
+
+test('migrate(active) → archive → unarchive → archive keeps the migrated legacy orchestrators in the archive set', async () => {
+  const base = await freshDir('feature-archive-active-migration')
+  const root = join(base, 'active-migration-ws')
+  const agent = await createBoundLead(base, 'feature-archive-active-migration-agent', root, 'Active Migration Archive Workspace')
+  const canonical = await realpath(root)
+  const feature = 'active-migration-feature'
+  const oldOrchestrator = 'feature-archive-migrated-old-orchestrator'
+  const fixedOrchestrator = 'feature-archive-migrated-fixed-orchestrator'
+  const oldWorker = 'feature-archive-migrated-old-worker'
+  const ticketWorkers = ['feature-archive-migrated-worker-one', 'feature-archive-migrated-worker-two']
+  const otherFeatureOrchestrator = 'feature-archive-migrated-other-feature-orchestrator'
+  const unrelatedId = 'feature-archive-migrated-unrelated-session'
+
+  await writeFeature(root, feature, {
+    tickets: [{ number: '01', title: 'Migrated active session task', execution: 'done' }],
+  })
+  await writeSessionTicket(root, feature, '01', 'Migrated active session task', ticketWorkers)
+  await writePassReview(canonical, feature, `${feature}/01`, 1)
+
+  await newAgent(oldOrchestrator, base)
+  await newAgent(fixedOrchestrator, base)
+  for (const id of ticketWorkers) await newAgent(id, base)
+  await newAgent(unrelatedId, base)
+  await newAgent(otherFeatureOrchestrator, base)
+  await newAgent(oldWorker, base, {
+    origin: 'subagent', delegationDepth: 2, parentSession: oldOrchestrator,
+  })
+
+  // Two historical grants name the old one-run-one-orchestrator Sessions and
+  // the newest one becomes the fixed orchestrator; a second feature's grant
+  // must never leak into this feature's archive set.
+  const grantModule = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
+  const grantStore = new grantModule.RunGrantStore()
+  const legacyGrant = (id, orchestrator, issuedAt, featureName = feature) => ({
+    id,
+    workspace: canonical,
+    feature: featureName,
+    authorizedBy: String(agent.id),
+    orchestrator,
+    issuedAt,
+    expiresAt: '2026-12-30T00:00:00.000Z',
+    status: 'revoked',
+    revokedAt: issuedAt,
+    revokedReason: 'run-complete',
+  })
+  await grantStore.run(async (state) => {
+    state.grants['active-migration-grant-old'] = legacyGrant(
+      'active-migration-grant-old', oldOrchestrator, '2026-12-17T00:00:00.000Z',
+    )
+    state.grants['active-migration-grant-fixed'] = legacyGrant(
+      'active-migration-grant-fixed', fixedOrchestrator, '2026-12-19T00:00:00.000Z',
+    )
+    state.grants['active-migration-grant-other'] = legacyGrant(
+      'active-migration-grant-other', otherFeatureOrchestrator, '2026-12-20T00:00:00.000Z', 'other-feature',
+    )
+  })
+
+  const archivedBeforeMigration = [...archivedSessionSet()].sort()
+  const migrationModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href)
+  const migration = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace: canonical, feature })
+  assert.deepEqual(migration.adoptedOrchestrators.map(entry => entry.sessionId), [fixedOrchestrator],
+    'the most recent legacy orchestrator is adopted as the fixed one')
+  assert.deepEqual([...migration.archivedSessionIds].sort(), [oldOrchestrator, oldWorker].sort(),
+    'the migration archives the older orchestrator and the Worker below it')
+
+  const afterMigration = archivedSessionSet()
+  assert.equal(afterMigration.has(oldOrchestrator), true, 'the migrated old orchestrator is archived')
+  assert.equal(afterMigration.has(oldWorker), true, 'the old orchestrator Worker is archived')
+  assert.equal(afterMigration.has(fixedOrchestrator), false, 'the fixed orchestrator stays active after migration')
+  for (const id of ticketWorkers) {
+    assert.equal(afterMigration.has(id), false, `${id} stays active after migration`)
+  }
+
+  // archive after migrate: the marker / Session set must now also name the
+  // legacy orchestrator the migration archived, not only its Worker.
+  const expected = [fixedOrchestrator, oldOrchestrator, oldWorker, ...ticketWorkers]
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  const archivedSet = archivedSessionSet()
+  for (const id of expected) {
+    assert.equal(archivedSet.has(id), true, `${id} is archived with the feature`)
+  }
+  assert.equal(archivedSet.has(unrelatedId), false, 'an unrelated Session is never archived')
+  assert.equal(archivedSet.has(otherFeatureOrchestrator), false,
+    'another feature orchestrator is never archived by this feature')
+  assert.equal(archivedSet.has(String(agent.id)), false, 'the Domain Lead is not a feature Session')
+
+  const markerPath = join(root, '.scratch', feature, '.archive.json')
+  const marker = JSON.parse(await readFile(markerPath, 'utf8'))
+  assert.deepEqual([...marker.sessionIds].sort(), [...expected].sort(),
+    'the archive marker records every migrated legacy orchestrator with the fixed orchestrator and Workers')
+
+  // unarchive restores the legacy orchestrator too, not only the Workers.
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'unarchive-feature', feature })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  const afterRestore = archivedSessionSet()
+  for (const id of expected) {
+    assert.equal(afterRestore.has(id), false, `${id} is unarchived with the feature`)
+  }
+  assert.equal(afterRestore.has(unrelatedId), false)
+  assert.equal(afterRestore.has(otherFeatureOrchestrator), false)
+  assert.deepEqual([...afterRestore].sort(), archivedBeforeMigration,
+    'unarchive restores exactly the pre-migration archived Session set')
+
+  // Archive once more after the restore: the same complete set is closed again.
+  const archivedAgain = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature })
+  assert.equal(archivedAgain.isError, false, archivedAgain.text)
+  assert.equal(archivedAgain.result.value.archived, true)
+  const afterAgain = archivedSessionSet()
+  for (const id of expected) {
+    assert.equal(afterAgain.has(id), true, `${id} is archived again by the re-archive`)
+  }
+  assert.equal(afterAgain.has(unrelatedId), false)
+  assert.equal(afterAgain.has(otherFeatureOrchestrator), false)
+  const markerAgain = JSON.parse(await readFile(markerPath, 'utf8'))
+  assert.deepEqual([...markerAgain.sessionIds].sort(), [...expected].sort(),
+    'a re-archive after unarchive records the same complete Session set')
+  assert.deepEqual([...afterAgain].sort(), [...new Set([...archivedBeforeMigration, ...expected])].sort(),
+    'the re-archive archives the same set as the first archive')
+})

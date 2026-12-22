@@ -525,6 +525,26 @@ function failureMessage(error: unknown): string {
 }
 
 /**
+ * Distinct orchestrator Session ids named by a feature's run-grant history.
+ *
+ * The same fixed orchestrator Session can be named by one grant per run, so the
+ * ids are de-duplicated; a blank value or the `none` placeholder is skipped.
+ * @param grants - grant records for one Workspace feature.
+ * @returns orchestrator Session ids in first-seen order.
+ */
+function orchestratorIdsOf(grants: readonly RunGrantRecord[]): string[] {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const grant of grants) {
+    const id = typeof grant.orchestrator === 'string' ? grant.orchestrator.trim() : ''
+    if (id === '' || id.toLowerCase() === 'none' || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids
+}
+
+/**
  * Name the migration row a bulk-add failure came from, so the error the human
  * reads points at one recognized row instead of only an index.
  * @param error - failure thrown by add-repositories or a registration step.
@@ -983,9 +1003,16 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
 
   /**
    * Collect every Session associated with one feature's archive: its fixed
-   * orchestrator Session plus every Worker Session known from the tickets
+   * orchestrator Session, every legacy orchestrator Session named by its
+   * run-grant history, plus every Worker Session known from the tickets
    * (all `## Executions` entries, so historical runs count too), the run
-   * record's Worker references and the orchestrator's DSH subagent catalogs.
+   * record's Worker references and the orchestrators' Session header links and
+   * DSH subagent catalogs.
+   *
+   * The grant-derived orchestrators are the Sessions the legacy migration
+   * archived when it retired the non-fixed orchestrators of an active feature:
+   * reading them here keeps archive, unarchive and a later re-archive on the
+   * same Session set.
    *
    * Reads are best-effort: a missing or malformed auxiliary state file never
    * prevents the existing feature-archive flow from running.
@@ -1001,6 +1028,8 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     } catch (error) {
       ctx.logger.warn('superagent: reading the fixed orchestrator for %s failed: %o', feature, error)
     }
+    const orchestratorIds: string[] = []
+    if (orchestratorId !== undefined) orchestratorIds.push(orchestratorId)
     const workerIds: (string | undefined)[] = []
     for (const task of tasks) {
       workerIds.push(task.worker)
@@ -1015,15 +1044,43 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     } catch (error) {
       ctx.logger.warn('superagent: reading the run record for %s failed while collecting sessions: %o', feature, error)
     }
+    try {
+      const grants = Object.values((await new RunGrantStore().read()).grants)
+        .filter(grant => grant.workspace === root && grant.feature === feature)
+      for (const id of orchestratorIdsOf(grants)) {
+        if (!orchestratorIds.includes(id)) orchestratorIds.push(id)
+        workerIds.push(id)
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run grants for %s failed while collecting sessions: %o', feature, error)
+    }
     const descendantIds: string[] = []
-    if (orchestratorId !== undefined && typeof ctx.subagents?.listDescendants === 'function') {
+    if (orchestratorIds.length > 0) {
+      // The Session header's `parentSession` chain finds historical Workers
+      // even when an orchestrator's subagent catalog is unreadable, exactly
+      // like the legacy Session migration.
       try {
-        const rows = await ctx.subagents.listDescendants(SessionId(orchestratorId))
-        for (const row of rows) {
-          if (row.kind === 'child') descendantIds.push(String(row.id))
-        }
+        const links = (await ctx.sessionQuery.filterSessions([])).map((record): SessionParentLink => {
+          const parent = record.header.parentSession
+          return parent === undefined
+            ? { sessionId: String(record.header.id) }
+            : { sessionId: String(record.header.id), parentSessionId: String(parent) }
+        })
+        descendantIds.push(...sessionDescendantIds(links, orchestratorIds))
       } catch (error) {
-        ctx.logger.warn('superagent: listing descendant sessions of orchestrator %s failed: %o', orchestratorId, error)
+        ctx.logger.warn('superagent: listing sessions for %s failed while collecting descendants: %o', feature, error)
+      }
+      if (typeof ctx.subagents?.listDescendants === 'function') {
+        for (const id of orchestratorIds) {
+          try {
+            const rows = await ctx.subagents.listDescendants(SessionId(id))
+            for (const row of rows) {
+              if (row.kind === 'child') descendantIds.push(String(row.id))
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: listing descendant sessions of orchestrator %s failed: %o', id, error)
+          }
+        }
       }
     }
     return featureArchiveSessionIds({ orchestratorId, workerIds, descendantIds })
@@ -1232,19 +1289,6 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         }
       }
       return { applied, failures }
-    }
-
-    /** Distinct orchestrator Session ids named by a feature's grant history. */
-    function orchestratorIdsOf(grants: readonly RunGrantRecord[]): string[] {
-      const ids: string[] = []
-      const seen = new Set<string>()
-      for (const grant of grants) {
-        const id = typeof grant.orchestrator === 'string' ? grant.orchestrator.trim() : ''
-        if (id === '' || id.toLowerCase() === 'none' || seen.has(id)) continue
-        seen.add(id)
-        ids.push(id)
-      }
-      return ids
     }
 
     /** Feature directories under `.scratch/` carrying an archive marker. */
