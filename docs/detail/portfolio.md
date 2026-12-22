@@ -166,3 +166,7 @@
 ### 写范围占用与自动调度（agent-robustness/43）
 
 - `scanPortfolioAutoSchedule` 不另起一套判定：它读的 `TaskOperations.readiness` 会把与本 Workspace `running` / `review` 票写范围相交的 ready 票从 ready frontier 移走（原因 `等 <票号> 的 <文件> 落地`），因此 `featureNeedsRun` 为 false，该 feature 本 tick 以 `no-ready-task` 跳过、不会唤醒总控。持有票 `done` / `dropped` 后的下一次扫描重新读取票面即可恢复候选，无缓存；解析失败或缺 `写范围` 的票保守放行（只记 warning）。详见 [运行编排](runs.md) 的「派发前的写范围交集检查」。
+
+#### 决策记录：授予 run 权限后的调度反馈（agent-robustness/44）
+
+授予 run 权限与「此刻有没有活可派」是两件事：scope 里没有 ready 票时，自动调度收到 AUTO_SCHEDULE 也无事可派。`agent-robustness/44` 在总控 run 权限区授权成功后，对 scope 里每个 `(workspace, feature)` 当场给出一行只读反馈（有 ready 票 → 自动调度会派；无 → 原因），细节与文案见 `docs/detail/client.md` 的同名决策记录。Host / portfolio 侧不变：不新增 `authority` read action、不改 `portfolio-run-authority.json` 的字段与 grant / revoke 语义、不改自动调度的扫描与唤醒规则；面板仍然只读 `authority` 路由一次返回的 `status` 与 `options.workspaces[].featureStates`（已有的 `hasSpec` / `stage` / `flags` / `counts` / `tasks[].execution` / `schedulability`），用共享的 schedulability verdict 判定「有 ready 票（或 review 待集成 / 验证失败待重验）→ 自动调度会派」，其余原因来自既有 feature-state 分类（`draft` / `blocked` / 全 done / 无 spec 等），不新增查询，也不在 Host 侧重算或持久化任何东西。测试见 `test/client-authority.test.ts` 与 `test/portfolio-run-authority.test.ts`。
