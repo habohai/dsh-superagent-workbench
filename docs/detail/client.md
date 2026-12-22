@@ -227,3 +227,14 @@ cycle 10 的 finding：`running` / `waiting` 的 feature 不清零 `counts.ready
 2. **一处票号比较。** `src/client/panel.tsx` 的 `compareTicketIdsNewestFirst` 解析 id 末尾的数字票号并降序比较（同号或没有数字时保持完整 id 升序）；`compareNeedYouRows`、`ticketBoardRows` 与编排者的 `view.tickets` 渲染共用它。`src/run-activity.ts` 的 `readTickets` 和 `src/client/run-activity.tsx` 也按数字票号降序输出（Host 的 `tasks.list` / `loadTickets` 本身仍是票号升序的工具列表，不在工作台显示范围）。
 3. **测试。** `test/client-need-you.test.ts` 断言派生行仍在最前且票号降序；`test/client-authority.test.ts` 断言编排者票进度首行是最高票号 `demo/04`；`test/client-schedulability.test.ts` 断言看板的进行中 / 等待中组按 `zeta/03 → zeta/01 → alpha/03 → alpha/01 → beta/02 → beta/01` 排序，同时 Workspace 标题（Ann → Zed）与 feature 名（alpha → beta）保持升序；`test/client-run-activity.test.ts` 断言展开的票行降序；`test/host/run-activity-route.test.mjs` 断言 run 列表 newest-updated first 且读出的票行降序。
 >>>>>>> task/agent-robustness/42-newest-first-lists
+
+#### 决策记录：「待你处理」needs-decision 行的「回答」控件（need-you-ownership/02）
+
+`needs-decision` 的 human 行此前只有文字指引；本票落地第一套行内控件「回答」，复用 `superagent_task answer` 的同一个 Host 操作。
+
+1. **谁有「回答」。** 只有 `owner === 'human'`、`rowKind === 'ticket'` 且 kind 为 `needs-decision` 的行渲染按钮 `data-need-you-answer-open=<ticket>`（文案 `needYou.answer.open`，`aria-label` 取 `needYou.answer.openAria`）；domain-lead 行、派生行、其它 kind 的行都不渲染这个按钮。判定在 `src/client/need-you-actions.ts` 的 `needYouAnswerAvailable`，`data-need-you-actions` 槽在 human 行上的既有位置不变。
+2. **行内输入。** 点击「回答」在该行展开 `data-need-you-answer`：单行输入 `data-need-you-answer-input`、提交 `data-need-you-answer-submit`、取消 `data-need-you-answer-cancel`。输入为空或只有空白时点击提交不发请求，在行内 `role="alert"` 的 `data-need-you-answer-error` 显示 `needYou.answer.empty`，重新输入即清除；文案有 zh/en 两份。
+3. **同一条 Host 路径。** 提交走 `superagent-workspace` 的新 `answer-task` action（`feature`、`task`、`answer`；总控的跨 Workspace 行另带显式 `workspace` root），`src/command.ts` 校验后调用 `TaskOperations.answer`，即 `superagent_task answer` 用的同一个方法，没有第二条回答路径。成功时票回到 `pending`、`## Executions` 追加 `answered` 记录；面板随即从列表删掉该行并 `refresh(true)` 重新读 `need-you`，该行消失。
+4. **失败可读。** Host 的错误（票不存在 / 票不在 `needs-decision` 等）原文显示在该行的 `data-need-you-answer-error`（`role="alert"`），表单与输入保留，提交按钮恢复可重试。
+5. **重复提交。** 提交中提交 / 取消 / 输入都 `disabled`，按钮文案改为 `needYou.answer.submitting`；同时用按 `workspace + ticket id` 键控的同步 `Set` 锁拦截在 React 重渲染完成前的第二次点击，一份回答只发一个 `answer-task` 请求。Host 的 `answer` 本就在 `locked` 内串行化，票回到 `pending` 后再提交会被状态读取拒绝，不会写第二条回答。
+6. **测试。** `test/client-need-you.test.ts` 覆盖只有 human needs-decision ticket 行有按钮（zh/en 与 aria-label）、点开输入 → 提交 → `answer-task` 请求 → 刷新的 `need-you` 行消失、空回答与仅空白回答的行内拒绝、Host 错误原文回显、提交中禁用与重复点击只写一次；`test/need-you-answer-command.test.ts` 用真实 `createTaskOperations` 走 `superagent-workspace` 的 `answer-task` handler，断言票回到 `pending`、`need-you` 行消失、空回答 / 缺票的可读错误与解析语法。

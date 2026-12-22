@@ -43,6 +43,7 @@ type WorkspaceAction =
   | 'init-claim'
   | 'init-select'
   | 'need-you'
+  | 'answer-task'
   | 'controller-session'
   | 'add-repositories'
   | 'migrate'
@@ -64,6 +65,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-claim',
   'init-select',
   'need-you',
+  'answer-task',
   'controller-session',
   'add-repositories',
   'migrate',
@@ -93,8 +95,14 @@ interface WorkspaceCommandRequest {
   /** The preview's content-bound token the confirmed apply must echo. */
   approvalToken?: string
   repo?: string
-  /** Requirement directory name for run-requirement. */
+  /** Requirement directory name for run-requirement, archive-feature and answer-task. */
   feature?: string
+  /** Ticket id (`<feature>/<NN>`) for the answer-task action. */
+  task?: string
+  /** The human answer text for the answer-task action. */
+  answer?: string
+  /** Explicit Workspace root for an answer-task sent by the controller. */
+  workspace?: string
 }
 
 function requestError(message: string): WorkspaceOperationError {
@@ -162,7 +170,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
     'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
-    'feature', 'confirmed', 'approvalToken',
+    'feature', 'confirmed', 'approvalToken', 'task', 'answer', 'workspace',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -220,6 +228,19 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (feature !== undefined && (typeof feature !== 'string' || feature.trim() === '' || feature.length > 200)) {
     throw requestError('feature must be a non-empty string of at most 200 characters.')
   }
+  const task = record.task
+  if (task !== undefined && (typeof task !== 'string' || task.trim() === '' || task.length > 200)) {
+    throw requestError('task must be a non-empty string of at most 200 characters.')
+  }
+  const answer = record.answer
+  if (answer !== undefined && (typeof answer !== 'string' || answer.length > 20000)) {
+    throw requestError('answer must be a string of at most 20000 characters.')
+  }
+  const workspace = record.workspace
+  if (workspace !== undefined
+    && (typeof workspace !== 'string' || workspace.trim() === '' || workspace.length > 4096)) {
+    throw requestError('workspace must be a non-empty string of at most 4096 characters.')
+  }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
@@ -273,6 +294,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     if (feature === undefined) throw requestError('feature is required for run-requirement.')
   } else if (typedAction === 'archive-feature' || typedAction === 'unarchive-feature') {
     if (feature === undefined) throw requestError(`feature is required for ${typedAction}.`)
+  } else if (typedAction === 'answer-task') {
+    if (feature === undefined) throw requestError('feature is required for answer-task.')
+    if (task === undefined) throw requestError('task is required for answer-task.')
+    if (answer === undefined) throw requestError('answer is required for answer-task.')
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined) {
+      throw requestError('answer-task accepts only feature, task, answer, and workspace.')
+    }
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
   }
@@ -282,8 +312,18 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (feature !== undefined
     && typedAction !== 'run-requirement'
     && typedAction !== 'archive-feature'
-    && typedAction !== 'unarchive-feature') {
-    throw requestError(`feature is only supported for run-requirement, archive-feature or unarchive-feature, not ${typedAction}.`)
+    && typedAction !== 'unarchive-feature'
+    && typedAction !== 'answer-task') {
+    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature or answer-task, not ${typedAction}.`)
+  }
+  if (task !== undefined && typedAction !== 'answer-task') {
+    throw requestError(`task is only supported for answer-task, not ${typedAction}.`)
+  }
+  if (answer !== undefined && typedAction !== 'answer-task') {
+    throw requestError(`answer is only supported for answer-task, not ${typedAction}.`)
+  }
+  if (workspace !== undefined && typedAction !== 'answer-task') {
+    throw requestError(`workspace is only supported for answer-task, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import' && typedAction !== 'migrate') {
     throw requestError(`title is only supported for create, import or migrate, not ${typedAction}.`)
@@ -329,6 +369,9 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(approvalToken === undefined ? {} : { approvalToken }),
     ...(repo === undefined ? {} : { repo }),
     ...(feature === undefined ? {} : { feature }),
+    ...(task === undefined ? {} : { task }),
+    ...(answer === undefined ? {} : { answer }),
+    ...(workspace === undefined ? {} : { workspace }),
   }
 }
 
@@ -409,6 +452,19 @@ async function executeRequest(
       })
     case 'need-you':
       return await taskOperations.needYou({ agent, signal })
+    case 'answer-task':
+      // The human 回答 control reuses the exact operation behind
+      // `superagent_task answer`; it records the answer and returns the
+      // needs-decision Task to pending. A controller row names its explicit
+      // Workspace root; a bound Domain Lead lets the Session binding resolve it.
+      return await taskOperations.answer({
+        agent,
+        feature: request.feature ?? '',
+        task: request.task ?? '',
+        answer: request.answer ?? '',
+        ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
+        signal,
+      })
     case 'controller-session':
       return await controller.ensure({ agent, signal })
     case 'add-repositories':
