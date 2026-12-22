@@ -637,7 +637,6 @@ export interface CheckCandidateOptions {
   workspace?: string
 }
 
-/** Read a stored conversion pointer; anything but a non-empty string is empty. */
 /** Canonical class identity for the files list: normalised, de-duplicated, sorted. */
 function canonicalClassFiles(files: readonly string[] | undefined): string[] {
   const canonical = new Set<string>()

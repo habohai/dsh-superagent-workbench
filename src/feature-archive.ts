@@ -350,9 +350,9 @@ export async function restoreFeatureContentFromArchive(
     restored.issues = true
   }
 
-  // The summary is a derived page, not archived data. Remove it only when the
-  // cold directory has nothing else left, so an interrupted move can never
-  // delete a ticket.
+  // The summary is a derived page, not archived data: on unarchive it is
+  // regenerated from the restored spec, so it is removed on its own and the cold
+  // directory is only dropped when nothing else is left in it.
   const summaryPath = join(archiveDirectory, FEATURE_ARCHIVE_SUMMARY_NAME)
   if (await isFile(summaryPath)) {
     await rm(summaryPath, { force: true })
