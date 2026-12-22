@@ -824,6 +824,31 @@ test('status separates unfinished finalised Tasks from unfinalised drafts', asyn
   }
 })
 
+test('a dropped ticket is a human cancellation and does not block the overall review', async () => {
+  const h = await harness({
+    tasks: [
+      doneTask('01'),
+      task({ number: '02', execution: 'dropped', eligibility: 'not-pending', ready: false }),
+    ],
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.reviewable, true, 'a dropped ticket does not keep the review gate closed')
+    assert.deepEqual([...status.unfinishedTaskIds], [], 'a dropped ticket is not unfinished work')
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.review?.verdict, 'pass')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
 test('draft -> pending immediately rejoins the review gate and the next pass covers it', async () => {
   const h = await harness({ tasks: [doneTask('01'), draftTask('02')] })
   try {

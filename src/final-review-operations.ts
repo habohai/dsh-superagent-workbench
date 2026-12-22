@@ -482,7 +482,10 @@ function taskReadiness(tasks: readonly TaskView[]): TaskReadiness {
   // part of the current Task set, so it cannot make the gate "not ready". It
   // stays in `drafts` so the closeout can list it explicitly.
   const { finalised, drafts } = partitionFinalisedTasks(tasks)
-  const nonDone = finalised.filter(task => task.execution !== 'done')
+  // A dropped ticket is a human decision to cancel it, not unfinished work:
+  // counting it would mean a feature can never pass the overall review once a
+  // ticket was cancelled.
+  const nonDone = finalised.filter(task => task.execution !== 'done' && task.execution !== 'dropped')
   const notIntegrated = finalised.filter(task => task.execution === 'done' && !isIntegrated(task))
   return {
     finalised,
