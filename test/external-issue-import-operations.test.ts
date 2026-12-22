@@ -141,6 +141,8 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
         changed: true,
         file: match.file,
         matches: [],
+        experience: [],
+        experienceHint: '',
       }
     },
   }

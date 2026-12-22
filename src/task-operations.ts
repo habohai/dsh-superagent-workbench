@@ -77,6 +77,22 @@ import {
   normalizeCauseFiles,
 } from './cause-attribution.js'
 import type { CauseValue } from './cause-attribution.js'
+import {
+  EXPERIENCE_TIMEOUT_MS,
+  experienceCauseForRunStop,
+  experienceRecordsFromRepairs,
+  rankExperienceRecords,
+  renderExperienceHint,
+  renderExperienceSummary,
+  summarizeExperience,
+  withExperienceTimeout,
+} from './experience-injection.js'
+import type {
+  ExperienceMatch,
+  ExperienceRecord,
+} from './experience-injection.js'
+import { RepairRequestStore } from './repair-requests.js'
+import type { RepairRequestState } from './repair-requests.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -620,11 +636,32 @@ export interface TaskBugMatch {
   reasons: string[]
 }
 
+/**
+ * Injection A fields shared by the bug pre-check and the bug write.
+ *
+ * Both are always present: `experience` is `[]` and `experienceHint` is `''`
+ * when nothing matched, so a caller can test the hint and print absolutely
+ * nothing on a miss. The lookup is best effort: a read failure or a timeout
+ * becomes a warning and these empty values, never a failed ticket creation.
+ */
+export interface TaskExperienceFields {
+  /** At most three related history entries, ordered by relevance. */
+  experience: ExperienceMatch[]
+  /** Rendered hint block, or `''` when nothing matched. */
+  experienceHint: string
+}
+
 /** Input for listing near-duplicate tickets for a reported bug. */
 export interface TaskBugMatchInput extends TaskQueryInput {
   title: string
   phenomenon?: string
   regressionOf?: string
+  /**
+   * Write-scope files of the ticket being written, used as injection A's
+   * primary retrieval key. An explicit empty list is legal and falls back to
+   * the title keywords.
+   */
+  files?: string[]
 }
 
 /** Input for creating one local bug Task ticket. */
@@ -640,14 +677,14 @@ export interface TaskBugReportInput extends TaskBugMatchInput {
 }
 
 /** Result of listing near-duplicate tickets. */
-export interface TaskBugMatchResult {
+export interface TaskBugMatchResult extends TaskExperienceFields {
   workspace: string
   feature: string
   matches: TaskBugMatch[]
 }
 
 /** Result of creating one bug ticket. */
-export interface TaskBugReportResult extends TaskMutationResult {
+export interface TaskBugReportResult extends TaskMutationResult, TaskExperienceFields {
   file: string
   matches: TaskBugMatch[]
 }
@@ -786,6 +823,25 @@ function requiredBugText(value: unknown, label: string): string {
 
 function optionalBugText(value: unknown): string {
   return typeof value === 'string' ? value.trim().replace(/\s*\r?\n\s*/gu, ' ') : ''
+}
+
+/**
+ * Validate one injection A write-scope list. An absent list means "title only";
+ * an explicit empty list is legal; an entry that is not a non-empty single-line
+ * path is rejected before any ticket write.
+ * @param value - raw files from a tool call.
+ * @returns the de-duplicated path list, never undefined.
+ */
+function normalizeBugFiles(value: unknown): string[] {
+  if (value === undefined) return []
+  try {
+    return normalizeCauseFiles(value)
+  } catch (error) {
+    if (error instanceof CauseAttributionError) {
+      throw new TaskOperationError('invalid-bug-report', error.message, error.details)
+    }
+    throw error
+  }
 }
 
 function normalizeImportedVerdict(
@@ -1419,19 +1475,144 @@ async function writeAtomic(path: string, content: string): Promise<void> {
 }
 
 /**
+ * Optional seams for the experience pool. Omitted values use the real
+ * repair-request store, the default timeout and the Host logger, so existing
+ * callers keep working unchanged.
+ */
+export interface TaskExperienceDeps {
+  /** Repair-request ledger read seam; defaults to the real store. */
+  repairs?: { read(): Promise<RepairRequestState> }
+  /** Budget for one best-effort ledger read; defaults to {@link EXPERIENCE_TIMEOUT_MS}. */
+  timeoutMs?: number
+  /** Readable warning sink for a failed lookup; defaults to the Host logger. */
+  warn?: (message: string, detail?: unknown) => void
+}
+
+/** Resolve injection B's cause and files for one blocked ticket. */
+function blockedExperienceKey(task: TaskView): { cause: CauseValue; files: string[] } {
+  const latest = latestExecutionEntry(task.executionEntries)
+  const cause: CauseValue = latest?.cause === undefined || latest.cause === ''
+    ? task.blockedCause === 'integration-conflict'
+      ? 'race'
+      : task.blockedCause === 'verification-failed'
+        ? 'code'
+        : ''
+    : latest.cause
+  return { cause, files: readCauseFilesForExperience(latest?.files) }
+}
+
+function readCauseFilesForExperience(files: readonly string[] | undefined): string[] {
+  if (files === undefined) return []
+  return files.filter(file => typeof file === 'string' && file.trim() !== '')
+}
+
+/** One blocked ticket's injection B sentence, or `''` when there is no history. */
+function blockedExperienceSummary(
+  task: TaskView,
+  records: readonly ExperienceRecord[],
+  language: HostLanguage,
+): string {
+  if (task.execution !== 'blocked') return ''
+  const key = blockedExperienceKey(task)
+  return renderExperienceSummary(summarizeExperience(records, key), language)
+}
+
+/**
+ * Append injection B to the blocked ticket's existing reason text. The reasons
+ * array keeps its length: the sentence is appended to the last existing reason
+ * instead of becoming a new row, so every current message/row count is
+ * unchanged.
+ */
+function withBlockedExperience(
+  task: TaskView,
+  records: readonly ExperienceRecord[],
+  language: HostLanguage,
+): TaskView {
+  const summary = blockedExperienceSummary(task, records, language)
+  // A blocked Task always carries at least one reason (`execution is blocked`).
+  // Never create the first one here: injection B only expands existing copy.
+  if (summary === '' || task.reasons.length === 0) return task
+  const reasons = [...task.reasons.slice(0, -1), `${task.reasons.at(-1)}; ${summary}`]
+  return { ...task, reasons }
+}
+
+/**
+ * Append injection B to one derived run row's existing message. The row count
+ * and the message count stay exactly as they were; only the copy grows.
+ */
+function withRunExperience(
+  row: NeedYouTaskRow,
+  record: WorkspaceRunRecord,
+  cause: CauseValue,
+  viewById: ReadonlyMap<string, TaskView>,
+  records: readonly ExperienceRecord[],
+  language: HostLanguage,
+): NeedYouTaskRow {
+  if (cause === '') return row
+  const stopTaskId = record.stopTaskId ?? ''
+  const stopTask = stopTaskId === '' ? undefined : viewById.get(stopTaskId)
+  const latest = stopTask === undefined ? undefined : latestExecutionEntry(stopTask.executionEntries)
+  const summary = renderExperienceSummary(
+    summarizeExperience(records, { cause, files: readCauseFilesForExperience(latest?.files) }),
+    language,
+  )
+  if (summary === '') return row
+  return {
+    ...row,
+    title: `${row.title}\n${summary}`,
+    reasons: [`${row.reasons[0] ?? row.title}\n${summary}`],
+  }
+}
+
+/**
  * Create the plugin's Task operation surface.
  * @param ctx - real Host context.
  * @param workspaceOperations - T02's shared Workspace operations and binding store.
  * @param planningSignal - optional signal fired after a write moved a ticket to
  *   a person state; the Host wires this to the Domain Lead wake-up.
+ * @param experience - optional experience-pool seams (ledger read, timeout, warning).
  * @returns serialized Task operations for the bound Domain Lead.
  */
 export function createTaskOperations(
   ctx: Context,
   workspaceOperations: WorkspaceOperations,
   planningSignal?: TaskPlanningSignal,
+  experience: TaskExperienceDeps = {},
 ): TaskOperations {
   const queues = new Map<string, Promise<void>>()
+  const language = hostLanguage(ctx)
+  const repairs = experience.repairs ?? new RepairRequestStore()
+  const experienceTimeoutMs = experience.timeoutMs ?? EXPERIENCE_TIMEOUT_MS
+  const warnExperience = experience.warn ?? ((message: string, detail?: unknown) => {
+    ctx.logger.warn(message, detail)
+  })
+
+  /**
+   * Read the experience pool for one Workspace. Failure and timeout are
+   * deliberately non-fatal: the caller warns and continues with no history, so
+   * a ticket write or a status read is never blocked by this lookup.
+   */
+  async function readExperience(root: string): Promise<ExperienceRecord[]> {
+    try {
+      const state = await withExperienceTimeout(() => repairs.read(), experienceTimeoutMs)
+      return experienceRecordsFromRepairs(Object.values(state.requests), root)
+    } catch (error) {
+      warnExperience(
+        'superagent: reading the experience pool failed; continuing without it',
+        error,
+      )
+      return []
+    }
+  }
+
+  /**
+   * One lazy read per operation call: an operation that inspects several
+   * features or a blocked ticket plus a run row reads the ledger once.
+   */
+  function experienceLoader(root: string): () => Promise<ExperienceRecord[]> {
+    let pending: Promise<ExperienceRecord[]> | undefined
+    return () => (pending ??= readExperience(root))
+  }
 
   function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
     const previous = queues.get(root) ?? Promise.resolve()
@@ -1462,8 +1643,22 @@ export function createTaskOperations(
     })
   }
 
-  async function viewsFor(root: string, feature: string, tickets: LoadedTicket[]) {
-    return tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+  /**
+   * Build the Task views and, when any ticket is blocked, append injection B
+   * to that ticket's existing reason text. The loader is opt-in so a caller
+   * that never reads blocked tickets pays no ledger read at all.
+   */
+  async function viewsFor(
+    root: string,
+    feature: string,
+    tickets: LoadedTicket[],
+    loadExperience?: () => Promise<ExperienceRecord[]>,
+  ): Promise<TaskView[]> {
+    const views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+    if (loadExperience === undefined || !views.some(task => task.execution === 'blocked')) return views
+    const records = await loadExperience()
+    if (records.length === 0) return views
+    return views.map(task => withBlockedExperience(task, records, language))
   }
 
   /**
@@ -1511,7 +1706,11 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
-        return { workspace: root, feature, tasks: await viewsFor(root, feature, tickets) }
+        return {
+          workspace: root,
+          feature,
+          tasks: await viewsFor(root, feature, tickets, experienceLoader(root)),
+        }
       })
     },
 
@@ -1527,13 +1726,19 @@ export function createTaskOperations(
       }
       const tickets = await loadTickets(workspace, feature)
       input.signal?.throwIfAborted()
-      return { workspace, feature, tasks: await viewsFor(workspace, feature, tickets) }
+      return {
+        workspace,
+        feature,
+        tasks: await viewsFor(workspace, feature, tickets, experienceLoader(workspace)),
+      }
     },
 
     async needYou(input) {
-      const language = hostLanguage(ctx)
       return await locked(input, async (root) => {
         const tasks: NeedYouTaskRow[] = []
+        const loadExperience = experienceLoader(root)
+        /** Current Task views by id, used by injection B's run rows. */
+        const viewById = new Map<string, TaskView>()
         /** Features whose every ticket already reached `done`. */
         const completed = new Set<string>()
         /** Current ticket ids per feature, used to decide run-record convergence. */
@@ -1552,15 +1757,23 @@ export function createTaskOperations(
             if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
             throw error
           }
-          const views = await viewsFor(root, feature, tickets)
+          const views = await viewsFor(root, feature, tickets, loadExperience)
           featureTaskIds.set(feature, views.map(view => view.id))
           if (views.length > 0 && views.every(task => task.execution === 'done')) completed.add(feature)
           for (const task of views) {
+            viewById.set(task.id, task)
             if (task.stage !== 'person') continue
+            const hint = needYouRowHint(needYouTicketKind(task), language)
+            // Injection B: the summary is appended to the existing hint, never
+            // a new row. A ticket without matching history keeps the hint
+            // byte-identical.
+            const summary = task.execution === 'blocked'
+              ? blockedExperienceSummary(task, await loadExperience(), language)
+              : ''
             tasks.push({
               ...task,
               rowKind: 'ticket',
-              hint: needYouRowHint(needYouTicketKind(task), language),
+              hint: summary === '' ? hint : `${hint} ${summary}`,
             })
           }
         }
@@ -1632,10 +1845,18 @@ export function createTaskOperations(
           }
           for (const record of Object.values(runState.runs)) {
             if (record.workspace !== root) continue
+            const cause = experienceCauseForRunStop(record.stopReason)
+              || (record.status === 'needs-decision' ? 'code' : '')
             if (record.status === 'needs-decision') {
-              tasks.push(runNeedsDecisionView(record, language))
+              const row = runNeedsDecisionView(record, language)
+              tasks.push(cause === ''
+                ? row
+                : withRunExperience(row, record, cause, viewById, await loadExperience(), language))
             } else if (record.status === 'stopped' && record.stopReason === 'dispatch-failed') {
-              tasks.push(runDispatchFailedView(record, language))
+              const row = runDispatchFailedView(record, language)
+              tasks.push(cause === ''
+                ? row
+                : withRunExperience(row, record, cause, viewById, await loadExperience(), language))
             }
           }
         } catch (error) {
@@ -1649,7 +1870,7 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
-        const tasks = await viewsFor(root, feature, tickets)
+        const tasks = await viewsFor(root, feature, tickets, experienceLoader(root))
         return {
           workspace: root,
           feature,
@@ -1665,10 +1886,15 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
+        const view = buildTaskView(ticket, tickets, feature)
+        if (view.execution !== 'blocked') {
+          return { workspace: root, feature, task: view }
+        }
+        const records = await experienceLoader(root)()
         return {
           workspace: root,
           feature,
-          task: buildTaskView(ticket, tickets, feature),
+          task: records.length === 0 ? view : withBlockedExperience(view, records, language),
         }
       })
     },
@@ -2307,8 +2533,11 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       const title = requiredBugText(input.title, 'Bug title')
       const phenomenon = optionalBugText(input.phenomenon)
+      const files = normalizeBugFiles(input.files)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
+        const records = await experienceLoader(root)()
+        const experience = rankExperienceRecords(records, { files, title })
         return {
           workspace: root,
           feature,
@@ -2317,6 +2546,8 @@ export function createTaskOperations(
             ...(phenomenon === '' ? {} : { phenomenon }),
             ...(input.regressionOf === undefined ? {} : { regressionOf: input.regressionOf }),
           }),
+          experience,
+          experienceHint: renderExperienceHint(experience, language),
         }
       })
     },
@@ -2324,6 +2555,7 @@ export function createTaskOperations(
     async reportBug(input) {
       const feature = normalizeFeature(input.feature)
       const title = requiredBugText(input.title, 'Bug title')
+      const files = normalizeBugFiles(input.files)
       const phenomenon = requiredBugText(input.phenomenon, 'Phenomenon')
       const reproduction = requiredBugText(input.reproduction, 'Reproduction steps')
       const expected = requiredBugText(input.expected, 'Expected behavior')
@@ -2474,6 +2706,11 @@ export function createTaskOperations(
           )
         }
         signalSchedulingWake(root, feature, created.number, 'ticket-added')
+        // Injection A runs strictly after the ticket exists. The ledger read is
+        // bounded and its failure is a warning plus an empty hint, so a broken
+        // or slow experience pool can never block or undo ticket creation.
+        const records = await experienceLoader(root)()
+        const experience = rankExperienceRecords(records, { files, title })
         return {
           workspace: root,
           feature,
@@ -2481,6 +2718,8 @@ export function createTaskOperations(
           changed: true,
           file: `.scratch/${feature}/issues/${fileName}`,
           matches,
+          experience,
+          experienceHint: renderExperienceHint(experience, language),
         }
       })
     },

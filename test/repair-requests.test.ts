@@ -977,3 +977,61 @@ test('reading the check-candidate list never creates or rewrites the ledger', as
     )
   })
 })
+
+test('a stored convertedTo survives a fresh read, degrades to one line, and a blank value means not governed', async () => {
+  await withHome('repair-converted-to', async () => {
+    const store = new RepairRequestStore()
+    const governed = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'A merge conflict was caused by a concurrent head move.',
+      cause: 'race',
+      files: ['src/race.ts'],
+      actor: controller,
+      now: NOW,
+    }))
+    const blank = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/02',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Still open.',
+      actor: controller,
+      now: NOW + 1000,
+    }))
+    await store.run(async (state) => {
+      state.requests[governed.request.id]!.convertedTo = '「验证期 HEAD 移动」修复\nsecond line'
+      state.requests[blank.request.id]!.convertedTo = '   '
+    })
+
+    const reread = await new RepairRequestStore().read()
+    assert.equal(
+      reread.requests[governed.request.id]?.convertedTo,
+      '「验证期 HEAD 移动」修复 second line',
+      'a multi-line stored value degrades to one readable line',
+    )
+    assert.equal(
+      reread.requests[blank.request.id]?.convertedTo,
+      undefined,
+      'a blank convertedTo means the class is not governed',
+    )
+
+    // A refresh without a conversion keeps the person-supplied value.
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Refreshed observation.',
+      actor: controller,
+      now: NOW + 2000,
+    }))
+    const refreshed = (await store.read()).requests[governed.request.id]
+    assert.equal(refreshed?.convertedTo, '「验证期 HEAD 移动」修复 second line')
+  })
+})

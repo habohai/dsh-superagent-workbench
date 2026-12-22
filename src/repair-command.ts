@@ -558,6 +558,7 @@ const REPAIR_SETTLED_REQUEST_SCHEMA = {
     requestedBy: { type: 'string', required: true },
     cause: { type: 'string' },
     files: { type: 'array', items: { type: 'string' } },
+    convertedTo: { type: 'string' },
     settledAt: { type: 'string' },
     settledBy: { type: 'string' },
     resolution: { type: 'string' },

@@ -137,10 +137,10 @@ export interface RepairRequest {
    */
   files?: string[]
   /**
-   * Ticket number or check name this `(cause, files)` class has been converted
-   * to. Absent means not yet governed; any non-empty value retires the whole
-   * class from the check-candidate list and is the only proof that the class
-   * was handled.
+   * Ticket id or check name this class of problem was converted into, filled by
+   * the Domain Lead when settling. Absent means "not yet governed": any
+   * non-empty value retires the whole class from the check-candidate list, it
+   * is the `已由 X 修复` clause injection B reads, and it is never inferred.
    */
   convertedTo?: string
 }
@@ -542,6 +542,19 @@ export function settleRepairRequest(
 }
 
 /**
+ * Read one stored `convertedTo` value without ever throwing. A missing,
+ * blank or non-string value means "not governed"; a multi-line value degrades
+ * to one readable line instead of making the ledger unreadable.
+ * @param value - stored value.
+ * @returns the one-line ticket id or check name, or undefined.
+ */
+export function readConvertedTo(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.replace(/\s+/gu, ' ').trim()
+  return text === '' ? undefined : text
+}
+
+/**
  * Every open major request, optionally narrowed to one Workspace. These are the
  * rows a need_you read surfaces as needing human approval; nothing here is an
  * execution instruction.
@@ -625,10 +638,6 @@ export interface CheckCandidateOptions {
 }
 
 /** Read a stored conversion pointer; anything but a non-empty string is empty. */
-function readConvertedTo(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : ''
-}
-
 /** Canonical class identity for the files list: normalised, de-duplicated, sorted. */
 function canonicalClassFiles(files: readonly string[] | undefined): string[] {
   const canonical = new Set<string>()
@@ -685,7 +694,7 @@ export function checkCandidates(
       groups.set(key, group)
     }
     group.count += 1
-    if (readConvertedTo(request.convertedTo) !== '') group.converted = true
+    if (readConvertedTo(request.convertedTo) !== undefined) group.converted = true
     const at = typeof request.createdAt === 'string' ? request.createdAt : ''
     group.sources.push({
       requestId: request.id,
@@ -835,8 +844,10 @@ export class RepairRequestStore {
         cause: readCause(stored.cause),
         files: readCauseFiles(stored.files),
       }
+      // Never leave an explicit `undefined` key: the model-facing tool output
+      // must stay lossless JSON, the same way an absent field always has.
       const convertedTo = readConvertedTo(stored.convertedTo)
-      if (convertedTo === '') delete request.convertedTo
+      if (convertedTo === undefined) delete request.convertedTo
       else request.convertedTo = convertedTo
       requests[id] = request
     }

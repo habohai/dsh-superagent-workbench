@@ -33,7 +33,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const TASK_TOOL_NAME = 'superagent_task'
 
 /** Chinese text for the `superagent_task` tool description. */
-export const TASK_TOOL_DESCRIPTION_ZH = "读取 Superagent Task 票及其就绪前沿，为已报告的 bug 列出相近票、创建带 Kind: bug 且 Regression of 已校验的本地 bug 票，更改 Task 执行状态，追加 Report 摘要/引用，创建/清理 Task 的临时 Git worktree 和 task 分支，或通过使用非快进合并提交将 Task 的 task 分支合并到需求 worktree 来集成已评审的 Task。集成会从 Worker Session 日志恢复 Task Packet，拒绝存在未提交改动/超出范围/冲突的合并且不回滚，将失败的 Task 标记为 blocked（merge 冲突记为冲突类 blocked 成因，本身不会被判定为需要 run），并且只在验证成功后才清理干净的任务 worktree；显式的 requeue_integration 把领域主责「冲突已解」的声明记录为一条可读执行记录，并把票放回 review（待集成），不伪造 running；把票的 set_execution 设为 done 后也会尝试同样的带守卫任务 worktree 清理（清理被拒时会报告原因，不回滚成功的 done）。显式的 push_issue 操作仅在人类要求时，把一张本地 bug 票推送到 Gitee、GitHub 或 GitLab issue：从目标仓库的 Git remote 识别平台与 owner/repo，复用已记录的 External 条目而不是重复创建 issue，从 DSH 凭据/环境或本机 gitee/gh/glab CLI 登录解析 token，并把 External 回写票头。建票绝不推送，push_issue 也绝不关闭或更改外部 issue 状态，不调用工作项。只有绑定到 Workspace 且其根目录为当前工作目录的领域主责可以调用本工具；Worker/subagent Session 会被拒绝。Triage Status 和 Blocked by 永远不会被改写。 import_issue_preview 与 import_issue_apply 把外部 Gitee/GitHub/GitLab issue 带入同一套 bug 流程：preview 接受 issue URL 或 <owner>/<repo>#<number>，默认只读首帖（仅当 includeComments 显式为 true 时才取评论），返回标题、正文、作者与内容绑定的 approvalToken，且不写任何文件，已导入的 issue 只报告而不重复拉取或建票。领域主责必须给出 yes、no 或 needs-more-info 的预判，并附理由与具体代码/文档位置，不能只复述 issue。import_issue_apply 只有在人确认并收到 confirmed: true 与 preview 的 approvalToken 后才写：yes 建一张带 Kind: bug 与 External 的本地 bug 票，no 记录带理由的本地 wontfix 决定，needs-more-info 不写，同一 platform + owner/repo + number 永不重复导入。导入只读外部 issue（不改标签、评论、指派或状态），并复用 push_issue 的同一套凭据解析与 HTTP 传输。 只读的 need_you action 返回当前 Workspace 中每张 person 阶段的票，以及各票在等什么。"
+export const TASK_TOOL_DESCRIPTION_ZH = "读取 Superagent Task 票及其就绪前沿，为已报告的 bug 列出相近票、创建带 Kind: bug 且 Regression of 已校验的本地 bug 票，更改 Task 执行状态，追加 Report 摘要/引用，创建/清理 Task 的临时 Git worktree 和 task 分支，或通过使用非快进合并提交将 Task 的 task 分支合并到需求 worktree 来集成已评审的 Task。集成会从 Worker Session 日志恢复 Task Packet，拒绝存在未提交改动/超出范围/冲突的合并且不回滚，将失败的 Task 标记为 blocked（merge 冲突记为冲突类 blocked 成因，本身不会被判定为需要 run），并且只在验证成功后才清理干净的任务 worktree；显式的 requeue_integration 把领域主责「冲突已解」的声明记录为一条可读执行记录，并把票放回 review（待集成），不伪造 running；把票的 set_execution 设为 done 后也会尝试同样的带守卫任务 worktree 清理（清理被拒时会报告原因，不回滚成功的 done）。显式的 push_issue 操作仅在人类要求时，把一张本地 bug 票推送到 Gitee、GitHub 或 GitLab issue：从目标仓库的 Git remote 识别平台与 owner/repo，复用已记录的 External 条目而不是重复创建 issue，从 DSH 凭据/环境或本机 gitee/gh/glab CLI 登录解析 token，并把 External 回写票头。建票绝不推送，push_issue 也绝不关闭或更改外部 issue 状态，不调用工作项。bug_matches 与 report_bug 还会读取经验池：按可选的写范围文件与标题返回最多 3 条相关修复请求历史，每条带票号/请求号与一句话结论；无命中时返回空列表与空 hint，不打印任何内容，检索失败或超时只记 warning，绝不阻塞建票。只有绑定到 Workspace 且其根目录为当前工作目录的领域主责可以调用本工具；Worker/subagent Session 会被拒绝。Triage Status 和 Blocked by 永远不会被改写。 import_issue_preview 与 import_issue_apply 把外部 Gitee/GitHub/GitLab issue 带入同一套 bug 流程：preview 接受 issue URL 或 <owner>/<repo>#<number>，默认只读首帖（仅当 includeComments 显式为 true 时才取评论），返回标题、正文、作者与内容绑定的 approvalToken，且不写任何文件，已导入的 issue 只报告而不重复拉取或建票。领域主责必须给出 yes、no 或 needs-more-info 的预判，并附理由与具体代码/文档位置，不能只复述 issue。import_issue_apply 只有在人确认并收到 confirmed: true 与 preview 的 approvalToken 后才写：yes 建一张带 Kind: bug 与 External 的本地 bug 票，no 记录带理由的本地 wontfix 决定，needs-more-info 不写，同一 platform + owner/repo + number 永不重复导入。导入只读外部 issue（不改标签、评论、指派或状态），并复用 push_issue 的同一套凭据解析与 HTTP 传输。 只读的 need_you action 返回当前 Workspace 中每张 person 阶段的票，以及各票在等什么。"
 
 const EXECUTION_ENTRY_SCHEMA = {
   type: 'object',
@@ -252,6 +252,21 @@ const BUG_MATCH_SCHEMA = {
   },
 } as const
 
+const EXPERIENCE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    task: { type: 'string', required: true },
+    conclusion: { type: 'string', required: true },
+    cause: { type: 'string' },
+    convertedTo: { type: 'string' },
+    score: { type: 'number', required: true },
+    fileHits: { type: 'integer', required: true },
+    reasons: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
 const INTEGRATION_REPO_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -329,6 +344,8 @@ const TASK_RESULT_SCHEMA = {
     execution: { type: 'integer' },
     file: { type: 'string' },
     matches: { type: 'array', items: BUG_MATCH_SCHEMA },
+    experience: { type: 'array', items: EXPERIENCE_SCHEMA },
+    experienceHint: { type: 'string' },
     external: EXTERNAL_REFERENCE_SCHEMA,
     status: { type: 'string' },
     title: { type: 'string' },
@@ -463,6 +480,15 @@ function describeBugMatches(result: TaskBugMatchResult, title: string): string {
 }
 
 /**
+ * Append injection A to an existing message only when it found something. On a
+ * miss the hint is `''`, so the message stays byte-identical and nothing is
+ * printed (no "no related history" noise).
+ */
+function withExperienceHint(message: string, hint: string): string {
+  return hint === '' ? message : `${message}\n${hint}`
+}
+
+/**
  * Register the plugin's Task tool.
  * @param ctx - real DSH Host context.
  * @param operations - shared Task operations.
@@ -481,7 +507,7 @@ export function registerTaskTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: TASK_TOOL_NAME,
-    description: localizeHostText(ctx, 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked (an aborted merge conflict is recorded as the conflict-class blocked cause, which is never a run entry on its own), and only cleans clean task worktrees after successful verification; the explicit requeue_integration action records the Domain Lead declaration that the conflict is resolved as a readable Execution entry and returns the Task to review (awaiting integration) without a fake running state, and setting a Task execution to done also attempts the same guarded task worktree cleanup (a refused cleanup is reported without undoing done). The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The Domain Lead must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. Only the Domain Lead bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.', TASK_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Read Superagent Task tickets and their ready frontier, list near-duplicate tickets for a reported bug, create a local bug ticket carrying Kind: bug and a validated Regression of, change a Task execution state, append a Report summary/reference, create/clean up a Task\'s temporary Git worktrees and task branch, or integrate a reviewed Task by merging its task branches into the requirement worktrees with non-fast-forward merge commits. Integration recovers the Task Packet from the Worker Session log, refuses dirty/out-of-scope/conflicting merges without rollback, marks failed Tasks blocked (an aborted merge conflict is recorded as the conflict-class blocked cause, which is never a run entry on its own), and only cleans clean task worktrees after successful verification; the explicit requeue_integration action records the Domain Lead declaration that the conflict is resolved as a readable Execution entry and returns the Task to review (awaiting integration) without a fake running state, and setting a Task execution to done also attempts the same guarded task worktree cleanup (a refused cleanup is reported without undoing done). The explicit push_issue action pushes one local bug ticket to a Gitee, GitHub, or GitLab issue only when a human asks: it detects the platform and owner/repo from the target repository Git remote, reuses a recorded External entry instead of duplicating an issue, resolves the token from DSH credentials/environment or a local gitee/gh/glab CLI login, and writes External back into the ticket head. Creating a ticket never pushes, and push_issue never closes or changes external issue state or work items. The import_issue_preview and import_issue_apply actions bring one external Gitee/GitHub/GitLab issue into the same bug workflow: preview accepts an issue URL or <owner>/<repo>#<number>, reads only the first post by default (comments only when includeComments is explicitly true), returns the title, body, author and a content-bound approval token without writing anything, and reports an already imported issue instead of fetching or duplicating it. The Domain Lead must judge the previewed issue with a verdict of yes, no, or needs-more-info plus reasoning and concrete code or document references, not a restatement. import_issue_apply writes nothing unless the human confirmed and it receives confirmed: true with the preview approvalToken: yes creates one local bug ticket carrying Kind: bug and External, no records a local wontfix decision with the reasoning, needs-more-info writes nothing, and the same platform + owner/repo + number is never imported twice. Import only reads the external issue (no label, comment, assignment, or state change) and reuses the same credential resolver and HTTP transport as push_issue. The bug_matches and report_bug actions also read the experience pool: they return at most three related repair-request history entries ranked by the optional write-scope files and the title, each naming its ticket/request id and a one-line conclusion; a miss returns an empty list and an empty hint, so nothing is printed, and a failed or timed-out lookup only logs a warning and never blocks ticket creation. Only the Domain Lead bound to the Workspace whose root is its working directory may call this tool; Worker/subagent Sessions are rejected. Triage Status and Blocked by are never rewritten. The read-only need_you action returns every person-stage ticket in the current Workspace, with what each waits for.', TASK_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -548,7 +574,7 @@ export function registerTaskTools(
       files: {
         type: 'array',
         items: { type: 'string' },
-        description: localizeHostText(ctx, 'Optional files or modules involved in a failed or rework Report, used later to find earlier records by write scope. May be empty; entries must be non-empty single-line paths.', "失败或返工 Report 涉及的文件或模块，之后用于按写范围检索同类历史。允许为空；每个条目必须是非空单行路径。"),
+        description: localizeHostText(ctx, 'Optional files or modules involved: for a failed or rework Report they are the attribution files, and for bug_matches / report_bug they are the ticket write scope injection A uses to retrieve at most three earlier records ranked by shared files and title. May be empty; entries must be non-empty single-line paths.', "涉及的文件或模块：失败或返工 Report 用作归因，bug_matches / report_bug 则作为票的写范围，供注入点 A 按共享文件与标题检索最多 3 条同类历史。允许为空；每个条目必须是非空单行路径。"),
       },
       title: {
         type: 'string',
@@ -833,14 +859,17 @@ export function registerTaskTools(
           title: args.title,
           ...(args.phenomenon === undefined ? {} : { phenomenon: args.phenomenon }),
           ...(args.regressionOf === undefined ? {} : { regressionOf: args.regressionOf }),
+          ...(args.files === undefined ? {} : { files: args.files }),
           signal: exec.signal,
         })
         return {
           action,
-          message: describeBugMatches(result, args.title),
+          message: withExperienceHint(describeBugMatches(result, args.title), result.experienceHint),
           workspace: result.workspace,
           feature: result.feature,
           matches: result.matches,
+          experience: result.experience,
+          experienceHint: result.experienceHint,
         }
       }
       if (action === 'report_bug') {
@@ -860,26 +889,30 @@ export function registerTaskTools(
           actual: args.actual,
           regressionOf: args.regressionOf,
           ...(args.discoverySource === undefined ? {} : { discoverySource: args.discoverySource }),
+          ...(args.files === undefined ? {} : { files: args.files }),
           signal: exec.signal,
         })
         const matchNote = result.matches.length === 0
           ? 'No near-duplicate tickets were found.'
           : `Near-duplicate tickets were listed for the human: ${result.matches.map(match => match.id).join(', ')}.`
+        const message = `Created bug ticket ${result.task.id} (${result.file}) with Kind: bug and `
+          + `Regression of: ${result.task.regressionOf ?? '无'}; Status: ready-for-agent and an empty Blocked by. `
+          + `The ticket is Execution: draft, and it stays draft until the human explicitly says it is OK `
+          + `to run it: ask the human whether ${result.task.id} is OK to finalise, and only after an `
+          + `explicit yes call superagent_task action set_execution with task ${result.task.id} and state `
+          + `pending to finalise it; do not present /workspace-dispatch as the next step until it is pending. `
+          + matchNote
         return {
           action,
-          message: `Created bug ticket ${result.task.id} (${result.file}) with Kind: bug and `
-            + `Regression of: ${result.task.regressionOf ?? '无'}; Status: ready-for-agent and an empty Blocked by. `
-            + `The ticket is Execution: draft, and it stays draft until the human explicitly says it is OK `
-            + `to run it: ask the human whether ${result.task.id} is OK to finalise, and only after an `
-            + `explicit yes call superagent_task action set_execution with task ${result.task.id} and state `
-            + `pending to finalise it; do not present /workspace-dispatch as the next step until it is pending. `
-            + matchNote,
+          message: withExperienceHint(message, result.experienceHint),
           workspace: result.workspace,
           feature: result.feature,
           task: result.task,
           changed: result.changed,
           file: result.file,
           matches: result.matches,
+          experience: result.experience,
+          experienceHint: result.experienceHint,
         }
       }
       if (action === 'import_issue_preview') {

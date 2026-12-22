@@ -6,6 +6,11 @@ import { test } from 'node:test'
 import { readFeatureDependencyState, readFeatureSchedulability } from '../src/feature-schedulability-read.js'
 import { createTranslator, en, zh } from '../src/client/messages.js'
 import {
+  renderExperienceSummary,
+  summarizeExperience,
+} from '../src/experience-injection.js'
+import type { ExperienceRecord } from '../src/experience-injection.js'
+import {
   FEATURE_SCHEDULABILITY_COPY,
   FEATURE_SCHEDULABILITY_COPY_EN,
   FEATURE_SCHEDULABILITY_COPY_ZH,
@@ -625,4 +630,60 @@ test('a normal acyclic feature keeps its old verdict', () => {
   assert.equal(verdict.reason, 'runnable')
   assert.equal(verdict.schedulable, true)
   assert.equal(verdict.problems, undefined)
+})
+
+
+test('injection B\'s run/blocked summary flows through the existing schedulability copy in both languages', () => {
+  const records: ExperienceRecord[] = [
+    {
+      id: 'one',
+      task: 'demo/01',
+      phenomenon: 'A concurrent head move caused a merge conflict.',
+      conclusion: 'Fixed by re-running after the head moved.',
+      cause: 'race',
+      files: ['src/race.ts'],
+      convertedTo: '验证期 HEAD 移动',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'two',
+      task: 'demo/02',
+      phenomenon: 'A concurrent head move caused a merge conflict.',
+      conclusion: 'Fixed by re-running after the head moved.',
+      cause: 'race',
+      files: ['src/race.ts'],
+      createdAt: '2026-01-02T00:00:00.000Z',
+    },
+    {
+      id: 'three',
+      task: 'demo/03',
+      phenomenon: 'A code bug in the same files.',
+      conclusion: 'Fixed the code bug.',
+      cause: 'code',
+      files: ['src/race.ts'],
+      createdAt: '2026-01-03T00:00:00.000Z',
+    },
+  ]
+  const zhSummary = renderExperienceSummary(
+    summarizeExperience(records, { cause: 'race', files: ['src/race.ts'] }),
+    'zh',
+  )
+  const enSummary = renderExperienceSummary(
+    summarizeExperience(records, { cause: 'race', files: ['src/race.ts'] }),
+    'en',
+  )
+  const zhVerdict = classify({
+    ticketCount: 1,
+    tickets: [{ id: 'demo/01', defects: ['ineligible'], detail: `execution is blocked; ${zhSummary}` }],
+  })
+  const enVerdict = classify({
+    ticketCount: 1,
+    tickets: [{ id: 'demo/01', defects: ['ineligible'], detail: `execution is blocked; ${enSummary}` }],
+  })
+  const zhLine = renderSchedulabilityLine(zhVerdict, 'zh')
+  const enLine = renderSchedulabilityLine(enVerdict, 'en')
+  assert.match(zhLine, /同类历史 3 次，其中 2 次是竞态（已由「验证期 HEAD 移动」修复）/u)
+  assert.match(enLine, /Same-class history 3 times, 2 of them race \(fixed by "验证期 HEAD 移动"\)/u)
+  assert.match(zhLine, /票的问题/u, 'the existing ticket-problems copy wraps the summary')
+  assert.match(enLine, /Ticket problems/u)
 })

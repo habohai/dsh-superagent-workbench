@@ -154,6 +154,11 @@ test('reports a bug into a draft local ticket and lists near matches without blo
     'the text-similar ticket follows the same-Regression ticket')
   assert.equal(matches.result.value.matches[1].sameRegression, false)
   assert.match(matches.text, /informational only, creation is not blocked/)
+  // Injection A is silent when the experience pool has no related record: an
+  // empty list, an empty hint, and no extra line in the existing message.
+  assert.deepEqual(matches.result.value.experience, [])
+  assert.equal(matches.result.value.experienceHint, '')
+  assert.equal(matches.text.includes('touched before'), false)
 
   const baseArgs = {
     action: 'report_bug',
@@ -212,6 +217,10 @@ test('reports a bug into a draft local ticket and lists near matches without blo
   assert.ok(created.result.value.message.includes(`task ${created.result.value.task.id} and state pending`),
     'the report_bug success message tells the Domain Lead which set_execution pending call finalises the ticket')
   assert.match(created.result.value.message, /do not present \/workspace-dispatch as the next step until it is pending/)
+  assert.deepEqual(created.result.value.experience, [],
+    'an empty experience pool injects nothing into the ticket write')
+  assert.equal(created.result.value.experienceHint, '')
+  assert.equal(created.result.value.message.includes('touched before'), false)
 
   const ticketPath = join(workspace, created.result.value.file)
   const ticket = await readFile(ticketPath, 'utf8')
@@ -727,4 +736,64 @@ test('an issue imported into another feature is reported instead of duplicated',
   assert.equal(result.existingTicket.id, 'other/01')
   assert.equal(result.existingTicket.feature, 'other')
   assert.equal(result.existingTicket.external.number, '42')
+})
+
+test('bug_matches returns at most three experience entries and report_bug appends them without a new message', async () => {
+  const { workspace, agent } = await createBoundWorkspace('bug-experience')
+  await writeTicket(workspace, 'demo', '01-save-button.md', doneTicket)
+  await writeTicket(
+    workspace,
+    'demo',
+    '02-form-data.md',
+    '# 02: Form data disappears on save\n\n**What to build:** Fix it.\n\n**Blocked by:** None\n\n'
+      + '**Status:** ready-for-agent\n\n**Kind:** bug\n**Regression of:** demo/01\n',
+  )
+
+  const repair = await import(pathToFileURL(join(host.workspace, 'lib', 'repair-requests.js')).href)
+  const store = new repair.RepairRequestStore()
+  await store.run(async (state) => {
+    for (const [index, suffix] of ['08', '09', '10', '11'].entries()) {
+      const created = repair.requestRepair(state, {
+        workspace,
+        feature: 'demo',
+        task: `demo/${suffix}`,
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: 'The save button lost its input after a fixture change.',
+        suggestion: 'Re-check the save-button fixture.',
+        cause: 'definition',
+        files: ['src/save.ts'],
+        actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+        now: Date.parse(`2026-01-0${index + 1}T00:00:00.000Z`),
+      })
+      if (suffix === '11') created.request.convertedTo = '写范围补全'
+    }
+  })
+
+  const base = {
+    feature: 'demo',
+    title: 'Save button loses input',
+    phenomenon: 'The save button clears the form.',
+    reproduction: '1) open the form 2) type a value 3) press Save',
+    expected: 'The value is saved.',
+    actual: 'The form clears.',
+    regressionOf: 'demo/01',
+    files: ['src/save.ts'],
+  }
+  const matches = await callTask(agent, { action: 'bug_matches', ...base })
+  assert.equal(matches.isError, false, matches.text)
+  assert.equal(matches.result.value.experience.length, 3, 'the Host output carries at most three entries')
+  for (const entry of matches.result.value.experience) {
+    assert.ok(entry.task.startsWith('demo/'), 'each entry carries its ticket/request id')
+    assert.ok(entry.conclusion.length > 0, 'each entry carries a one-line conclusion')
+  }
+  assert.match(matches.result.value.experienceHint, /This ticket's files were touched before \(3 entries\):/u)
+  assert.match(matches.text, /touched before \(3 entries\)/, 'the hint is appended to the existing message')
+
+  const created = await callTask(agent, { action: 'report_bug', ...base })
+  assert.equal(created.isError, false, created.text)
+  assert.equal(created.result.value.experience.length, 3)
+  assert.match(created.result.value.experienceHint, /fixed by "写范围补全"/u)
+  assert.match(created.result.value.message, /touched before \(3 entries\)/)
+  assert.match(created.result.value.message, /Created bug ticket demo\/03/, 'the ticket creation message is still intact')
 })

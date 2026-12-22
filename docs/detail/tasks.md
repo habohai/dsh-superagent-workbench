@@ -173,3 +173,12 @@
 3. **票同理。** `src/task-tickets.ts` 新增 `TICKET_LINE_BUDGET = 60`、`ticketBudgetOverrun(number, content)`（返回 `{ number, lines, budgetLines, excessLines }`，不超过 60 行返回 `undefined`）与 `measureTextSize`；`parseTicketContent` 顺带返回 `size: { lines, bytes }`，因此票的读取路径不需要再读一次文件。票超预算同样点名到票号与行数，并给出超出量。
 4. **不影响调度。** `FeatureState.specBudget` 只是投影里的卫生标记：`stage`、`flags`、`schedulability` 的判定完全不读它，`classifyFeatureSchedulability` 的准入规则也不变。测试钉住「同一个 feature 用 220 行 spec 与 150 行 spec 得到逐字段相同的 `schedulability`」，以及 Host 只读 route 上超预算的 feature 仍然 `stage=ready`、`reason=runnable`。
 5. **测试。** `test/task-tickets.test.ts` 覆盖票的 60 行边界、超出量与多字节字节计数；`test/feature-state.test.ts` 覆盖 spec 的 200 行 / 8KB 两维边界、严格 `>`、中文按字节、读取不写任何文件（含 DSH_HOME 与 Workspace 快照）以及调度结果不变；`test/host/feature-state-route.test.mjs` 覆盖 `specBudget` 同时出现在 `superagent_status` 与只读 route 的同一份投影上。
+
+#### 决策记录：经验池的两个注入点（process-hygiene/02）
+
+1. **注入点 A（建票时，只读）。** `src/experience-injection.ts` 的 `rankExperienceRecords` 以票的写范围文件路径为主键、标题关键词为次键检索经验池：文件精确命中每命中一条记 2 分，标题相似度（ASCII 词 + 中文二元组 Jaccard）达到 `0.2` 才允许纯标题命中；结果按分数、文件命中数、`createdAt` 倒序、记录 id 稳定排序，上限 `EXPERIENCE_MATCH_LIMIT = 3`。每条含票号/请求号（`task`）与一句话结论（`resolution` → `suggestion` → `phenomenon`，压成单行并截断）。`superagent_task` 的 `bug_matches` 与 `report_bug` 接受可选 `files`（票的写范围），在结果的 `experience` / `experienceHint` 字段带出。
+2. **无命中完全静默。** `renderExperienceHint([])` 返回空字符串；`report_bug` 的 message 只在 hint 非空时追加，因此不会打印「没有相关历史」这类噪声。测试直接断言 hint 为空且 message 不含标题行。
+3. **不阻塞建票。** 经验池读取在票写入并重读之后执行，且由 `withExperienceTimeout` 限时（默认 250ms）。读取失败或超时只调用一次 warning 并返回空 hint，票照常创建；测试用永不 resolve 的读取 + 极短超时钉住这一点。
+4. **注入点 B（排障时，不新增消息）。** 读路径把 `renderExperienceSummary` 的一句统计拼进**已有文案**：blocked 票追加到最后一条 `reasons`（数组长度不变）并接到 `need_you` 的既有 hint 后面；run 停止的 `dispatch-failed` / `needs-decision` 行追加到既有 `title` / `reasons` 文本。行数、消息条数和发送调用都不增加。统计口径是「同一组规范化文件」的同类记录数，`其中 M 次是 X` 是其中与当前 `cause` 相同的条数。
+5. **`convertedTo` 是唯一凭据。** 「已由 X 修复」只取自 `RepairRequest.convertedTo`（结算时由领域主责填写，02 只读）：没有该字段就只写次数；读取端把多行/空白值归一为单行或 `undefined`，手改台账不会让读取失败。
+6. **测试。** `test/experience-injection.test.ts` 覆盖 ≤3 条上限与排序、无命中空串、两种语言的 hint 与 `convertedTo` 子句、同类统计与超时；`test/task-operations.test.ts` 覆盖 `report_bug` 的注入与静默、超时仍建票、blocked 票与 run 停止文案的「行数/消息数不变」；`test/feature-schedulability.test.ts` 覆盖摘要经既有「票的问题」文案在 zh/en 下原样呈现；`test/repair-requests.test.ts` 覆盖 `convertedTo` 的读取与保留。
