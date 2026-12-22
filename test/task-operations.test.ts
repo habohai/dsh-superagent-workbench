@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { appendExecutionReport } from '../src/task-tickets.js'
+import {
+  appendExecutionReport,
+  parseTicketWriteScope,
+  writeScopeOverlapFile,
+} from '../src/task-tickets.js'
 import { TaskOperationError, createTaskOperations } from '../src/task-operations.js'
 import type { TaskExperienceDeps, TaskOperations } from '../src/task-operations.js'
 import { featureDependencyGraph } from '../src/feature-schedulability.js'
@@ -49,10 +53,24 @@ interface TicketSpec {
   number: string
   execution?: string
   blockedBy?: string
+  /** The backticked contents of one `**写范围：**` line (absent = no field). */
+  writeScope?: string
+  /** The active Worker for a `running` ticket. */
+  worker?: string
   /** A blocked Worker Report left on the ticket while its execution stays pending. */
   blockedReport?: boolean
   /** Record the integration merge marker (`integration:<task>`) on a done ticket. */
   integrated?: boolean
+}
+
+/** One ticket body with an execution state, worker and optional write scope. */
+function scopedTicket(number: string, execution: string, writeScope?: string, worker = 'none'): string {
+  let content = TICKET_TEMPLATE(number, execution, 'None (can start immediately)')
+    .replace('**Worker:** none', `**Worker:** ${worker}`)
+  if (writeScope !== undefined) {
+    content = content.replace('\n## Executions', `\n**写范围：** ${writeScope}\n\n## Executions`)
+  }
+  return content
 }
 
 async function writeFeature(
@@ -68,7 +86,10 @@ async function writeFeature(
       ticket.number,
       ticket.execution ?? 'pending',
       ticket.blockedBy ?? 'None (can start immediately)',
-    )
+    ).replace('**Worker:** none', `**Worker:** ${ticket.worker ?? 'none'}`)
+    if (ticket.writeScope !== undefined) {
+      content = content.replace('\n## Executions', `\n**写范围：** ${ticket.writeScope}\n\n## Executions`)
+    }
     if (ticket.blockedReport === true) {
       content = appendExecutionReport(content, {
         status: 'blocked',
@@ -100,7 +121,7 @@ interface HomeOptions {
 
 async function withHome<T>(
   label: string,
-  run: (root: string, tasks: TaskOperations, agent: Agent) => Promise<T>,
+  run: (root: string, tasks: TaskOperations, agent: Agent, ctx: Context) => Promise<T>,
   options: HomeOptions = {},
 ): Promise<T> {
   const previousHome = process.env.DSH_HOME
@@ -139,7 +160,7 @@ async function withHome<T>(
       id: 'planning-session',
       session: { header: { id: 'planning-session', origin: 'normal' } },
     } as unknown as Agent
-    return await run(root, tasks, agent)
+    return await run(root, tasks, agent, ctx)
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
@@ -844,5 +865,134 @@ test('cancel refuses a ticket whose result is already merged into the requiremen
     const listed = await tasks.list({ agent, feature: 'demo' })
     assert.equal(listed.tasks.find(task => task.id === 'demo/05')?.ready, true,
       'the refusal does not touch the unrelated ticket')
+  })
+})
+
+test('write scopes parse backticked comma / 、 separated paths and fail conservatively', () => {
+  const parsed = parseTicketWriteScope(
+    '# 05: Scoped\n\n**写范围：** `src/a.ts`, `src/b.ts`、`docs/c.md`。\n',
+  )
+  assert.deepEqual(parsed.paths, ['src/a.ts', 'src/b.ts', 'docs/c.md'])
+  assert.equal(parsed.warning, undefined)
+
+  const inOneSpan = parseTicketWriteScope('**写范围：** `src/a.ts, src/b.ts`\n')
+  assert.deepEqual(inOneSpan.paths, ['src/a.ts', 'src/b.ts'])
+
+  const english = parseTicketWriteScope('**Write scope:** `repo-x/src/a.ts` `./docs/x.md`\n')
+  assert.deepEqual(english.paths, ['repo-x/src/a.ts', 'docs/x.md'])
+
+  const missing = parseTicketWriteScope('# 06: No scope\n')
+  assert.deepEqual(missing.paths, [])
+  assert.match(missing.warning ?? '', /no \*\*写范围/u)
+
+  const empty = parseTicketWriteScope('**写范围：** 无\n')
+  assert.deepEqual(empty.paths, [])
+  assert.match(empty.warning ?? '', /no backticked path/u)
+
+  for (const bad of ['`../outside.ts`', '`/abs/x.ts`', '`src/*.ts`']) {
+    const failed = parseTicketWriteScope(`**写范围：** ${bad}\n`)
+    assert.deepEqual(failed.paths, [], bad)
+    assert.match(failed.warning ?? '', /not a parseable repo-relative path/u)
+  }
+})
+
+test('write-scope overlap names the exact file and treats trailing-slash scopes as directories', () => {
+  assert.equal(writeScopeOverlapFile(['src/a.ts', 'src/b.ts'], ['src/b.ts']), 'src/b.ts')
+  assert.equal(writeScopeOverlapFile(['src/a.ts'], ['src/b.ts']), undefined)
+  assert.equal(writeScopeOverlapFile(['test/'], ['test/a.test.ts']), 'test/a.test.ts')
+  assert.equal(writeScopeOverlapFile(['test/a.test.ts'], ['test/']), 'test/a.test.ts')
+})
+
+test('a ready ticket waits for a running ticket of the same Workspace that writes the same file', async () => {
+  await withHome('write-scope-hold', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'running', worker: 'worker-1', writeScope: '`src/shared.ts`、`test/shared.test.ts`' },
+      { number: '02', writeScope: '`src/shared.ts`' },
+      { number: '03', writeScope: '`src/other.ts`' },
+    ])
+    const ticketDirectory = join(root, '.scratch', 'demo', 'issues')
+    const before02 = await readFile(join(ticketDirectory, '02-task.md'), 'utf8')
+
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual(readiness.ready, ['demo/03'], 'disjoint tickets stay ready and parallel')
+    const held = readiness.tasks.find(task => task.id === 'demo/02')
+    assert.ok(held)
+    assert.equal(held.ready, false)
+    assert.equal(held.eligibility, 'waiting')
+    assert.equal(held.stage, 'waiting')
+    assert.deepEqual(held.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+    assert.ok(
+      held.reasons.some(reason => reason.includes('等 demo/01 的 src/shared.ts')),
+      held.reasons.join('; '),
+    )
+
+    // The task list derives the same frontier and readable reason.
+    const listed = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(listed.tasks.find(task => task.id === 'demo/02')?.ready, false)
+
+    // Read-only: the check changed no ticket byte and no execution state.
+    assert.equal(await readFile(join(ticketDirectory, '02-task.md'), 'utf8'), before02)
+    assert.match(before02, /^\*\*Execution:\*\* pending$/mu)
+
+    // Clearing the earlier ticket makes the later one ready on the next scan:
+    // done and dropped are both terminal, with no cached hold.
+    for (const terminal of ['done', 'dropped']) {
+      await writeFile(join(ticketDirectory, '01-task.md'), scopedTicket('01', terminal, '`src/shared.ts`'), 'utf8')
+      const after = await tasks.readiness({ agent, feature: 'demo' })
+      assert.ok(after.ready.includes('demo/02'), `${terminal} releases the write-scope hold`)
+      await writeFile(join(ticketDirectory, '01-task.md'), scopedTicket('01', 'review', '`src/shared.ts`'), 'utf8')
+      const again = await tasks.readiness({ agent, feature: 'demo' })
+      assert.equal(again.ready.includes('demo/02'), false, `review still holds after ${terminal}`)
+    }
+  })
+})
+
+test('a ready ticket without a parseable write scope is not blocked and records a warning', async () => {
+  await withHome('write-scope-warning', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'review', writeScope: '`src/shared.ts`' },
+      { number: '02' },
+      { number: '03', writeScope: '`src/*.ts`' },
+      { number: '04', writeScope: '`src/disjoint.ts`' },
+    ])
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual([...readiness.ready].sort(), ['demo/02', 'demo/03', 'demo/04'])
+    const warnings = readiness.warnings ?? []
+    assert.ok(warnings.some(warning => /Task demo\/02 .*no \*\*写范围/u.test(warning)), warnings.join(' | '))
+    assert.ok(warnings.some(warning => /Task demo\/03 .*not a parseable/u.test(warning)), warnings.join(' | '))
+  })
+})
+
+test('a running ticket holds the same file across features of one Workspace, not across Workspaces', async () => {
+  await withHome('write-scope-workspace', async (root, tasks, agent, ctx) => {
+    await writeFeature(root, 'alpha', [
+      { number: '01', execution: 'running', worker: 'worker-1', writeScope: '`src/shared.ts`' },
+    ])
+    await writeFeature(root, 'beta', [
+      { number: '01', writeScope: '`src/shared.ts`' },
+      { number: '02', writeScope: '`src/other.ts`' },
+    ])
+    const beta = await tasks.readiness({ agent, feature: 'beta' })
+    assert.deepEqual(beta.ready, ['beta/02'])
+    const held = beta.tasks.find(task => task.id === 'beta/01')
+    assert.ok(held?.reasons.some(reason => reason.includes('等 alpha/01 的 src/shared.ts')))
+
+    // Another Workspace with the same feature/ticket/file is not affected by
+    // this Workspace's running holder.
+    const otherRoot = join(root, '..', 'other-workspace')
+    await mkdir(otherRoot, { recursive: true })
+    await writeFeature(otherRoot, 'beta', [{ number: '01', writeScope: '`src/shared.ts`' }])
+    const otherTasks = createTaskOperations(ctx, {
+      async requireBoundMain() {
+        return { workspace: { root: otherRoot } }
+      },
+    } as unknown as WorkspaceOperations)
+    const other = await otherTasks.readiness({ agent, feature: 'beta' })
+    assert.deepEqual(other.ready, ['beta/01'])
+
+    // The earlier ticket landing (done) releases the hold on the next scan.
+    await writeFile(join(root, '.scratch', 'alpha', 'issues', '01-task.md'), scopedTicket('01', 'done', '`src/shared.ts`'), 'utf8')
+    const betaAfter = await tasks.readiness({ agent, feature: 'beta' })
+    assert.deepEqual([...betaAfter.ready].sort(), ['beta/01', 'beta/02'])
   })
 })

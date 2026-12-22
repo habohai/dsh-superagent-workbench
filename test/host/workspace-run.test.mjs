@@ -1690,3 +1690,79 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   assert.match(row.title, /README\.md/)
   assert.match(needYou.text, /notes\.txt/)
 })
+
+test('dispatch holds an overlapping ready ticket until the running holder lands, while a disjoint ticket runs in parallel', async () => {
+  const provider = nextProvider('write-scope')
+  const gates = Object.fromEntries(['01', '02', '03'].map(number => [
+    `demo/${number}`,
+    deferred(),
+  ]))
+  const starts = []
+  const active = new Set()
+  let maxActive = 0
+  const worker = scriptedWorker(Object.fromEntries(['01', '02', '03'].map(number => [
+    `demo/${number}`,
+    {
+      gates: [gates[`demo/${number}`].promise],
+      onStart(info) {
+        starts.push(info.taskId)
+        active.add(info.taskId)
+        maxActive = Math.max(maxActive, active.size)
+      },
+      onEnd(info) {
+        active.delete(info.taskId)
+      },
+    },
+  ])))
+  const plan = ['01', '02', '03'].map(number => runPlan('demo', number))
+  registerAdapter(provider, scriptedMain({
+    mainRunArgs: { action: 'start', plan },
+    worker,
+  }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-write-scope', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-first.md', `${ticketBody('01', 'First')}\n**写范围：** \`src/task-01.ts\`\n`)
+  await writeTicket(workspace, 'demo', '02-second.md', `${ticketBody('02', 'Second')}\n**写范围：** \`src/task-01.ts\`\n`)
+  await writeTicket(workspace, 'demo', '03-third.md', `${ticketBody('03', 'Third')}\n**写范围：** \`src/task-03.ts\`\n`)
+  const readTicket = async name => await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
+
+  agent.followup({
+    id: 'write-scope-user',
+    role: 'user',
+    content: [{ type: 'text', text: 'run this feature' }],
+    source: { kind: 'user' },
+  })
+  const idle = agent.whenIdle()
+
+  await waitFor(() => starts.length === 2, 'the two disjoint Workers')
+  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/03'],
+    'the earlier overlapping ticket and the disjoint one run; the later overlapping ticket does not')
+  assert.equal(maxActive, 2)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(starts.length, 2, 'the later ticket with the same write scope is not dispatched concurrently')
+  assert.equal(starts.includes('demo/02'), false)
+
+  const readiness = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
+  assert.equal(readiness.isError, false, readiness.text)
+  assert.equal(readiness.result.value.ready.includes('demo/02'), false,
+    'the overlapping ticket is not on the ready frontier while demo/01 is running')
+  const waiting = readiness.result.value.tasks.find(task => task.id === 'demo/02')
+  assert.equal(waiting?.eligibility, 'waiting')
+  assert.equal(waiting?.execution, 'pending', 'the hold never changes the ticket execution')
+  assert.deepEqual(waiting?.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+  assert.ok(waiting?.reasons.some(reason => reason.includes('等 demo/01 的 src/task-01.ts')),
+    JSON.stringify(waiting?.reasons))
+  assert.match(readiness.text, /等 demo\/01 的 src\/task-01\.ts/u)
+
+  gates['demo/01'].resolve()
+  await waitFor(() => starts.includes('demo/02'), 'the held ticket after the earlier one lands')
+  assert.ok(starts.indexOf('demo/01') < starts.indexOf('demo/02'),
+    'the later overlapping ticket starts only after the holder finished')
+  gates['demo/02'].resolve()
+  gates['demo/03'].resolve()
+  await idle
+  assert.ok(maxActive <= 2, 'the hold adds no extra concurrency')
+
+  for (const name of ['01-first.md', '02-second.md', '03-third.md']) {
+    assert.match(await readTicket(name), /^\*\*Execution:\*\* done$/m, `${name} completed`)
+  }
+})

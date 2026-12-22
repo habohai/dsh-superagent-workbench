@@ -294,3 +294,24 @@ test('a dropped ticket is terminal and never a person-stage stop reason', () => 
     undefined,
   )
 })
+
+test('a write-scope wait names the holder ticket and the conflicting file in the no-progressable stop', () => {
+  const held = taskView('demo/05', {
+    execution: 'pending',
+    eligibility: 'waiting',
+    ready: false,
+    stage: 'waiting',
+    waitingOn: { kind: 'ticket', ref: 'demo/01' },
+    reasons: ['等 demo/01 的 src/task-operations.ts 落地'],
+  })
+  const stop = noProgressableWorkStop({ tasks: [held], results: new Map() })
+
+  assert.ok(stop, 'a write-scope hold is a self-healing wait, not person-stage work')
+  assert.equal(stop.reason, 'no-progressable-work')
+  assert.equal(stop.taskId, undefined)
+  assert.match(
+    stop.message,
+    /demo\/05 \(pending\) is waiting: 等 demo\/01 的 src\/task-operations\.ts 落地/u,
+  )
+  assert.match(stop.message, /The scene is preserved\./u)
+})
