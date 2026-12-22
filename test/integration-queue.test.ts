@@ -833,3 +833,277 @@ test('a lock held past its heartbeat timeout is judged stalled, not stolen, and 
     )
   })
 })
+
+test('verify requests for the same (workspace, repo, HEAD) share one command run; a late request joins it with its own result', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-shared-head'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: Array<{ task: string; leaderTask: unknown; leaderId: string }> = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-1' : undefined),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(request.task)
+          await gate
+          return {
+            status: 'done',
+            result: {
+              outcome: 'passed',
+              message: `leader result for ${request.task}`,
+              payload: { task: request.task, outcome: 'passed' },
+            },
+          }
+        }
+        followers.push({
+          task: request.task,
+          leaderTask: (context.sharedVerification.result.payload as { task?: string }).task,
+          leaderId: context.sharedVerification.leaderId,
+        })
+        return {
+          status: 'done',
+          result: {
+            outcome: 'passed',
+            message: `shared result for ${request.task}`,
+            payload: { task: request.task, outcome: 'passed' },
+          },
+        }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-coalesce',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-verify-coalesce',
+    })
+    assert.equal(second.created, true, 'a different ticket still gets its own queue request record')
+    assert.notEqual(second.request.id, first.request.id)
+    const joined = await queue.get(second.request.id)
+    assert.equal(joined?.status, 'running', 'the late request joins the running verification immediately')
+    assert.equal(joined?.verifyLeader, first.request.id, 'the follower names the leader it joined')
+    assert.equal(joined?.phase, 'waiting')
+    assert.deepEqual(leaders, ['demo/01'], 'only the leader runs the verification command')
+    assert.deepEqual(followers, [], 'the follower runner waits for the leader terminal result')
+
+    release()
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'done'),
+      waitForStatus(queue, second.request.id, 'done'),
+    ])
+    assert.deepEqual(leaders, ['demo/01'], 'the verification command ran exactly once')
+    assert.deepEqual(followers, [{ task: 'demo/02', leaderTask: 'demo/01', leaderId: first.request.id }],
+      'the follower runner records its own ticket from the shared leader result')
+    assert.equal(one.result?.message, 'leader result for demo/01')
+    assert.equal(two.result?.message, 'shared result for demo/02', 'each ticket keeps its own result record')
+    assert.equal((two.result?.payload as { task?: string }).task, 'demo/02')
+    assert.equal(two.verifyLeader, first.request.id)
+    assert.ok(two.finishedAt !== undefined)
+    assert.equal(one.attempts, 1)
+    assert.equal(two.attempts, 1)
+  })
+})
+
+test('queued same-key verify requests join the leader when it is claimed', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-queued-same-key'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.task === 'demo/00' ? 'other@head-0' : 'repo-a@head-1'),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(request.task)
+          if (request.task === 'demo/00') await gate
+          return { status: 'done', result: { outcome: 'passed', message: `ran ${request.task}` } }
+        }
+        followers.push(request.task)
+        return { status: 'done', result: { outcome: 'passed', message: `shared ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-queued-followers',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-queued-followers',
+    })
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-queued-followers',
+    })
+    assert.equal((await queue.get(second.request.id))?.status, 'queued',
+      'the same-key request waits while another Head is being verified')
+    release()
+    await waitForStatus(queue, blocker.request.id, 'done')
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'done'),
+      waitForStatus(queue, second.request.id, 'done'),
+    ])
+    assert.deepEqual(leaders, ['demo/00', 'demo/01'], 'the queued same-key request leads the shared run once')
+    assert.deepEqual(followers, ['demo/02'])
+    assert.equal(one.result?.message, 'ran demo/01')
+    assert.equal(two.result?.message, 'shared demo/02')
+    assert.equal(two.verifyLeader, first.request.id, 'the queued follower joined at claim time')
+  })
+})
+
+test('verify requests at different HEADs do not share and a queued request is judged at its claim-time HEAD', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-different-head'
+    let head = 'head-1'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? `repo-a@${head}` : undefined),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(`${request.task}:${request.verifyKey ?? ''}`)
+          if (request.task === 'demo/01') await gate
+          return { status: 'done', result: { outcome: 'passed', message: `ran ${request.task}` } }
+        }
+        followers.push(request.task)
+        return { status: 'done', result: { outcome: 'passed', message: `shared ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-different-head',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    head = 'head-2'
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-different-head',
+    })
+    assert.equal((await queue.get(second.request.id))?.status, 'queued',
+      'a request for another HEAD never joins the running verification')
+    release()
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'done'),
+      waitForStatus(queue, second.request.id, 'done'),
+    ])
+    assert.deepEqual(followers, [], 'different HEADs never share the result')
+    assert.deepEqual(leaders, ['demo/01:repo-a@head-1', 'demo/02:repo-a@head-2'],
+      'the queued request was re-judged at the current HEAD when it was claimed')
+    assert.equal(one.result?.message, 'ran demo/01')
+    assert.equal(two.result?.message, 'ran demo/02')
+    assert.equal(two.verifyKey, 'repo-a@head-2')
+    assert.equal(two.verifyLeader, undefined)
+  })
+})
+
+test('a shared verification failure settles every attached ticket as blocked with its own failure result', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-shared-failure'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-fail' : undefined),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(request.task)
+          await gate
+          return {
+            status: 'blocked',
+            result: { outcome: 'failed', message: `failed ${request.task}`, payload: { task: request.task, outcome: 'failed' } },
+          }
+        }
+        const shared = context.sharedVerification.result
+        followers.push(request.task)
+        return {
+          status: shared.outcome === 'failed' ? 'blocked' : 'done',
+          result: {
+            outcome: shared.outcome === 'failed' ? 'failed' : 'passed',
+            message: `shared failure recorded for ${request.task}`,
+            payload: { task: request.task, outcome: 'failed' },
+          },
+        }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-shared-failure',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-shared-failure',
+    })
+    release()
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'blocked'),
+      waitForStatus(queue, second.request.id, 'blocked'),
+    ])
+    assert.deepEqual(leaders, ['demo/01'])
+    assert.deepEqual(followers, ['demo/02'], 'the leader failure is handed to the follower runner')
+    assert.equal(one.result?.outcome, 'failed')
+    assert.equal(two.result?.outcome, 'failed')
+    assert.equal(two.result?.message, 'shared failure recorded for demo/02',
+      'each sharing ticket gets its own blocked result record')
+  })
+})
+
+test('a stopped host requeues a verify follower without its stale leader link', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-restart-follower'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const seen: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-restart' : undefined),
+      runner: async (request, _progress, context) => {
+        seen.push(`${request.task}:${context?.sharedVerification === undefined ? 'leader' : 'follower'}`)
+        if (request.task === 'demo/01') await gate
+        return { status: 'done', result: { outcome: 'passed', message: `ran ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-restart-follower',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-restart-follower',
+    })
+    assert.equal((await queue.get(second.request.id))?.verifyLeader, first.request.id)
+    release()
+    await waitForStatus(queue, first.request.id, 'done')
+    await waitForStatus(queue, second.request.id, 'done')
+
+    // Simulate a Host restart while a follower is still running: neither the
+    // in-memory group nor the follower link survives, so it re-resolves its HEAD
+    // and can lead a fresh shared run.
+    const store = new IntegrationQueueStore()
+    await store.run((state) => {
+      const request = state.workspaces[workspace]!.requests.find(candidate => candidate.id === second.request.id)!
+      request.status = 'running'
+      request.verifyLeader = first.request.id
+      request.verifyKey = 'repo-a@head-restart'
+      request.result = null
+      delete request.finishedAt
+    })
+    const seenAfterRestart: string[] = []
+    const restarted = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-restart' : undefined),
+      runner: async (request, _progress, context) => {
+        seenAfterRestart.push(`${request.task}:${context?.sharedVerification === undefined ? 'leader' : 'follower'}`)
+        return { status: 'done', result: { outcome: 'passed', message: `restarted ${request.task}` } }
+      },
+    })
+    await restarted.start()
+    const resumed = await waitForStatus(restarted, second.request.id, 'done')
+    assert.equal(resumed.attempts, 2, 'the interrupted follower is attempted again after the restart')
+    assert.equal(resumed.verifyLeader, undefined, 'the stale leader link is cleared on restart')
+    assert.deepEqual(seenAfterRestart, ['demo/02:leader'], 'it leads its own shared run after the restart')
+    queue.stop()
+    restarted.stop()
+    assert.ok(seen.includes('demo/02:follower'))
+  })
+})
