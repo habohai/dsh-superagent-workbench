@@ -25,19 +25,33 @@ import {
   buildFeatureSummary,
   featureArchiveSessionIds,
   hasArchivedFeatureContent,
+  latestLegacyOrchestrator,
   moveFeatureContentToArchive,
   readFeatureArchiveMarker,
   removeFeatureArchiveMarker,
   restoreFeatureContentFromArchive,
+  sessionDescendantIds,
   writeFeatureArchiveMarker,
   writeFeatureArchiveSummary,
 } from './feature-archive.js'
+import type { SessionParentLink } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStateOperations } from './feature-state.js'
 import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
-import { readFixedOrchestrator } from './orchestrator.js'
+import { RunGrantStore } from './run-grant.js'
+import type { RunGrantRecord } from './run-grant.js'
+import {
+  FixedOrchestratorStore,
+  ensureFixedOrchestratorSession,
+  fixedOrchestratorKey,
+  markFixedOrchestratorSpawned,
+  orchestratorSessionName,
+  pinFixedOrchestratorName,
+  readFixedOrchestrator,
+} from './orchestrator.js'
+import type { FixedOrchestratorRecord } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { workspacesBoundToSession } from './domain-lead-binding.js'
@@ -198,6 +212,47 @@ export interface FeatureArchiveResult {
   /** Host Session archive facts; absent when the feature had no associated Session. */
   sessionArchive?: FeatureArchiveSessionResult
   message: string
+}
+
+/** Input that narrows the legacy Session migration to one Workspace and feature. */
+export interface LegacySessionMigrationInput {
+  /** Explicit Workspace root; omitted scans every recorded Workspace. */
+  workspace?: string
+  /** Feature directory name; omitted scans every feature with legacy history. */
+  feature?: string
+}
+
+/** One feature whose fixed orchestrator was adopted from its legacy history. */
+export interface LegacyOrchestratorAdoption {
+  workspace: string
+  feature: string
+  sessionId: string
+  /** Grant id of the most recent historical grant that named the adopted Session. */
+  grantId?: string
+}
+
+/** One already-archived feature whose leftover Sessions were backfilled. */
+export interface LegacyArchivedSessionBackfill {
+  workspace: string
+  feature: string
+  /** Every Session associated with the feature at migration time. */
+  sessionIds: string[]
+  /** Session ids newly archived by this run (already archived ids are skipped). */
+  archivedSessionIds: string[]
+}
+
+/** What one legacy Session migration run did. */
+export interface LegacySessionMigrationReport {
+  /** Workspace roots examined. */
+  workspaces: string[]
+  /** Features whose fixed orchestrator was adopted from the most recent legacy Session. */
+  adoptedOrchestrators: LegacyOrchestratorAdoption[]
+  /** Already-archived features that received a Session backfill this run. */
+  backfilledFeatures: LegacyArchivedSessionBackfill[]
+  /** Session ids newly archived by this run, across every feature. */
+  archivedSessionIds: string[]
+  /** Session archive refusals; a later run retries them. */
+  failures: FeatureArchiveSessionFailure[]
 }
 
 /** Input for creating one new Workspace. */
@@ -423,6 +478,20 @@ export interface WorkspaceOperations {
    * Domain Lead may call it. The feature directory is untouched.
    */
   unarchiveFeature(input: FeatureArchiveInput): Promise<FeatureArchiveResult>
+  /**
+   * One-off, idempotent legacy Session migration.
+   *
+   * For every feature with more than one historical orchestrator Session the
+   * most recently used one becomes the feature's fixed orchestrator (the
+   * record is adopted, not spawned again) and the older orchestrators plus
+   * their Worker Sessions are archived through the Host. Leftover
+   * orchestrator / Worker Sessions of already-archived features are
+   * backfilled into the Host archive set and recorded on the feature marker.
+   * Sessions already in the Host archive set are skipped, so repeating the
+   * migration archives nothing twice; unrelated features' Sessions are never
+   * addressed. The optional input narrows the scan to one Workspace / feature.
+   */
+  migrateLegacySessions(input?: LegacySessionMigrationInput): Promise<LegacySessionMigrationReport>
   /**
    * Read the bound Workspace's `.scratch/verify-config.json` through the same
    * read path the verification gate uses, together with the append-only audit
@@ -1044,6 +1113,354 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       workerIds: [...recordedSessionIds, ...targets],
     })
     return await sweepFeatureSessions(feature, sessionIds, 'unarchive')
+  }
+
+  /** The Session ids currently held in the Host registry's global archive set. */
+  async function hostArchivedSessionIds(): Promise<Set<string>> {
+    const ids = new Set<string>()
+    try {
+      for (const id of ctx.workspaceRegistry.archivedSessionIds ?? []) ids.add(String(id))
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the Host archived session set failed: %o', error)
+    }
+    return ids
+  }
+
+  /**
+   * One-off, idempotent migration of the pre-fixed-orchestrator Session
+   * history and of the leftover Sessions of already-archived features.
+   *
+   * The Host archive set is the idempotency ledger: a Session already in it is
+   * never sent to `archiveSession` again, so a repeated run archives nothing
+   * twice. A Session the Host refuses stays out of the set and is retried by a
+   * later run. Only Sessions tied to the addressed feature are ever candidates.
+   */
+  async function migrateLegacySessionsImpl(
+    input: LegacySessionMigrationInput = {},
+  ): Promise<LegacySessionMigrationReport> {
+    const report: LegacySessionMigrationReport = {
+      workspaces: [],
+      adoptedOrchestrators: [],
+      backfilledFeatures: [],
+      archivedSessionIds: [],
+      failures: [],
+    }
+    const onlyWorkspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+    const onlyFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
+
+    const workspaceState = await store.read()
+    const grantState = await new RunGrantStore().read()
+    const allGrants = Object.values(grantState.grants)
+    const roots = new Set<string>(Object.keys(workspaceState.workspaces))
+    for (const grant of allGrants) roots.add(grant.workspace)
+    if (onlyWorkspace !== '') roots.add(onlyWorkspace)
+
+    const archived = await hostArchivedSessionIds()
+
+    let sessionLinksCache: SessionParentLink[] | undefined
+    let sessionLinksUnavailable = false
+
+    /** Session header parent links, loaded once per migration run. */
+    async function sessionLinks(): Promise<SessionParentLink[] | undefined> {
+      if (sessionLinksCache !== undefined) return sessionLinksCache
+      if (sessionLinksUnavailable) return undefined
+      try {
+        const records = await ctx.sessionQuery.filterSessions([])
+        sessionLinksCache = records.map((record) => {
+          const parent = record.header.parentSession
+          return parent === undefined
+            ? { sessionId: String(record.header.id) }
+            : { sessionId: String(record.header.id), parentSessionId: String(parent) }
+        })
+        return sessionLinksCache
+      } catch (error) {
+        sessionLinksUnavailable = true
+        ctx.logger.warn('superagent: listing sessions for the legacy session migration failed: %o', error)
+        return undefined
+      }
+    }
+
+    /**
+     * Every Session below the given roots: header `parentSession` descendants
+     * plus the DSH subagent catalog descendants, de-duplicated. The catalog
+     * read is best-effort so a missing / corrupt catalog never blocks the
+     * header-derived answer.
+     */
+    async function descendantSessionIds(rootIds: readonly string[]): Promise<string[]> {
+      if (rootIds.length === 0) return []
+      const links = await sessionLinks()
+      const ids = new Set<string>(links === undefined ? [] : sessionDescendantIds(links, rootIds))
+      for (const rootId of rootIds) {
+        try {
+          const rows = await ctx.subagents.listDescendants(SessionId(rootId))
+          for (const row of rows) {
+            if (row.kind === 'child') ids.add(String(row.id))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: listing descendant sessions of %s failed: %o', rootId, error)
+        }
+      }
+      return [...ids]
+    }
+
+    /**
+     * Archive the candidate Sessions the Host has not archived yet. A
+     * Session already in the archive set is skipped (that is the "never
+     * archive twice" guarantee); a refusal is reported and retried next run.
+     */
+    async function archiveLegacySessionTargets(
+      feature: string,
+      sessionIds: readonly string[],
+      archivedSet: Set<string>,
+    ): Promise<{ applied: string[]; failures: FeatureArchiveSessionFailure[] }> {
+      const applied: string[] = []
+      const failures: FeatureArchiveSessionFailure[] = []
+      const registry = ctx.workspaceRegistry
+      if (typeof registry?.archiveSession !== 'function') return { applied, failures }
+      for (const sessionId of sessionIds) {
+        if (archivedSet.has(sessionId)) continue
+        try {
+          await registry.archiveSession(SessionId(sessionId))
+          archivedSet.add(sessionId)
+          applied.push(sessionId)
+        } catch (error) {
+          failures.push({ sessionId, message: failureMessage(error) })
+          ctx.logger.warn(
+            'superagent: legacy session migration could not archive session %s for feature %s: %o',
+            sessionId, feature, error,
+          )
+        }
+      }
+      return { applied, failures }
+    }
+
+    /** Distinct orchestrator Session ids named by a feature's grant history. */
+    function orchestratorIdsOf(grants: readonly RunGrantRecord[]): string[] {
+      const ids: string[] = []
+      const seen = new Set<string>()
+      for (const grant of grants) {
+        const id = typeof grant.orchestrator === 'string' ? grant.orchestrator.trim() : ''
+        if (id === '' || id.toLowerCase() === 'none' || seen.has(id)) continue
+        seen.add(id)
+        ids.push(id)
+      }
+      return ids
+    }
+
+    /** Feature directories under `.scratch/` carrying an archive marker. */
+    async function archivedFeatureNames(root: string): Promise<string[]> {
+      let entries
+      try {
+        entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+      } catch (error) {
+        if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+        throw error
+      }
+      const names: string[] = []
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name === FEATURE_ARCHIVE_ROOT_DIRECTORY) continue
+        try {
+          if ((await readFeatureArchiveMarker(root, entry.name)) !== undefined) names.push(entry.name)
+        } catch (error) {
+          ctx.logger.warn('superagent: reading the archive marker of %s failed: %o', entry.name, error)
+        }
+      }
+      return names.sort()
+    }
+
+    for (const root of [...roots].sort()) {
+      if (onlyWorkspace !== '' && root !== onlyWorkspace) continue
+      report.workspaces.push(root)
+
+      let archivedFeatures: string[] = []
+      try {
+        archivedFeatures = await archivedFeatureNames(root)
+      } catch (error) {
+        ctx.logger.warn('superagent: listing archived features of %s failed: %o', root, error)
+      }
+      const archivedFeatureSet = new Set(archivedFeatures)
+
+      const grantsByFeature = new Map<string, RunGrantRecord[]>()
+      for (const grant of allGrants) {
+        if (grant.workspace !== root) continue
+        const bucket = grantsByFeature.get(grant.feature)
+        if (bucket === undefined) grantsByFeature.set(grant.feature, [grant])
+        else bucket.push(grant)
+      }
+
+      const features = new Set<string>([...archivedFeatureSet, ...grantsByFeature.keys()])
+      for (const feature of [...features].sort()) {
+        if (onlyFeature !== '' && feature !== onlyFeature) continue
+        const featureGrants = grantsByFeature.get(feature) ?? []
+        const orchestratorIds = orchestratorIdsOf(featureGrants)
+        let fixed: FixedOrchestratorRecord | undefined
+        let fixedReadFailed = false
+        try {
+          fixed = await readFixedOrchestrator(root, feature)
+        } catch (error) {
+          fixedReadFailed = true
+          ctx.logger.warn('superagent: reading the fixed orchestrator for %s failed during migration: %o', feature, error)
+        }
+        if (fixedReadFailed) continue
+
+        if (archivedFeatureSet.has(feature)) {
+          // Already-archived feature: archive every leftover orchestrator /
+          // Worker Session this feature still has, then record the full set on
+          // its marker so unarchiving restores exactly those Sessions.
+          const marker = await readFeatureArchiveMarker(root, feature)
+          if (marker === undefined) continue
+          const workerIds: (string | undefined)[] = []
+          for (const id of marker.sessionIds ?? []) workerIds.push(id)
+          if (fixed?.sessionId !== undefined) workerIds.push(fixed.sessionId)
+          for (const id of orchestratorIds) workerIds.push(id)
+
+          try {
+            const listing = await archiveTasks(operations).listForProjection({
+              workspace: root,
+              feature,
+              archived: true,
+            })
+            for (const task of listing.tasks) {
+              workerIds.push(task.worker)
+              for (const entry of task.executionEntries) workerIds.push(entry.worker)
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: reading archived tickets for %s during session migration failed: %o', feature, error)
+          }
+          try {
+            const record = (await new WorkspaceRunStore().read()).runs[workspaceRunStateKey(root, feature)]
+            if (record !== undefined) {
+              for (const result of Object.values(record.progress?.tasks ?? {})) workerIds.push(result.worker)
+              for (const task of Object.values(record.tasks ?? {})) workerIds.push(task.lastWorker)
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the run record for %s during session migration failed: %o', feature, error)
+          }
+
+          const allOrchestratorIds = [...orchestratorIds]
+          if (fixed !== undefined && !allOrchestratorIds.includes(fixed.sessionId)) {
+            allOrchestratorIds.push(fixed.sessionId)
+          }
+          const targets = featureArchiveSessionIds({
+            orchestratorId: fixed?.sessionId ?? latestLegacyOrchestrator(featureGrants)?.sessionId,
+            workerIds,
+            descendantIds: await descendantSessionIds(allOrchestratorIds),
+          })
+          const swept = await archiveLegacySessionTargets(feature, targets, archived)
+          report.archivedSessionIds.push(...swept.applied)
+          report.failures.push(...swept.failures)
+
+          const recorded = marker.sessionIds ?? []
+          const merged = featureArchiveSessionIds({ workerIds: [...recorded, ...targets] })
+          const markerChanged = merged.length !== recorded.length
+            || merged.some((id, index) => id !== recorded[index])
+          if (markerChanged) {
+            try {
+              await writeFeatureArchiveMarker(root, feature, {
+                ...(marker.archivedAt === undefined ? {} : { archivedAt: marker.archivedAt }),
+                archivedBy: marker.archivedBy ?? 'session-lifecycle/03-backfill',
+                sessionIds: merged,
+              })
+            } catch (error) {
+              ctx.logger.warn('superagent: updating the archive marker Session ids for %s failed: %o', feature, error)
+            }
+          }
+          if (swept.applied.length > 0 || markerChanged) {
+            report.backfilledFeatures.push({
+              workspace: root,
+              feature,
+              sessionIds: targets,
+              archivedSessionIds: swept.applied,
+            })
+          }
+          continue
+        }
+
+        // Active feature: adopt the most recent legacy orchestrator Session as
+        // the fixed one (once) and archive every older orchestrator plus the
+        // Worker Sessions below it.
+        let fixedId = fixed?.sessionId
+        const latest = latestLegacyOrchestrator(featureGrants)
+        // The most recently used grant orchestrator is the answer whenever one
+        // exists. This also replaces a placeholder fixed record (reserved at
+        // first finalisation, never materialised) whose id is not one of the
+        // feature's real orchestrator Sessions.
+        if (latest !== undefined && latest.sessionId !== fixedId) {
+          const legacyName = latest.lastGrantId === undefined
+            ? undefined
+            : orchestratorSessionName(feature, latest.lastGrantId)
+          if (fixed === undefined) {
+            const ensured = await ensureFixedOrchestratorSession({
+              workspace: root,
+              feature,
+              sessionId: latest.sessionId,
+              ...(latest.firstIssuedAt === undefined ? {} : { at: latest.firstIssuedAt }),
+            })
+            if (ensured.record.sessionId === latest.sessionId) {
+              if (legacyName !== undefined) {
+                await pinFixedOrchestratorName({
+                  workspace: root,
+                  feature,
+                  sessionId: latest.sessionId,
+                  name: legacyName,
+                })
+              }
+              await markFixedOrchestratorSpawned({
+                workspace: root,
+                feature,
+                sessionId: latest.sessionId,
+                ...(latest.lastIssuedAt === undefined ? {} : { at: latest.lastIssuedAt }),
+              })
+              fixedId = latest.sessionId
+              report.adoptedOrchestrators.push({
+                workspace: root,
+                feature,
+                sessionId: latest.sessionId,
+                ...(latest.lastGrantId === undefined ? {} : { grantId: latest.lastGrantId }),
+              })
+            } else {
+              // A concurrent writer recorded a different fixed Session first.
+              fixedId = ensured.record.sessionId
+            }
+          } else {
+            const fixedStore = new FixedOrchestratorStore()
+            await fixedStore.run(async (state) => {
+              const record = state.orchestrators[fixedOrchestratorKey(root, feature)]
+              if (record === undefined) return
+              record.sessionId = latest.sessionId
+              if (legacyName !== undefined) record.name = legacyName
+              if (latest.firstIssuedAt !== undefined) record.createdAt = latest.firstIssuedAt
+              record.spawnedAt = latest.lastIssuedAt ?? new Date().toISOString()
+            })
+            fixedId = latest.sessionId
+            report.adoptedOrchestrators.push({
+              workspace: root,
+              feature,
+              sessionId: latest.sessionId,
+              ...(latest.lastGrantId === undefined ? {} : { grantId: latest.lastGrantId }),
+            })
+          }
+        }
+
+        const olderOrchestratorIds = orchestratorIds.filter(id => id !== fixedId)
+        if (olderOrchestratorIds.length === 0) continue
+        const targets = featureArchiveSessionIds({
+          workerIds: olderOrchestratorIds,
+          descendantIds: await descendantSessionIds(olderOrchestratorIds),
+        })
+        const keep = fixedId === undefined
+          ? new Set<string>()
+          : new Set<string>([fixedId, ...(await descendantSessionIds([fixedId]))])
+        const swept = await archiveLegacySessionTargets(
+          feature,
+          targets.filter(id => !keep.has(id)),
+          archived,
+        )
+        report.archivedSessionIds.push(...swept.applied)
+        report.failures.push(...swept.failures)
+      }
+    }
+    return report
   }
 
   /**
@@ -1720,6 +2137,10 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       }
     },
 
+    migrateLegacySessions(input = {}) {
+      return migrateLegacySessionsImpl(input)
+    },
+
     async readVerifyConfig(input) {
       const binding = await requireBoundMainImpl({
         agent: input.agent,
@@ -1833,4 +2254,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     },
   }
   return operations
+}
+
+/**
+ * Run the one-off legacy Session migration without holding the shared
+ * Workspace operations instance. The plugin's shared operations expose the
+ * same `migrateLegacySessions` method; this entry lets tests and one-off
+ * callers reach the same implementation.
+ * @param ctx - real DSH Host context.
+ * @param input - optional Workspace / feature narrowing.
+ * @param store - plugin Workspace store (a fresh one by default).
+ * @returns what the migration run did.
+ */
+export async function migrateLegacyFeatureSessions(
+  ctx: Context,
+  input: LegacySessionMigrationInput = {},
+  store: WorkspaceStore = new WorkspaceStore(),
+): Promise<LegacySessionMigrationReport> {
+  return await createWorkspaceOperations(ctx, store).migrateLegacySessions(input)
 }

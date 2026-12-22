@@ -139,6 +139,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   registerPortfolio(ctx, shared)
   completeDeferredRegistrations(shared)
 
+  // One-off, idempotent migration of the Session history written before the
+  // fixed-orchestrator model: adopt each feature's most recent legacy
+  // orchestrator as its fixed Session, archive the older orchestrators and
+  // their Workers, and backfill the leftover Sessions of already-archived
+  // features. The migration checks the Host archive set before every call, so
+  // it is safe to run on every startup. A failure only logs: the delegate
+  // path retries the same per-feature migration on demand.
+  try {
+    const migration = await requireWorkspaceRegistration(shared).workspaceOperations.migrateLegacySessions()
+    if (migration.adoptedOrchestrators.length > 0 || migration.archivedSessionIds.length > 0) {
+      ctx.logger.info(
+        'superagent: legacy session migration adopted %d orchestrator(s) and archived %d Session(s)',
+        migration.adoptedOrchestrators.length,
+        migration.archivedSessionIds.length,
+      )
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: legacy session migration failed: %o', error)
+  }
+
   // Feature state has two read-only entries that share one implementation:
   // the model-facing `superagent_status` tool registered here, and the panel
   // read route's `action=state` (registered with the workspace read route

@@ -75,10 +75,10 @@ async function createBoundLead(base, label, root, title) {
   return agent
 }
 
-async function newAgent(sessionId, cwd) {
+async function newAgent(sessionId, cwd, meta = {}) {
   const handle = await ctx.agents.create({
     sessionId,
-    meta: { cwd },
+    meta: { cwd, ...meta },
     agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
   })
   handles.push(handle)
@@ -483,4 +483,132 @@ test('a refused feature archive leaves its orchestrator Session unarchived', asy
   assert.deepEqual([...archivedSessionSet()].sort(), before,
     'a rejected feature archive never archives the orchestrator or Worker Sessions')
   await assert.rejects(() => stat(join(root, '.scratch', feature, '.archive.json')))
+})
+
+
+test('legacy markers without Session ids: the migration backfills an archived feature once and is idempotent', async () => {
+  const base = await freshDir('feature-archive-legacy-migration')
+  const root = join(base, 'legacy-archive-ws')
+  const agent = await createBoundLead(base, 'feature-archive-legacy-migration-agent', root, 'Legacy Archive Migration Workspace')
+  const canonical = await realpath(root)
+  const feature = 'legacy-archived-feature'
+  const orchestratorOne = 'legacy-archived-orchestrator-one'
+  const orchestratorTwo = 'legacy-archived-orchestrator-two'
+  const ticketWorkers = ['legacy-archived-worker-one', 'legacy-archived-worker-two']
+  const descendantWorker = 'legacy-archived-worker-descendant'
+  const otherFeatureOrchestrator = 'legacy-archived-other-feature-orchestrator'
+  const unrelatedId = 'legacy-archived-unrelated-session'
+
+  await writeFeature(root, feature, {
+    tickets: [{ number: '01', title: 'Legacy archived task', execution: 'done' }],
+  })
+  await writeSessionTicket(root, feature, '01', 'Legacy archived task', ticketWorkers)
+  await writePassReview(canonical, feature, `${feature}/01`, 1)
+  for (const id of ticketWorkers) await newAgent(id, base)
+
+  // Archive through the normal path first, then turn the marker into a
+  // legacy one (no recorded sessionIds) and restore the Sessions to their
+  // pre-session-archive state: they are the leftovers the migration must
+  // sweep without any manual archive-feature call.
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature })
+  assert.equal(archived.isError, false, archived.text)
+  for (const id of ticketWorkers) {
+    await ctx.workspaceRegistry.unarchiveSession(id)
+    assert.equal(archivedSessionSet().has(id), false, `${id} is a leftover again`)
+  }
+  const markerPath = join(root, '.scratch', feature, '.archive.json')
+  const legacyMarker = JSON.parse(await readFile(markerPath, 'utf8'))
+  delete legacyMarker.sessionIds
+  await writeFile(markerPath, `${JSON.stringify(legacyMarker, null, 2)}\n`, 'utf8')
+
+  // Two historical orchestrators (one-run-one-orchestrator) with grants, a
+  // Worker below one of them, and Sessions of another feature / no feature.
+  await newAgent(orchestratorOne, base)
+  await newAgent(orchestratorTwo, base)
+  await newAgent(descendantWorker, base, {
+    origin: 'subagent', delegationDepth: 2, parentSession: orchestratorOne,
+  })
+  await newAgent(otherFeatureOrchestrator, base, {
+    origin: 'subagent', delegationDepth: 1, parentSession: String(agent.id),
+  })
+  await newAgent(unrelatedId, base)
+
+  const grantModule = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
+  const grantStore = new grantModule.RunGrantStore()
+  const legacyGrant = (id, orchestrator, issuedAt, featureName = feature) => ({
+    id,
+    workspace: canonical,
+    feature: featureName,
+    authorizedBy: String(agent.id),
+    orchestrator,
+    issuedAt,
+    expiresAt: '2026-12-30T00:00:00.000Z',
+    status: 'revoked',
+    revokedAt: issuedAt,
+    revokedReason: 'run-complete',
+  })
+  await grantStore.run(async (state) => {
+    state.grants['legacy-archived-grant-one'] = legacyGrant(
+      'legacy-archived-grant-one', orchestratorOne, '2026-12-17T00:00:00.000Z',
+    )
+    state.grants['legacy-archived-grant-two'] = legacyGrant(
+      'legacy-archived-grant-two', orchestratorTwo, '2026-12-19T00:00:00.000Z',
+    )
+    state.grants['legacy-archived-grant-other'] = legacyGrant(
+      'legacy-archived-grant-other', otherFeatureOrchestrator, '2026-12-20T00:00:00.000Z', 'other-feature',
+    )
+  })
+
+  const archivedBefore = [...archivedSessionSet()].sort()
+  const migrationModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href)
+  const first = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace: canonical, feature })
+
+  const expected = [...new Set([
+    orchestratorOne,
+    orchestratorTwo,
+    ...ticketWorkers,
+    descendantWorker,
+  ])].sort()
+  assert.equal(first.backfilledFeatures.length, 1)
+  assert.deepEqual([...first.backfilledFeatures[0].sessionIds].sort(), expected,
+    'the backfill covers every historical orchestrator and Worker of the archived feature')
+  assert.deepEqual([...first.archivedSessionIds].sort(), expected,
+    'all leftover Sessions were newly archived by this run')
+  const afterFirst = archivedSessionSet()
+  for (const id of expected) assert.equal(afterFirst.has(id), true, `${id} is archived`)
+  assert.equal(afterFirst.has(unrelatedId), false, 'an unrelated Session is never archived')
+  assert.equal(afterFirst.has(otherFeatureOrchestrator), false,
+    'another feature orchestrator is never archived by this feature migration')
+  assert.equal(afterFirst.has(String(agent.id)), false, 'the Domain Lead is not a feature Session')
+
+  // The marker now records the complete Session set so unarchive restores
+  // exactly these Sessions instead of leaving legacy leftovers behind.
+  const markerAfter = JSON.parse(await readFile(markerPath, 'utf8'))
+  assert.deepEqual([...markerAfter.sessionIds].sort(), expected)
+  assert.equal(markerAfter.archivedAt, legacyMarker.archivedAt, 'the original archive time is kept')
+  assert.equal(markerAfter.archivedBy, legacyMarker.archivedBy, 'the original archiver is kept')
+
+  // Re-running the migration is a no-op: nothing is archived twice, the
+  // marker does not change and the unrelated Sessions stay out.
+  const archivedSetBeforeRepeat = [...archivedSessionSet()].sort()
+  const second = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace: canonical, feature })
+  assert.deepEqual(second.backfilledFeatures, [], 'a second run finds nothing left to backfill')
+  assert.deepEqual(second.archivedSessionIds, [], 'already-archived Sessions are skipped')
+  assert.deepEqual(second.adoptedOrchestrators, [], 'an archived feature is not a fixed-orchestrator adoption')
+  assert.deepEqual([...archivedSessionSet()].sort(), archivedSetBeforeRepeat)
+  assert.deepEqual(JSON.parse(await readFile(markerPath, 'utf8')), markerAfter)
+  assert.equal(archivedSessionSet().has(unrelatedId), false)
+  assert.equal(archivedSessionSet().has(otherFeatureOrchestrator), false)
+
+  // The backfilled marker still drives the real unarchive flow: every
+  // leftover Session comes back.
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'unarchive-feature', feature })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  const afterRestore = archivedSessionSet()
+  for (const id of expected) assert.equal(afterRestore.has(id), false, `${id} is restored by unarchive-feature`)
+  assert.equal(afterRestore.has(unrelatedId), false)
+  assert.equal(afterRestore.has(otherFeatureOrchestrator), false)
+  assert.deepEqual([...afterRestore].sort(), [...archivedBefore].sort(),
+    'unarchive after the backfill restores exactly the pre-archive set')
 })
