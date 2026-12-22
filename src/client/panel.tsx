@@ -56,6 +56,7 @@ import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspaceP
 import {
   FEATURE_SCHEDULABILITY_NEXT_STEPS,
   FEATURE_SCHEDULABILITY_REASONS,
+  renderFeatureDependency,
 } from '../feature-schedulability.js'
 import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { FeatureStateTask } from '../feature-state.js'
@@ -926,6 +927,13 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
                         <div data-schedulability-next-step style={{ color: labelSecondary }}>
                           {t(`schedulability.next.${verdict!.nextStep}`)}
                         </div>
+                        {verdict!.dependency === undefined
+                          ? null
+                          : (
+                            <div data-schedulability-dependency style={{ color: labelSecondary }}>
+                              {renderFeatureDependency(verdict!.dependency, t)}
+                            </div>
+                          )}
                         {verdict!.problems === undefined || verdict!.problems.length === 0
                           ? null
                           : (

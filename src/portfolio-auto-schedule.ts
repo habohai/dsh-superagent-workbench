@@ -59,7 +59,8 @@ import {
   schedulabilityTranslator,
 } from './feature-schedulability.js'
 import type { FeatureSchedulability, SchedulabilityLanguage } from './feature-schedulability.js'
-import { readFeatureSchedulability } from './feature-schedulability-read.js'
+import { readFeatureDependencyState, readFeatureSchedulability } from './feature-schedulability-read.js'
+import type { FeatureDependencyReaders } from './feature-schedulability-read.js'
 import { TaskOperationError, featureRunIntent, normalizeTaskFeature } from './task-operations.js'
 import type { TaskOperations } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -134,6 +135,10 @@ export type PortfolioAutoScheduleSkipReason =
   | 'grant-active'
   | 'lease-active'
   | 'no-ready-task'
+  | 'dependency-waiting'
+  | 'dependency-cycle'
+  | 'dependency-unresolved'
+  | 'dependency-cross-workspace'
   | 'readiness-failed'
 
 /** One authorized `(workspace, feature)` pair that needs a run and is not running. */
@@ -220,6 +225,11 @@ export interface PortfolioAutoScheduleScanDeps {
   isArchived?: (workspace: string, feature: string) => Promise<boolean>
   /** Language of the readable skip lines; defaults to English. */
   language?: SchedulabilityLanguage
+  /**
+   * Readers for the same-Workspace dependency graph; they default to the real
+   * filesystem / plugin stores, so a production sweep passes nothing.
+   */
+  dependencyReaders?: FeatureDependencyReaders
   signal?: AbortSignal
 }
 
@@ -467,6 +477,34 @@ export async function scanPortfolioAutoSchedule(
       skipped.push({ workspace: pair.workspace, feature, reason: 'lease-active' })
       continue
     }
+    // A feature whose `**Depends on:**` provider has not finished is not a
+    // candidate even when it has a ready ticket: the provider and the
+    // dependent would otherwise compete for the same repository files. The
+    // check is derived from the specs on every sweep, and the one-way lock in
+    // the satisfaction rule keeps a satisfied dependency satisfied.
+    const dependency = await readFeatureDependencyState({
+      workspace: pair.workspace,
+      feature,
+      ...(deps.dependencyReaders ?? {}),
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    })
+    if (dependency !== undefined && dependency.state !== 'satisfied') {
+      const schedulability = classifyFeatureSchedulability({
+        feature,
+        hasSpec: true,
+        needsRun: false,
+        ticketCount: 0,
+        dependency,
+      })
+      unschedulable.push({ workspace: pair.workspace, feature, schedulability })
+      skipped.push({
+        workspace: pair.workspace,
+        feature,
+        reason: skipReasonForSchedulability(schedulability),
+        detail: renderSchedulabilityLine(schedulability, language),
+      })
+      continue
+    }
     let readiness
     try {
       readiness = await deps.tasks.readiness({
@@ -575,6 +613,10 @@ function skipReasonForSchedulability(
     case 'tickets-non-compliant': return 'tickets-non-compliant'
     case 'run-active': return 'run-active'
     case 'archived': return 'archived'
+    case 'dependency-waiting': return 'dependency-waiting'
+    case 'dependency-cycle': return 'dependency-cycle'
+    case 'dependency-unresolved': return 'dependency-unresolved'
+    case 'dependency-cross-workspace': return 'dependency-cross-workspace'
     default: return 'no-ready-task'
   }
 }
@@ -724,6 +766,8 @@ export interface PortfolioAutoSchedulerDeps {
   hasSpec?: (workspace: string, feature: string) => Promise<boolean>
   /** Injectable archive probe used by tests; the real sweep reads `.scratch/<feature>/.archive.json`. */
   isArchived?: (workspace: string, feature: string) => Promise<boolean>
+  /** Readers for the same-Workspace dependency graph; defaults to the real filesystem / stores. */
+  dependencyReaders?: FeatureDependencyReaders
   /** Language of the readable unschedulable lines; defaults to English. */
   language?: SchedulabilityLanguage
   /**
@@ -1033,6 +1077,7 @@ export function createPortfolioAutoScheduler(
       ...(deps.leaseActive === undefined ? {} : { leaseActive: deps.leaseActive }),
       ...(deps.hasSpec === undefined ? {} : { hasSpec: deps.hasSpec }),
       ...(deps.isArchived === undefined ? {} : { isArchived: deps.isArchived }),
+      ...(deps.dependencyReaders === undefined ? {} : { dependencyReaders: deps.dependencyReaders }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     // Name the unschedulable features in the log too, once per changed set:

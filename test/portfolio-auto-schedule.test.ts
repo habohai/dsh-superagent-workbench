@@ -1420,3 +1420,147 @@ test('the wake message names the unschedulable features without making them cand
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ])
 })
+
+async function dependencyFeature(
+  root: string,
+  name: string,
+  options: { dependsOn?: string; tickets?: Array<[string, string]> } = {},
+): Promise<void> {
+  const directory = join(root, '.scratch', name)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), [
+    `# ${name} spec`,
+    '',
+    ...(options.dependsOn === undefined ? [] : [`**Depends on:** ${options.dependsOn}`]),
+    '',
+  ].join('\n'), 'utf8')
+  for (const [number, execution] of options.tickets ?? []) {
+    await writeFile(join(directory, 'issues', `${number}-task.md`), [
+      `# ${number}: task`,
+      '',
+      `**Execution:** ${execution}`,
+      '',
+    ].join('\n'), 'utf8')
+  }
+}
+
+function dependencyScan(
+  root: string,
+  ready: Record<string, string[]>,
+  readers: {
+    readReview?: (workspace: string, feature: string) => Promise<{ verdict: string; reviewedTaskIds: readonly string[] } | undefined>
+    isArchived?: (workspace: string, feature: string) => Promise<boolean>
+  } = {},
+) {
+  return {
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness(ready) },
+    runs: runStore(),
+    grants: grantStore(),
+    dependencyReaders: {
+      readReview: readers.readReview ?? (async () => undefined),
+      readRunStatus: async () => undefined,
+      ...(readers.isArchived === undefined ? {} : { isArchived: readers.isArchived }),
+    },
+  }
+}
+
+test('an unfinished provider keeps the dependent out of the sweep with dependency-waiting', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-waiting-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'done'], ['02', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+
+  assert.equal(scan.candidates.some(candidate => candidate.feature === 'demo'), false)
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-waiting')
+  assert.match(skipped?.detail ?? '', /alpha: 1\/2 tickets done, overall review not passed/u)
+  const row = scan.unschedulable.find(candidate => candidate.feature === 'demo')
+  assert.equal(row?.schedulability.reason, 'dependency-waiting')
+  assert.match(scan.message, /alpha: 1\/2 tickets done/u)
+})
+
+test('a done provider with a pass review makes the dependent schedulable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-satisfied-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'done']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(
+    root,
+    { demo: ['demo/01'] },
+    { readReview: async (_workspace, feature) => (feature === 'alpha'
+      ? { verdict: 'pass', reviewedTaskIds: ['alpha/01'] }
+      : undefined) },
+  ))
+  assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+  assert.equal(scan.skipped.some(row => row.reason.startsWith('dependency-')), false)
+})
+
+test('an archived provider satisfies the dependency', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-archived-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(
+    root,
+    { demo: ['demo/01'] },
+    { isArchived: async (_workspace, feature) => feature === 'alpha' },
+  ))
+  assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+})
+
+test('the one-way lock keeps the dependent schedulable after the provider adds a ticket', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-lock-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  // 01 was done and reviewed; 02 is the later ticket that makes the provider
+  // unfinished again. The durable pass review on 01 is the one-way lock.
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'done'], ['02', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(
+    root,
+    { demo: ['demo/01'] },
+    { readReview: async (_workspace, feature) => (feature === 'alpha'
+      ? { verdict: 'pass', reviewedTaskIds: ['alpha/01'] }
+      : undefined) },
+  ))
+  assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+})
+
+test('a feature dependency cycle reports the full path and schedules neither feature', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-cycle-'))
+  await dependencyFeature(root, 'a', { dependsOn: 'b', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'b', { dependsOn: 'a', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { a: ['a/01'], b: ['b/01'] }))
+
+  assert.deepEqual(scan.candidates, [])
+  const reasons = scan.skipped.filter(row => row.feature === 'a' || row.feature === 'b')
+  assert.equal(reasons.length, 2)
+  for (const row of reasons) {
+    assert.equal(row.reason, 'dependency-cycle')
+    assert.match(row.detail ?? '', /a -> b -> a/u)
+  }
+  for (const row of scan.unschedulable) {
+    assert.equal(row.schedulability.reason, 'dependency-cycle')
+    assert.deepEqual(row.schedulability.dependency?.path, ['a', 'b', 'a'])
+  }
+})
+
+test('a cross-Workspace Depends on is reported, never silently skipped', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-cross-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'other-workspace/alpha', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+  assert.deepEqual(scan.candidates, [])
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-cross-workspace')
+  assert.match(skipped?.detail ?? '', /other-workspace\/alpha/u)
+  assert.equal(scan.unschedulable.find(row => row.feature === 'demo')?.schedulability.reason, 'dependency-cross-workspace')
+})
+
+test('an unresolved Depends on is dependency-unresolved, not no-ready-ticket', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-missing-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'missing-feature', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+  assert.deepEqual(scan.candidates, [])
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-unresolved')
+  assert.match(skipped?.detail ?? '', /missing-feature/u)
+})

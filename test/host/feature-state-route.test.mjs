@@ -341,6 +341,99 @@ test('the state read keeps the shared read-route admission and reports readable 
 })
 
 
+test('a same-Workspace Depends on makes the dependent waiting until the provider finishes', async () => {
+  const base = await freshDir('feature-state-dependency')
+  const root = join(base, 'feat-dependency')
+  const agent = await createBoundLead(
+    base,
+    'feature-state-dependency-agent',
+    root,
+    'Feature Dependency Workspace',
+  )
+  const canonical = await realpath(root)
+  await writeFeature(root, 'provider', [
+    { number: '01', title: 'Provider task', execution: 'pending' },
+  ])
+  await writeFeature(root, 'dependent', [
+    { number: '01', title: 'Dependent task', execution: 'pending' },
+  ])
+  await writeFile(
+    join(root, '.scratch', 'dependent', 'spec.md'),
+    '# dependent\n\n**Depends on:** provider\n',
+    'utf8',
+  )
+
+  // An unfinished provider keeps the dependent waiting with the provider name
+  // and its progress; the provider itself is still runnable.
+  const waiting = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(waiting.isError, false, waiting.text)
+  const waitingDependent = waiting.result.value.features.find(feature => feature.feature === 'dependent')
+  assert.equal(waitingDependent.stage, 'waiting')
+  assert.equal(waitingDependent.schedulability.reason, 'dependency-waiting')
+  assert.deepEqual(waitingDependent.schedulability.dependency.providers, [
+    { feature: 'provider', done: 0, total: 1 },
+  ])
+  const waitingProvider = waiting.result.value.features.find(feature => feature.feature === 'provider')
+  assert.equal(waitingProvider.schedulability.reason, 'runnable')
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(route.value, waiting.result.value, 'the route carries the same dependency verdict')
+
+  // Finish the provider: its only ticket is done and a current pass review
+  // covers it. The next projection reads the same files again, no cache.
+  await writeFeature(root, 'provider', [
+    { number: '01', title: 'Provider task', execution: 'done' },
+  ])
+  const reviewsPath = join(host.home, 'data', STATE_DIR, 'reviews.json')
+  await mkdir(dirname(reviewsPath), { recursive: true })
+  let reviews = { version: 1, reviews: {} }
+  try {
+    reviews = JSON.parse(await readFile(reviewsPath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  reviews.reviews[`${canonical}\u0000provider`] = {
+    workspace: canonical,
+    feature: 'provider',
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['provider/01'],
+    cycle: 1,
+    recordedAt: '2026-12-18T00:00:00.000Z',
+    file: '.scratch/provider/reviews/main-controller.md',
+    referenceTaskId: 'provider/01',
+    requestFingerprint: 'fp',
+  }
+  await writeFile(reviewsPath, `${JSON.stringify(reviews)}\n`, 'utf8')
+
+  const satisfied = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(satisfied.isError, false, satisfied.text)
+  const satisfiedDependent = satisfied.result.value.features.find(feature => feature.feature === 'dependent')
+  assert.equal(satisfiedDependent.stage, 'ready')
+  assert.equal(satisfiedDependent.schedulability.reason, 'runnable')
+  assert.equal(satisfiedDependent.schedulability.dependency.state, 'satisfied')
+
+  // A feature-level cycle surfaces its full path and is unschedulable, and the
+  // read still writes nothing.
+  await writeFeature(root, 'cycle-a', [{ number: '01', title: 'A task', execution: 'pending' }])
+  await writeFeature(root, 'cycle-b', [{ number: '01', title: 'B task', execution: 'pending' }])
+  await writeFile(join(root, '.scratch', 'cycle-a', 'spec.md'), '# cycle-a\n\n**Depends on:** cycle-b\n', 'utf8')
+  await writeFile(join(root, '.scratch', 'cycle-b', 'spec.md'), '# cycle-b\n\n**Depends on:** cycle-a\n', 'utf8')
+  const beforeCycle = await snapshotDirectory(root)
+  const cycled = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(cycled.isError, false, cycled.text)
+  const cycleA = cycled.result.value.features.find(feature => feature.feature === 'cycle-a')
+  assert.equal(cycleA.stage, 'waiting')
+  assert.equal(cycleA.schedulability.schedulable, false)
+  assert.equal(cycleA.schedulability.reason, 'dependency-cycle')
+  assert.deepEqual(cycleA.schedulability.dependency.path, ['cycle-a', 'cycle-b', 'cycle-a'])
+  assert.deepEqual(await snapshotDirectory(root), beforeCycle, 'the dependency read writes no file')
+})
+
 test('superagent_workspace archive-feature / unarchive-feature write and remove the marker', async () => {
   const base = await freshDir('feature-state-archive')
   const root = join(base, 'archive-ws')

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { readFeatureDependencyState, readFeatureSchedulability } from '../src/feature-schedulability-read.js'
 import { createTranslator, en, zh } from '../src/client/messages.js'
 import {
   FEATURE_SCHEDULABILITY_COPY,
@@ -7,11 +11,19 @@ import {
   FEATURE_SCHEDULABILITY_COPY_ZH,
   FEATURE_SCHEDULABILITY_NEXT_STEPS,
   FEATURE_SCHEDULABILITY_REASONS,
+  FeatureDependencyError,
+  assertFeatureDependencies,
+  buildFeatureDependencyGraph,
   classifyFeatureSchedulability,
+  featureDependencyProviderSatisfied,
+  featureDependencyStatus,
+  parseFeatureDependsOn,
   renderSchedulabilityLine,
   schedulabilityTranslator,
 } from '../src/feature-schedulability.js'
 import type {
+  FeatureDependencyGraph,
+  FeatureDependencyStatus,
   FeatureSchedulability,
   FeatureSchedulabilityInput,
 } from '../src/feature-schedulability.js'
@@ -155,4 +167,323 @@ test('the shared copy is complete in both languages', () => {
   )
   assert.deepEqual(FEATURE_SCHEDULABILITY_COPY.en, FEATURE_SCHEDULABILITY_COPY_EN)
   assert.deepEqual(FEATURE_SCHEDULABILITY_COPY.zh, FEATURE_SCHEDULABILITY_COPY_ZH)
+})
+
+function dependencyGraph(specs: Array<[string, string]>): FeatureDependencyGraph {
+  return buildFeatureDependencyGraph(specs.map(([feature, spec]) => ({ feature, spec })))
+}
+
+function waitingDependency(): FeatureDependencyStatus {
+  return {
+    state: 'waiting',
+    providers: [{ feature: 'alpha', done: 6, total: 9 }],
+    waitingOn: { kind: 'feature', ref: 'alpha' },
+  }
+}
+
+test('Depends on parses bare same-Workspace names and rejects qualified values', () => {
+  const parsed = parseFeatureDependsOn([
+    '# demo spec',
+    '',
+    '**Depends on:** alpha, beta, alpha',
+    '**Depends on:** gamma；无',
+  ].join('\n'))
+  assert.deepEqual(parsed.dependsOn, ['alpha', 'beta', 'gamma'], 'deduped, both commas, None ignored')
+  assert.deepEqual(parsed.problems, [])
+
+  const none = parseFeatureDependsOn('# demo\n\n**Depends on:** None\n')
+  assert.deepEqual(none, { dependsOn: [], problems: [] })
+
+  const cross = parseFeatureDependsOn('**Depends on:** other-workspace/alpha, ../beta, ws:gamma\n')
+  assert.deepEqual(cross.dependsOn, [])
+  assert.equal(cross.problems.length, 3)
+  for (const problem of cross.problems) {
+    assert.equal(problem.kind, 'dependency-cross-workspace')
+    assert.match(problem.message, /cross-Workspace|not a feature name/u)
+  }
+})
+
+test('building the feature graph reports the full cycle path for every member', () => {
+  const graph = dependencyGraph([
+    ['bugs', '# bugs\n**Depends on:** ui-gaps\n'],
+    ['ui-gaps', '# ui-gaps\n**Depends on:** bugs\n'],
+    ['tech-debt', '# tech-debt\n'],
+  ])
+  assert.deepEqual(graph.features, ['bugs', 'tech-debt', 'ui-gaps'])
+  const cycles = graph.diagnostics.filter(diagnostic => diagnostic.kind === 'dependency-cycle')
+  assert.deepEqual(cycles.map(diagnostic => diagnostic.feature).sort(), ['bugs', 'ui-gaps'])
+  for (const diagnostic of cycles) {
+    assert.deepEqual(diagnostic.path, ['bugs', 'ui-gaps', 'bugs'])
+    assert.match(diagnostic.message, /bugs -> ui-gaps -> bugs/u)
+  }
+  assert.deepEqual(graph.order, ['tech-debt', 'bugs', 'ui-gaps'], 'providers first; cycle members appended')
+})
+
+test('building the feature graph reports an unresolved same-Workspace reference', () => {
+  const graph = dependencyGraph([
+    ['demo', '# demo\n**Depends on:** missing-one, alpha\n'],
+    ['alpha', '# alpha\n'],
+  ])
+  const unresolved = graph.diagnostics.filter(diagnostic => diagnostic.kind === 'dependency-unresolved')
+  assert.equal(unresolved.length, 1)
+  assert.equal(unresolved[0]?.feature, 'demo')
+  assert.equal(unresolved[0]?.ref, 'missing-one')
+  const status = featureDependencyStatus({ feature: 'demo', graph })
+  assert.equal(status?.state, 'unresolved')
+  assert.equal(status?.ref, 'missing-one')
+})
+
+test('a cross-Workspace Depends on is a construction-time error and is never silently dropped', () => {
+  const specs = [
+    { feature: 'demo', spec: '# demo\n**Depends on:** other-workspace/alpha\n' },
+    { feature: 'alpha', spec: '# alpha\n' },
+  ]
+  assert.throws(
+    () => assertFeatureDependencies(specs),
+    (error: unknown) => {
+      assert.ok(error instanceof FeatureDependencyError)
+      assert.equal(error.code, 'dependency-cross-workspace')
+      assert.deepEqual(error.details, { feature: 'demo', ref: 'other-workspace/alpha' })
+      return true
+    },
+  )
+  // The runtime graph still names the reason, so the scheduler reports it
+  // instead of treating the feature as dependency-free.
+  const status = featureDependencyStatus({ feature: 'demo', graph: dependencyGraph([
+    ['demo', specs[0]!.spec],
+    ['alpha', specs[1]!.spec],
+  ]) })
+  assert.equal(status?.state, 'cross-workspace')
+  assert.equal(status?.ref, 'other-workspace/alpha')
+})
+
+test('an unfinished provider makes the dependent unschedulable with its progress', () => {
+  const dependency = waitingDependency()
+  const verdict = classify({ needsRun: true, dependency })
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-waiting')
+  assert.equal(verdict.nextStep, 'wait')
+  assert.deepEqual(verdict.dependency?.waitingOn, { kind: 'feature', ref: 'alpha' })
+  const en = renderSchedulabilityLine(verdict, 'en')
+  assert.match(en, /alpha: 6\/9 tickets done, overall review not passed/u)
+  const zh = renderSchedulabilityLine(verdict, 'zh')
+  assert.match(zh, /alpha：6\/9 票 done/u)
+  assert.match(zh, /整体评审未 pass/u)
+})
+
+test('a ready ticket does not make a waiting dependent schedulable', () => {
+  const verdict = classify({ needsRun: true, dependency: waitingDependency() })
+  assert.equal(verdict.reason, 'dependency-waiting')
+  assert.notEqual(verdict.reason, 'runnable')
+})
+
+test('all tickets done plus a pass review satisfies the dependency and makes it schedulable', () => {
+  const provider = { feature: 'alpha', done: 9, total: 9, reviewed: true }
+  assert.equal(featureDependencyProviderSatisfied(provider), true)
+  const dependency = featureDependencyStatus({
+    feature: 'demo',
+    graph: dependencyGraph([['demo', '**Depends on:** alpha\n'], ['alpha', '']]),
+    providers: [provider],
+  })
+  assert.equal(dependency?.state, 'satisfied')
+  const verdict = classify({ needsRun: true, dependency })
+  assert.equal(verdict.schedulable, true)
+  assert.equal(verdict.reason, 'runnable')
+  assert.match(renderSchedulabilityLine(verdict, 'en'), /Dependencies satisfied: alpha: 9\/9 tickets done, overall review passed/u)
+})
+
+test('an archived provider satisfies the dependency and the line says it is archived', () => {
+  const dependency = featureDependencyStatus({
+    feature: 'demo',
+    graph: dependencyGraph([['demo', '**Depends on:** alpha\n'], ['alpha', '']]),
+    providers: [{ feature: 'alpha', archived: true, done: 9, total: 9 }],
+  })
+  assert.equal(dependency?.state, 'satisfied')
+  const verdict = classify({ needsRun: true, dependency })
+  assert.equal(verdict.schedulable, true)
+  assert.match(renderSchedulabilityLine(verdict, 'en'), /alpha: archived/u)
+  assert.match(renderSchedulabilityLine(verdict, 'zh'), /alpha：已归档/u)
+})
+
+test('the one-way lock keeps a satisfied dependency satisfied when the provider adds a ticket', () => {
+  // The provider finished 01 and its pass review covers exactly that ticket.
+  const before = featureDependencyStatus({
+    feature: 'demo',
+    graph: dependencyGraph([['demo', '**Depends on:** alpha\n'], ['alpha', '']]),
+    providers: [{ feature: 'alpha', done: 1, total: 1, reviewed: true }],
+  })
+  assert.equal(before?.state, 'satisfied')
+  // A later ticket makes the provider unfinished again, but the durable pass
+  // review of the already-done ticket still satisfies the dependency.
+  const after = featureDependencyStatus({
+    feature: 'demo',
+    graph: dependencyGraph([['demo', '**Depends on:** alpha\n'], ['alpha', '']]),
+    providers: [{ feature: 'alpha', done: 1, total: 2, reviewed: true }],
+  })
+  assert.equal(after?.state, 'satisfied')
+  assert.equal(classify({ needsRun: true, dependency: after }).reason, 'runnable')
+})
+
+test('an already running dependent is not pulled back by a newly unmet dependency', () => {
+  const dependency = waitingDependency()
+  assert.equal(classify({ needsRun: true, runActive: true, dependency }).reason, 'runnable')
+  assert.equal(classify({ needsRun: false, runActive: true, dependency }).reason, 'run-active')
+})
+
+test('a feature-level cycle reports the full path and is unschedulable', () => {
+  const graph = dependencyGraph([
+    ['a', '**Depends on:** b\n'],
+    ['b', '**Depends on:** a\n'],
+  ])
+  const dependency = featureDependencyStatus({ feature: 'a', graph })
+  assert.equal(dependency?.state, 'cycle')
+  assert.deepEqual(dependency?.path, ['a', 'b', 'a'])
+  const verdict = classify({ needsRun: true, dependency })
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-cycle')
+  assert.equal(verdict.nextStep, 'fix-dependencies')
+  assert.match(renderSchedulabilityLine(verdict, 'en'), /a -> b -> a/u)
+  assert.match(renderSchedulabilityLine(verdict, 'zh'), /a -> b -> a/u)
+})
+
+test('a cross-Workspace and an unresolved declaration are distinct unschedulable reasons', () => {
+  const cross = classify({
+    needsRun: true,
+    dependency: { state: 'cross-workspace', ref: 'other/alpha' },
+  })
+  assert.equal(cross.reason, 'dependency-cross-workspace')
+  assert.match(renderSchedulabilityLine(cross, 'en'), /other\/alpha/u)
+  const missing = classify({
+    needsRun: true,
+    dependency: { state: 'unresolved', ref: 'missing-one' },
+  })
+  assert.equal(missing.reason, 'dependency-unresolved')
+  assert.match(renderSchedulabilityLine(missing, 'en'), /missing-one/u)
+})
+
+test('a dependency-free feature keeps exactly its previous verdict', () => {
+  const plain = classify({ needsRun: true })
+  assert.equal(plain.dependency, undefined)
+  assert.equal(renderSchedulabilityLine(plain, 'en'), (() => {
+    const t = schedulabilityTranslator('en')
+    return t('schedulability.line', {
+      feature: 'demo',
+      verdict: t('schedulability.schedulable'),
+      reason: t('schedulability.reason.runnable'),
+      nextStep: t('schedulability.next.none'),
+    })
+  })())
+})
+
+async function workspace(): Promise<string> {
+  return mkdtemp(join(tmpdir(), 'feature-dependency-'))
+}
+
+async function featureSpec(
+  root: string,
+  feature: string,
+  lines: { dependsOn?: string; tickets?: Array<{ number: string; execution?: string }> } = {},
+): Promise<void> {
+  const directory = join(root, '.scratch', feature)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), [
+    `# ${feature} spec`,
+    '',
+    ...(lines.dependsOn === undefined ? [] : [`**Depends on:** ${lines.dependsOn}`]),
+    '',
+  ].join('\n'), 'utf8')
+  for (const ticket of lines.tickets ?? []) {
+    await writeFile(join(directory, 'issues', `${ticket.number}-task.md`), [
+      `# ${ticket.number}: task`,
+      '',
+      '**What to build:** something',
+      '',
+      `**Execution:** ${ticket.execution ?? 'pending'}`,
+      '',
+    ].join('\n'), 'utf8')
+  }
+}
+
+test('the dependency reader reports an unfinished provider with its ticket progress', async () => {
+  const root = await workspace()
+  await featureSpec(root, 'demo', { dependsOn: 'alpha' })
+  await featureSpec(root, 'alpha', {
+    tickets: [
+      { number: '01', execution: 'done' },
+      { number: '02', execution: 'pending' },
+    ],
+  })
+  const status = await readFeatureDependencyState({
+    workspace: root,
+    feature: 'demo',
+    readReview: async () => undefined,
+    readRunStatus: async () => undefined,
+  })
+  assert.equal(status?.state, 'waiting')
+  assert.deepEqual(status?.waitingOn, { kind: 'feature', ref: 'alpha' })
+  assert.deepEqual(status?.providers, [{ feature: 'alpha', done: 1, total: 2 }])
+})
+
+test('the dependency reader accepts a done provider only with a covering pass review', async () => {
+  const root = await workspace()
+  await featureSpec(root, 'demo', { dependsOn: 'alpha' })
+  await featureSpec(root, 'alpha', { tickets: [{ number: '01', execution: 'done' }] })
+
+  const noReview = await readFeatureDependencyState({
+    workspace: root,
+    feature: 'demo',
+    readReview: async () => undefined,
+    readRunStatus: async () => undefined,
+  })
+  assert.equal(noReview?.state, 'waiting')
+
+  const findings = await readFeatureDependencyState({
+    workspace: root,
+    feature: 'demo',
+    readReview: async () => ({ verdict: 'findings', reviewedTaskIds: ['alpha/01'] }),
+    readRunStatus: async () => undefined,
+  })
+  assert.equal(findings?.state, 'waiting')
+
+  const pass = await readFeatureDependencyState({
+    workspace: root,
+    feature: 'demo',
+    readReview: async () => ({ verdict: 'pass', reviewedTaskIds: ['alpha/01'] }),
+    readRunStatus: async () => undefined,
+  })
+  assert.equal(pass?.state, 'satisfied')
+  assert.deepEqual(pass?.providers, [{ feature: 'alpha', done: 1, total: 1, reviewed: true }])
+})
+
+test('the dependency reader treats an archived provider as satisfied', async () => {
+  const root = await workspace()
+  await featureSpec(root, 'demo', { dependsOn: 'alpha' })
+  await featureSpec(root, 'alpha', { tickets: [{ number: '01', execution: 'pending' }] })
+  await writeFile(join(root, '.scratch', 'alpha', '.archive.json'), '{"version":1}\n', 'utf8')
+  const status = await readFeatureDependencyState({
+    workspace: root,
+    feature: 'demo',
+    readReview: async () => undefined,
+    readRunStatus: async () => undefined,
+  })
+  assert.equal(status?.state, 'satisfied')
+  assert.deepEqual(status?.providers, [{ feature: 'alpha', archived: true, done: 0, total: 1 }])
+})
+
+test('readFeatureSchedulability carries dependency-waiting and refuses the dependent', async () => {
+  const root = await workspace()
+  await featureSpec(root, 'demo', { dependsOn: 'alpha', tickets: [{ number: '01' }] })
+  await featureSpec(root, 'alpha', { tickets: [{ number: '01', execution: 'pending' }] })
+  const verdict = await readFeatureSchedulability({
+    workspace: root,
+    feature: 'demo',
+    needsRun: true,
+    dependencyReaders: {
+      readReview: async () => undefined,
+      readRunStatus: async () => undefined,
+    },
+  })
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-waiting')
+  assert.match(renderSchedulabilityLine(verdict, 'en'), /alpha: 0\/1 tickets done/u)
 })

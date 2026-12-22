@@ -23,6 +23,7 @@ import { portfolioControllerStatePath } from '../src/portfolio-controller.js'
 import { repairRequestStatePath } from '../src/repair-requests.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskOperations, TaskView } from '../src/task-operations.js'
+import type { FeatureDependencyStatus } from '../src/feature-schedulability.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import { workspaceStatePath } from '../src/workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey, workspaceRunStatePath } from '../src/workspace-run.js'
@@ -278,6 +279,41 @@ test('counts are ticket counts; done, blocked and ready use their exact predicat
   assert.deepEqual(state.counts, { total: 5, done: 1, blocked: 1, ready: 1 })
   assert.equal(state.stage, 'ready')
   assert.deepEqual(state.flags, ['blocked', 'awaiting-human'])
+})
+
+function waitingDependency(): FeatureDependencyStatus {
+  return {
+    state: 'waiting',
+    providers: [{ feature: 'provider', done: 1, total: 3 }],
+    waitingOn: { kind: 'feature', ref: 'provider' },
+  }
+}
+
+test('an unmet feature dependency makes the feature waiting, never a person row', () => {
+  const state = deriveFeatureState(input({ dependency: waitingDependency() }))
+  assert.equal(state.stage, 'waiting')
+  assert.equal(state.schedulability?.reason, 'dependency-waiting')
+  assert.deepEqual(state.flags, [], 'a dependency wait is self-healing, not a person flag')
+  assert.deepEqual(state.tasks?.map(task => task.stage), ['idle'])
+  assert.equal(state.tasks?.some(task => task.stage === 'person'), false, 'never in need_you')
+})
+
+test('a satisfied feature dependency leaves the stage ready', () => {
+  const state = deriveFeatureState(input({
+    dependency: { state: 'satisfied', providers: [{ feature: 'provider', done: 3, total: 3, reviewed: true }] },
+  }))
+  assert.equal(state.stage, 'ready')
+  assert.equal(state.schedulability?.reason, 'runnable')
+  assert.match(state.schedulability?.dependency?.state ?? '', /^satisfied$/u)
+})
+
+test('an already running feature is not pulled back to waiting by its dependency', () => {
+  const state = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'running', worker: 'worker-1', ready: false, stage: 'working' })],
+    run: { status: 'running' },
+    dependency: waitingDependency(),
+  }))
+  assert.equal(state.stage, 'running')
 })
 
 function sessionsInput(overrides: Partial<WorkspaceSessionsInput> = {}): WorkspaceSessionsInput {

@@ -97,7 +97,7 @@ const FEATURE_STATE_SCHEMA = {
     schedulability: {
       type: 'object',
       additionalProperties: true,
-      description: 'The one readable schedulability verdict: { feature, schedulable, reason, nextStep, problems? }. reason is spec-missing, no-tickets, tickets-non-compliant, no-ready-ticket, run-active, archived or runnable; nextStep is write-spec, write-tickets, fix-tickets, advance-tickets, wait or none. Unknown values are degraded, not rejected.',
+      description: 'The one readable schedulability verdict: { feature, schedulable, reason, nextStep, problems? }. reason is spec-missing, no-tickets, tickets-non-compliant, no-ready-ticket, run-active, archived, dependency-waiting, dependency-cycle, dependency-unresolved, dependency-cross-workspace or runnable; nextStep is write-spec, write-tickets, fix-tickets, advance-tickets, wait, fix-dependencies or none. Unknown values are degraded, not rejected.',
       properties: {
         feature: { type: 'string', required: true },
         schedulable: { type: 'boolean', required: true },
