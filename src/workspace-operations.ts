@@ -43,10 +43,10 @@ import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
 import {
-  FixedOrchestratorStore,
   ensureFixedOrchestratorSession,
   fixedOrchestratorKey,
   markFixedOrchestratorSpawned,
+  mutateFixedOrchestratorState,
   orchestratorSessionName,
   pinFixedOrchestratorName,
   readFixedOrchestrator,
@@ -1238,6 +1238,17 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     }
 
     /**
+     * Whether the Session-header listing confirms this id is not a Session.
+     * An unavailable listing cannot confirm absence, so it is not treated as
+     * missing (the caller then keeps the recorded fixed orchestrator).
+     */
+    async function sessionMissing(sessionId: string): Promise<boolean> {
+      const links = await sessionLinks()
+      if (links === undefined) return false
+      return !links.some(link => link.sessionId === sessionId)
+    }
+
+    /**
      * Every Session below the given roots: header `parentSession` descendants
      * plus the DSH subagent catalog descendants, de-duplicated. The catalog
      * read is best-effort so a missing / corrupt catalog never blocks the
@@ -1466,23 +1477,36 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
               // A concurrent writer recorded a different fixed Session first.
               fixedId = ensured.record.sessionId
             }
-          } else {
-            const fixedStore = new FixedOrchestratorStore()
-            await fixedStore.run(async (state) => {
+          } else if (fixed.spawnedAt === undefined) {
+            // A record already exists. Replace it only when it is still an
+            // unmaterialised placeholder: no `spawnedAt` and its Session does
+            // not exist (docs/detail/runs.md). A materialised fixed
+            // orchestrator is never switched away from by a later legacy grant;
+            // that grant's orchestrator stays an old orchestrator to archive.
+            const placeholderSessionId = fixed.sessionId
+            const replaced = await mutateFixedOrchestratorState(async (state) => {
               const record = state.orchestrators[fixedOrchestratorKey(root, feature)]
-              if (record === undefined) return
+              // Re-check inside the singleton's serialized mutation: another
+              // writer may have replaced or materialised the placeholder while
+              // this migration was waiting for its turn.
+              if (record === undefined || record.sessionId !== placeholderSessionId) return false
+              if (record.spawnedAt !== undefined) return false
+              if (!(await sessionMissing(record.sessionId))) return false
               record.sessionId = latest.sessionId
               if (legacyName !== undefined) record.name = legacyName
               if (latest.firstIssuedAt !== undefined) record.createdAt = latest.firstIssuedAt
               record.spawnedAt = latest.lastIssuedAt ?? new Date().toISOString()
+              return true
             })
-            fixedId = latest.sessionId
-            report.adoptedOrchestrators.push({
-              workspace: root,
-              feature,
-              sessionId: latest.sessionId,
-              ...(latest.lastGrantId === undefined ? {} : { grantId: latest.lastGrantId }),
-            })
+            if (replaced) {
+              fixedId = latest.sessionId
+              report.adoptedOrchestrators.push({
+                workspace: root,
+                feature,
+                sessionId: latest.sessionId,
+                ...(latest.lastGrantId === undefined ? {} : { grantId: latest.lastGrantId }),
+              })
+            }
           }
         }
 
