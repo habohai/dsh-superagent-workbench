@@ -35,7 +35,7 @@ import {
 import type { OrchestratorReport, OrchestratorReportState, OrchestratorScope } from '../orchestrator.js'
 import { orchestratorActivationLabel } from '../subagent-labels.js'
 import { isPortfolioControllerSession } from '../portfolio-controller.js'
-import { featureRunIntent } from '../task-operations.js'
+import { featureRunIntent, partitionFinalisedTasks } from '../task-operations.js'
 import { readFeatureSchedulability } from '../feature-schedulability-read.js'
 import { renderSchedulabilityLine } from '../feature-schedulability.js'
 import { hostLanguage } from '../host-language.js'
@@ -388,7 +388,15 @@ export function createOrchestratorOperations(
       const ready = taskSummaries.filter(task => task.ready).map(task => task.id)
       const running = taskSummaries.filter(task => task.execution === 'running').map(task => task.id)
       const review = taskSummaries.filter(task => task.execution === 'review').map(task => task.id)
-      const unfinished = taskSummaries.filter(task => task.execution !== 'done').map(task => task.id)
+      // A draft is not part of the current Task set: it is reported as an
+      // unfinalised draft, never as an unfinished Task. This mirrors the
+      // overall-review gate and the no-ready-tasks stop message.
+      const { finalised, drafts } = partitionFinalisedTasks(listed.tasks)
+      const finalisedIds = new Set(finalised.map(task => task.id))
+      const unfinished = taskSummaries
+        .filter(task => finalisedIds.has(task.id) && task.execution !== 'done')
+        .map(task => task.id)
+      const draftIds = drafts.map(task => task.id)
       const intent = featureRunIntent({ ready, tasks: listed.tasks })
       const schedulability = await readFeatureSchedulability({
         workspace: root,
@@ -404,6 +412,12 @@ export function createOrchestratorOperations(
         `Feature ${feature}: ${ready.length} ready, ${running.length} running, ${review.length} waiting for integration, `
           + `${unfinished.length} unfinished Task(s).`,
       ]
+      if (draftIds.length > 0) {
+        lines.push(
+          `${draftIds.length} draft (unfinalised) Task(s): ${draftIds.join(', ')}; `
+            + 'a draft is outside the current Task set and never counts as unfinished.',
+        )
+      }
       // Name the one reason a feature cannot start, with the same sentence the
       // panel renders. A busy feature is not reported: it is not blocked.
       if (!schedulability.schedulable && schedulability.reason !== 'run-active'

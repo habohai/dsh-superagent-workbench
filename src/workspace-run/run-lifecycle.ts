@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { finalReviewStateKey } from '../final-review.js'
-import { featureRunIntent } from '../task-operations.js'
+import { featureRunIntent, partitionFinalisedTasks } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunActivityLease } from '../workspace-run-activity.js'
 import { checkContractTags } from '../contract-tags.js'
@@ -43,6 +43,7 @@ import {
   emptyRunProgress,
   errorText,
   isIntegratedTask,
+  noReadyTasksStopMessage,
   normalizeRunProgress,
   resolveFeature,
   resolvePlanEntries,
@@ -448,19 +449,24 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         const reviewGateApplies = orchestratorScope !== undefined
 
         /**
-         * The Host's hard overall-review check: every Task is done and
-         * integrated, and the feature's latest recorded review covers exactly
-         * this Task id set. A missing or stale review is never a completion.
+         * The Host's hard overall-review check: every finalised Task is done
+         * and integrated (drafts are outside the current Task set), and the
+         * feature's latest recorded review covers exactly this finalised id
+         * set. A missing or stale review is never a completion.
          */
         const readReviewGate = async (tasksNow: readonly TaskView[]): Promise<RunReviewGate> => {
-          const everyTaskIntegrated = tasksNow.length > 0
-            && tasksNow.every(task => task.execution === 'done' && isIntegratedTask(task))
+          // The completion gate looks at the finalised Task set only: a draft
+          // is outside it, exactly as on the ready frontier, so a leftover
+          // draft never keeps a completed run in waiting-review forever.
+          const { finalised } = partitionFinalisedTasks(tasksNow)
+          const everyTaskIntegrated = finalised.length > 0
+            && finalised.every(task => task.execution === 'done' && isIntegratedTask(task))
           if (!everyTaskIntegrated) return { kind: 'missing' }
           try {
             const state = await reviews.read()
             const record = state.reviews[finalReviewStateKey(root, feature)]
             if (record === undefined) return { kind: 'missing' }
-            const taskIds = tasksNow.map(task => task.id).sort()
+            const taskIds = finalised.map(task => task.id).sort()
             if (!sameTaskIdSet(record.reviewedTaskIds, taskIds)) return { kind: 'missing' }
             return record.verdict === 'pass' ? { kind: 'pass' } : { kind: 'findings', record }
           } catch (error) {
@@ -472,7 +478,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         /** Text of the waiting-review prompt. `wake` selects the old post-turn marker. */
         const reviewPromptText = (featureName: string, wake: boolean): string => [
           ...(wake ? [`SUPERAGENT_REVIEW_REQUIRED: the run for feature ${featureName} is not complete.`] : []),
-          `Every Task of feature ${featureName} is done and integrated, but the feature has no current pass overall review.`,
+          `Every finalised Task of feature ${featureName} is done and integrated (draft tickets are not part of the current Task set), but the feature has no current pass overall review.`,
           wake ? 'Perform the overall review now, before anything else.' : 'Perform the overall review now, in this same turn, before anything else.',
           `Call superagent_review action "status" for feature ${featureName}, then action "record" with verdict "pass" `
             + '(or verdict "findings" with the findings text) or action "auxiliary" for the official read-only reviewer.',
@@ -662,8 +668,8 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             reviewPrompt = await sendReviewPrompt()
             const taskSummary = [...taskResults.values()].sort((left, right) => left.taskId.localeCompare(right.taskId))
             const lines: string[] = [
-              `Workspace run for feature ${feature} is in waiting-review: every Task is done and integrated, `
-                + 'but the feature has no current pass overall review.',
+              `Workspace run for feature ${feature} is in waiting-review: every finalised Task is done and integrated `
+                + '(draft tickets are not part of the current Task set), but the feature has no current pass overall review.',
               ...(runStartNote === undefined ? [] : [runStartNote]),
               'The run is not complete. '
                 + (reviewPrompt === 'sent'
@@ -888,11 +894,17 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 taskId => inFlight.has(taskId) || pendingOps.some(op => op.taskId === taskId),
               ).length > 0
               if (stillReady) continue
-              const unfinished = readiness.tasks.filter(task => task.execution !== 'done')
-              if (unfinished.length > 0) {
+              // Drafts are excluded from the current Task set: an unfinished
+              // finalised Task still stops the run, but a leftover draft never
+              // prevents the overall-review closeout. A feature with only
+              // drafts has nothing to review yet and stops with a readable,
+              // draft-aware message instead.
+              const { finalised, drafts } = partitionFinalisedTasks(readiness.tasks)
+              const unfinished = finalised.filter(task => task.execution !== 'done')
+              if (unfinished.length > 0 || (drafts.length > 0 && finalised.length === 0)) {
                 run.stop = {
                   reason: 'no-ready-tasks',
-                  message: `No ready Task remains, but unfinished Tasks exist: ${unfinished.map(task => `${task.id} (${task.execution})`).join(', ')}. The scene is preserved.`,
+                  message: noReadyTasksStopMessage(readiness.tasks),
                 }
                 break
               }

@@ -186,6 +186,19 @@ function reviewRecord(overrides = {}) {
   }
 }
 
+function draftTicket(number, title) {
+  return `# ${number}: ${title}
+
+**What to build:** ${title} after the Domain Lead finalises it.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+- [ ] Do the task after the human approves it
+`
+}
+
 function manualDoneTicket(number, title) {
   return `# ${number}: ${title}
 
@@ -409,7 +422,9 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.deepEqual(value.review.findings, findings)
   assert.equal(value.review.findingTaskIds.length, 2)
   assert.deepEqual([...value.createdTaskIds].sort(), ['demo/02', 'demo/03'])
-  assert.equal(value.allDone, false, 'new Tasks mean the feature is not all done')
+  assert.equal(value.allDone, true, 'the finalised Task set is done; the finding follow-ups are drafts')
+  assert.deepEqual([...value.unfinalisedTaskIds].sort(), ['demo/02', 'demo/03'])
+  assert.equal(value.reviewStale, false, 'draft follow-ups do not make the recorded review stale')
   assert.equal(value.changed, true)
 
   const issueFiles = await readdir(join(workspace, '.scratch', 'demo', 'issues'))
@@ -451,9 +466,10 @@ test('review findings create new Tasks and a human-readable closeout without tou
     'the nextActions finalise the draft Tasks only after explicit human approval')
   assert.match(finaliseAction, /state pending/)
   assert.match(finaliseAction, /\/workspace-dispatch/)
-  assert.ok(
-    value.closeout.nextActions.some(action => /New Tasks exist since the last overall review/.test(action)),
-    'the closeout nextActions also point at the next overall review cycle',
+  assert.deepEqual(
+    value.closeout.excludedDrafts.map(draft => draft.number).sort(),
+    ['02', '03'],
+    'the closeout explicitly lists both draft follow-ups',
   )
   assert.match(value.closeout.message, /Final PR\/merge remains the human/i)
   assert.match(value.closeout.message, /no PR was created/i)
@@ -494,8 +510,8 @@ test('review findings create new Tasks and a human-readable closeout without tou
   const secondStem = basename(secondTask.file, '.md')
   const status = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
   assert.equal(status.isError, false, status.text)
-  assert.equal(status.result.value.allDone, false)
-  assert.equal(status.result.value.reviewStale, true)
+  assert.equal(status.result.value.allDone, true, 'the finalised Task set did not change')
+  assert.equal(status.result.value.reviewStale, false, 'the draft follow-ups are outside the current Task set')
   assert.deepEqual(status.result.value.closeout.preservedWorktrees,
     [`.scratch/demo/worktrees/${secondStem}/repo-a`])
   assert.deepEqual(status.result.value.closeout.preservedBranches, [`task/demo/${secondStem}`])
@@ -681,6 +697,80 @@ test('a main-session pass review settles a run left in needs-decision and remove
     false,
     `need_you no longer derives the settled run row: ${after.text}`,
   )
+})
+
+test('a leftover draft ticket does not block the overall review and is listed with its number', async () => {
+  const provider = nextProvider('draft-gate')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-draft-gate', provider)
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await writeTicket(workspace, 'demo', '02-draft-follow-up.md', draftTicket('02', 'Draft follow-up'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const status = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  assert.equal(status.result.value.allDone, true, 'the finalised Task set is done and integrated')
+  assert.equal(status.result.value.reviewable, true, 'a draft does not block the review')
+  assert.deepEqual(status.result.value.unfinishedTaskIds, [], 'a draft is not an unfinished Task')
+  assert.deepEqual(status.result.value.unfinalisedTaskIds, ['demo/02'])
+  assert.deepEqual(status.result.value.closeout.excludedDrafts.map(draft => draft.number), ['02'])
+  assert.equal(status.result.value.tasks.find(task => task.id === 'demo/02')?.finalised, false)
+
+  const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'demo' }))
+  assert.equal(recorded.isError, false, recorded.text)
+  assert.equal(recorded.result.value.review.verdict, 'pass')
+  assert.deepEqual(
+    [...recorded.result.value.review.reviewedTaskIds].sort(),
+    ['demo/01'],
+    'the pass covers only the finalised Task set',
+  )
+  assert.match(
+    recorded.result.value.closeout.message,
+    /demo\/02 \(02\) — Draft follow-up: draft; did not take part in this review\./,
+    'the closeout lists the excluded draft with its number and a sentence',
+  )
+
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/02',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+
+  const reopened = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(reopened.isError, false, reopened.text)
+  assert.equal(reopened.result.value.reviewStale, true, 'the finalised ticket rejoins the current Task set')
+  assert.equal(reopened.result.value.reviewable, false)
+  assert.deepEqual(reopened.result.value.unfinishedTaskIds, ['demo/02'])
+  assert.deepEqual(reopened.result.value.unfinalisedTaskIds, [])
+  assert.ok(
+    reopened.result.value.closeout.nextActions.some(action => /Finish or follow up the unfinished Tasks \(demo\/02\)/.test(action)),
+    'the newly finalised Task is the outstanding work again',
+  )
+})
+
+test('an all-draft feature is refused with a readable no-finalised reason', async () => {
+  const provider = nextProvider('all-draft')
+  registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
+  const { workspace, agent } = await createBoundWorkspace('review-all-draft', provider)
+  await writeTicket(workspace, 'demo', '01-draft-header.md', draftTicket('01', 'Draft header'))
+  await writeTicket(workspace, 'demo', '02-draft-footer.md', draftTicket('02', 'Draft footer'))
+
+  const status = await callTool(ctx, agent, REVIEW_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  assert.equal(status.result.value.allDone, false)
+  assert.equal(status.result.value.reviewable, false)
+  assert.deepEqual(status.result.value.unfinishedTaskIds, [], 'no Task is reported as unfinished')
+  assert.deepEqual([...status.result.value.unfinalisedTaskIds].sort(), ['demo/01', 'demo/02'])
+  assert.match(status.result.value.message, /no finalised Task tickets/)
+  assert.doesNotMatch(status.result.value.message, /Not done:/)
+
+  const refused = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({ feature: 'demo' }))
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /no finalised Task tickets/i)
+  assert.doesNotMatch(refused.text, /Not done:/i, 'the reason is unfinalised, not unfinished')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false)
 })
 
 test('an auxiliary reviewer is read-only, has no Task ticket, and records the review once', async () => {

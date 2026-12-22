@@ -1071,6 +1071,60 @@ test('stops when no ready Task remains although unfinished Tasks exist', async (
   assert.ok(listed.result.value.tasks.some(task => task.id === 'demo/02' && task.execution === 'blocked'))
 })
 
+test('a run stopped by a draft-only feature names the draft count and the finalise next step', async () => {
+  const provider = nextProvider('no-ready-draft')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-no-ready-draft', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-draft.md', `# 01: Draft widget
+
+**What to build:** Build the widget only after the human approves it.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+- [ ] Do it after approval
+`)
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'no-ready-tasks')
+  assert.match(
+    result.result.value.stopMessage,
+    /There is 1 draft \(unfinalised\) Task\(s\): demo\/01 \(draft\)\./,
+    'the stop message names the draft count and ticket',
+  )
+  assert.match(
+    result.result.value.stopMessage,
+    /superagent_task action set_execution and state pending/,
+    'the stop message names the next step that finalises the draft',
+  )
+  assert.doesNotMatch(result.result.value.stopMessage, /unfinished Tasks exist/,
+    'a draft is not reported as an unfinished Task')
+  assert.deepEqual(result.result.value.dispatchedTaskIds, [])
+
+  const status = await callTool(ctx, agent, RUN_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  assert.match(
+    status.result.value.message,
+    /0 unfinished Task\(s\)\./,
+    'the draft never counts as an unfinished Task',
+  )
+  assert.match(
+    status.result.value.message,
+    /1 draft \(unfinalised\) Task\(s\): demo\/01; a draft is outside the current Task set/,
+    'the run status reports the draft separately',
+  )
+})
+
 test('a bounded repair adds the missing confirmed fact to the retried Task Packet without widening scope', async () => {
   const provider = nextProvider('repair-fact')
   const packets = []

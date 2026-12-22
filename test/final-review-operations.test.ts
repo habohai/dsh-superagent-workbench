@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  FinalReviewError,
   createFinalReviewOperations,
 } from '../src/final-review-operations.js'
 import type { FinalReviewRecord, FinalReviewState, FinalReviewStore } from '../src/final-review.js'
@@ -24,6 +25,7 @@ import type { WorkerPolicyRegistry } from '../src/worker-policy.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import type { WorkspaceRunRecord, WorkspaceRunState, WorkspaceRunStore } from '../src/workspace-run.js'
 import { workspaceRunStateKey } from '../src/workspace-run.js'
+import { noReadyTasksStopMessage } from '../src/workspace-run/plan.js'
 
 const PASS_SUMMARY = 'The completed Tasks match the spec and the repository standards; no findings.'
 
@@ -62,6 +64,16 @@ function doneTask(number: string): TaskView {
       worker: 'none',
       reference: `integration:demo/${number}`,
     }],
+  })
+}
+
+function draftTask(number: string): TaskView {
+  return task({
+    number,
+    execution: 'draft',
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: ['execution is draft'],
   })
 }
 
@@ -702,4 +714,188 @@ test('the status path leaves a stale failure the recorded findings review does n
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }
+})
+
+test('a pass review covers the finalised Task set and lists the excluded draft with its number', async () => {
+  const h = await harness({
+    tasks: [
+      doneTask('01'),
+      doneTask('02'),
+      doneTask('03'),
+      doneTask('04'),
+      doneTask('05'),
+      draftTask('06'),
+    ],
+  })
+  try {
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.alreadyRecorded, false)
+    assert.equal(result.review?.verdict, 'pass')
+    assert.deepEqual(
+      [...result.review!.reviewedTaskIds].sort(),
+      ['demo/01', 'demo/02', 'demo/03', 'demo/04', 'demo/05'],
+      'the review covers the finalised Task set, not the draft',
+    )
+    assert.equal(result.allDone, true)
+    assert.deepEqual([...result.unfinishedTaskIds], [], 'a draft is not an unfinished Task')
+    assert.deepEqual([...result.unfinalisedTaskIds], ['demo/06'])
+    assert.equal(result.tasks.find(entry => entry.id === 'demo/06')?.finalised, false)
+
+    assert.deepEqual(result.closeout.excludedDrafts.map(draft => draft.number), ['06'])
+    assert.equal(result.closeout.excludedDrafts[0]?.id, 'demo/06')
+    assert.match(result.closeout.message, /Excluded draft Tasks \(1;/)
+    assert.match(
+      result.closeout.message,
+      /demo\/06 \(06\) — Task 06: draft; did not take part in this review\./,
+      'the closeout names the draft number and says it took no part',
+    )
+    assert.ok(
+      result.closeout.nextActions.some(action => /Finalise the draft Tasks \(demo\/06\)/.test(action)),
+      'the closeout keeps the draft as an explicit next action',
+    )
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('an all-draft feature is refused with no finalised Task tickets, not unfinished Tasks', async () => {
+  const h = await harness({ tasks: [draftTask('01'), draftTask('02')] })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.allDone, false)
+    assert.equal(status.reviewable, false)
+    assert.deepEqual([...status.unfinishedTaskIds], [])
+    assert.deepEqual([...status.unfinalisedTaskIds], ['demo/01', 'demo/02'])
+    assert.match(status.message, /no finalised Task tickets/)
+    assert.doesNotMatch(status.message, /Not done:/, 'nothing is reported as an unfinished Task')
+    assert.match(status.message, /Excluded draft Tasks \(2;/)
+
+    await assert.rejects(
+      h.operations.record({
+        agent: agent(),
+        feature: 'demo',
+        reviewer: 'code-review',
+        verdict: 'pass',
+        summary: PASS_SUMMARY,
+        findings: [],
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof FinalReviewError)
+        assert.equal(error.code, 'no-finalised-tasks')
+        assert.match(error.message, /no finalised Task tickets/)
+        assert.doesNotMatch(error.message, /Not done:/, 'the reason is unfinalised, not unfinished')
+        assert.deepEqual(error.details.draftTaskIds, ['demo/01', 'demo/02'])
+        return true
+      },
+    )
+    assert.deepEqual(h.reviewState.reviews, {}, 'the refused review records nothing')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('status separates unfinished finalised Tasks from unfinalised drafts', async () => {
+  const h = await harness({
+    tasks: [
+      doneTask('01'),
+      task({ number: '02', execution: 'pending', eligibility: 'ready', ready: true }),
+      draftTask('03'),
+    ],
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.allDone, false)
+    assert.equal(status.reviewable, false)
+    assert.deepEqual([...status.unfinishedTaskIds], ['demo/02'])
+    assert.deepEqual([...status.unfinalisedTaskIds], ['demo/03'])
+    assert.equal(status.tasks.find(entry => entry.id === 'demo/02')?.finalised, true)
+    assert.equal(status.tasks.find(entry => entry.id === 'demo/03')?.finalised, false)
+    assert.match(status.closeout.message, /demo\/02 \(Task 02\) is pending;/)
+    assert.match(status.closeout.message, /demo\/03 \(03\) — Task 03: draft; did not take part in this review\./)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('draft -> pending immediately rejoins the review gate and the next pass covers it', async () => {
+  const h = await harness({ tasks: [doneTask('01'), draftTask('02')] })
+  try {
+    const first = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.deepEqual([...first.review!.reviewedTaskIds], ['demo/01'])
+    assert.equal(first.allDone, true)
+
+    // Simulate the Domain Lead's set_execution draft -> pending on the ticket.
+    const draft = h.tasks.current.find(entry => entry.id === 'demo/02')!
+    draft.execution = 'pending'
+    draft.eligibility = 'ready'
+    draft.ready = true
+
+    const pending = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(pending.allDone, false, 'the finalised set is no longer all done')
+    assert.equal(pending.reviewStale, true, 'the old pass no longer covers the current Task set')
+    assert.equal(pending.reviewable, false)
+    assert.deepEqual([...pending.unfinishedTaskIds], ['demo/02'])
+    assert.deepEqual([...pending.unfinalisedTaskIds], [], 'the ticket is finalised now')
+
+    // Finish and integrate the newly finalised Task: a fresh review cycle is
+    // allowed and covers both finalised tickets.
+    draft.execution = 'done'
+    draft.ready = false
+    draft.executionEntries = [{
+      execution: 1,
+      status: 'done',
+      worker: 'none',
+      reference: 'integration:demo/02',
+    }]
+    const ready = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(ready.reviewable, true)
+    assert.equal(ready.reviewStale, true)
+
+    const second = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: 'The newly finalised Task is covered by the second review cycle.',
+      findings: [],
+    })
+    assert.equal(second.review?.cycle, 2)
+    assert.deepEqual([...second.review!.reviewedTaskIds].sort(), ['demo/01', 'demo/02'])
+    assert.equal(second.allDone, true)
+    assert.equal(second.reviewStale, false)
+    assert.deepEqual(second.closeout.excludedDrafts, [], 'nothing is excluded any more')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('the no-ready-tasks stop message names the draft count and set_execution next step', () => {
+  const unfinishedAndDraft = noReadyTasksStopMessage([
+    task({ number: '01', execution: 'blocked' }),
+    draftTask('02'),
+  ])
+  assert.match(unfinishedAndDraft, /No ready Task remains, but unfinished Tasks exist: demo\/01 \(blocked\)\./)
+  assert.match(unfinishedAndDraft, /There is 1 draft \(unfinalised\) Task\(s\): demo\/02 \(draft\)\./)
+  assert.match(unfinishedAndDraft, /superagent_task action set_execution and state pending/)
+  assert.match(unfinishedAndDraft, /The scene is preserved\.$/)
+
+  const onlyDraft = noReadyTasksStopMessage([draftTask('03'), draftTask('04')])
+  assert.doesNotMatch(onlyDraft, /unfinished Tasks exist/)
+  assert.match(onlyDraft, /all 2 remaining ticket\(s\) are still draft/)
+  assert.match(onlyDraft, /There are 2 draft \(unfinalised\) Task\(s\): demo\/03 \(draft\), demo\/04 \(draft\)\./)
+  assert.match(onlyDraft, /draft -> pending/)
 })

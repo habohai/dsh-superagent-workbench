@@ -1014,3 +1014,38 @@ test('counts.ready excludes a draft even when a TaskView fixture says ready', ()
   assert.equal(state.counts.ready, 0, 'draft is never counted as a ready pending ticket')
   assert.notEqual(state.stage, 'ready')
 })
+
+test('stage: done with a current pass over the finalised Task set while a draft remains', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'draft', ready: false, eligibility: 'not-pending', stage: 'idle' }),
+    ],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+  }))
+  assert.equal(state.stage, 'done', 'a draft is not part of the current Task set and does not keep the feature unreviewed')
+  assert.deepEqual(state.counts, { total: 2, done: 1, blocked: 0, ready: 0 })
+})
+
+test('stage: finalising a draft rejoins the current Task set and makes the old pass stale', () => {
+  const finalisedDraft = taskView({
+    number: '02',
+    execution: 'pending',
+    eligibility: 'ready',
+    ready: true,
+    stage: 'idle',
+  })
+  const review = { verdict: 'pass', reviewedTaskIds: ['demo/01'] }
+  assert.equal(stageOf({
+    tasks: [taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }), finalisedDraft],
+    review,
+  }), 'ready', 'draft -> pending puts the ticket back on the ready frontier at once')
+
+  assert.equal(stageOf({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'done', ready: false, stage: 'ended' }),
+    ],
+    review,
+  }), 'unreviewed', 'the old pass covered only the formerly finalised set')
+})

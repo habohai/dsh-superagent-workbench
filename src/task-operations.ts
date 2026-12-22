@@ -174,6 +174,43 @@ export interface TaskView {
 }
 
 /**
+ * Whether a ticket is still a draft, i.e. not finalised.
+ *
+ * A draft is not part of the current Task set: it is excluded from the ready
+ * frontier (it is never `pending`/`ready`), from automatic scheduling, and from
+ * the overall-review gate. The Domain Lead finalises it with `set_execution`
+ * (`draft -> pending`), which puts it back onto the ready frontier and back
+ * into the review gate. Keeping this predicate here (rather than re-spelling
+ * `execution === 'draft'` in every gate) is what keeps those decisions aligned.
+ * @param task - any ticket-like shape carrying an execution state.
+ * @returns true only for a draft ticket.
+ */
+export function isDraftTask(task: Pick<TaskView, 'execution'>): boolean {
+  return task.execution === 'draft'
+}
+
+/**
+ * Split a ticket list into the finalised Task set and the excluded drafts.
+ *
+ * The finalised set is what the overall review, the run completion gate and
+ * the feature-state stage look at; drafts stay visible (and are listed in the
+ * closeout) but never block those decisions.
+ * @param tasks - the feature's ticket views.
+ * @returns the finalised tickets and the draft tickets, each in input order.
+ */
+export function partitionFinalisedTasks<T extends Pick<TaskView, 'execution'>>(
+  tasks: readonly T[],
+): { finalised: T[]; drafts: T[] } {
+  const finalised: T[] = []
+  const drafts: T[] = []
+  for (const task of tasks) {
+    if (isDraftTask(task)) drafts.push(task)
+    else finalised.push(task)
+  }
+  return { finalised, drafts }
+}
+
+/**
  * One `need-you` row: a person-stage Task plus the Host's structural row kind
  * and its one-sentence guidance. `rowKind` and `hint` are additive fields the
  * Client prefers; an older Host simply omits them.

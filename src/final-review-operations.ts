@@ -40,6 +40,7 @@ import type { GitRunner } from './git-runner.js'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { isBugKind } from './task-tickets.js'
 import { clearOrchestratorFailures } from './orchestrator.js'
+import { partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
@@ -60,6 +61,7 @@ export type FinalReviewErrorCode =
   | 'invalid-pr'
   | 'invalid-finding-task'
   | 'no-tasks'
+  | 'no-finalised-tasks'
   | 'tasks-not-done'
   | 'task-not-integrated'
   | 'review-already-recorded'
@@ -143,6 +145,19 @@ export interface FinalReviewTaskSummary {
   execution: string
   file: string
   integrated: boolean
+  /** False for a draft: it is not part of the current reviewable Task set. */
+  finalised: boolean
+}
+
+/** One draft Task excluded from the overall review, listed in the closeout. */
+export interface FinalReviewExcludedDraft {
+  id: string
+  /** The ticket number shown in the file name (`01`, `06`, ...). */
+  number: string
+  title: string
+  file: string
+  /** One sentence saying why it was excluded and that it took no part. */
+  reason: string
 }
 
 /** One still-unrepaired bug ticket listed in the closeout. */
@@ -171,6 +186,12 @@ export interface FinalReviewCloseout {
   preservedWorktrees: string[]
   preservedBranches: string[]
   nextActions: string[]
+  /**
+   * Draft (unfinalised) Task tickets excluded from this review, each with its
+   * number and a sentence saying it did not take part. Empty when every ticket
+   * is finalised. These never block the review, but the closeout must list them.
+   */
+  excludedDrafts: FinalReviewExcludedDraft[]
   /** Bug tickets of this feature that are not fixed yet; listed once, not nagged per ticket. */
   unrepairedBugs: FinalReviewUnrepairedBug[]
   /** External issues whose local bug ticket is done; closing needs explicit human authorization. */
@@ -184,6 +205,13 @@ export interface FinalReviewStatusResult {
   allDone: boolean
   reviewable: boolean
   reviewStale: boolean
+  /**
+   * Finalised Task ids that are not done or not integrated: the real
+   * "unfinished" gate, draft ids never appear here.
+   */
+  unfinishedTaskIds: string[]
+  /** Draft Task ids excluded from this review: the separate "unfinalised" gate. */
+  unfinalisedTaskIds: string[]
   tasks: FinalReviewTaskSummary[]
   review?: FinalReviewSummary
   closeout: FinalReviewCloseout
@@ -440,16 +468,26 @@ function isIntegrated(task: TaskView): boolean {
 }
 
 interface TaskReadiness {
+  /** The current Task set: every finalised ticket, drafts excluded. */
+  finalised: TaskView[]
+  /** Draft tickets: visible, listed in the closeout, never blocking the review. */
+  drafts: TaskView[]
   allReady: boolean
   nonDone: TaskView[]
   notIntegrated: TaskView[]
 }
 
 function taskReadiness(tasks: readonly TaskView[]): TaskReadiness {
-  const nonDone = tasks.filter(task => task.execution !== 'done')
-  const notIntegrated = tasks.filter(task => task.execution === 'done' && !isIntegrated(task))
+  // The overall-review gate agrees with the ready frontier: a draft is not
+  // part of the current Task set, so it cannot make the gate "not ready". It
+  // stays in `drafts` so the closeout can list it explicitly.
+  const { finalised, drafts } = partitionFinalisedTasks(tasks)
+  const nonDone = finalised.filter(task => task.execution !== 'done')
+  const notIntegrated = finalised.filter(task => task.execution === 'done' && !isIntegrated(task))
   return {
-    allReady: tasks.length > 0 && nonDone.length === 0 && notIntegrated.length === 0,
+    finalised,
+    drafts,
+    allReady: finalised.length > 0 && nonDone.length === 0 && notIntegrated.length === 0,
     nonDone,
     notIntegrated,
   }
@@ -463,10 +501,24 @@ function requireReviewReady(tasks: readonly TaskView[], feature: string, readine
       { feature },
     )
   }
+  if (readiness.finalised.length === 0) {
+    // Every ticket is still draft: this is "nothing finalised to review", a
+    // different refusal from "some Task is unfinished". Saying "unfinished
+    // Task" here would contradict draft's own semantics.
+    throw new FinalReviewError(
+      'no-finalised-tasks',
+      `Feature ${JSON.stringify(feature)} has no finalised Task tickets: all ${readiness.drafts.length} ticket(s) are still draft `
+        + `(${readiness.drafts.map(task => `${task.id} (${task.execution})`).join(', ')}). `
+        + 'A draft is not part of the current Task set and does not take part in the overall review. '
+        + 'Finalise a draft only after the human explicitly approves it (superagent_task action set_execution, state pending), '
+        + 'then complete and integrate it before requesting the review.',
+      { feature, draftTaskIds: readiness.drafts.map(task => task.id) },
+    )
+  }
   if (readiness.nonDone.length > 0) {
     throw new FinalReviewError(
       'tasks-not-done',
-      `The overall review requires every Task in feature ${JSON.stringify(feature)} to be done and integrated. `
+      `The overall review requires every finalised Task in feature ${JSON.stringify(feature)} to be done and integrated. `
         + `Not done: ${readiness.nonDone.map(task => `${task.id} (${task.execution})`).join(', ')}.`,
       { feature, notDone: readiness.nonDone.map(task => task.id) },
     )
@@ -474,7 +526,7 @@ function requireReviewReady(tasks: readonly TaskView[], feature: string, readine
   if (readiness.notIntegrated.length > 0) {
     throw new FinalReviewError(
       'task-not-integrated',
-      `The overall review requires every done Task in feature ${JSON.stringify(feature)} to carry an integration record. `
+      `The overall review requires every done finalised Task in feature ${JSON.stringify(feature)} to carry an integration record. `
         + `Not integrated: ${readiness.notIntegrated.map(task => task.id).join(', ')}.`,
       { feature, notIntegrated: readiness.notIntegrated.map(task => task.id) },
     )
@@ -514,6 +566,7 @@ function taskSummary(task: TaskView): FinalReviewTaskSummary {
     execution: task.execution,
     file: task.file,
     integrated: isIntegrated(task),
+    finalised: task.execution !== 'draft',
   }
 }
 
@@ -779,13 +832,22 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
       number: issue.number,
       url: issue.url,
     }))
-  const taskIds = tasks.map(task => task.id).sort()
+  // The review's currentness and the ids it covers are the finalised Task set:
+  // a draft is not part of it, exactly as on the ready frontier.
+  const taskIds = readiness.finalised.map(task => task.id).sort()
+  const excludedDrafts: FinalReviewExcludedDraft[] = readiness.drafts.map(task => ({
+    id: task.id,
+    number: task.number,
+    title: task.title,
+    file: task.file,
+    reason: 'draft; did not take part in this review',
+  }))
   const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, taskIds)
   const preservedWorktrees = await listPreservedWorktrees(root, feature)
   const preservedBranches = await listPreservedBranches(root, feature, git, input.signal, warnings)
   const unresolved: string[] = []
   for (const task of readiness.nonDone) {
-    unresolved.push(`${task.id} (${task.title}) is ${task.execution}; the overall review needs every Task done and integrated.`)
+    unresolved.push(`${task.id} (${task.title}) is ${task.execution}; the overall review needs every finalised Task done and integrated.`)
   }
   for (const task of readiness.notIntegrated) {
     unresolved.push(`${task.id} is done but has no integration record.`)
@@ -811,35 +873,49 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   }
 
   const nextActions: string[] = []
-  const draftTasks = readiness.nonDone.filter(task => task.execution === 'draft')
+  const draftTasks = readiness.drafts
+  const draftAction = draftTasks.length === 0
+    ? undefined
+    : `Finalise the draft Tasks (${draftTasks.map(task => task.id).join(', ')}) only after the human explicitly says they are OK to run: `
+      + 'the Domain Lead asks the human whether those tickets are OK to finalise, and only after an explicit yes calls '
+      + 'superagent_task action set_execution with state pending for each one; a draft is outside the current Task set, '
+      + 'so it does not take part in the overall review and /workspace-dispatch cannot pick it up until it is finalised.'
   if (tasks.length === 0) {
     nextActions.push('Create Task tickets and complete them before requesting the overall review.')
   } else if (!readiness.allReady) {
-    if (draftTasks.length > 0) {
+    if (draftAction !== undefined) nextActions.push(draftAction)
+    const unfinished = readiness.nonDone.map(task => task.id)
+      .concat(readiness.notIntegrated.map(task => task.id))
+    if (unfinished.length > 0) {
       nextActions.push(
-        `Finalise the draft Tasks (${draftTasks.map(task => task.id).join(', ')}) only after the human explicitly says they are OK to run: `
-          + 'the Domain Lead asks the human whether those tickets are OK to finalise, and only after an explicit yes calls '
-          + 'superagent_task action set_execution with state pending for each one; a draft Task is not ready, '
-          + 'so /workspace-dispatch cannot pick it up until it is finalised.',
+        `Finish or follow up the unfinished Tasks (${unfinished.join(', ')}); `
+          + 'the overall review cannot be recorded until every finalised Task is done and integrated.',
+      )
+    } else if (readiness.finalised.length === 0) {
+      nextActions.push(
+        'The overall review is refused because there are no finalised Task tickets: every ticket is still draft. '
+          + 'Finalise at least one draft (after human approval) with superagent_task action set_execution and state pending, '
+          + 'then complete and integrate it before requesting the review.',
       )
     }
-    nextActions.push(
-      `Finish or follow up the unfinished Tasks (${readiness.nonDone.map(task => task.id).concat(readiness.notIntegrated.map(task => task.id)).join(', ')}); `
-        + 'the overall review cannot be recorded until every Task is done and integrated.',
-    )
     if (review !== undefined && reviewStale) {
       nextActions.push('New Tasks exist since the last overall review; complete them and record a new review cycle.')
     }
-  } else if (review === undefined) {
-    nextActions.push('Perform the single overall code review (Domain Lead, run orchestrator, or read-only auxiliary reviewer) and record it with superagent_review.')
-  } else if (reviewStale) {
-    nextActions.push('Complete the new Tasks and record the next overall review cycle.')
-  } else if (review.verdict === 'findings') {
-    nextActions.push(review.findingTaskIds.length > 0
-      ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts and stay draft until the human explicitly approves them: ask the human whether they are OK to finalise, and only after an explicit yes finalise each one with superagent_task action set_execution and state pending, then complete them and record the next overall review cycle before the final PR/merge.`
-      : 'Decide how to resolve the review findings (create Tasks or accept/decline them) before the final PR/merge.')
   } else {
-    nextActions.push('The overall review is recorded as pass; decide the final PR and merge yourself.')
+    // A leftover draft is a next action of its own, even when the finalised
+    // Task set itself is ready: the closeout must not hide it.
+    if (draftAction !== undefined) nextActions.push(draftAction)
+    if (review === undefined) {
+      nextActions.push('Perform the single overall code review (Domain Lead, run orchestrator, or read-only auxiliary reviewer) and record it with superagent_review.')
+    } else if (reviewStale) {
+      nextActions.push('Complete the new Tasks and record the next overall review cycle.')
+    } else if (review.verdict === 'findings') {
+      nextActions.push(review.findingTaskIds.length > 0
+        ? `The new finding Tasks (${review.findingTaskIds.join(', ')}) start as drafts and stay draft until the human explicitly approves them: ask the human whether they are OK to finalise, and only after an explicit yes finalise each one with superagent_task action set_execution and state pending, then complete them and record the next overall review cycle before the final PR/merge.`
+        : 'Decide how to resolve the review findings (create Tasks or accept/decline them) before the final PR/merge.')
+    } else {
+      nextActions.push('The overall review is recorded as pass; decide the final PR and merge yourself.')
+    }
   }
   if (preservedWorktrees.length > 0 || preservedBranches.length > 0) {
     nextActions.push('Decide whether to keep or manually clean the preserved worktrees and task branches.')
@@ -859,6 +935,13 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
   const lines = [
     `Closeout for feature ${feature}:`,
     `Completed Tasks (${completed.length}): ${completed.length === 0 ? 'none' : completed.map(task => `${task.id} — ${task.title}`).join('; ')}.`,
+    ...(excludedDrafts.length === 0 ? [] : [
+      `Excluded draft Tasks (${excludedDrafts.length}; not part of the current Task set, so they did not take part in this review):`,
+      ...excludedDrafts.map(draft => `- ${draft.id} (${draft.number}) — ${draft.title}: ${draft.reason}.`),
+    ]),
+    ...(readiness.finalised.length === 0 ? [
+      'Review gate: no finalised Task tickets; the overall review is refused with "no finalised Task tickets", not "unfinished Tasks".',
+    ] : []),
     ...(convergence === undefined ? [] : [
       `Run record: converged to completed by the overall review pass in cycle ${convergence.reviewCycle} `
         + `at ${convergence.convergedAt} (previous ${convergence.previousStatus}`
@@ -892,6 +975,7 @@ async function buildCloseout(input: CloseoutInput): Promise<FinalReviewCloseout>
     preservedWorktrees,
     preservedBranches,
     nextActions,
+    excludedDrafts,
     unrepairedBugs,
     closeableExternalIssues,
   }
@@ -1124,13 +1208,13 @@ export function createFinalReviewOperations(
     signal: AbortSignal | undefined,
   ): Promise<FinalReviewStatusResult> {
     const readiness = taskReadiness(listedTasks)
-    const taskIds = listedTasks.map(task => task.id).sort()
-    const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, taskIds)
+    const finalisedTaskIds = readiness.finalised.map(task => task.id).sort()
+    const reviewStale = review !== undefined && !sameIdSet(review.reviewedTaskIds, finalisedTaskIds)
     const reviewable = readiness.allReady && (review === undefined || reviewStale)
     // Reconcile before reading the record for the closeout: an already recorded
     // pass that covers every ticket is the same terminal proof the record path
     // uses, so the closeout must not report its historical failure either.
-    await reconcileRunAfterRecordedPass(root, feature, review, taskIds)
+    await reconcileRunAfterRecordedPass(root, feature, review, finalisedTaskIds)
     const runRecord = await readRunRecord(root, feature)
     const closeout = await buildCloseout({
       workspace: root,
@@ -1147,6 +1231,9 @@ export function createFinalReviewOperations(
       allDone: readiness.allReady,
       reviewable,
       reviewStale,
+      unfinishedTaskIds: readiness.nonDone.map(task => task.id)
+        .concat(readiness.notIntegrated.map(task => task.id)),
+      unfinalisedTaskIds: readiness.drafts.map(task => task.id),
       tasks: listedTasks.map(taskSummary),
       ...(review === undefined ? {} : { review: reviewSummary(review) }),
       closeout,
@@ -1171,8 +1258,11 @@ export function createFinalReviewOperations(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
     const tasksNow = listed.tasks
-    const taskIds = tasksNow.map(task => task.id).sort()
     const readiness = taskReadiness(tasksNow)
+    // A draft is outside the current Task set: it neither invalidates a review
+    // nor enters `reviewedTaskIds`. Finalising it (draft -> pending) adds its id
+    // back here, which makes the old pass stale until a new review cycle.
+    const taskIds = readiness.finalised.map(task => task.id).sort()
     const state = await store.read()
     const key = finalReviewStateKey(root, feature)
     const existing = state.reviews[key]
@@ -1370,8 +1460,8 @@ export function createFinalReviewOperations(
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         })
         const tasksNow = listed.tasks
-        const taskIds = tasksNow.map(task => task.id).sort()
         const readiness = taskReadiness(tasksNow)
+        const taskIds = readiness.finalised.map(task => task.id).sort()
         const state = await store.read()
         const key = finalReviewStateKey(root, feature)
         const existing = state.reviews[key]
@@ -1405,7 +1495,7 @@ export function createFinalReviewOperations(
         requireReviewReady(tasksNow, feature, readiness)
 
         const reviewerSessionId = String(SessionId(randomUUID()))
-        const prompt = auxiliaryPrompt(root, feature, tasksNow, focus)
+        const prompt = auxiliaryPrompt(root, feature, readiness.finalised, focus)
         policies.registerReadOnlyReviewer(reviewerSessionId, REVIEWER_READ_ONLY_TOOLS)
         const signal = input.signal ?? new AbortController().signal
         let activation
