@@ -12,6 +12,7 @@ import {
   report,
   runPlan,
   scriptedWorker,
+  ticketBody,
 } from './helpers/workspace-run-script.mjs'
 import {
   REVIEW_TOOL,
@@ -34,6 +35,23 @@ import {
   wakeMessagesOf,
   writeTicket,
 } from './helpers/orchestrator-fixture.mjs'
+
+
+/** Host-delivered orchestrator report messages in one Session log. */
+function hostOrchestratorReports(agent) {
+  return agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'superagent-orchestrator-report')
+    .map(event => {
+      const content = event.data?.content
+      const text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.filter(block => block?.type === 'text').map(block => block.text).join('')
+          : ''
+      return { source: event.data.source, text }
+    })
+}
 
 test('the orchestrator performs the overall review after the run, refusing findingTasks and close_issues', async () => {
   const provider = nextProvider('review')
@@ -584,5 +602,139 @@ const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
     needYou.result.value.tasks.some(task => String(task.id).startsWith('run-needs-decision:')),
     false,
     'a stopped run is not reported as a needs-decision review run',
+  )
+})
+
+test('a waiting report records the report without a need_you row or a notification', async () => {
+  const provider = nextProvider('waiting-report')
+  let started = false
+  let handledWakes = 0
+  let waitingReportSent = false
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      const wakes = wakeMessagesOf(options)
+      if (wakes.length > handledWakes) {
+        handledWakes = wakes.length
+        const grantId = /"grantId": "([^"]+)"/u.exec(messageText({ messages: [wakes.at(-1)] }))?.[1]
+        assert.ok(grantId, 'the Host wake message names the same run grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (!started) {
+        started = true
+        const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(messageText(options))?.[1]
+        assert.ok(grantId, 'the orchestrator prompt names its grant')
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId })
+        return
+      }
+      if (lastToolMessageText(options).includes('no-progressable-work')) {
+        waitingReportSent = true
+        yield* emitText([
+          'SUPERAGENT_REPORT waiting',
+          'Stop reason: no-progressable-work. demo/02 waits for another feature to land src/shared.ts;',
+          'this is a self-healing wait and no human action is required.',
+        ].join('\n'))
+        return
+      }
+      yield* emitText('orchestrator awaits the next wake')
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-waiting-report', ['repo-a'], provider)
+  await writeTicket(
+    workspace,
+    'demo',
+    '01-build-widget.md',
+    `${ticketBody('01', 'Build widget')}\n**写范围：** \`src/task-01.ts\`\n`,
+  )
+  await writeTicket(
+    workspace,
+    'demo',
+    '02-waiting.md',
+    `${ticketBody('02', 'Waiting for another feature')}\n**写范围：** \`src/shared.ts\`\n`,
+  )
+  await writeTestSpec(workspace, 'demo')
+  // Another feature's running Task holds the shared path. The demo ticket is a
+  // self-healing write-scope wait, never a person-stage need_you row.
+  await writeTicket(
+    workspace,
+    'other',
+    '01-hold.md',
+    `${ticketBody('01', 'Hold the shared file').replace('**Execution:** pending', '**Execution:** running')}\n**写范围：** \`src/shared.ts\`\n`,
+  )
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  // A batch item is where the Host records a parsed report state.
+  await followupUser(controller, '/workspace-dispatch')
+  const authorized = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'batch_authorize',
+    items: [{ workspace, feature: 'demo' }],
+  })
+  assert.equal(authorized.isError, false, authorized.text)
+  const batchId = authorized.result.value.batch.id
+  const opened = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'batch_open',
+    batchId,
+    items: [{
+      workspace,
+      feature: 'demo',
+      plan: [runPlan('demo', '01'), runPlan('demo', '02')],
+    }],
+  })
+  assert.equal(opened.isError, false, opened.text)
+  const openedItem = opened.result.value.batch.items.find(item => item.feature === 'demo')
+  assert.equal(openedItem.status, 'started', 'the authorized batch item started its run')
+  const grantId = openedItem.grantId
+  assert.ok(grantId, 'the started batch item records its grant')
+
+  await waitUntil(
+    () => hostOrchestratorReports(controller)
+      .some(report => report.source.grantId === grantId && report.source.state === 'waiting'),
+    'the Host to deliver and record the waiting report',
+  )
+  assert.equal(waitingReportSent, true, 'the orchestrator answered a no-progressable-work stop with waiting')
+  const delivered = hostOrchestratorReports(controller)
+    .find(report => report.source.grantId === grantId && report.source.state === 'waiting')
+  assert.ok(delivered)
+  assert.match(delivered.text, /^SUPERAGENT_REPORT waiting\n/u)
+  assert.ok(delivered.text.includes(`workspace: ${workspace}`), 'the delivered report carries the authoritative Workspace')
+  assert.match(delivered.text, /feature: demo/u)
+  assert.ok(delivered.text.includes(`grant: ${grantId}`), 'the delivered report carries the grant id')
+  assert.match(delivered.text, /no-progressable-work/u)
+
+  const status = await callTool(ctx, controller, 'superagent_portfolio', { action: 'batch_status', batchId })
+  assert.equal(status.isError, false, status.text)
+  const recordedItem = status.result.value.batches
+    .find(batch => batch.id === batchId)?.items.find(item => item.feature === 'demo')
+  assert.equal(recordedItem?.reportState, 'waiting', 'the controller only records the waiting report on the batch item')
+  assert.ok(recordedItem?.reportedAt, 'the report is timestamped')
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(
+    needYou.result.value.tasks.some(row => row.feature === 'demo'),
+    false,
+    `waiting adds no need_you row: ${JSON.stringify(needYou.result.value.tasks)}`,
+  )
+
+  let notifications = { pending: [], lastSent: {} }
+  try {
+    notifications = JSON.parse(await readFile(
+      join(host.home, 'data', 'dsh-superagent-workbench', 'notifications.json'),
+      'utf8',
+    ))
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  assert.deepEqual(notifications.pending ?? [], [], 'waiting produces no notification event')
+  assert.equal(
+    Object.keys(notifications.lastSent ?? {}).some(key => key.includes('demo')),
+    false,
+    'waiting is not recorded as a sent notification',
   )
 })
