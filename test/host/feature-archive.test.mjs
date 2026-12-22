@@ -119,6 +119,51 @@ function stateTicket(number, title, execution) {
 `
 }
 
+/** A done ticket whose Execution history names every Worker Session it ran. */
+function sessionTicket(number, title, workers) {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the Session archive with the feature.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** done
+**Worker:** none
+**Reports:** none
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+${workers.map((worker, index) => `### Execution ${index + 1}
+
+- **Status:** done
+- **Worker:** ${worker}
+- **Time:** 2026-12-${String(18 + index).padStart(2, '0')}T00:00:00.000Z
+- **Summary:** Historical Worker ${index + 1}.
+`).join('\n')}`
+}
+
+/** Rewrite a feature's ticket with an Execution history naming Worker Sessions. */
+async function writeSessionTicket(root, feature, number, title, workers) {
+  await writeFile(
+    join(root, '.scratch', feature, 'issues', `${number}-task.md`),
+    sessionTicket(number, title, workers),
+    'utf8',
+  )
+}
+
+async function ensureFixedOrchestrator(workspace, feature, sessionId) {
+  const module = await import(pathToFileURL(join(host.workspace, 'lib', 'orchestrator.js')).href)
+  await module.ensureFixedOrchestratorSession({ workspace, feature, sessionId })
+}
+
+function archivedSessionSet() {
+  return new Set(ctx.workspaceRegistry.archivedSessionIds.map(String))
+}
+
 async function writeFeature(root, feature, options = {}) {
   const directory = join(root, '.scratch', feature, 'issues')
   await mkdir(directory, { recursive: true })
@@ -317,4 +362,125 @@ test('an archived feature still satisfies a dependent feature dependency', async
   assert.equal(after.result.value.schedulability.dependency.state, 'satisfied',
     'an archived provider satisfies the same-Workspace dependency')
   assert.equal(after.result.value.schedulability.dependency.providers[0].archived, true)
+})
+
+test('archive-feature archives the fixed orchestrator and every historical Worker Session; unarchive restores them', async () => {
+  const base = await freshDir('feature-archive-sessions')
+  const root = join(base, 'session-ws')
+  const agent = await createBoundLead(base, 'feature-archive-sessions-agent', root, 'Archive Sessions Workspace')
+  const canonical = await realpath(root)
+  const feature = 'session-feature'
+  const orchestratorId = 'feature-archive-orchestrator'
+  const workerIds = ['feature-archive-worker-one', 'feature-archive-worker-two']
+  const unrelatedId = 'feature-archive-unrelated-session'
+
+  await writeFeature(root, feature, {
+    tickets: [{ number: '01', title: 'Session archive task', execution: 'done' }],
+  })
+  await writeSessionTicket(root, feature, '01', 'Session archive task', workerIds)
+  await writePassReview(canonical, feature, `${feature}/01`, 1)
+  await ensureFixedOrchestrator(canonical, feature, orchestratorId)
+  await newAgent(orchestratorId, base)
+  for (const id of workerIds) await newAgent(id, base)
+  await newAgent(unrelatedId, base)
+
+  const baseline = archivedSessionSet()
+  assert.equal(baseline.has(unrelatedId), false, 'the unrelated Session starts unarchived')
+
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature,
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.match(archived.result.value.message, /Archived 3 associated Session\(s\)/u)
+
+  const archivedSet = archivedSessionSet()
+  for (const id of [orchestratorId, ...workerIds]) {
+    assert.equal(archivedSet.has(id), true, `${id} is archived through the Host workspaceRegistry`)
+  }
+  assert.equal(archivedSet.has(unrelatedId), false, 'an unrelated Session is never archived')
+  assert.equal(archivedSet.has(String(agent.id)), false, 'the Domain Lead is not one of the feature Sessions')
+
+  // The marker records the exact Session set so unarchive knows what to restore.
+  const marker = JSON.parse(await readFile(join(root, '.scratch', feature, '.archive.json'), 'utf8'))
+  assert.deepEqual(marker.sessionIds, [orchestratorId, ...workerIds])
+
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'unarchive-feature',
+    feature,
+  })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  assert.match(restored.result.value.message, /Unarchived 3 associated Session\(s\)/u)
+  const afterRestore = archivedSessionSet()
+  for (const id of [orchestratorId, ...workerIds]) {
+    assert.equal(afterRestore.has(id), false, `${id} is unarchived through the Host workspaceRegistry`)
+  }
+  assert.equal(afterRestore.has(unrelatedId), false)
+  assert.deepEqual([...afterRestore].sort(), [...baseline].sort(),
+    'unarchiving restores exactly the Sessions that were archived with the feature')
+})
+
+test('a Host session archive failure is reported per Session and does not break the feature archive flow', async () => {
+  const base = await freshDir('feature-archive-sessions-failure')
+  const root = join(base, 'session-failure-ws')
+  const agent = await createBoundLead(base, 'feature-archive-sessions-failure-agent', root, 'Archive Session Failure Workspace')
+  const canonical = await realpath(root)
+  const feature = 'session-failure-feature'
+  const missingOrchestrator = 'feature-archive-missing-orchestrator'
+  const validWorker = 'feature-archive-valid-worker'
+  const missingWorker = 'feature-archive-missing-worker'
+
+  await writeFeature(root, feature, {
+    tickets: [{ number: '01', title: 'Session archive failure task', execution: 'done' }],
+  })
+  await writeSessionTicket(root, feature, '01', 'Session archive failure task', [validWorker, missingWorker])
+  await writePassReview(canonical, feature, `${feature}/01`, 1)
+  await ensureFixedOrchestrator(canonical, feature, missingOrchestrator)
+  await newAgent(validWorker, base)
+
+  const baseline = archivedSessionSet()
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true, 'the feature archive still succeeds')
+  assert.match(archived.result.value.message, /Archived/u)
+  assert.match(archived.result.value.message, /could not archive 2 Session\(s\)/u)
+  assert.match(archived.result.value.message, new RegExp(missingOrchestrator, 'u'))
+  assert.match(archived.result.value.message, new RegExp(missingWorker, 'u'))
+  assert.equal((await stat(join(root, '.scratch', feature, '.archive.json'))).isFile(), true)
+
+  const archivedSet = archivedSessionSet()
+  assert.equal(archivedSet.has(validWorker), true, 'the valid Worker Session is still archived')
+  assert.equal(archivedSet.has(missingOrchestrator), false, 'a failed archive never claims a Session')
+  assert.equal(archivedSet.has(missingWorker), false, 'an unknown Session reference is never archived')
+  assert.deepEqual([...archivedSet].sort(), [...baseline, validWorker].sort())
+
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'unarchive-feature', feature })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  assert.equal(archivedSessionSet().has(validWorker), false, 'unarchive still restores the valid Worker Session')
+})
+
+test('a refused feature archive leaves its orchestrator Session unarchived', async () => {
+  const base = await freshDir('feature-archive-sessions-refused')
+  const root = join(base, 'session-refused-ws')
+  const agent = await createBoundLead(base, 'feature-archive-sessions-refused-agent', root, 'Refused Archive Session Workspace')
+  const canonical = await realpath(root)
+  const feature = 'not-done-session-feature'
+  const orchestratorId = 'feature-archive-refused-orchestrator'
+
+  await writeFeature(root, feature, {
+    tickets: [{ number: '01', title: 'Still ready task', execution: 'pending' }],
+  })
+  await ensureFixedOrchestrator(canonical, feature, orchestratorId)
+  await newAgent(orchestratorId, base)
+
+  const before = [...archivedSessionSet()].sort()
+  const refused = await callTool(ctx, agent, WORKSPACE_TOOL, { action: 'archive-feature', feature })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /only a feature in stage "done" can be archived/u)
+  assert.deepEqual([...archivedSessionSet()].sort(), before,
+    'a rejected feature archive never archives the orchestrator or Worker Sessions')
+  await assert.rejects(() => stat(join(root, '.scratch', feature, '.archive.json')))
 })
