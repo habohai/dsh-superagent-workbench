@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { TASK_TOOL_NAME, registerTaskTools } from '../src/task-tools.js'
+import { TASK_TOOL_DESCRIPTION_ZH, TASK_TOOL_NAME, registerTaskTools } from '../src/task-tools.js'
 import { EXECUTION_STATES } from '../src/task-tickets.js'
 import type { TaskMutationResult, TaskOperations, TaskView } from '../src/task-operations.js'
 import type { TaskWorktreeOperations, TaskWorktreeResult } from '../src/task-worktree-operations.js'
@@ -110,6 +110,38 @@ test('the Chinese set_execution state description says draft is finalised to pen
   assert.match(state.description ?? '', /draft/)
   assert.match(state.description ?? '', /pending/)
   assert.match(state.description ?? '', /定稿/)
+})
+
+
+test('the English superagent_task evidence copy and tool description state the verification layers', () => {
+  const definition = registeredTaskTool('en')
+  const evidence = taskParameters(definition).properties?.evidence?.description ?? ''
+  assert.match(evidence, /Verification layers/)
+  assert.match(evidence, /build/)
+  assert.match(evidence, /tests relevant to the change/)
+  assert.match(evidence, /do not repeat that repository's full verification/)
+  assert.match(evidence, /verify config/)
+  assert.match(evidence, /closeout/)
+  assert.match(definition.description, /Verification layers/)
+  assert.match(definition.description, /Worker runs only the tests relevant to its change plus build\/typecheck/)
+  assert.match(definition.description, /Host runs full verification per verify config after integration/)
+  assert.match(definition.description, /closeout/)
+})
+
+test('the Chinese superagent_task evidence copy and tool description state the verification layers', () => {
+  const definition = registeredTaskTool('zh')
+  const evidence = taskParameters(definition).properties?.evidence?.description ?? ''
+  assert.match(evidence, /验证分层/)
+  assert.match(evidence, /build/)
+  assert.match(evidence, /与改动相关的测试/)
+  assert.match(evidence, /不要重复跑该仓库的全量验证/)
+  assert.match(evidence, /verify/)
+  assert.match(evidence, /closeout/)
+  assert.match(definition.description, /验证分层/)
+  assert.equal(definition.description, TASK_TOOL_DESCRIPTION_ZH)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /Worker 只跑与改动相关的测试和 build\/typecheck/)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /Host 按 verify 配置在集成后跑全量验证/)
+  assert.match(TASK_TOOL_DESCRIPTION_ZH, /closeout/)
 })
 
 
