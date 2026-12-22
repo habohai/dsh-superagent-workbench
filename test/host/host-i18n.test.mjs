@@ -84,6 +84,8 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.equal(task.name, 'superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'),
       'the task action enum exposes the single-ticket cancel')
+    assert.ok(task.parameters.properties.action.enum.includes('retry'),
+      'the task action enum exposes the failed-ticket retry')
     assert.equal(typeof task.parameters.properties.reason?.description, 'string')
     assert.match(task.parameters.properties.reason.description, CJK)
     assert.match(task.description, /验证分层/, 'the Chinese task description carries the verification layers')
@@ -147,6 +149,8 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(status.description, /unconfigured/, 'the English status description carries the unconfigured copy')
     const task = host.ctx.tools.get('superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'))
+    assert.ok(task.parameters.properties.action.enum.includes('retry'),
+      'the task action enum exposes the failed-ticket retry in the default locale')
     assert.match(task.parameters.properties.reason.description, /drop the Task/u)
     assert.match(task.description, /Verification layers/, 'the English task description carries the verification layers')
     assert.match(task.description, /Worker runs only the tests relevant to its change plus build\/typecheck/)

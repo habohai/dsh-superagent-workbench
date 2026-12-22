@@ -385,6 +385,120 @@ test('a failed Report records cause and files, and an illegal cause is rejected 
   })
 })
 
+test('a failed Task retries to pending with a recorded reason and evidence, keeping its failed Report', async () => {
+  await withHome('task-failed-retry', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'failed', worker: 'worker-3' },
+      { number: '02' },
+      { number: '03', execution: 'needs-decision' },
+      { number: '04', execution: 'blocked' },
+      { number: '05', execution: 'done' },
+    ])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    const failed = appendExecutionReport(await readFile(ticketPath, 'utf8'), {
+      status: 'failed',
+      worker: 'worker-3',
+      summary: 'Worker failed to start: inactive context',
+      reference: 'worker-session:worker-3',
+      cause: 'environment',
+      files: ['src/task-operations.ts'],
+      needs: ['blocked'],
+      time: '2026-12-22T00:00:00.000Z',
+    }).content
+    await writeFile(ticketPath, failed, 'utf8')
+    const before = await readFile(ticketPath, 'utf8')
+
+    // The reason and the evidence are both mandatory, and a refused retry
+    // leaves the failed ticket byte-for-byte unchanged.
+    await assert.rejects(
+      tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason: '   ', evidence: 'worker launch smoke: pass' }),
+      /non-empty reason/iu,
+    )
+    await assert.rejects(
+      tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason: 'Environment recovered.', evidence: '  ' }),
+      /non-empty evidence/iu,
+    )
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'a refused retry writes nothing')
+
+    // Every other state stays outside this exit.
+    for (const [task, state] of [
+      ['demo/02', 'pending'],
+      ['demo/03', 'needs-decision'],
+      ['demo/04', 'blocked'],
+      ['demo/05', 'done'],
+    ] as const) {
+      await assert.rejects(
+        tasks.retry({ agent, feature: 'demo', task, reason: 'Try again.', evidence: 'done' }),
+        new RegExp(`is ${state}, not failed`, 'u'),
+      )
+    }
+
+    // The generic transition is still refused for failed -> pending, but the
+    // refusal now names the explicit retry exit.
+    await assert.rejects(
+      tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'pending' }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /is failed and cannot go straight to pending/u)
+        assert.match(error.message, /"retry" action/u)
+        assert.equal((error as { code?: string }).code, 'invalid-transition')
+        return true
+      },
+    )
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'the refused set_execution changes nothing')
+
+    const reason = 'Environment recovered: the inactive context is fixed.'
+    const evidence = 'pnpm typecheck && pnpm build: pass; worker launch smoke: pass'
+    const retried = await tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason, evidence })
+    assert.equal(retried.changed, true)
+    assert.equal(retried.execution, 2)
+    const task = retried.task
+    assert.equal(task.execution, 'pending')
+    assert.equal(task.worker, 'none')
+    assert.equal(task.stage, 'idle')
+    assert.equal(task.eligibility, 'ready')
+    assert.equal(task.ready, true, 'the retried Task is eligible for scheduling again')
+    assert.equal(task.reportsSummary, '1:failed; 2:retried')
+    assert.deepEqual(task.executionEntries.map(entry => entry.status), ['failed', 'retried'])
+    assert.deepEqual(task.executionEntries.map(entry => entry.worker), ['worker-3', 'none'])
+    assert.equal(task.executionEntries[0].summary, 'Worker failed to start: inactive context')
+    assert.equal(task.executionEntries[1].summary, reason)
+    assert.equal(task.executionEntries[1].reference, 'retry:demo/01#2')
+    assert.deepEqual(task.executionEntries[1].verification, [evidence])
+
+    const after = await readFile(ticketPath, 'utf8')
+    assert.match(after, /^\*\*Execution:\*\* pending$/m)
+    assert.match(after, /^\*\*Worker:\*\* none$/m)
+    assert.match(after, /^\*\*Reports:\*\* 1:failed; 2:retried$/m)
+    assert.match(after, /^### Execution 1$/m)
+    assert.match(after, /^### Execution 2$/m)
+    assert.match(after, /^- \*\*Status:\*\* retried$/m)
+    assert.match(after, /^- \*\*Reference:\*\* retry:demo\/01#2$/m)
+    assert.match(after, /^- \*\*Summary:\*\* Environment recovered: the inactive context is fixed\.$/m)
+    assert.ok(after.includes('- **Status:** failed'), 'the earlier failed Report stays in history')
+    assert.ok(after.includes('Worker failed to start: inactive context'))
+    assert.ok(after.includes('worker-session:worker-3'))
+    assert.ok(!after.includes('**Execution:** running'), 'no fake running state is ever written')
+    assert.ok(!after.includes('worker-9'), 'no Worker identity is invented')
+
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.ok(readiness.ready.includes('demo/01'), 'the retried Task returns to the ready frontier')
+
+    // A later failure can be retried again with the very same wording: the
+    // retry record is a new event and is never deduplicated against history.
+    await tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-9' })
+    await tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'failed' })
+    const again = await tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason, evidence })
+    assert.equal(again.execution, 3)
+    assert.deepEqual(
+      again.task.executionEntries.map(entry => entry.status),
+      ['failed', 'retried', 'retried'],
+    )
+    assert.equal(again.task.executionEntries[2].reference, 'retry:demo/01#3')
+    assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Reports:\*\* 1:failed; 2:retried; 3:retried$/m)
+  })
+})
+
 interface ExperienceSeed {
   task: string
   conclusion: string

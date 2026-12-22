@@ -458,6 +458,21 @@ export const INTEGRATION_REQUEUE_REFERENCE_PREFIX = 'integration-requeue:'
 export const REQUEUE_EXECUTION_STATUS = 'requeued'
 
 /**
+ * Execution `Status` of the readable record the `retry` action appends when a
+ * failed Task is reset to `pending`. It names an explicit retry declaration,
+ * never a Worker Report, so the latest failed Worker Report stays in history.
+ */
+export const RETRY_EXECUTION_STATUS = 'retried'
+
+/**
+ * Prefix of the Execution `Reference` the explicit `retry` action writes. The
+ * suffix names the Feature-qualified Task id and the retry entry's own
+ * Execution number (`retry:<feature>/<NN>#<N>`), so a later retry round never
+ * deduplicates against an earlier one.
+ */
+export const RETRY_REFERENCE_PREFIX = 'retry:'
+
+/**
  * Classify why a `blocked` ticket is blocked from its latest Execution entry.
  *
  * Only the Host's own markers count: the verification gate's
@@ -639,6 +654,21 @@ export interface TaskRequeueIntegrationInput extends TaskQueryInput {
   /** What the Domain Lead did to resolve the merge conflict. */
   resolution: string
   /** New task/requirement head, merge commit, verification output, or other proof. */
+  evidence: string
+}
+
+/**
+ * Input for resetting one `failed` Task to `pending` after the failure cause is
+ * fixed. The reason and the evidence are mandatory: they are appended to
+ * `## Executions` as one readable `Status: retried` / `Worker: none` entry, and
+ * the Task returns to the ready frontier without a fake `running` hop. Every
+ * earlier entry, including the failed Worker Report, stays in history.
+ */
+export interface TaskRetryInput extends TaskQueryInput {
+  task: string
+  /** Why the previous failure is fixed (for example the environment recovered). */
+  reason: string
+  /** What proves the cause is fixed: verification output, a commit, an environment check, etc. */
   evidence: string
 }
 
@@ -879,6 +909,8 @@ export interface TaskOperations {
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
   requeueIntegration(input: TaskRequeueIntegrationInput): Promise<TaskMutationResult>
+  /** Record why a failed Task is retryable and return it to pending (Worker none, no running hop). */
+  retry(input: TaskRetryInput): Promise<TaskMutationResult>
   /**
    * Drop one Task (a human decision) and cascade its dependents to
    * `blocked(prerequisite-dropped)`; a running target/dependent is hard-stopped
@@ -2530,6 +2562,17 @@ export function createTaskOperations(
             { from: current, to: state },
           )
         }
+        if (current === 'failed' && state === 'pending') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is failed and cannot go straight to pending through set_execution; `
+              + 'record why the failure is fixed and its evidence with the superagent_task "retry" action. '
+              + 'It appends an Execution entry (Status: retried, Worker: none) and returns the Task to pending '
+              + 'without a fake running hop. '
+              + `Allowed from failed: ${allowedTargets(current).join(', ')}.`,
+            { from: current, to: state },
+          )
+        }
         if (current !== state && !isLegalTransition(current, state)) {
           throw new TaskOperationError(
             'invalid-transition',
@@ -2539,6 +2582,10 @@ export function createTaskOperations(
                 ? ' A Task blocked by a merge conflict is requeued for integration with the superagent_task '
                   + '"requeue_integration" action after the Domain Lead resolves the conflict; a verification-failed '
                   + 'blocked Task is re-verified by the integrate action. Never fake a running hop.'
+                : '')
+              + (current === 'failed'
+                ? ' A failed Task is reset to pending with the superagent_task "retry" action after the cause is '
+                  + 'fixed; never fake a running hop.'
                 : ''),
             { from: current, to: state },
           )
@@ -2827,6 +2874,81 @@ export function createTaskOperations(
         // is never implied by a fabricated run, and no `running` hop is written.
         const content = writeExecutionState(appended.content, {
           execution: 'review',
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async retry(input) {
+      const feature = normalizeFeature(input.feature)
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+      if (reason === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty reason is required: it is appended under ## Executions as why the failed Task can be retried '
+            + '(for example that the failure cause is fixed or the environment recovered).',
+        )
+      }
+      const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+      if (evidence === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty evidence reference is required (for example verification output, a commit, or an environment '
+            + 'check): without it the retry records no proof that the failure cause is fixed.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for retry.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before retrying it.`,
+          )
+        }
+        if (current !== 'failed') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not failed; only a failed Task can be retried.`,
+            { from: current, to: 'pending' },
+          )
+        }
+        const taskId = `${feature}/${ticket.number}`
+        const nextExecution = ticket.parsed.executionEntries
+          .reduce((max, entry) => Math.max(max, entry.execution), 0) + 1
+        const time = new Date().toISOString()
+        const appended = appendExecutionReport(ticket.content, {
+          status: RETRY_EXECUTION_STATUS,
+          worker: 'none',
+          summary: reason,
+          reference: `${RETRY_REFERENCE_PREFIX}${taskId}#${nextExecution}`,
+          verification: [evidence],
+          time,
+        })
+        // The readable record comes first, then the state flip: the reset is
+        // never implied by an invented run, and no `running` hop is written.
+        const content = writeExecutionState(appended.content, {
+          execution: 'pending',
           worker: 'none',
           reports: appended.reports,
         })
