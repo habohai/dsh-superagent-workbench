@@ -75,6 +75,8 @@ import type { RunGrantState, RunGrantStore } from './run-grant.js'
 import { workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunState, WorkspaceRunStore } from './workspace-run.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
+import { RepairRequestStore, repairRequestKey, requestRepair } from './repair-requests.js'
+import type { RepairRequest } from './repair-requests.js'
 
 /** First line marker of the Host wake message that asks the controller to schedule. */
 export const PORTFOLIO_AUTO_SCHEDULE_MARKER = 'SUPERAGENT_AUTO_SCHEDULE'
@@ -135,10 +137,10 @@ export type PortfolioAutoScheduleSkipReason =
   | 'grant-active'
   | 'lease-active'
   | 'no-ready-task'
-  | 'dependency-waiting'
   | 'dependency-cycle'
   | 'dependency-unresolved'
   | 'dependency-cross-workspace'
+  | 'dependency-waiting'
   | 'readiness-failed'
 
 /** One authorized `(workspace, feature)` pair that needs a run and is not running. */
@@ -535,17 +537,21 @@ export async function scanPortfolioAutoSchedule(
       }
     }
     const intent = featureRunIntent(readiness)
-    if (!intent.needsRun) {
-      // Ask the shared check why: no tickets / non-compliant tickets / no
-      // ticket can start now. The reason order and the copy are the panel's.
-      const schedulability = await readFeatureSchedulability({
-        workspace: pair.workspace,
-        feature,
-        hasSpec: true,
-        tasks: readiness.tasks,
-        needsRun: false,
-        archived: false,
-      })
+    // The shared verdict decides, not a second predicate: a dependency cycle
+    // or a dangling `Blocked by` refuses the pair even when another ticket
+    // could start, and the same sentence reaches the panel.
+    const schedulability = await readFeatureSchedulability({
+      workspace: pair.workspace,
+      feature,
+      hasSpec: true,
+      tasks: readiness.tasks,
+      needsRun: intent.needsRun,
+      archived: false,
+      // The same dependency readers the rest of the sweep uses: without them the
+      // read cannot see the provider's review pass and reports a false wait.
+      ...(deps.dependencyReaders === undefined ? {} : { dependencyReaders: deps.dependencyReaders }),
+    })
+    if (!schedulability.schedulable) {
       unschedulable.push({ workspace: pair.workspace, feature, schedulability })
       skipped.push({
         workspace: pair.workspace,
@@ -613,12 +619,138 @@ function skipReasonForSchedulability(
     case 'tickets-non-compliant': return 'tickets-non-compliant'
     case 'run-active': return 'run-active'
     case 'archived': return 'archived'
-    case 'dependency-waiting': return 'dependency-waiting'
     case 'dependency-cycle': return 'dependency-cycle'
     case 'dependency-unresolved': return 'dependency-unresolved'
     case 'dependency-cross-workspace': return 'dependency-cross-workspace'
+    case 'dependency-waiting': return 'dependency-waiting'
     default: return 'no-ready-task'
   }
+}
+
+/**
+ * The facts of the one structured repair request a dependency-graph defect
+ * leaves for the feature's Domain Lead.
+ */
+export interface DependencyGraphRepairFacts {
+  /** Feature-qualified ticket the request anchors on. */
+  task: string
+  /** What the sweep observed, including the full cycle path and every ticket. */
+  phenomenon: string
+  /** The named problems the Domain Lead can check. */
+  evidence: string
+  /** Which `Blocked by` edges to inspect and remove. */
+  suggestion: string
+}
+
+/**
+ * Project one dependency verdict onto the repair request the Domain Lead needs.
+ * Only a real `dependency-cycle` / `dependency-unresolved` refuses a run; a
+ * stale all-`done` cycle is a notice on a runnable verdict and asks for no
+ * repair.
+ * @param schedulability - the shared verdict.
+ * @returns the request facts, or undefined when the verdict is not a graph defect.
+ */
+export function dependencyGraphRepairFacts(
+  schedulability: FeatureSchedulability,
+): DependencyGraphRepairFacts | undefined {
+  if (schedulability.reason !== 'dependency-cycle'
+    && schedulability.reason !== 'dependency-unresolved') return undefined
+  const problems = (schedulability.problems ?? []).filter(problem => (
+    problem.code === 'dependency-cycle' || problem.code === 'dependency-unresolved'
+  ))
+  if (problems.length === 0) return undefined
+  const cycles = problems
+    .filter(problem => problem.code === 'dependency-cycle')
+    .map(problem => problem.detail ?? '')
+  const unresolved = problems
+    .filter(problem => problem.code === 'dependency-unresolved')
+    .map(problem => problem.detail ?? '')
+  // A cycle problem names its first ticket; the path names every other member.
+  const cycleTickets = cycles.flatMap(path => (
+    path.split(' → ').map(number => `${schedulability.feature}/${number}`)
+  ))
+  const tickets = [...new Set([...problems.map(problem => problem.ticket), ...cycleTickets])]
+  const phenomenon = [
+    `Feature ${schedulability.feature} is unschedulable: ${schedulability.reason}.`,
+    ...(cycles.length === 0 ? [] : [`Cycle path(s): ${cycles.join(' | ')}.`]),
+    ...(unresolved.length === 0 ? [] : [`Unresolved reference(s): ${unresolved.join(' | ')}.`]),
+    `Tickets involved: ${tickets.join(', ')}.`,
+  ].join(' ')
+  const evidence = problems
+    .map(problem => `${problem.ticket}: ${problem.code}: ${problem.detail ?? ''}`)
+    .join('; ')
+  const suggestion = cycles.length > 0
+    ? `In feature ${schedulability.feature}, break each declared cycle by removing one redundant `
+      + `**Blocked by** edge (check ${tickets.join(', ')}) and point every remaining reference at an existing, `
+      + 'unique ticket. The next schedulability judgement recovers with no state to clear and no restart.'
+    : `In feature ${schedulability.feature}, fix the named **Blocked by** references so each names an existing, `
+      + 'unique ticket (or None). The next schedulability judgement recovers with no state to clear and no restart.'
+  return {
+    task: tickets[0] ?? schedulability.feature,
+    phenomenon,
+    evidence,
+    suggestion,
+  }
+}
+
+/** The repair-request ledger the sweep records graph defects in. */
+export type DependencyGraphRepairStore = Pick<RepairRequestStore, 'read' | 'run'>
+
+/** Plugin ledger used when the scheduler is not given an explicit store. */
+const dependencyGraphRepairStore = new RepairRequestStore()
+
+/**
+ * Record one structured repair request per feature whose dependency graph
+ * refuses the run, so the Domain Lead who can edit the tickets learns the full
+ * path. The ledger's own dedupe key refreshes the open row; an unchanged row is
+ * left byte-for-byte untouched instead of being rewritten on every sweep.
+ * @param input - the unschedulable rows, the writing controller Session and an optional ledger.
+ * @returns the stored requests, one per graph-defect feature.
+ */
+export async function recordDependencyGraphRepairs(input: {
+  unschedulable: readonly PortfolioAutoScheduleUnschedulable[]
+  /** Portfolio Controller Session id that requests the repair. */
+  requestedBy: string
+  /** Ledger to write; defaults to the plugin's `repair-requests.json`. */
+  store?: DependencyGraphRepairStore
+  now?: number
+}): Promise<RepairRequest[]> {
+  const store = input.store ?? dependencyGraphRepairStore
+  const sessionId = input.requestedBy.trim()
+  if (sessionId === '') return []
+  const recorded: RepairRequest[] = []
+  for (const row of input.unschedulable) {
+    if (row.feature === '*') continue
+    const facts = dependencyGraphRepairFacts(row.schedulability)
+    if (facts === undefined) continue
+    const key = repairRequestKey(row.workspace, row.feature, facts.task, 'ticket')
+    const state = await store.read()
+    const existing = Object.values(state.requests).find(request => (
+      request.status === 'open'
+      && repairRequestKey(request.workspace, request.feature, request.task, request.kind) === key
+    ))
+    if (existing !== undefined
+      && existing.phenomenon === facts.phenomenon
+      && existing.evidence === facts.evidence
+      && existing.suggestion === facts.suggestion) {
+      recorded.push(existing)
+      continue
+    }
+    const result = await store.run(async ledger => requestRepair(ledger, {
+      workspace: row.workspace,
+      feature: row.feature,
+      task: facts.task,
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: facts.phenomenon,
+      evidence: facts.evidence,
+      suggestion: facts.suggestion,
+      actor: { role: 'portfolio-controller', sessionId },
+      ...(input.now === undefined ? {} : { now: input.now }),
+    }))
+    recorded.push(result.request)
+  }
+  return recorded
 }
 
 function autoScheduleStateValue(candidate: PortfolioAutoScheduleCandidate): unknown[] {
@@ -770,6 +902,12 @@ export interface PortfolioAutoSchedulerDeps {
   dependencyReaders?: FeatureDependencyReaders
   /** Language of the readable unschedulable lines; defaults to English. */
   language?: SchedulabilityLanguage
+  /**
+   * Repair-request ledger the sweep records a dependency-graph defect in.
+   * Defaults to the plugin's own `repair-requests.json`; tests inject a store
+   * so the Host ledger is never touched.
+   */
+  repairRequests?: DependencyGraphRepairStore
   /**
    * Optional work to piggyback on this scheduler's existing interval.
    *
@@ -1097,6 +1235,19 @@ export function createPortfolioAutoScheduler(
       }
     } else {
       lastUnschedulableSignature = undefined
+    }
+    // A real graph defect must reach the person who can edit the tickets, not
+    // just the log: leave one structured repair request for the Domain Lead.
+    // A ledger failure is logged and never stops the sweep.
+    try {
+      await recordDependencyGraphRepairs({
+        unschedulable: scan.unschedulable,
+        requestedBy: controller.sessionId,
+        ...(deps.repairRequests === undefined ? {} : { store: deps.repairRequests }),
+        now: now(),
+      })
+    } catch (error) {
+      deps.runtime.warn('superagent: recording a dependency-graph repair request failed', error)
     }
     const signature = signatureOf(authority, scan.candidates)
     if (scan.candidates.length === 0) {

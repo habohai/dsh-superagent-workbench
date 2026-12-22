@@ -15,14 +15,17 @@ import {
   assertFeatureDependencies,
   buildFeatureDependencyGraph,
   classifyFeatureSchedulability,
+  featureDependencyGraph,
   featureDependencyProviderSatisfied,
   featureDependencyStatus,
+  formatDependencyCyclePath,
   parseFeatureDependsOn,
   renderSchedulabilityLine,
   schedulabilityTranslator,
 } from '../src/feature-schedulability.js'
 import type {
   FeatureDependencyGraph,
+  TicketDependencyGraph,
   FeatureDependencyStatus,
   FeatureSchedulability,
   FeatureSchedulabilityInput,
@@ -486,4 +489,140 @@ test('readFeatureSchedulability carries dependency-waiting and refuses the depen
   assert.equal(verdict.schedulable, false)
   assert.equal(verdict.reason, 'dependency-waiting')
   assert.match(renderSchedulabilityLine(verdict, 'en'), /alpha: 0\/1 tickets done/u)
+})
+
+test('a three-ticket cycle is a dependency-cycle with the full path and refuses the run', () => {
+  // 01 is blocked by 02, 02 by 03 and 03 by 01: the closed path is 01 → 02 → 03 → 01.
+  const tickets = [
+    { id: 'demo/01', blockedBy: ['demo/02'] },
+    { id: 'demo/02', blockedBy: ['demo/03'] },
+    { id: 'demo/03', blockedBy: ['demo/01'] },
+  ]
+  const verdict = classify({ tickets, needsRun: true })
+  assert.equal(verdict.schedulable, false, 'a cycle refuses the run even when another trigger is present')
+  assert.equal(verdict.reason, 'dependency-cycle')
+  assert.equal(verdict.nextStep, 'fix-dependencies')
+  assert.deepEqual(verdict.problems?.map(problem => problem.code), ['dependency-cycle'])
+  assert.equal(verdict.problems?.[0]?.detail, '01 → 02 → 03 → 01')
+  for (const language of ['en', 'zh'] as const) {
+    const line = renderSchedulabilityLine(verdict, language)
+    assert.match(line, /01 → 02 → 03 → 01/u, `the ${language} line carries the whole path`)
+  }
+  assert.deepEqual(featureDependencyGraph(tickets).cycles, [['demo/01', 'demo/02', 'demo/03', 'demo/01']])
+})
+
+test('a self-reference is a dependency-cycle', () => {
+  const verdict = classify({ tickets: [{ id: 'demo/01', blockedBy: ['demo/01'] }] })
+  assert.equal(verdict.reason, 'dependency-cycle')
+  assert.equal(verdict.problems?.[0]?.detail, '01 → 01')
+  assert.match(renderSchedulabilityLine(verdict, 'en'), /01 → 01/u)
+})
+
+test('a dangling or ambiguous reference is dependency-unresolved and keeps the raw blocker readable', () => {
+  const verdict = classify({
+    tickets: [{
+      id: 'demo/02',
+      unresolvedBlockers: [{
+        raw: '99',
+        reason: 'ticket 99 was not found in feature demo and no unique title matches',
+      }],
+    }],
+  })
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-unresolved')
+  assert.equal(verdict.nextStep, 'fix-dependencies')
+  assert.deepEqual(verdict.problems, [{
+    ticket: 'demo/02',
+    code: 'dependency-unresolved',
+    detail: 'unresolved blocker "99": ticket 99 was not found in feature demo and no unique title matches',
+  }])
+  assert.match(renderSchedulabilityLine(verdict, 'en'), /unresolved blocker "99"/u)
+})
+
+test('a cycle is checked before runnable so a broken graph always refuses the run', () => {
+  const cyclic = classify({
+    needsRun: true,
+    runActive: true,
+    tickets: [
+      { id: 'demo/01', ready: true, blockedBy: ['demo/02'] },
+      { id: 'demo/02', blockedBy: ['demo/01'] },
+    ],
+  })
+  assert.equal(cyclic.reason, 'dependency-cycle')
+})
+
+test('an all-done declared cycle is a stale notice, never a deadlock', () => {
+  const cyclic = classify({
+    tickets: [
+      { id: 'demo/01', done: true, blockedBy: ['demo/02'] },
+      { id: 'demo/02', done: true, blockedBy: ['demo/01'] },
+    ],
+  })
+  assert.notEqual(cyclic.reason, 'dependency-cycle')
+  assert.equal(cyclic.problems?.[0]?.code, 'stale-dependency-cycle')
+  assert.equal(cyclic.problems?.[0]?.detail, '01 → 02 → 01')
+  assert.match(renderSchedulabilityLine(cyclic, 'en'), /stale dependency cycle/u)
+  assert.match(renderSchedulabilityLine(cyclic, 'zh'), /陈旧的循环声明/u)
+
+  // A stale declaration never stands in the way of a ticket that can start.
+  const runnable = classify({
+    needsRun: true,
+    tickets: [
+      { id: 'demo/01', done: true, blockedBy: ['demo/02'] },
+      { id: 'demo/02', done: true, blockedBy: ['demo/01'] },
+      { id: 'demo/03', ready: true },
+    ],
+  })
+  assert.equal(runnable.schedulable, true)
+  assert.equal(runnable.reason, 'runnable')
+  assert.deepEqual(runnable.problems?.map(problem => problem.code), ['stale-dependency-cycle'])
+})
+
+test('a done ticket is pruned from the graph and its dependents become ready', () => {
+  // The declared cycle was 01 → 03 → 02 → 01. Once 01 is done its edge is
+  // gone and the edge into it is satisfied, so no live cycle remains.
+  const tasks = [
+    { id: 'demo/01', done: true, blockedBy: ['demo/03'] },
+    { id: 'demo/02', ready: true, blockedBy: ['demo/01'] },
+    { id: 'demo/03', blockedBy: ['demo/02'] },
+  ]
+  const graph = featureDependencyGraph(tasks)
+  assert.deepEqual(graph.cycles, [], 'the done ticket no longer participates in cycle detection')
+  // The same declarations are kept only as a stale notice, never as a refusal.
+  assert.deepEqual(graph.staleCycles, [['demo/01', 'demo/03', 'demo/02', 'demo/01']])
+  const verdict = classify({ tickets: tasks, needsRun: true })
+  assert.equal(verdict.schedulable, true)
+  assert.equal(verdict.reason, 'runnable')
+  assert.deepEqual(verdict.problems?.map(problem => problem.code), ['stale-dependency-cycle'])
+  assert.equal(formatDependencyCyclePath(['demo/02', 'demo/02']), '02 → 02')
+})
+
+test('the graph has no cache: breaking the cycle changes the very next verdict', () => {
+  const cyclic = [
+    { id: 'demo/01', blockedBy: ['demo/02'] },
+    { id: 'demo/02', blockedBy: ['demo/01'] },
+  ]
+  assert.equal(classify({ tickets: cyclic }).reason, 'dependency-cycle')
+  const broken = [
+    { id: 'demo/01', blockedBy: ['demo/02'] },
+    { id: 'demo/02' },
+  ]
+  const recovered = classify({ tickets: broken, needsRun: true })
+  assert.equal(recovered.reason, 'runnable')
+  assert.equal(recovered.schedulable, true)
+  assert.equal(recovered.problems, undefined)
+})
+
+test('a normal acyclic feature keeps its old verdict', () => {
+  const verdict = classify({
+    needsRun: true,
+    tickets: [
+      { id: 'demo/01', done: true },
+      { id: 'demo/02', ready: true, blockedBy: ['demo/01'] },
+      { id: 'demo/03', blockedBy: ['demo/02'] },
+    ],
+  })
+  assert.equal(verdict.reason, 'runnable')
+  assert.equal(verdict.schedulable, true)
+  assert.equal(verdict.problems, undefined)
 })

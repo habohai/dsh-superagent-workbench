@@ -619,3 +619,33 @@ test('a needs-decision-only feature is refused as having no ready Task until the
     'the reopened feature is authorized for scheduling',
   )
 })
+
+test('a delegate naming a dependency-cycle feature is refused with the full path and starts no run', async () => {
+  const controller = await ensureController()
+  const { workspace } = await createBoundWorkspace('ctrl-cycle')
+  await writeSpec(workspace, 'demo')
+  await writeTicket(workspace, 'demo', '01-first.md', ticketBody('01', 'First', '02'))
+  await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second', '03'))
+  await writeTicket(workspace, 'demo', '03-third.md', ticketBody('03', 'Third', '01'))
+
+  const refused = await callTool(ctx, controller, PORTFOLIO_TOOL, {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /dependency cycle/i)
+  assert.match(refused.text, /01 → 02 → 03 → 01/u)
+  assert.match(refused.text, /Blocked by/u)
+
+  // Nothing was authorized: the controller's own status shows no run for the pair.
+  const status = await callTool(ctx, controller, PORTFOLIO_TOOL, { action: 'status', workspace })
+  assert.equal(status.isError, false, status.text)
+  const row = status.result.value.runs.find(candidate => candidate.feature === 'demo')
+  assert.ok(row, 'the pair is still listed by the controller status, with its verdict')
+  assert.equal(row.status, 'idle', 'the refused delegate started no run')
+  assert.deepEqual(row.ready, [])
+  assert.equal(row.schedulability.reason, 'dependency-cycle')
+  assert.equal(row.schedulability.problems[0].detail, '01 → 02 → 03 → 01')
+})

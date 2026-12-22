@@ -9,8 +9,8 @@
  * panel and the Portfolio Controller stop silently skipping it.
  *
  * The reason order is fixed and first hit wins:
- *   archived -> spec-missing -> (while no run is active: dependency-cross-workspace
- *   -> dependency-cycle -> dependency-unresolved -> dependency-waiting)
+ *   archived -> spec-missing -> dependency-cycle -> dependency-unresolved
+ *   -> dependency-cross-workspace -> dependency-waiting
  *   -> runnable -> run-active -> no-tickets -> tickets-non-compliant
  *   -> no-ready-ticket
  *
@@ -20,6 +20,14 @@
  * merely between runs. A feature that is already running is never pulled back
  * by a dependency that became unmet: its run continues, and the dependency
  * verdict only gates the next start.
+ *
+ * Both dependency graphs are derived, never stored: the ticket graph is rebuilt
+ * from the current ticket views on every call and the feature graph from the
+ * `Depends on` declarations, so a ticket or spec edit re-sorts the frontier by
+ * itself. The ticket graph contains only unfinished tickets, because `done` is
+ * terminal and a done ticket's `Blocked by` line no longer gates anything. A
+ * declared cycle whose tickets are all `done` is a stale declaration, not a
+ * deadlock: it is reported as a notice and never refuses a run.
  *
  * The zh/en copy lives here too, so the Host (controller status, wake and
  * refusal messages) and the Client panel render one set of copy instead of
@@ -36,10 +44,10 @@ export const FEATURE_SCHEDULABILITY_REASONS = [
   'no-ready-ticket',
   'run-active',
   'archived',
-  'dependency-waiting',
   'dependency-cycle',
   'dependency-unresolved',
   'dependency-cross-workspace',
+  'dependency-waiting',
 ] as const
 
 /** One readable schedulability reason. */
@@ -51,6 +59,7 @@ export const FEATURE_SCHEDULABILITY_NEXT_STEPS = [
   'write-spec',
   'write-tickets',
   'fix-tickets',
+  'fix-dependencies',
   'advance-tickets',
   'wait',
   'fix-dependencies',
@@ -60,21 +69,38 @@ export const FEATURE_SCHEDULABILITY_NEXT_STEPS = [
 export type FeatureSchedulabilityNextStep = (typeof FEATURE_SCHEDULABILITY_NEXT_STEPS)[number]
 
 /**
- * One ticket-field defect that keeps a ticket off the ready frontier.
+ * One ticket-field defect that keeps a ticket off the ready frontier or blocks
+ * the feature's dependency graph.
  *
- * `missing-docs-domain` and `invalid-execution` are the two compliance
- * defects the schedulability check names; `ineligible` covers every other
- * Task-view error (an unresolved `Blocked by`, a Worker mismatch, ...).
+ * `missing-docs-domain` and `invalid-execution` are the two compliance defects
+ * the schedulability check names; `ineligible` covers every other Task-view
+ * error (an unresolved `Blocked by`, a Worker mismatch, ...). The three
+ * `dependency-*` codes name problems in the derived ticket graph itself rather
+ * than in one ticket's fields.
  */
-export type FeatureSchedulabilityTicketDefect = 'missing-docs-domain' | 'invalid-execution' | 'ineligible'
+export type FeatureSchedulabilityTicketDefect =
+  | 'missing-docs-domain'
+  | 'invalid-execution'
+  | 'ineligible'
+  | 'dependency-cycle'
+  | 'dependency-unresolved'
+  | 'stale-dependency-cycle'
 
-/** One named ticket problem behind a `tickets-non-compliant` verdict. */
+/** One named ticket problem behind a non-runnable verdict. */
 export interface FeatureSchedulabilityTicketProblem {
-  /** Task id `<feature>/<number>`. */
+  /** Task id `<feature>/<number>` (the first ticket of the cycle for a cycle problem). */
   ticket: string
   code: FeatureSchedulabilityTicketDefect
-  /** Readable detail, when the ticket view carries one. */
+  /** Readable detail: the full cycle path, the raw blocker, or the ticket view reason. */
   detail?: string
+}
+
+/** One unresolved or ambiguous `Blocked by` reference, kept readable. */
+export interface FeatureSchedulabilityUnresolvedBlocker {
+  /** The raw `Blocked by` segment the ticket writer used. */
+  raw: string
+  /** Why it could not be resolved (missing ticket, ambiguous title, ...). */
+  reason: string
 }
 
 /**
@@ -82,16 +108,47 @@ export interface FeatureSchedulabilityTicketProblem {
  *
  * The defects are computed by the caller from the ticket parse (the parser
  * owns field validation); the classifier only decides which reason wins and
- * what the caller should do next.
+ * what the caller should do next. The graph fields are derived by the caller
+ * from the same ticket views, so the classifier has no filesystem access.
  */
 export interface FeatureSchedulabilityTicket {
   /** Task id `<feature>/<number>`. */
   id: string
   /** Whether the shared readiness frontier lists this ticket as ready. */
   ready?: boolean
+  /** Whether the ticket is `done`: terminal, and therefore outside the graph. */
+  done?: boolean
   defects?: readonly FeatureSchedulabilityTicketDefect[]
   /** Readable detail for an `ineligible` defect. */
   detail?: string
+  /**
+   * Declared dependency edges of this ticket: every blocker that resolved to
+   * a ticket of the same feature. The classifier prunes `done` sources and
+   * targets from the live graph; the declared edges are kept so an all-`done`
+   * cycle can still be named as stale.
+   */
+  blockedBy?: readonly string[]
+  /**
+   * Unresolved / ambiguous `Blocked by` references of this ticket, exactly as
+   * the Task view reports them. Empty for a `done` ticket.
+   */
+  unresolvedBlockers?: readonly FeatureSchedulabilityUnresolvedBlocker[]
+}
+
+/** The derived dependency graph of one feature's tickets. */
+export interface TicketDependencyGraph {
+  /**
+   * Live cycles made only of unfinished tickets, as closed paths
+   * (`['demo/03', 'demo/05', 'demo/03']`). These are deadlocks.
+   */
+  cycles: string[][]
+  /**
+   * Declared cycles that are not live because at least one member is `done`.
+   * They are stale declarations, never a deadlock.
+   */
+  staleCycles: string[][]
+  /** Unresolved / ambiguous references declared on unfinished tickets. */
+  unresolved: Array<{ ticket: string; raw: string; reason: string }>
 }
 
 /* ------------------------------------------------------------------------- *
@@ -544,7 +601,11 @@ export interface FeatureSchedulability {
   schedulable: boolean
   reason: FeatureSchedulabilityReason
   nextStep: FeatureSchedulabilityNextStep
-  /** Named ticket problems, only for a `tickets-non-compliant` verdict. */
+  /**
+   * Named ticket problems: the offending fields of a `tickets-non-compliant`
+   * verdict, the full cycle paths / raw blockers of a dependency verdict, and
+   * the stale-cycle notice attached to an otherwise runnable feature.
+   */
   problems?: FeatureSchedulabilityTicketProblem[]
   /**
    * The same-Workspace dependency status behind the verdict, when the feature
@@ -601,14 +662,148 @@ function ticketProblems(tickets: readonly FeatureSchedulabilityTicket[]): Featur
   return problems
 }
 
+/** One cycle path as the ticket numbers a person reads in the ticket files. */
+export function formatDependencyCyclePath(cycle: readonly string[]): string {
+  return cycle
+    .map(ticket => {
+      const slash = ticket.lastIndexOf('/')
+      return slash === -1 ? ticket : ticket.slice(slash + 1)
+    })
+    .join(' → ')
+}
+
+function canonicalCycleKey(cycle: readonly string[]): string {
+  // Drop the repeated closing node, then rotate so the smallest ticket id is
+  // first: the same declared cycle always produces the same key, whatever
+  // ticket the depth-first walk started from.
+  const nodes = cycle.length > 1 ? cycle.slice(0, -1) : [...cycle]
+  let best = nodes
+  for (let index = 1; index < nodes.length; index += 1) {
+    const rotated = [...nodes.slice(index), ...nodes.slice(0, index)]
+    if (rotated.join('\u0000') < best.join('\u0000')) best = rotated
+  }
+  return best.join('\u0000')
+}
+
+function findCycles(edges: ReadonlyMap<string, readonly string[]>): string[][] {
+  const state = new Map<string, 0 | 1 | 2>()
+  const stack: string[] = []
+  const depth = new Map<string, number>()
+  const seen = new Set<string>()
+  const cycles: string[][] = []
+  const visit = (node: string): void => {
+    state.set(node, 1)
+    depth.set(node, stack.length)
+    stack.push(node)
+    for (const next of edges.get(node) ?? []) {
+      const nextState = state.get(next) ?? 0
+      if (nextState === 0) {
+        visit(next)
+      } else if (nextState === 1) {
+        // The edge closes a cycle over the current path.
+        const start = depth.get(next)
+        if (start === undefined) continue
+        const cycle = [...stack.slice(start), next]
+        const key = canonicalCycleKey(cycle)
+        if (seen.has(key)) continue
+        seen.add(key)
+        cycles.push(cycle)
+      }
+    }
+    stack.pop()
+    depth.delete(node)
+    state.set(node, 2)
+  }
+  for (const node of edges.keys()) {
+    if ((state.get(node) ?? 0) === 0) visit(node)
+  }
+  return cycles
+}
+
+function uniqueEdges(ids: readonly string[]): string[] {
+  return [...new Set(ids)]
+}
+
+/**
+ * Derive one feature's ticket dependency graph from the current ticket views.
+ *
+ * Pure and uncached: callers invoke it on every schedulability read, so a
+ * ticket edited (`Blocked by` changed, or moved to `done`) changes the answer
+ * on the very next call. The live graph keeps only unfinished tickets; a
+ * `done` blocker is satisfied and a `done` dependent declares nothing live.
+ * The stale pass looks at the raw declared edges, so an all-`done` cycle is
+ * still named as a stale declaration instead of vanishing silently.
+ * @param tickets - the feature's tickets, with their resolved / unresolved blockers.
+ * @returns the live cycles, the stale declared cycles and the unresolved references.
+ */
+export function featureDependencyGraph(
+  tickets: readonly FeatureSchedulabilityTicket[],
+): TicketDependencyGraph {
+  const byId = new Map(tickets.map(ticket => [ticket.id, ticket]))
+  const rawEdges = new Map<string, string[]>()
+  const liveEdges = new Map<string, string[]>()
+  for (const ticket of tickets) {
+    const declared = uniqueEdges((ticket.blockedBy ?? []).filter(id => byId.has(id)))
+    rawEdges.set(ticket.id, declared)
+    if (ticket.done === true) continue
+    liveEdges.set(
+      ticket.id,
+      declared.filter(id => byId.get(id)?.done !== true),
+    )
+  }
+  const cycles = findCycles(liveEdges)
+  const liveKeys = new Set(cycles.map(canonicalCycleKey))
+  const staleCycles = findCycles(rawEdges).filter(cycle => !liveKeys.has(canonicalCycleKey(cycle)))
+  const unresolved: TicketDependencyGraph['unresolved'] = []
+  for (const ticket of tickets) {
+    if (ticket.done === true) continue
+    for (const blocker of ticket.unresolvedBlockers ?? []) {
+      unresolved.push({ ticket: ticket.id, raw: blocker.raw, reason: blocker.reason })
+    }
+  }
+  return { cycles, staleCycles, unresolved }
+}
+
+function dependencyGraphProblems(
+  tickets: readonly FeatureSchedulabilityTicket[],
+): FeatureSchedulabilityTicketProblem[] {
+  const graph = featureDependencyGraph(tickets)
+  const problems: FeatureSchedulabilityTicketProblem[] = []
+  for (const cycle of graph.cycles) {
+    problems.push({
+      ticket: cycle[0] ?? '',
+      code: 'dependency-cycle',
+      detail: formatDependencyCyclePath(cycle),
+    })
+  }
+  for (const blocker of graph.unresolved) {
+    problems.push({
+      ticket: blocker.ticket,
+      code: 'dependency-unresolved',
+      detail: `unresolved blocker ${JSON.stringify(blocker.raw)}: ${blocker.reason}`,
+    })
+  }
+  for (const cycle of graph.staleCycles) {
+    problems.push({
+      ticket: cycle[0] ?? '',
+      code: 'stale-dependency-cycle',
+      detail: formatDependencyCyclePath(cycle),
+    })
+  }
+  return problems
+}
+
 /**
  * Name one feature's schedulability as a single readable reason.
  *
  * Pure: no I/O, no mutation. The caller supplies the same facts the existing
  * admission paths use (hasSpec, the shared run-entry predicate, the ticket
  * views), so the panel, the controller status and the automatic sweep cannot
- * disagree. When the feature is runnable, ticket defects are ignored: they do
- * not block this run, and reporting them as the reason would be a lie.
+ * disagree. The dependency graph is checked before `runnable`, so a real
+ * cycle or a dangling `Blocked by` refuses the run instead of deadlocking it
+ * silently. When the feature is runnable, ticket-field defects are ignored:
+ * they do not block this run, and reporting them as the reason would be a lie.
+ * A stale all-`done` cycle stays a notice on the runnable verdict.
  * @param input - the feature facts, ticket count and optional ticket detail.
  * @returns the verdict with exactly one reason and one next step.
  */
@@ -617,6 +812,13 @@ export function classifyFeatureSchedulability(input: FeatureSchedulabilityInput)
   if (input.archived === true) return verdictOf(feature, 'archived', 'none')
   if (!input.hasSpec) return verdictOf(feature, 'spec-missing', 'write-spec')
   const dependency = input.dependency
+  const graphProblems = dependencyGraphProblems(input.tickets ?? [])
+  if (graphProblems.some(problem => problem.code === 'dependency-cycle')) {
+    return verdictOf(feature, 'dependency-cycle', 'fix-dependencies', graphProblems, dependency)
+  }
+  if (graphProblems.some(problem => problem.code === 'dependency-unresolved')) {
+    return verdictOf(feature, 'dependency-unresolved', 'fix-dependencies', graphProblems, dependency)
+  }
   // A dependency that is not satisfied keeps the feature off the ready frontier
   // even when it has a ready ticket: that is the whole point of the ordering.
   // A feature whose run is already active is never pulled back into waiting by
@@ -630,12 +832,16 @@ export function classifyFeatureSchedulability(input: FeatureSchedulabilityInput)
       dependency,
     )
   }
-  if (input.needsRun) return verdictOf(feature, 'runnable', 'none', undefined, dependency)
-  if (input.runActive === true) return verdictOf(feature, 'run-active', 'wait', undefined, dependency)
-  if (input.ticketCount <= 0) return verdictOf(feature, 'no-tickets', 'write-tickets', undefined, dependency)
-  const problems = ticketProblems(input.tickets ?? [])
+  if (input.needsRun) return verdictOf(feature, 'runnable', 'none', graphProblems, dependency)
+  if (input.runActive === true) return verdictOf(feature, 'run-active', 'wait', graphProblems, dependency)
+  if (input.ticketCount <= 0) return verdictOf(feature, 'no-tickets', 'write-tickets', graphProblems, dependency)
+  const problems = [...ticketProblems(input.tickets ?? []), ...graphProblems]
   if (problems.length > 0) {
-    return verdictOf(feature, 'tickets-non-compliant', 'fix-tickets', problems, dependency)
+    // A stale declared cycle alone is a notice, not a compliance defect: it
+    // must not turn a feature without a ready ticket into "non-compliant".
+    const compliance = problems.some(problem => problem.code !== 'stale-dependency-cycle')
+    if (compliance) return verdictOf(feature, 'tickets-non-compliant', 'fix-tickets', problems, dependency)
+    return verdictOf(feature, 'no-ready-ticket', 'advance-tickets', problems, dependency)
   }
   return verdictOf(feature, 'no-ready-ticket', 'advance-tickets', undefined, dependency)
 }
@@ -663,21 +869,24 @@ export const FEATURE_SCHEDULABILITY_COPY_EN = {
   'schedulability.reason.run-active': 'a run is already active',
   'schedulability.reason.archived': 'the feature is archived',
   'schedulability.reason.dependency-waiting': 'it waits for another feature',
-  'schedulability.reason.dependency-cycle': 'its Depends on declarations form a cycle',
-  'schedulability.reason.dependency-unresolved': 'it depends on a feature this Workspace does not have',
+  'schedulability.reason.dependency-cycle': 'its declared dependencies form a cycle',
+  'schedulability.reason.dependency-unresolved': 'a declared dependency cannot be resolved',
   'schedulability.reason.dependency-cross-workspace': 'it depends on a feature outside this Workspace',
   'schedulability.next.none': 'nothing to do.',
   'schedulability.next.write-spec': 'run /workspace-to-spec to write .scratch/<feature>/spec.md.',
   'schedulability.next.write-tickets': 'run /workspace-to-tickets to slice the spec into .scratch/<feature>/issues/.',
   'schedulability.next.fix-tickets': 'fix the named ticket fields: add **Docs domain:** (one of runs, tasks, portfolio, verify, repos, client) and set a legal **Execution:**; never guess.',
+  'schedulability.next.fix-dependencies': '改掉被点名的依赖：票图去掉 **Blocked by** 里的一条冗余边，feature 图去掉 **Depends on:** 里的一条冗余边，只引用存在且唯一的票或本 Workspace 的 feature；下一次判定立即生效。',
   'schedulability.next.advance-tickets': 'finalise a draft with superagent_task set_execution, resolve a Blocked by, or add the next ticket.',
   'schedulability.next.wait': 'wait for the active run to finish.',
-  'schedulability.next.fix-dependencies': 'edit the **Depends on:** line in .scratch/<feature>/spec.md: name only features of this Workspace and remove the cycle.',
   'schedulability.line': '{feature}: {verdict} ({reason}). Next step: {nextStep}',
   'schedulability.problem.missing-docs-domain': '{ticket} has no **Docs domain:** line',
   'schedulability.problem.invalid-execution': '{ticket} has an illegal **Execution:** state',
   'schedulability.problem.ineligible': '{ticket} is not compliant: {detail}',
-  'schedulability.problems': 'Non-compliant tickets: {problems}.',
+  'schedulability.problems': 'Ticket problems: {problems}.',
+  'schedulability.problem.dependency-cycle': '{ticket} is in a dependency cycle: {detail}',
+  'schedulability.problem.dependency-unresolved': '{ticket} has an unresolved dependency: {detail}',
+  'schedulability.problem.stale-dependency-cycle': '{ticket} declares a stale dependency cycle that no unfinished ticket is stuck on: {detail}',
   'schedulability.dependency.waiting': 'Dependency waiting: {providers}.',
   'schedulability.dependency.satisfied': 'Dependencies satisfied: {providers}.',
   'schedulability.dependency.provider': '{feature}: {done}/{total} tickets done, {review}',
@@ -705,21 +914,24 @@ export const FEATURE_SCHEDULABILITY_COPY_ZH: Record<keyof typeof FEATURE_SCHEDUL
   'schedulability.reason.run-active': '已有 run 在跑',
   'schedulability.reason.archived': 'feature 已归档',
   'schedulability.reason.dependency-waiting': '在等另一个 feature',
-  'schedulability.reason.dependency-cycle': 'Depends on 声明成环',
-  'schedulability.reason.dependency-unresolved': '依赖了本 Workspace 不存在的 feature',
+  'schedulability.reason.dependency-cycle': '声明的依赖成环',
+  'schedulability.reason.dependency-unresolved': '声明的依赖无法解析',
   'schedulability.reason.dependency-cross-workspace': '依赖了别的 Workspace 的 feature',
   'schedulability.next.none': '无需操作。',
   'schedulability.next.write-spec': '先写 spec：用 /workspace-to-spec 生成 .scratch/<feature>/spec.md。',
   'schedulability.next.write-tickets': '先拆票：用 /workspace-to-tickets 把 spec 切成 .scratch/<feature>/issues/ 下的票。',
   'schedulability.next.fix-tickets': '补齐被点名的票字段：加 **Docs domain:**（runs、tasks、portfolio、verify、repos、client 之一），并把 **Execution:** 改成合法值；不要猜。',
+  'schedulability.next.fix-dependencies': '改掉被点名的依赖：每个环去掉一条冗余边，票只指向存在且唯一的票，spec 只写本 Workspace 的 feature；下一次判定立即生效。',
   'schedulability.next.advance-tickets': '用 superagent_task set_execution 定稿 draft 票，或解除 Blocked by、补下一张票。',
   'schedulability.next.wait': '等这次 run 结束。',
-  'schedulability.next.fix-dependencies': '改 .scratch/<feature>/spec.md 的 **Depends on:** 行：只写本 Workspace 的 feature，并去掉环。',
   'schedulability.line': '{feature}：{verdict}（{reason}）。下一步：{nextStep}',
   'schedulability.problem.missing-docs-domain': '{ticket} 缺 **Docs domain:** 行',
   'schedulability.problem.invalid-execution': '{ticket} 的 **Execution:** 不是合法状态',
   'schedulability.problem.ineligible': '{ticket} 不合规：{detail}',
-  'schedulability.problems': '不合规的票：{problems}。',
+  'schedulability.problems': '票的问题：{problems}。',
+  'schedulability.problem.dependency-cycle': '{ticket} 处在依赖环里：{detail}',
+  'schedulability.problem.dependency-unresolved': '{ticket} 的依赖无法解析：{detail}',
+  'schedulability.problem.stale-dependency-cycle': '{ticket} 有一条陈旧的循环声明（已无未完成票被它卡住）：{detail}',
   'schedulability.dependency.waiting': '依赖等待：{providers}。',
   'schedulability.dependency.satisfied': '依赖已满足：{providers}。',
   'schedulability.dependency.provider': '{feature}：{done}/{total} 票 done，{review}',
@@ -833,7 +1045,7 @@ export function renderFeatureDependency(
  * @param schedulability - the verdict to render.
  * @param language - Host description language.
  * @returns one sentence naming the feature, the verdict, the reason, the next
- *   step and (for a non-compliant verdict) the named ticket problems.
+ *   step and (for a non-runnable verdict) the named ticket problems.
  */
 export function renderSchedulabilityLine(
   schedulability: FeatureSchedulability,

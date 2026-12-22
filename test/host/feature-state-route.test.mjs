@@ -529,3 +529,50 @@ test('superagent_workspace archive-feature / unarchive-feature write and remove 
   assert.equal(restoredState.result.value.stage, 'done')
   assert.deepEqual(restoredState.result.value.flags, [])
 })
+
+test('the read route reports a dependency cycle with the full path, not "no ready ticket"', async () => {
+  const base = await freshDir('feature-state-cycle')
+  const root = join(base, 'cycle-ws')
+  const agent = await createBoundLead(base, 'feature-state-cycle-agent', root, 'Cycle Workspace')
+  await writeFeature(root, 'cyclic', [
+    { number: '01', title: 'First', execution: 'pending', blockedBy: '02' },
+    { number: '02', title: 'Second', execution: 'pending', blockedBy: '03' },
+    { number: '03', title: 'Third', execution: 'pending', blockedBy: '01' },
+    { number: '04', title: 'Dangling', execution: 'pending', blockedBy: '99' },
+  ])
+
+  const state = await callTool(ctx, agent, STATUS_TOOL, { feature: 'cyclic' })
+  assert.equal(state.isError, false, state.text)
+  const verdict = state.result.value.schedulability
+  assert.equal(verdict.feature, 'cyclic')
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-cycle')
+  assert.equal(verdict.nextStep, 'fix-dependencies')
+  assert.equal(verdict.problems[0].code, 'dependency-cycle')
+  assert.equal(verdict.problems[0].detail, '01 → 02 → 03 → 01')
+  assert.equal(
+    verdict.problems.some(problem => problem.code === 'dependency-unresolved'
+      && /unresolved blocker "99"/u.test(problem.detail)),
+    true,
+    'the dangling reference stays readable beside the cycle',
+  )
+
+  // The panel's role-scoped read carries exactly the same projection: one
+  // verdict, one set of copy, no second wording of "nothing to run".
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(route.value.features[0].schedulability, verdict)
+
+  // A `done` ticket prunes itself from the live graph, so the very next read
+  // recovers without clearing anything.
+  await writeFeature(root, 'cyclic', [
+    { number: '01', title: 'First', execution: 'done', blockedBy: '02' },
+    { number: '02', title: 'Second', execution: 'pending', blockedBy: '03' },
+    { number: '03', title: 'Third', execution: 'pending', blockedBy: '01' },
+    { number: '04', title: 'Dangling', execution: 'pending', blockedBy: '99' },
+  ])
+  const afterDone = await callTool(ctx, agent, STATUS_TOOL, { feature: 'cyclic' })
+  assert.equal(afterDone.isError, false, afterDone.text)
+  assert.notEqual(afterDone.result.value.schedulability.reason, 'dependency-cycle')
+  assert.equal(afterDone.result.value.schedulability.reason, 'dependency-unresolved')
+})
