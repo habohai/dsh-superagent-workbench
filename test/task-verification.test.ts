@@ -6,12 +6,16 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import {
   DIRTY_WORKTREE_AFTER_VERIFICATION,
+  VERIFICATION_COMMAND_FIX_HINT_EN,
+  VERIFICATION_COMMAND_FIX_HINT_ZH,
   extractVerificationFailures,
   failureSummaryText,
   invalidVerificationConfigResults,
   previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
   summarizeCommandOutput,
+  verificationCommandFixHint,
+  verificationFailureFacts,
   verificationGateResult,
 } from '../src/task-verification.js'
 import type { VerificationRepoResult } from '../src/task-verification.js'
@@ -126,6 +130,50 @@ describe('post-integration verification failure evidence', () => {
     assert.match(log, /test at test\/host\/demo\.test\.mjs:12:1/)
     assert.match(log, /AssertionError \[ERR_ASSERTION\]: Expected values to be strictly equal:/)
     assert.match(log, /Error: timed out waiting for planning wakeup/)
+  })
+
+  test('a failed gate names the command, exit code and log path plus the bilingual command-fix hint', () => {
+    const result = failedRepo({
+      logPath: '.scratch/demo/verifications/01-2026-12-21T09-30-00-000Z.log',
+    })
+    assert.equal(
+      verificationFailureFacts(result),
+      'command "pnpm check"; exit code: 1; full output: '
+        + '.scratch/demo/verifications/01-2026-12-21T09-30-00-000Z.log',
+    )
+    const gate = verificationGateResult([result])
+    assert.equal(gate.outcome, 'failed')
+    assert.equal(gate.unresolved.length, 1)
+    assert.match(gate.unresolved[0] ?? '', /command "pnpm check"/)
+    assert.match(gate.unresolved[0] ?? '', /exit code: 1/)
+    assert.match(gate.unresolved[0] ?? '', /full output: \.scratch\/demo\/verifications\/01-2026-12-21T09-30-00-000Z\.log/)
+    // The stopMessage / summary derived from gate.message carries the same facts.
+    assert.match(gate.message, /command "pnpm check"/)
+    assert.match(gate.message, /exit code: 1/)
+    assert.match(gate.message, /full output: \.scratch\/demo\/verifications\//)
+    // Both languages of the readable fix path: DL proposes a new command +
+    // evidence, a human confirms, change verify-config and re-run, never auto.
+    assert.match(gate.message, /命令错，不是代码错/)
+    assert.match(gate.message, /新命令 \+ 证据/)
+    assert.match(gate.message, /人确认/)
+    assert.match(gate.message, /set-verify-config/)
+    assert.match(gate.message, /验证重跑路径/)
+    assert.match(gate.message, /不会自动改配置/)
+    assert.match(gate.message, /a command problem, not a code failure/)
+    assert.match(gate.message, /proposes a new command \+ evidence/)
+    assert.match(gate.message, /a human confirms/)
+    assert.match(gate.message, /existing verification re-run path/)
+    assert.match(gate.message, /never changed automatically/)
+    assert.equal(gate.message.includes(VERIFICATION_COMMAND_FIX_HINT_ZH), true)
+    assert.equal(gate.message.includes(VERIFICATION_COMMAND_FIX_HINT_EN), true)
+    assert.equal(gate.message.includes(verificationCommandFixHint()), true)
+    // The ticket Verification evidence list carries the facts and the hint too.
+    const evidence = gate.verification.join('\n')
+    assert.match(evidence, /command "pnpm check"/)
+    assert.match(evidence, /exit code: 1/)
+    assert.match(evidence, /full output: \.scratch\/demo\/verifications\//)
+    assert.match(evidence, /命令错，不是代码错/)
+    assert.match(evidence, /never changed automatically/)
   })
 
   test('a passing verification writes no log and keeps the old summary shape', async () => {
