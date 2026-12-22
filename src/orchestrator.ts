@@ -337,6 +337,36 @@ function orchestratorRunRecord(
 }
 
 /**
+ * Pick the grant one orchestrator Session's restored scope is built from.
+ *
+ * A feature's fixed orchestrator Session is named by many grants over its
+ * life (one run, one grant), so `orchestrator` no longer identifies a single
+ * grant. The active (`started`, then `issued`) grant is the current run;
+ * once every grant is terminal the most recently issued grant keeps the
+ * role identity and the latest delegated plan.
+ */
+function preferredOrchestratorGrant(
+  grants: readonly RunGrantRecord[],
+  sessionId: string,
+): RunGrantRecord | undefined {
+  let best: RunGrantRecord | undefined
+  let bestRank = -1
+  let bestIssuedAt = -Infinity
+  for (const grant of grants) {
+    if (grant.orchestrator !== sessionId) continue
+    const rank = grant.status === 'started' ? 2 : grant.status === 'issued' ? 1 : 0
+    const issuedAt = Date.parse(grant.issuedAt)
+    const at = Number.isFinite(issuedAt) ? issuedAt : -Infinity
+    if (rank > bestRank || (rank === bestRank && at >= bestIssuedAt)) {
+      best = grant
+      bestRank = rank
+      bestIssuedAt = at
+    }
+  }
+  return best
+}
+
+/**
  * Rebuild the in-memory scope of one Session from the durable run grants.
  *
  * `orchestratorScopes` is process memory only: a Host restart drops it. The
@@ -354,8 +384,7 @@ export async function restoreOrchestratorScope(sessionId: string): Promise<Orche
   const known = orchestratorScopes.get(sessionId)
   if (known !== undefined) return known
   const grantState = await new RunGrantStore().read()
-  const grant = Object.values(grantState.grants)
-    .find(candidate => candidate.orchestrator === sessionId)
+  const grant = preferredOrchestratorGrant(Object.values(grantState.grants), sessionId)
   if (grant === undefined) return undefined
   let record: WorkspaceRunRecord | undefined
   try {
@@ -385,10 +414,19 @@ export async function refreshOrchestratorScopesFromGrants(): Promise<string[]> {
     // Register the whitelist identities; delegated plans stay unknown.
   }
   const restored: string[] = []
-  for (const grant of Object.values(grantState.grants)) {
-    if (grant.orchestrator === undefined || orchestratorScopes.has(grant.orchestrator)) continue
-    const record = runState === undefined ? undefined : orchestratorRunRecord(runState, grant)
-    const scope = orchestratorScopeFromGrant(grant, record)
+  // A fixed orchestrator Session is named by one grant per run: restore it
+  // once, from its preferred (active / latest) grant, not once per grant.
+  const allGrants = Object.values(grantState.grants)
+  const restoredFrom = new Set<string>()
+  for (const grant of allGrants) {
+    if (grant.orchestrator === undefined) continue
+    if (restoredFrom.has(grant.orchestrator)) continue
+    restoredFrom.add(grant.orchestrator)
+    if (orchestratorScopes.has(grant.orchestrator)) continue
+    const preferred = preferredOrchestratorGrant(allGrants, grant.orchestrator)
+    if (preferred === undefined) continue
+    const record = runState === undefined ? undefined : orchestratorRunRecord(runState, preferred)
+    const scope = orchestratorScopeFromGrant(preferred, record)
     if (scope === undefined) continue
     orchestratorScopes.register(scope)
     restored.push(scope.sessionId)
@@ -767,6 +805,194 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
   const state = await failureStore.read()
   const rows = Object.values(state.failures)
   return workspace === undefined ? rows : rows.filter(row => row.workspace === workspace)
+}
+
+/**
+ * One feature's fixed Run Orchestrator Session.
+ *
+ * The Session id is reserved when the feature's first ticket is finalised
+ * (`draft -> pending`), before any run is delegated. The first `delegate` /
+ * `batch_open` materialises that Session as a child of the Portfolio
+ * Controller and pins its subagent name; every later delegate reuses the
+ * same Session under a fresh run grant (one run, one grant). The record is
+ * keyed by the canonical Workspace root plus the feature directory name, the
+ * same tuple the run record uses.
+ */
+export interface FixedOrchestratorRecord {
+  workspace: string
+  feature: string
+  /** Durable Session id reserved for this feature's orchestrator. */
+  sessionId: string
+  /** Subagent catalog name, pinned when the Session is first spawned. */
+  name?: string
+  createdAt: string
+  /** Set once the Session has been materialised by a delegate. */
+  spawnedAt?: string
+}
+
+/** Entire plugin-owned fixed-orchestrator state file. */
+export interface FixedOrchestratorState {
+  version: 1
+  orchestrators: Record<string, FixedOrchestratorRecord>
+}
+
+/** Absolute path of the plugin's fixed-orchestrator state file. */
+export function fixedOrchestratorStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'fixed-orchestrators.json')
+}
+
+/** Key for one Workspace feature's fixed orchestrator record. */
+export function fixedOrchestratorKey(workspace: string, feature: string): string {
+  return `${workspace}\u0000${feature}`
+}
+
+function emptyFixedOrchestratorState(): FixedOrchestratorState {
+  return { version: 1, orchestrators: {} }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to the fixed orchestrator
+ * records, using the same temporary-file + rename convention as the run and
+ * grant state.
+ */
+export class FixedOrchestratorStore {
+  private tail = Promise.resolve()
+
+  /** Read the state without creating the file. */
+  async read(): Promise<FixedOrchestratorState> {
+    let raw
+    try {
+      raw = await readFile(fixedOrchestratorStatePath(), 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyFixedOrchestratorState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as Partial<FixedOrchestratorState> | null
+    } catch {
+      throw new Error(`superagent-workbench: fixed orchestrator state at ${fixedOrchestratorStatePath()} is not valid JSON`)
+    }
+    if (parsed === null || typeof parsed !== 'object' || parsed.version !== 1
+      || parsed.orchestrators === null || typeof parsed.orchestrators !== 'object'
+      || Array.isArray(parsed.orchestrators)) {
+      throw new Error(`superagent-workbench: fixed orchestrator state at ${fixedOrchestratorStatePath()} has an unsupported shape`)
+    }
+    return {
+      version: 1,
+      orchestrators: { ...parsed.orchestrators } as Record<string, FixedOrchestratorRecord>,
+    }
+  }
+
+  /** Run one state mutation exclusively and persist it. */
+  run<T>(mutate: (state: FixedOrchestratorState) => Promise<T>): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async write(state: FixedOrchestratorState): Promise<void> {
+    const target = fixedOrchestratorStatePath()
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+const fixedOrchestratorStore = new FixedOrchestratorStore()
+
+/** Read one feature's fixed orchestrator record, when one exists. */
+export async function readFixedOrchestrator(
+  workspace: string,
+  feature: string,
+): Promise<FixedOrchestratorRecord | undefined> {
+  const state = await fixedOrchestratorStore.read()
+  return state.orchestrators[fixedOrchestratorKey(workspace, feature)]
+}
+
+/** Read every recorded fixed orchestrator record. */
+export async function readFixedOrchestrators(): Promise<FixedOrchestratorRecord[]> {
+  return Object.values((await fixedOrchestratorStore.read()).orchestrators)
+}
+
+/**
+ * Ensure the feature has a fixed orchestrator Session id, recording the
+ * supplied candidate only when none is recorded yet (first writer wins).
+ *
+ * This is the first-finalisation hook: finalising the feature's first ticket
+ * reserves the id, so every later delegate uses the same Session. Delegates
+ * call it too, which is the on-demand fallback for a feature whose first
+ * ticket was already pending before this record existed.
+ * @param input - feature identity and the candidate Session id.
+ * @returns the recorded record and whether this call created it.
+ */
+export async function ensureFixedOrchestratorSession(input: {
+  workspace: string
+  feature: string
+  sessionId: string
+  at?: string
+}): Promise<{ record: FixedOrchestratorRecord; created: boolean }> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  let created = false
+  const record = await fixedOrchestratorStore.run(async (state) => {
+    const existing = state.orchestrators[key]
+    if (existing !== undefined) return existing
+    const record: FixedOrchestratorRecord = {
+      workspace: input.workspace,
+      feature: input.feature,
+      sessionId: input.sessionId,
+      createdAt: input.at ?? new Date().toISOString(),
+    }
+    state.orchestrators[key] = record
+    created = true
+    return record
+  })
+  return { record, created }
+}
+
+/**
+ * Pin the subagent catalog name of the fixed orchestrator once: the name is
+ * derived from the first grant that materialises the Session and must stay
+ * the same for every later run of this feature.
+ * @returns the pinned name (or the supplied one when there is no record).
+ */
+export async function pinFixedOrchestratorName(input: {
+  workspace: string
+  feature: string
+  sessionId: string
+  name: string
+}): Promise<string> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  return await fixedOrchestratorStore.run(async (state) => {
+    const record = state.orchestrators[key]
+    if (record === undefined || record.sessionId !== input.sessionId) return input.name
+    if (record.name === undefined) record.name = input.name
+    return record.name
+  })
+}
+
+/** Mark the fixed orchestrator Session as materialised by its first delegate. */
+export async function markFixedOrchestratorSpawned(input: {
+  workspace: string
+  feature: string
+  sessionId: string
+  at?: string
+}): Promise<void> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  await fixedOrchestratorStore.run(async (state) => {
+    const record = state.orchestrators[key]
+    if (record === undefined || record.sessionId !== input.sessionId) return
+    if (record.spawnedAt === undefined) record.spawnedAt = input.at ?? new Date().toISOString()
+  })
 }
 
 /**

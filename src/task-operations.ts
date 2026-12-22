@@ -9,6 +9,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -62,7 +63,7 @@ import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
 import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
-import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
+import { clearOrchestratorFailures, ensureFixedOrchestratorSession, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { IntegrationQueueStore } from './integration-queue.js'
@@ -2582,6 +2583,21 @@ export function createTaskOperations(
           && nextExecution !== current
           && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
           signalPersonState(root, feature, updated.number, nextExecution)
+        }
+        if (changed && current === 'draft' && nextExecution === 'pending') {
+          // The feature's first finalisation pins its fixed Run Orchestrator
+          // Session: one Session per feature, reused by every later run. A
+          // failure to record it must not undo the finalised ticket; delegate
+          // also records one on demand.
+          try {
+            await ensureFixedOrchestratorSession({
+              workspace: root,
+              feature,
+              sessionId: randomUUID(),
+            })
+          } catch (error) {
+            ctx.logger.warn('superagent: recording the fixed orchestrator session at first finalisation failed: %o', error)
+          }
         }
         if (changed && nextExecution !== current) {
           signalSchedulingWake(root, feature, updated.number, nextExecution === 'draft'
