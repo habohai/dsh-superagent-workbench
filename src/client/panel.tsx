@@ -34,6 +34,7 @@ import type {
   DomainLeadBindingView,
   DomainLeadChoice,
   NeedYouKind,
+  NeedYouOwner,
   NeedYouResult,
   NeedYouTaskRow,
   PortfolioAuthorityFeatureOption,
@@ -224,6 +225,16 @@ function needYouRowKind(task: NeedYouTaskRow): 'derived' | 'ticket' {
   return NEED_YOU_DERIVED_PREFIXES.some(prefix => task.id.startsWith(prefix))
     ? 'derived'
     : 'ticket'
+}
+
+/**
+ * The owner of one need-you row. The Host derives it from the row's kind; an
+ * older Host omits the field, and such a row is read as `human` — the same
+ * place it was listed before this split. An unknown value also degrades to
+ * `human` instead of throwing.
+ */
+function needYouRowOwner(task: NeedYouTaskRow): NeedYouOwner {
+  return task.owner === 'domain-lead' ? 'domain-lead' : 'human'
 }
 
 /**
@@ -1752,9 +1763,33 @@ export function WorkspacePanel({
   const needYouViewMode: 'workspace' | 'feature' = activeRole === 'controller'
     ? 'workspace'
     : 'feature'
-  const needYouGroups = needYou === undefined || needYou.tasks.length === 0
+  // Split the rows by the Host-derived owner: human decisions stay in the
+  // "Needs you" section, the Domain Lead's own work goes to the read-only
+  // "Waiting on the Domain Lead" section. An older Host omits `owner`, which
+  // reads as `human` (byte-for-byte the prior placement).
+  const needYouOwnerSections = needYou === undefined || needYou.tasks.length === 0
     ? []
-    : groupNeedYouTasks(needYou.tasks, needYouViewMode, workspaces, needYou.workspace)
+    : (['human', 'domain-lead'] as const).map(owner => ({
+      owner,
+      titleKey: owner === 'human' ? 'needYou.owner.human.title' : 'needYou.owner.domainLead.title',
+      descriptionKey: owner === 'human'
+        ? 'needYou.owner.human.description'
+        : 'needYou.owner.domainLead.description',
+      groups: groupNeedYouTasks(
+        needYou.tasks.filter(task => needYouRowOwner(task) === owner),
+        needYouViewMode,
+        workspaces,
+        needYou.workspace,
+      ),
+    }))
+  // The controller's per-Workspace "open the Domain Lead" controls live in one
+  // navigation strip above the two owner sections: a domain-lead section must
+  // not render a button at all, and a Workspace with both kinds of rows gets
+  // one jump instead of one per section.
+  const needYouWorkspaceNav = needYou === undefined || needYou.tasks.length === 0
+    || needYouViewMode !== 'workspace'
+    ? []
+    : groupNeedYouTasks(needYou.tasks, 'workspace', workspaces, needYou.workspace)
   // The ticket-stage board reads only the projection the authority read
   // already returned: every Workspace for the controller, its own Workspace
   // for a Domain Lead. It never re-reads or re-derives a ticket.
@@ -2418,137 +2453,174 @@ export function WorkspacePanel({
                 data-need-you
                 style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                  <span style={{ fontWeight: 600 }}>{t('needYou.title')}</span>
-                  <span
-                    data-need-you-count
-                    style={{ minWidth: 18, padding: '0 5px', textAlign: 'center', fontSize: 11, lineHeight: '16px', color: labelSecondary, background: 'var(--dsw-alias-bg-layer-3)', borderRadius: 8 }}
-                  >
-                    {needYou.tasks.length}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {needYouGroups.map((group) => {
-                    const isWorkspaceGroup = needYouViewMode === 'workspace'
-                    const planningSessionId = group.planningSessionId
-                    const hasDomainLead = planningSessionId !== undefined && planningSessionId !== ''
-                    return (
-                      <div
-                        key={group.key}
-                        data-need-you-group={group.key}
-                        data-need-you-group-kind={needYouViewMode}
-                        style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                      >
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                          <span
-                            data-need-you-group-title
-                            {...(isWorkspaceGroup ? { 'data-need-you-workspace': group.key } : {})}
-                            style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+                {needYouWorkspaceNav.length > 0
+                  ? (
+                    <div data-need-you-workspace-nav style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 10 }}>
+                      {needYouWorkspaceNav.map((group) => {
+                        const planningSessionId = group.planningSessionId
+                        const hasDomainLead = planningSessionId !== undefined && planningSessionId !== ''
+                        return (
+                          <div
+                            key={`nav/${group.key}`}
+                            data-need-you-workspace-nav-item={group.key}
+                            style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}
                           >
-                            {group.title}
-                            {isWorkspaceGroup && !hasDomainLead
-                              ? (
+                            <span data-need-you-workspace-nav-title style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                              {group.title}
+                            </span>
+                            {hasDomainLead
+                              ? (openSession !== undefined
+                                ? (
+                                  <button
+                                    type="button"
+                                    data-need-you-open-domain-lead={planningSessionId}
+                                    aria-label={t('needYou.group.openAria', { workspace: group.title })}
+                                    onClick={() => {
+                                      if (planningSessionId !== undefined) openSession(planningSessionId)
+                                    }}
+                                    style={quietButton}
+                                  >
+                                    {t('needYou.group.open')}
+                                  </button>
+                                )
+                                : (
+                                  <span data-need-you-navigation-unavailable>
+                                    {t('needYou.navigationUnavailable')}
+                                  </span>
+                                ))
+                              : (
                                 <>
-                                  {' · '}
                                   <span
                                     data-need-you-no-domain-lead
                                     style={{ color: labelSecondary, fontSize: 11.5, fontWeight: 400 }}
                                   >
                                     {t('needYou.group.noDomainLead')}
                                   </span>
+                                  <span
+                                    data-need-you-no-domain-lead-hint
+                                    style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                                  >
+                                    {t('needYou.group.noDomainLeadHint')}
+                                  </span>
                                 </>
-                              )
-                              : null}
+                              )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )
+                  : null}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  {needYouOwnerSections.map((section) => (
+                    <section
+                      key={section.owner}
+                      data-need-you-owner={section.owner}
+                      style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span data-need-you-owner-title style={{ fontWeight: 600 }}>{t(section.titleKey)}</span>
+                          <span
+                            data-need-you-count
+                            data-need-you-owner-count
+                            style={{ minWidth: 18, padding: '0 5px', textAlign: 'center', fontSize: 11, lineHeight: '16px', color: labelSecondary, background: 'var(--dsw-alias-bg-layer-3)', borderRadius: 8 }}
+                          >
+                            {section.groups.reduce((count, group) => count + group.rows.length, 0)}
                           </span>
-                          <span data-need-you-group-count style={featureStateBadge}>
-                            {group.rows.length}
-                          </span>
-                          {isWorkspaceGroup && hasDomainLead
-                            ? (openSession !== undefined
-                              ? (
-                                <button
-                                  type="button"
-                                  data-need-you-open-domain-lead={planningSessionId}
-                                  aria-label={t('needYou.group.openAria', { workspace: group.title })}
-                                  onClick={() => {
-                                    if (planningSessionId !== undefined) openSession(planningSessionId)
-                                  }}
-                                  style={quietButton}
-                                >
-                                  {t('needYou.group.open')}
-                                </button>
-                              )
-                              : (
-                                <span data-need-you-navigation-unavailable>
-                                  {t('needYou.navigationUnavailable')}
-                                </span>
-                              ))
-                            : null}
                         </div>
-                        {isWorkspaceGroup && !hasDomainLead
-                          ? (
-                            <div
-                              data-need-you-no-domain-lead-hint
-                              style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
-                            >
-                              {t('needYou.group.noDomainLeadHint')}
-                            </div>
-                          )
-                          : null}
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          {group.rows.map((task, index) => {
-                            const kind = needYouKind(task)
-                            const rowKind = needYouRowKind(task)
-                            const hint = needYouRowHint(task, kind, rowKind, t)
-                            // The Domain Lead gets a text instruction on every row;
-                            // the controller only explains where a derived row came
-                            // from (its group action is the Domain Lead jump).
-                            const showHint = needYouViewMode === 'feature'
-                              || rowKind === 'derived'
-                              || hint.fromHost
-                            return (
-                              <div
-                                key={`${group.key}/${task.id}/${index}`}
-                                data-need-you-row
-                                data-need-you-kind={kind}
-                                data-need-you-waits-for={task.waitsFor}
-                                data-need-you-row-kind={rowKind}
-                                {...(rowKind === 'derived' ? { 'data-need-you-derived': 'true' } : {})}
-                                style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
-                              >
-                                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                                  <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
-                                    {task.id}
-                                  </span>
-                                  <span style={{ fontWeight: 500 }}>{task.title}</span>
-                                </div>
-                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
-                                  <span>
-                                    {kind === 'needs-decision'
-                                      ? t('needYou.kind.needsDecision')
-                                      : kind === 'prerequisite-dropped'
-                                        ? t('needYou.kind.prerequisiteDropped')
-                                        : t(`needYou.kind.${kind}`)}
-                                  </span>
-                                  <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
-                                </div>
-                                {showHint
-                                  ? (
-                                    <div
-                                      data-need-you-hint
-                                      style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
-                                    >
-                                      {hint.text}
-                                    </div>
-                                  )
-                                  : null}
-                              </div>
-                            )
-                          })}
+                        <div data-need-you-owner-description style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}>
+                          {t(section.descriptionKey)}
                         </div>
                       </div>
-                    )
-                  })}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        {section.groups.map((group) => {
+                          const isWorkspaceGroup = needYouViewMode === 'workspace'
+                          return (
+                            <div
+                              key={`${section.owner}/${group.key}`}
+                              data-need-you-group={group.key}
+                              data-need-you-group-kind={needYouViewMode}
+                              data-need-you-group-owner={section.owner}
+                              style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                            >
+                              <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                                <span
+                                  data-need-you-group-title
+                                  {...(isWorkspaceGroup ? { 'data-need-you-workspace': group.key } : {})}
+                                  style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+                                >
+                                  {group.title}
+                                </span>
+                                <span data-need-you-group-count style={featureStateBadge}>
+                                  {group.rows.length}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                {group.rows.map((task, index) => {
+                                  const kind = needYouKind(task)
+                                  const rowKind = needYouRowKind(task)
+                                  const hint = needYouRowHint(task, kind, rowKind, t)
+                                  // The Domain Lead gets a text instruction on every row;
+                                  // the controller only explains where a derived row came
+                                  // from (its group action is the Domain Lead jump).
+                                  const showHint = needYouViewMode === 'feature'
+                                    || rowKind === 'derived'
+                                    || hint.fromHost
+                                  return (
+                                    <div
+                                      key={`${section.owner}/${group.key}/${task.id}/${index}`}
+                                      data-need-you-row
+                                      data-need-you-kind={kind}
+                                      data-need-you-waits-for={task.waitsFor}
+                                      data-need-you-row-kind={rowKind}
+                                      data-need-you-owner={section.owner}
+                                      {...(rowKind === 'derived' ? { 'data-need-you-derived': 'true' } : {})}
+                                      style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                                    >
+                                      <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                                        <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                                          {task.id}
+                                        </span>
+                                        <span style={{ fontWeight: 500 }}>{task.title}</span>
+                                      </div>
+                                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
+                                        <span>
+                                          {kind === 'needs-decision'
+                                            ? t('needYou.kind.needsDecision')
+                                            : kind === 'prerequisite-dropped'
+                                              ? t('needYou.kind.prerequisiteDropped')
+                                              : t(`needYou.kind.${kind}`)}
+                                        </span>
+                                        <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
+                                      </div>
+                                      {showHint
+                                        ? (
+                                          <div
+                                            data-need-you-hint
+                                            style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
+                                          >
+                                            {hint.text}
+                                          </div>
+                                        )
+                                        : null}
+                                      {section.owner === 'human'
+                                        ? (
+                                          <div
+                                            data-need-you-actions
+                                            style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}
+                                          />
+                                        )
+                                        : null}
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </section>
+                  ))}
                 </div>
               </section>
             )}

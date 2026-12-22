@@ -308,18 +308,58 @@ export type TaskBlockedCause =
  * Guidance category of one `need-you` row. The ticket categories match the
  * Client's `NeedYouKind` plus the Host-only `conflict` category, which the
  * Client falls back to `blocked` for; `derived` covers every synthetic row
- * derived from the run / orchestrator / contract-tag records, and
- * `repair-request` covers a major repair request awaiting approval.
+ * derived from the run / orchestrator / contract-tag records,
+ * `repair-request` covers a major repair request awaiting approval, and
+ * `authorization` is the reserved human category for a run-authority grant /
+ * revoke or batch authorization awaiting a human decision (its row producer is
+ * a later ticket).
  */
-export type NeedYouHintKind =
-  | 'needs-decision'
-  | 'blocked'
-  | 'conflict'
-  | 'prerequisite-dropped'
-  | 'failed'
-  | 'review'
-  | 'derived'
-  | 'repair-request'
+export const NEED_YOU_HINT_KINDS = [
+  'needs-decision',
+  'blocked',
+  'conflict',
+  'prerequisite-dropped',
+  'failed',
+  'review',
+  'derived',
+  'repair-request',
+  'authorization',
+] as const
+
+/** Guidance category of one `need-you` row. */
+export type NeedYouHintKind = (typeof NEED_YOU_HINT_KINDS)[number]
+
+/** Who should act on one `need-you` row. */
+export type NeedYouOwner = 'human' | 'domain-lead'
+
+/**
+ * The one place a `need-you` row's kind decides its owner.
+ *
+ * `human` is reserved for the three decisions only a person can make:
+ * `needs-decision`, a major `repair-request`, and an authorization row.
+ * Everything else is the Domain Lead's own work. The row carries the derived
+ * `owner` field; no row producer declares an owner by hand.
+ */
+export const NEED_YOU_OWNER_BY_KIND: Readonly<Record<NeedYouHintKind, NeedYouOwner>> = {
+  'needs-decision': 'human',
+  'repair-request': 'human',
+  authorization: 'human',
+  blocked: 'domain-lead',
+  conflict: 'domain-lead',
+  'prerequisite-dropped': 'domain-lead',
+  failed: 'domain-lead',
+  review: 'domain-lead',
+  derived: 'domain-lead',
+}
+
+/**
+ * The owner of one `need-you` row, derived from its guidance kind.
+ * @param kind - the row's `NeedYouHintKind`.
+ * @returns `human` for the three human-only decisions, else `domain-lead`.
+ */
+export function needYouOwner(kind: NeedYouHintKind): NeedYouOwner {
+  return NEED_YOU_OWNER_BY_KIND[kind]
+}
 
 /** One-sentence "why a person + what to do" copy, per Host language. */
 const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> = {
@@ -332,6 +372,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
     'repair-request': 'A major repair request needs your approval; approve or reject it in this conversation.',
+    authorization: 'An authorization decision needs you: grant or revoke the run permission in the controller conversation.',
   },
   zh: {
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
@@ -342,6 +383,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
     'repair-request': '一条 major 修复请求需要你审批；在对话里批准或拒绝即可。',
+    authorization: '一条授权待办需要你决定：在总控对话里授予或撤销 run 权限。',
   },
 }
 

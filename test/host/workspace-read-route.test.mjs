@@ -258,6 +258,11 @@ test('the read route answers need-you for the current Workspace and the command 
     assert.equal(row.rowKind, 'ticket', `${row.id}: the Host marks a real ticket row as ticket`)
     assert.equal(typeof row.hint, 'string', `${row.id}: the Host sends a guidance hint`)
     assert.notEqual(row.hint.trim(), '', `${row.id}: the hint is readable guidance`)
+    assert.equal(
+      row.owner,
+      row.waitsFor === 'answer' ? 'human' : 'domain-lead',
+      `${row.id}: the Host sends the owner derived from the row kind`,
+    )
   }
   assert.match(byId.get('demo/02').hint, /resolve|处置/iu, 'the blocked hint explains how to handle the row')
   assert.match(byId.get('demo/03').hint, /answer|回答/iu, 'the needs-decision hint explains the answer path')
@@ -1022,6 +1027,11 @@ test('the overview read scopes the five Session-role workbench views without lea
     controllerRows.every(row => typeof row.hint === 'string' && row.hint.trim() !== ''),
     true,
     'the controller aggregate carries a readable hint on every row',
+  )
+  assert.equal(
+    controllerRows.every(row => row.owner === 'human' || row.owner === 'domain-lead'),
+    true,
+    'the controller aggregate passes the Host-derived owner through on every row',
   )
   const leadNeedYou = await readRoute({ sessionId: lead.id, action: 'need-you' })
   assert.equal(leadNeedYou.status, 200, leadNeedYou.text)

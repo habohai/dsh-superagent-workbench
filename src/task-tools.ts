@@ -246,6 +246,8 @@ const TASK_SCHEMA = {
     needs: { type: 'array', items: { type: 'string' } },
     rowKind: { type: 'string' },
     hint: { type: 'string' },
+    // The need_you owner is additive: only a need_you row carries it.
+    owner: { type: 'string', enum: ['human', 'domain-lead'] },
   },
 } as const
 

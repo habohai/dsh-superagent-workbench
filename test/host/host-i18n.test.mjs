@@ -84,6 +84,16 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.deepEqual(repair.parameters.properties.action.enum, ['read', 'settle'])
     assert.deepEqual(repair.parameters.properties.status.enum, ['accepted', 'rejected', 'stale'])
 
+    const portfolio = tools.find(tool => tool.name === 'superagent_portfolio')
+    assert.ok(portfolio, 'the portfolio tool is registered')
+    assert.deepEqual(
+      portfolio.parameters.properties.owner.enum,
+      ['human', 'domain-lead'],
+      'need_you exposes the optional owner filter with the two owner values',
+    )
+    assert.match(portfolio.parameters.properties.owner.description, CJK, 'the owner filter description is Chinese')
+    assert.match(portfolio.description, /owner/, 'the Chinese tool description names the owner filter')
+
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
     assert.equal(skills.length, 7)
     for (const skill of skills) {
@@ -117,6 +127,12 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(workspace.parameters.properties.binding.description, /reuse.*new/i)
     const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
     assert.match(skill.description, /^Initialize a Superagent Workbench Workspace/)
+    const portfolio = host.ctx.tools.get('superagent_portfolio')
+    assert.deepEqual(portfolio.parameters.properties.owner.enum, ['human', 'domain-lead'])
+    assert.match(portfolio.parameters.properties.owner.description, /human/i)
+    assert.match(portfolio.parameters.properties.owner.description, /domain-lead/i)
+    assert.equal(CJK.test(portfolio.parameters.properties.owner.description), false, 'the owner description stays English')
+    assert.match(portfolio.description, /owner/i)
 
     const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
     assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), 'Orchestrator · demo')

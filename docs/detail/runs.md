@@ -36,6 +36,14 @@
 - **启动兜底**：`ctx.effect` 在插件启动时做一次全量盘点：重建每 Workspace 的进程内快照，并把停机期间错过、当前仍非空的清单补发一次；之后完全事件驱动，不增加周期扫描 tick。进程内快照不落盘，所以重启后的首次盘点把每个非空清单当作可能漏发处理（幂等的信息汇总，重复一次无害）；空清单仍然保持静默。
 - **边界与测试**：扫描经 `withPlanningWakeupScanBinding` 走 `TaskOperations.needYou`，该绑定只接受 wake-up 自己的内部 scan Agent，并复核 Workspace 记录的 `planningSessionId`，因此领域主责冷启动的 Workspace 也能盘点而普通调用者的绑定不被放宽。`src/planning-wakeup.ts` 是唯一实现；单测 `test/planning-wakeup.test.ts` 覆盖三个事件源、去抖合并、空清单、忙时 queue 与清单去重，并覆盖新鲜度契约（「事件触发 → 状态变化 → 消息投递」带变化后的值，且版本可从当前清单重算；同一清单的重复投递保持幂等）。真实 Host 契约测试 `test/host/planning-wakeup.test.mjs` 覆盖「票转 blocked → 领域主责恰好收到一条含该票的消息」、去抖窗口内状态再次变化后的唤醒（带变化后的 `needs-decision` 值与相符的 version 状态行），以及回到同一清单不会再次投递同一条唤醒。投递前过滤另由单测覆盖：已 `done` 的票 / 已结算的请求 / 已不处于要人状态的 run 行都被剔除，全部过期时不发消息（「先投递、再结算、再投递」）、结算旧条目的同时新增 blocked 票只投新的那条、两次未变扫描只投一次。
 
+### `need_you` 行的 owner 归属（need-you-ownership/01）
+
+- **一处映射**：`src/task-stage.ts` 的 `NEED_YOU_OWNER_BY_KIND`（经 `needYouOwner(kind)` 读取）是唯一的 kind → owner 表。`human` = `needs-decision`、`repair-request`（major 档）、`authorization`（授权类；本票只保留 kind，不产生行使，行由 04 号票造）；其余 `blocked` / `conflict` / `prerequisite-dropped` / `failed` / `review` / `derived` → `domain-lead`。行生产者一律经 `needYouOwner(...)` 派生 owner，不各自声明。
+- **行字段**：`NeedYouTaskRow`（`TaskNeedYouResult.tasks[]`）与总控 `PortfolioControllerNeedYouRow` 新增必填的 `owner: 'human' | 'domain-lead'`（旧 Host 可省略）。票行按 `needYouTicketKind(task)`、合成行按 `derived`、major 修复请求行按 `repair-request` 取 owner。`rowKind` / `hint` / 行 id 的生成逻辑不变。
+- **可选 owner 过滤**：`TaskOperations.needYou`、总控 `PortfolioControllerOperations.needYou`（`superagent_portfolio` 的 `need_you` 动作新增可选 `owner` 参数，枚举 `human` / `domain-lead`）与规划唤醒 `createPlanningWakeup({ owner? })` 都接受可选 owner 过滤；规划唤醒把过滤传给 `TaskOperations.needYou` 并在投递前再按 `row.owner` 筛（旧行缺 owner 视作 `human`）。不传过滤时输出不变：`TaskOperations.needYou` 返回全部行、总控聚合不改行集合、唤醒投递的 items / 状态版本 / 消息文本不出现 `owner` 字段。过滤生效时，总控消息里的票数与修复请求数按过滤后的行计数。
+- **来源一致**：`superagent_task` 的 `need_you`、面板 `need-you` 只读路由（总控经 `controllerNeedYouRow` 透传）与会话命令回退都带 `owner`；`task-tools` 的 `TASK_SCHEMA` 与 `portfolio-controller-tools` 的 `PORTFOLIO_NEED_YOU_ROW_SCHEMA` 都承认该字段。读取仍是只读，不写 `command` 行。
+- **测试**：`test/need-you-row-kind.test.ts` 对每个 `NeedYouHintKind` 断言唯一 owner（三个 human、其余 domain-lead）、行上的 owner、`TaskOperations.needYou` 与总控聚合的过滤（不传时与全量结果深层相等）；`test/planning-wakeup.test.ts` 覆盖 owner 过滤与无过滤时消息形状不变；`test/repair-requests.test.ts` 断言 major 修复请求行是 `human`。
+
 ### 通知订阅与去重（progress-notify/01）
 
 - **只做数据层，默认关**：`src/notification-store.ts` 把「谁能收到、发过什么」落盘，`src/notify-operations.ts` 负责订阅策略；事件检测、渲染、合并窗口、令牌桶和勿扰时段是 tickets 02–05，本层不检测事件、不发消息、也不渲染文案。没有任何订阅记录时 `needsSend(...)` 为 false，且只读状态、不写 `lastSent`，因此不产生任何发送副作用。

@@ -46,13 +46,14 @@ import {
   deriveWaitingOn,
   isWorkerReportEntry,
   latestWorkerReportEntry,
+  needYouOwner,
   needYouRowHint,
   needYouTicketKind,
   orchestratorFailureNeedYouRow,
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
+import type { NeedYouOwner, NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
 import { isFeatureArchiveDirectoryName } from './feature-archive.js'
@@ -258,15 +259,23 @@ export function partitionFinalisedTasks<T extends Pick<TaskView, 'execution'>>(
 }
 
 /**
- * One `need-you` row: a person-stage Task plus the Host's structural row kind
- * and its one-sentence guidance. `rowKind` and `hint` are additive fields the
- * Client prefers; an older Host simply omits them.
+ * One `need-you` row: a person-stage Task plus the Host's structural row kind,
+ * its one-sentence guidance, and the owner derived from that kind.
+ * `rowKind`, `hint` and `owner` are additive fields the Client prefers; an
+ * older Host simply omits them (the Client then reads the row as `human`).
  */
 export interface NeedYouTaskRow extends TaskView {
   /** Whether the row is a real ticket or derived run / orchestrator state. */
   rowKind: NeedYouRowKind
   /** "Why a person + what to do", generated in the Host language. */
   hint: string
+  /**
+   * Who should act on this row, derived from the row's guidance kind by the
+   * one kind → owner map in `task-stage.ts`: a human decision (a
+   * `needs-decision` ticket, a major repair request, an authorization) or the
+   * Domain Lead's own work (blocked / conflict / ... / every derived row).
+   */
+  owner: NeedYouOwner
 }
 
 /** Input common to read operations. */
@@ -536,7 +545,9 @@ export interface TaskNeedYouResult {
   workspace: string
   /**
    * Every person-stage row across all features: real tickets and the synthetic
-   * run / orchestrator rows, each carrying `rowKind` and `hint`.
+   * run / orchestrator rows, each carrying `rowKind`, `hint` and the owner
+   * derived from its kind. When the call passed an `owner` filter, only the
+   * rows of that owner are returned; omitting the filter keeps every row.
    */
   tasks: NeedYouTaskRow[]
 }
@@ -826,7 +837,12 @@ export interface TaskOperations {
    * through `list` / `readiness` / `read`.
    */
   listForProjection(input: TaskProjectionListInput): Promise<TaskListResult>
-  needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<TaskNeedYouResult>
+  /**
+   * Read every person-stage row. The optional `owner` filter narrows the result
+   * to `human` or `domain-lead` rows; without it the result is the complete
+   * inventory exactly as before.
+   */
+  needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string; owner?: NeedYouOwner }): Promise<TaskNeedYouResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
@@ -1352,6 +1368,7 @@ function orchestratorFailureView(
     needs: ['blocked'],
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: needYouOwner('derived'),
   }
 }
 
@@ -1391,6 +1408,7 @@ function runDispatchFailedView(record: WorkspaceRunRecord, language: HostLanguag
     needs: ['blocked'],
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: needYouOwner('derived'),
   }
 }
 
@@ -1429,6 +1447,7 @@ function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage
     needs: ['answer'],
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: needYouOwner('derived'),
   }
 }
 
@@ -1470,6 +1489,9 @@ function verifyLockStalledView(holder: VerifyLockHolder, language: HostLanguage)
     needs: ['blocked'],
     rowKind: 'derived',
     hint: needYouRowHint('derived', language),
+    // A stalled lock holder is derived queue state, never a person's decision:
+    // the same derived -> domain-lead mapping as every other run row.
+    owner: needYouOwner('derived'),
   }
 }
 
@@ -1922,7 +1944,8 @@ export function createTaskOperations(
           for (const task of views) {
             viewById.set(task.id, task)
             if (task.stage !== 'person') continue
-            const hint = needYouRowHint(needYouTicketKind(task), language)
+            const kind = needYouTicketKind(task)
+            const hint = needYouRowHint(kind, language)
             // Injection B: the summary is appended to the existing hint, never
             // a new row. A ticket without matching history keeps the hint
             // byte-identical.
@@ -1933,6 +1956,7 @@ export function createTaskOperations(
               ...task,
               rowKind: 'ticket',
               hint: summary === '' ? hint : `${hint} ${summary}`,
+              owner: needYouOwner(kind),
             })
           }
         }
@@ -2034,7 +2058,12 @@ export function createTaskOperations(
         } catch (error) {
           ctx.logger.warn('superagent: reading the verify lock for need_you failed: %o', error)
         }
-        return { workspace: root, tasks }
+        
+        const owner = input.owner
+        return {
+          workspace: root,
+          tasks: owner === undefined ? tasks : tasks.filter(task => task.owner === owner),
+        }
       })
     },
 

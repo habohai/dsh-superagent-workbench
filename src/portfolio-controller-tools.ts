@@ -92,6 +92,7 @@ const PORTFOLIO_NEED_YOU_ROW_SCHEMA = {
     approvalRequired: { type: 'boolean' },
     rowKind: { type: 'string', enum: ['derived', 'ticket'], required: true },
     hint: { type: 'string', required: true },
+    owner: { type: 'string', enum: ['human', 'domain-lead'], required: true },
   },
 } as const
 
@@ -414,7 +415,7 @@ const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persi
       + 'The controller is not bound to any Workspace: every cross-Workspace call names the Workspace root explicitly and never resolves one from a working directory. '
       + 'Action "workspaces" lists the Superagent Workspaces and their roots. '
       + 'Action "dispatch_options" is the read-only choice read for the human /workspace-dispatch command: without shortIds it returns every known requirement as {workspace, workspaceTitle, feature, ready} for the multi-select ask_user_question card; with shortIds it resolves each {workspaceTitle}.{feature} short id (Workspace title, never a directory path) into a full Workspace root, returns every candidate with its full path for an ambiguous id (several same-named Workspaces) and reports unresolved ids. It writes no batch; an ambiguous or unresolved id never authorizes anything. '
-      + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root (read-only, derived). '
+      + 'Action "need_you" reads the person-stage tickets across Workspaces, optionally filtered by workspace root and owner (human or domain-lead; read-only, derived). '
       + 'Action "status" reads run status across Workspaces, optionally filtered by workspace root and feature (read-only); each row carries the live ready list, planRequired (every pending Task that needs a Task Packet input) and runTriggers (why the feature still needs a run), so the controller re-reads the frontier before delegate instead of trusting the auto-schedule wake snapshot alone. '
       + 'Action "authority_status" reads the durable human-granted run authority (active or revoked, its scope, who granted it and when; it never expires) plus the spec\'s still-undecided items; the controller can read it but never grant, widen or revoke it. '
       + 'Action "batch_authorize" is called after the human explicitly invokes /workspace-dispatch in this Session: it authorizes the listed (workspace, feature) items, or every ready feature across the known Workspaces with allReady: true, and the Host writes batches.json with each item\'s pending state, submission time and 24 hour deadline. '
@@ -428,7 +429,7 @@ const PORTFOLIO_TOOL_DESCRIPTION = 'Cross-Workspace scheduling for the one persi
       + 'Only the recorded Portfolio Controller Session may call this tool; Workers, orchestrators, auxiliary reviewers and ordinary Domain Leads are refused.'
 
 /** Chinese text for the Portfolio Controller scheduling tool description. */
-export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）；每行带当前 ready、planRequired（每个需要 Task Packet 输入的 pending Task）与 runTriggers（该 feature 为什么还需要一次 run），delegate 前按它重读当前前沿，不要只信自动调度唤醒的 ready 快照。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的领域主责，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且需要一次 run（有 ready 票、有待集成 review 票，或有验证失败的 blocked 票；后两种用空计划），并按当前 status.planRequired 前沿组 plan；delegate 会重读该前沿，缺 pending Task 的 plan 在签发 grant 或改动批次条目前以 plan-stale 拒绝。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通领域主责都会被拒绝。"
+export const PORTFOLIO_TOOL_DESCRIPTION_ZH = "一个长期常驻的总控 Session 的跨 Workspace 调度。该总控不绑定任何 Workspace：每个跨 Workspace 调用都显式给出 Workspace 根路径，绝不从工作目录解析。action \"workspaces\" 列出 Superagent Workspace 及其根路径。action \"dispatch_options\" 是人类 /workspace-dispatch 命令的只读选择读取：不带 shortIds 时返回全部已知需求 {workspace, workspaceTitle, feature, ready} 供 ask_user_question 多选卡；带 shortIds 时把每个 {workspaceTitle}.{feature} 短标识（用 Workspace title，绝不用目录路径）解析为完整 Workspace 根路径，命中多个同名 Workspace 的歧义 id 返回带完整路径的全部候选，无法解析的 id 单独报告。它绝不写批次，歧义或未解析的 id 绝不授权任何东西。action \"need_you\" 跨 Workspace 读取 person 阶段的票，可按 workspace 根路径与 owner（human 或 domain-lead）过滤（只读、派生）。action \"status\" 跨 Workspace 读取 run 状态，可按 workspace 根路径与 feature 过滤（只读）；每行带当前 ready、planRequired（每个需要 Task Packet 输入的 pending Task）与 runTriggers（该 feature 为什么还需要一次 run），delegate 前按它重读当前前沿，不要只信自动调度唤醒的 ready 快照。action \"authority_status\" 读取人类授予的持久 run 权限（active 或 revoked、范围、授予者与授予时间；不过期）以及 spec 仍未决的条目；总控只可读取，永远不能授予、扩大或撤销它。action \"batch_authorize\" 在人类于本 Session 显式调用 /workspace-dispatch 之后调用：授权列出的 (workspace, feature) 条目，或用 allReady: true 授权已知 Workspace 中所有 ready 的 feature；Host 把每个条目的 pending 状态、提交时间与 24 小时期限写入 batches.json。action \"batch_status\" 读取全部批次（或用 batchId 读取一个），把超过期限的未开工条目扫为 expired，并折入终态 run 结果。action \"batch_open\" 用 batchId 按 Task Packet 计划开工一个已授权批次中的待办条目：每个条目得到自己的 run grant（authorizedBy = 本 Session）与 Run Orchestrator，批次之外的条目会被拒绝。action \"batch_revoke\" 在人类 /workspace-dispatch revoke 之后调用，只撤销仍 pending 的条目；已开始的 run 照常继续。action \"batch_advance\" 在编排者上报某 feature 的整体验收通过之后调用：它记录该通过一次（重复上报是无操作），返回新通过的条目以向人报告，并给出批次里下一个待办的 ready 条目——或批次已结束。随后用 batch_open 连同其 Task Packet 计划开工下一个条目；重复推进绝不会重复开工。 action \"delegate\" 调度一个 (workspace, feature)：当生效的 run 权限覆盖它，或已授权批次点名它时，总控即可开工（两者取并集；两者都不命中的条目以可读理由拒绝）。Host 签发总控自己的 run grant（workspace 为该根路径、authorizedBy 为该总控 Session），并派生绑定该 grant 的 Run Orchestrator，原样使用给定的 Task Packet 计划；调用立即返回 grant 与编排者身份。总控只做调度：不能创建或编辑票、更改验收标准、目标、非目标或权限、写 Context 权威或更改权限边界；这些属于各 Workspace 的领域主责，越权调用会被拒绝。delegate 必须显式传入 Workspace 根路径；派发前以只读方式确认该 feature 有 spec 且需要一次 run（有 ready 票、有待集成 review 票，或有验证失败的 blocked 票；后两种用空计划），并按当前 status.planRequired 前沿组 plan；delegate 会重读该前沿，缺 pending Task 的 plan 在签发 grant 或改动批次条目前以 plan-stale 拒绝。只有被记录的 Portfolio Controller Session 可以调用本工具；Worker、编排者、只读辅助审阅者和普通领域主责都会被拒绝。"
 
 /**
  * Register the Portfolio Controller scheduling tool.
@@ -473,6 +474,11 @@ export function registerPortfolioControllerTools(
       workspace: {
         type: 'string',
         description: localizeHostText(ctx, 'Explicit Workspace root path. Required for delegate; optional filter for need_you and status. The Portfolio Controller never resolves a Workspace from its cwd.', "显式的 Workspace 根路径。delegate 必填；need_you 与 status 可选作过滤。Portfolio Controller 绝不从自己的 cwd 解析 Workspace。"),
+      },
+      owner: {
+        type: 'string',
+        enum: ['human', 'domain-lead'],
+        description: localizeHostText(ctx, 'Optional owner filter for need_you: human rows only, or domain-lead rows only. Omit to read every row.', 'need_you 的可选 owner 过滤：只要 human 行，或只要 domain-lead 行。省略时读取全部行。'),
       },
       feature: {
         type: 'string',
@@ -623,6 +629,7 @@ export function registerPortfolioControllerTools(
         const result = await operations.needYou({
           agent,
           ...(args.workspace === undefined ? {} : { workspace: args.workspace }),
+          ...(args.owner === undefined ? {} : { owner: args.owner }),
           signal: exec.signal,
         })
         return {

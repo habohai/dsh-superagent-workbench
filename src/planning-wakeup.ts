@@ -69,7 +69,7 @@ import {
   RUN_DISPATCH_FAILED_ROW_PREFIX,
   RUN_NEEDS_DECISION_ROW_PREFIX,
 } from './task-stage.js'
-import type { TaskStage } from './task-stage.js'
+import type { NeedYouOwner, TaskStage } from './task-stage.js'
 import type { RepairRequestState } from './repair-requests.js'
 import { wakeupStateVersion } from './wakeup-state-version.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
@@ -148,6 +148,11 @@ export interface PlanningWakeupTaskRow {
    * where the id prefix decides.
    */
   rowKind?: 'ticket' | 'derived'
+  /**
+   * Who should act on the row, derived by the Host from its kind. Older Hosts
+   * omit it; an owner-filtered scan reads a missing owner as `human`.
+   */
+  owner?: NeedYouOwner
 }
 
 /** The live values of one real ticket, read from its ticket file. */
@@ -201,7 +206,13 @@ export interface PlanningWakeupWorkspaces {
 
 /** Minimal Task scan the wake-up needs, implemented by `TaskOperations.needYou`. */
 export interface PlanningWakeupTasks {
-  needYou(input: { agent: Agent; workspace: string; signal?: AbortSignal }): Promise<{
+  needYou(input: {
+    agent: Agent
+    workspace: string
+    signal?: AbortSignal
+    /** Optional owner filter, forwarded to the Host need_you scan. */
+    owner?: NeedYouOwner
+  }): Promise<{
     tasks: readonly PlanningWakeupTaskRow[]
   }>
 }
@@ -226,6 +237,12 @@ export interface PlanningWakeupDeps {
   runtime: PlanningWakeupRuntime
   /** Override the default debounce window (tests use a short one). */
   debounceMs?: number
+  /**
+   * Optional owner filter for the need_you scan: when set, only rows of this
+   * owner wake the Domain Lead. Omitted (the default) keeps the whole
+   * inventory and produces exactly the same items and message as before.
+   */
+  owner?: NeedYouOwner
 }
 
 /** One delivered wake. */
@@ -703,7 +720,11 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     let needYou: Awaited<ReturnType<PlanningWakeupTasks['needYou']>>
     let state: RepairRequestState
     try {
-      needYou = await deps.tasks.needYou({ agent, workspace })
+      needYou = await deps.tasks.needYou({
+        agent,
+        workspace,
+        ...(deps.owner === undefined ? {} : { owner: deps.owner }),
+      })
       // Read the ledger after the scan so a request settled between the scan
       // and this line is already gone from the delivered inventory.
       state = await deps.repairRequests.read()
@@ -714,7 +735,12 @@ export function createPlanningWakeup(deps: PlanningWakeupDeps): PlanningWakeup {
     }
     // The scan is only a snapshot. Filter it against the real ticket / request /
     // run state before deciding whether anything is worth delivering at all.
-    const items = await liveItems(needYou.tasks, state, workspace, agent)
+    // An explicit owner filter narrows the scanned rows before that live check;
+    // omitting it keeps the exact array and message shape from before.
+    const scanned = deps.owner === undefined
+      ? needYou.tasks
+      : needYou.tasks.filter(row => (row.owner ?? 'human') === deps.owner)
+    const items = await liveItems(scanned, state, workspace, agent)
     if (items.length === 0) {
       // No empty wake, and no "everything became stale" wake either: clear the
       // snapshot so the next genuinely new inventory counts as a change again.

@@ -39,6 +39,8 @@ interface NeedYouTask {
   rowKind?: 'derived' | 'ticket'
   /** Host guidance text; absent on an older Host. */
   hint?: string
+  /** Host-derived owner; absent on an older Host (read as human). */
+  owner?: 'human' | 'domain-lead'
 }
 
 interface WorkspaceFixture {
@@ -319,6 +321,25 @@ function groups(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>('[data-need-you-group]'))
 }
 
+/** The top-level need-you section for one owner (human or domain-lead). */
+function ownerSection(container: HTMLElement, owner: 'human' | 'domain-lead'): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`section[data-need-you-owner="${owner}"]`)
+}
+
+/** The controller's per-Workspace navigation item above the owner sections. */
+function workspaceNavItem(container: HTMLElement, root: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`[data-need-you-workspace-nav-item="${root}"]`)
+}
+
+/** The ticket ids in one owner section, in rendered order. */
+function ownerRowIds(container: HTMLElement, owner: 'human' | 'domain-lead'): string[] {
+  const section = ownerSection(container, owner)
+  if (section === null) return []
+  return Array.from(section.querySelectorAll<HTMLElement>('[data-need-you-row]')).map(row => (
+    row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim() ?? ''
+  ))
+}
+
 function groupByKey(container: HTMLElement, key: string): HTMLElement | null {
   return container.querySelector<HTMLElement>(`[data-need-you-group="${key}"]`)
 }
@@ -436,17 +457,17 @@ test('the controller groups need-you rows by Workspace and opens that Workspace 
       assert.equal(row.querySelectorAll('button').length, 0, 'no row renders a write or jump button')
     }
 
-    const openOne = groupByKey(container, WORKSPACE_ONE.root)!
+    const openOne = workspaceNavItem(container, WORKSPACE_ONE.root)!
       .querySelector<HTMLButtonElement>('[data-need-you-open-domain-lead]')
-    assert.ok(openOne, 'the group offers the Domain Lead jump')
+    assert.ok(openOne, 'the Workspace navigation offers the Domain Lead jump')
     assert.equal(openOne!.getAttribute('data-need-you-open-domain-lead'), 'lead-one')
     assert.equal(openOne!.textContent?.trim(), 'Open this Workspace’s Domain Lead')
     await click(openOne!)
-    const openTwo = groupByKey(container, WORKSPACE_TWO.root)!
+    const openTwo = workspaceNavItem(container, WORKSPACE_TWO.root)!
       .querySelector<HTMLButtonElement>('[data-need-you-open-domain-lead]')
     assert.ok(openTwo)
     await click(openTwo!)
-    assert.deepEqual(opened, ['lead-one', 'lead-two'], 'each group opens its own Workspace Domain Lead')
+    assert.deepEqual(opened, ['lead-one', 'lead-two'], 'each Workspace navigation item opens its own Domain Lead')
   })
 })
 
@@ -462,20 +483,22 @@ test('a Workspace with no Domain Lead shows no dead button and points at the Wor
   }, async ({ container, opened, parsedRequests }) => {
     const leadless = groupByKey(container, WORKSPACE_THREE.root)
     assert.ok(leadless, 'the Workspace without a Domain Lead still lists its rows')
-    assert.equal(leadless!.querySelector('[data-need-you-open-domain-lead]'), null, 'no dead jump button')
+    const leadlessNav = workspaceNavItem(container, WORKSPACE_THREE.root)
+    assert.ok(leadlessNav, 'the Workspace without a Domain Lead still has its navigation item')
+    assert.equal(leadlessNav!.querySelector('[data-need-you-open-domain-lead]'), null, 'no dead jump button')
     assert.equal(
-      leadless!.querySelector('[data-need-you-no-domain-lead]')?.textContent?.trim(),
+      leadlessNav!.querySelector('[data-need-you-no-domain-lead]')?.textContent?.trim(),
       'No Domain Lead yet',
-      'the group title marks the missing Domain Lead',
+      'the navigation item marks the missing Domain Lead',
     )
     assert.match(
-      leadless!.querySelector('[data-need-you-no-domain-lead-hint]')?.textContent ?? '',
+      leadlessNav!.querySelector('[data-need-you-no-domain-lead-hint]')?.textContent ?? '',
       /Workspace entry above/,
       'the guidance points at the Workspace entry above instead of creating one',
     )
     assert.equal(leadless!.querySelectorAll('[data-need-you-row]').length, 1)
     assert.ok(
-      groupByKey(container, WORKSPACE_ONE.root)!.querySelector('[data-need-you-open-domain-lead]'),
+      workspaceNavItem(container, WORKSPACE_ONE.root)!.querySelector('[data-need-you-open-domain-lead]'),
       'a Workspace that has a Domain Lead keeps its jump',
     )
     assert.deepEqual(opened, [], 'nothing is opened and no Domain Lead is auto-created')
@@ -598,7 +621,8 @@ test('without Workspace navigation the controller group shows a non-clickable hi
     assert.ok(group, 'the group still lists its rows')
     assert.equal(group!.querySelectorAll('button').length, 0, 'no dead action button is rendered')
     assert.equal(
-      group!.querySelector('[data-need-you-navigation-unavailable]')?.textContent?.trim(),
+      workspaceNavItem(container, WORKSPACE_ONE.root)!
+        .querySelector('[data-need-you-navigation-unavailable]')?.textContent?.trim(),
       'Domain Lead navigation is unavailable',
     )
   })
@@ -773,6 +797,186 @@ test('the panel distinguishes blocked(prerequisite-dropped) from a generic block
     assert.match(
       zhAffected.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
       /请重新定义这张票，或一并取消/u,
+    )
+  })
+})
+
+test('need-you rows split into the human and domain-lead sections by owner; a missing owner stays human', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', { execution: 'needs-decision', waitsFor: 'answer', owner: 'human' }),
+    ticket('alpha', '02', { owner: 'domain-lead' }),
+    ticket('alpha', '03', { execution: 'failed', waitsFor: 'blocked', owner: 'domain-lead' }),
+    // An older Host sends no owner: the row must keep showing as a human row.
+    ticket('alpha', '04'),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container }) => {
+    const human = ownerSection(container, 'human')
+    const domainLead = ownerSection(container, 'domain-lead')
+    assert.ok(human, 'the 待你处理 section renders')
+    assert.ok(domainLead, 'the 等领域主责 section renders')
+    assert.match(human!.textContent ?? '', /Needs you/u, 'the human section keeps the old name')
+    assert.match(domainLead!.textContent ?? '', /Waiting on the Domain Lead/u)
+    assert.deepEqual(
+      ownerRowIds(container, 'human'),
+      ['alpha/01', 'alpha/04'],
+      'human-owned rows and the owner-less old-Host row are in 待你处理',
+    )
+    assert.deepEqual(
+      ownerRowIds(container, 'domain-lead'),
+      ['alpha/02', 'alpha/03'],
+      'domain-lead rows are in 等领域主责',
+    )
+    assert.equal(rowByTicket(container, 'alpha/01')?.getAttribute('data-need-you-owner'), 'human')
+    assert.equal(rowByTicket(container, 'alpha/02')?.getAttribute('data-need-you-owner'), 'domain-lead')
+    assert.equal(
+      rowByTicket(container, 'alpha/04')?.getAttribute('data-need-you-owner'),
+      'human',
+      'an older Host row without owner is classified as human and does not throw',
+    )
+    assert.equal(
+      human!.querySelector<HTMLElement>('[data-need-you-count]')?.textContent?.trim(),
+      '2',
+      'the human section counts only its own rows',
+    )
+    assert.equal(
+      domainLead!.querySelector<HTMLElement>('[data-need-you-count]')?.textContent?.trim(),
+      '2',
+      'the domain-lead section counts only its own rows',
+    )
+    assert.equal(rows(container).length, 4, 'no row is dropped or duplicated by the split')
+  })
+})
+
+test('the domain-lead section is read-only and human rows keep their action slot', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', { execution: 'needs-decision', waitsFor: 'answer', owner: 'human' }),
+    ticket('alpha', '02', { owner: 'domain-lead' }),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container }) => {
+    const human = ownerSection(container, 'human')!
+    const domainLead = ownerSection(container, 'domain-lead')!
+    const humanRow = rowByTicket(container, 'alpha/01')!
+    const leadRow = rowByTicket(container, 'alpha/02')!
+
+    assert.ok(humanRow.querySelector('[data-need-you-actions]'), 'the human row keeps an action slot for the later tickets')
+    assert.equal(humanRow.querySelectorAll('button').length, 0, 'ticket 01 adds no button itself')
+    assert.equal(leadRow.querySelector('[data-need-you-actions]'), null, 'the domain-lead row has no action slot')
+    assert.equal(leadRow.querySelectorAll('button').length, 0, 'the domain-lead row has no action button')
+
+    assert.equal(
+      domainLead.querySelectorAll('[data-need-you-actions]').length,
+      0,
+      'the whole 等领域主责 section renders no action slot',
+    )
+    assert.equal(
+      domainLead.querySelectorAll('button').length,
+      0,
+      'the 等领域主责 section renders no button at all',
+    )
+    assert.equal(
+      human.querySelectorAll('[data-need-you-actions]').length,
+      1,
+      'only the human row in 待你处理 keeps the action slot',
+    )
+  })
+})
+
+test('both owner sections have zh and en titles and descriptions', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const en = translator(mod.messages.en)
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', { execution: 'needs-decision', waitsFor: 'answer', owner: 'human' }),
+    ticket('alpha', '02', { owner: 'domain-lead' }),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    t: zh,
+    tasks,
+  }, async ({ container, rerender }) => {
+    let human = ownerSection(container, 'human')!
+    let domainLead = ownerSection(container, 'domain-lead')!
+    assert.equal(human.querySelector('[data-need-you-owner-title]')?.textContent?.trim(), '待你处理')
+    assert.equal(domainLead.querySelector('[data-need-you-owner-title]')?.textContent?.trim(), '等领域主责')
+    assert.match(
+      human.querySelector('[data-need-you-owner-description]')?.textContent ?? '',
+      /只有你能决定的事/,
+      'the human section explains who owns its rows',
+    )
+    assert.match(
+      domainLead.querySelector('[data-need-you-owner-description]')?.textContent ?? '',
+      /领域主责自己能处置的事/,
+      'the domain-lead section explains it is read-only',
+    )
+
+    await rerender(en)
+    human = ownerSection(container, 'human')!
+    domainLead = ownerSection(container, 'domain-lead')!
+    assert.equal(human.querySelector('[data-need-you-owner-title]')?.textContent?.trim(), 'Needs you')
+    assert.equal(domainLead.querySelector('[data-need-you-owner-title]')?.textContent?.trim(), 'Waiting on the Domain Lead')
+    assert.match(
+      human.querySelector('[data-need-you-owner-description]')?.textContent ?? '',
+      /Only you can decide these/u,
+      'the English human description exists',
+    )
+    assert.match(
+      domainLead.querySelector('[data-need-you-owner-description]')?.textContent ?? '',
+      /read-only/u,
+      'the English domain-lead description exists',
+    )
+    assert.equal(container.textContent?.includes('待你处理'), false, 'the Chinese owner copy is gone after switching')
+  })
+})
+
+test('in the controller view the domain-lead section renders no button; the Workspace jump is outside it', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', {
+      execution: 'needs-decision',
+      waitsFor: 'answer',
+      owner: 'human',
+      workspace: WORKSPACE_ONE.root,
+    }),
+    ticket('alpha', '02', { owner: 'domain-lead', workspace: WORKSPACE_ONE.root }),
+  ]
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    tasks,
+  }, async ({ container }) => {
+    const human = ownerSection(container, 'human')!
+    const domainLead = ownerSection(container, 'domain-lead')!
+    assert.deepEqual(ownerRowIds(container, 'human'), ['alpha/01'])
+    assert.deepEqual(ownerRowIds(container, 'domain-lead'), ['alpha/02'])
+    assert.equal(domainLead.querySelectorAll('button').length, 0, 'the domain-lead section is button-free')
+    assert.equal(domainLead.querySelector('[data-need-you-actions]'), null)
+    assert.equal(human.querySelector('[data-need-you-actions]') !== null, true)
+    const nav = workspaceNavItem(container, WORKSPACE_ONE.root)
+    assert.ok(nav, 'the controller keeps one Workspace navigation item')
+    assert.ok(
+      nav!.querySelector('[data-need-you-open-domain-lead="lead-one"]'),
+      'the Workspace jump lives in the navigation strip, outside both owner sections',
+    )
+    assert.equal(
+      nav!.closest('[data-need-you-owner]'),
+      null,
+      'the navigation strip is not inside either owner section',
+    )
+    assert.equal(
+      container.querySelectorAll('[data-need-you-open-domain-lead]').length,
+      1,
+      'a Workspace with rows in both sections gets exactly one jump control',
     )
   })
 })
