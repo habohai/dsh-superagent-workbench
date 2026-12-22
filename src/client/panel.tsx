@@ -45,6 +45,7 @@ import type {
   PortfolioAuthorityStatusResult,
   PortfolioAuthorityWorkspaceOption,
   WorkspaceEntryDetection,
+  WorkspacePanelAuthorityRead,
   WorkspaceMigrationPreviewView,
   WorkspaceMigrationRow,
   WorkspaceRequest,
@@ -61,7 +62,13 @@ import {
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import { RepairRequestActions } from './need-you-actions.js'
 import type { WorkspaceOverviewStore } from './overview.js'
-import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import { workspacePanelAuthorityDispatchRows } from '../panel-read-contract.js'
+import type {
+  WorkspacePanelAuthorityDispatchRow,
+  WorkspacePanelAuthoritySummary,
+  WorkspacePanelRoleView,
+  WorkspacePanelSessionRole,
+} from '../panel-read-contract.js'
 import {
   FEATURE_SCHEDULABILITY_NEXT_STEPS,
   FEATURE_SCHEDULABILITY_REASONS,
@@ -647,6 +654,34 @@ function authorityFeatureStateBadges(
   )
 }
 
+/**
+ * The reason part of one post-grant feedback line. `draft` and `blocked`
+ * carry their ticket count from the same feature-state projection; every
+ * other token is a plain message key. `unknownDetail` shows the projection's
+ * own readable degradation reason instead of a generic line when there is one.
+ */
+function authorityDispatchReasonText(
+  row: WorkspacePanelAuthorityDispatchRow,
+  t: Translator,
+): string {
+  if (row.reason === 'unknown' && row.detail !== undefined && row.detail !== '') {
+    return t('authority.dispatch.reason.unknownDetail', { detail: row.detail })
+  }
+  return t(`authority.dispatch.reason.${row.reason}`, {
+    count: row.reason === 'draft'
+      ? row.draftCount ?? 0
+      : row.counts?.blocked ?? 0,
+  })
+}
+
+/** One complete feedback line: ready → will be scheduled, otherwise the reason. */
+function authorityDispatchRowText(row: WorkspacePanelAuthorityDispatchRow, t: Translator): string {
+  const reason = authorityDispatchReasonText(row, t)
+  if (row.state === 'ready') return t('authority.dispatch.ready')
+  if (row.state === 'unknown') return t('authority.dispatch.unknown', { reason })
+  return t('authority.dispatch.noReady', { reason })
+}
+
 function errorOf(error: unknown): PanelError {
   if (error instanceof WorkspaceClientError) {
     if (error.hostCode !== undefined) {
@@ -1198,6 +1233,10 @@ export function WorkspacePanel({
   const [authorityPairs, setAuthorityPairs] = useState<string[]>([])
   const [authorityBusy, setAuthorityBusy] = useState<'grant' | 'revoke' | undefined>()
   const [authorityNotice, setAuthorityNotice] = useState<string | undefined>()
+  // The read-only post-grant readout: one row per (workspace, feature) of the
+  // granted scope, computed from the feature-state projection the authority
+  // read already returned. Never written back to the authority record.
+  const [authorityDispatch, setAuthorityDispatch] = useState<WorkspacePanelAuthorityDispatchRow[] | undefined>()
   const [authorityError, setAuthorityError] = useState<PanelError | undefined>()
   const [authorityLoaded, setAuthorityLoaded] = useState(false)
   // The role comes from the overview read the Host scopes to this Session.
@@ -1235,6 +1274,7 @@ export function WorkspacePanel({
     setAuthorityBusy(undefined)
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
+    setAuthorityDispatch(undefined)
     setAuthorityLoaded(false)
     setNeedYouActionBusy(undefined)
     setNeedYouActionError(undefined)
@@ -1390,7 +1430,7 @@ export function WorkspacePanel({
     ? sessionRole.role
     : undefined
 
-  const loadAuthority = useCallback(async (role: PanelViewRole) => {
+  const loadAuthority = useCallback(async (role: PanelViewRole): Promise<WorkspacePanelAuthorityRead | undefined> => {
     // Only the controller and a Domain Lead display or read authority. The
     // orchestrator, Worker, other and legacy panels make not a single request.
     if ((role !== 'controller' && role !== 'domain-lead') || sessionId === undefined || sessionId === '') {
@@ -1400,7 +1440,7 @@ export function WorkspacePanel({
       setAuthoritySummary(undefined)
       setAuthorityError(undefined)
       setAuthorityLoaded(true)
-      return
+      return undefined
     }
     if (readAuthority === undefined) {
       setAuthorityStatus(undefined)
@@ -1409,7 +1449,7 @@ export function WorkspacePanel({
       setAuthoritySummary(undefined)
       setAuthorityError({ key: 'authority.unavailable' })
       setAuthorityLoaded(true)
-      return
+      return undefined
     }
     try {
       const read = readWorkspacePanelAuthority(await readAuthority(sessionId))
@@ -1445,12 +1485,14 @@ export function WorkspacePanel({
         setAuthoritySummary(undefined)
       }
       setAuthorityError(undefined)
+      return read
     } catch (caught) {
       setAuthorityStatus(undefined)
       setAuthorityOptions([])
       setRequirementOption(undefined)
       setAuthoritySummary(undefined)
       setAuthorityError(errorOf(caught))
+      return undefined
     } finally {
       setAuthorityLoaded(true)
     }
@@ -1900,11 +1942,21 @@ export function WorkspacePanel({
     setAuthorityBusy('grant')
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
+    setAuthorityDispatch(undefined)
     try {
       const value = await authorityRun(sessionId, { action: 'grant', scope: authorityScope() })
-      readPortfolioAuthorityGrant(value)
+      const granted = readPortfolioAuthorityGrant(value)
       setAuthorityNotice(t('authority.granted'))
-      await loadAuthority(activeRole)
+      // Reuse the authority read that already follows a grant: it is the same
+      // feature-state projection the options list uses, so the readout adds no
+      // query and changes neither the authority record nor any file.
+      const refreshed = await loadAuthority(activeRole)
+      if (refreshed?.role === 'controller') {
+        setAuthorityDispatch(workspacePanelAuthorityDispatchRows(
+          refreshed.status.authority?.scope ?? granted.authority.scope,
+          refreshed.options.workspaces,
+        ))
+      }
     } catch (caught) {
       setAuthorityError(errorOf(caught))
     } finally {
@@ -1917,6 +1969,7 @@ export function WorkspacePanel({
     setAuthorityBusy('revoke')
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
+    setAuthorityDispatch(undefined)
     try {
       const value = await authorityRun(sessionId, { action: 'revoke' })
       readPortfolioAuthorityRevoke(value)
@@ -2558,6 +2611,47 @@ export function WorkspacePanel({
                         style={{ color: labelSecondary, fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
                       >
                         {authorityNotice}
+                      </div>
+                    )}
+
+                  {authorityDispatch === undefined
+                    ? null
+                    : (
+                      <div
+                        data-authority-dispatch
+                        style={{ fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                      >
+                        <div data-authority-dispatch-title style={{ color: labelSecondary, marginBottom: 2 }}>
+                          {t('authority.dispatch.title')}
+                        </div>
+                        {authorityDispatch.length === 0
+                          ? (
+                            <div data-authority-dispatch-empty style={{ color: labelSecondary }}>
+                              {t('authority.dispatch.empty')}
+                            </div>
+                          )
+                          : (
+                            <ul data-authority-dispatch-rows style={{ margin: 0, paddingLeft: 18 }}>
+                              {authorityDispatch.map(row => (
+                                <li
+                                  key={`${row.workspace}\u0000${row.feature}`}
+                                  data-authority-dispatch-row
+                                  data-authority-dispatch-workspace={row.workspace}
+                                  data-authority-dispatch-feature={row.feature}
+                                  data-authority-dispatch-state={row.state}
+                                  data-authority-dispatch-reason={row.reason}
+                                >
+                                  <span data-authority-dispatch-pair>
+                                    {row.workspaceTitle ?? row.workspace} · {row.feature}
+                                  </span>
+                                  {': '}
+                                  <span data-authority-dispatch-feedback>
+                                    {authorityDispatchRowText(row, t)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
                       </div>
                     )}
 

@@ -6,7 +6,9 @@ import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
 import type { PortfolioAuthorityFeatureOption } from '../src/client/api.js'
+import { WORKSPACE_PANEL_AUTHORITY_DISPATCH_REASONS } from '../src/panel-read-contract.js'
 import type { WorkspacePanelAuthoritySummary } from '../src/panel-read-contract.js'
+import { en, zh } from '../src/client/messages.js'
 
 const require = createRequire(import.meta.url)
 
@@ -418,6 +420,156 @@ test('the panel selects a (workspace, feature) pair, grants it, and shows the re
     assert.match(status.textContent ?? '', /\/w\/one · alpha/u)
     assert.equal(status.getAttribute('data-authority-state'), 'active')
     assert.match(section.textContent ?? '', /Granted the run authority/u)
+  })
+})
+
+test('after a grant every scope pair gets one feedback line: a draft explains why nothing can start', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+      tasks: [{ id: 'alpha/01', number: '01', title: 'Draft ticket', execution: 'draft', stage: 'idle' }],
+      schedulability: { feature: 'alpha', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'beta',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+      tasks: [{ id: 'beta/01', number: '01', title: 'Ready ticket', execution: 'pending', stage: 'idle' }],
+      schedulability: { feature: 'beta', schedulable: true, reason: 'runnable', nextStep: 'none' },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [{ root: '/w/one', title: 'One', features: ['alpha', 'beta'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container, requests, reads }) => {
+    const section = authoritySection(container)
+    const readsBefore = reads.length
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+
+    assert.deepEqual(requests.map(request => request.action), ['grant'],
+      'the grant is the only authority command: no extra status / options command is sent')
+    assert.equal(reads.length, readsBefore + 1,
+      'the only extra read is the existing authority reload that follows a grant')
+
+    const dispatch = section.querySelector<HTMLElement>('[data-authority-dispatch]')
+    assert.ok(dispatch, 'the panel says what this grant will schedule')
+    const rows = Array.from(dispatch.querySelectorAll<HTMLElement>('[data-authority-dispatch-row]'))
+    assert.equal(rows.length, 2, 'one feedback row per (workspace, feature) in the granted scope')
+
+    const alpha = rows.find(row => row.getAttribute('data-authority-dispatch-feature') === 'alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.getAttribute('data-authority-dispatch-workspace'), '/w/one')
+    assert.equal(alpha.getAttribute('data-authority-dispatch-state'), 'no-ready')
+    assert.equal(alpha.getAttribute('data-authority-dispatch-reason'), 'draft')
+    assert.match(alpha.textContent ?? '', /draft/u)
+    assert.match(alpha.textContent ?? '', /finalising/u, 'the draft line says finalising it lets automatic scheduling run')
+
+    const beta = rows.find(row => row.getAttribute('data-authority-dispatch-feature') === 'beta')
+    assert.ok(beta)
+    assert.equal(beta.getAttribute('data-authority-dispatch-state'), 'ready')
+    assert.equal(beta.getAttribute('data-authority-dispatch-reason'), 'ready')
+    assert.match(beta.textContent ?? '', /automatic scheduling will dispatch/u)
+    assert.match(beta.textContent ?? '', /not necessarily immediately/u, 'the copy promises no immediate dispatch')
+
+    // The scope feedback belongs to the granted authority: revoking drops it.
+    const revokeButton = section.querySelector<HTMLButtonElement>('[data-authority-revoke]')
+    assert.ok(revokeButton)
+    await click(revokeButton)
+    assert.equal(section.querySelector('[data-authority-dispatch]'), null)
+  })
+})
+
+test('the post-grant feedback distinguishes draft, blocked, all done and no spec in zh', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'draft-one',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+      tasks: [{ id: 'draft-one/01', number: '01', title: 'Draft', execution: 'draft', stage: 'idle' }],
+      schedulability: { feature: 'draft-one', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'blocked-one',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: ['blocked'],
+      counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+      schedulability: { feature: 'blocked-one', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'done-one',
+      hasSpec: true,
+      stage: 'done',
+      flags: [],
+      counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+      schedulability: { feature: 'done-one', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'spec-less',
+      hasSpec: false,
+      stage: 'empty',
+      flags: [],
+      counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+      schedulability: { feature: 'spec-less', schedulable: false, reason: 'spec-missing', nextStep: 'write-spec' },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: ['draft-one', 'blocked-one', 'done-one', 'spec-less'],
+      featureStates: states,
+    }],
+  })
+  await withPanel(harness, { t: translator(zh) }, async ({ container }) => {
+    const section = authoritySection(container)
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+
+    const rows = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-dispatch-row]'))
+    assert.equal(rows.length, 4)
+    const byFeature = new Map(rows.map(row => [row.getAttribute('data-authority-dispatch-feature'), row]))
+    assert.equal(byFeature.get('draft-one')?.getAttribute('data-authority-dispatch-reason'), 'draft')
+    assert.equal(byFeature.get('blocked-one')?.getAttribute('data-authority-dispatch-reason'), 'blocked')
+    assert.equal(byFeature.get('done-one')?.getAttribute('data-authority-dispatch-reason'), 'all-done')
+    assert.equal(byFeature.get('spec-less')?.getAttribute('data-authority-dispatch-reason'), 'spec-missing')
+    assert.match(byFeature.get('draft-one')?.textContent ?? '', /仍是 draft 未定稿/u)
+    assert.match(byFeature.get('blocked-one')?.textContent ?? '', /张票被 blocked/u)
+    assert.match(byFeature.get('done-one')?.textContent ?? '', /票已全部 done/u)
+    assert.match(byFeature.get('spec-less')?.textContent ?? '', /还没有 spec\.md/u)
+  })
+})
+
+test('an older Host without featureStates still gets one unknown-state feedback line per scope pair', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+
+    const rows = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-dispatch-row]'))
+    assert.deepEqual(
+      rows.map(row => row.getAttribute('data-authority-dispatch-feature')).sort(),
+      ['alpha', 'beta', 'gamma'],
+      'the all scope covers every known feature of every Workspace option',
+    )
+    for (const row of rows) {
+      assert.equal(row.getAttribute('data-authority-dispatch-state'), 'unknown')
+      assert.equal(row.getAttribute('data-authority-dispatch-reason'), 'unknown')
+      assert.match(row.textContent ?? '', /Cannot tell whether it will be scheduled/u)
+    }
   })
 })
 
@@ -1283,4 +1435,32 @@ test('the other Session workbench is one hint plus Open Portfolio Controller and
     assert.deepEqual(reads, [], 'an ordinary Session never reads authority')
     assert.equal(requests.length, 0, 'an ordinary Session writes no authority command')
   })
+})
+
+
+test('the post-grant dispatch copy exists in both languages for every reason', () => {
+  const enMessages = en as Record<string, string>
+  const zhMessages = zh as Record<string, string>
+  for (const key of [
+    'authority.dispatch.title',
+    'authority.dispatch.empty',
+    'authority.dispatch.ready',
+    'authority.dispatch.noReady',
+    'authority.dispatch.unknown',
+  ]) {
+    assert.ok(enMessages[key], `en has ${key}`)
+    assert.ok(zhMessages[key], `zh has ${key}`)
+  }
+  for (const reason of WORKSPACE_PANEL_AUTHORITY_DISPATCH_REASONS) {
+    // A ready pair renders the full `authority.dispatch.ready` sentence, not
+    // a bare reason fragment, so it has no `reason.ready` key of its own.
+    if (reason === 'ready') continue
+    const key = `authority.dispatch.reason.${reason}`
+    assert.ok(enMessages[key], `en has ${key}`)
+    assert.ok(zhMessages[key], `zh has ${key}`)
+  }
+  assert.match(enMessages['authority.dispatch.ready'], /automatic scheduling will dispatch/u)
+  assert.match(enMessages['authority.dispatch.ready'], /not necessarily immediately/u)
+  assert.match(zhMessages['authority.dispatch.ready'], /自动调度派发/u)
+  assert.match(zhMessages['authority.dispatch.ready'], /不承诺立即/u)
 })
