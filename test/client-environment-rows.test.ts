@@ -105,6 +105,11 @@ function translator(dictionary: Record<string, string>): Translate {
   }
 }
 
+function repositoryItems(row: Element): string[] {
+  return Array.from(row.querySelectorAll('[data-environment-repository-item]'))
+    .map(item => item.textContent ?? '')
+}
+
 function installDom() {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
   const globals = globalThis as unknown as Record<string, unknown>
@@ -186,6 +191,34 @@ const REPOSITORIES = [
   { repo: 'docs', type: 'reference' },
 ]
 
+/** Two repositories of every kind, so dev, contract, and reference all fold. */
+const MULTI_REPOSITORIES = [
+  { repo: 'api', type: 'dev', branch: 'feat/x', clean: true },
+  { repo: 'web', type: 'dev', branch: 'dev', clean: false },
+  {
+    repo: 'contract',
+    type: 'contract',
+    contract: 'v1.3.0',
+    commit: 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0',
+    shortCommit: 'a1b2c3d',
+  },
+  { repo: 'schema', type: 'contract', contract: 'v1.4.0', shortCommit: 'b2c3d4e' },
+  { repo: 'upstream', type: 'reference' },
+  { repo: 'docs', type: 'reference' },
+]
+
+const MULTI_GROUP_ITEMS: Record<string, string[]> = {
+  dev: ['api (feat/x, clean)', 'web (dev, dirty)'],
+  contract: ['contract (v1.3.0 @ a1b2c3d)', 'schema (v1.4.0 @ b2c3d4e)'],
+  reference: ['upstream', 'docs'],
+}
+
+const GROUP_TITLES: Record<string, string> = {
+  dev: 'Development repositories',
+  contract: 'Contract repositories',
+  reference: 'Reference repositories',
+}
+
 test('renders the dev, contract, and reference rows from the read-only repositories action', async () => {
   const calls: FetchCall[] = []
   const mod = loadClient(async (input, init) => {
@@ -214,22 +247,114 @@ test('renders the dev, contract, and reference rows from the read-only repositor
       'three rows, one per repository kind, in dev/contract/reference order',
     )
 
-    const dev = rows[0]!.textContent ?? ''
-    assert.match(dev, /Development repositories/)
-    assert.match(dev, /api \(feat\/x, clean\)/)
-    assert.match(dev, /web \(dev, dirty\)/)
+    const dev = rows[0]!
+    const devText = dev.textContent ?? ''
+    assert.match(devText, /Development repositories/)
+    assert.match(devText, /api \(feat\/x, clean\)/)
+    assert.equal(devText.includes('web (dev, dirty)'), false, 'the dev group starts collapsed to its first repository')
+    assert.deepEqual(repositoryItems(dev), ['api (feat/x, clean)'])
+    assert.equal(dev.querySelector('[data-environment-repository-count]')?.textContent, '2')
+    assert.equal(
+      dev.querySelector('button[data-environment-repository-toggle]')?.getAttribute('aria-expanded'),
+      'false',
+    )
 
-    const contract = rows[1]!.textContent ?? ''
-    assert.match(contract, /Contract repositories/)
-    assert.match(contract, /contract \(v1\.3\.0 @ a1b2c3d\)/)
+    const contract = rows[1]!
+    assert.match(contract.textContent ?? '', /Contract repositories/)
+    assert.match(contract.textContent ?? '', /contract \(v1\.3\.0 @ a1b2c3d\)/)
+    assert.equal(contract.querySelector('button'), null, 'a single-repository group renders as before, with no expand control')
+    assert.deepEqual(repositoryItems(contract), ['contract (v1.3.0 @ a1b2c3d)'])
+    assert.equal(contract.querySelector('[data-environment-repository-count]')?.textContent, '1')
 
-    const reference = rows[2]!.textContent ?? ''
-    assert.match(reference, /Reference repositories/)
-    assert.match(reference, /upstream · docs/)
-    assert.equal(reference.includes('clean'), false)
-    assert.equal(reference.includes('v1.3.0'), false)
+    const reference = rows[2]!
+    const referenceText = reference.textContent ?? ''
+    assert.match(referenceText, /Reference repositories/)
+    assert.match(referenceText, /upstream/)
+    assert.equal(referenceText.includes('docs'), false, 'the reference group starts collapsed to its first repository')
+    assert.equal(referenceText.includes('clean'), false)
+    assert.equal(referenceText.includes('v1.3.0'), false)
+    assert.deepEqual(repositoryItems(reference), ['upstream'])
+    assert.equal(
+      reference.querySelector('button[data-environment-repository-toggle]')?.getAttribute('aria-expanded'),
+      'false',
+    )
 
     assert.equal(client.commandCalls(), 0, 'the rows never call the superagent-workspace command')
+  })
+})
+
+test('every multi-repository group expands to one line per repository and collapses again', async () => {
+  const mod = loadClient(async () => jsonResponse({ workspace: '/w/remote', repositories: MULTI_REPOSITORIES }))
+  const { registration } = environmentRegistration(mod)
+  const t = translator(mod.messages.en)
+  await renderRows(registration.component, { sessionId: 'session-1', t }, async (container) => {
+    const rows = Array.from(container.querySelectorAll('[data-session-panel-row]'))
+    assert.deepEqual(
+      rows.map(row => row.getAttribute('data-environment-repository-group')),
+      ['dev', 'contract', 'reference'],
+      'all three kinds are covered, dev included',
+    )
+    for (const row of rows) {
+      const kind = row.getAttribute('data-environment-repository-group') ?? ''
+      const expected = MULTI_GROUP_ITEMS[kind]!
+      const toggle = row.querySelector<HTMLButtonElement>('button[data-environment-repository-toggle]')
+      assert.ok(toggle, `${kind} has an expand button`)
+      assert.equal(toggle.tagName, 'BUTTON', 'the control is a native keyboard-focusable button')
+      assert.equal(toggle.getAttribute('type'), 'button')
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(toggle.getAttribute('aria-label'), `Show all 2 repositories in ${GROUP_TITLES[kind]!}`)
+      const controls = toggle.getAttribute('aria-controls')
+      assert.ok(controls, 'the button names the detail it controls')
+      assert.equal(
+        container.ownerDocument.getElementById(controls)?.getAttribute('data-row-part'),
+        'detail',
+      )
+      assert.equal(row.querySelectorAll('[data-environment-repository-item]').length, 1)
+      assert.deepEqual(repositoryItems(row), [expected[0]!], `${kind} shows only its first repository by default`)
+      assert.equal(row.textContent?.includes(expected[1]!), false, `${kind} does not render the hidden repositories`)
+
+      await act(async () => { toggle.click() })
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+      assert.equal(row.querySelectorAll('[data-environment-repository-item]').length, expected.length)
+      assert.deepEqual(repositoryItems(row), expected, `${kind} shows every repository when expanded`)
+      for (const item of Array.from(row.querySelectorAll<HTMLElement>('[data-environment-repository-item]'))) {
+        assert.equal(item.style.display, 'block', 'each repository occupies its own line')
+      }
+      assert.equal(toggle.getAttribute('aria-label'), `Collapse ${GROUP_TITLES[kind]!}`)
+
+      await act(async () => { toggle.click() })
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(row.querySelectorAll('[data-environment-repository-item]').length, 1)
+      assert.deepEqual(repositoryItems(row), [expected[0]!], `${kind} collapses back to one repository`)
+    }
+  })
+})
+
+test('single-repository groups render their one repository with no expand control', async () => {
+  const mod = loadClient(async () => jsonResponse({
+    workspace: '/w/remote',
+    repositories: [
+      { repo: 'solo-dev', type: 'dev', branch: 'main', clean: true },
+      { repo: 'solo-contract', type: 'contract', contract: 'v2.0.0', shortCommit: '1234567' },
+      { repo: 'solo-reference', type: 'reference' },
+    ],
+  }))
+  const { registration } = environmentRegistration(mod)
+  const t = translator(mod.messages.en)
+  await renderRows(registration.component, { sessionId: 'session-1', t }, (container) => {
+    const rows = Array.from(container.querySelectorAll('[data-session-panel-row]'))
+    assert.deepEqual(rows.map(row => row.getAttribute('data-environment-repository-group')), ['dev', 'contract', 'reference'])
+    const expected = ['solo-dev (main, clean)', 'solo-contract (v2.0.0 @ 1234567)', 'solo-reference']
+    for (const [index, row] of rows.entries()) {
+      assert.equal(row.querySelector('button'), null, 'a single-repository group has no expand button')
+      assert.equal(row.querySelector('[data-environment-repository-toggle]'), null)
+      assert.equal(row.querySelectorAll('[aria-expanded]').length, 0)
+      assert.equal(row.querySelector('[data-environment-repository-count]')?.textContent, '1')
+      assert.equal(row.querySelector('[data-row-part="trailing"]')?.textContent, '1')
+      assert.equal(row.querySelectorAll('[data-environment-repository-item]').length, 1)
+      assert.deepEqual(repositoryItems(row), [expected[index]!])
+      assert.equal((row.textContent ?? '').includes(expected[index]!), true)
+    }
   })
 })
 
@@ -304,16 +429,28 @@ test('Chinese copy comes from the plugin message dictionary', async () => {
   const mod = loadClient(async () => jsonResponse({ workspace: '/w/remote', repositories: REPOSITORIES }))
   const { registration } = environmentRegistration(mod)
   const t = translator(mod.messages.zh)
-  await renderRows(registration.component, { sessionId: 'session-1', t }, (container) => {
+  await renderRows(registration.component, { sessionId: 'session-1', t }, async (container) => {
     const rows = Array.from(container.querySelectorAll('[data-session-panel-row]'))
     assert.equal(rows.length, 3)
     assert.match(rows[0]!.textContent ?? '', /开发仓库/)
     assert.match(rows[0]!.textContent ?? '', /api \(feat\/x, 干净\)/)
+    assert.equal((rows[0]!.textContent ?? '').includes('web (dev, 脏)'), false)
+    const devToggle = rows[0]!.querySelector<HTMLButtonElement>('button[data-environment-repository-toggle]')
+    assert.ok(devToggle)
+    assert.equal(devToggle.getAttribute('aria-label'), '展开开发仓库的全部 2 个仓库')
+    await act(async () => { devToggle.click() })
+    assert.equal(devToggle.getAttribute('aria-expanded'), 'true')
     assert.match(rows[0]!.textContent ?? '', /web \(dev, 脏\)/)
+    assert.equal(devToggle.getAttribute('aria-label'), '收起开发仓库')
+    await act(async () => { devToggle.click() })
+    assert.equal(devToggle.getAttribute('aria-expanded'), 'false')
+
     assert.match(rows[1]!.textContent ?? '', /契约仓库/)
     assert.match(rows[1]!.textContent ?? '', /v1\.3\.0 @ a1b2c3d/)
+    assert.equal(rows[1]!.querySelector('button'), null)
     assert.match(rows[2]!.textContent ?? '', /参考仓库/)
-    assert.match(rows[2]!.textContent ?? '', /upstream · docs/)
+    assert.match(rows[2]!.textContent ?? '', /upstream/)
+    assert.equal((rows[2]!.textContent ?? '').includes('docs'), false)
 
     for (const key of [
       'environment.group.dev',
@@ -325,6 +462,8 @@ test('Chinese copy comes from the plugin message dictionary', async () => {
       'environment.repo.unknownBranch',
       'environment.repo.noContractTag',
       'environment.repo.tagMissing',
+      'environment.repo.expand',
+      'environment.repo.collapse',
     ]) {
       assert.equal(typeof mod.messages.zh[key as keyof typeof mod.messages.zh], 'string', key)
       assert.equal(typeof mod.messages.en[key as keyof typeof mod.messages.en], 'string', key)
