@@ -350,7 +350,13 @@ function ticket(number: string, title: string, execution: string, state: RunActi
     number,
     title,
     execution,
-    stage: execution === 'done' ? 'ended' : execution === 'pending' ? 'idle' : execution === 'blocked' ? 'person' : 'working',
+    stage: execution === 'done' || execution === 'dropped'
+      ? 'ended'
+      : execution === 'pending' || execution === 'draft'
+        ? 'idle'
+        : execution === 'blocked'
+          ? 'person'
+          : 'working',
     state,
   }
 }
@@ -754,6 +760,153 @@ test('expands into ticket rows: number, ellipsized title, state icon, 28px heigh
     assert.equal(text.includes('orchestrator-session-1'), false)
   })
   unsubscribe()
+})
+
+test('draft tickets get their own 草稿 · 等你决定 group after the finalised tickets, with the count and the three next steps', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Pending ticket', 'pending', 'inactive'),
+      ticket('02', 'Done ticket', 'done', 'done'),
+      ticket('03', 'Running ticket', 'running', 'running'),
+      ticket('04', 'Dropped ticket', 'dropped', 'canceled'),
+      ticket('05', 'Review ticket', 'review', 'waiting'),
+      ticket('07', 'Draft seven', 'draft', 'inactive'),
+      ticket('06', 'Draft six', 'draft', 'inactive'),
+    ],
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  for (const language of ['zh', 'en'] as const) {
+    const dictionary = mod.messages[language]
+    await renderContent(harness, {
+      sessionId: 'session-1',
+      itemId: item.id,
+      t: translator(dictionary),
+    }, (container) => {
+      const groups = Array.from(container.querySelectorAll<HTMLElement>('[data-run-activity-ticket-group]'))
+      assert.deepEqual(
+        groups.map(group => group.getAttribute('data-run-activity-ticket-group')),
+        ['finalised', 'draft'],
+        'the draft group sits after the finalised ticket list',
+      )
+      const finalised = groups[0]!
+      const draft = groups[1]!
+      assert.equal(finalised.hasAttribute('data-run-activity-draft-group'), false)
+      assert.ok(draft.hasAttribute('data-run-activity-draft-group'))
+      assert.deepEqual(
+        Array.from(finalised.querySelectorAll('[data-run-activity-ticket]'))
+          .map(row => row.getAttribute('data-run-activity-ticket')),
+        ['demo/05', 'demo/03', 'demo/01', 'demo/04', 'demo/02'],
+        'the finalised ordering is unchanged: non-terminal first, then descending',
+      )
+      assert.deepEqual(
+        Array.from(draft.querySelectorAll('[data-run-activity-ticket]'))
+          .map(row => row.getAttribute('data-run-activity-ticket')),
+        ['demo/07', 'demo/06'],
+        'the draft tickets are only in the draft group, newest first',
+      )
+      assert.equal(container.querySelectorAll('[data-run-activity-ticket]').length, 7)
+
+      const title = draft.querySelector('[data-run-activity-draft-title]')?.textContent?.trim() ?? ''
+      const nextStep = draft.querySelector('[data-run-activity-draft-next-step]')?.textContent?.trim() ?? ''
+      assert.equal(
+        title,
+        dictionary['activity.tickets.draft.title']!.replace('{count}', '2'),
+        'the draft group title carries the count',
+      )
+      assert.equal(nextStep, dictionary['activity.tickets.draft.nextStep'])
+      assert.equal(draft.getAttribute('aria-label'), title)
+      if (language === 'zh') {
+        assert.match(title, /草稿 · 等你决定（2）/u)
+        assert.match(nextStep, /定稿/u)
+        assert.match(nextStep, /调整/u)
+        assert.match(nextStep, /不做/u)
+      } else {
+        assert.match(title, /Drafts · Awaiting your decision \(2\)/u)
+        assert.match(nextStep, /Finalise/u)
+        assert.match(nextStep, /Adjust/u)
+        assert.match(nextStep, /Don’t do it/u)
+        assert.match(nextStep, /cancel/u)
+      }
+    })
+  }
+  unsubscribe()
+})
+
+test('no draft tickets means no empty draft group; a draft-only run lists the draft group without an empty finalised list', async () => {
+  const clock = createClock()
+
+  const noDraftsMod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)
+  const noDraftsHarness = createClientContext(noDraftsMod, 'zh')
+  const noDraftsSnapshot = noDraftsHarness.activity.observe('session-1')
+  const noDraftsUnsubscribe = noDraftsSnapshot.subscribe(() => {})
+  await settle()
+  const noDraftsItem = noDraftsSnapshot.getSnapshot()[0]!
+  await renderContent(noDraftsHarness, {
+    sessionId: 'session-1',
+    itemId: noDraftsItem.id,
+    t: translator(noDraftsMod.messages.zh),
+  }, (container) => {
+    assert.equal(container.querySelector('[data-run-activity-draft-group]'), null, 'no draft means no empty draft group')
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-run-activity-ticket-group]'))
+        .map(group => group.getAttribute('data-run-activity-ticket-group')),
+      ['finalised'],
+    )
+    assert.equal((container.textContent ?? '').includes('等你决定'), false)
+  })
+  noDraftsUnsubscribe()
+
+  const draftOnlyMod = loadClient(async () => jsonResponse(readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Draft one', 'draft', 'inactive'),
+      ticket('02', 'Draft two', 'draft', 'inactive'),
+    ],
+  })])), clock)
+  const draftOnlyHarness = createClientContext(draftOnlyMod, 'en')
+  const draftOnlySnapshot = draftOnlyHarness.activity.observe('session-1')
+  const draftOnlyUnsubscribe = draftOnlySnapshot.subscribe(() => {})
+  await settle()
+  const draftOnlyItem = draftOnlySnapshot.getSnapshot()[0]!
+  await renderContent(draftOnlyHarness, {
+    sessionId: 'session-1',
+    itemId: draftOnlyItem.id,
+    t: translator(draftOnlyMod.messages.en),
+  }, (container) => {
+    assert.equal(container.querySelector('[data-run-activity-ticket-group="finalised"]'), null)
+    assert.equal(container.querySelector('[data-run-activity-tickets-empty]'), null, 'a draft is still a ticket')
+    const draft = container.querySelector<HTMLElement>('[data-run-activity-draft-group]')
+    assert.ok(draft)
+    assert.deepEqual(
+      Array.from(draft.querySelectorAll('[data-run-activity-ticket]'))
+        .map(row => row.getAttribute('data-run-activity-ticket')),
+      ['demo/02', 'demo/01'],
+    )
+    assert.match(draft.querySelector('[data-run-activity-draft-title]')?.textContent ?? '', /Drafts · Awaiting your decision \(2\)/u)
+  })
+  draftOnlyUnsubscribe()
+
+  const emptyMod = loadClient(async () => jsonResponse(readFixture([runFixture({ tickets: [] })])), clock)
+  const emptyHarness = createClientContext(emptyMod, 'en')
+  const emptySnapshot = emptyHarness.activity.observe('session-1')
+  const emptyUnsubscribe = emptySnapshot.subscribe(() => {})
+  await settle()
+  const emptyItem = emptySnapshot.getSnapshot()[0]!
+  await renderContent(emptyHarness, {
+    sessionId: 'session-1',
+    itemId: emptyItem.id,
+    t: translator(emptyMod.messages.en),
+  }, (container) => {
+    assert.equal(container.querySelector('[data-run-activity-tickets-empty]')?.textContent?.trim(), 'No tickets')
+    assert.equal(container.querySelector('[data-run-activity-ticket-group]'), null)
+    assert.equal(container.querySelector('[data-run-activity-draft-group]'), null)
+  })
+  emptyUnsubscribe()
 })
 
 test('the expanded Runs body renders the progress.activity fallback entries with zh and en copy', async () => {

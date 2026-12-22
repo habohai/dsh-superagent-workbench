@@ -449,13 +449,16 @@ function ticketWaitingOnText(task: FeatureStateTask, t: Translator): string {
 }
 
 /**
- * The 票进度 board: 进行中 / 等待中 tickets, separate from the 待你处理 block.
+ * The 票进度 board: 进行中 / 等待中 / 已取消 / 草稿 tickets, separate from the
+ * 待你处理 block.
  *
  * The Host's derived `stage` decides the group and `waitingOn` supplies the
  * readable description. A waiting ticket is shown here only; it is never fed
  * into the human todo, which stays sourced from `need_you`'s person rows.
+ * A `draft` ticket is a separate group after the finalised tickets: the human
+ * still has to decide whether to finalise, adjust or cancel it.
  * @param props - the ticket rows and the translator.
- * @returns the board, or null when no ticket is working or waiting.
+ * @returns the board, or null when no ticket is working, waiting, dropped or draft.
  */
 function TicketStagesSection({ rows, t }: {
   rows: readonly TicketBoardRow[]
@@ -467,13 +470,18 @@ function TicketStagesSection({ rows, t }: {
   // the board shows it under its own group so a cancelled ticket is visibly
   // distinct from a blocked(prerequisite-dropped) person row in the todo.
   const dropped = rows.filter(row => row.task.execution === 'dropped')
-  if (working.length === 0 && waiting.length === 0 && dropped.length === 0) return null
+  // A draft is `stage: idle` in the Host projection, so it never lands in the
+  // working / waiting groups; its own group is keyed on `execution === draft`.
+  const draft = rows.filter(row => row.task.execution === 'draft')
+  if (working.length === 0 && waiting.length === 0 && dropped.length === 0 && draft.length === 0) return null
   // Only non-empty groups render: an empty waiting group under a populated
   // working group would claim "nothing is waiting", which is a different fact.
+  // The draft group stays last: the finalised ticket order is unchanged.
   const groups = [
     { key: 'working', label: t('ticketStages.group.working'), rows: working },
     { key: 'waiting', label: t('ticketStages.group.waiting'), rows: waiting },
     { key: 'dropped', label: t('ticketStages.group.dropped'), rows: dropped },
+    { key: 'draft', label: t('ticketStages.group.draft'), rows: draft },
   ].filter(group => group.rows.length > 0)
   return (
     <section
@@ -502,6 +510,16 @@ function TicketStagesSection({ rows, t }: {
                 {t('ticketStages.count', { count: group.rows.length })}
               </span>
             </div>
+            {group.key === 'draft'
+              ? (
+                <div
+                  data-ticket-draft-next-step=""
+                  style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                >
+                  {t('ticketStages.draft.nextStep')}
+                </div>
+              )
+              : null}
             {group.rows.map(row => (
               <div
                 key={row.key}
