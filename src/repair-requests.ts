@@ -43,6 +43,11 @@ import type {
   CauseValue,
   RepairCause,
 } from './cause-attribution.js'
+import { integrationQueueStallEvidenceText, integrationQueueStallSummary } from './integration-queue.js'
+import type {
+  IntegrationQueueRequest,
+  IntegrationQueueStallEvidence,
+} from './integration-queue.js'
 
 /** Risk tier of one repair request. */
 export const REPAIR_REQUEST_RISKS = ['routine', 'major'] as const
@@ -84,13 +89,27 @@ export type RepairRequestSettledStatus = (typeof REPAIR_REQUEST_SETTLED_STATUSES
 /** The role that may create / refresh an `open` request. */
 export const REPAIR_REQUEST_OPEN_ROLE = 'portfolio-controller' as const
 
+/**
+ * The role of the Host itself when the run loop records an observation it
+ * made on its own (a stalled integration queue request). It writes `open`
+ * requests only and never settles one, so the Domain Lead's settle authority
+ * is unchanged.
+ */
+export const REPAIR_REQUEST_HOST_ROLE = 'host' as const
+
 /** The role that may settle a request. */
 export const REPAIR_REQUEST_SETTLE_ROLE = 'workspace-planning' as const
+
+/** Every role that may write the ledger. */
+export type RepairRequestActorRole =
+  | typeof REPAIR_REQUEST_OPEN_ROLE
+  | typeof REPAIR_REQUEST_HOST_ROLE
+  | typeof REPAIR_REQUEST_SETTLE_ROLE
 
 /** Who is writing the ledger. */
 export interface RepairRequestActor {
   /** The caller's role, never inferred from a free-form string. */
-  role: typeof REPAIR_REQUEST_OPEN_ROLE | typeof REPAIR_REQUEST_SETTLE_ROLE
+  role: RepairRequestActorRole
   /** Exact Session id of the acting Host Session. */
   sessionId: string
 }
@@ -323,7 +342,7 @@ export interface CreateRepairRequestResult {
 }
 
 function assertOpenWriter(actor: RepairRequestActor): void {
-  if (actor.role !== REPAIR_REQUEST_OPEN_ROLE) {
+  if (actor.role !== REPAIR_REQUEST_OPEN_ROLE && actor.role !== REPAIR_REQUEST_HOST_ROLE) {
     throw new RepairRequestError(
       'not-controller',
       'Only the Portfolio Controller Session may create or refresh an open repair request. '
@@ -399,6 +418,59 @@ export function requestRepair(
   }
   state.requests[request.id] = request
   return { request, created: true }
+}
+
+/** Input for the Host-recorded stalled integration queue repair request. */
+export interface RecordIntegrationQueueStallRepairInput {
+  /** Ledger to write. */
+  store: RepairRequestStore
+  /** Canonical Workspace root of the stalled request. */
+  workspace: string
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** The stalled queue request (kind, Task and id are recorded). */
+  request: Pick<IntegrationQueueRequest, 'id' | 'kind' | 'task'>
+  /** The watchdog's evidence; the repair request carries the same facts. */
+  evidence: IntegrationQueueStallEvidence
+  /** Session whose run observed the stall; recorded as `requestedBy`. */
+  requestedBy: string
+  /** Clock override for tests. */
+  now?: number
+}
+
+/**
+ * Leave one structured `config` repair request for the feature's Domain Lead
+ * when the run loop observes a stalled integration queue request.
+ *
+ * A stall may be an environment problem (a wedged machine, a hung command), so
+ * the Domain Lead gets the same evidence a person sees. The Host is the writer
+ * here: no model Session asked for this row, and the request stays a
+ * suggestion — the Domain Lead decides whether to accept, reject or ignore it.
+ * The ledger's own dedupe key refreshes the `(workspace, feature, task, config)`
+ * row instead of adding a second one on every scan.
+ * @param input - ledger, Workspace/feature/Task facts, the watchdog evidence and the observer.
+ * @returns the stored request and whether a new row was added.
+ */
+export async function recordIntegrationQueueStallRepair(
+  input: RecordIntegrationQueueStallRepairInput,
+): Promise<CreateRepairRequestResult> {
+  const summary = integrationQueueStallSummary(input.evidence)
+  return await input.store.run(async state => requestRepair(state, {
+    workspace: input.workspace,
+    feature: input.feature,
+    task: input.request.task,
+    kind: 'config',
+    risk: 'routine',
+    phenomenon: `${summary}. The integration queue item is stalled, not failed: it may be an environment problem.`,
+    evidence: integrationQueueStallEvidenceText(input.evidence),
+    suggestion: 'Inspect the machine and the request\'s process group. If it is dead, a person can cancel it with '
+      + `superagent_workspace action "cancel-queue-request" and queueRequestId ${JSON.stringify(input.request.id)}. `
+      + 'A stalled request is never retried automatically and no merged commit is rolled back.',
+    cause: 'environment',
+    files: [],
+    actor: { role: REPAIR_REQUEST_HOST_ROLE, sessionId: input.requestedBy },
+    ...(input.now === undefined ? {} : { now: input.now }),
+  }))
 }
 
 /** Input for settling one repair request. */

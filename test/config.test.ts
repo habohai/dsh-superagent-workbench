@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { Config, DEFAULT_NOTIFY_CONFIG } from '../src/config.js'
+import {
+  Config,
+  DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG,
+  DEFAULT_NOTIFY_CONFIG,
+} from '../src/config.js'
 import type { QuietHoursAllowValue } from '../src/config.js'
 import { normalizeQuietHoursConfig } from '../src/notification-quiet-hours.js'
 
@@ -9,6 +13,16 @@ const validate = Config as unknown as (value: unknown) => {
   git: { timeoutMs: number; concurrency: number }
   run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number; outputTailLines: number }
   verify: { timing: string; repos: Record<string, { command: string; timeoutMs: number }> }
+  integrationQueue: {
+    stall: {
+      verifyTimeoutMs: number
+      integrateTimeoutMs: number
+      worktreeTimeoutMs: number
+      heartbeatTimeoutMs: number
+      checkIntervalMs: number
+      heartbeatIntervalMs: number
+    }
+  }
   notify: {
     coalesce: { windowMs: number; maxEvents: number }
     bucket: { capacity: number; refillMs: number }
@@ -31,6 +45,7 @@ describe('Config', () => {
       git: { timeoutMs: 120_000, concurrency: 4 },
       run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
+      integrationQueue: { stall: DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG },
       notify: DEFAULT_NOTIFY_CONFIG,
     })
   })
@@ -45,8 +60,23 @@ describe('Config', () => {
       git: { timeoutMs: 900_000, concurrency: 32 },
       run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
+      integrationQueue: { stall: DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG },
       notify: DEFAULT_NOTIFY_CONFIG,
     })
+  })
+
+  test('fills the ticket stall thresholds and accepts overrides', () => {
+    const defaults = validate({}).integrationQueue.stall
+    assert.deepEqual(defaults, {
+      verifyTimeoutMs: 15 * 60_000,
+      integrateTimeoutMs: 5 * 60_000,
+      worktreeTimeoutMs: 2 * 60_000,
+      heartbeatTimeoutMs: 3 * 60_000,
+      checkIntervalMs: 30_000,
+      heartbeatIntervalMs: 30_000,
+    })
+    assert.deepEqual(validate({ integrationQueue: { stall: { verifyTimeoutMs: 60_000 } } })
+      .integrationQueue.stall, { ...defaults, verifyTimeoutMs: 60_000 })
   })
 
   test('fills an omitted heartbeat value from its default', () => {

@@ -46,7 +46,7 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.equal(workspace.name, 'superagent_workspace')
     assert.deepEqual(workspace.parameters.properties.action.enum, [
       'list', 'inspect', 'detect', 'create', 'import', 'enter', 'release', 'add-repositories',
-      'migrate', 'archive-feature', 'unarchive-feature', 'run-requirement',
+      'migrate', 'archive-feature', 'unarchive-feature', 'run-requirement', 'cancel-queue-request',
     ], 'the action enum lists every Host operation')
     assert.deepEqual(
       workspace.parameters.properties.binding.enum,

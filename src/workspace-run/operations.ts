@@ -17,6 +17,7 @@ import {
   WorkspaceRunActivity,
 } from '../workspace-run-activity.js'
 import { WorkspaceRunStore } from '../workspace-run.js'
+import { RepairRequestStore } from '../repair-requests.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   ActiveRunControl,
@@ -44,6 +45,7 @@ export function createWorkspaceRunOperationsImpl(
   const git = deps.git ?? createGitRunner({ timeoutMs: 120_000, concurrency: 4 })
   const store = deps.store ?? new WorkspaceRunStore()
   const reviews = deps.reviews ?? new FinalReviewStore()
+  const repairRequests = deps.repairRequests ?? new RepairRequestStore()
   const grants = deps.grants ?? new RunGrantStore()
   const activity = deps.activity ?? new WorkspaceRunActivity({
     heartbeatTimeoutMs: deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
@@ -71,6 +73,7 @@ export function createWorkspaceRunOperationsImpl(
     heartbeatIntervalMs,
     verifyTiming,
     reviews,
+    repairRequests,
     batches,
     git,
     activeRuns,

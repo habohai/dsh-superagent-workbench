@@ -933,11 +933,14 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               record.stopReason = stopState.reason
               if (stopState.taskId !== undefined) record.stopTaskId = stopState.taskId
               record.stopMessage = stopState.message
+              if (stopState.stall !== undefined) record.integrationStall = stopState.stall
+              else delete record.integrationStall
             } else {
               delete record.stoppedAt
               delete record.stopReason
               delete record.stopTaskId
               delete record.stopMessage
+              delete record.integrationStall
             }
           })
           await grants.run(async (grantState) => {

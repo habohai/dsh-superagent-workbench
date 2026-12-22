@@ -416,6 +416,7 @@ export function experienceCauseForRunStop(reason: string | undefined): RepairCau
       return 'code'
     case 'dispatch-failed':
     case 'integration-failed':
+    case 'integration-queue-stalled':
       return 'environment'
     default:
       return ''

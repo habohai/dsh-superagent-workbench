@@ -1690,3 +1690,110 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   assert.match(row.title, /README\.md/)
   assert.match(needYou.text, /notes\.txt/)
 })
+
+test('cancel-queue-request cancels a stalled item, clears its need_you row and never rolls back a merged commit', async () => {
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-cancel-queue', ['repo-a'])
+  const requirement = join(workspace, 'repo-a')
+  // An already-merged change in the requirement worktree: cancelling a queue
+  // request must never reset or revert it.
+  await writeFile(join(requirement, 'merged.txt'), 'merged\n', 'utf8')
+  runGit(['add', 'merged.txt'], requirement)
+  runGit(['commit', '-q', '-m', 'merged: keep me'], requirement)
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // The stalled item is derived from the live queue record; no run record and
+  // no ticket are needed for the row and the repair request.
+  await mkdir(join(workspace, '.scratch', 'demo', 'issues'), { recursive: true })
+  const queueModule = await import(pathToFileURL(join(host.workspace, 'lib', 'integration-queue.js')).href)
+  const repairModule = await import(pathToFileURL(join(host.workspace, 'lib', 'repair-requests.js')).href)
+  const now = new Date().toISOString()
+  const evidence = {
+    reasons: ['duration', 'heartbeat'],
+    requestId: 'req-host-stalled',
+    kind: 'integrate',
+    task: 'demo/01',
+    elapsedMs: 16 * 60_000,
+    startedAt: now,
+    heartbeatAt: now,
+    heartbeatAgeMs: 3 * 60_000 + 5_000,
+    thresholdMs: 5 * 60_000,
+    heartbeatThresholdMs: 3 * 60_000,
+    outputTail: 'merge running',
+    stalledAt: now,
+  }
+  const store = new queueModule.IntegrationQueueStore()
+  await store.run(async (state) => {
+    state.workspaces[workspace] = {
+      requests: [{
+        id: 'req-host-stalled',
+        kind: 'integrate',
+        workspace,
+        feature: 'demo',
+        task: 'demo/01',
+        submitter: 'orchestrator-1',
+        status: 'stalled',
+        attempts: 1,
+        result: null,
+        createdAt: now,
+        updatedAt: now,
+        startedAt: now,
+        heartbeatAt: now,
+        outputTail: 'merge running',
+        stall: evidence,
+      }],
+    }
+  })
+  const recorded = await repairModule.recordIntegrationQueueStallRepair({
+    store: new repairModule.RepairRequestStore(),
+    workspace,
+    feature: 'demo',
+    request: { id: 'req-host-stalled', kind: 'integrate', task: 'demo/01' },
+    evidence,
+    requestedBy: 'orchestrator-1',
+  })
+  assert.equal(recorded.created, true)
+
+  // need_you derives exactly one stalled row through the real Host tool.
+  const before = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(before.isError, false, before.text)
+  const rows = before.result.value.tasks.filter(task => task.id.startsWith('queue-stalled:'))
+  assert.equal(rows.length, 1, `need_you carries exactly one stalled row: ${before.text}`)
+  assert.equal(rows[0].id, 'queue-stalled:req-host-stalled')
+  assert.equal(rows[0].rowKind, 'derived')
+  assert.equal(rows[0].stage, 'person')
+  assert.equal(rows[0].waitsFor, 'blocked')
+  assert.match(rows[0].title, /integrate demo\/01/u)
+  assert.match(rows[0].title, /16m 0s elapsed \(threshold 5m 0s\)/u)
+  assert.match(rows[0].title, /last heartbeat 3m 5s ago/u)
+  assert.match(rows[0].hint ?? '', /cancel-queue-request/u)
+
+  // The Domain Lead can read the structured config repair request.
+  const repair = await callTool(ctx, agent, 'superagent_repair', { action: 'read' })
+  assert.equal(repair.isError, false, repair.text)
+  assert.equal(repair.result.value.openRequests, 1, `the config repair request is open: ${repair.text}`)
+
+  const cancelled = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'cancel-queue-request',
+    queueRequestId: 'req-host-stalled',
+    reason: 'the integration merge looks dead',
+  })
+  assert.equal(cancelled.isError, false, cancelled.text)
+  assert.equal(cancelled.result.value.queueCancelled, true)
+  assert.equal(cancelled.result.value.status, 'cancelled')
+  assert.equal(cancelled.result.value.queuePreviousStatus, 'stalled')
+  assert.equal(cancelled.result.value.queueRequestTask, 'demo/01')
+  assert.match(cancelled.result.value.message, /No merged commit was rolled back/u)
+
+  const persisted = JSON.parse(await readFile(queueModule.integrationQueueStatePath(), 'utf8'))
+  assert.equal(persisted.workspaces[workspace].requests[0].status, 'cancelled')
+  // The merged change is still exactly where it was.
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), headBefore)
+  assert.equal(runGit(['log', '-1', '--format=%s'], requirement).trim(), 'merged: keep me')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '',
+    'cancelling the queue request leaves the requirement worktree clean')
+
+  // The cancelled request no longer needs a person.
+  const after = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(after.isError, false, after.text)
+  assert.equal(after.result.value.tasks.some(task => task.id.startsWith('queue-stalled:')), false)
+})

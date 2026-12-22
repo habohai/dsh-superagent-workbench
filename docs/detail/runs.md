@@ -199,6 +199,12 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 
 恢复逻辑仍由既有的 `src/run-recovery-operations.ts` 承担（该文件原本就不包含在这个 3506 行文件中；本次未改）。此次拆分只搬移代码与调整 import/scoping：判据、日志文本、错误码、状态转换与时序均未改变。
 
+### 队列项卡住：判定、上报与人工取消（agent-robustness/39）
+
+- **判得出来**：每个 Workspace 的集成队列有一个周期性 watchdog，只扫描 `running` 请求。`verify` 超过 15 分钟、`integrate` 超过 5 分钟、`worktree` 超过 2 分钟，或任一请求的 `heartbeatAt` 超过 3 分钟没有刷新，就把请求记为 `stalled`（**不是** `failed`）。阈值在 Config `integrationQueue.stall`：`verifyTimeoutMs` / `integrateTimeoutMs` / `worktreeTimeoutMs` / `heartbeatTimeoutMs`，另有 `checkIntervalMs` 与 `heartbeatIntervalMs`；默认值就是本票值。活跃 consumer 在阶段运行期间按 `heartbeatIntervalMs` 刷新心跳，因此正常的 5 分钟 `pnpm check` 不会因心跳被判卡住，时长阈值仍会抓住真正挂死的命令。`stalled` 对所有等待者是终态：run 的长轮询与编排者唤醒立刻返回，不会等到超时；它是「不知道还在不在动、要人决定」，不是「跑完但结果不好」，所以**不自动重试**。
+- **报得上去**：run 回收 `stalled` 请求时以 `integration-queue-stalled` 停止（与 `integration-blocked` 可区分），不改票面、不回滚已合并提交。`need_you` 从实时队列记录派生**一行**，含队列项 kind、task、已跑时长与阈值、最后心跳与阈值、最近输出尾部以及 request id（人工取消的句柄）；该行在请求被取消后自动消失。同时 run 循环以 Host 角色为该 feature 的领域主责写一条 `repair-requests`（`kind: config`、`cause: environment`），证据与 need_you 行同源。阈值、最后心跳时刻与输出尾部还作为 `progress.activity` 详细条目写进 run 记录（38 的两层输出：面板/need_you 只给一行摘要，详细判据留在 run 记录）。
+- **停得下来**：`superagent_workspace` 新增 `cancel-queue-request`（仅绑定该 Workspace 的领域主责可调用）。`queued` 直接从 lane 移除；`running` / `stalled` 通过 runner 的 abort signal 终止该请求的进程组（验证命令本来就在 abort 时对进程组 SIGKILL）并标记 `cancelled`；取消不跑 git，**已合并的提交不回滚**。取消会立刻唤醒该请求的等待者与终态监听者：正在长轮询的编排者立即重读队列，Host 挂起唤醒路径也会发送同一条终态通知。`failed` 的既有语义（重排 / 停止）不变。
+
 ### 按域注册（`src/register/`）
 
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。

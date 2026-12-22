@@ -308,6 +308,7 @@ export type NeedYouHintKind =
   | 'review'
   | 'derived'
   | 'repair-request'
+  | 'stalled-queue'
 
 /** One-sentence "why a person + what to do" copy, per Host language. */
 const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> = {
@@ -319,6 +320,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
     'repair-request': 'A major repair request needs your approval; approve or reject it in this conversation.',
+    'stalled-queue': 'An integration queue item stopped making progress; inspect it, then cancel it with superagent_workspace action "cancel-queue-request" if it is dead.',
   },
   zh: {
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
@@ -328,6 +330,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
     'repair-request': '一条 major 修复请求需要你审批；在对话里批准或拒绝即可。',
+    'stalled-queue': '一条集成队列请求不再有进展；确认它已卡死后用 superagent_workspace 的 cancel-queue-request 取消。',
   },
 }
 
@@ -535,6 +538,65 @@ export function contractTagMissingNeedYouRow(
     message,
     rowKind: 'derived',
     hint: needYouRowHint('derived', input.language),
+  }
+}
+
+/** Id prefix of the derived stalled-queue row in `need-you`. */
+export const INTEGRATION_QUEUE_STALLED_ROW_PREFIX = 'queue-stalled:'
+
+/** Input for the pure stalled-queue need-you row derivation. */
+export interface IntegrationQueueStalledNeedYouInput {
+  /** Feature whose queue request is stalled. */
+  feature: string
+  /** Queue request id; it is part of the row id and the cancel handle. */
+  requestId: string
+  /**
+   * The one-line stalled summary (kind, task, elapsed, last heartbeat,
+   * thresholds, recent output tail). Built by
+   * `integrationQueueStallSummary` so the row and the repair request agree.
+   */
+  summary: string
+  /** Host language for the row hint; defaults to English. */
+  language?: HostLanguage
+}
+
+/** One derived `need-you` row for one stalled integration queue request. */
+export interface IntegrationQueueStalledNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+  /** This row is derived queue state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance naming the cancel action. */
+  hint: string
+}
+
+/**
+ * Derive the `need-you` row of one stalled integration queue request.
+ *
+ * A stall is not a failed Task: the row is derived from the live queue record,
+ * never from a ticket, and it disappears as soon as the request settles (a
+ * person cancelling it marks it `cancelled`). It names the request id so the
+ * person can call `superagent_workspace` action `cancel-queue-request`.
+ * @param input - feature, request id and the shared one-line summary.
+ * @returns the row text, the `blocked` wait reason and the cancel guidance.
+ */
+export function integrationQueueStalledNeedYouRow(
+  input: IntegrationQueueStalledNeedYouInput,
+): IntegrationQueueStalledNeedYouRow {
+  const summary = input.summary.trim() === ''
+    ? `Integration queue request ${input.requestId} for feature ${input.feature} is stalled.`
+    : input.summary
+  return {
+    id: `${INTEGRATION_QUEUE_STALLED_ROW_PREFIX}${input.requestId}`,
+    feature: input.feature,
+    title: summary,
+    waitsFor: 'blocked',
+    message: summary,
+    rowKind: 'derived',
+    hint: needYouRowHint('stalled-queue', input.language),
   }
 }
 
