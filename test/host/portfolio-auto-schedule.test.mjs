@@ -117,6 +117,18 @@ async function createBoundWorkspace(label) {
   return { base, workspace: await realpath(workspace), agent }
 }
 
+async function seedFeatureDependency(workspace, feature, dependsOn) {
+  await seedReadyFeature(workspace, feature)
+  const spec = join(workspace, '.scratch', feature, 'spec.md')
+  const current = await readFile(spec, 'utf8')
+  await writeFile(spec, `${current}\n**Depends on:** ${dependsOn}\n`, 'utf8')
+}
+
+async function repairRequestsFor(workspace) {
+  const state = await readJson('repair-requests.json', { version: 1, requests: {} })
+  return Object.values(state.requests ?? {}).filter(request => request.workspace === workspace)
+}
+
 async function seedReadyFeature(workspace, feature, number = '01') {
   const directory = join(workspace, '.scratch', feature)
   await mkdir(join(directory, 'issues'), { recursive: true })
@@ -1048,4 +1060,129 @@ Build the widget.
     'the finalised draft feature to auto-start and complete',
   )
   assert.ok(completed.grantId, 'the finalized ticket is auto-scheduled after set_execution pending')
+})
+
+test('a feature dependency cycle leaves one spec repair request and recovers after the spec edit', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-feature-cycle')
+  const a = 'cycle-a'
+  const b = 'cycle-b'
+  await seedFeatureDependency(target.workspace, a, b)
+  await seedFeatureDependency(target.workspace, b, a)
+  const keys = [`${target.workspace}\u0000${a}`, `${target.workspace}\u0000${b}`]
+  for (const key of keys) autoState.suppressAutoDelegation.add(key)
+  const wakeBaseline = autoState.wakeStates.length
+  try {
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: {
+        kind: 'selected',
+        items: [
+          { workspace: target.workspace, feature: a },
+          { workspace: target.workspace, feature: b },
+        ],
+      },
+    })
+    assert.equal(granted.ok, true, granted.text)
+
+    let request
+    await waitUntil(async () => {
+      const rows = (await repairRequestsFor(target.workspace)).filter(row => row.kind === 'spec')
+      request = rows[0]
+      return rows.length === 1
+    }, 'the feature-cycle repair request in the real Host ledger')
+    assert.ok(request)
+    assert.equal(request.feature, a, 'one cycle request is anchored on its first member')
+    assert.equal(request.task, a)
+    assert.equal(request.kind, 'spec')
+    assert.equal(request.risk, 'routine')
+    assert.equal(request.status, 'open')
+    assert.equal(request.requestedBy, controllerSessionId)
+    assert.match(request.phenomenon, /cycle-a -> cycle-b -> cycle-a/u)
+    assert.match(request.phenomenon, /Features involved: cycle-a, cycle-b\./u)
+    assert.match(request.evidence, /\.scratch\/cycle-a\/spec\.md/u)
+    assert.match(request.evidence, /\.scratch\/cycle-b\/spec\.md/u)
+    assert.match(request.evidence, /Depends on/u)
+    assert.match(request.suggestion, /Depends on/u)
+    assert.doesNotMatch(request.suggestion, /Blocked by/u)
+
+    // Neither member of the cycle was granted a run while the cycle held.
+    assert.equal(await runRecord(target.workspace, a), undefined)
+    assert.equal(await runRecord(target.workspace, b), undefined)
+    assert.deepEqual(await grantRecords(target.workspace, a), [])
+    assert.deepEqual(await grantRecords(target.workspace, b), [])
+
+    // The Domain Lead removes the cycle from both specs: the next sweep recovers.
+    await writeFile(join(target.workspace, '.scratch', a, 'spec.md'), `# ${a} spec\n\n**Depends on:** None\n`, 'utf8')
+    await writeFile(join(target.workspace, '.scratch', b, 'spec.md'), `# ${b} spec\n\n**Depends on:** None\n`, 'utf8')
+    await waitUntil(
+      () => autoState.wakeStates.slice(wakeBaseline).some(entry => entry.pairs.some(
+        pair => pair.workspace === target.workspace && (pair.feature === a || pair.feature === b),
+      )),
+      'the auto-schedule wake after the cycle specs were fixed',
+      45000,
+    )
+  } finally {
+    for (const key of keys) autoState.suppressAutoDelegation.delete(key)
+    await callAuthority(target.agent, { action: 'revoke' })
+  }
+})
+
+test('an unresolved feature dependency leaves one spec repair request naming the missing feature and recovers after the spec edit', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-feature-missing')
+  const feature = 'depends-missing'
+  const missing = 'no-such-feature'
+  await seedFeatureDependency(target.workspace, feature, missing)
+  const key = `${target.workspace}\u0000${feature}`
+  autoState.suppressAutoDelegation.add(key)
+  const wakeBaseline = autoState.wakeStates.length
+  try {
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: target.workspace, feature }] },
+    })
+    assert.equal(granted.ok, true, granted.text)
+
+    let request
+    await waitUntil(async () => {
+      const rows = (await repairRequestsFor(target.workspace)).filter(row => row.kind === 'spec')
+      request = rows[0]
+      return rows.length === 1
+    }, 'the unresolved-dependency repair request in the real Host ledger')
+    assert.ok(request)
+    assert.equal(request.feature, feature)
+    assert.equal(request.task, feature)
+    assert.equal(request.kind, 'spec')
+    assert.equal(request.risk, 'routine')
+    assert.equal(request.status, 'open')
+    assert.equal(request.requestedBy, controllerSessionId)
+    assert.match(request.phenomenon, /Missing feature: no-such-feature\./u)
+    assert.match(request.phenomenon, /Features involved: depends-missing, no-such-feature\./u)
+    assert.match(request.evidence, /\.scratch\/depends-missing\/spec\.md/u)
+    assert.match(request.evidence, /\.scratch\/no-such-feature/u)
+    assert.match(request.evidence, /Depends on/u)
+    assert.match(request.suggestion, /Depends on/u)
+    assert.doesNotMatch(request.suggestion, /Blocked by/u)
+
+    assert.equal(await runRecord(target.workspace, feature), undefined)
+    assert.deepEqual(await grantRecords(target.workspace, feature), [])
+
+    // The Domain Lead removes the missing declaration: the next sweep recovers.
+    await writeFile(
+      join(target.workspace, '.scratch', feature, 'spec.md'),
+      `# ${feature} spec\n\n**Depends on:** None\n`,
+      'utf8',
+    )
+    await waitUntil(
+      () => autoState.wakeStates.slice(wakeBaseline).some(entry => entry.pairs.some(
+        pair => pair.workspace === target.workspace && pair.feature === feature,
+      )),
+      'the auto-schedule wake after the unresolved spec was fixed',
+      45000,
+    )
+  } finally {
+    autoState.suppressAutoDelegation.delete(key)
+    await callAuthority(target.agent, { action: 'revoke' })
+  }
 })

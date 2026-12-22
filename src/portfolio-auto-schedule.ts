@@ -630,29 +630,29 @@ function skipReasonForSchedulability(
 }
 
 /**
- * The facts of the one structured repair request a dependency-graph defect
+ * The facts of one structured repair request a dependency-graph defect
  * leaves for the feature's Domain Lead.
  */
 export interface DependencyGraphRepairFacts {
-  /** Feature-qualified ticket the request anchors on. */
+  /** Feature-qualified ticket, or the feature the request anchors on when no ticket is named. */
   task: string
-  /** What the sweep observed, including the full cycle path and every ticket. */
+  /** What the sweep observed, including the full cycle path and every involved ticket or feature. */
   phenomenon: string
   /** The named problems the Domain Lead can check. */
   evidence: string
-  /** Which `Blocked by` edges to inspect and remove. */
+  /** Which `Blocked by` / `Depends on` edges to inspect and remove. */
   suggestion: string
 }
 
 /**
- * Project one dependency verdict onto the repair request the Domain Lead needs.
+ * Project a ticket-graph verdict onto the repair request the Domain Lead needs.
  * Only a real `dependency-cycle` / `dependency-unresolved` refuses a run; a
  * stale all-`done` cycle is a notice on a runnable verdict and asks for no
  * repair.
  * @param schedulability - the shared verdict.
- * @returns the request facts, or undefined when the verdict is not a graph defect.
+ * @returns the request facts, or undefined when the verdict is not a ticket-graph defect.
  */
-export function dependencyGraphRepairFacts(
+function ticketDependencyGraphRepairFacts(
   schedulability: FeatureSchedulability,
 ): DependencyGraphRepairFacts | undefined {
   if (schedulability.reason !== 'dependency-cycle'
@@ -695,6 +695,131 @@ export function dependencyGraphRepairFacts(
   }
 }
 
+/** A feature cycle key independent of the rotation / start node of its path. */
+function featureCycleGroupKey(path: readonly string[]): string {
+  const closed = path.length > 1 && path[0] === path[path.length - 1]
+  const nodes = closed ? path.slice(0, -1) : [...path]
+  if (nodes.length === 0) return ''
+  let best = nodes
+  for (let index = 1; index < nodes.length; index += 1) {
+    const rotated = [...nodes.slice(index), ...nodes.slice(0, index)]
+    if (rotated.join('\u0000') < best.join('\u0000')) best = rotated
+  }
+  return best.join('\u0000')
+}
+
+/**
+ * Project a feature `**Depends on:**` verdict onto the repair request the
+ * Domain Lead needs: the full cycle path with every involved feature, or the
+ * missing feature with the declaring feature. Reads only
+ * `schedulability.dependency`, which carries no ticket ids, so the declaring
+ * feature itself becomes the request's anchor `task`.
+ * @param schedulability - the shared verdict.
+ * @returns the request facts, or undefined when no feature dependency graph defect is named.
+ */
+function featureDependencyGraphRepairFacts(
+  schedulability: FeatureSchedulability,
+): DependencyGraphRepairFacts | undefined {
+  const dependency = schedulability.dependency
+  if (dependency === undefined) return undefined
+  if (dependency.state !== 'cycle' && dependency.state !== 'unresolved') return undefined
+  if (schedulability.reason !== 'dependency-cycle'
+    && schedulability.reason !== 'dependency-unresolved') return undefined
+  if (dependency.state === 'cycle') {
+    const path = (dependency.path ?? []).length > 0
+      ? [...dependency.path as string[]]
+      : [schedulability.feature, schedulability.feature]
+    const pathText = path.join(' -> ')
+    const members = path.length > 1 ? path.slice(0, -1) : path
+    const involved = [...new Set([schedulability.feature, ...members])]
+    const specs = involved.map(feature => `.scratch/${feature}/spec.md`).join(', ')
+    const phenomenon = [
+      `Feature ${schedulability.feature} is unschedulable: dependency-cycle.`,
+      `Feature dependency cycle: ${pathText}.`,
+      `Features involved: ${involved.join(', ')}.`,
+    ].join(' ')
+    const evidence = `The **Depends on:** lines in ${specs} declare the feature dependency cycle ${pathText} `
+      + `(involved features: ${involved.join(', ')}).`
+    const suggestion = `In feature ${schedulability.feature}, break the declared **Depends on:** cycle ${pathText} `
+      + `by removing one redundant edge from the spec.md of the involved features (${involved.join(', ')}) `
+      + 'and point every remaining reference at an existing feature of this Workspace. '
+      + 'The next schedulability judgement recovers with no state to clear and no restart.'
+    return {
+      task: schedulability.feature,
+      phenomenon,
+      evidence,
+      suggestion,
+    }
+  }
+  const missing = dependency.ref ?? ''
+  const involved = [...new Set([schedulability.feature, ...(missing === '' ? [] : [missing])])]
+  const phenomenon = [
+    `Feature ${schedulability.feature} is unschedulable: dependency-unresolved.`,
+    ...(missing === '' ? [] : [`Missing feature: ${missing}.`]),
+    `Features involved: ${involved.join(', ')}.`,
+  ].join(' ')
+  const evidence = missing === ''
+    ? `The **Depends on:** line in .scratch/${schedulability.feature}/spec.md names a feature that does not exist `
+      + 'in this Workspace.'
+    : `The **Depends on:** line in .scratch/${schedulability.feature}/spec.md names ${missing}, but no `
+      + `.scratch/${missing} feature directory exists in this Workspace.`
+  const suggestion = `In feature ${schedulability.feature}, fix the **Depends on:** declaration in `
+    + `.scratch/${schedulability.feature}/spec.md so it names an existing feature directory of this Workspace`
+    + `${missing === '' ? '' : `, or remove ${missing}`}. `
+    + 'The next schedulability judgement recovers with no state to clear and no restart.'
+  return {
+    task: schedulability.feature,
+    phenomenon,
+    evidence,
+    suggestion,
+  }
+}
+
+/** The kind of repair a dependency-graph defect asks for. */
+type DependencyGraphRepairKind = 'ticket' | 'spec'
+
+/** One repair-request projection of a schedulability verdict. */
+interface DependencyGraphRepairEntry {
+  kind: DependencyGraphRepairKind
+  facts: DependencyGraphRepairFacts
+  /** Set for a feature cycle shared by every member, so one row names the whole path. */
+  group?: string
+}
+
+/** Every repair a dependency-graph verdict names: ticket graph first, then the feature graph. */
+function dependencyGraphRepairEntries(
+  schedulability: FeatureSchedulability,
+): DependencyGraphRepairEntry[] {
+  const entries: DependencyGraphRepairEntry[] = []
+  const ticket = ticketDependencyGraphRepairFacts(schedulability)
+  if (ticket !== undefined) entries.push({ kind: 'ticket', facts: ticket })
+  const feature = featureDependencyGraphRepairFacts(schedulability)
+  if (feature !== undefined) {
+    const dependency = schedulability.dependency
+    const group = dependency?.state === 'cycle'
+      ? featureCycleGroupKey(dependency.path ?? [])
+      : ''
+    entries.push({ kind: 'spec', facts: feature, ...(group === '' ? {} : { group }) })
+  }
+  return entries
+}
+
+/**
+ * Project one dependency verdict onto the repair request the Domain Lead needs.
+ * Covers both graphs: the ticket `**Blocked by:**` graph (`schedulability.problems`)
+ * and the feature `**Depends on:**` graph (`schedulability.dependency`), whose
+ * cycle / unresolved states carry the full path or the missing feature. A
+ * stale all-`done` cycle is a notice on a runnable verdict and asks for no
+ * repair.
+ * @param schedulability - the shared verdict.
+ * @returns the request facts, or undefined when the verdict is not a graph defect.
+ */
+export function dependencyGraphRepairFacts(
+  schedulability: FeatureSchedulability,
+): DependencyGraphRepairFacts | undefined {
+  return dependencyGraphRepairEntries(schedulability)[0]?.facts
+}
+
 /** The repair-request ledger the sweep records graph defects in. */
 export type DependencyGraphRepairStore = Pick<RepairRequestStore, 'read' | 'run'>
 
@@ -702,12 +827,16 @@ export type DependencyGraphRepairStore = Pick<RepairRequestStore, 'read' | 'run'
 const dependencyGraphRepairStore = new RepairRequestStore()
 
 /**
- * Record one structured repair request per feature whose dependency graph
- * refuses the run, so the Domain Lead who can edit the tickets learns the full
- * path. The ledger's own dedupe key refreshes the open row; an unchanged row is
- * left byte-for-byte untouched instead of being rewritten on every sweep.
+ * Record one structured repair request per graph defect that refuses the run,
+ * so the Domain Lead who can edit the tickets or the `**Depends on:**` spec
+ * learns the full path. Ticket defects use `kind: ticket`. A feature
+ * `**Depends on:**` defect uses `kind: spec`; a cycle shared by several member
+ * features writes one row naming the whole path and every involved feature,
+ * anchored on the lexicographically first member present. The ledger's own dedupe key refreshes
+ * the open row; an unchanged row is left byte-for-byte untouched instead of
+ * being rewritten on every sweep.
  * @param input - the unschedulable rows, the writing controller Session and an optional ledger.
- * @returns the stored requests, one per graph-defect feature.
+ * @returns the stored requests, one per graph defect.
  */
 export async function recordDependencyGraphRepairs(input: {
   unschedulable: readonly PortfolioAutoScheduleUnschedulable[]
@@ -720,12 +849,43 @@ export async function recordDependencyGraphRepairs(input: {
   const store = input.store ?? dependencyGraphRepairStore
   const sessionId = input.requestedBy.trim()
   if (sessionId === '') return []
-  const recorded: RepairRequest[] = []
+  const candidates: Array<{
+    row: PortfolioAutoScheduleUnschedulable
+    entry: DependencyGraphRepairEntry
+  }> = []
   for (const row of input.unschedulable) {
     if (row.feature === '*') continue
-    const facts = dependencyGraphRepairFacts(row.schedulability)
-    if (facts === undefined) continue
-    const key = repairRequestKey(row.workspace, row.feature, facts.task, 'ticket')
+    for (const entry of dependencyGraphRepairEntries(row.schedulability)) {
+      candidates.push({ row, entry })
+    }
+  }
+  // A feature dependency cycle belongs to every member feature. Collapse the
+  // member rows into one request (anchored on the lexicographically first
+  // member present) so the Domain Lead receives the path once, not once per
+  // feature, whatever order the sweep listed them in.
+  const cycleIndexes = new Map<string, number>()
+  const chosen: typeof candidates = []
+  for (const candidate of candidates) {
+    const group = candidate.entry.group
+    if (group === undefined) {
+      chosen.push(candidate)
+      continue
+    }
+    const groupKey = `${candidate.row.workspace}\u0000${group}`
+    const index = cycleIndexes.get(groupKey)
+    if (index === undefined) {
+      cycleIndexes.set(groupKey, chosen.length)
+      chosen.push(candidate)
+      continue
+    }
+    if (candidate.row.feature.localeCompare(chosen[index]!.row.feature) < 0) {
+      chosen[index] = candidate
+    }
+  }
+  const recorded: RepairRequest[] = []
+  for (const { row, entry } of chosen) {
+    const facts = entry.facts
+    const key = repairRequestKey(row.workspace, row.feature, facts.task, entry.kind)
     const state = await store.read()
     const existing = Object.values(state.requests).find(request => (
       request.status === 'open'
@@ -742,7 +902,7 @@ export async function recordDependencyGraphRepairs(input: {
       workspace: row.workspace,
       feature: row.feature,
       task: facts.task,
-      kind: 'ticket',
+      kind: entry.kind,
       risk: 'routine',
       phenomenon: facts.phenomenon,
       evidence: facts.evidence,
