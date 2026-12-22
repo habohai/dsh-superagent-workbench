@@ -99,7 +99,7 @@ test('every console pair display imports the shared formatter instead of concate
     fileURLToPath(new URL('../../src/client/panel.tsx', import.meta.url)),
     'utf8',
   )
-  assert.match(panel, /import \{ portfolioShortId \} from '\.\.\/portfolio-short-id\.js'/u)
+  assert.match(panel, /import \{[^}]*portfolioShortId[^}]*\} from '\.\.\/portfolio-short-id\.js'/u)
   assert.match(panel, /portfolioShortId\(item, authorityOptions\)/u)
   assert.match(panel, /portfolioShortId\(row, authorityOptions\)/u)
   assert.doesNotMatch(panel, /\{row\.workspaceTitle \?\? row\.workspace\} · \{row\.feature\}/u)
