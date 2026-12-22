@@ -64,7 +64,7 @@ import type { WorkspaceVerifyVisibility } from './workspace-verify-config.js'
 export const PORTFOLIO_AUTHORITY_COMMAND_NAME = 'superagent-authority'
 
 /** Chinese text for the `superagent-authority` command description. */
-export const PORTFOLIO_AUTHORITY_COMMAND_DESCRIPTION_ZH = "授予、撤销或读取人类授予的总控 run 权限：选择全部已知 Workspace 的 feature，或所选的 (workspace, feature) 对，或撤销已记录的那一份权限。只有人能授予或撤销；总控和任何其它模型路径都不能给自己授予 run 权限。"
+export const PORTFOLIO_AUTHORITY_COMMAND_DESCRIPTION_ZH = "授予、撤销或读取人类授予的总控 run 权限：选择全部已知 Workspace 的 feature，或所选的 (workspace, feature) 对，或撤销已记录的那一份权限。grant 可带 \"mode\":\"union\" 把所列 pair 并入当前生效的 scope 而不是替换；revoke 可带所选 scope 只移除所列 pair。只有人能授予或撤销；总控和任何其它模型路径都不能给自己授予 run 权限。"
 
 /**
  * Provisional granter label stored in the record. The "who may grant or
@@ -79,11 +79,26 @@ export const PORTFOLIO_AUTHORITY_ACTIONS = ['status', 'options', 'grant', 'revok
 /** One action of the authority command. */
 export type PortfolioAuthorityAction = typeof PORTFOLIO_AUTHORITY_ACTIONS[number]
 
+/**
+ * How one `grant` treats the scope of the recorded authority:
+ * - `replace` (the default) makes the requested scope the whole scope;
+ * - `union` adds the requested pairs to the active recorded scope, keeps
+ *   every existing pair, and leaves an `all` scope as `all`.
+ */
+export type PortfolioAuthorityGrantMode = 'replace' | 'union'
+
 /** Validated JSON request accepted by the command. */
 export interface PortfolioAuthorityCommandRequest {
   action: PortfolioAuthorityAction
+  /**
+   * `grant`: the requested scope (replacement, or the pairs to add with
+   * `mode: 'union'`). `revoke`: when present, a `selected` scope naming the
+   * pairs to remove; when absent the whole recorded authority is revoked.
+   */
   scope?: PortfolioRunAuthorityScope
   reason?: string
+  /** Optional `grant` only: omitted means `replace`. */
+  mode?: PortfolioAuthorityGrantMode
 }
 
 /** Machine-readable refusal codes of the human-only entry point. */
@@ -203,9 +218,17 @@ export interface PortfolioAuthorityGrantResult {
   message: string
 }
 
-/** Successful revoke, or a no-op when no authority was recorded. */
+/**
+ * Outcome of a revoke.
+ *
+ * - `revoked`: the whole record is revoked, including when removing the last
+ *   selected pair emptied the selected scope.
+ * - `removed`: the named pairs were removed from a selected scope that still
+ *   keeps other pairs; the record stays active.
+ * - `none`: nothing was recorded, or the request matched no selected pair.
+ */
 export interface PortfolioAuthorityRevokeResult {
-  status: 'revoked' | 'none'
+  status: 'revoked' | 'removed' | 'none'
   authority?: PortfolioRunAuthorityRecord
   message: string
 }
@@ -234,17 +257,34 @@ export interface PortfolioRunAuthorityOperations {
     agent?: Agent
     workspaceRoot?: string
   }): Promise<PortfolioAuthorityOptionsResult>
-  /** Grant or replace the one record after a human command. */
+  /**
+   * Grant or replace the one record after a human command.
+   *
+   * With `mode: 'union'` the requested pairs are added to the active recorded
+   * scope instead of replacing it. An `all` scope (recorded or requested)
+   * always stays `all`; a pair already in the scope is a no-op. A revoked
+   * record is not unioned with: the fresh grant starts from the requested
+   * scope so a human's old revoke is never silently revived.
+   */
   grant(input: {
     agent: Agent
     commandId: string
     scope: PortfolioRunAuthorityScope
+    mode?: PortfolioAuthorityGrantMode
     signal?: AbortSignal
   }): Promise<PortfolioAuthorityGrantResult>
-  /** Revoke the one record after a human command; only new starts are blocked. */
+  /**
+   * Revoke after a human command; only new starts are blocked.
+   *
+   * With `scope` (a `selected` list) only those pairs are removed from the
+   * recorded selected scope; removing the last pair revokes the whole record.
+   * A pair not in the scope is a no-op. Without `scope` the whole record is
+   * revoked as before.
+   */
   revoke(input: {
     agent: Agent
     commandId: string
+    scope?: PortfolioRunAuthorityScope
     reason?: string
     signal?: AbortSignal
   }): Promise<PortfolioAuthorityRevokeResult>
@@ -290,7 +330,7 @@ export function parsePortfolioAuthorityCommandInput(
   if (!isRecord(parsed)) {
     throw new PortfolioAuthorityError('invalid-request', 'Run-authority command input must be a JSON object.')
   }
-  const allowed = new Set(['action', 'scope', 'reason'])
+  const allowed = new Set(['action', 'scope', 'reason', 'mode'])
   for (const key of Object.keys(parsed)) {
     if (!allowed.has(key)) {
       throw new PortfolioAuthorityError(
@@ -308,12 +348,19 @@ export function parsePortfolioAuthorityCommandInput(
   const action = parsed.action
   const scope = parsed.scope
   const reason = parsed.reason
+  const mode = parsed.mode
   if (reason !== undefined
     && (typeof reason !== 'string' || reason.length > 2000)) {
     throw new PortfolioAuthorityError('invalid-request', 'reason must be a string of at most 2000 characters.')
   }
   if (reason !== undefined && action !== 'revoke') {
     throw new PortfolioAuthorityError('invalid-request', `reason is only supported for revoke, not ${action}.`)
+  }
+  if (mode !== undefined && mode !== 'replace' && mode !== 'union') {
+    throw new PortfolioAuthorityError('invalid-request', 'mode must be "replace" or "union".')
+  }
+  if (mode !== undefined && action !== 'grant') {
+    throw new PortfolioAuthorityError('invalid-request', `mode is only supported for grant, not ${action}.`)
   }
   if (action === 'grant') {
     if (scope === undefined) {
@@ -325,10 +372,35 @@ export function parsePortfolioAuthorityCommandInput(
     } catch (error) {
       throw new PortfolioAuthorityError('invalid-request', errorText(error))
     }
-    return { action, scope: normalized }
+    return {
+      action,
+      scope: normalized,
+      ...(mode === undefined ? {} : { mode }),
+    }
   }
   if (scope !== undefined) {
-    throw new PortfolioAuthorityError('invalid-request', `scope is only supported for grant, not ${action}.`)
+    if (action !== 'revoke') {
+      throw new PortfolioAuthorityError('invalid-request', `scope is only supported for grant or revoke, not ${action}.`)
+    }
+    // A revoke scope is the list of selected pairs to remove; the whole record
+    // is revoked only when no scope is named.
+    let normalized
+    try {
+      normalized = normalizePortfolioRunAuthorityScope(scope as PortfolioRunAuthorityScope)
+    } catch (error) {
+      throw new PortfolioAuthorityError('invalid-request', errorText(error))
+    }
+    if (normalized.kind !== 'selected') {
+      throw new PortfolioAuthorityError(
+        'invalid-request',
+        'A revoke scope must be a selected list of (workspace, feature) pairs to remove.',
+      )
+    }
+    return {
+      action,
+      scope: normalized,
+      ...(reason === undefined || reason.trim() === '' ? {} : { reason: reason.trim() }),
+    }
   }
   if (action === 'revoke' && reason !== undefined && reason.trim() !== '') {
     return { action, reason: reason.trim() }
@@ -564,6 +636,47 @@ async function canonicalizeSelectedScopeRoots(
   return { kind: 'selected', items }
 }
 
+function sameAuthorityItem(left: PortfolioRunAuthorityItem, right: PortfolioRunAuthorityItem): boolean {
+  return left.workspace === right.workspace && left.feature === right.feature
+}
+
+/**
+ * Union one requested grant scope into the scope of the recorded active
+ * authority. `all` on either side stays `all`; selected pairs keep the
+ * recorded order and the requested pairs that are not already named are
+ * appended, so granting an already-covered pair is idempotent and never drops
+ * another pair.
+ * @param recorded - scope of the active recorded authority.
+ * @param requested - normalized scope of this union grant.
+ * @returns the union scope; neither input is modified.
+ */
+export function unionPortfolioRunAuthorityScope(
+  recorded: PortfolioRunAuthorityScope,
+  requested: PortfolioRunAuthorityScope,
+): PortfolioRunAuthorityScope {
+  if (recorded.kind === 'all' || requested.kind === 'all') return { kind: 'all' }
+  const items: PortfolioRunAuthorityItem[] = recorded.items.map(item => ({
+    workspace: item.workspace,
+    feature: item.feature,
+  }))
+  for (const item of requested.items) {
+    if (!items.some(existing => sameAuthorityItem(existing, item))) {
+      items.push({ workspace: item.workspace, feature: item.feature })
+    }
+  }
+  return { kind: 'selected', items }
+}
+
+/** Whether two normalized scopes name the same pairs (order-insensitive for selected). */
+function sameAuthorityScope(
+  left: PortfolioRunAuthorityScope,
+  right: PortfolioRunAuthorityScope,
+): boolean {
+  if (left.kind === 'all' || right.kind === 'all') return left.kind === right.kind
+  if (left.items.length !== right.items.length) return false
+  return left.items.every(item => right.items.some(other => sameAuthorityItem(item, other)))
+}
+
 /**
  * The minimal Workspace list the short-id formatter needs: every known root
  * and its display title. One place so status / grant results and their
@@ -639,6 +752,107 @@ export function createPortfolioRunAuthorityOperations(
       })
     }
     return states
+  }
+
+  /**
+   * Remove only the named selected pairs from the recorded scope.
+   *
+   * A pair that is not named by the recorded selected scope is a no-op (also
+   * when the record is revoked, missing or `all`, where no single pair can be
+   * removed). Removing the last selected pair revokes the whole record,
+   * exactly like the record-wide revoke.
+   */
+  async function revokeSelectedScope(
+    scope: PortfolioRunAuthorityScope,
+    reason: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<PortfolioAuthorityRevokeResult> {
+    let requested
+    try {
+      requested = normalizePortfolioRunAuthorityScope(scope)
+    } catch (error) {
+      throw new PortfolioAuthorityError('invalid-request', errorText(error))
+    }
+    if (requested.kind !== 'selected') {
+      throw new PortfolioAuthorityError(
+        'invalid-request',
+        'A revoke scope must be a selected list of (workspace, feature) pairs to remove.',
+      )
+    }
+    let canonical
+    try {
+      canonical = await canonicalizeSelectedScopeRoots(requested, workspace, signal)
+    } catch (error) {
+      if (error instanceof PortfolioAuthorityError && error.code === 'invalid-request') {
+        // A root this plugin does not know cannot be part of a recorded scope
+        // either: removing it is a no-op, not an error.
+        return {
+          status: 'none',
+          message: 'That Workspace root is not a known Superagent Workspace; no recorded scope was changed.',
+        }
+      }
+      throw error
+    }
+    signal?.throwIfAborted()
+    if (canonical.kind !== 'selected') {
+      throw new PortfolioAuthorityError(
+        'invalid-request',
+        'A revoke scope must be a selected list of (workspace, feature) pairs to remove.',
+      )
+    }
+    const removing = new Set(canonical.items.map(item => `${item.workspace}\u0000${item.feature}`))
+    return await store.run<PortfolioAuthorityRevokeResult>(async (state) => {
+      const current = state.authority
+      if (current === undefined) {
+        return {
+          status: 'none',
+          message: 'No Portfolio Controller run authority is recorded, so there is no pair to remove.',
+        }
+      }
+      if (current.status !== 'active') {
+        return {
+          status: 'none',
+          authority: current,
+          message: 'The recorded Portfolio Controller run authority is already revoked; no pair was removed.',
+        }
+      }
+      if (current.scope.kind !== 'selected') {
+        return {
+          status: 'none',
+          authority: current,
+          message: 'The recorded Portfolio Controller run authority covers all features; '
+            + 'there is no selected pair to remove.',
+        }
+      }
+      const remaining = current.scope.items.filter(item => !removing.has(`${item.workspace}\u0000${item.feature}`))
+      if (remaining.length === current.scope.items.length) {
+        return {
+          status: 'none',
+          authority: current,
+          message: 'The recorded selected scope does not include that (workspace, feature) pair; nothing changed.',
+        }
+      }
+      if (remaining.length === 0) {
+        const record = revokePortfolioRunAuthority(state, {
+          revokedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
+          ...(reason === undefined ? {} : { reason }),
+        })
+        return {
+          status: 'revoked',
+          ...(record === undefined ? {} : { authority: record }),
+          message: 'Removed the last selected pair, so the Portfolio Controller run authority is revoked. '
+            + 'New runs in its scope are refused; runs that already started keep running to completion.',
+        }
+      }
+      current.scope = { kind: 'selected', items: remaining }
+      current.updatedAt = new Date().toISOString()
+      return {
+        status: 'removed',
+        authority: current,
+        message: 'Removed the (workspace, feature) pair from the selected scope; the Portfolio Controller run authority '
+          + `stays active and covers ${describePortfolioRunAuthorityScope(current.scope)}.`,
+      }
+    })
   }
 
   return {
@@ -746,10 +960,26 @@ export function createPortfolioRunAuthorityOperations(
         }
       }
       input.signal?.throwIfAborted()
-      const record = await store.run(async (state) => grantPortfolioRunAuthority(state, {
-        scope: canonicalScope,
-        grantedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
-      }))
+      const mode = input.mode ?? 'replace'
+      const record = await store.run(async (state) => {
+        const recorded = state.authority
+        // A union only adds to the authority that is still active. A revoked
+        // record is a closed decision, so a union grant after it starts a new
+        // record from the requested pairs and never revives an old revoked pair.
+        if (mode === 'union' && recorded !== undefined && recorded.status === 'active') {
+          const merged = unionPortfolioRunAuthorityScope(recorded.scope, canonicalScope)
+          // A pair already covered (or an `all` scope) changes nothing: keep
+          // the record, its id and its updatedAt as they are.
+          if (sameAuthorityScope(recorded.scope, merged)) return recorded
+          recorded.scope = merged
+          recorded.updatedAt = new Date().toISOString()
+          return recorded
+        }
+        return grantPortfolioRunAuthority(state, {
+          scope: canonicalScope,
+          grantedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
+        })
+      })
       const workspaces = await knownShortIdWorkspaces(workspace)
       return {
         status: 'granted',
@@ -766,6 +996,12 @@ export function createPortfolioRunAuthorityOperations(
       input.signal?.throwIfAborted()
       await assertHumanAuthorityCommand(ctx, input.agent, input.commandId)
       input.signal?.throwIfAborted()
+      const reason = typeof input.reason === 'string' && input.reason.trim() !== ''
+        ? input.reason.trim()
+        : undefined
+      if (input.scope !== undefined) {
+        return await revokeSelectedScope(input.scope, reason, input.signal)
+      }
       const current = await store.read()
       if (current.authority === undefined) {
         return {
@@ -773,9 +1009,6 @@ export function createPortfolioRunAuthorityOperations(
           message: 'No Portfolio Controller run authority is recorded, so there is nothing to revoke.',
         }
       }
-      const reason = typeof input.reason === 'string' && input.reason.trim() !== ''
-        ? input.reason.trim()
-        : undefined
       const record = await store.run(async (state) => revokePortfolioRunAuthority(state, {
         revokedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
         ...(reason === undefined ? {} : { reason }),
@@ -816,12 +1049,14 @@ async function executeRequest(
         agent,
         commandId,
         scope: request.scope ?? { kind: 'all' },
+        ...(request.mode === undefined ? {} : { mode: request.mode }),
         signal,
       })
     case 'revoke':
       return await operations.revoke({
         agent,
         commandId,
+        ...(request.scope === undefined ? {} : { scope: request.scope }),
         ...(request.reason === undefined ? {} : { reason: request.reason }),
         signal,
       })
@@ -843,6 +1078,8 @@ export function registerPortfolioAuthorityCommand(
       ctx,
       'Grant, revoke, or read the human-granted Portfolio Controller run authority: choose every feature of '
         + 'every known Workspace or selected (workspace, feature) pairs, or revoke the one recorded authority. '
+        + 'A grant can pass "mode":"union" to add its pairs to the active recorded scope instead of replacing it, '
+        + 'and a revoke can pass a selected scope to remove only those pairs. '
         + 'Only a human can grant or revoke it; the controller and every other model path cannot grant '
         + 'themselves run authority.', PORTFOLIO_AUTHORITY_COMMAND_DESCRIPTION_ZH,
     ),
