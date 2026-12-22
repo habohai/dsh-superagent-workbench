@@ -531,6 +531,9 @@ export const en = {
   'featureArchive.restoreAria': 'Restore feature {feature}',
   'featureArchive.archiveFailed': 'Could not archive {feature}: {message}',
   'featureArchive.restoreFailed': 'Could not restore {feature}: {message}',
+  // A closed (`done`) feature is left out of the schedulability list; an
+  // `unreviewed` one shows only this quiet hint instead of ticket advice.
+  'schedulability.unreviewed.hint': 'All tickets are done; the overall review is not recorded yet. Record the overall review to close this feature — no ticket work is left.',
   // The schedulability verdict copy is owned by the shared check module, so
   // the Host messages and this panel dictionary cannot drift apart.
   ...FEATURE_SCHEDULABILITY_COPY_EN,
@@ -1054,6 +1057,7 @@ export const zh: Record<MessageKey, string> = {
   'featureArchive.restoreAria': '恢复 feature {feature}',
   'featureArchive.archiveFailed': '无法归档 {feature}：{message}',
   'featureArchive.restoreFailed': '无法恢复 {feature}：{message}',
+  'schedulability.unreviewed.hint': '票都 done 了，还没记录整体评审；去记评审即可收口，不用再改票。',
   ...FEATURE_SCHEDULABILITY_COPY_ZH,
 }
 

@@ -231,20 +231,24 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
     read: WorkspaceRunActivityRead,
     now: number,
   ): readonly ClientSessionPanelActivityItem[] {
-    return read.runs.map((run): ClientSessionPanelActivityItem => {
-      const time = runTimeOf(run)
-      return {
-        id: run.id,
-        status: run.status,
-        text: runTextOf(run, now, deps.t),
-        ...(time === undefined ? {} : { time }),
-        action: { kind: 'expand' },
-        details: { description: runDescriptionOf(run, deps.t) },
-        ...(STOPPABLE_RUN_STATUSES.has(run.runStatus)
-          ? { onStop: stopFunctionOf(state, run.feature) }
-          : {}),
-      }
-    })
+    // The Host already omits archived features from the activity list; this
+    // guard keeps an older / hand-built read from showing one of their runs.
+    return read.runs
+      .filter(run => (run.state?.flags ?? []).includes('archived') !== true)
+      .map((run): ClientSessionPanelActivityItem => {
+        const time = runTimeOf(run)
+        return {
+          id: run.id,
+          status: run.status,
+          text: runTextOf(run, now, deps.t),
+          ...(time === undefined ? {} : { time }),
+          action: { kind: 'expand' },
+          details: { description: runDescriptionOf(run, deps.t) },
+          ...(STOPPABLE_RUN_STATUSES.has(run.runStatus)
+            ? { onStop: stopFunctionOf(state, run.feature) }
+            : {}),
+        }
+      })
   }
 
   function Content(props: RunActivityContentProps): ReactNode {

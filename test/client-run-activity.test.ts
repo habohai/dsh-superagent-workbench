@@ -804,3 +804,15 @@ test('expanded stop control confirms twice, then sends the chosen soft or hard s
   })
   unsubscribe()
 })
+
+test('the run activity list omits a run whose featureState is flagged archived', async () => {
+  const clock = createClock()
+  const archived = runFixture({ state: { ...runFixture().state!, stage: 'done', flags: ['archived'] } })
+  const mod = loadClient(async () => jsonResponse(readFixture([archived])), clock)
+  const harness = createClientContext(mod)
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  assert.equal(snapshot.getSnapshot().length, 0, 'an archived feature keeps no run activity item')
+  unsubscribe()
+})

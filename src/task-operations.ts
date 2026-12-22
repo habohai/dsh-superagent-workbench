@@ -59,7 +59,7 @@ import {
 import type { NeedYouOwner, NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
-import { isFeatureArchiveDirectoryName } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
@@ -2156,6 +2156,8 @@ export function createTaskOperations(
     async needYou(input) {
       return await locked(input, async (root) => {
         const tasks: NeedYouTaskRow[] = []
+        /** Archived features are cold storage: no need_you row may name one. */
+        const archivedFeatures = new Set<string>()
         const loadExperience = experienceLoader(root)
         /** Current Task views by id, used by injection B's run rows. */
         const viewById = new Map<string, TaskView>()
@@ -2170,6 +2172,12 @@ export function createTaskOperations(
           try {
             feature = normalizeFeature(name)
           } catch {
+            continue
+          }
+          if (await isFeatureArchived(root, feature)) {
+            // Archived features are cold storage: neither a kept ticket nor a
+            // derived run / failure / lock row may resurface in need_you.
+            archivedFeatures.add(feature)
             continue
           }
           let tickets: LoadedTicket[]
@@ -2350,10 +2358,13 @@ export function createTaskOperations(
           ctx.logger.warn('superagent: reading the verify lock for need_you failed: %o', error)
         }
         
+        const visible = archivedFeatures.size === 0
+          ? tasks
+          : tasks.filter(task => !archivedFeatures.has(task.feature))
         const owner = input.owner
         return {
           workspace: root,
-          tasks: owner === undefined ? tasks : tasks.filter(task => task.owner === owner),
+          tasks: owner === undefined ? visible : visible.filter(task => task.owner === owner),
         }
       })
     },

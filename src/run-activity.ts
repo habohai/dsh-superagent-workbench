@@ -90,9 +90,12 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
         readOrEmpty(() => runs.read(), { runs: {} } as Awaited<ReturnType<typeof runs.read>>),
         readOrEmpty(() => queue.read(), { version: 1, workspaces: {} } as Awaited<ReturnType<typeof queue.read>>),
       ])
-      const projectionByFeature = new Map(
-        [...workspaceState.features, ...workspaceState.archived].map(feature => [feature.feature, feature]),
-      )
+      // An archived feature is cold storage, not active work: a surviving run
+      // record for it must not keep it in the run activity list. Its
+      // projection is left out of the lookup map as well, so no path can
+      // fall back to showing the archived state.
+      const projectionByFeature = new Map(workspaceState.features.map(feature => [feature.feature, feature]))
+      const archivedFeatures = new Set(workspaceState.archived.map(feature => feature.feature))
       const queueRequests = indexQueueRequests(queueState)
       const queuePositionById = indexQueuePositions(queueState)
 
@@ -100,6 +103,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
       // a timestamp tie so the order is total and deterministic.
       const related = Object.values(runState.runs)
         .filter(run => run.workspace === root)
+        .filter(run => !archivedFeatures.has(run.feature))
         .filter(run => run.planningSessionId === input.sessionId || run.owner === input.sessionId)
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.feature.localeCompare(right.feature))
 

@@ -391,6 +391,11 @@ function ticketBoardRows(
   const rows: TicketBoardRow[] = []
   for (const workspace of workspaces) {
     for (const option of workspace.featureStates ?? []) {
+      // An archived feature is not an active requirement: the Host full read
+      // already leaves it out of `featureStates` (it only has the separate
+      // `archived` list), so this guard keeps an older / hand-built response
+      // from putting its tickets back on the board.
+      if (Array.isArray(option.flags) && (option.flags as readonly string[]).includes('archived')) continue
       // A malformed / older payload must never crash the panel: only an array
       // of ticket rows is read, and a row without a string id is skipped.
       const tasks = Array.isArray(option.tasks) ? option.tasks : []
@@ -939,10 +944,33 @@ function schedulabilityVerdictOf(
 }
 
 /**
+ * Whether a feature-state option still belongs in the schedulability list.
+ *
+ * `done` is closed (all tickets done and the overall review passed): listing
+ * it as "not schedulable" with the "finalise a draft / resolve Blocked by"
+ * next step is pure noise. An `archived` feature is no active option either;
+ * the Host full read already skips it from `features` / `featureStates`, so
+ * this is only a guard for an older or hand-built response. `unreviewed`
+ * stays visible with its own "record the overall review" hint instead of the
+ * misleading ticket-advance copy.
+ * @param state - one feature-state projection.
+ * @returns whether the feature gets a schedulability row.
+ */
+function schedulabilityRowVisible(state: PortfolioAuthorityFeatureOption): boolean {
+  return state.stage !== 'done' && !state.flags.includes('archived')
+}
+
+/**
  * Render the one schedulability verdict per feature, straight from the Host's
  * projection: the same check and the same copy the Portfolio Controller
  * prints. This is what keeps a migrated / spec-less feature from turning into
  * a silent "nothing to run": the reason and the next step are always shown.
+ *
+ * Closed (`done`) and archived features are filtered out. The Workspace-level
+ * spec summary counts only the features that survived that filter, and is
+ * suppressed when every feature was filtered away: a fully closed Workspace
+ * is not a spec-less one. `unreviewed` shows only the review hint, never the
+ * draft / Blocked-by next step.
  * @param props - the Workspace options the role may read and the translator.
  * @returns the section, or null while the role-scoped read is still loading.
  */
@@ -964,10 +992,19 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {projected.map((workspace) => {
           const states = workspace.featureStates ?? []
-          const withSpec = states.filter(state => state.hasSpec).length
-          const rows = states
-            .map(state => ({ feature: state.name, verdict: schedulabilityVerdictOf(state) }))
-            .filter(row => row.verdict !== undefined)
+          const visible = states.filter(schedulabilityRowVisible)
+          const withSpec = visible.filter(state => state.hasSpec).length
+          const rows = visible
+            .map(state => ({
+              feature: state.name,
+              stage: state.stage,
+              verdict: state.stage === 'unreviewed' ? undefined : schedulabilityVerdictOf(state),
+            }))
+            .filter(row => row.stage === 'unreviewed' || row.verdict !== undefined)
+          // All features filtered away (only done / archived) is not an empty
+          // or spec-less Workspace: suppress the Workspace-level spec summary
+          // instead of reporting a misleading reason.
+          const allFiltered = states.length > 0 && visible.length === 0
           return (
             <div key={workspace.root} data-schedulability-workspace={workspace.root}>
               <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
@@ -982,66 +1019,83 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
                     {t('schedulability.workspace.empty')}
                   </div>
                 )
-                : withSpec === 0
-                  ? (
+                : allFiltered || withSpec > 0
+                  ? null
+                  : (
                     <div
                       data-schedulability-workspace-no-spec
                       style={{ fontSize: 12, color: labelSecondary, marginTop: 2, overflowWrap: 'anywhere' }}
                     >
-                      {t('schedulability.workspace.noSpec', { count: states.length })}
+                      {t('schedulability.workspace.noSpec', { count: visible.length })}
                     </div>
-                  )
-                  : null}
+                  )}
               {rows.length === 0
                 ? null
                 : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                    {rows.map(({ feature, verdict }) => (
-                      <div
-                        key={feature}
-                        data-schedulability-row={feature}
-                        data-schedulability-reason={verdict!.reason}
-                        style={{ fontSize: 12, overflowWrap: 'anywhere' }}
-                      >
-                        <span style={{ fontWeight: 500 }}>{feature}</span>
-                        {' '}
-                        <span
-                          data-schedulability-verdict={verdict!.schedulable ? 'schedulable' : 'unschedulable'}
-                          style={featureStateBadge}
-                        >
-                          {t(verdict!.schedulable ? 'schedulability.schedulable' : 'schedulability.notSchedulable')}
-                        </span>
-                        {' '}
-                        <span data-schedulability-reason-label style={{ color: labelSecondary }}>
-                          {verdict!.reason === 'runnable'
-                            ? t('schedulability.reason.runnable')
-                            : t(`schedulability.reason.${verdict!.reason}`)}
-                        </span>
-                        <div data-schedulability-next-step style={{ color: labelSecondary }}>
-                          {t(`schedulability.next.${verdict!.nextStep}`)}
-                        </div>
-                        {verdict!.dependency === undefined
-                          ? null
-                          : (
-                            <div data-schedulability-dependency style={{ color: labelSecondary }}>
-                              {renderFeatureDependency(verdict!.dependency, t)}
+                    {rows.map(({ feature, stage, verdict }) => (
+                      stage === 'unreviewed'
+                        ? (
+                          <div
+                            key={feature}
+                            data-schedulability-row={feature}
+                            data-schedulability-stage="unreviewed"
+                            style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                          >
+                            <span style={{ fontWeight: 500 }}>{feature}</span>
+                            {' '}
+                            <span data-schedulability-review-hint style={{ color: labelSecondary }}>
+                              {t('schedulability.unreviewed.hint')}
+                            </span>
+                          </div>
+                        )
+                        : (
+                          <div
+                            key={feature}
+                            data-schedulability-row={feature}
+                            data-schedulability-reason={verdict!.reason}
+                            style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                          >
+                            <span style={{ fontWeight: 500 }}>{feature}</span>
+                            {' '}
+                            <span
+                              data-schedulability-verdict={verdict!.schedulable ? 'schedulable' : 'unschedulable'}
+                              style={featureStateBadge}
+                            >
+                              {t(verdict!.schedulable ? 'schedulability.schedulable' : 'schedulability.notSchedulable')}
+                            </span>
+                            {' '}
+                            <span data-schedulability-reason-label style={{ color: labelSecondary }}>
+                              {verdict!.reason === 'runnable'
+                                ? t('schedulability.reason.runnable')
+                                : t(`schedulability.reason.${verdict!.reason}`)}
+                            </span>
+                            <div data-schedulability-next-step style={{ color: labelSecondary }}>
+                              {t(`schedulability.next.${verdict!.nextStep}`)}
                             </div>
-                          )}
-                        {verdict!.problems === undefined || verdict!.problems.length === 0
-                          ? null
-                          : (
-                            <div data-schedulability-problems style={{ color: labelSecondary }}>
-                              {t('schedulability.problems', {
-                                problems: verdict!.problems.map(problem => (
-                                  t(`schedulability.problem.${problem.code}`, {
-                                    ticket: problem.ticket,
-                                    detail: problem.detail ?? '',
-                                  })
-                                )).join(' '),
-                              })}
-                            </div>
-                          )}
-                      </div>
+                            {verdict!.dependency === undefined
+                              ? null
+                              : (
+                                <div data-schedulability-dependency style={{ color: labelSecondary }}>
+                                  {renderFeatureDependency(verdict!.dependency, t)}
+                                </div>
+                              )}
+                            {verdict!.problems === undefined || verdict!.problems.length === 0
+                              ? null
+                              : (
+                                <div data-schedulability-problems style={{ color: labelSecondary }}>
+                                  {t('schedulability.problems', {
+                                    problems: verdict!.problems.map(problem => (
+                                      t(`schedulability.problem.${problem.code}`, {
+                                        ticket: problem.ticket,
+                                        detail: problem.detail ?? '',
+                                      })
+                                    )).join(' '),
+                                  })}
+                                </div>
+                              )}
+                          </div>
+                        )
                     ))}
                   </div>
                 )}
@@ -2484,7 +2538,7 @@ export function WorkspacePanel({
                                     ? 'in-progress'
                                     : 'selectable'
                               return { feature, state, kind }
-                            })
+                            }).filter(row => row.state?.flags.includes('archived') !== true)
                             const selectableRows = rows.filter(row => row.kind === 'selectable')
                             const inProgressRows = rows.filter(row => row.kind === 'in-progress')
                             const emptyRows = rows.filter(row => row.kind === 'empty')
