@@ -666,14 +666,18 @@ test('expands into ticket rows: number, ellipsized title, state icon, 28px heigh
   await renderContent(harness, { sessionId: 'session-1', itemId: item.id, t }, (container) => {
     const rows = Array.from(container.querySelectorAll('[data-run-activity-ticket]'))
     assert.equal(rows.length, 4)
-    assert.deepEqual(rows.map(row => row.getAttribute('data-run-activity-ticket')), [
-      'demo/01', 'demo/02', 'demo/03', 'demo/04',
-    ])
+    assert.deepEqual(
+      rows.map(row => row.getAttribute('data-run-activity-ticket')),
+      ['demo/04', 'demo/03', 'demo/02', 'demo/01'],
+      'the expanded ticket list is newest first: the highest ticket number is on top',
+    )
     assert.deepEqual(rows.map(row => row.getAttribute('data-ticket-state')), [
-      'running', 'attention', 'waiting', 'done',
+      'done', 'waiting', 'attention', 'running',
     ])
-    assert.match(rows[0]!.textContent ?? '', /01/)
-    assert.match(rows[0]!.textContent ?? '', /Ready ticket with a deliberately very long title/)
+    const longRow = rows.find(row => row.getAttribute('data-run-activity-ticket') === 'demo/01')
+    assert.ok(longRow, 'the lowest ticket number is the last row')
+    assert.match(longRow!.textContent ?? '', /01/)
+    assert.match(longRow!.textContent ?? '', /Ready ticket with a deliberately very long title/)
     for (const row of rows) {
       assert.equal((row as HTMLElement).style.height, '28px', 'every ticket row keeps the 28px height')
       assert.ok(row.querySelector('[data-run-activity-ticket-number]'))

@@ -1178,6 +1178,12 @@ test('the orchestrator workbench is a read-only view of its own run with its own
       'a dropped ticket reads as a human cancellation, not as raw English state')
     assert.match(section.textContent ?? '', /Ticket progress: 1\/2|票进度：1\/2/u)
     assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 3)
+    assert.deepEqual(
+      Array.from(container.querySelectorAll<HTMLElement>('[data-role-view-ticket]'))
+        .map(node => node.getAttribute('data-role-view-ticket')),
+      ['demo/04', 'demo/02', 'demo/01'],
+      'Run detail ticket progress lists the highest ticket number first',
+    )
     assert.equal(
       container.querySelectorAll('button, input, select, textarea').length,
       0,
