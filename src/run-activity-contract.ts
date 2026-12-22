@@ -85,6 +85,18 @@ export interface RunActivityWaiting {
   requests: RunActivityWaitingRequest[]
 }
 
+/** One detailed queue-waiting progress line from the run record's `progress.activity`. */
+export interface RunActivityProgressEntry {
+  /** RFC 3339 time the line was recorded. */
+  at: string
+  /** Queue request the line belongs to. */
+  requestId: string
+  /** Queue stage the line describes (`preparing` / `merging` / `verifying` / `cleanup` / `done`). */
+  phase: string
+  /** Human-readable line recorded while the run waited (stage, elapsed, output tail, queue position). */
+  text: string
+}
+
 /** One run row: the feature-state projection plus its own tickets. */
 export interface RunActivityRun {
   /** Stable activity item id for this run (`run:<feature>`). */
@@ -112,6 +124,13 @@ export interface RunActivityRun {
   stopMessage?: string
   /** Set while the run is suspended; the real wait object, never a synthesized one. */
   waiting?: RunActivityWaiting
+  /**
+   * Queue-waiting progress lines from the run record's `progress.activity`,
+   * oldest first and bounded. This is the panel fallback for the orchestrator
+   * Session event stream: the current DSH exposes no plugin-record append API
+   * this plugin may call. Absent when the run recorded no activity.
+   */
+  activity?: RunActivityProgressEntry[]
   tickets: RunActivityTicket[]
 }
 
@@ -260,6 +279,14 @@ function isRunActivityWaiting(value: unknown): value is RunActivityWaiting {
   return Array.isArray(value.requests) && value.requests.every(isRunActivityWaitingRequest)
 }
 
+function isRunActivityProgressEntry(value: unknown): value is RunActivityProgressEntry {
+  if (!isRecord(value)) return false
+  for (const key of ['at', 'requestId', 'phase', 'text']) {
+    if (typeof value[key] !== 'string') return false
+  }
+  return true
+}
+
 function isRunActivityRun(value: unknown): value is RunActivityRun {
   if (!isRecord(value)) return false
   for (const key of ['id', 'feature', 'orchestrator', 'runStatus', 'startedAt', 'updatedAt']) {
@@ -271,6 +298,10 @@ function isRunActivityRun(value: unknown): value is RunActivityRun {
     if (value[key] !== undefined && typeof value[key] !== 'string') return false
   }
   if (value.waiting !== undefined && !isRunActivityWaiting(value.waiting)) return false
+  if (
+    value.activity !== undefined
+    && (!Array.isArray(value.activity) || !value.activity.every(isRunActivityProgressEntry))
+  ) return false
   return Array.isArray(value.tickets) && value.tickets.every(isRunActivityTicket)
 }
 

@@ -694,6 +694,52 @@ test('expands into ticket rows: number, ellipsized title, state icon, 28px heigh
   unsubscribe()
 })
 
+test('the expanded Runs body renders the progress.activity fallback entries with zh and en copy', async () => {
+  const clock = createClock()
+  const activity: NonNullable<RunActivityRun['activity']> = [
+    {
+      at: iso(clock.now() - 4_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      text: '[queue] integrate 02 → verifying (pnpm check) · 4s elapsed',
+    },
+    {
+      at: iso(clock.now() - 3_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      text: '[queue] 02 output: ✓ 512 tests passed · 5s elapsed',
+    },
+  ]
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({ activity })])), clock)
+  const harness = createClientContext(mod, 'en')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+  assert.equal(item.text.includes('✓ 512 tests passed'), false, 'the one-line summary still never names the output tail')
+
+  for (const [language, title, fallbackPattern] of [
+    ['en', 'Waiting progress (fallback)', /not written to the Session event stream/i],
+    ['zh', '等待进度（fallback）', /未写入 Session 事件流/],
+  ] as const) {
+    await renderContent(
+      harness,
+      { sessionId: 'session-1', itemId: item.id, t: translator(mod.messages[language]) },
+      (container) => {
+        assert.ok(container.querySelector('[data-run-activity-progress]'), 'the expanded body shows the fallback log')
+        assert.equal(container.querySelector('[data-run-activity-progress-title]')?.textContent, title)
+        assert.match(container.querySelector('[data-run-activity-progress-fallback]')?.textContent ?? '', fallbackPattern)
+        const entries = Array.from(container.querySelectorAll('[data-run-activity-progress-entry]'))
+        assert.equal(entries.length, 2, 'every recorded progress.activity entry is rendered')
+        assert.deepEqual(entries.map(entry => entry.getAttribute('data-progress-phase')), ['verifying', 'verifying'])
+        assert.match(entries[0]!.textContent ?? '', /integrate 02 → verifying \(pnpm check\) · 4s elapsed/)
+        assert.match(entries[1]!.textContent ?? '', /✓ 512 tests passed/)
+      },
+    )
+  }
+  unsubscribe()
+})
+
 test('an inactive run has no built-in stop callback; a running run exposes the soft stop through superagent_run', async () => {
   const clock = createClock()
   const mod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)

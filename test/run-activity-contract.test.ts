@@ -109,6 +109,32 @@ const validRead = {
   }],
 }
 
+test('the activity read carries bounded queue-progress fallback entries and rejects malformed ones', () => {
+  const entry = {
+    at: '2026-01-01T00:00:02.000Z',
+    requestId: 'queue-1',
+    phase: 'verifying',
+    text: '[queue] integrate 02 → verifying (pnpm check) · 4s elapsed',
+  }
+  const withActivity = {
+    ...validRead,
+    runs: [{ ...validRead.runs[0], activity: [entry] }],
+  }
+  assert.equal(isWorkspaceRunActivityRead(withActivity), true)
+  assert.equal(
+    isWorkspaceRunActivityRead({
+      ...validRead,
+      runs: [{ ...validRead.runs[0], activity: [{ ...entry, text: 42 }] }],
+    }),
+    false,
+    'an entry without the recorded text is not half-rendered',
+  )
+  assert.equal(
+    isWorkspaceRunActivityRead({ ...validRead, runs: [{ ...validRead.runs[0], activity: 'nope' }] }),
+    false,
+  )
+})
+
 test('the activity read validator accepts the contract shape and rejects half-understood runs', () => {
   assert.equal(isWorkspaceRunActivityRead(validRead), true)
   assert.equal(isWorkspaceRunActivityRead({ ...validRead, runs: 'nope' }), false)

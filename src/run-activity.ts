@@ -29,6 +29,7 @@ import {
   ticketActivityStatusOf,
 } from './run-activity-contract.js'
 import type {
+  RunActivityProgressEntry,
   RunActivityRun,
   RunActivityTicket,
   RunActivityWaiting,
@@ -37,6 +38,7 @@ import type {
 } from './run-activity-contract.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
+import { RUN_PROGRESS_ACTIVITY_LIMIT } from './workspace-run/plan.js'
 import type { TaskOperations } from './task-operations.js'
 
 /** Input of one run activity read. */
@@ -104,6 +106,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
         const projection = projectionByFeature.get(run.feature)
         const tickets = await readTickets(sources.tasks, input, run)
         const waiting = waitingOf(run, queueRequests, queuePositionById)
+        const activity = progressActivityOf(run)
         items.push({
           id: `run:${run.feature}`,
           feature: run.feature,
@@ -122,12 +125,34 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
           ...(run.waitReason === undefined ? {} : { waitReason: run.waitReason }),
           ...(run.stopMessage === undefined ? {} : { stopMessage: run.stopMessage }),
           ...(waiting === undefined ? {} : { waiting }),
+          ...(activity.length === 0 ? {} : { activity }),
           tickets,
         })
       }
       return { workspace: root, sessionId: input.sessionId, runs: items }
     },
   }
+}
+
+/**
+ * Copy the detailed queue-waiting progress lines of a run record for the
+ * panel, keeping only valid entries and the newest bounded slice. The lines
+ * stay a fallback for the orchestrator Session event stream: they are read
+ * from `run.progress.activity`, never appended as a Session event.
+ * @param run - the run record.
+ * @returns bounded valid progress entries, oldest first.
+ */
+function progressActivityOf(run: WorkspaceRunRecord): RunActivityProgressEntry[] {
+  const raw = run.progress?.activity
+  if (!Array.isArray(raw)) return []
+  const entries: RunActivityProgressEntry[] = []
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object') continue
+    const { at, requestId, phase, text } = entry as Partial<RunActivityProgressEntry>
+    if (typeof at !== 'string' || typeof requestId !== 'string' || typeof phase !== 'string' || typeof text !== 'string') continue
+    entries.push({ at, requestId, phase, text })
+  }
+  return entries.slice(-RUN_PROGRESS_ACTIVITY_LIMIT)
 }
 
 /**

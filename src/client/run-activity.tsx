@@ -36,6 +36,7 @@ import {
   ticketActivityStatusOf,
 } from '../run-activity-contract.js'
 import type {
+  RunActivityProgressEntry,
   RunActivityRun,
   RunActivityStatus,
   RunActivityTicket,
@@ -496,8 +497,73 @@ function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): 
             {run.tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
           </ul>
         )}
+      {(run.activity?.length ?? 0) > 0
+        ? <RunActivityProgress entries={run.activity ?? []} t={t} />
+        : null}
       <RunStopControl run={run} sessionId={sessionId} stopRun={stopRun} t={t} />
     </div>
+  )
+}
+
+/** HH:MM:SS of a recorded time in the reader's local clock; the ISO value stays in `title`. */
+function progressClock(at: string): string {
+  const parsed = isoMs(at)
+  if (parsed === undefined) return at
+  const date = new Date(parsed)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/**
+ * The expanded body's bounded waiting-progress log, read from the run record's
+ * `progress.activity`. This is the labelled fallback while DSH offers no
+ * plugin-record append API this plugin may call: the entries never enter the
+ * orchestrator Session event stream, messages, or model context.
+ */
+function RunActivityProgress({
+  entries,
+  t,
+}: {
+  readonly entries: readonly RunActivityProgressEntry[]
+  readonly t: Translator
+}): ReactNode {
+  return (
+    <section
+      data-run-activity-progress=""
+      aria-label={t('activity.progress.title')}
+      style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)', fontSize: 12 }}
+    >
+      <div data-run-activity-progress-title="" style={{ fontWeight: 600 }}>
+        {t('activity.progress.title')}
+      </div>
+      <div data-run-activity-progress-fallback="" style={{ opacity: 0.75, marginBottom: 4 }}>
+        {t('activity.progress.fallback')}
+      </div>
+      <ol data-run-activity-progress-list="" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+        {entries.map((entry, index) => (
+          <li
+            key={`${entry.requestId}:${entry.at}:${index}`}
+            data-run-activity-progress-entry=""
+            data-progress-phase={entry.phase}
+            style={{ display: 'flex', gap: 6, alignItems: 'baseline', minWidth: 0 }}
+          >
+            <time
+              dateTime={entry.at}
+              title={entry.at}
+              style={{ flex: 'none', fontVariantNumeric: 'tabular-nums', opacity: 0.75 }}
+            >
+              {progressClock(entry.at)}
+            </time>
+            <span
+              data-run-activity-progress-text=""
+              style={{ flex: '1 1 auto', minWidth: 0, overflowWrap: 'anywhere' }}
+            >
+              {singleLine(entry.text)}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
   )
 }
 
