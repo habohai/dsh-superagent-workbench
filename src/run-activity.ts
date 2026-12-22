@@ -168,8 +168,9 @@ function progressActivityOf(run: WorkspaceRunRecord): RunActivityProgressEntry[]
  * @param tasks - shared Task listing.
  * @param input - acting Agent and read signal.
  * @param run - the run whose feature owns the tickets.
- * @returns the ticket rows with the newest (highest) ticket number first,
- * empty when the feature has no readable tickets.
+ * @returns the ticket rows with non-terminal tickets first and the highest
+ * ticket number on top of each group, empty when the feature has no readable
+ * tickets.
  */
 async function readTickets(
   tasks: WorkspaceRunActivitySources['tasks'],
@@ -191,10 +192,13 @@ async function readTickets(
         stage: task.stage,
         state: ticketActivityStatusOf(task.execution),
       }))
-      // Newest first: the Task listing is ticket-number ascending, while a
-      // run's ticket progress reads top-down with the highest number on top.
+      // Non-terminal tickets first, then newest first inside each group: the
+      // Task listing is ticket-number ascending, while a run's ticket progress
+      // reads top-down with the highest number on top. done / dropped are the
+      // terminal executions; everything else is still work.
       .sort((left, right) => (
-        right.number.localeCompare(left.number, undefined, { numeric: true })
+        terminalTicketRank(left.execution) - terminalTicketRank(right.execution)
+        || right.number.localeCompare(left.number, undefined, { numeric: true })
         || left.id.localeCompare(right.id)
       ))
   } catch (error) {
@@ -203,6 +207,11 @@ async function readTickets(
     // that no longer parses, must not hide the run row itself.
     return []
   }
+}
+
+/** Terminal ticket executions sort after every non-terminal one. */
+function terminalTicketRank(execution: string): number {
+  return execution === 'done' || execution === 'dropped' ? 1 : 0
 }
 
 /**
