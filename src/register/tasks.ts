@@ -461,6 +461,7 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     worktrees: worktreeOperations,
     git,
     verify: shared.config.verify,
+    outputTailLines: shared.config.run.outputTailLines,
   })
   const externalIssueOperations = createExternalIssueOperations(ctx, {
     workspace: workspaceOperations,

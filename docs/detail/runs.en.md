@@ -190,6 +190,12 @@ Back to the [DETAIL index](../DETAIL.en.md). This file covers only the `/workspa
 - `orchestrator.ts`: grant issue / status / stop / delegate, suspended-run wake messages (suppressed while an in-process blocked waiter exists; kept after abort / Host restart), the Host-restart `recoverWaitingIntegrationRuns` scan, and orchestrator terminal-report handling.
 - `operations.ts`: resolves store/heartbeat defaults, creates the shared runtime, and assembles the domains above.
 
+### Queue-item and orchestrator current activity (agent-robustness/38)
+
+A queue request now records `phase` (`preparing` / `merging` / `verifying` / `cleanup` / `done`), `phaseAt`, `detail` (for example the verification command), `heartbeatAt`, and `outputTail`. Claiming a request enters `preparing`; the runner writes stage changes through its progress callback. Capturing the verification output refreshes `heartbeatAt`, and `outputTail` keeps only the trailing `run.outputTailLines` lines (default 20, configurable, with a per-line bound), so the queue file never grows with the command's whole output. A settled request records `done`, clears `detail`, and keeps the tail for a person to read.
+
+While `suspendOrWait` blocks, the run loop subscribes to queue progress and records the stage transition, elapsed time, most recent output line, and queue-position changes as bounded `progress.activity` entries (at most 40). Those entries live in the run record only: they write **no Session event, send no message, and enter no model context**, so they cannot wake the model. This is the documented fallback for the orchestrator Session event stream while the plugin has no safe plugin-record append API. The panel read path only reads queue/run data; it writes no file and sends no command.
+
 Recovery remains in the existing `src/run-recovery-operations.ts` (it was never part of this 3506-line file and is unchanged by this split). The split only moves code and adjusts imports/scoping: criteria, log text, error codes, state transitions, and timing are unchanged.
 
 ### By-domain registration (`src/register/`)

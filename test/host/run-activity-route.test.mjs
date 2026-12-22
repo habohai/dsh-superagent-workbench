@@ -203,6 +203,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
       progress: progress([
         { requestId: 'request-integrate', purpose: 'integrate', taskId: '01' },
         { requestId: 'request-queue-missing', purpose: 'verify', taskId: '02' },
+        { requestId: 'request-queued', purpose: 'integrate', taskId: '02' },
       ]),
     },
     // Waiting for the overall review: no queue request exists for this wait.
@@ -266,6 +267,22 @@ test('the activity read projects this Session\'s runs with the shared state proj
           createdAt: queueStartedAt,
           updatedAt: now,
           startedAt: queueStartedAt,
+          phase: 'verifying',
+          phaseAt: now,
+          detail: 'pnpm check',
+          heartbeatAt: now,
+        }, {
+          id: 'request-queued',
+          kind: 'integrate',
+          workspace: canonical,
+          feature: 'demo',
+          task: '02',
+          submitter: agent.id,
+          status: 'queued',
+          attempts: 0,
+          result: null,
+          createdAt: now,
+          updatedAt: now,
         }],
       },
     },
@@ -306,6 +323,9 @@ test('the activity read projects this Session\'s runs with the shared state proj
         task: '01',
         status: 'running',
         startedAt: queueStartedAt,
+        phase: 'verifying',
+        detail: 'pnpm check',
+        heartbeatAt: now,
       },
       // The queue record no longer exists: the pending entry is still the
       // real wait object, with its own purpose and taskId and no invented time.
@@ -313,6 +333,15 @@ test('the activity read projects this Session\'s runs with the shared state proj
         requestId: 'request-queue-missing',
         kind: 'verify',
         task: '02',
+      },
+      // A queued request carries its real 1-based position (the running
+      // request is first in the integration lane).
+      {
+        requestId: 'request-queued',
+        kind: 'integrate',
+        task: '02',
+        status: 'queued',
+        position: 2,
       },
     ],
   })
@@ -369,6 +398,20 @@ test('the activity read projects this Session\'s runs with the shared state proj
     0,
     'the activity read never logs a panel command',
   )
+
+  // A damaged queue file degrades: the run row and its ticket rows survive,
+  // the wait keeps the pending ids, and the read does not throw.
+  await writeFile(join(host.home, 'data', STATE_DIR, 'integration-queue.json'), '{not json', 'utf8')
+  const degraded = await readRoute({ sessionId: agent.id, action: 'activity' })
+  assert.equal(degraded.status, 200, degraded.text)
+  const degradedDemo = degraded.value.runs.find(run => run.feature === 'demo')
+  assert.ok(degradedDemo, 'the run row is still projected without queue data')
+  assert.equal(degradedDemo.runStatus, 'waiting-integration')
+  assert.deepEqual(degradedDemo.waiting.requests, [
+    { requestId: 'request-integrate', kind: 'integrate', task: '01' },
+    { requestId: 'request-queue-missing', kind: 'verify', task: '02' },
+    { requestId: 'request-queued', kind: 'integrate', task: '02' },
+  ], 'the pending entries still name the wait, without invented queue facts')
 })
 
 test('the activity read keeps the read-route admission and rejects malformed queries and non-Domain Leads', async () => {

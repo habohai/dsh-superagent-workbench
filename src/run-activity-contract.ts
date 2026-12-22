@@ -61,6 +61,20 @@ export interface RunActivityWaitingRequest {
   status?: string
   /** Queue record start time; the elapsed time shown on the row counts from here. */
   startedAt?: string
+  /**
+   * Stage reported by the queue consumer (`preparing` / `merging` / `verifying`
+   * / `cleanup` / `done`); absent for an older queue record.
+   */
+  phase?: string
+  /** Short subject of the stage (for example the verification command). */
+  detail?: string
+  /** Latest moment the request made progress; the panel does not invent one. */
+  heartbeatAt?: string
+  /**
+   * 1-based position among the lane's non-terminal requests, for a queued
+   * request only. The panel shows it as "第 N 位".
+   */
+  position?: number
 }
 
 /** Why a run is suspended and which queue requests it waits for. */
@@ -233,6 +247,10 @@ function isRunActivityWaitingRequest(value: unknown): value is RunActivityWaitin
   if (typeof value.requestId !== 'string' || typeof value.kind !== 'string' || typeof value.task !== 'string') return false
   if (value.status !== undefined && typeof value.status !== 'string') return false
   if (value.startedAt !== undefined && typeof value.startedAt !== 'string') return false
+  for (const key of ['phase', 'detail', 'heartbeatAt'] as const) {
+    if (value[key] !== undefined && typeof value[key] !== 'string') return false
+  }
+  if (value.position !== undefined && (typeof value.position !== 'number' || !Number.isFinite(value.position))) return false
   return true
 }
 

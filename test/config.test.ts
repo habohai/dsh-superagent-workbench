@@ -7,7 +7,7 @@ import { normalizeQuietHoursConfig } from '../src/notification-quiet-hours.js'
 const validate = Config as unknown as (value: unknown) => {
   worker: { maxConcurrent: number; globalMaxConcurrent: number }
   git: { timeoutMs: number; concurrency: number }
-  run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number }
+  run: { heartbeatIntervalMs: number; heartbeatTimeoutMs: number; outputTailLines: number }
   verify: { timing: string; repos: Record<string, { command: string; timeoutMs: number }> }
   notify: {
     coalesce: { windowMs: number; maxEvents: number }
@@ -29,7 +29,7 @@ describe('Config', () => {
     assert.deepEqual(validate({}), {
       worker: { maxConcurrent: 3, globalMaxConcurrent: 6 },
       git: { timeoutMs: 120_000, concurrency: 4 },
-      run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 },
+      run: { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
       notify: DEFAULT_NOTIFY_CONFIG,
     })
@@ -39,11 +39,11 @@ describe('Config', () => {
     assert.deepEqual(validate({
       worker: { maxConcurrent: 64, globalMaxConcurrent: 12 },
       git: { timeoutMs: 900_000, concurrency: 32 },
-      run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000 },
+      run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
     }), {
       worker: { maxConcurrent: 64, globalMaxConcurrent: 12 },
       git: { timeoutMs: 900_000, concurrency: 32 },
-      run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000 },
+      run: { heartbeatIntervalMs: 5_000, heartbeatTimeoutMs: 15_000, outputTailLines: 20 },
       verify: { timing: 'each', repos: {} },
       notify: DEFAULT_NOTIFY_CONFIG,
     })
@@ -51,7 +51,7 @@ describe('Config', () => {
 
   test('fills an omitted heartbeat value from its default', () => {
     assert.deepEqual(validate({ run: { heartbeatTimeoutMs: 20_000 } }).run,
-      { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 20_000 })
+      { heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 20_000, outputTailLines: 20 })
   })
 
   test('rejects invalid worker concurrency', () => {
@@ -86,6 +86,19 @@ describe('Config', () => {
     assert.throws(
       () => validate({ git: { timeoutMs: 120_000, concurrency: 33 } }),
       /git\.concurrency/,
+    )
+  })
+
+  test('accepts a configured verification output tail and rejects an unbounded one', () => {
+    assert.equal(validate({ run: { outputTailLines: 5 } }).run.outputTailLines, 5)
+    assert.equal(validate({ run: {} }).run.outputTailLines, 20)
+    assert.throws(
+      () => validate({ run: { outputTailLines: 0 } }),
+      /run\.outputTailLines/,
+    )
+    assert.throws(
+      () => validate({ run: { outputTailLines: 201 } }),
+      /run\.outputTailLines/,
     )
   })
 

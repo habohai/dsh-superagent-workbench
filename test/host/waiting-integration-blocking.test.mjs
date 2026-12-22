@@ -636,6 +636,13 @@ process.exit(0)
       const record = await readRecord()
       assert.equal(record.grantId, grantId)
       assert.equal(record.owner, orchestratorId)
+      // The run record and the grant live in two stores: `completed` is written
+      // before the grant is revoked, so wait for the revocation instead of
+      // asserting it the instant the run record flips.
+      await waitUntil(
+        async () => (await new secondGrants.RunGrantStore().read()).grants[grantId]?.status === 'revoked',
+        'the completed run to revoke its grant',
+      )
       const grant = (await new secondGrants.RunGrantStore().read()).grants[grantId]
       assert.equal(grant?.status, 'revoked')
       assert.equal(grant?.revokedReason, 'completed')

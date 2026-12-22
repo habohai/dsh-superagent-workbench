@@ -20,7 +20,7 @@ import type { TaskIntegrationResult, TaskVerificationResult } from '../task-inte
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunPendingRequest } from '../workspace-run.js'
 import type { WorkspaceRunResult } from './contracts.js'
-import { errorText, recordContext, signalOption } from './plan.js'
+import { appendRunProgressActivity, errorText, recordContext, signalOption } from './plan.js'
 import type { RunStateHelpers, WorkspaceRunExecution } from './run-state.js'
 import type { createWorkerDispatch } from './worker-dispatch.js'
 
@@ -77,6 +77,7 @@ export function createIntegrationQueue(
     verificationTaskIds,
     closeoutVerifiedRepos,
     inFlight,
+    progress,
   } = run
   const { persistProgress, updateRunTask, recordTaskResult } = helpers
 
@@ -588,6 +589,76 @@ export function createIntegrationQueue(
   }
 
   /**
+   * Record detailed queue progress on the run record while this invocation
+   * waits. The lines are for a person reading the run; they are never a
+   * Session message, event or prompt, so they cannot wake the model or enter
+   * its context. The run record is the durable fallback for the orchestrator
+   * Session event stream, which this plugin cannot safely append to without
+   * the Session-store plugin- record API.
+   */
+  const createQueueProgressRecorder = () => {
+    const seen = new Map<string, { phase?: string; output?: string; position?: number }>()
+    let chain = Promise.resolve()
+    const record = (request: IntegrationQueueRequest, position?: { position: number; ahead: number }): void => {
+      chain = chain.then(async () => {
+        try {
+          const op = pendingOps.find(entry => entry.requestId === request.id)
+          if (op === undefined) return
+          const state = seen.get(request.id) ?? {}
+          const now = Date.now()
+          const started = Date.parse(request.heartbeatAt ?? request.startedAt ?? '')
+          const elapsed = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : undefined
+          const elapsedText = elapsed === undefined ? '' : ` · ${elapsed}s elapsed`
+          let changed = false
+          const at = new Date(now).toISOString()
+          const phaseKey = `${request.phase ?? ''}|${request.detail ?? ''}`
+          if (request.phase !== undefined && phaseKey !== state.phase) {
+            state.phase = phaseKey
+            changed = appendRunProgressActivity(progress, {
+              at,
+              requestId: request.id,
+              phase: request.phase,
+              text: `[queue] ${request.kind} ${request.task} → ${request.phase}`
+                + `${request.detail === undefined ? '' : ` (${request.detail})`}${elapsedText}`,
+            }) || changed
+          }
+          if (request.outputTail !== undefined && request.outputTail !== state.output) {
+            state.output = request.outputTail
+            const lastLine = request.outputTail.split('\n').filter(line => line.trim() !== '').at(-1) ?? ''
+            if (lastLine !== '') {
+              changed = appendRunProgressActivity(progress, {
+                at,
+                requestId: request.id,
+                phase: request.phase ?? 'verifying',
+                text: `[queue] ${request.task} output: ${lastLine}${elapsedText}`,
+              }) || changed
+            }
+          }
+          if (position !== undefined && position.position !== state.position) {
+            state.position = position.position
+            changed = appendRunProgressActivity(progress, {
+              at,
+              requestId: request.id,
+              phase: request.phase ?? 'preparing',
+              text: `[queue] ${request.task} is at queue position ${position.position}`
+                + `${position.ahead === 0 ? '' : ` (${position.ahead} ahead)`}`,
+            }) || changed
+          }
+          if (changed) await persistProgress()
+        } catch (error) {
+          rt.ctx.logger.warn('superagent: recording integration queue progress on the run failed: %o', error)
+        }
+      })
+    }
+    return {
+      record,
+      async flush(): Promise<void> {
+        await chain
+      },
+    }
+  }
+
+  /**
    * Enter the persisted `waiting-integration` state and keep waiting inside
    * this same `start` call until a pending queue request finishes.
    *
@@ -614,6 +685,12 @@ export function createIntegrationQueue(
     // waiting-integration: a terminal notification arriving between the two
     // writes must already see the blocked waiter and stay quiet.
     rt.blockedIntegrationWaits.add(key)
+    const recorder = createQueueProgressRecorder()
+    const pendingIds = new Set(pendingOps.map(op => op.requestId))
+    const unsubscribeProgress = integration.onQueueProgress?.((request) => {
+      if (!pendingIds.has(request.id)) return
+      recorder.record(request)
+    })
     try {
       await store.run(async (state) => {
         const record = state.runs[key]
@@ -631,11 +708,36 @@ export function createIntegrationQueue(
         await markRunning()
         return 'continue'
       }
+      // Record the queue's current stage/position before blocking, so a run
+      // that starts waiting shows what it waits for immediately.
+      const recordPosition = async (): Promise<void> => {
+        for (const op of pendingOps) {
+          const [request, position] = await Promise.all([
+            integration.queueRequest(op.requestId),
+            integration.queuePosition?.(op.requestId),
+          ])
+          if (request !== undefined) recorder.record(request, position)
+        }
+        await recorder.flush()
+      }
+      await recordPosition()
+      // A queued request's position changes when another lane item settles;
+      // the existing wake tick is the read that notices it (no new timer).
+      const waitOptions = options?.pollWake === undefined
+        ? options
+        : {
+            ...options,
+            pollWake: async () => {
+              await recordPosition()
+              return await options.pollWake!()
+            },
+          }
       // A stop that was already observed before this wait (for example a soft
       // stop let a running Worker finish and its integration is still queued)
       // keeps waiting for the pending requests and applies their results, as
       // before, then finalizes stopped.
-      const outcome = await waitForPendingTerminal(run.stop === undefined, options)
+      const outcome = await waitForPendingTerminal(run.stop === undefined, waitOptions)
+      await recorder.flush()
       if (outcome === 'aborted') return 'suspended'
       if (outcome === 'stopped' && run.stop === undefined) return 'stopped'
       // `wake` means the poll absorbed a ticket finalised mid-run; the queued
@@ -643,6 +745,8 @@ export function createIntegrationQueue(
       await markRunning()
       return 'continue'
     } finally {
+      unsubscribeProgress?.()
+      await recorder.flush()
       rt.blockedIntegrationWaits.delete(key)
     }
   }

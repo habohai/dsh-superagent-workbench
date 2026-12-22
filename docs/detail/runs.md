@@ -190,6 +190,12 @@
 - `orchestrator.ts`：grant 的 issue / status / stop / delegate、挂起 run 的唤醒消息（进程内阻塞等待时抑制；abort 后 / Host 重启后保留）、Host 重启的 `recoverWaitingIntegrationRuns` 扫描与编排者终态 report 处理。
 - `operations.ts`：解析 store 与心跳等默认配置、创建共享 runtime，并组装上述域。
 
+### 队列项与编排者的「当前活动」（agent-robustness/38）
+
+队列请求新增 `phase`（`preparing` / `merging` / `verifying` / `cleanup` / `done`）、`phaseAt`、`detail`（例如验证命令）、`heartbeatAt` 与 `outputTail`。认领请求即进入 `preparing`，runner 在阶段推进时通过进度回调写回；验证命令结束捕获输出时刷新 `heartbeatAt`，`outputTail` 只保留末尾 `run.outputTailLines` 行（默认 20，可配，行内长度也有上限），所以队列文件不会随命令输出无限增长。请求终结时写 `done`，`detail` 清空，尾部保留供人查阅。
+
+run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已跑时长、最近一行输出与队列位次变化写成 `progress.activity` 条目（有界，最多 40 条）。这些条目只进 run 记录，**不写 Session 事件、不发消息、不进模型上下文**，因此不会唤醒模型；这也是本插件在无法安全调用 Session 的 plugin-record 写入 API 时对「编排者 Session 事件流」的降级实现。面板只读队列/run 数据，不写文件、不发命令。
+
 恢复逻辑仍由既有的 `src/run-recovery-operations.ts` 承担（该文件原本就不包含在这个 3506 行文件中；本次未改）。此次拆分只搬移代码与调整 import/scoping：判据、日志文本、错误码、状态转换与时序均未改变。
 
 ### 按域注册（`src/register/`）

@@ -307,6 +307,71 @@ test('runs the configured verification after each integration and continues the 
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
 })
 
+test('a running verification exposes its phase, heartbeat and output tail on the queue request', async () => {
+  const provider = nextProvider('activity')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-activity', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { default: 'gate-once' })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const started = startRun(agent, grantId, [runPlan('demo', '01')])
+
+  const queueFile = join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json')
+  const readQueue = async () => {
+    try {
+      return JSON.parse(await readFile(queueFile, 'utf8'))
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return { version: 1, workspaces: {} }
+      }
+      throw error
+    }
+  }
+  let verifyingRequest
+  await waitForCondition(async () => {
+    const state = await readQueue()
+    const requests = Object.values(state.workspaces).flatMap(workspaceState => workspaceState.requests)
+    verifyingRequest = requests.find(request => request.kind === 'integrate' && request.phase === 'verifying')
+    return verifyingRequest !== undefined
+  }, 'the queue request to report its verifying phase')
+
+  assert.equal(verifyingRequest.status, 'running')
+  assert.match(verifyingRequest.detail ?? '', /verify/u,
+    'the stage detail names the verification command being run')
+  assert.ok(verifyingRequest.heartbeatAt !== undefined, 'the verifying stage refreshes the heartbeat')
+
+  // Detailed progress lands on the run record as a non-context line.
+  const runsFile = join(host.home, 'data', 'dsh-superagent-workbench', 'runs.json')
+  const runState = JSON.parse(await readFile(runsFile, 'utf8'))
+  const record = Object.values(runState.runs).find(candidate => candidate.feature === 'demo')
+  assert.ok(record)
+  const lines = (record.progress.activity ?? []).map(entry => entry.text)
+  assert.ok(lines.some(line => /\[queue\] integrate demo\/01 → verifying/.test(line)),
+    `the run records the stage transition: ${lines.join(' | ')}`)
+  const userTexts = agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => event.data.content.map(block => block.text ?? '').join(''))
+  assert.equal(userTexts.some(text => text.includes('[queue]')), false,
+    'the progress lines never become a model-visible message')
+
+  await writeFile(join(workspace, '.verify-gate'), '1\n', 'utf8')
+  const result = await started
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+
+  const finishedState = await readQueue()
+  const finished = Object.values(finishedState.workspaces)
+    .flatMap(workspaceState => workspaceState.requests)
+    .find(request => request.kind === 'integrate' && request.task === 'demo/01')
+  assert.equal(finished?.phase, 'done', 'a settled request carries the terminal stage')
+  assert.match(finished?.outputTail ?? '', /verify repo-a mode=/u,
+    'the tail keeps the verification output after the request settles')
+  assert.equal((finished?.outputTail ?? '').split('\n').length <= 20, true,
+    'the tail is bounded by the configured line count')
+})
+
 test('a verification failure blocks the ticket, stops the run, and preserves the merged commit and scene', async () => {
   const provider = nextProvider('fail')
   registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
