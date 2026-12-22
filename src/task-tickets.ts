@@ -11,6 +11,8 @@
 import { Buffer } from 'node:buffer'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { TRACKER_PLATFORMS } from './issue-tracker.js'
+import { readCause } from './cause-attribution.js'
+import type { CauseValue } from './cause-attribution.js'
 
 export const EXECUTION_STATES = [
   'draft',
@@ -169,6 +171,13 @@ export interface ExecutionEntry {
   unresolved?: string[]
   continuation?: string
   needs?: ReportNeed[]
+  /**
+   * Attribution category of a failed or rework entry. Absent or `''` means
+   * unclassified: the ledger never infers a cause for it.
+   */
+  cause?: CauseValue
+  /** Files or modules the entry touches, used for path lookup; may be empty. */
+  files?: string[]
 }
 
 /** The ticket's optional explicit post-integration verification directive. */
@@ -592,7 +601,7 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
   }
   const entries: ExecutionEntry[] = []
   let current: ExecutionEntry | undefined
-  let listField: 'artifacts' | 'verification' | 'unresolved' | undefined
+  let listField: 'artifacts' | 'verification' | 'unresolved' | 'files' | undefined
   for (let index = headingIndex + 1; index < end; index += 1) {
     const line = lines[index] ?? ''
     const heading = /^### Execution (\d+)\s*$/u.exec(line)
@@ -603,7 +612,7 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
       continue
     }
     if (current === undefined) continue
-    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Needs|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
+    const field = /^- \*\*(Status|Worker|Time|Summary|Reference|Needs|Cause|Files|Artifacts|Verification|Unresolved|Continuation):\*\*\s*(.*)$/u.exec(line)
     if (field !== null) {
       listField = undefined
       const value = field[2] ?? ''
@@ -631,6 +640,11 @@ function parseExecutions(lines: string[]): ExecutionEntry[] {
         case 'Unresolved':
           current.unresolved = listValue
           if (trimmed === '') listField = 'unresolved'
+          break
+        case 'Cause': current.cause = readCause(trimmed); break
+        case 'Files':
+          current.files = listValue
+          if (trimmed === '') listField = 'files'
           break
         case 'Continuation': current.continuation = value; break
       }
@@ -946,6 +960,8 @@ function appendExecutionEntryBlock(lines: string[], entry: ExecutionEntry): void
     ...(entry.summary === undefined ? [] : [`- **Summary:** ${entry.summary}`]),
     ...(entry.reference === undefined ? [] : [`- **Reference:** ${entry.reference}`]),
     ...(entry.needs === undefined ? [] : [`- **Needs:** ${entry.needs.join(', ')}`]),
+    ...(entry.cause === undefined || entry.cause === '' ? [] : [`- **Cause:** ${entry.cause}`]),
+    ...reportListLines('Files', entry.files),
     ...reportListLines('Artifacts', entry.artifacts),
     ...reportListLines('Verification', entry.verification),
     ...reportListLines('Unresolved', entry.unresolved),
@@ -970,6 +986,8 @@ function reportIdentity(entry: {
   unresolved?: string[]
   continuation?: string
   needs?: ReportNeed[]
+  cause?: CauseValue
+  files?: readonly string[]
 }): string {
   return [
     entry.status,
@@ -981,6 +999,8 @@ function reportIdentity(entry: {
     JSON.stringify(entry.unresolved ?? null),
     entry.continuation ?? '',
     JSON.stringify(entry.needs ?? null),
+    entry.cause ?? '',
+    JSON.stringify(entry.files ?? null),
   ].join('\u0000')
 }
 
@@ -1038,6 +1058,8 @@ function appendExecutionEntry(
       ...(candidate.unresolved === undefined ? {} : { unresolved: candidate.unresolved }),
       ...(candidate.continuation === undefined ? {} : { continuation: candidate.continuation }),
       ...(candidate.needs === undefined ? {} : { needs: candidate.needs }),
+      ...(candidate.cause === undefined ? {} : { cause: candidate.cause }),
+      ...(candidate.files === undefined ? {} : { files: candidate.files }),
     }
     entries.push(entry)
     appended = true
@@ -1080,6 +1102,8 @@ export function appendExecutionReport(
     unresolved?: string[]
     continuation?: string
     needs?: ReportNeed[]
+    cause?: CauseValue
+    files?: string[]
     time: string
   },
 ): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
@@ -1099,6 +1123,8 @@ export function appendExecutionReport(
     ...(unresolved === undefined ? {} : { unresolved }),
     ...(continuation === undefined ? {} : { continuation }),
     ...(normalizedNeeds.needs.length === 0 ? {} : { needs: normalizedNeeds.needs }),
+    ...(values.cause === undefined ? {} : { cause: values.cause }),
+    ...(values.files === undefined ? {} : { files: singleLineList(values.files) }),
   }, values.time)
 }
 

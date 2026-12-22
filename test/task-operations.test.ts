@@ -238,3 +238,66 @@ test('the schedulability projection derives the live graph and keeps every raw b
     assert.equal(recovered.reason, 'dependency-unresolved', 'the cycle is gone, the dangling reference remains')
   })
 })
+
+test('a failed Report records cause and files, and an illegal cause is rejected before any ticket write', async () => {
+  await withHome('task-report-cause', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'running' },
+      { number: '02' },
+    ])
+
+    const recorded = await tasks.appendReport({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      status: 'blocked',
+      worker: 'worker-1',
+      summary: 'The run hit an untracked file in the requirement worktree.',
+      cause: 'environment',
+      files: ['src/loop-ledger.ts', 'scripts/backfill-repair-cause.mjs'],
+    })
+    const entry = recorded.task.executionEntries.at(-1)
+    assert.equal(entry?.status, 'blocked')
+    assert.equal(entry?.cause, 'environment')
+    assert.deepEqual(entry?.files, ['src/loop-ledger.ts', 'scripts/backfill-repair-cause.mjs'])
+
+    const reread = await tasks.list({ agent, feature: 'demo' })
+    const rereadEntry = reread.tasks.find(task => task.id === 'demo/01')?.executionEntries.at(-1)
+    assert.equal(rereadEntry?.cause, 'environment', 'cause survives a fresh parse of ## Executions')
+    assert.deepEqual(rereadEntry?.files, ['src/loop-ledger.ts', 'scripts/backfill-repair-cause.mjs'])
+
+    // An omitted cause is legal: the entry is recorded as unclassified, not guessed.
+    const plain = await tasks.appendReport({
+      agent,
+      feature: 'demo',
+      task: 'demo/02',
+      status: 'failed',
+      summary: 'The cause was not determined.',
+    })
+    assert.equal(plain.task.executionEntries.at(-1)?.cause, undefined)
+    assert.equal(plain.task.executionEntries.at(-1)?.files, undefined)
+
+    // An illegal cause is rejected with the legal set and writes no entry.
+    await assert.rejects(
+      tasks.appendReport({
+        agent,
+        feature: 'demo',
+        task: 'demo/01',
+        status: 'blocked',
+        summary: 'A second attempt.',
+        cause: 'hardware',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /Unknown cause "hardware"/u)
+        assert.match(error.message, /environment, definition, code, race, other, or empty \(unclassified\)/u)
+        assert.equal((error as { code?: string }).code, 'invalid-report')
+        return true
+      },
+    )
+    const afterReject = await tasks.list({ agent, feature: 'demo' })
+    const task = afterReject.tasks.find(candidate => candidate.id === 'demo/01')
+    assert.equal(task?.executionEntries.length, 1, 'the rejected Report appended nothing')
+    assert.equal(task?.executionEntries.at(-1)?.cause, 'environment')
+  })
+})

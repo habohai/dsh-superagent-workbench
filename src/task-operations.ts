@@ -69,6 +69,12 @@ import type {
   TicketVerifyDirective,
 } from './task-tickets.js'
 import { missingRegressionEvidence } from './task-packet-operations.js'
+import {
+  CauseAttributionError,
+  normalizeCause,
+  normalizeCauseFiles,
+} from './cause-attribution.js'
+import type { CauseValue } from './cause-attribution.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -542,6 +548,14 @@ export interface TaskAppendReportInput extends TaskQueryInput {
   unresolved?: string[]
   continuation?: string
   needs?: ReportNeed[]
+  /**
+   * Optional attribution category for a failed or rework Report:
+   * environment, definition, code, race, other, or empty for unclassified.
+   * Unknown values are rejected with the legal set.
+   */
+  cause?: string
+  /** Files or modules involved; an explicit empty list is legal. */
+  files?: string[]
 }
 
 /** Result of one Task mutation. */
@@ -2082,6 +2096,28 @@ export function createTaskOperations(
       if (summary === '' && reference === '') {
         throw new TaskOperationError('invalid-report', 'A Report needs a non-empty summary or reference.')
       }
+      let cause: CauseValue = ''
+      if (input.cause !== undefined) {
+        try {
+          cause = normalizeCause(input.cause)
+        } catch (error) {
+          if (error instanceof CauseAttributionError) {
+            throw new TaskOperationError('invalid-report', error.message, error.details)
+          }
+          throw error
+        }
+      }
+      let files: string[] = []
+      if (input.files !== undefined) {
+        try {
+          files = normalizeCauseFiles(input.files)
+        } catch (error) {
+          if (error instanceof CauseAttributionError) {
+            throw new TaskOperationError('invalid-report', error.message, error.details)
+          }
+          throw error
+        }
+      }
       let needs: ReportNeed[] = []
       if (input.needs !== undefined) {
         const normalized = normalizeReportNeeds(input.needs)
@@ -2133,6 +2169,8 @@ export function createTaskOperations(
           ...(input.unresolved === undefined ? {} : { unresolved: input.unresolved }),
           ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
           ...(needs.length === 0 ? {} : { needs }),
+          ...(cause === '' ? {} : { cause }),
+          ...(files.length === 0 ? {} : { files }),
           time: new Date().toISOString(),
         })
         if (appended.changed) await writeAtomic(ticket.filePath, appended.content)
