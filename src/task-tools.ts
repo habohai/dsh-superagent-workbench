@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { localizeHostText, registerHostTool } from './host-i18n.js'
 import { EXECUTION_STATES } from './task-tickets.js'
+import { REPAIR_CAUSES } from './cause-attribution.js'
 import { taskBranchName, taskRootPath } from './task-worktrees.js'
 import { ticketStem } from './task-worktree-operations.js'
 import type { ExecutionState, ReportStatus } from './task-tickets.js'
@@ -49,6 +50,8 @@ const EXECUTION_ENTRY_SCHEMA = {
     unresolved: { type: 'array', items: { type: 'string' } },
     continuation: { type: 'string' },
     needs: { type: 'array', items: { type: 'string' } },
+    cause: { type: 'string', enum: [...REPAIR_CAUSES, ''] },
+    files: { type: 'array', items: { type: 'string' } },
   },
 } as const
 
@@ -535,6 +538,15 @@ export function registerTaskTools(
         items: { type: 'string', enum: ['answer', 'review', 'blocked'] },
         description: localizeHostText(ctx, 'Optional structured human needs for append_report: answer (a human answer), review (human acceptance), or blocked (human handling). Must agree with reportStatus: done -> review, needs-decision -> answer, blocked/failed -> blocked; a conflicting value is rejected.', "append_report 的可选结构化人工需求：answer（等人回答）、review（等人验收）或 blocked（等人处置）。必须与 reportStatus 一致：done -> review，needs-decision -> answer，blocked/failed -> blocked；冲突的取值会被拒绝。"),
       },
+      cause: {
+        type: 'string',
+        description: localizeHostText(ctx, 'Optional attribution for a failed or rework Report: environment (dirty worktree, network, machine load), definition (ticket missing fields, wrong write scope, ambiguous acceptance), code (a real bug), race (something else moved dev), other (cannot tell). Omit it for unclassified: an empty cause is legal, is never inferred, and is never counted by aggregation. Any other value is rejected with the legal set.', "失败或返工 Report 的可选归因：environment（脏工作区、网络、机器负载）、definition（票面缺字段、写范围不对、验收含糊）、code（真 bug）、race（别人动了 dev）、other（分不清）。未分类时省略：空 cause 合法、绝不推断、也不计入聚合。其他值会被拒绝并列出合法集合。"),
+      },
+      files: {
+        type: 'array',
+        items: { type: 'string' },
+        description: localizeHostText(ctx, 'Optional files or modules involved in a failed or rework Report, used later to find earlier records by write scope. May be empty; entries must be non-empty single-line paths.', "失败或返工 Report 涉及的文件或模块，之后用于按写范围检索同类历史。允许为空；每个条目必须是非空单行路径。"),
+      },
       title: {
         type: 'string',
         description: localizeHostText(ctx, 'Concise bug title for bug_matches and report_bug.', "bug_matches 和 report_bug 使用的简短 bug 标题。"),
@@ -794,6 +806,8 @@ export function registerTaskTools(
           ...(args.summary === undefined ? {} : { summary: args.summary }),
           ...(args.reference === undefined ? {} : { reference: args.reference }),
           ...(args.needs === undefined ? {} : { needs: args.needs }),
+          ...(args.cause === undefined ? {} : { cause: args.cause }),
+          ...(args.files === undefined ? {} : { files: args.files }),
           signal: exec.signal,
         })
         return {

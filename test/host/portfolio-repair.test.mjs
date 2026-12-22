@@ -150,7 +150,10 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
   const ledgerPath = join(host.home, 'data', 'dsh-superagent-workbench', 'repair-requests.json')
 
   // A routine request records open and is attributed to the controller Session.
-  const first = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace))
+  const first = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
+    cause: 'definition',
+    files: ['.scratch/demo/issues/01.md'],
+  }))
   assert.equal(first.isError, false, first.text)
   const firstValue = first.result.value
   assert.equal(firstValue.action, 'requestRepair')
@@ -164,11 +167,15 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
   assert.equal(firstValue.request.risk, 'routine')
   assert.equal(firstValue.request.status, 'open')
   assert.equal(firstValue.request.requestedBy, controllerSessionId)
+  assert.equal(firstValue.request.cause, 'definition')
+  assert.deepEqual(firstValue.request.files, ['.scratch/demo/issues/01.md'])
 
   const ledgerAfterFirst = JSON.parse(await readFile(ledgerPath, 'utf8'))
   assert.equal(ledgerAfterFirst.version, 1)
   assert.equal(Object.keys(ledgerAfterFirst.requests).length, 1)
   assert.equal(ledgerAfterFirst.requests[firstValue.request.id].status, 'open')
+  assert.equal(ledgerAfterFirst.requests[firstValue.request.id].cause, 'definition')
+  assert.deepEqual(ledgerAfterFirst.requests[firstValue.request.id].files, ['.scratch/demo/issues/01.md'])
 
   // The same (workspace, feature, task, kind) refreshes the existing open row.
   const second = await callTool(ctx, controller, PORTFOLIO_TOOL, repairArgs(workspace, {
@@ -197,6 +204,16 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
     ledgerAfterSecond.requests[firstValue.request.id].createdAt,
     second.result.value.request.createdAt,
     'the repeat refreshes createdAt',
+  )
+  assert.equal(
+    ledgerAfterSecond.requests[firstValue.request.id].cause,
+    'definition',
+    'a refresh that omits cause preserves the stored classification',
+  )
+  assert.deepEqual(
+    ledgerAfterSecond.requests[firstValue.request.id].files,
+    ['.scratch/demo/issues/01.md'],
+    'a refresh that omits files preserves the stored list',
   )
 
   // A major request records open and produces a need_you row marked as
@@ -260,6 +277,7 @@ test('requestRepair records and dedupes, surfaces a major need_you approval row,
     [repairArgs(workspace, { risk: 'critical' }), /Unknown repair-request risk "critical"/u],
     [repairArgs(workspace, { kind: 'nonsense' }), /Unknown repair-request kind "nonsense"/u],
     [repairArgs(workspace, { phenomenon: '   ' }), /non-empty phenomenon/u],
+    [repairArgs(workspace, { cause: 'hardware' }), /Unknown cause "hardware"/u],
   ]
   for (const [args, reason] of refused) {
     const result = await callTool(ctx, controller, PORTFOLIO_TOOL, args)

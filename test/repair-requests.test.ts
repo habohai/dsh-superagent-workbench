@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  REPAIR_CAUSES,
   REPAIR_REQUEST_KINDS,
   RepairRequestStore,
   openMajorRepairRequests,
@@ -516,5 +517,159 @@ test('requestRepair refuses unknown input with a readable reason', async () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+})
+
+test('repair requests carry cause and files: empty is accepted but never counted, five causes aggregate, path lookup works', async () => {
+  await withHome('repair-cause', async (home) => {
+    const store = new RepairRequestStore()
+    const causes = [...REPAIR_CAUSES]
+    for (const [index, cause] of causes.entries()) {
+      await store.run(async (state) => requestRepair(state, {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        task: `alpha/0${index + 1}`,
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: `Observed ${cause} failure.`,
+        evidence: 'evidence',
+        suggestion: 'suggestion',
+        cause,
+        files: [`src/module-${index + 1}.ts`, 'shared/common.ts'],
+        actor: controller,
+        now: NOW + index * 1000,
+      }))
+    }
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/09',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'The cause was not determined.',
+      actor: controller,
+      now: NOW + 9000,
+    }))
+
+    const state = await store.read()
+    const unclassified = Object.values(state.requests).find(request => request.task === 'alpha/09')
+    assert.ok(unclassified)
+    assert.equal(unclassified.cause, '', 'a request without a cause is accepted as unclassified')
+    assert.deepEqual(unclassified.files, [], 'files is readable as an empty array')
+
+    const aggregation = await store.aggregate()
+    assert.equal(aggregation.total, 5)
+    assert.deepEqual(aggregation.counts, {
+      environment: 1,
+      definition: 1,
+      code: 1,
+      race: 1,
+      other: 1,
+    }, 'each of the five legal causes gets its own count; the empty cause appears nowhere')
+
+    const byFile = await store.byFile('./src/module-3.ts')
+    assert.deepEqual(byFile.map(request => request.task), ['alpha/03'])
+    assert.equal(byFile[0]?.cause, 'code')
+    assert.equal((await store.byFile('shared/common.ts')).length, 5)
+    assert.deepEqual(await store.byFile('src/unknown.ts'), [])
+
+    assert.deepEqual(await store.aggregate({ files: ['src/module-3.ts'] }), {
+      total: 1,
+      counts: { code: 1 },
+    })
+    assert.equal((await store.aggregate({ files: [] })).total, 5, 'an empty files filter is not a filter')
+
+    await assert.rejects(
+      store.run(async (state) => requestRepair(state, {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        task: 'alpha/10',
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: 'Unknown cause attempt.',
+        cause: 'hardware',
+        actor: controller,
+      })),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /Unknown cause "hardware"/u)
+        for (const cause of REPAIR_CAUSES) assert.match(error.message, new RegExp(cause, 'u'))
+        assert.match(error.message, /empty \(unclassified\)/u)
+        assert.equal((error as { code?: string }).code, 'invalid-request')
+        return true
+      },
+    )
+    const afterReject = await store.read()
+    assert.equal(
+      Object.values(afterReject.requests).some(request => request.task === 'alpha/10'),
+      false,
+      'the rejected write added no record',
+    )
+    assert.equal(Object.keys(afterReject.requests).length, 6, 'the rejected write changed nothing')
+
+    // A refresh without attribution keeps the stored classification; an explicit
+    // value replaces it. Refreshing must never silently erase a person's cause.
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Refreshed observation.',
+      actor: controller,
+      now: NOW + 20000,
+    }))
+    const preserved = Object.values((await store.read()).requests).find(request => request.task === 'alpha/01')
+    assert.equal(preserved?.cause, 'environment')
+    assert.deepEqual(preserved?.files, ['src/module-1.ts', 'shared/common.ts'])
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Refreshed with a new cause.',
+      cause: 'race',
+      files: ['src/module-1.ts'],
+      actor: controller,
+      now: NOW + 30000,
+    }))
+    const replaced = Object.values((await store.read()).requests).find(request => request.task === 'alpha/01')
+    assert.equal(replaced?.cause, 'race')
+    assert.deepEqual(replaced?.files, ['src/module-1.ts'])
+  })
+})
+
+test('an illegal stored cause degrades to unclassified on read and never breaks aggregation or path lookup', async () => {
+  await withHome('repair-cause-degrade', async () => {
+    const store = new RepairRequestStore()
+    const created = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Observed code failure.',
+      cause: 'code',
+      files: ['src/degraded.ts'],
+      actor: controller,
+      now: NOW,
+    }))
+    const target = repairRequestStatePath()
+    const parsed = JSON.parse(await readFile(target, 'utf8')) as RepairRequestState
+    parsed.requests[created.request.id]!.cause = 'hardware' as never
+    await writeFile(target, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+
+    const reread = await new RepairRequestStore().read()
+    assert.equal(reread.requests[created.request.id]?.cause, '', 'an unknown stored value reads as unclassified')
+    assert.deepEqual(await new RepairRequestStore().aggregate(), {
+      total: 0,
+      counts: {},
+    })
+    assert.deepEqual(
+      (await new RepairRequestStore().byFile('src/degraded.ts')).map(request => request.id),
+      [created.request.id],
+      'files remain readable even when the cause degraded',
+    )
   })
 })

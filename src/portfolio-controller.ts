@@ -900,6 +900,8 @@ export interface PortfolioControllerOperations {
     phenomenon: string
     evidence?: string
     suggestion?: string
+    cause?: string
+    files?: string[]
     signal?: AbortSignal
   }): Promise<PortfolioControllerRequestRepairResult>
   /** Read the durable run authority this controller starts runs from (read-only). */
@@ -2224,6 +2226,8 @@ export function createPortfolioControllerOperations(
         phenomenon,
         ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
         ...(input.suggestion === undefined ? {} : { suggestion: input.suggestion }),
+        ...(input.cause === undefined ? {} : { cause: input.cause }),
+        ...(input.files === undefined ? {} : { files: input.files }),
         actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
       }))
       const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'

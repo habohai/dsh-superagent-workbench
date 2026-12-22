@@ -194,3 +194,16 @@
 - `test/host/*.test.mjs` 是真实 Host 契约测试；`pnpm test:host` 用该通配自动收集所有主题文件（`--test-concurrency=1`），新增文件不需要改脚本。`test/host/helpers/` 只放共享 fixture，不会被当成测试收集。
 - 新增 host 测试放进与改动域同名的文件，**不再**追加到 `orchestrator.test.mjs` 末尾：该大文件已按主题拆分并删除，拆成 `orchestrator-delegate.test.mjs`（委派后领域主责继续对话）、`orchestrator-grant.test.mjs`（grant 白名单 / 定义权与重启后由持久 grant 恢复）、`orchestrator-review.test.mjs`（整体 review、辅助审阅者、findings 与缺 pass review 的硬检查）、`orchestrator-failure.test.mjs`（编排者失败记录与 need-you）和 `orchestrator-scope-recovery.test.mjs`（编排者 scope 释放）。拆分前后 `test:host` 的用例数与通过数一致。
 - 共享的真实 Host fixture（启动 Host、脚本化 LLM adapter、常用工具名与 Workspace / Task / grant fixture）在 `test/host/helpers/orchestrator-fixture.mjs`；主题文件只保留该域自己的脚本化用例。
+
+### 失败与返工的原因归因（`cause` / `files`）
+
+- **一套词表，两处记录**：修复请求（`repair-requests.json`）与票的失败执行记录都带 `cause`，合法值只有 `environment`（脏工作区 / 网络 / 机器负载）、`definition`（票面缺字段 / 写范围不对 / 验收含糊）、`code`（真 bug）、`race`（别人动了 dev）、`other`（分不清的兜底）。空字符串（或省略）是合法状态，表示「未分类」：**不推断、不猜测、不计入任何统计**。写入端由 `src/cause-attribution.ts` 的 `normalizeCause` 校验，其他值以可读错误拒绝并列出完整合法集合（含「empty」）；模型工具 `superagent_portfolio` 的 `requestRepair` 与 `superagent_task` 的 `append_report` 都接受可选的 `cause` / `files`，省略即未分类。
+- **读取端降级**：台账或票面被手改、或由更新版本写入时，未知的 `cause` 在读取时降级为「未分类」，**不抛错**、不影响同文件其他记录；非法值不会让整个台账不可读。`files` 同理：不是「非空字符串数组」时读成空数组。
+- **`files` 是检索键**：数组、可为空；每个条目是文件或模块路径（写入时要求非空单行、去重）。`RepairRequestStore.byFile(path)` 与导出的 `repairRequestsByFile(requests, path)` 按精确路径（统一 `/`、去掉开头 `./` 与结尾 `/` 后比较）反查记录，结果按 `createdAt` 倒序。票的执行记录在 `## Executions` 里以 `- **Cause:**` 与 `- **Files:**` 列表持久化，读取端在 `TaskView.executionEntries` 上返回同样的字段。
+- **只读聚合**：`RepairRequestStore.aggregate({ files?, workspace? })` 与纯函数 `aggregateCauseCounts(records, { files?, workspace? })` 按 `cause` 分组计数，供 02/03 复用；空 `cause` 的记录不出现在任何分组里，`total` 只统计已分类记录。`files` 过滤取「记录的 `files` 与过滤集合有交集」，空过滤数组表示不过滤；`workspace` 过滤先于 `files`。`aggregateCauseCounts` 也接受票的 `executionEntries`，因此执行记录可用同一口径聚合。
+- **存量回填（一次性）**：`scripts/backfill-repair-cause.mjs` 按现象文本做保守匹配——只有恰好命中一个类别才提议，零命中或同时命中多个类别一律留空（宁可少分类，不要错分类）；已有合法 `cause` 的记录不改，非法值原样保留并在报告里点名。默认读 `$DSH_HOME/data/dsh-superagent-workbench/repair-requests.json`（无 `DSH_HOME` 时回落 `~/.dsh/...`），也可 `--file` 指定。用法：
+
+  ```bash
+  node scripts/backfill-repair-cause.mjs --dry-run   # 默认；只打印拟写入结果，不写任何文件
+  node scripts/backfill-repair-cause.mjs --apply     # 真正写入后打印按 cause 的分布
+  ```
