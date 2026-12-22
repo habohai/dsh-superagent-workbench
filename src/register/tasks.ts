@@ -292,12 +292,15 @@ export type {
   WorkerCapacityWait,
 } from '../worker-capacity.js'
 export {
+  CHECK_CANDIDATE_THRESHOLD,
   REPAIR_REQUEST_KINDS,
   REPAIR_REQUEST_RISKS,
   REPAIR_REQUEST_SETTLED_STATUSES,
   REPAIR_REQUEST_STATUSES,
   RepairRequestError,
   RepairRequestStore,
+  checkCandidates,
+  convertRepairRequest,
   normalizeRepairRequestKind,
   normalizeRepairRequestRisk,
   openMajorRepairRequests,
@@ -307,6 +310,10 @@ export {
   settleRepairRequest,
 } from '../repair-requests.js'
 export type {
+  CheckCandidate,
+  CheckCandidateOptions,
+  CheckCandidateSource,
+  ConvertRepairRequestInput,
   CreateRepairRequestInput,
   CreateRepairRequestResult,
   RepairRequest,
