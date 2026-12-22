@@ -1,17 +1,25 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
+  WORKSPACE_VERIFY_CONFIG_AUDIT_RELATIVE_PATH,
   WORKSPACE_VERIFY_CONFIG_RELATIVE_PATH,
   parseWorkspaceVerifyConfig,
   readWorkspaceVerifyConfig,
+  readWorkspaceVerifyConfigAudit,
   resolveWorkspaceVerifyConfig,
+  workspaceVerifyConfigAuditPath,
   workspaceVerifyConfigPath,
 } from '../src/workspace-verify-config.js'
 import { DEFAULT_VERIFY_TIMEOUT_MS } from '../src/config.js'
 import type { VerificationConfig } from '../src/config.js'
+import { WorkspaceStore, workspaceStatePath } from '../src/workspace-store.js'
+import { createWorkspaceOperations } from '../src/workspace-operations.js'
+import type { SetWorkspaceVerifyConfigInput } from '../src/workspace-operations.js'
 
 const profile: VerificationConfig = {
   timing: 'each',
@@ -196,5 +204,330 @@ describe('Workspace verification config read path', () => {
     assert.equal(read.status, 'invalid')
     assert.match(read.status === 'invalid' ? read.message : '', /could not be read/)
     assert.equal((await resolveWorkspaceVerifyConfig({ workspace: root, profile })).source, 'invalid')
+  })
+})
+
+
+function workspaceMarkdown(title: string, slots: readonly string[]): string {
+  const rows = slots.length === 0
+    ? '| — | — | — | — |'
+    : slots.map(slot => `| \`${slot}\` | \`${slot}-repo\` | \`feature/${slot}\` | \`${slot}\` |`).join('\n')
+  return `# ${title}
+
+## 仓库工作树
+
+| Worktree | 真实仓库 | 分支 | 目录 |
+| --- | --- | --- | --- |
+${rows}
+`
+}
+
+async function withVerifyHome<T>(label: string, run: (home: string) => Promise<T>): Promise<T> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), `${label}-`))
+  process.env.DSH_HOME = home
+  try {
+    return await run(home)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+interface VerifyFixture {
+  root: string
+  operations: ReturnType<typeof createWorkspaceOperations>
+  main: Agent
+}
+
+/**
+ * Build a real Workspace root, a plugin state record binding it to
+ * `main-session`, and the real WorkspaceOperations over a minimal Host ctx.
+ * Only the Host service container is a fake; the bound-Domain-Lead gate, the
+ * slot read from WORKSPACE.md, and every config read/write are production code.
+ */
+async function verifyFixture(home: string, slots = ['repo-a', 'repo-b']): Promise<VerifyFixture> {
+  const root = join(home, 'workspace')
+  await mkdir(join(root, '.scratch'), { recursive: true })
+  await writeFile(join(root, 'WORKSPACE.md'), workspaceMarkdown('Verify Config Test', slots), 'utf8')
+  const canonical = await realpath(root)
+  await mkdir(dirname(workspaceStatePath()), { recursive: true })
+  await writeFile(workspaceStatePath(), `${JSON.stringify({
+    version: 1,
+    workspaces: {
+      [canonical]: {
+        root: canonical,
+        title: 'Verify Config Test',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: 'main-session',
+        createdAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+    },
+  })}\n`, 'utf8')
+  const ctx = {
+    logger: { warn() {} },
+    agents: { get: () => undefined, list: () => [] },
+    on: () => () => {},
+    effect: () => () => {},
+    workingDirectory: { get: () => canonical },
+    workspaceRegistry: { list: () => [] },
+  } as unknown as Context
+  const operations = createWorkspaceOperations(ctx, new WorkspaceStore())
+  const main = {
+    id: 'main-session',
+    session: { header: { id: 'main-session', origin: 'normal' } },
+  } as unknown as Agent
+  return { root: canonical, operations, main }
+}
+
+function agentWith(sessionId: string, origin: 'normal' | 'subagent'): Agent {
+  return {
+    id: sessionId,
+    session: { header: { id: sessionId, origin } },
+  } as unknown as Agent
+}
+
+describe('Workspace verification config writer and audit trail', () => {
+  test('the audit path stays beside the config it records', () => {
+    assert.equal(WORKSPACE_VERIFY_CONFIG_AUDIT_RELATIVE_PATH, '.scratch/verify-config-audit.jsonl')
+    assert.equal(
+      workspaceVerifyConfigAuditPath('/workspace/demo'),
+      join('/workspace/demo', '.scratch', 'verify-config-audit.jsonl'),
+    )
+  })
+
+  test('the bound Domain Lead writes, the read path sees it immediately, and the audit records before -> after / reason / who / when', async () => {
+    await withVerifyHome('verify-config-write', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      assert.equal((await readWorkspaceVerifyConfig(root)).status, 'absent')
+
+      const written = await operations.setVerifyConfig({
+        agent: main,
+        timing: 'closeout',
+        repos: [
+          { slot: 'repo-a', command: 'pnpm test -- a', timeoutMs: 12_000 },
+          { slot: 'repo-b', command: 'mvn verify', timeoutMs: 22_000 },
+        ],
+        reason: '用户确认：每个仓库用自己的验证命令',
+      })
+      assert.equal(written.by, 'main-session')
+      assert.match(written.at, /^\d{4}-\d{2}-\d{2}T/)
+      assert.equal(written.reason, '用户确认：每个仓库用自己的验证命令')
+      assert.equal(written.before, null)
+      assert.deepEqual(written.config, {
+        timing: 'closeout',
+        repos: {
+          'repo-a': { command: 'pnpm test -- a', timeoutMs: 12_000 },
+          'repo-b': { command: 'mvn verify', timeoutMs: 22_000 },
+        },
+      })
+      assert.equal(written.configPath, workspaceVerifyConfigPath(root))
+      assert.equal(written.auditPath, workspaceVerifyConfigAuditPath(root))
+      assert.match(written.message, /Updated Workspace verification config/)
+      assert.match(written.message, /用户确认/)
+
+      const read = await readWorkspaceVerifyConfig(root)
+      assert.equal(read.status, 'valid')
+      assert.deepEqual(read.status === 'valid' ? read.config : undefined, written.config)
+
+      const onDisk = JSON.parse(await readFile(written.configPath, 'utf8')) as VerificationConfig
+      assert.deepEqual(onDisk, written.config, 'the same read path parses the file just written')
+
+      const audit = await readWorkspaceVerifyConfigAudit(root)
+      assert.equal(audit.status, 'valid')
+      assert.equal(audit.entries.length, 1)
+      const [entry] = audit.entries
+      assert.ok(entry)
+      assert.equal(entry.before, null)
+      assert.deepEqual(entry.after, written.config)
+      assert.equal(entry.reason, '用户确认：每个仓库用自己的验证命令')
+      assert.equal(entry.by, 'main-session')
+      assert.equal(entry.at, written.at)
+
+      const snapshot = await operations.readVerifyConfig({ agent: main })
+      assert.equal(snapshot.status, 'valid')
+      assert.deepEqual(snapshot.config, written.config)
+      assert.equal(snapshot.audit.length, 1)
+      assert.match(snapshot.message, /用户确认/)
+      assert.match(snapshot.message, /main-session/)
+      assert.match(snapshot.message, /Before: \(no file\)/)
+      assert.match(snapshot.message, /"command":"mvn verify"/)
+    })
+  })
+
+  test('partial writes keep the other slots and the timing, and each change appends a before -> after record', async () => {
+    await withVerifyHome('verify-config-partial', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      const first = await operations.setVerifyConfig({
+        agent: main,
+        timing: 'closeout',
+        repos: [
+          { slot: 'repo-a', command: 'first-a', timeoutMs: 1_000 },
+          { slot: 'repo-b', command: 'first-b', timeoutMs: 2_000 },
+        ],
+        reason: '首次确认',
+      })
+      const second = await operations.setVerifyConfig({
+        agent: main,
+        repos: [{ slot: 'repo-b', command: 'second-b', timeoutMs: 5_000 }],
+        reason: '只更新 repo-b',
+      })
+      assert.deepEqual(second.before, first.config)
+      assert.equal(second.config.timing, 'closeout', 'a slot-only update keeps the existing timing')
+      assert.deepEqual(second.config.repos['repo-a'], first.config.repos['repo-a'])
+      assert.deepEqual(second.config.repos['repo-b'], { command: 'second-b', timeoutMs: 5_000 })
+
+      const third = await operations.setVerifyConfig({
+        agent: main,
+        timing: 'each',
+        reason: '只更新 timing',
+      })
+      assert.equal(third.config.timing, 'each')
+      assert.deepEqual(third.config.repos, second.config.repos, 'a timing-only update keeps every slot')
+      assert.deepEqual(third.before, second.config)
+
+      const audit = await readWorkspaceVerifyConfigAudit(root)
+      assert.equal(audit.status, 'valid')
+      assert.equal(audit.entries.length, 3)
+      assert.deepEqual(audit.entries.map(entry => entry.before), [null, first.config, second.config])
+      assert.deepEqual(audit.entries.map(entry => entry.after), [first.config, second.config, third.config])
+      assert.deepEqual(audit.entries.map(entry => entry.reason), ['首次确认', '只更新 repo-b', '只更新 timing'])
+      assert.deepEqual(audit.entries.map(entry => entry.by), ['main-session', 'main-session', 'main-session'])
+
+      const snapshot = await operations.readVerifyConfig({ agent: main })
+      assert.equal(snapshot.audit.length, 3)
+      assert.equal((await readWorkspaceVerifyConfig(root)).status, 'valid')
+    })
+  })
+
+  test('an omitted timeoutMs takes the read-path default, exactly like the parser', async () => {
+    await withVerifyHome('verify-config-default-timeout', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      const written = await operations.setVerifyConfig({
+        agent: main,
+        repos: [{ slot: 'repo-a', command: 'pnpm test' }],
+        reason: '默认超时',
+      })
+      assert.deepEqual(written.config.repos['repo-a'], {
+        command: 'pnpm test',
+        timeoutMs: DEFAULT_VERIFY_TIMEOUT_MS,
+      })
+      const read = await readWorkspaceVerifyConfig(root)
+      assert.equal(read.status, 'valid')
+      assert.deepEqual(read.status === 'valid' ? read.config : undefined, written.config)
+    })
+  })
+
+  test('invalid input is refused with a readable reason and writes nothing', async () => {
+    await withVerifyHome('verify-config-invalid', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      const cases: Array<{ input: Omit<SetWorkspaceVerifyConfigInput, 'agent'>; expected: RegExp }> = [
+        {
+          input: { repos: [{ slot: 'repo-a', command: 'pnpm test', timeoutMs: 0 }], reason: 'x' },
+          expected: /slot "repo-a" needs a positive number timeoutMs/,
+        },
+        {
+          input: { repos: [{ slot: 'repo-a', command: 'pnpm test', timeoutMs: -5 }], reason: 'x' },
+          expected: /slot "repo-a" needs a positive number timeoutMs/,
+        },
+        {
+          input: { repos: [{ slot: 'repo-a', command: '   ', timeoutMs: 10 }], reason: 'x' },
+          expected: /slot "repo-a" needs a non-empty string command/,
+        },
+        {
+          input: { repos: [{ slot: 'ghost', command: 'pnpm test', timeoutMs: 10 }], reason: 'x' },
+          expected: /unknown repository slot "ghost"[\s\S]*Listed slots: "repo-a", "repo-b"/,
+        },
+        { input: { timing: 'closeout', reason: '   ' }, expected: /"reason" is required/ },
+        { input: { reason: 'nothing' }, expected: /nothing to change/ },
+        {
+          input: {
+            repos: [
+              { slot: 'repo-a', command: 'one', timeoutMs: 10 },
+              { slot: 'repo-a', command: 'two', timeoutMs: 20 },
+            ],
+            reason: 'x',
+          },
+          expected: /duplicate repository slot "repo-a"/,
+        },
+      ]
+      for (const { input, expected } of cases) {
+        await assert.rejects(
+          () => operations.setVerifyConfig({ agent: main, ...input }),
+          (error: unknown) => {
+            assert.ok(error instanceof Error)
+            assert.equal((error as { code?: string }).code, 'invalid-request')
+            assert.match(error.message, expected)
+            return true
+          },
+        )
+      }
+      assert.equal((await readWorkspaceVerifyConfig(root)).status, 'absent', 'nothing was written')
+      const audit = await readWorkspaceVerifyConfigAudit(root)
+      assert.equal(audit.status, 'absent', 'no audit record was appended')
+    })
+  })
+
+  test('a present-but-invalid config is refused rather than silently overwritten', async () => {
+    await withVerifyHome('verify-config-existing-invalid', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      await mkdir(dirname(workspaceVerifyConfigPath(root)), { recursive: true })
+      await writeFile(workspaceVerifyConfigPath(root), '{ not json', 'utf8')
+      await assert.rejects(
+        () => operations.setVerifyConfig({ agent: main, timing: 'each', reason: 'x' }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error)
+          assert.match(error.message, /existing file .* is invalid[\s\S]*not valid JSON/)
+          return true
+        },
+      )
+      assert.equal(await readFile(workspaceVerifyConfigPath(root), 'utf8'), '{ not json')
+      assert.equal((await readWorkspaceVerifyConfigAudit(root)).status, 'absent')
+    })
+  })
+
+  test('a Session without permission cannot write, read, or create an audit record', async () => {
+    await withVerifyHome('verify-config-unauthorized', async (home) => {
+      const { root, operations, main } = await verifyFixture(home)
+      const intruder = agentWith('intruder-session', 'normal')
+      await assert.rejects(
+        () => operations.setVerifyConfig({ agent: intruder, timing: 'each', reason: 'x' }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error)
+          assert.equal((error as { code?: string }).code, 'not-main-session')
+          assert.match(error.message, /bound to Domain Lead main-session, not intruder-session/)
+          return true
+        },
+      )
+      assert.equal((await readWorkspaceVerifyConfig(root)).status, 'absent')
+      assert.equal((await readWorkspaceVerifyConfigAudit(root)).status, 'absent')
+
+      const worker = agentWith('worker-session', 'subagent')
+      await assert.rejects(
+        () => operations.setVerifyConfig({ agent: worker, timing: 'each', reason: 'x' }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error)
+          assert.equal((error as { code?: string }).code, 'worker-not-eligible')
+          assert.match(error.message, /Worker \(subagent-origin\) Sessions/)
+          return true
+        },
+      )
+      assert.equal((await readWorkspaceVerifyConfig(root)).status, 'absent')
+      assert.equal((await readWorkspaceVerifyConfigAudit(root)).status, 'absent')
+
+      await assert.rejects(
+        () => operations.readVerifyConfig({ agent: intruder }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error)
+          assert.equal((error as { code?: string }).code, 'not-main-session')
+          return true
+        },
+      )
+      const allowed = await operations.readVerifyConfig({ agent: main })
+      assert.equal(allowed.status, 'absent')
+    })
   })
 })
