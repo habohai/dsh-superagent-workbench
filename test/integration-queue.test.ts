@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   IntegrationQueue,
+  IntegrationQueueStore,
   integrationQueueOutputTail,
   isIntegrationQueueTerminal,
 } from '../src/integration-queue.js'
@@ -29,6 +30,13 @@ import type {
 } from '../src/workspace-run/contracts.js'
 import type { SchedulingWakeClock } from '../src/scheduling-wake.js'
 import type { TaskView } from '../src/task-operations.js'
+import {
+  stalledVerifyLockHolders,
+  VERIFY_LOCK_HOST_ID,
+  VerifyLockStalledError,
+  VerifyLockStore,
+  WorkspaceVerifyLock,
+} from '../src/verify-lock.js'
 
 /** A manual clock: timers fire only when the test advances time. */
 class FakeClock implements SchedulingWakeClock {
@@ -584,4 +592,244 @@ test('the detailed run progress list is bounded and drops an immediate duplicate
   })
   assert.equal(appended, false, 'repeating the exact line is a no-op')
   assert.equal(progress.activity?.length, before)
+})
+
+
+/** One persisted running queue request, the liveness anchor of a lock holder. */
+function runningQueueRequest(
+  workspace: string,
+  id: string,
+  kind: 'verify' | 'integrate' | 'worktree',
+  task: string,
+  heartbeatAt = new Date().toISOString(),
+): IntegrationQueueRequest {
+  const at = new Date().toISOString()
+  return {
+    id,
+    kind,
+    workspace,
+    feature: 'demo',
+    task,
+    submitter: 'lock-test',
+    status: 'running',
+    attempts: 1,
+    result: null,
+    createdAt: at,
+    updatedAt: at,
+    startedAt: at,
+    heartbeatAt,
+  }
+}
+
+/** Wait for a real async condition (file-backed stores resolve off the fake clock). */
+async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise<void>(resolve => setTimeout(resolve, 5))
+  }
+  assert.fail(`timed out waiting for ${label}`)
+}
+
+test('a merge waits for the verification read lock: fake-clock order, wait reason and shared reads', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-lock-wait'
+    await new IntegrationQueueStore().run((state) => {
+      state.workspaces[workspace] = {
+        requests: [
+          runningQueueRequest(workspace, 'req-verify-a', 'verify', 'demo/01'),
+          runningQueueRequest(workspace, 'req-verify-b', 'verify', 'demo/03'),
+          runningQueueRequest(workspace, 'req-merge', 'integrate', 'demo/02'),
+        ],
+      }
+    })
+    const lock = new WorkspaceVerifyLock()
+    const clock = new FakeClock()
+    const order: string[] = []
+    const waits: string[] = []
+    const verifyLease = await lock.acquireRead({
+      workspace,
+      requestId: 'req-verify-a',
+      feature: 'demo',
+      task: 'demo/01',
+      heartbeatTimeoutMs: 60_000,
+    })
+    order.push('verify-locked')
+
+    let merged = false
+    const merge = lock.acquireWrite({
+      workspace,
+      requestId: 'req-merge',
+      feature: 'demo',
+      task: 'demo/02',
+      heartbeatTimeoutMs: 60_000,
+      clock,
+      pollIntervalMs: 250,
+      onWait: (wait) => { waits.push(wait.reason) },
+    }).then((lease) => {
+      merged = true
+      order.push('merge-locked')
+      return lease
+    })
+    await waitUntil(() => waits.length > 0, 'the merge wait report')
+    assert.equal(merged, false, 'the merge never touches dev while a verification reads it')
+    assert.deepEqual(waits, ['verify-in-progress'], 'the merge reports its readable wait reason')
+
+    await clock.advance(250)
+    await settle()
+    assert.equal(merged, false, 'the merge keeps waiting while the verification heartbeat is live')
+    await clock.advance(250)
+    await settle()
+    assert.equal(merged, false)
+
+    // The read lock is shared: a second verification is not queued behind the
+    // first one (and the merge still waits for both).
+    const secondRead = await lock.acquireRead({
+      workspace,
+      requestId: 'req-verify-b',
+      feature: 'demo',
+      task: 'demo/03',
+      heartbeatTimeoutMs: 60_000,
+    })
+    order.push('second-read-locked')
+    assert.equal(merged, false)
+    const midState = await new VerifyLockStore().read()
+    assert.deepEqual(
+      (midState.workspaces[workspace]?.readers ?? []).map(holder => holder.requestId).sort(),
+      ['req-verify-a', 'req-verify-b'],
+      'both verifications hold the shared read lock at once',
+    )
+
+    await secondRead.release()
+    await verifyLease.release()
+    order.push('verify-released')
+    await clock.advance(250)
+    const mergeLease = await merge
+    assert.deepEqual(order, ['verify-locked', 'second-read-locked', 'verify-released', 'merge-locked'],
+      'the merge only starts after the verification released the lock')
+    assert.deepEqual(waits, ['verify-in-progress'], 'one wait report per distinct reason')
+    const finalState = await new VerifyLockStore().read()
+    assert.equal(finalState.workspaces[workspace]?.readers.length, 0)
+    assert.equal(finalState.workspaces[workspace]?.writer?.requestId, 'req-merge')
+    await mergeLease.release()
+    assert.equal((await new VerifyLockStore().read()).workspaces[workspace], undefined,
+      'releasing the last holder removes the Workspace lock entry')
+  })
+})
+
+test('a vanished lock holder (Host restart) is reclaimed instead of deadlocking the next merge', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-lock-orphan'
+    await new IntegrationQueueStore().run((state) => {
+      state.workspaces[workspace] = {
+        requests: [
+          runningQueueRequest(workspace, 'req-merge', 'integrate', 'demo/02'),
+          runningQueueRequest(workspace, 'req-merge-2', 'integrate', 'demo/03'),
+        ],
+      }
+    })
+    const old = new Date(Date.now() - 60_000).toISOString()
+    await new VerifyLockStore().run((state) => {
+      state.workspaces[workspace] = {
+        readers: [{
+          requestId: 'dead-host-verify',
+          role: 'verify',
+          feature: 'demo',
+          task: 'demo/01',
+          hostId: 'previous-host',
+          acquiredAt: old,
+          heartbeatAt: old,
+          heartbeatTimeoutMs: 30_000,
+        }],
+      }
+    })
+    const lock = new WorkspaceVerifyLock()
+    const write = await lock.acquireWrite({
+      workspace,
+      requestId: 'req-merge',
+      feature: 'demo',
+      task: 'demo/02',
+      heartbeatTimeoutMs: 30_000,
+    })
+    const reclaimed = await new VerifyLockStore().read()
+    assert.deepEqual(reclaimed.workspaces[workspace]?.readers, [],
+      'a lock left by the previous Host is reclaimed, not a permanent deadlock')
+    assert.equal(reclaimed.workspaces[workspace]?.writer?.requestId, 'req-merge')
+    await write.release()
+
+    // A holder of this Host whose queue request vanished is an orphan too.
+    await new VerifyLockStore().run((state) => {
+      state.workspaces[workspace] = {
+        readers: [{
+          requestId: 'vanished-request',
+          role: 'verify',
+          feature: 'demo',
+          task: 'demo/01',
+          hostId: VERIFY_LOCK_HOST_ID,
+          acquiredAt: old,
+          heartbeatAt: old,
+          heartbeatTimeoutMs: 30_000,
+        }],
+      }
+    })
+    const second = await lock.acquireWrite({
+      workspace,
+      requestId: 'req-merge-2',
+      feature: 'demo',
+      task: 'demo/03',
+      heartbeatTimeoutMs: 30_000,
+    })
+    assert.equal((await new VerifyLockStore().read()).workspaces[workspace]?.writer?.requestId, 'req-merge-2')
+    await second.release()
+  })
+})
+
+test('a lock held past its heartbeat timeout is judged stalled, not stolen, and surfaces for need_you', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-lock-stalled'
+    const old = new Date(Date.now() - 60_000).toISOString()
+    await new IntegrationQueueStore().run((state) => {
+      state.workspaces[workspace] = {
+        requests: [
+          runningQueueRequest(workspace, 'req-verify-stale', 'verify', 'demo/01', old),
+          runningQueueRequest(workspace, 'req-merge', 'integrate', 'demo/02'),
+        ],
+      }
+    })
+    await new VerifyLockStore().run((state) => {
+      state.workspaces[workspace] = {
+        readers: [{
+          requestId: 'req-verify-stale',
+          role: 'verify',
+          feature: 'demo',
+          task: 'demo/01',
+          hostId: VERIFY_LOCK_HOST_ID,
+          acquiredAt: old,
+          heartbeatAt: old,
+          heartbeatTimeoutMs: 1_000,
+        }],
+      }
+    })
+    const lock = new WorkspaceVerifyLock()
+    await assert.rejects(
+      lock.acquireWrite({
+        workspace,
+        requestId: 'req-merge',
+        feature: 'demo',
+        task: 'demo/02',
+        heartbeatTimeoutMs: 1_000,
+      }),
+      (error: unknown) => error instanceof VerifyLockStalledError && /is stalled/u.test(error.message),
+      'a stalled holder is reported, not silently reclaimed while its request is still running',
+    )
+    const locks = await new VerifyLockStore().read()
+    assert.equal(locks.workspaces[workspace]?.readers[0]?.requestId, 'req-verify-stale',
+      'the stalled lock stays in place for a person to inspect')
+    const requests = (await new IntegrationQueueStore().read()).workspaces[workspace]?.requests ?? []
+    assert.deepEqual(
+      stalledVerifyLockHolders({ locks, requests, workspace }).map(holder => holder.requestId),
+      ['req-verify-stale'],
+      'the stalled holder is the derived need_you source',
+    )
+  })
 })

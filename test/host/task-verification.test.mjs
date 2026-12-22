@@ -305,6 +305,21 @@ test('runs the configured verification after each integration and continues the 
     'a passing verification writes no failure log')
   assert.equal(runGit(['status', '--porcelain'], join(workspace, 'repo-a')).trim(), '')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
+
+  const queueState = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json'), 'utf8'))
+  const integrated = (queueState.workspaces[workspace]?.requests ?? [])
+    .find(request => request.kind === 'integrate' && request.task === 'demo/01' && request.status === 'done')
+  const verifiedHead = integrated?.result?.payload?.repos?.[0]?.mergeCommit
+  assert.ok(verifiedHead, 'the integration result carries the merge commit for repo-a')
+  assert.equal(integrated?.result?.payload?.verifiedCommit, verifiedHead,
+    'the integration result records the commit the verification was pinned to')
+  assert.equal(integrated?.result?.payload?.verification?.verifiedCommit, verifiedHead)
+  assert.match(first, new RegExp(`verified commit ${verifiedHead}`),
+    'the verification evidence names the verified commit')
+  const lockAfterRun = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'verify-lock.json'), 'utf8'))
+  assert.equal(lockAfterRun.workspaces[workspace], undefined, 'the verification read lock is released after the run')
 })
 
 test('a running verification exposes its phase, heartbeat and output tail on the queue request', async () => {
@@ -1034,6 +1049,11 @@ test('a verification retry has its own lane: another ticket gets its worktree an
     'the verification gate is still closed at the moment the concurrent dispatch is observed')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '02-second')), true,
     'Ticket 02 got its worktree while the verification was running')
+  const lockDuringVerification = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'verify-lock.json'), 'utf8'))
+  assert.equal(Object.values(lockDuringVerification.workspaces).some(lock => (lock.readers ?? [])
+    .some(holder => holder.requestId === verification.id)), true,
+  'the running verification holds the shared read lock while worktree creation and Worker dispatch continue')
 
   // Let the gated verification finish on a stable HEAD, then let Ticket 02's
   // Worker finish and integrate.
@@ -1048,4 +1068,162 @@ test('a verification retry has its own lane: another ticket gets its worktree an
   assert.match(await readFile(secondTicketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
   assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a', 'repo-a'],
     'the failed verification, its passing re-run, and the second ticket verification each ran once')
+})
+
+
+test('a merge triggered while verification runs waits for it and dev stays untouched (verify-in-progress)', async () => {
+  const provider = nextProvider('merge-waits-verify')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+    'demo/02': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-merge-wait', ['repo-a'], provider)
+  const requirement = join(workspace, 'repo-a')
+  const firstTicketPath = await writeTicket(workspace, 'demo', '01-first.md', ticketBody('01', 'First widget'))
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  // First run: Ticket 01 merges, its verification fails and blocks it.
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '', 'the failed scene is clean')
+  const headBeforeRetry = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // Second authorization: Ticket 01 only re-runs verification (gated), while
+  // the pending Ticket 02 gets its worktree, Worker and an integration
+  // request. That merge must wait until the gated verification ends.
+  await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
+  await setVerifyControl(workspace, { default: 'gate-once' })
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const runPromise = startRun(agent, grantId, [runPlan('demo', '01'), runPlan('demo', '02')])
+
+  const queueFile = join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json')
+  const requestsOf = async () => JSON.parse(await readFile(queueFile, 'utf8')).workspaces[workspace]?.requests ?? []
+  let waitingIntegrate
+  let gatedVerify
+  await waitForCondition(async () => {
+    const requests = await requestsOf()
+    gatedVerify = requests.find(request => request.kind === 'verify' && request.task === 'demo/01')
+    waitingIntegrate = requests.find(request => request.kind === 'integrate' && request.task === 'demo/02')
+    return gatedVerify?.status === 'running'
+      && waitingIntegrate?.status === 'running'
+      && waitingIntegrate?.phase === 'waiting'
+  }, 'Ticket 02 merge to wait on the running gated verification')
+
+  assert.equal(waitingIntegrate.detail, 'waiting: verify-in-progress',
+    'the merge wait reason is readable on the queue request')
+  assert.equal(workerStarts.filter(task => task === 'demo/02').length, 1,
+    'Ticket 02 was dispatched while the verification and its lock were held')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '02-second')), true,
+    'Ticket 02 got its worktree while the verification and its lock were held')
+  const headWhileWaiting = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  assert.equal(headWhileWaiting, headBeforeRetry,
+    'the waiting merge did not touch dev: HEAD is unchanged while verification runs')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '',
+    'the requirement worktree stays clean while verification runs')
+  assert.equal(await pathExists(join(workspace, '.verify-gate')), false,
+    'the gated verification is still running when the merge is observed waiting')
+
+  const lockState = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'verify-lock.json'), 'utf8'))
+  assert.equal(Object.values(lockState.workspaces).some(lock => (lock.readers ?? [])
+    .some(holder => holder.requestId === gatedVerify.id)), true,
+  'the running verification holds the shared read lock the merge is waiting for')
+  const runState = JSON.parse(await readFile(join(host.home, 'data', 'dsh-superagent-workbench', 'runs.json'), 'utf8'))
+  const record = Object.values(runState.runs)
+    .find(candidate => candidate.feature === 'demo' && candidate.workspace === workspace)
+  assert.equal(record?.status, 'waiting-integration', 'the run is suspended on the waiting merge request')
+  assert.equal((record?.progress.pending ?? []).some(entry => entry.requestId === waitingIntegrate.id), true,
+    'the suspended run lists the waiting merge request (the phase/detail feeds the activity summary)')
+
+  // Release the verification. Only now may the waiting merge touch dev, and
+  // its own inline verification then runs on the new, stable HEAD.
+  await writeFile(join(workspace, '.verify-gate'), 'released', 'utf8')
+  const second = await runPromise
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed')
+  assert.deepEqual([...second.result.value.completedTaskIds].sort(), ['demo/01', 'demo/02'])
+  const headAfter = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  assert.notEqual(headAfter, headBeforeRetry, 'the merge touched dev after the verification ended')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '', 'the worktree is clean after the run')
+  const finalRequests = await requestsOf()
+  const integratedTwo = finalRequests.find(request => request.kind === 'integrate' && request.task === 'demo/02')
+  assert.equal(integratedTwo?.status, 'done')
+  assert.equal(integratedTwo?.result?.payload?.verifiedCommit, headAfter,
+    'the merge result records the commit its inline verification was pinned to')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a', 'repo-a'],
+    'the failed verification, its gated re-run, and the second ticket verification each ran once')
+})
+
+
+test('a verify lock held past its queue heartbeat timeout is stalled and enters need_you', async () => {
+  const provider = nextProvider('lock-stalled')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-lock-stalled', ['repo-a'], provider)
+  const verifyLockModule = await import(pathToFileURL(join(host.workspace, 'lib', 'verify-lock.js')).href)
+  const old = new Date(Date.now() - 60_000).toISOString()
+  const requestId = 'stalled-verify-request'
+  const queueStore = new queueModule.IntegrationQueueStore()
+  await queueStore.run((state) => {
+    state.workspaces[workspace] = {
+      requests: [{
+        id: requestId,
+        kind: 'verify',
+        workspace,
+        feature: 'demo',
+        task: 'demo/01',
+        submitter: 'lock-stalled-test',
+        status: 'running',
+        attempts: 1,
+        result: null,
+        createdAt: old,
+        updatedAt: old,
+        startedAt: old,
+        heartbeatAt: old,
+        phase: 'verifying',
+        phaseAt: old,
+      }],
+    }
+  })
+  await new verifyLockModule.VerifyLockStore().run((state) => {
+    state.workspaces[workspace] = {
+      readers: [{
+        requestId,
+        role: 'verify',
+        feature: 'demo',
+        task: 'demo/01',
+        hostId: verifyLockModule.VERIFY_LOCK_HOST_ID,
+        acquiredAt: old,
+        heartbeatAt: old,
+        heartbeatTimeoutMs: 1_000,
+      }],
+    }
+  })
+
+  const stalled = await callTool(ctx, agent, 'superagent_task', { action: 'need_you' })
+  assert.equal(stalled.isError, false, stalled.text)
+  const row = stalled.result.value.tasks.find(task => task.id === `verify-lock-stalled:${requestId}`)
+  assert.ok(row, `need_you derives a stalled-lock row: `
+    + stalled.result.value.tasks.map(task => task.id).join(', '))
+  assert.match(row.title, /stalled/u)
+  assert.equal(row.stage, 'person')
+  assert.equal(row.rowKind, 'derived')
+  assert.ok((row.hint ?? '').length > 0)
+
+  // The judgment is the queue heartbeat: refreshing it clears the row on the
+  // next read, while the lock record itself is unchanged.
+  await queueStore.run((state) => {
+    const request = state.workspaces[workspace]?.requests.find(candidate => candidate.id === requestId)
+    if (request !== undefined) request.heartbeatAt = new Date().toISOString()
+  })
+  const fresh = await callTool(ctx, agent, 'superagent_task', { action: 'need_you' })
+  assert.equal(fresh.isError, false, fresh.text)
+  assert.equal(fresh.result.value.tasks.some(task => task.id === `verify-lock-stalled:${requestId}`), false,
+    'a fresh queue heartbeat means the holder is not stalled')
 })

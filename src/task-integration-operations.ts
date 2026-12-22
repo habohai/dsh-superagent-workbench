@@ -76,6 +76,15 @@ import {
   verifyRequirementWorktree,
   VERIFICATION_REFERENCE_PREFIX,
 } from './task-verification.js'
+import {
+  startVerifyLockHeartbeat,
+  WorkspaceVerifyLock,
+} from './verify-lock.js'
+import type { VerifyLockLease, VerifyLockWait } from './verify-lock.js'
+import {
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS,
+} from './workspace-run-activity.js'
 import type {
   VerificationGateResult,
   VerificationOutput,
@@ -200,6 +209,10 @@ export interface TaskIntegrationResult {
   verification?: VerificationGateResult
   /** Execution number of the integration execution entry recorded on the ticket. */
   recordExecution?: number
+  /** The requirement HEAD the verification started from, when every repo agreed. */
+  verifiedCommit?: string
+  /** The verified target commit per repository slot, whenever one was recorded. */
+  verifiedCommits?: Record<string, string>
   message: string
   task: TaskView
 }
@@ -232,6 +245,10 @@ export interface TaskVerificationResult {
   verification: string[]
   unresolved: string[]
   recordExecution?: number
+  /** The requirement HEAD the verification started from, when every repo agreed. */
+  verifiedCommit?: string
+  /** The verified target commit per repository slot, whenever one was recorded. */
+  verifiedCommits?: Record<string, string>
   message: string
   task: TaskView
   cleanup?: TaskIntegrationCleanupResult
@@ -383,10 +400,77 @@ export function createTaskIntegrationOperations(
     verify?: VerificationConfig
     /** Trailing verification-output lines kept on each queue request; defaults to 20. */
     outputTailLines?: number
+    /** Persistent per-Workspace verify/merge lock; defaults to the plugin-owned store. */
+    verifyLock?: WorkspaceVerifyLock
+    /** Heartbeat cadence while a verification or merge holds the lock. */
+    heartbeatIntervalMs?: number
+    /** Heartbeat age after which a lock holder is judged stalled. */
+    heartbeatTimeoutMs?: number
   },
 ): TaskIntegrationOperations {
   const { tasks, worktrees, git } = deps
   const verifyConfig: VerificationConfig = deps.verify ?? { timing: 'each', repos: {} }
+  const verifyLock = deps.verifyLock ?? new WorkspaceVerifyLock()
+  const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
+  const heartbeatTimeoutMs = deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS
+
+  /**
+   * Refresh the held lock and the queue request's own heartbeat on a timer, so
+   * a long verification command is live rather than stalled. The timer is
+   * stopped before the lease is released.
+   */
+  function startLeaseHeartbeat(
+    lease: VerifyLockLease,
+    progress: IntegrationQueueProgressReporter | undefined,
+  ): () => void {
+    return startVerifyLockHeartbeat({
+      lease,
+      intervalMs: heartbeatIntervalMs,
+      ...(progress === undefined
+        ? {}
+        : { onHeartbeat: async () => { await progress({ heartbeat: true }) } }),
+      onError: (error) => {
+        ctx.logger.warn('superagent: refreshing the verify/merge lock heartbeat failed: %o', error)
+      },
+    })
+  }
+
+  /**
+   * Run one verification while holding the shared read lock. The lock keeps a
+   * merge from touching the requirement worktree during the command; it does
+   * not block task-worktree creation or Worker dispatch.
+   */
+  async function withVerificationReadLock<T>(input: {
+    workspace: string
+    requestId: string
+    feature: string
+    task: string
+    signal?: AbortSignal | undefined
+    progress?: IntegrationQueueProgressReporter | undefined
+  }, body: () => Promise<T>): Promise<T> {
+    const lease = await verifyLock.acquireRead({
+      workspace: input.workspace,
+      requestId: input.requestId,
+      feature: input.feature,
+      task: input.task,
+      heartbeatTimeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.progress === undefined
+        ? {}
+        : {
+            onWait: async (wait: VerifyLockWait) => {
+              await input.progress?.({ phase: 'waiting', detail: `waiting: ${wait.reason}` })
+            },
+          }),
+    })
+    const stopHeartbeat = startLeaseHeartbeat(lease, input.progress)
+    try {
+      return await body()
+    } finally {
+      stopHeartbeat()
+      await lease.release()
+    }
+  }
 
   async function recordOutcome(
     agent: Agent,
@@ -515,6 +599,8 @@ export function createTaskIntegrationOperations(
     repos?: string[] | undefined
     closeout?: boolean | undefined
     signal?: AbortSignal | undefined
+    /** Queue request whose execution holds the shared verification read lock. */
+    requestId?: string | undefined
     /** Reports phase/detail/output while the verification command runs. */
     onProgress?: IntegrationQueueProgressReporter | undefined
   }): Promise<TaskVerificationResult> {
@@ -547,48 +633,57 @@ export function createTaskIntegrationOperations(
         summary: `The ticket declares **Verify:** skip — ${skipReason}; the Host did not run verification.`,
       })))
     } else {
-      const results: VerificationRepoResult[] = []
-      const outputs = new Map<string, VerificationOutput>()
-      // The one dirty-worktree re-run budget is per Task and lives in the
-      // ticket's own Execution entries, so a retry never has to keep a second
-      // counter: a previous dirty-worktree verdict spends it.
-      const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
-      for (const resource of resources) {
-        const repoConfig = verifyConfig.repos[resource.repo]
-        await input.onProgress?.({
-          phase: 'verifying',
-          detail: repoConfig?.command ?? resource.repo,
-        })
-        results.push(await verifyRequirementWorktree({
-          repo: resource.repo,
-          requirementPath: resource.requirementWorktree,
-          config: repoConfig,
-          git,
-          ...(signal === undefined ? {} : { signal }),
-          ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
-          onOutput: output => {
-            outputs.set(resource.repo, output)
-          },
-        }))
-        // The command's captured output is the only live progress a
-        // verification produces; recording it here refreshes the heartbeat and
-        // the bounded output tail for the panel and the run record.
-        await input.onProgress?.({
-          output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
-            .filter(part => part !== '')
-            .join('\n'),
-        })
-      }
-      // A failed run keeps its full output under .scratch/<feature>/verifications;
-      // each failed repository result then carries that path into the record.
-      await recordVerificationFailureLog({
+      gate = await withVerificationReadLock({
         workspace: root,
+        requestId: input.requestId ?? `verify:${task.id}`,
         feature,
         task: task.id,
-        results,
-        outputs,
+        ...(signal === undefined ? {} : { signal }),
+        ...(input.onProgress === undefined ? {} : { progress: input.onProgress }),
+      }, async () => {
+        const results: VerificationRepoResult[] = []
+        const outputs = new Map<string, VerificationOutput>()
+        // The one dirty-worktree re-run budget is per Task and lives in the
+        // ticket's own Execution entries, so a retry never has to keep a second
+        // counter: a previous dirty-worktree verdict spends it.
+        const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
+        for (const resource of resources) {
+          const repoConfig = verifyConfig.repos[resource.repo]
+          await input.onProgress?.({
+            phase: 'verifying',
+            detail: repoConfig?.command ?? resource.repo,
+          })
+          results.push(await verifyRequirementWorktree({
+            repo: resource.repo,
+            requirementPath: resource.requirementWorktree,
+            config: repoConfig,
+            git,
+            ...(signal === undefined ? {} : { signal }),
+            ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
+            onOutput: output => {
+              outputs.set(resource.repo, output)
+            },
+          }))
+          // The command's captured output is the only live progress a
+          // verification produces; recording it here refreshes the heartbeat and
+          // the bounded output tail for the panel and the run record.
+          await input.onProgress?.({
+            output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+              .filter(part => part !== '')
+              .join('\n'),
+          })
+        }
+        // A failed run keeps its full output under .scratch/<feature>/verifications;
+        // each failed repository result then carries that path into the record.
+        await recordVerificationFailureLog({
+          workspace: root,
+          feature,
+          task: task.id,
+          results,
+          outputs,
+        })
+        return verificationGateResult(results)
       })
-      gate = verificationGateResult(results)
     }
     if (gate.outcome === 'not-configured') {
       const current = await tasks.read({
@@ -605,6 +700,8 @@ export function createTaskIntegrationOperations(
         repos: gate.repos,
         verification: gate.verification,
         unresolved: [],
+        ...(gate.verifiedCommit === undefined ? {} : { verifiedCommit: gate.verifiedCommit }),
+        ...(gate.verifiedCommits === undefined ? {} : { verifiedCommits: gate.verifiedCommits }),
         message: gate.message,
         task: current.task,
       }
@@ -752,6 +849,8 @@ export function createTaskIntegrationOperations(
       repos: gate.repos,
       verification: gate.verification,
       unresolved: gate.unresolved,
+      ...(gate.verifiedCommit === undefined ? {} : { verifiedCommit: gate.verifiedCommit }),
+      ...(gate.verifiedCommits === undefined ? {} : { verifiedCommits: gate.verifiedCommits }),
       ...(recordExecution === undefined ? {} : { recordExecution }),
       message: failed
         ? `Post-integration verification failed for Task ${task.id}: ${gate.message}. `
@@ -778,6 +877,8 @@ export function createTaskIntegrationOperations(
     feature: string
     task: string
     signal?: AbortSignal
+    /** Queue request whose execution holds the merge write lock. */
+    requestId?: string | undefined
     /** Reports phase/detail/output while the merge and verification run. */
     progress?: IntegrationQueueProgressReporter | undefined
   }): Promise<TaskIntegrationResult> {
@@ -807,6 +908,7 @@ export function createTaskIntegrationOperations(
           feature,
           task,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
           ...(input.progress === undefined ? {} : { onProgress: input.progress }),
         })
         const retriedRepos: TaskIntegrationRepoResult[] = verified.repos.map(repo => ({
@@ -834,6 +936,8 @@ export function createTaskIntegrationOperations(
             message: verified.message,
           },
           ...(verified.recordExecution === undefined ? {} : { recordExecution: verified.recordExecution }),
+          ...(verified.verifiedCommit === undefined ? {} : { verifiedCommit: verified.verifiedCommit }),
+          ...(verified.verifiedCommits === undefined ? {} : { verifiedCommits: verified.verifiedCommits }),
           message: verified.message,
           task: verified.task,
         }
@@ -982,6 +1086,8 @@ export function createTaskIntegrationOperations(
           .map(repo => repo.repo),
         repos: repoResults,
         ...(extras.gate === undefined ? {} : { verification: extras.gate }),
+        ...(extras.gate?.verifiedCommit === undefined ? {} : { verifiedCommit: extras.gate.verifiedCommit }),
+        ...(extras.gate?.verifiedCommits === undefined ? {} : { verifiedCommits: extras.gate.verifiedCommits }),
         ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
         message: `Task ${task.id} integration stopped and the Task is blocked: ${reason}. `
           + 'Integrated repositories are not rolled back; task worktrees and branches are preserved.',
@@ -1050,6 +1156,8 @@ export function createTaskIntegrationOperations(
         repos: repoResults,
         cleanup,
         ...(gate === undefined ? {} : { verification: gate }),
+        ...(gate?.verifiedCommit === undefined ? {} : { verifiedCommit: gate.verifiedCommit }),
+        ...(gate?.verifiedCommits === undefined ? {} : { verifiedCommits: gate.verifiedCommits }),
         ...(recorded.execution === undefined ? {} : { recordExecution: recorded.execution }),
         message: `Task ${task.id} integrated and verified (execution ${recorded.task.execution}). ${cleanupText}`,
         task: recorded.task,
@@ -1326,64 +1434,90 @@ export function createTaskIntegrationOperations(
       )
     }
 
-    await input.progress?.({ phase: 'merging', detail: task.id })
+    // A merge is the only writer of the requirement worktrees. Wait until
+    // every running verification releases its shared read lock before this
+    // request reports `merging` or touches dev; the wait is readable as
+    // `waiting: verify-in-progress` on the queue request and in the run's
+    // activity summary.
+    const mergeLease = await verifyLock.acquireWrite({
+      workspace: root,
+      requestId: input.requestId ?? `integrate:${task.id}`,
+      feature,
+      task: task.id,
+      heartbeatTimeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(input.progress === undefined
+        ? {}
+        : {
+            onWait: async (wait: VerifyLockWait) => {
+              await input.progress?.({ phase: 'waiting', detail: `waiting: ${wait.reason}` })
+            },
+          }),
+    })
     let stopReason: string | undefined
     /** The stop was an aborted merge conflict, not any other merge failure. */
     let mergeConflict = false
-    for (const resource of packet.resources.repos) {
-      const preflight = preflights.get(resource.repo)
-      const result = repoResults.find(candidate => candidate.repo === resource.repo)
-      if (preflight === undefined || result === undefined
-        || resource.branch === undefined || resource.baseline === undefined) {
-        stopReason = `repository ${JSON.stringify(resource.repo)} has no preflight result`
-        if (result !== undefined) result.reason = stopReason
-        break
-      }
-      let merged
-      try {
-        merged = await mergeTaskBranch(git, resource.requirementWorktree, resource.branch, input.signal)
-      } catch (error) {
-        stopReason = `merge for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`
-        result.reason = stopReason
-        break
-      }
-      result.previousHead = merged.previousHead
-      if (merged.status === 'merged') {
-        if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
-        const change = await requirementChangeSinceBaseline(
-          git,
-          resource.requirementWorktree,
-          resource.baseline,
-          input.signal,
-        )
-        if (change.error !== undefined || !change.changed) {
-          result.status = 'integrated'
-          result.reason = change.error === undefined
-            ? `verification-failed: merging task branch ${JSON.stringify(resource.branch)} into `
-              + `repository ${JSON.stringify(resource.repo)} produced no change between baseline `
-              + `${resource.baseline} and requirement HEAD ${merged.mergeCommit ?? 'unknown'}`
-            : `verification-failed: cannot verify that baseline ${resource.baseline} differs from `
-              + `the requirement HEAD for repository ${JSON.stringify(resource.repo)}: ${change.error}`
-          stopReason = result.reason
+    const stopMergeHeartbeat = startLeaseHeartbeat(mergeLease, input.progress)
+    try {
+      await input.progress?.({ phase: 'merging', detail: task.id })
+      for (const resource of packet.resources.repos) {
+        const preflight = preflights.get(resource.repo)
+        const result = repoResults.find(candidate => candidate.repo === resource.repo)
+        if (preflight === undefined || result === undefined
+          || resource.branch === undefined || resource.baseline === undefined) {
+          stopReason = `repository ${JSON.stringify(resource.repo)} has no preflight result`
+          if (result !== undefined) result.reason = stopReason
           break
         }
-        result.status = 'integrated'
-        continue
-      }
-      if (merged.status === 'verification-failed') {
-        if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
-        result.status = 'integrated'
-        result.reason = `verification-failed: ${merged.reason ?? 'merge verification failed'}`
-        stopReason = `verification-failed: merge verification failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? 'unknown reason'}`
+        let merged
+        try {
+          merged = await mergeTaskBranch(git, resource.requirementWorktree, resource.branch, input.signal)
+        } catch (error) {
+          stopReason = `merge for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`
+          result.reason = stopReason
+          break
+        }
+        result.previousHead = merged.previousHead
+        if (merged.status === 'merged') {
+          if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
+          const change = await requirementChangeSinceBaseline(
+            git,
+            resource.requirementWorktree,
+            resource.baseline,
+            input.signal,
+          )
+          if (change.error !== undefined || !change.changed) {
+            result.status = 'integrated'
+            result.reason = change.error === undefined
+              ? `verification-failed: merging task branch ${JSON.stringify(resource.branch)} into `
+                + `repository ${JSON.stringify(resource.repo)} produced no change between baseline `
+                + `${resource.baseline} and requirement HEAD ${merged.mergeCommit ?? 'unknown'}`
+              : `verification-failed: cannot verify that baseline ${resource.baseline} differs from `
+                + `the requirement HEAD for repository ${JSON.stringify(resource.repo)}: ${change.error}`
+            stopReason = result.reason
+            break
+          }
+          result.status = 'integrated'
+          continue
+        }
+        if (merged.status === 'verification-failed') {
+          if (merged.mergeCommit !== undefined) result.mergeCommit = merged.mergeCommit
+          result.status = 'integrated'
+          result.reason = `verification-failed: ${merged.reason ?? 'merge verification failed'}`
+          stopReason = `verification-failed: merge verification failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? 'unknown reason'}`
+          break
+        }
+        result.status = 'not-integrated'
+        result.reason = merged.reason ?? merged.status
+        mergeConflict = merged.status === 'conflict'
+        stopReason = mergeConflict
+          ? `merge conflict for repository ${JSON.stringify(resource.repo)}; the merge was ${merged.aborted ? 'aborted' : 'not fully aborted'} and the requirement worktree is ${merged.clean ? 'clean' : 'not clean'}`
+          : `merge failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? merged.status}`
         break
       }
-      result.status = 'not-integrated'
-      result.reason = merged.reason ?? merged.status
-      mergeConflict = merged.status === 'conflict'
-      stopReason = mergeConflict
-        ? `merge conflict for repository ${JSON.stringify(resource.repo)}; the merge was ${merged.aborted ? 'aborted' : 'not fully aborted'} and the requirement worktree is ${merged.clean ? 'clean' : 'not clean'}`
-        : `merge failed for repository ${JSON.stringify(resource.repo)}: ${merged.reason ?? merged.status}`
-      break
+    } finally {
+      stopMergeHeartbeat()
+      await mergeLease.release()
     }
 
     if (stopReason !== undefined) {
@@ -1429,49 +1563,61 @@ export function createTaskIntegrationOperations(
           summary: `The ticket declares **Verify:** skip — ${skipReason}; the Host did not run verification.`,
         })))
       } else if (verifyConfig.timing === 'each') {
-        const results: VerificationRepoResult[] = []
-        const outputs = new Map<string, VerificationOutput>()
-        const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
-        for (const resource of packet.resources.repos) {
-          const repoConfig = verifyConfig.repos[resource.repo]
-          await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
-          const result = await verifyRequirementWorktree({
-            repo: resource.repo,
-            requirementPath: resource.requirementWorktree,
-            config: repoConfig,
-            git,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-            ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
-            onOutput: output => {
-              outputs.set(resource.repo, output)
-            },
-          })
-          await input.progress?.({
-            output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
-              .filter(part => part !== '')
-              .join('\n'),
-          })
-          results.push(result)
-          const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
-          if (repoResult !== undefined) repoResult.verification = result
-        }
-        // Persist the full failed output and name its path on the failed repos.
-        await recordVerificationFailureLog({
+        // The inline post-merge verification shares the verification read
+        // lock: a concurrent merge waits for it, while the write lock the
+        // merge used has already been released.
+        gate = await withVerificationReadLock({
           workspace: root,
+          requestId: input.requestId ?? `integrate:${task.id}`,
           feature,
           task: task.id,
-          results,
-          outputs,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.progress === undefined ? {} : { progress: input.progress }),
+        }, async () => {
+          const results: VerificationRepoResult[] = []
+          const outputs = new Map<string, VerificationOutput>()
+          const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
+          for (const resource of packet.resources.repos) {
+            const repoConfig = verifyConfig.repos[resource.repo]
+            await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
+            const result = await verifyRequirementWorktree({
+              repo: resource.repo,
+              requirementPath: resource.requirementWorktree,
+              config: repoConfig,
+              git,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+              ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
+              onOutput: output => {
+                outputs.set(resource.repo, output)
+              },
+            })
+            await input.progress?.({
+              output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+                .filter(part => part !== '')
+                .join('\n'),
+            })
+            results.push(result)
+            const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
+            if (repoResult !== undefined) repoResult.verification = result
+          }
+          // Persist the full failed output and name its path on the failed repos.
+          await recordVerificationFailureLog({
+            workspace: root,
+            feature,
+            task: task.id,
+            results,
+            outputs,
+          })
+          let inlineGate = verificationGateResult(results)
+          if (inlineGate.outcome === 'not-configured') {
+            // Unconfigured means the gate does not run and records nothing,
+            // exactly as before this feature existed.
+            inlineGate = { ...inlineGate, verification: [] }
+          }
+          return inlineGate
         })
-        gate = verificationGateResult(results)
-        if (gate.outcome === 'not-configured') {
-          // Unconfigured means the gate does not run and records nothing,
-          // exactly as before this feature existed.
-          gate = { ...gate, verification: [] }
-        }
       }
     }
-
     if (gate !== undefined && gate.outcome === 'failed') {
       for (const failedRepo of gate.repos) {
         if (failedRepo.status !== 'failed' && failedRepo.status !== 'timeout'
@@ -1606,6 +1752,7 @@ export function createTaskIntegrationOperations(
           agent,
           feature: request.feature,
           task: request.task,
+          requestId: request.id,
           progress,
         })
         return {
@@ -1630,6 +1777,7 @@ export function createTaskIntegrationOperations(
         agent,
         feature: read.feature,
         task: read.task,
+        requestId: request.id,
         ...(request.repos === undefined ? {} : { repos: request.repos }),
         ...(request.closeout === undefined ? {} : { closeout: request.closeout }),
         onProgress: progress,

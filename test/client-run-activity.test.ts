@@ -518,6 +518,34 @@ test('the orchestrator row summarizes merging with the ticket and elapsed time',
   unsubscribe()
 })
 
+test('the orchestrator row shows the readable merge wait reason while verification holds the lock', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'integrate',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 7_000),
+        phase: 'waiting',
+        detail: 'waiting: verify-in-progress',
+      }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  const text = snapshot.getSnapshot()[0]!.text
+  assert.match(text, /waiting: verify-in-progress · 7 秒/,
+    'the activity summary names the real wait reason instead of a bare merging row')
+  assert.equal(text.includes('\n'), false, 'the wait reason stays on the one summary line')
+  unsubscribe()
+})
+
 test('the orchestrator row summarizes a queued request by its queue position', async () => {
   const clock = createClock()
   const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({

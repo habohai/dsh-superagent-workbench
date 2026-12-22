@@ -398,6 +398,14 @@ function runSummaryOf(run: RunActivityRun, now: number, t: Translator): string |
             detail: singleLine(request.detail ?? `${request.kind} ${request.task}`),
             elapsed: elapsed ?? '',
           })
+        case 'waiting':
+          // The queue detail is already the readable wait reason
+          // (for example `waiting: verify-in-progress`); the orchestrator
+          // row must say what the merge is waiting for, not just "merging".
+          return t('activity.summary.waiting', {
+            detail: singleLine(request.detail ?? `waiting: ${request.kind}-in-progress`),
+            elapsed: elapsed ?? '',
+          })
         case 'merging':
           return t('activity.summary.merging', { task: singleLine(request.task), elapsed: elapsed ?? '' })
         case 'cleanup':

@@ -62,8 +62,8 @@ export interface RunActivityWaitingRequest {
   /** Queue record start time; the elapsed time shown on the row counts from here. */
   startedAt?: string
   /**
-   * Stage reported by the queue consumer (`preparing` / `merging` / `verifying`
-   * / `cleanup` / `done`); absent for an older queue record.
+   * Stage reported by the queue consumer (`preparing` / `waiting` / `merging`
+   * / `verifying` / `cleanup` / `done`); absent for an older queue record.
    */
   phase?: string
   /** Short subject of the stage (for example the verification command). */

@@ -60,6 +60,9 @@ import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore } from './workspace-run.js'
+import { IntegrationQueueStore } from './integration-queue.js'
+import { stalledVerifyLockHolders, VerifyLockStore } from './verify-lock.js'
+import type { VerifyLockHolder } from './verify-lock.js'
 import { requestTaskHardStop } from './workspace-run/run-control.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
@@ -1429,6 +1432,47 @@ function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage
   }
 }
 
+/**
+ * Build the synthetic `need-you` Task view for one stalled verify/merge lock
+ * holder. It is derived queue state, never a ticket: the id carries the
+ * holder's request id, and no ticket file is written or changed. The row
+ * disappears when the holder releases the lock (or its queue request settles
+ * and a later acquisition reclaims the orphan).
+ */
+function verifyLockStalledView(holder: VerifyLockHolder, language: HostLanguage): NeedYouTaskRow {
+  const beat = Date.parse(holder.heartbeatAt)
+  const age = Number.isFinite(beat) ? `${Math.max(0, Date.now() - beat)}ms` : 'an unreadable age'
+  const kind = holder.role === 'verify' ? 'verification' : 'merge'
+  const message = `The ${kind} lock for feature ${holder.feature} (task ${holder.task}, request ${holder.requestId}) `
+    + `is stalled: its last heartbeat is ${age} old, past the ${holder.heartbeatTimeoutMs}ms timeout. `
+    + 'A merge or verification waits behind it; the lock is not stolen while the holder is still running. '
+    + 'Inspect the integration queue request and release the holder.'
+  return {
+    id: `verify-lock-stalled:${holder.requestId}`,
+    feature: holder.feature,
+    number: 'lock',
+    title: message,
+    file: '',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [message],
+    errors: [message],
+    stage: 'person',
+    waitsFor: 'blocked',
+    needs: ['blocked'],
+    rowKind: 'derived',
+    hint: needYouRowHint('derived', language),
+  }
+}
+
 async function loadTickets(root: string, feature: string, archived = false): Promise<LoadedTicket[]> {
   const issuesDirectory = archived
     ? join(root, '.scratch', 'archive', feature, 'issues')
@@ -1976,6 +2020,19 @@ export function createTaskOperations(
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
+        }
+        // A verify/merge lock whose holder is still running its queue request
+        // but whose heartbeat is past the timeout is stalled: the lock is not
+        // stolen, and this derived row sends a person to the holder.
+        try {
+          const locks = await new VerifyLockStore().read()
+          const queueState = await new IntegrationQueueStore().read()
+          const requests = queueState.workspaces[root]?.requests ?? []
+          for (const holder of stalledVerifyLockHolders({ locks, requests, workspace: root })) {
+            tasks.push(verifyLockStalledView(holder, language))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: reading the verify lock for need_you failed: %o', error)
         }
         return { workspace: root, tasks }
       })
