@@ -997,8 +997,9 @@ export async function ensureFixedOrchestratorSession(input: {
 
 /**
  * Pin the subagent catalog name of the fixed orchestrator once: the name is
- * derived from the first grant that materialises the Session and must stay
- * the same for every later run of this feature.
+ * derived from the first 8 characters of the fixed orchestrator's Session id
+ * (pinned at first finalisation) and must stay the same for every later run
+ * of this feature.
  * @returns the pinned name (or the supplied one when there is no record).
  */
 export async function pinFixedOrchestratorName(input: {
