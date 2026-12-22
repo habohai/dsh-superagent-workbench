@@ -149,6 +149,7 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
       portfolio.portfolioRunAuthorityOperations,
       portfolio.portfolioControllerOperations,
       shared.git,
+      shared.repairRequestStore,
     )
     registerWorkspaceCommand(
       ctx,
@@ -157,6 +158,8 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
       tasks.taskOperations,
       tasks.repositoryRemovalOperations,
       portfolio.portfolioControllerOperations,
+      shared.repairRequestStore,
+      tasks.settleRepairRequestFromPanel,
     )
   })
 

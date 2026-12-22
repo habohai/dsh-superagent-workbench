@@ -26,6 +26,8 @@ import {
   createPortfolioControllerOperations,
   portfolioControllerScopes,
 } from '../src/portfolio-controller.js'
+import { settleRepairRequestFromPanel } from '../src/repair-command.js'
+import type { WorkspaceRepairDeps } from '../src/repair-command.js'
 import type { PortfolioControllerOperations } from '../src/portfolio-controller.js'
 import type { TaskOperations } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
@@ -1036,4 +1038,146 @@ test('a stored convertedTo survives a fresh read, degrades to one line, and a bl
     const refreshed = (await store.read()).requests[governed.request.id]
     assert.equal(refreshed?.convertedTo, '「验证期 HEAD 移动」修复 second line')
   })
+})
+
+test('the panel approve / reject settles through the shared write, records the resolution and hides the row', async () => {
+  const state = emptyState()
+  const major = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/01',
+    kind: 'ticket',
+    risk: 'major',
+    phenomenon: 'The change moves an authorization boundary.',
+    actor: controller,
+    now: NOW,
+  }).request
+  const toReject = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/02',
+    kind: 'spec',
+    risk: 'major',
+    phenomenon: 'The spec contradicts itself.',
+    actor: controller,
+    now: NOW,
+  }).request
+
+  const notified: RepairRequest[] = []
+  let boundCalls = 0
+  const deps = {
+    tasks: { async needYou() { return { workspace: '/ws/one', tasks: [] } } },
+    workspace: {
+      async requireBoundMain() {
+        boundCalls += 1
+        throw new Error('the panel path must not require a bound caller Session')
+      },
+      async list() {
+        return {
+          workspaces: [{
+            root: '/ws/one',
+            title: 'One',
+            initEligible: false,
+            origin: 'imported',
+            planningSessionId: 'planning-session',
+            registered: true,
+          }],
+        }
+      },
+    },
+    repairRequests: {
+      async read() { return state },
+      async run<T>(mutate: (current: RepairRequestState) => Promise<T>): Promise<T> {
+        return await mutate(state)
+      },
+    },
+    notifySettled: async (request: RepairRequest) => { notified.push(request) },
+  } as unknown as WorkspaceRepairDeps
+
+  const accepted = await settleRepairRequestFromPanel(deps, {
+    requestId: major.id,
+    status: 'accepted',
+    resolution: 'Approved after checking the spec.',
+    now: NOW + 1000,
+  })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.resolution, 'Approved after checking the spec.')
+  assert.equal(accepted.settledBy, 'planning-session', 'the owning Workspace Domain Lead is the recorded actor')
+  assert.equal(accepted.settledAt, new Date(NOW + 1000).toISOString())
+  assert.equal(boundCalls, 0, 'the panel path resolves the owning Domain Lead from the Workspace record')
+  assert.deepEqual(notified.map(request => request.id), [major.id], 'the same reverse notification runs')
+  assert.deepEqual(
+    openMajorRepairRequests(state, '/ws/one').map(request => request.id),
+    [toReject.id],
+    'the accepted request leaves the open major list (its need_you row disappears)',
+  )
+
+  const declined = await settleRepairRequestFromPanel(deps, {
+    requestId: toReject.id,
+    status: 'rejected',
+    resolution: 'The spec explicitly forbids this change.',
+    now: NOW + 2000,
+  })
+  assert.equal(declined.status, 'rejected')
+  assert.equal(declined.resolution, 'The spec explicitly forbids this change.')
+  assert.equal(openMajorRepairRequests(state, '/ws/one').length, 0, 'no major need-you row is left open')
+
+  const fresh = requestRepair(state, {
+    workspace: '/ws/one',
+    feature: 'alpha',
+    task: 'alpha/03',
+    kind: 'config',
+    risk: 'major',
+    phenomenon: 'A configuration decision needs approval.',
+    actor: controller,
+    now: NOW,
+  }).request
+  const before = JSON.stringify(state)
+
+  // An empty (or whitespace) resolution is refused before any ledger write.
+  await assert.rejects(
+    settleRepairRequestFromPanel(deps, { requestId: fresh.id, status: 'accepted', resolution: '   ' }),
+    /resolution must be a non-empty settle note/u,
+  )
+  assert.equal(JSON.stringify(state), before, 'the empty-resolution refusal writes nothing')
+
+  // stale stays on the Domain Lead's tool; the panel only offers accept / reject.
+  await assert.rejects(
+    settleRepairRequestFromPanel(deps, { requestId: fresh.id, status: 'stale', resolution: 'No longer relevant.' }),
+    /only as accepted or rejected/u,
+  )
+  // A terminal request is never settled twice.
+  await assert.rejects(
+    settleRepairRequestFromPanel(deps, { requestId: major.id, status: 'accepted', resolution: 'Again.' }),
+    /already accepted/u,
+  )
+  // An unknown request is refused readably.
+  await assert.rejects(
+    settleRepairRequestFromPanel(deps, { requestId: 'missing', status: 'accepted', resolution: 'x' }),
+    /No repair request "missing" is recorded/u,
+  )
+  assert.equal(JSON.stringify(state), before, 'every refused panel call leaves the ledger untouched')
+
+  const noLead = {
+    ...deps,
+    workspace: {
+      ...deps.workspace,
+      async list() {
+        return {
+          workspaces: [{
+            root: '/ws/one',
+            title: 'One',
+            initEligible: false,
+            origin: 'imported',
+            registered: true,
+          }],
+        }
+      },
+    },
+  } as unknown as WorkspaceRepairDeps
+  await assert.rejects(
+    settleRepairRequestFromPanel(noLead, { requestId: fresh.id, status: 'accepted', resolution: 'Approve.' }),
+    /no recorded Domain Lead Session/u,
+  )
+  assert.equal(JSON.stringify(state), before, 'a Workspace without a Domain Lead writes nothing')
 })

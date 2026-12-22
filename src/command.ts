@@ -23,6 +23,9 @@ import { REPOSITORY_ADD_MAX_BATCH } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { RepositoryAddError } from './repository-add.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
+import { readPanelNeedYou } from './workspace-read-route.js'
+import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import type { SettleRepairRequestFromPanelInput } from './repair-command.js'
 
 /** Slash command name used by the panel's Client module. */
 export const WORKSPACE_COMMAND_NAME = 'superagent-workspace'
@@ -50,6 +53,7 @@ type WorkspaceAction =
   | 'run-requirement'
   | 'archive-feature'
   | 'unarchive-feature'
+  | 'settle-repair-request'
 
 const ACTIONS: readonly WorkspaceAction[] = [
   'list',
@@ -71,6 +75,7 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'run-requirement',
   'archive-feature',
   'unarchive-feature',
+  'settle-repair-request',
 ]
 
 const INIT_ACTIONS: ReadonlySet<WorkspaceAction> = new Set(['init-status', 'init-claim', 'init-select'])
@@ -95,6 +100,12 @@ interface WorkspaceCommandRequest {
   repo?: string
   /** Requirement directory name for run-requirement. */
   feature?: string
+  /** Repair-request id for settle-repair-request (the need-you row's id). */
+  requestId?: string
+  /** accepted (approve) or rejected (reject) for settle-repair-request. */
+  status?: 'accepted' | 'rejected'
+  /** Non-empty resolution note for settle-repair-request. */
+  resolution?: string
 }
 
 function requestError(message: string): WorkspaceOperationError {
@@ -162,7 +173,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
     'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
-    'feature', 'confirmed', 'approvalToken',
+    'feature', 'confirmed', 'approvalToken', 'requestId', 'status', 'resolution',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -220,6 +231,19 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (feature !== undefined && (typeof feature !== 'string' || feature.trim() === '' || feature.length > 200)) {
     throw requestError('feature must be a non-empty string of at most 200 characters.')
   }
+  const requestId = record.requestId
+  if (requestId !== undefined
+    && (typeof requestId !== 'string' || requestId.trim() === '' || requestId.length > 500)) {
+    throw requestError('requestId must be a non-empty string of at most 500 characters.')
+  }
+  const repairStatus = record.status
+  if (repairStatus !== undefined && repairStatus !== 'accepted' && repairStatus !== 'rejected') {
+    throw requestError('status must be "accepted" or "rejected" for settle-repair-request.')
+  }
+  const resolution = record.resolution
+  if (resolution !== undefined && (typeof resolution !== 'string' || resolution.length > 4000)) {
+    throw requestError('resolution must be a string of at most 4000 characters.')
+  }
   if (typedAction === 'list' || typedAction === 'overview' || typedAction === 'need-you'
     || typedAction === 'controller-session') {
     if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
@@ -273,6 +297,16 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     if (feature === undefined) throw requestError('feature is required for run-requirement.')
   } else if (typedAction === 'archive-feature' || typedAction === 'unarchive-feature') {
     if (feature === undefined) throw requestError(`feature is required for ${typedAction}.`)
+  } else if (typedAction === 'settle-repair-request') {
+    if (requestId === undefined) throw requestError('requestId is required for settle-repair-request.')
+    if (repairStatus === undefined) throw requestError('status is required for settle-repair-request.')
+    if (resolution === undefined) throw requestError('resolution is required for settle-repair-request.')
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || feature !== undefined || target !== undefined || confirmed !== undefined
+      || approvalToken !== undefined) {
+      throw requestError('settle-repair-request accepts only requestId, status and resolution.')
+    }
   } else if (path === undefined) {
     throw requestError(`path is required for ${typedAction}.`)
   }
@@ -315,6 +349,15 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   if (approvalToken !== undefined && typedAction !== 'migrate') {
     throw requestError(`approvalToken is only supported for migrate, not ${typedAction}.`)
   }
+  if (requestId !== undefined && typedAction !== 'settle-repair-request') {
+    throw requestError(`requestId is only supported for settle-repair-request, not ${typedAction}.`)
+  }
+  if (repairStatus !== undefined && typedAction !== 'settle-repair-request') {
+    throw requestError(`status is only supported for settle-repair-request, not ${typedAction}.`)
+  }
+  if (resolution !== undefined && typedAction !== 'settle-repair-request') {
+    throw requestError(`resolution is only supported for settle-repair-request, not ${typedAction}.`)
+  }
   return {
     action: typedAction,
     ...(path === undefined ? {} : { path }),
@@ -329,15 +372,21 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(approvalToken === undefined ? {} : { approvalToken }),
     ...(repo === undefined ? {} : { repo }),
     ...(feature === undefined ? {} : { feature }),
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(repairStatus === undefined ? {} : { status: repairStatus }),
+    ...(resolution === undefined ? {} : { resolution }),
   }
 }
 
 async function executeRequest(
+  ctx: Context,
   operations: WorkspaceOperations,
   initOperations: InitOperations,
   taskOperations: TaskOperations,
   repositoryRemovals: RepositoryRemovalOperations,
   controller: PortfolioControllerOperations,
+  repairRequests: { read(): Promise<RepairRequestState> },
+  settleRepairRequest: ((input: SettleRepairRequestFromPanelInput) => Promise<RepairRequest>) | undefined,
   agent: Agent,
   request: WorkspaceCommandRequest,
   signal: AbortSignal,
@@ -408,7 +457,10 @@ async function executeRequest(
         ...(request.requirementSource === undefined ? {} : { requirementSource: request.requirementSource }),
       })
     case 'need-you':
-      return await taskOperations.needYou({ agent, signal })
+      // The same role-scoped read the HTTP route uses: the controller gets its
+      // cross-Workspace aggregate, a Domain Lead its tickets plus its open
+      // major repair requests, every other role the empty result.
+      return await readPanelNeedYou(ctx, operations, taskOperations, controller, repairRequests, agent, String(agent.id), signal)
     case 'controller-session':
       return await controller.ensure({ agent, signal })
     case 'add-repositories':
@@ -455,6 +507,19 @@ async function executeRequest(
         ...(request.path === undefined ? {} : { path: request.path }),
         signal,
       })
+    case 'settle-repair-request': {
+      // The panel's approve / reject control: the same settle write as the
+      // superagent_repair settle action. It is a session command, so it is
+      // always a human-issued invocation, never a model tool call.
+      if (settleRepairRequest === undefined) {
+        throw requestError('The repair-request settle path is not available in this Host.')
+      }
+      return await settleRepairRequest({
+        requestId: request.requestId ?? '',
+        status: request.status ?? '',
+        resolution: request.resolution ?? '',
+      })
+    }
   }
 }
 
@@ -474,6 +539,8 @@ export function registerWorkspaceCommand(
   taskOperations: TaskOperations,
   repositoryRemovals: RepositoryRemovalOperations,
   controller: PortfolioControllerOperations,
+  repairRequests: { read(): Promise<RepairRequestState> },
+  settleRepairRequest?: (input: SettleRepairRequestFromPanelInput) => Promise<RepairRequest>,
 ): void {
   ctx.commands.register({
     name: WORKSPACE_COMMAND_NAME,
@@ -483,11 +550,14 @@ export function registerWorkspaceCommand(
       try {
         const request = parseWorkspaceCommandInput(invocation.rawInput)
         const value = await executeRequest(
+          ctx,
           operations,
           initOperations,
           taskOperations,
           repositoryRemovals,
           controller,
+          repairRequests,
+          settleRepairRequest,
           invocation.agent,
           request,
           invocation.signal,
