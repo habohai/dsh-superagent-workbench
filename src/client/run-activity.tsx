@@ -328,6 +328,10 @@ function pickWaitRequest(run: RunActivityRun): RunActivityWaitingRequest | undef
  * @param t - locale-bound translator.
  * @returns the short duration label.
  */
+function singleLine(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim()
+}
+
 function elapsedLabel(seconds: number, t: Translator): string {
   if (seconds < 60) return t('activity.elapsed.seconds', { seconds })
   if (seconds < 3600) {
@@ -391,15 +395,15 @@ function runSummaryOf(run: RunActivityRun, now: number, t: Translator): string |
       switch (request.phase) {
         case 'verifying':
           return t('activity.summary.verifying', {
-            detail: request.detail ?? `${request.kind} ${request.task}`,
+            detail: singleLine(request.detail ?? `${request.kind} ${request.task}`),
             elapsed: elapsed ?? '',
           })
         case 'merging':
-          return t('activity.summary.merging', { task: request.task, elapsed: elapsed ?? '' })
+          return t('activity.summary.merging', { task: singleLine(request.task), elapsed: elapsed ?? '' })
         case 'cleanup':
-          return t('activity.summary.cleanup', { task: request.task, elapsed: elapsed ?? '' })
+          return t('activity.summary.cleanup', { task: singleLine(request.task), elapsed: elapsed ?? '' })
         case 'preparing':
-          return t('activity.summary.preparing', { task: request.task, elapsed: elapsed ?? '' })
+          return t('activity.summary.preparing', { task: singleLine(request.task), elapsed: elapsed ?? '' })
         case 'done':
           break
         default:
