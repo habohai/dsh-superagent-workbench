@@ -30,8 +30,9 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { isFeatureArchived } from './feature-archive.js'
-import { schedulabilityFromTasks } from './feature-schedulability-read.js'
-import type { FeatureSchedulability } from './feature-schedulability.js'
+import { readFeatureDependencyState, schedulabilityFromTasks } from './feature-schedulability-read.js'
+import type { FeatureDependencyReaders } from './feature-schedulability-read.js'
+import type { FeatureDependencyStatus, FeatureSchedulability } from './feature-schedulability.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
@@ -148,6 +149,12 @@ export interface FeatureStateInput {
   repairRequests?: readonly Pick<RepairRequest, 'status'>[]
   /** Whether the explicit archive marker exists in the feature directory. */
   archived?: boolean
+  /**
+   * The derived same-Workspace dependency status, when the feature declares a
+   * `**Depends on:**` line. Absent keeps every dependency-free feature exactly
+   * as before; the reader fills it from the same specs / tickets / reviews.
+   */
+  dependency?: FeatureDependencyStatus
 }
 
 function sameTaskIdSet(reviewed: readonly string[], taskIds: readonly string[]): boolean {
@@ -222,6 +229,7 @@ export function deriveFeatureState(input: FeatureStateInput): FeatureState {
       ? { runActive: true }
       : {}),
     tasks,
+    ...(input.dependency === undefined ? {} : { dependency: input.dependency }),
   })
   return {
     feature: input.feature,
@@ -267,8 +275,15 @@ function deriveStage(input: FeatureStateInput, counts: FeatureStateCounts): Feat
 
   const status: string | undefined = input.run?.status
 
-  // 4. running: the run record is currently running.
+  // 4. running: the run record is currently running. A dependency that became
+  //    unmet after the run started never pulls a running feature back.
   if (status === 'running') return 'running'
+
+  // 4b. waiting on another feature: the spec's `**Depends on:**` is not
+  //     satisfied (or forms a cycle / names a feature this Workspace lacks).
+  //     A dependency wait is self-healing, never a person row, so the feature
+  //     shows as waiting instead of ready-and-refused or silently stalled.
+  if (input.dependency !== undefined && input.dependency.state !== 'satisfied') return 'waiting'
 
   // 5. waiting: the run is waiting for an integration queue request, or the
   //    only remaining finalised tickets wait on a self-healing condition.
@@ -464,6 +479,12 @@ export interface FeatureStateDependencies {
   repairs?: Pick<RepairRequestStore, 'read'>
   controller?: Pick<PortfolioControllerStore, 'read'>
   workspaces?: Pick<WorkspaceStore, 'read'>
+  /**
+   * Readers for the same-Workspace dependency graph. They default to the real
+   * filesystem / plugin stores; a test injects provider ticket, review and run
+   * facts instead of writing those records.
+   */
+  dependencyReaders?: FeatureDependencyReaders
 }
 
 /** The projection entry points used by tools and the panel read route. */
@@ -618,6 +639,7 @@ export function createFeatureStateOperations(
     reviewState: FinalReviewState,
     repairState: RepairRequestState,
     crossWorkspace: boolean,
+    features: readonly string[] | undefined,
     signal?: AbortSignal,
   ): Promise<{ state: FeatureState; tasks: TaskView[]; run?: WorkspaceRunRecord }> {
     const tasks = await readTickets(agent, workspace, feature, crossWorkspace, signal)
@@ -625,6 +647,17 @@ export function createFeatureStateOperations(
     const archived = await isFeatureArchived(workspace, feature)
     const run = runRecordFor(workspace, feature, runState)
     const review = reviewRecordFor(workspace, feature, reviewState)
+    // The same-Workspace dependency graph is derived from the specs on disk;
+    // nothing is cached or written, so a fixed `Depends on:` line is seen by
+    // the very next projection. A feature that declares none returns undefined
+    // after one spec read and keeps its previous verdict.
+    const dependency = await readFeatureDependencyState({
+      workspace,
+      feature,
+      ...(features === undefined ? {} : { features }),
+      ...(deps.dependencyReaders ?? {}),
+      ...(signal === undefined ? {} : { signal }),
+    })
     const state = deriveFeatureState({
       feature,
       hasSpec,
@@ -633,6 +666,7 @@ export function createFeatureStateOperations(
       ...(review === undefined ? {} : { review }),
       repairRequests: repairRequestsFor(repairState, workspace, feature),
       archived,
+      ...(dependency === undefined ? {} : { dependency }),
     })
     return { state, tasks, ...(run === undefined ? {} : { run }) }
   }
@@ -652,6 +686,7 @@ export function createFeatureStateOperations(
         reviewState,
         repairState,
         input.crossWorkspace === true,
+        undefined,
         input.signal,
       )
       return derived.state
@@ -678,6 +713,7 @@ export function createFeatureStateOperations(
           reviewState,
           repairState,
           input.crossWorkspace === true,
+          names,
           input.signal,
         )
         if (derived.state.flags.includes('archived')) {

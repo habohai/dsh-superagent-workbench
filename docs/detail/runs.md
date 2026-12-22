@@ -150,13 +150,16 @@
 | 2 | `done` | 已定稿的票全部 `Execution: done`（`draft` 不在当前 Task 集），且有覆盖当前已定稿票 id 集合的 `pass` 整体 review |
 | 3 | `unreviewed` | 已定稿的票全部 `Execution: done`，但没有覆盖当前已定稿票 id 集合的 `pass` 整体 review（含 run 停在 `waiting-review`） |
 | 4 | `running` | run 记录状态为 `running` |
-| 5 | `waiting` | run 记录状态为 `waiting-integration` |
+| 5 | `waiting` | run 记录状态为 `waiting-integration`；或剩余已定稿票都在等自愈条件；或该 feature 的 `**Depends on:**` 未满足 / 成环 / 悬空 / 跨 Workspace |
 | 6 | `ready` | 存在 `execution=pending` 且 `Blocked by` 全部 done 的票（`TaskView.ready`） |
 | 7 | `stalled` | 没有可推进的票、没有 run 在跑，且 run 不是以 `stopped` / `failed` 结束（典型：票全部 blocked） |
 | 8 | `stopped` | run 以 `stopped` / `failed` 结束，且之后没有新的 ready 票（顺序 6 会先命中） |
 
 - run 状态映射：`running` → `running`（4）；`waiting-integration` → `waiting`（5）；`waiting-review` → `unreviewed`（3，不是 `waiting`：已定稿票已全 done 只差整体验收）；`stopped` / `failed` 在没有任何新 ready 票时才落到 `stopped`（8），之后出现 ready 票会先在 6 命中 `ready`；`completed` 只有「已定稿票全 done + 覆盖当前已定稿集合的 pass 整体 review」才落到 `done`（2，剩余 draft 不改变该判定），否则按余下顺序判定。
 - 3 个 flag 仍独立于 stage：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（有 `open` 的修复请求）；`counts = { total, done, blocked, ready }`，其中 `ready` 与 `TaskOperations.readiness().ready` 同一谓词，`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 同一判据，`done` 的当前 review 与 run 完成门禁同一判据（`reviewedTaskIds` 覆盖当前已定稿票集合且 verdict 为 `pass`；`draft` 定稿后加入集合并使旧 pass 变 stale）。
+- **同 Workspace feature 依赖（agent-robustness/32）**：依赖方 `spec.md` 的 `**Depends on:** <feature>[, <feature>...]`（也接受全角逗号 / 分号，`None` / `无` / `-` 表示不依赖）只接受本 Workspace 的 feature 目录名。带路径或 Workspace 限定的值（`other-ws/alpha`、`../alpha`、`ws:alpha`）是**构造期错误**：`assertFeatureDependencies` 抛 `FeatureDependencyError`，`FeatureDependencyGraph` 的构造也保留 `dependency-cross-workspace` 诊断，运行期同样按该原因报告并拒绝起 run，绝不静默跳过。
+- **满足判定与单向锁**：提供方「已定稿票全 `done` + 整体评审 `pass`」即满足；判定读评审记录的 `reviewedTaskIds`（必须非空且其中每张票当前仍 `done`），因此提供方事后新增票不在已评审集合内，**不会**把依赖方拉回等待。提供方已归档（更强的收尾前提）或最新 run 记录已 `completed` 同样算满足。已在跑的依赖方不被拉回：stage 判定里 `running` 先于依赖等待，可读判定里 `runActive` 的 feature 不进入依赖等待分支。
+- **未满足时**：feature 判定 `waiting`，可读原因分四种——`dependency-waiting`（`waitingOn: { kind: 'feature', ref }`，面板与 Host 同一句文案带提供方名字与进度 `done/total` 票、整体评审是否 pass）、`dependency-cycle`（报完整路径 `a -> b -> a`）、`dependency-unresolved`（引用了本 Workspace 不存在的 feature）、`dependency-cross-workspace`；`nextStep` 为 `wait`（等待会自愈）或 `fix-dependencies`（改 `Depends on` 行）。环与悬空和票图一样用同一遍拓扑思路判定，每次读都从 spec / 票 / 评审现算，不缓存、不落盘，改完 spec 后下一次判定自动恢复。等待不是 person，因此未满足的依赖**不进 `need_you`**。
 - Workspace 聚合的 `sessions` 段是 Workspace 级的（不按 feature 重复）：`controller` / `planning` / `orchestrators` / `workers`，每项 `{ sessionId?, state }`，`state` 由 `ctx.agents.get(sessionId)` 现查为 `idle` / `busy` / `cold` / `unrecorded`。编排者 id 取 run record 的 `owner`（缺 `owner` 的旧记录退回 `planningSessionId`），Worker 只列 `execution=running` 的票上的活动 `worker`。投影只读：不修改票、run、grant、修复请求或会话，也不写任何文件。
 
 - 投影的两个只读暴露入口共用同一份实现：模型工具 `superagent_status`（`src/feature-state-tools.ts`，`src/index.ts` 注册）与面板只读 route 的 `action=state`（`src/workspace-read-route.ts`）。两者都只经 `createFeatureStateReader` 调用 `feature-state.ts` 的 `createFeatureStateOperations`；`runs.json` 的 run 记录只是它们每次现算的输入，只读入口不写 run 记录、租约、grant、修复请求或会话状态，连续调用结果稳定。工具入参 `{ workspace?, feature? }`（`feature` 省略时返回 Workspace 聚合 `{ workspace, features, sessions }`），route 的 `state` action 与 `overview` / `need-you` 同一套 admission / sessionId 校验并返回与工具相同的 Workspace 聚合（同一形状、同一取值）。形状只增不改，`stage` / `flags` 为开放字符串，未知值由消费方降级；两个入口不得各自实现或分叉形状。真实 Host 契约测试在 `test/host/feature-state-route.test.mjs`。

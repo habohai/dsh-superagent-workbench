@@ -8,16 +8,34 @@
  * the verdict the same way. It never writes anything and never changes the
  * admission rules: `spec.md` plus a run entry is still what makes a feature
  * startable.
+ *
+ * It also derives the same-Workspace feature dependency status from the
+ * `**Depends on:**` line of `spec.md`: the provider's finalised tickets, its
+ * overall review record and its archive marker decide whether the dependency
+ * is satisfied, and the same read-only rule runs on every call (no cache, no
+ * write), so a fixed spec recovers on the next verdict.
  */
 
-import { readdir, stat } from 'node:fs/promises'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isFeatureArchived } from './feature-archive.js'
-import { EXECUTION_STATES } from './task-tickets.js'
+import { EXECUTION_STATES, normalizeNumberKey, parseTicketContent } from './task-tickets.js'
 import { featureRunIntent } from './task-operations.js'
 import type { TaskView } from './task-operations.js'
-import { classifyFeatureSchedulability } from './feature-schedulability.js'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
+import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
+import {
+  buildFeatureDependencyGraph,
+  classifyFeatureSchedulability,
+  featureDependencyStatus,
+  parseFeatureDependsOn,
+} from './feature-schedulability.js'
 import type {
+  FeatureDependencyProviderFacts,
+  FeatureDependencySpec,
+  FeatureDependencyStatus,
   FeatureSchedulability,
   FeatureSchedulabilityTicket,
   FeatureSchedulabilityTicketDefect,
@@ -48,6 +66,278 @@ export async function countFeatureTicketFiles(root: string, feature: string): Pr
     throw error
   }
   return entries.filter(entry => entry.isFile() && entry.name.endsWith('.md')).length
+}
+
+/* ------------------------------------------------------------------------- *
+ * Same-Workspace feature dependencies (`**Depends on:**` in spec.md)
+ * ------------------------------------------------------------------------- */
+
+/** One ticket execution fact a dependency provider contributes. */
+export interface FeatureDependencyTicketFact {
+  /** Task id `<feature>/<number>`, as the ticket file spells the number. */
+  id: string
+  /** The ticket's `**Execution:**` value; a missing line is `draft`. */
+  execution: string
+}
+
+/** The review facts the dependency satisfaction rule reads. */
+export interface FeatureDependencyReviewFacts {
+  /** The recorded overall-review verdict (`pass` / `findings`). */
+  verdict: string
+  /** The ticket ids that review covered. */
+  reviewedTaskIds: readonly string[]
+}
+
+/**
+ * Injectable readers for the same-Workspace dependency graph.
+ *
+ * Every one defaults to the real filesystem / plugin store, so a production
+ * caller passes nothing; tests inject the provider ticket, review and run facts
+ * they want instead of writing plugin data files. The readers stay read-only:
+ * deriving a dependency never writes a spec, a ticket or a record.
+ */
+export interface FeatureDependencyReaders {
+  /** Whole `spec.md` content, or undefined when the feature has none. */
+  readSpec?: (workspace: string, feature: string) => Promise<string | undefined>
+  /** Feature directory names under `.scratch/`, sorted. */
+  listFeatures?: (workspace: string) => Promise<readonly string[]>
+  /** Every ticket of one feature with its execution state. */
+  readTicketExecutions?: (workspace: string, feature: string) => Promise<readonly FeatureDependencyTicketFact[]>
+  /** The recorded overall review of one feature, when any. */
+  readReview?: (workspace: string, feature: string) => Promise<FeatureDependencyReviewFacts | undefined>
+  /** The feature's run record status, when any. */
+  readRunStatus?: (workspace: string, feature: string) => Promise<string | undefined>
+  /** Whether the feature carries the explicit archive marker. */
+  isArchived?: (workspace: string, feature: string) => Promise<boolean>
+}
+
+/** Input for reading one feature's derived dependency status. */
+export interface ReadFeatureDependencyStateInput extends FeatureDependencyReaders {
+  /** Canonical Workspace root. */
+  workspace: string
+  /** The dependent feature. */
+  feature: string
+  /** Already-listed feature names of this Workspace. */
+  features?: readonly string[]
+  signal?: AbortSignal
+}
+
+/** Whole spec content of one feature, or undefined when there is no spec file. */
+async function readFeatureSpecContent(workspace: string, feature: string): Promise<string | undefined> {
+  try {
+    return await readFile(join(workspace, '.scratch', feature, 'spec.md'), 'utf8')
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+/** Feature directory names under `.scratch/`, sorted, dot directories excluded. */
+async function listWorkspaceFeatureNames(workspace: string): Promise<readonly string[]> {
+  let entries
+  try {
+    entries = await readdir(join(workspace, '.scratch'), { withFileTypes: true })
+  } catch (error) {
+    if (isNotFound(error)) return []
+    throw error
+  }
+  return entries
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map(entry => entry.name)
+    .sort((left, right) => left.localeCompare(right))
+}
+
+/** Every ticket of one feature with its execution state, from the ticket files. */
+async function readFeatureTicketExecutions(
+  workspace: string,
+  feature: string,
+): Promise<readonly FeatureDependencyTicketFact[]> {
+  let entries
+  try {
+    entries = await readdir(join(workspace, '.scratch', feature, 'issues'), { withFileTypes: true })
+  } catch (error) {
+    if (isNotFound(error)) return []
+    throw error
+  }
+  const files = entries
+    .filter(entry => entry.isFile() && /^\d+-.+\.md$/u.test(entry.name))
+    .map(entry => entry.name)
+    .sort((left, right) => left.localeCompare(right))
+  const facts: FeatureDependencyTicketFact[] = []
+  for (const fileName of files) {
+    const match = /^(\d+)-.+\.md$/u.exec(fileName)
+    if (match === null) continue
+    let content
+    try {
+      content = await readFile(join(workspace, '.scratch', feature, 'issues', fileName), 'utf8')
+    } catch (error) {
+      if (isNotFound(error)) continue
+      throw error
+    }
+    facts.push({
+      id: `${feature}/${match[1] ?? ''}`,
+      execution: parseTicketContent(content, fileName).execution ?? 'draft',
+    })
+  }
+  return facts
+}
+
+/**
+ * Build the default readers: one lazy store read per call, never a write.
+ * @returns the filesystem / plugin-store readers.
+ */
+function defaultDependencyReaders(): Required<FeatureDependencyReaders> {
+  const reviews = new FinalReviewStore()
+  const runs = new WorkspaceRunStore()
+  let reviewState: Promise<FinalReviewState> | undefined
+  let runState: Promise<WorkspaceRunState> | undefined
+  return {
+    readSpec: readFeatureSpecContent,
+    listFeatures: listWorkspaceFeatureNames,
+    readTicketExecutions: readFeatureTicketExecutions,
+    async readReview(workspace, feature) {
+      reviewState ??= reviews.read()
+      const state = await reviewState
+      const record = state.reviews[finalReviewStateKey(workspace, feature)]
+        ?? Object.values(state.reviews).find(candidate => (
+          candidate.workspace === workspace && candidate.feature === feature
+        ))
+      return record === undefined
+        ? undefined
+        : { verdict: record.verdict, reviewedTaskIds: record.reviewedTaskIds }
+    },
+    async readRunStatus(workspace, feature) {
+      runState ??= runs.read()
+      const state = await runState
+      const record: WorkspaceRunRecord | undefined = state.runs[workspaceRunStateKey(workspace, feature)]
+        ?? Object.values(state.runs).find(candidate => (
+          candidate.workspace === workspace && candidate.feature === feature
+        ))
+      return record?.status
+    },
+    isArchived: isFeatureArchived,
+  }
+}
+
+function normalizeTicketNumber(id: string): string {
+  const number = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id
+  return normalizeNumberKey(number)
+}
+
+function ticketIsDone(
+  tickets: readonly FeatureDependencyTicketFact[],
+  id: string,
+): boolean {
+  const key = normalizeTicketNumber(id)
+  return tickets.some(ticket => (
+    ticket.execution === 'done'
+    && (ticket.id === id || normalizeTicketNumber(ticket.id) === key)
+  ))
+}
+
+function providerFacts(
+  feature: string,
+  tickets: readonly FeatureDependencyTicketFact[],
+  review: FeatureDependencyReviewFacts | undefined,
+  runStatus: string | undefined,
+  archived: boolean,
+): FeatureDependencyProviderFacts {
+  const finalised = tickets.filter(ticket => ticket.execution !== 'draft')
+  const done = finalised.filter(ticket => ticket.execution === 'done').length
+  // The pass review is the one-way lock: it must cover at least one ticket and
+  // every ticket it covered must still be done. A ticket added afterwards is
+  // simply not in that set, so the dependency stays satisfied.
+  const reviewed = review !== undefined
+    && review.verdict === 'pass'
+    && review.reviewedTaskIds.length > 0
+    && review.reviewedTaskIds.every(id => ticketIsDone(tickets, id))
+  return {
+    feature,
+    ...(archived ? { archived: true } : {}),
+    done,
+    total: finalised.length,
+    ...(reviewed ? { reviewed: true } : {}),
+    ...(runStatus === 'completed' ? { finished: true } : {}),
+  }
+}
+
+/**
+ * Derive one feature's same-Workspace dependency status.
+ *
+ * Reads the feature's `spec.md`, then every other feature's spec so the same
+ * one-pass graph can find cycles and unresolved references. Only a feature
+ * that actually declares `**Depends on:**` costs anything more: a
+ * dependency-free feature returns undefined after one spec read, keeping every
+ * existing schedulability verdict byte-identical. Provider progress is read
+ * from the same files / stores the scheduler already uses; nothing is written.
+ * @param input - the dependent feature, an optional feature list and readers.
+ * @returns the dependency status, or undefined when none is declared.
+ */
+export async function readFeatureDependencyState(
+  input: ReadFeatureDependencyStateInput,
+): Promise<FeatureDependencyStatus | undefined> {
+  input.signal?.throwIfAborted()
+  const defaults = defaultDependencyReaders()
+  const readers: Required<FeatureDependencyReaders> = {
+    readSpec: input.readSpec ?? defaults.readSpec,
+    listFeatures: input.listFeatures ?? defaults.listFeatures,
+    readTicketExecutions: input.readTicketExecutions ?? defaults.readTicketExecutions,
+    readReview: input.readReview ?? defaults.readReview,
+    readRunStatus: input.readRunStatus ?? defaults.readRunStatus,
+    isArchived: input.isArchived ?? defaults.isArchived,
+  }
+  const spec = await readers.readSpec(input.workspace, input.feature)
+  if (spec === undefined) return undefined
+  const parsed = parseFeatureDependsOn(spec)
+  if (parsed.dependsOn.length === 0 && parsed.problems.length === 0) return undefined
+  const features = input.features === undefined
+    ? [...await readers.listFeatures(input.workspace)]
+    : [...input.features]
+  if (!features.includes(input.feature)) features.push(input.feature)
+  features.sort((left, right) => left.localeCompare(right))
+  const specs: FeatureDependencySpec[] = []
+  for (const name of features) {
+    if (name === input.feature) {
+      specs.push({ feature: name, spec })
+      continue
+    }
+    let content: string | undefined
+    try {
+      content = await readers.readSpec(input.workspace, name)
+    } catch {
+      // An unreadable sibling spec must not fail this feature's verdict: treat
+      // it as a feature with no declarations, so it is still a known node.
+      content = undefined
+    }
+    specs.push({ feature: name, spec: content ?? '' })
+  }
+  const graph = buildFeatureDependencyGraph(specs)
+  const declared = graph.dependsOn[input.feature] ?? []
+  const provisional = featureDependencyStatus({ feature: input.feature, graph })
+  if (provisional === undefined) return undefined
+  if (provisional.state !== 'satisfied' && provisional.state !== 'waiting') return provisional
+  const providers: FeatureDependencyProviderFacts[] = []
+  for (const provider of declared) {
+    input.signal?.throwIfAborted()
+    let archived = false
+    let tickets: readonly FeatureDependencyTicketFact[] = []
+    let review: FeatureDependencyReviewFacts | undefined
+    let runStatus: string | undefined
+    try {
+      archived = await readers.isArchived(input.workspace, provider)
+      tickets = await readers.readTicketExecutions(input.workspace, provider)
+      review = await readers.readReview(input.workspace, provider)
+      runStatus = await readers.readRunStatus(input.workspace, provider)
+    } catch {
+      // An unreadable provider is unfinished, never silently satisfied.
+      archived = false
+      tickets = []
+      review = undefined
+      runStatus = undefined
+    }
+    providers.push(providerFacts(provider, tickets, review, runStatus, archived))
+  }
+  return featureDependencyStatus({ feature: input.feature, graph, providers })
 }
 
 /**
@@ -107,6 +397,8 @@ export interface SchedulabilityFromTasksInput {
    * shared `featureRunIntent` over the same ticket views.
    */
   needsRun?: boolean
+  /** Precomputed same-Workspace dependency status; omitted means none declared. */
+  dependency?: FeatureDependencyStatus
 }
 
 /**
@@ -128,6 +420,7 @@ export function schedulabilityFromTasks(input: SchedulabilityFromTasksInput): Fe
     needsRun,
     ticketCount: input.ticketCount ?? input.tasks.length,
     tickets: schedulabilityTickets(input.tasks),
+    ...(input.dependency === undefined ? {} : { dependency: input.dependency }),
   })
 }
 
@@ -149,6 +442,14 @@ export interface ReadFeatureSchedulabilityInput {
   runActive?: boolean
   /** Archived marker when the caller already read it; defaults to the real probe. */
   archived?: boolean
+  /** Already-listed feature names of this Workspace, for the dependency graph. */
+  features?: readonly string[]
+  /** Precomputed dependency status; when given, no spec read happens for it. */
+  dependency?: FeatureDependencyStatus
+  /** Readers for the dependency read; defaults to the real filesystem / stores. */
+  dependencyReaders?: FeatureDependencyReaders
+  /** Skip the dependency read entirely (a caller with no Workspace feature graph). */
+  withoutDependencies?: boolean
 }
 
 /**
@@ -173,6 +474,14 @@ export async function readFeatureSchedulability(
   const ready = tasks === undefined ? [] : tasks.filter(task => task.ready).map(task => task.id)
   const needsRun = input.needsRun
     ?? (tasks === undefined ? false : featureRunIntent({ ready, tasks: [...tasks] }).needsRun)
+  const dependency = input.dependency ?? (input.withoutDependencies === true
+    ? undefined
+    : await readFeatureDependencyState({
+        workspace: input.workspace,
+        feature: input.feature,
+        ...(input.features === undefined ? {} : { features: input.features }),
+        ...(input.dependencyReaders ?? {}),
+      }))
   return classifyFeatureSchedulability({
     feature: input.feature,
     hasSpec,
@@ -181,5 +490,6 @@ export async function readFeatureSchedulability(
     needsRun,
     ticketCount,
     ...(tasks === undefined ? {} : { tickets: schedulabilityTickets(tasks) }),
+    ...(dependency === undefined ? {} : { dependency }),
   })
 }
