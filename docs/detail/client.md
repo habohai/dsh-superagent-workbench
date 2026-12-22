@@ -227,3 +227,13 @@ cycle 10 的 finding：`running` / `waiting` 的 feature 不清零 `counts.ready
 2. **一处票号比较。** `src/client/panel.tsx` 的 `compareTicketIdsNewestFirst` 解析 id 末尾的数字票号并降序比较（同号或没有数字时保持完整 id 升序）；`compareNeedYouRows`、`ticketBoardRows` 与编排者的 `view.tickets` 渲染共用它。`src/run-activity.ts` 的 `readTickets` 和 `src/client/run-activity.tsx` 也按数字票号降序输出（Host 的 `tasks.list` / `loadTickets` 本身仍是票号升序的工具列表，不在工作台显示范围）。
 3. **测试。** `test/client-need-you.test.ts` 断言派生行仍在最前且票号降序；`test/client-authority.test.ts` 断言编排者票进度首行是最高票号 `demo/04`；`test/client-schedulability.test.ts` 断言看板的进行中 / 等待中组按 `zeta/03 → zeta/01 → alpha/03 → alpha/01 → beta/02 → beta/01` 排序，同时 Workspace 标题（Ann → Zed）与 feature 名（alpha → beta）保持升序；`test/client-run-activity.test.ts` 断言展开的票行降序；`test/host/run-activity-route.test.mjs` 断言 run 列表 newest-updated first 且读出的票行降序。
 >>>>>>> task/agent-robustness/42-newest-first-lists
+
+#### 决策记录：「待你处理」里的授权类行与授权 / 撤销控件（need-you-ownership/04）
+
+授权类行的来源、owner 与授权路径见 `docs/detail/portfolio.md` 的「授权类 need_you 行的来源与授权 / 撤销控件」。Client 侧：
+
+1. **kind 与文案。** Client 的 `NeedYouKind` 增加 `authorization`。`needYouKind(task)` 先按 `authorization:` id 前缀识别 Host 派生的授权行（该行没有自己的票面 waitsFor）；`NEED_YOU_DERIVED_PREFIXES` 也包含它，所以旧 Host 缺 `rowKind` 时仍读成派生行。行内 kind 标签用 `needYou.kind.authorization`（授权 / Authorization），等待文案用 `needYou.waiting.authorization`（等待授权决定 / Waiting for an authorization decision），兜底提示 `needYou.hint.authorization`。Host 的 `hint` 仍然优先。
+2. **控件。** 只在 human 行、且 `kind === 'authorization'` 时，在已有的 `data-need-you-actions` 槽里渲染两个按钮：`data-need-you-authorization-grant` 与 `data-need-you-authorization-revoke`。文案 `needYou.authorization.grant` / `revoke`（授权 / 撤销），提交中换成 `granting` / `revoking`（授权中… / 撤销中…），aria-label 用 `grantAria` / `revokeAria`（带 feature 名）。没有 `authorityRun` 桥（旧 Client / 无命令）时不渲染这两个按钮；其它 kind 的 human 行不显示它们；`等领域主责` 区仍然完全只读，没有任何按钮。
+3. **调用与刷新。** 授权 → `authorityRun(sessionId, { action: 'grant', scope: { kind: 'selected', items: [{ workspace, feature }] } })`，撤销 → `authorityRun(sessionId, { action: 'revoke' })`，都是既有的 `/superagent-authority` 人类命令。成功后只重读 `need_you`（`readNeedYou`）；授权行因 Host 的覆盖判据而消失。`workspace` 取行上的 `task.workspace`，Domain Lead 读没有该字段时用 `needYou.workspace`；两者都没有则以 `error.needYouAuthorizationNoWorkspace` 行内提示，不发授权请求。
+4. **失败与并发。** Host 的错误原文在行内 `role="alert"` 的 `data-need-you-action-error` 中显示；提交期间两个按钮都 `disabled`，处理函数按行 key 去重，重复点击不会再发请求；响应后按钮恢复可用。`data-need-you-action-notice` 显示成功文案（授权后行通常已消失）。
+5. **测试。** `test/client-need-you.test.ts` 的授权控件用例覆盖：两个按钮的文案与 aria-label（zh/en）、授权请求的 scope、撤销请求、成功授权后行消失、失败行内 alert 与可重试、提交中双按钮 disabled 且重复点击只发一次请求，以及 `needYouKind` 对 `authorization:` 前缀的分类。

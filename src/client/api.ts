@@ -459,23 +459,32 @@ export interface PlanningRequirementRunResult {
   message: string
 }
 
-/** The five person-stage row kinds the panel distinguishes. */
+/** The person-stage row kinds the panel distinguishes. */
 export type NeedYouKind =
   | 'review'
   | 'blocked'
   | 'prerequisite-dropped'
   | 'failed'
   | 'needs-decision'
+  | 'authorization'
+
+/** Id prefix of the Host's derived authorization-class row. */
+export const NEED_YOU_AUTHORIZATION_ROW_PREFIX = 'authorization:'
 
 /**
  * Classify one person-stage row. `waitsFor` alone merges blocked and failed;
- * the ticket execution state tells them apart.
+ * the ticket execution state tells them apart. A derived authorization row is
+ * recognized by its id prefix: it has no ticket waitsFor of its own and is
+ * neither an answer nor a review.
  * @param task - person-stage row fields.
  * @returns the panel kind for that row.
  */
 export function needYouKind(
-  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause'>,
+  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause'> & { id?: string },
 ): NeedYouKind {
+  if (typeof task.id === 'string' && task.id.startsWith(NEED_YOU_AUTHORIZATION_ROW_PREFIX)) {
+    return 'authorization'
+  }
   if (task.waitsFor === 'answer') return 'needs-decision'
   if (task.waitsFor === 'review') return 'review'
   if (task.execution === 'blocked' && task.blockedCause === 'prerequisite-dropped') {

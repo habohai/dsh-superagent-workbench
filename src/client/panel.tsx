@@ -193,6 +193,7 @@ const NEED_YOU_DERIVED_PREFIXES = [
   'orchestrator-failure:',
   'orchestrator-report-missing:',
   'contract-tag-missing:',
+  'authorization:',
 ] as const
 
 /**
@@ -250,6 +251,7 @@ function needYouRowHint(
 ): { text: string; fromHost: boolean } {
   const explicit = needYouRowAdditions(task).hint
   if (explicit !== undefined) return { text: explicit, fromHost: true }
+  if (kind === 'authorization') return { text: t('needYou.hint.authorization'), fromHost: false }
   if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
   if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
   if (kind === 'prerequisite-dropped') {
@@ -1047,6 +1049,14 @@ export function WorkspacePanel({
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
   const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
   const [needYouError, setNeedYouError] = useState<PanelError | undefined>()
+  // Per-row state of the authorization-class controls: which row is
+  // submitting (the buttons are disabled while it is), and the last readable
+  // inline error / notice for that row.
+  const [needYouActionBusy, setNeedYouActionBusy] = useState<
+    { key: string; action: 'grant' | 'revoke' } | undefined
+  >()
+  const [needYouActionError, setNeedYouActionError] = useState<{ key: string; error: PanelError } | undefined>()
+  const [needYouActionNotice, setNeedYouActionNotice] = useState<{ key: string; text: string } | undefined>()
   const [formOpen, setFormOpen] = useState(false)
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
@@ -1103,6 +1113,9 @@ export function WorkspacePanel({
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
     setAuthorityLoaded(false)
+    setNeedYouActionBusy(undefined)
+    setNeedYouActionError(undefined)
+    setNeedYouActionNotice(undefined)
   }, [sessionId])
 
   const resetForm = useCallback(() => {
@@ -1119,6 +1132,18 @@ export function WorkspacePanel({
     setFormOpen(false)
     resetForm()
   }, [resetForm])
+
+  /** Re-read only the need_you rows, after one row's action changed the Host state. */
+  const reloadNeedYou = useCallback(async () => {
+    if (sessionId === undefined || sessionId === '') return
+    try {
+      setNeedYou(readNeedYou(await run(sessionId, { action: 'need-you' })))
+      setNeedYouError(undefined)
+    } catch (caught) {
+      setNeedYou(undefined)
+      setNeedYouError(errorOf(caught))
+    }
+  }, [run, sessionId])
 
   const refresh = useCallback(async (force = false) => {
     if (sessionId === undefined || sessionId === '') {
@@ -1663,6 +1688,50 @@ export function WorkspacePanel({
       setAuthorityError(errorOf(caught))
     } finally {
       setAuthorityBusy(undefined)
+    }
+  }
+
+  /**
+   * The authorization-class controls of one human need-you row. `grant`
+   * grants the durable Portfolio Controller run authority for exactly this
+   * (workspace, feature) pair; `revoke` revokes the one recorded authority.
+   * Both go through the same human-only /superagent-authority command the
+   * authority panel uses, never through a new grant path. A failure stays
+   * inline on the row; while submitting, both buttons are disabled.
+   */
+  const authorizeNeedYouRow = async (
+    task: NeedYouTaskRow,
+    action: 'grant' | 'revoke',
+  ): Promise<void> => {
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    const root = task.workspace ?? needYou?.workspace ?? ''
+    const key = `${root}\u0000${task.id}`
+    if (needYouActionBusy?.key === key) return
+    if (action === 'grant' && root === '') {
+      setNeedYouActionError({ key, error: { key: 'error.needYouAuthorizationNoWorkspace' } })
+      return
+    }
+    setNeedYouActionBusy({ key, action })
+    setNeedYouActionError(undefined)
+    setNeedYouActionNotice(undefined)
+    try {
+      if (action === 'grant') {
+        const value = await authorityRun(sessionId, {
+          action: 'grant',
+          scope: { kind: 'selected', items: [{ workspace: root, feature: task.feature }] },
+        })
+        readPortfolioAuthorityGrant(value)
+        setNeedYouActionNotice({ key, text: t('needYou.authorization.granted', { feature: task.feature }) })
+      } else {
+        const value = await authorityRun(sessionId, { action: 'revoke' })
+        readPortfolioAuthorityRevoke(value)
+        setNeedYouActionNotice({ key, text: t('needYou.authorization.revoked') })
+      }
+      await reloadNeedYou()
+    } catch (caught) {
+      setNeedYouActionError({ key, error: errorOf(caught) })
+    } finally {
+      setNeedYouActionBusy(undefined)
     }
   }
 
@@ -2582,6 +2651,18 @@ export function WorkspacePanel({
                                   const showHint = needYouViewMode === 'feature'
                                     || rowKind === 'derived'
                                     || hint.fromHost
+                                  // The same key the action handler computed for this row.
+                                  const actionRoot = task.workspace ?? needYou?.workspace ?? ''
+                                  const actionKey = `${actionRoot}\u0000${task.id}`
+                                  const actionBusy = needYouActionBusy?.key === actionKey
+                                    ? needYouActionBusy.action
+                                    : undefined
+                                  const actionError = needYouActionError?.key === actionKey
+                                    ? needYouActionError.error
+                                    : undefined
+                                  const actionNotice = needYouActionNotice?.key === actionKey
+                                    ? needYouActionNotice.text
+                                    : undefined
                                   return (
                                     <div
                                       key={`${section.owner}/${group.key}/${task.id}/${index}`}
@@ -2607,7 +2688,11 @@ export function WorkspacePanel({
                                               ? t('needYou.kind.prerequisiteDropped')
                                               : t(`needYou.kind.${kind}`)}
                                         </span>
-                                        <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
+                                        <span>
+                                          {kind === 'authorization'
+                                            ? t('needYou.waiting.authorization')
+                                            : t(`needYou.waiting.${task.waitsFor}`)}
+                                        </span>
                                       </div>
                                       {showHint
                                         ? (
@@ -2624,7 +2709,62 @@ export function WorkspacePanel({
                                           <div
                                             data-need-you-actions
                                             style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}
-                                          />
+                                          >
+                                            {kind === 'authorization' && authorityRun !== undefined
+                                              ? (
+                                                <>
+                                                  <button
+                                                    type="button"
+                                                    data-need-you-authorization-grant={task.id}
+                                                    aria-label={t('needYou.authorization.grantAria', { feature: task.feature })}
+                                                    disabled={actionBusy !== undefined}
+                                                    onClick={() => { void authorizeNeedYouRow(task, 'grant') }}
+                                                    style={secondaryButton}
+                                                  >
+                                                    {actionBusy === 'grant'
+                                                      ? t('needYou.authorization.granting')
+                                                      : t('needYou.authorization.grant')}
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    data-need-you-authorization-revoke={task.id}
+                                                    aria-label={t('needYou.authorization.revokeAria', { feature: task.feature })}
+                                                    disabled={actionBusy !== undefined}
+                                                    onClick={() => { void authorizeNeedYouRow(task, 'revoke') }}
+                                                    style={secondaryButton}
+                                                  >
+                                                    {actionBusy === 'revoke'
+                                                      ? t('needYou.authorization.revoking')
+                                                      : t('needYou.authorization.revoke')}
+                                                  </button>
+                                                </>
+                                              )
+                                              : null}
+                                            {actionError === undefined
+                                              ? null
+                                              : (
+                                                <span
+                                                  role="alert"
+                                                  data-need-you-action-error={task.id}
+                                                  style={{ color: danger, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                                                >
+                                                  {'key' in actionError
+                                                    ? t(actionError.key, actionError.params)
+                                                    : actionError.text}
+                                                </span>
+                                              )}
+                                            {actionNotice === undefined
+                                              ? null
+                                              : (
+                                                <span
+                                                  role="status"
+                                                  data-need-you-action-notice={task.id}
+                                                  style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                                                >
+                                                  {actionNotice}
+                                                </span>
+                                              )}
+                                          </div>
                                         )
                                         : null}
                                     </div>

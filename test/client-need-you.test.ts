@@ -8,6 +8,7 @@ import { JSDOM } from 'jsdom'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
+const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 
 interface Registration {
   spec: { name: string; key?: string; id?: string; locale?: string }
@@ -196,6 +197,14 @@ function createHarness(options: PanelOptions) {
     attachments: readonly unknown[],
   ): Promise<RemoteResult<CommandExecution | undefined>> => {
     requests.push({ agentId, line, attachments: [...attachments] })
+    if (line.startsWith(AUTHORITY_COMMAND_PREFIX)) {
+      const request = JSON.parse(line.slice(AUTHORITY_COMMAND_PREFIX.length)) as Record<string, unknown>
+      if (options.authority !== undefined) {
+        const result = await options.authority(request)
+        if (result !== undefined) return result
+      }
+      return commandFailure(`Unsupported authority action ${String(request.action)}`)
+    }
     assert.ok(line.startsWith(COMMAND_PREFIX), `unexpected command line ${line}`)
     const request = JSON.parse(line.slice(COMMAND_PREFIX.length))
     if (request.action === 'overview') {
@@ -213,9 +222,11 @@ function createHarness(options: PanelOptions) {
     }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
-  const parsedRequests = () => requests.map(
-    request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)),
-  )
+  const parsedRequests = () => requests.map(request => JSON.parse(
+    request.line.startsWith(AUTHORITY_COMMAND_PREFIX)
+      ? request.line.slice(AUTHORITY_COMMAND_PREFIX.length)
+      : request.line.slice(COMMAND_PREFIX.length),
+  ))
   return { execute, requests, parsedRequests }
 }
 
@@ -226,6 +237,14 @@ interface PanelOptions {
   navigation?: boolean
   needYouWorkspace?: string
   t?: Translator
+  /**
+   * Response of the human-only /superagent-authority command. The test can
+   * mutate `tasks` in the same call, as the real Host record would change the
+   * next need_you read; a Promise lets a test hold the submission in flight.
+   */
+  authority?: (
+    request: Record<string, unknown>,
+  ) => RemoteResult<CommandExecution> | Promise<RemoteResult<CommandExecution>> | undefined
 }
 
 async function withPanel(
@@ -979,5 +998,207 @@ test('in the controller view the domain-lead section renders no button; the Work
       1,
       'a Workspace with rows in both sections gets exactly one jump control',
     )
+  })
+})
+
+/** One derived authorization-class human row, as the Host returns it. */
+function authorizationRow(feature = 'alpha'): NeedYouTask {
+  return {
+    id: `authorization:${feature}`,
+    feature,
+    title: `Feature ${feature} needs a run, but no authorization covers it. Ready Task(s): ${feature}/01.`,
+    waitsFor: 'blocked',
+    execution: 'blocked',
+    owner: 'human',
+    rowKind: 'derived',
+    hint: 'A feature needs a run but no authorization covers it: grant or revoke the run authority here.',
+  }
+}
+
+function authorityRecord(status: 'active' | 'revoked' = 'active') {
+  return {
+    id: 'authority-1',
+    scope: { kind: 'selected' as const, items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }] },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status,
+  }
+}
+
+test('an authorization human row offers grant and revoke through the existing authority command; granting removes the row', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow()]
+  const authorityRequests: Array<Record<string, unknown>> = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      authorityRequests.push(request)
+      // The real Host derives need_you from the freshly written authority
+      // record: after the grant it no longer covers the feature with a row.
+      tasks.splice(0, tasks.length)
+      return commandSuccess({ status: 'granted', authority: authorityRecord(), message: 'Granted.' })
+    },
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'authorization:alpha')
+    assert.ok(row, 'the authorization row renders in Needs you')
+    assert.equal(row!.getAttribute('data-need-you-kind'), 'authorization')
+    assert.equal(row!.getAttribute('data-need-you-owner'), 'human')
+    assert.match(row!.textContent ?? '', /Waiting for an authorization decision/u)
+    const grant = row!.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')
+    const revoke = row!.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
+    assert.ok(grant, 'the grant control renders')
+    assert.ok(revoke, 'the revoke control renders')
+    assert.equal(grant!.textContent?.trim(), 'Authorize')
+    assert.equal(revoke!.textContent?.trim(), 'Revoke')
+    assert.equal(grant!.getAttribute('aria-label'), 'Grant the run authority for alpha')
+    assert.equal(revoke!.getAttribute('aria-label'), 'Revoke the run authority for alpha')
+    assert.equal(grant!.disabled, false)
+
+    await click(grant!)
+    assert.equal(authorityRequests.length, 1)
+    assert.deepEqual(authorityRequests[0], {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }] },
+    })
+    assert.equal(rowByTicket(container, 'authorization:alpha'), undefined, 'the row disappears after authorizing')
+  })
+})
+
+test('the authorization row revoke control calls the existing authority revoke and the row disappears', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow()]
+  const authorityRequests: Array<Record<string, unknown>> = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      authorityRequests.push(request)
+      tasks.splice(0, tasks.length)
+      return commandSuccess({
+        status: 'revoked',
+        authority: authorityRecord('revoked'),
+        message: 'Revoked.',
+      })
+    },
+  }, async ({ container }) => {
+    const revoke = rowByTicket(container, 'authorization:alpha')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
+    assert.ok(revoke)
+    await click(revoke!)
+    assert.deepEqual(authorityRequests[0], { action: 'revoke' })
+    assert.equal(rowByTicket(container, 'authorization:alpha'), undefined)
+  })
+})
+
+test('an authorization control failure is shown inline on the row and the buttons become usable again', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow()]
+  let calls = 0
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: () => {
+      calls += 1
+      return commandFailure('Grant refused: the human command record was not found.')
+    },
+  }, async ({ container }) => {
+    const grant = rowByTicket(container, 'authorization:alpha')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')
+    assert.ok(grant)
+    await click(grant!)
+    const row = rowByTicket(container, 'authorization:alpha')
+    assert.ok(row, 'the failed row stays visible')
+    const error = row!.querySelector<HTMLElement>('[data-need-you-action-error]')
+    assert.ok(error, 'the failure is shown inline on the row')
+    assert.equal(error!.getAttribute('role'), 'alert')
+    assert.match(error!.textContent ?? '', /Grant refused: the human command record was not found\./u)
+    assert.equal(calls, 1)
+    const again = row!.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')
+    assert.equal(again!.disabled, false, 'the button is usable again after the failure')
+    await click(again!)
+    assert.equal(calls, 2, 'a retry after the failure sends the request again')
+  })
+})
+
+test('submitting an authorization disables both controls and a repeat click sends no second grant', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow()]
+  let release: (value: RemoteResult<CommandExecution>) => void = () => {}
+  const pending = new Promise<RemoteResult<CommandExecution>>((resolve) => { release = resolve })
+  let calls = 0
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: () => {
+      calls += 1
+      return pending
+    },
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'authorization:alpha')!
+    const grant = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')!
+    const revoke = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')!
+    await click(grant)
+    const busyRow = rowByTicket(container, 'authorization:alpha')!
+    const busyGrant = busyRow.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')!
+    const busyRevoke = busyRow.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')!
+    assert.equal(busyGrant.disabled, true, 'grant is disabled while submitting')
+    assert.equal(busyRevoke.disabled, true, 'revoke is disabled while submitting')
+    assert.equal(busyGrant.textContent?.trim(), 'Authorizing…')
+    await act(async () => {
+      busyGrant.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+    })
+    await settle()
+    assert.equal(calls, 1, 'a repeat click while submitting sends no second grant')
+    await act(async () => {
+      release(commandSuccess({ status: 'granted', authority: authorityRecord(), message: 'Granted.' }))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    await settle()
+    const settledRow = rowByTicket(container, 'authorization:alpha')!
+    assert.equal(
+      settledRow.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')!.disabled,
+      false,
+      'the controls are usable again after the response',
+    )
+    assert.equal(revoke.disabled, false)
+  })
+})
+
+test('the authorization controls have zh and en copy and accessible names', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const tasks: NeedYouTask[] = [authorizationRow()]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    t: zh,
+    tasks,
+  }, async ({ container, rerender }) => {
+    let row = rowByTicket(container, 'authorization:alpha')!
+    assert.equal(row.getAttribute('data-need-you-kind'), 'authorization')
+    assert.match(row.textContent ?? '', /授权/u)
+    assert.match(row.textContent ?? '', /等待授权决定/u)
+    let grant = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')!
+    let revoke = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')!
+    assert.equal(grant.textContent?.trim(), '授权')
+    assert.equal(revoke.textContent?.trim(), '撤销')
+    assert.equal(grant.getAttribute('aria-label'), '为 alpha 授予 run 权限')
+    assert.equal(revoke.getAttribute('aria-label'), '撤销 alpha 的 run 权限')
+
+    await rerender(translator(mod.messages.en))
+    row = rowByTicket(container, 'authorization:alpha')!
+    grant = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')!
+    revoke = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')!
+    assert.equal(grant.textContent?.trim(), 'Authorize')
+    assert.equal(revoke.textContent?.trim(), 'Revoke')
+    assert.equal(grant.getAttribute('aria-label'), 'Grant the run authority for alpha')
+    assert.equal(revoke.getAttribute('aria-label'), 'Revoke the run authority for alpha')
   })
 })

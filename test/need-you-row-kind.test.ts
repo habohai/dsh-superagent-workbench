@@ -20,6 +20,19 @@ import {
   createPortfolioControllerOperations,
   portfolioControllerScopes,
 } from '../src/portfolio-controller.js'
+import {
+  PortfolioRunAuthorityStore,
+  grantPortfolioRunAuthority,
+  revokePortfolioRunAuthority,
+} from '../src/portfolio-run-authority.js'
+import { BatchStore, createBatchRecord, revokeUnstartedBatchItems } from '../src/batch-authorization.js'
+import { RunGrantStore, issueRunGrant } from '../src/run-grant.js'
+
+async function writeSpec(root: string, feature: string): Promise<void> {
+  const directory = join(root, '.scratch', feature)
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, 'spec.md'), `# ${feature} spec\n\n**Goal:** Exercise the authorization row.\n`, 'utf8')
+}
 
 /** A person-stage ticket with no dependencies. */
 function ticket(number: string, title: string, execution: string): string {
@@ -371,6 +384,170 @@ test('the controller aggregate passes owner through and filters by owner without
     const domainLead = await operations.needYou({ agent: f.controllerAgent, workspace: f.root, owner: 'domain-lead' })
     assert.deepEqual(domainLead.tasks.map(row => row.id), ['demo/01'])
     assert.equal(domainLead.tasks[0]?.owner, 'domain-lead')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a ready feature without authorization derives one human authorization row, and the row disappears after grant', async () => {
+  const f = await fixture('need-you-authorization-rows')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Ready ticket', 'pending')
+    await writeSpec(f.root, 'demo')
+
+    const before = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    const row = before.tasks.find(task => task.id === 'authorization:demo')
+    assert.ok(row, 'a ready feature with no authorization is a human authorization row')
+    assert.equal(row.owner, 'human')
+    assert.equal(row.rowKind, 'derived')
+    assert.equal(row.stage, 'person')
+    assert.equal(row.waitsFor, 'blocked')
+    assert.equal(row.hint, needYouRowHint('authorization', 'en'))
+    assert.match(row.title, /Ready Task\(s\): demo\/01/u)
+    assert.match(row.title, /no authorization covers it/u)
+    assert.equal(
+      before.tasks.some(task => task.id === 'demo/01'),
+      false,
+      'the ready ticket is not a person-stage ticket row of its own',
+    )
+
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      grantPortfolioRunAuthority(state, {
+        scope: { kind: 'selected', items: [{ workspace: f.root, feature: 'demo' }] },
+        grantedBy: 'human',
+      })
+    })
+    const granted = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(
+      granted.tasks.some(task => task.id === 'authorization:demo'),
+      false,
+      'the row disappears once the active authority covers the feature',
+    )
+
+    await new PortfolioRunAuthorityStore().run(async (state) => {
+      revokePortfolioRunAuthority(state, { revokedBy: 'human' })
+    })
+    const revoked = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(
+      revoked.tasks.some(task => task.id === 'authorization:demo'),
+      false,
+      'a revoked authorization never produces the authorization row again',
+    )
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('a pending batch item or an issued run grant covers a ready feature; revoking the batch removes the row for good', async () => {
+  const f = await fixture('need-you-authorization-batch')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Ready ticket', 'pending')
+    await writeSpec(f.root, 'demo')
+
+    const batch = createBatchRecord({
+      authorizedBy: 'controller-session',
+      invocationSeq: 1,
+      items: [{ workspace: f.root, feature: 'demo' }],
+    })
+    await new BatchStore().run(async (state) => {
+      state.batches[batch.id] = batch
+    })
+    const pending = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(
+      pending.tasks.some(task => task.id === 'authorization:demo'),
+      false,
+      'a pending item of an authorized batch already covers the pair',
+    )
+
+    await new BatchStore().run(async (state) => {
+      const stored = state.batches[batch.id]
+      assert.ok(stored)
+      revokeUnstartedBatchItems(stored, { reason: 'not now' })
+    })
+    const revoked = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(
+      revoked.tasks.some(task => task.id === 'authorization:demo'),
+      false,
+      'a revoked batch item is not a pending authorization row',
+    )
+
+    // A brand-new feature with an issued run grant is covered as well.
+    await writeTicket(f.root, 'second', '01', 'Ready ticket', 'pending')
+    await writeSpec(f.root, 'second')
+    const unclaimed = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(unclaimed.tasks.some(task => task.id === 'authorization:second'), true)
+    await new RunGrantStore().run(async (state) => {
+      const outcome = issueRunGrant(state, {
+        workspace: f.root,
+        feature: 'second',
+        authorizedBy: 'controller-session',
+      })
+      assert.equal(outcome.ok, true)
+    })
+    const granted = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.equal(
+      granted.tasks.some(task => task.id === 'authorization:second'),
+      false,
+      'an issued run grant covers the pair',
+    )
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('only a feature that needs a run (with a spec) derives the authorization row; a blocked-only feature has none', async () => {
+  const f = await fixture('need-you-authorization-scope')
+  try {
+    await writeTicket(f.root, 'blocked-only', '01', 'Blocked ticket', 'blocked')
+    await writeSpec(f.root, 'blocked-only')
+    await writeTicket(f.root, 'no-spec', '01', 'Ready ticket', 'pending')
+
+    const result = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.deepEqual(
+      result.tasks.filter(task => task.id.startsWith('authorization:')).map(task => task.id),
+      [],
+      'neither a blocked-only feature nor a feature without spec.md is an authorization todo',
+    )
+
+    // A spec plus a ready ticket is the authorization source; the human owner
+    // filter includes it and the domain-lead filter excludes it.
+    await writeSpec(f.root, 'no-spec')
+    const human = await f.operations.needYou({ agent: f.agent, workspace: f.root, owner: 'human' })
+    assert.deepEqual(human.tasks.map(task => task.id), ['authorization:no-spec'])
+    assert.equal(human.tasks[0]?.owner, 'human')
+    const lead = await f.operations.needYou({ agent: f.agent, workspace: f.root, owner: 'domain-lead' })
+    assert.equal(lead.tasks.some(task => task.id.startsWith('authorization:')), false)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the controller aggregate carries the derived authorization row with its Workspace root and human owner', async () => {
+  const f = await fixture('need-you-authorization-controller')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Ready ticket', 'pending')
+    await writeSpec(f.root, 'demo')
+    const root = await realpath(f.root)
+    const operations = createPortfolioControllerOperations(f.ctx, {
+      workspace: {
+        async list() {
+          return { workspaces: [{ root, title: 'Controller fixture', initEligible: false, origin: 'imported', registered: true }] }
+        },
+      } as never,
+      tasks: f.operations,
+      runs: {} as never,
+    })
+    portfolioControllerScopes.set(f.controllerAgent.id)
+    const result = await operations.needYou({ agent: f.controllerAgent, workspace: f.root })
+    const row = result.tasks.find(task => task.id === 'authorization:demo')
+    assert.ok(row, 'the aggregate includes the authorization row')
+    assert.equal(row!.workspace, root)
+    assert.equal(row!.feature, 'demo')
+    assert.equal(row!.owner, 'human')
+    assert.equal(row!.rowKind, 'derived')
+    assert.equal(row!.hint, needYouRowHint('authorization', 'en'))
+    const human = await operations.needYou({ agent: f.controllerAgent, workspace: f.root, owner: 'human' })
+    assert.deepEqual(human.tasks.map(task => task.id), ['authorization:demo'])
   } finally {
     await f.cleanup()
   }

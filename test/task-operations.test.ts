@@ -163,10 +163,12 @@ test('a pending ticket blocked by an unfinished ticket is waiting with a ticket 
     assert.equal(waiting.ready, false)
 
     // need_you only ever collects person rows: the waiting ticket is absent,
-    // while the explicitly blocked ticket is present.
+    // while the explicitly blocked ticket is present. The ready ticket also
+    // adds one derived authorization row (a human decision) for the feature.
     const needYou = await tasks.needYou({ agent })
-    assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/03'])
+    assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/03', 'authorization:demo'])
     assert.equal(needYou.tasks.every(task => task.stage === 'person'), true)
+    assert.equal(needYou.tasks.some(task => task.id === 'demo/02'), false, 'the waiting ticket is absent')
 
     // The panel reads the same TaskView stage through the feature projection.
     const readiness = await tasks.readiness({ agent, feature: 'demo' })
@@ -189,7 +191,16 @@ test('a waiting ticket carrying blocked traces is never classified as person', a
     assert.deepEqual(waiting.waitingOn, { kind: 'ticket', ref: 'demo/01' })
 
     const needYou = await tasks.needYou({ agent })
-    assert.deepEqual(needYou.tasks, [], 'the blocked traces must not make the waiting ticket a person row')
+    assert.equal(
+      needYou.tasks.some(task => task.id === 'demo/02'),
+      false,
+      'the blocked traces must not make the waiting ticket a person row',
+    )
+    assert.deepEqual(
+      needYou.tasks.map(task => task.id),
+      ['authorization:demo'],
+      'the ready ticket only derives the authorization-class human row',
+    )
   })
 })
 
@@ -219,8 +230,11 @@ test('a cleared wait condition shows up on the very next read (no caching)', asy
     assert.equal(ready.eligibility, 'ready')
     assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/02'])
 
-    // Still nothing for a person: a cleared wait is schedulable, not a todo.
-    assert.deepEqual((await tasks.needYou({ agent })).tasks, [])
+    // A cleared wait is schedulable, not a ticket todo: only the derived
+    // authorization-class human row for the newly ready feature remains.
+    const needYou = await tasks.needYou({ agent })
+    assert.equal(needYou.tasks.some(task => task.id === 'demo/02'), false)
+    assert.deepEqual(needYou.tasks.map(task => task.id), ['authorization:demo'])
   })
 })
 
@@ -679,8 +693,8 @@ test('cancel drops a not-yet-started ticket and cascades direct and indirect dep
       assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/07'])
 
       const needYou = await tasks.needYou({ agent })
-      assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/05', 'demo/06'],
-        'the affected tickets enter need_you and the dropped ticket does not')
+      assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/05', 'demo/06', 'authorization:demo'],
+        'the affected tickets enter need_you, the dropped ticket does not, and the still-ready feature derives its authorization row')
 
       const targetFile = await readFile(join(root, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8')
       assert.match(targetFile, /\*\*Execution:\*\* dropped/u)
