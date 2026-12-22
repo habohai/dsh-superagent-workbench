@@ -13,6 +13,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import { notifySchedulingWake } from './scheduling-wake.js'
+import type { SchedulingChangeKind } from './scheduling-wake.js'
 import {
   DEFAULT_EXECUTION_STATE,
   EXECUTION_STATES,
@@ -1474,6 +1476,22 @@ export function createTaskOperations(
     }
   }
 
+  /**
+   * Tell a live run of the same Workspace feature that a ticket write moved
+   * the derived scheduling graph. An in-flight run re-reads its frontier from
+   * this durable hint; with no registered run the call is a no-op (the graph is
+   * re-derived on the next start anyway). A failing write never fails the
+   * ticket mutation.
+   */
+  function signalSchedulingWake(
+    root: string,
+    feature: string,
+    number: string,
+    change: SchedulingChangeKind,
+  ): void {
+    notifySchedulingWake({ workspace: root, feature, task: `${feature}/${number}`, change })
+  }
+
   return {
     async list(input) {
       const feature = normalizeFeature(input.feature)
@@ -1761,6 +1779,13 @@ export function createTaskOperations(
           && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
           signalPersonState(root, feature, updated.number, nextExecution)
         }
+        if (changed && nextExecution !== current) {
+          signalSchedulingWake(root, feature, updated.number, nextExecution === 'draft'
+            ? 'ticket-draft'
+            : current === 'draft' && nextExecution === 'pending'
+              ? 'ticket-finalised'
+              : 'ticket-state')
+        }
         return {
           workspace: root,
           feature,
@@ -1817,6 +1842,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -1902,6 +1928,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -1990,6 +2017,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -2057,6 +2085,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -2148,6 +2177,7 @@ export function createTaskOperations(
         if (appended.changed && (input.status === 'blocked' || input.status === 'needs-decision')) {
           signalPersonState(root, feature, updated.number, input.status)
         }
+        if (appended.changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -2405,6 +2435,7 @@ export function createTaskOperations(
             `Bug ticket ${feature}/${fileName} disappeared after writing.`,
           )
         }
+        signalSchedulingWake(root, feature, created.number, 'ticket-added')
         return {
           workspace: root,
           feature,

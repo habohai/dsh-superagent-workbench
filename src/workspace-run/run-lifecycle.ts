@@ -11,6 +11,8 @@
 import type {} from '@deepseek-ai/dsh-session-query'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { finalReviewStateKey } from '../final-review.js'
 import { featureRunIntent, partitionFinalisedTasks } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
@@ -23,6 +25,22 @@ import {
 } from '../run-grant.js'
 import type { RunGrantRecord } from '../run-grant.js'
 import { workspaceRunStateKey } from '../workspace-run.js'
+import {
+  DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
+  absorbTicketFrontier,
+  consumeSchedulingWake,
+  createSchedulingWakeTicker,
+  deriveTaskPlanFromTicketFile,
+  diffSchedulingSnapshots,
+  readSchedulingGraphSnapshot,
+  planWaitingStop,
+  readSchedulingWake,
+  recordSchedulingWake,
+  registerSchedulingWakeWaiter,
+  schedulingWakeKey,
+} from '../scheduling-wake.js'
+import type { AbsorbableTicket, SchedulingGraphSnapshot } from '../scheduling-wake.js'
+import { inspectWorkspaceLayout } from '../workspace-layout.js'
 import type {
   WorkspaceRunPendingRequest,
   WorkspaceRunProgress,
@@ -62,6 +80,21 @@ import type { createGrantAuthority } from './grant-authority.js'
 
 /** Resolved grant-authority helpers bound to this runtime. */
 type GrantAuthority = ReturnType<typeof createGrantAuthority>
+
+/**
+ * Repository slots a Worker may be given: listed, existing Git worktrees that
+ * are not `reference` (read-only) rows. Derivation maps a ticket write scope
+ * onto exactly these slots; nothing is guessed beyond them.
+ * @param root - absolute Workspace root.
+ * @returns the writable slot names, sorted.
+ */
+async function writableRepoSlots(root: string): Promise<string[]> {
+  const layout = await inspectWorkspaceLayout(root)
+  return layout.repos
+    .filter(repo => repo.listed && repo.isWorktree && repo.type !== 'reference')
+    .map(repo => repo.slot)
+    .sort((left, right) => left.localeCompare(right))
+}
 
 /**
  * Build the run-lifecycle entry point for one operations runtime.
@@ -187,16 +220,29 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             : undefined
         : undefined
 
+      // A pending ticket the delegated plan does not name no longer refuses the
+      // start: the ticket's own text is derived into a Task Packet plan when its
+      // write scope maps cleanly onto repository slots. An unclean one is left
+      // for the run loop to hold as waiting, so the other tickets still run.
       if (runningTasks.length === 0) {
         const missing = listed.tasks
           .filter(task => task.execution === 'pending' && task.eligibility !== 'ineligible' && !planEntries.has(task.id))
-          .map(task => task.id)
+        let startRepoSlots: string[] = []
         if (missing.length > 0) {
-          throw new WorkspaceRunError(
-            'plan-required',
-            `Provide Task Packet inputs for every pending Task before starting the run: ${missing.join(', ')}.`,
-            { missing },
-          )
+          try {
+            startRepoSlots = await writableRepoSlots(root)
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the Workspace repository slots for plan derivation failed: %o', error)
+          }
+        }
+        for (const ticket of missing) {
+          const derived = await deriveTaskPlanFromTicketFile({
+            root,
+            feature,
+            task: ticket,
+            repoSlots: startRepoSlots,
+          })
+          if (derived.kind === 'plan') planEntries.set(ticket.id, derived.plan)
         }
       }
 
@@ -255,6 +301,9 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       let grantRevoked = false
       let activeControl: ActiveRunControl | undefined
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+      // Registered while this run is live: ticket writes of the same Workspace
+      // feature record a durable wake the waiting loop re-reads.
+      let releaseWakeWaiter: (() => void) | undefined
       try {
         const startedAt = new Date().toISOString()
         const grantOutcome = await grants.run(async (grantState) => {
@@ -376,6 +425,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         }
         activeRuns.set(key, runControl)
         activeControl = runControl
+        releaseWakeWaiter = registerSchedulingWakeWaiter({ workspace: root, feature })
 
         const run: WorkspaceRunExecution = {
           rt,
@@ -425,6 +475,141 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           suspendOrWait,
           suspendedResult,
         } = integrationQueue
+
+        /* ------------------------------------------------------------------ *
+         * Mid-run absorption (agent-robustness/34)
+         *
+         * The derived graph (tickets + spec Depends on) is re-read while the run
+         * waits on integration/verification and whenever a ticket's own plan
+         * could not be derived. A change recorded as a durable wake (or noticed
+         * by the snapshot diff itself) only makes this live run re-read the
+         * frontier; it never becomes run control data. A ticket outside the
+         * delegated plan is dispatched from its own text when the write scope
+         * maps cleanly, otherwise it waits for a new run instead of stopping
+         * this one.
+         * ------------------------------------------------------------------ */
+        const wakeKey = schedulingWakeKey(root, feature)
+        /** Latest derived-graph snapshot this invocation saw. */
+        let graphSnapshot: SchedulingGraphSnapshot | undefined
+        let repoSlotsCache: string[] | undefined
+        /** Tickets whose own plan could not be derived; cleared when the graph moves. */
+        const waitingPlans = new Map<string, string>()
+
+        const repoSlotsOf = async (): Promise<string[]> => {
+          repoSlotsCache ??= await writableRepoSlots(root)
+          return repoSlotsCache
+        }
+
+        /**
+         * Re-read the derived graph once and record/consume the wake it implies.
+         *
+         * The ticket write path already records a wake; this snapshot diff is the
+         * backstop for edits no tool made (a hand-edited Blocked by line, a spec
+         * Depends on, a deleted ticket). Consuming the revision here is the
+         * acknowledgement that this run re-read the graph; a Host restart still
+         * sees an unhandled record because the revision only advances on a write.
+         * @returns whether the run must re-read its frontier.
+         */
+        const observeSchedulingChanges = async (): Promise<boolean> => {
+          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          let snapshot: SchedulingGraphSnapshot
+          try {
+            snapshot = await readSchedulingGraphSnapshot({ root, feature, tasks: readiness.tasks })
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the derived scheduling graph of feature %s failed: %o', feature, error)
+            return false
+          }
+          const changes = graphSnapshot === undefined
+            ? []
+            : diffSchedulingSnapshots(graphSnapshot, snapshot)
+          graphSnapshot = snapshot
+          let woke = changes.length > 0
+          try {
+            if (changes.length > 0) {
+              await recordSchedulingWake({ workspace: root, feature, changes })
+            }
+            const record = await readSchedulingWake(wakeKey)
+            if (record !== undefined && record.revision > record.consumedRevision) {
+              woke = true
+              await consumeSchedulingWake(wakeKey, record.revision)
+            }
+          } catch (error) {
+            // The wake sidecar is a hint for this run; a corrupt or unwritable
+            // file must never fail the run or its queued verification.
+            ctx.logger.warn('superagent: reading or recording the scheduling wake of feature %s failed: %o', feature, error)
+          }
+          if (woke) waitingPlans.clear()
+          return woke
+        }
+
+        /**
+         * Derive a Task Packet plan for every ready ticket the delegated plan
+         * does not cover. Clean tickets dispatch at once; unclean ones wait.
+         * @param candidates - ready, unoccupied tickets in readiness order.
+         */
+        const deriveMissingPlans = async (candidates: readonly TaskView[]): Promise<void> => {
+          const unplanned = candidates.filter(task => !plans.has(task.id) && !waitingPlans.has(task.id))
+          if (unplanned.length === 0) return
+          let repoSlots: string[]
+          try {
+            repoSlots = await repoSlotsOf()
+          } catch (error) {
+            for (const task of unplanned) {
+              waitingPlans.set(task.id, `the Workspace repository table could not be read: ${errorText(error)}`)
+            }
+            return
+          }
+          const tickets: AbsorbableTicket[] = []
+          for (const task of unplanned) {
+            let content: string
+            try {
+              content = await readFile(join(root, task.file), 'utf8')
+            } catch (error) {
+              waitingPlans.set(task.id, `the ticket file ${task.file} could not be read: ${errorText(error)}`)
+              continue
+            }
+            tickets.push({ id: task.id, title: task.title, execution: task.execution, content, planned: false })
+          }
+          const absorbed = absorbTicketFrontier({ feature, tickets, repoSlots })
+          for (const item of absorbed.planned) plans.set(item.taskId, item.plan)
+          for (const item of absorbed.waiting) {
+            waitingPlans.set(item.taskId, item.message)
+            const message = `Task ${item.taskId} is on the ready frontier without a Task Packet plan; it waits for a new `
+              + `run with an explicit plan instead of stopping this run: ${item.message}.`
+            if (!warnings.includes(message)) warnings.push(message)
+            try {
+              await stateHelpers.updateRunTask(item.taskId, { execution: 'pending', lastOutcome: 'plan-waiting' })
+            } catch (error) {
+              // The persisted per-Task row is a readable trace, not run control:
+              // a failed write must not fail the loop that keeps other tickets going.
+              ctx.logger.warn('superagent: recording the plan-waiting state of Task %s failed: %o', item.taskId, error)
+            }
+          }
+        }
+
+        /**
+         * Wait for any in-flight dispatch or queue request, and for the next
+         * scheduling change of the derived graph. A Worker can run for minutes;
+         * a ticket finalised meanwhile is absorbed at the configured cadence
+         * instead of waiting for that Worker to settle.
+         */
+        const waitForProgressOrWake = async (): Promise<void> => {
+          const ticker = createSchedulingWakeTicker({
+            intervalMs: rt.heartbeatIntervalMs > 0
+              ? rt.heartbeatIntervalMs
+              : DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
+            poll: observeSchedulingChanges,
+          })
+          try {
+            await Promise.race([
+              ...inFlight.values(),
+              ...pendingOps.map(op => integration.waitQueueRequest(op.requestId, input.signal)),
+              ticker.wake,
+            ])
+          } finally {
+            ticker.stop()
+          }
+        }
 
         /**
          * Fold any stop signal visible at this checkpoint into the loop's
@@ -829,8 +1014,17 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           return await finalize(run.stop)
         }
         try {
+          // Baseline the derived graph with no diff: a wake recorded before a
+          // restart is still pending (revision > consumedRevision) and is
+          // consumed by this first read, which also re-derives every plan below.
+          await observeSchedulingChanges()
           while (true) {
             observeStop()
+            // Every round re-reads the derived graph, so a ticket edited outside
+            // the tools (a hand-edited Blocked by / Depends on, a deleted ticket)
+            // records its wake and a ticket held for a new plan is retried as
+            // soon as its write scope becomes mappable.
+            await observeSchedulingChanges()
             if (settled.length > 0) {
               const item = settled.shift()!
               inFlight.delete(item.taskId)
@@ -852,22 +1046,20 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               if (slots > 0) {
                 const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
                 // `launched` is not a permanent blocker: `answer` returns a
-                // Task to pending so the same run can dispatch it again. Only
-                // a Task with a dispatch/queue request still outstanding is
-                // excluded, never a reopened pending Task.
+                // Task to pending so the same run can dispatch it again. Only a
+                // Task with a dispatch/queue request still outstanding, or one
+                // already held as waiting for a new plan, is excluded.
                 const occupied = (taskId: string): boolean => inFlight.has(taskId)
                   || pendingOps.some(op => op.taskId === taskId)
-                const ready = dispatchablePendingTasks(readiness.tasks, occupied).slice(0, slots)
+                  || waitingPlans.has(taskId)
+                const candidates = dispatchablePendingTasks(readiness.tasks, occupied)
+                // A ticket finalised mid-run (or one the delegated plan never
+                // named) is absorbed here: its own text becomes the Task Packet
+                // when the write scope maps cleanly, otherwise it waits.
+                await deriveMissingPlans(candidates)
+                const ready = candidates.filter(task => plans.has(task.id)).slice(0, slots)
                 for (const task of ready) {
-                  const plan = plans.get(task.id)
-                  if (plan === undefined) {
-                    run.stop = {
-                      reason: 'plan-required',
-                      taskId: task.id,
-                      message: `Task ${task.id} is ready without a Task Packet input; the run stopped before dispatch.`,
-                    }
-                    break
-                  }
+                  const plan = plans.get(task.id)!
                   launched.add(task.id)
                   await beginDispatch(task.id, plan, false)
                 }
@@ -876,7 +1068,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
 
             if (inFlight.size === 0) {
               if (pendingOps.length > 0) {
-                const waiting = await suspendOrWait()
+                const waiting = await suspendOrWait({ pollWake: observeSchedulingChanges })
                 if (waiting === 'suspended') return await suspendedResult()
                 if (waiting === 'stopped') {
                   // A stop interrupted the blocked integration wait. Apply any
@@ -892,7 +1084,9 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
               const stillReady = dispatchablePendingTasks(
                 readiness.tasks,
-                taskId => inFlight.has(taskId) || pendingOps.some(op => op.taskId === taskId),
+                taskId => inFlight.has(taskId)
+                  || pendingOps.some(op => op.taskId === taskId)
+                  || waitingPlans.has(taskId),
               ).length > 0
               if (stillReady) continue
               // The stop condition is "no progressable work", not "one Ticket
@@ -915,6 +1109,16 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               // draft-aware message instead.
               const { finalised, drafts } = partitionFinalisedTasks(readiness.tasks)
               const unfinished = finalised.filter(task => task.execution !== 'done')
+              // A ticket held as waiting for a new plan is no progressable work.
+              // When it (or they) is all that remains, stop with the same
+              // `no-progressable-work` reason and name the un-mappable write
+              // scope; never `plan-required`, and never before the other tickets
+              // of this run had their chance.
+              const planWaiting = planWaitingStop({ waiting: waitingPlans, unfinished })
+              if (planWaiting !== undefined) {
+                run.stop = planWaiting
+                break
+              }
               if (unfinished.length > 0 || (drafts.length > 0 && finalised.length === 0)) {
                 run.stop = {
                   reason: 'no-ready-tasks',
@@ -927,10 +1131,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             }
 
             observeStop()
-            await Promise.race([
-              ...inFlight.values(),
-              ...pendingOps.map(op => integration.waitQueueRequest(op.requestId, input.signal)),
-            ])
+            await waitForProgressOrWake()
           }
         } catch (error) {
           run.stop = run.stop ?? {
@@ -960,6 +1161,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         if (activeControl !== undefined && activeRuns.get(workspaceRunStateKey(root, feature)) === activeControl) {
           activeRuns.delete(workspaceRunStateKey(root, feature))
         }
+        releaseWakeWaiter?.()
         if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
         try {
           await lease.release()
