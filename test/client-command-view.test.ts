@@ -609,11 +609,53 @@ test('the authority command row summarizes grant, revoke, status and options in 
         updatedAt: '2026-12-18T00:00:00.000Z',
         status: 'active',
       },
+      workspaces: [{ root: '/w/one', title: 'One' }],
       message: 'granted',
     }),
   }
-  assert.match(render(granted, en), /Granted the run authority: \/w\/one · alpha/u)
-  assert.match(render(granted, zh), /已授予 run 权限：\/w\/one · alpha/u)
+  assert.match(render(granted, en), /Granted the run authority: One\.alpha/u)
+  assert.match(render(granted, zh), /已授予 run 权限：One\.alpha/u)
+
+  // An older Host result has no Workspace titles: the shared formatter falls
+  // back to the canonical root in the same `{root}.{feature}` shape.
+  const legacyGrant = {
+    args: granted.args,
+    outcome: success({
+      status: 'granted',
+      authority: {
+        id: 'authority-1',
+        scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      message: 'granted',
+    }),
+  }
+  assert.match(render(legacyGrant, en), /Granted the run authority: \/w\/one\.alpha/u)
+
+  // Two Workspaces sharing a title are ambiguous: the row keeps each root.
+  const duplicateGrant = {
+    args: granted.args,
+    outcome: success({
+      status: 'granted',
+      authority: {
+        id: 'authority-1',
+        scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      workspaces: [
+        { root: '/w/one', title: 'Same' },
+        { root: '/w/two', title: 'Same' },
+      ],
+      message: 'granted',
+    }),
+  }
+  assert.match(render(duplicateGrant, en), /Granted the run authority: \/w\/one\.alpha/u)
 
   const revoked = {
     args: json({ action: 'revoke' }),

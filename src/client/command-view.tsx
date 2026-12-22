@@ -14,6 +14,8 @@ import type { CSSProperties, ReactNode } from 'react'
 import { isInitRange } from '../init-contract.js'
 import type { InitRange } from '../init-contract.js'
 import { decodeWorkspaceCommandError } from '../workspace-error-contract.js'
+import { portfolioShortId } from '../portfolio-short-id.js'
+import type { PortfolioShortIdWorkspace } from '../portfolio-short-id.js'
 import { fallbackTranslator } from './messages.js'
 import type {
   ClientCommandNode,
@@ -534,6 +536,24 @@ function readAuthorityArgs(parsed: JsonText): AuthorityArgsView {
   return { kind: 'ok', request: { action } }
 }
 
+/**
+ * The known Workspaces an authority result carries for the shared short-id
+ * formatter. An older Host result has none: the formatter then falls back to
+ * the canonical Workspace root.
+ */
+function authorityScopeWorkspaces(value: Record<string, unknown>): PortfolioShortIdWorkspace[] {
+  if (!Array.isArray(value.workspaces)) return []
+  const workspaces: PortfolioShortIdWorkspace[] = []
+  for (const workspace of value.workspaces.filter(isRecord)) {
+    if (typeof workspace.root !== 'string' || workspace.root === '') continue
+    workspaces.push({
+      root: workspace.root,
+      ...(typeof workspace.title === 'string' ? { title: workspace.title } : {}),
+    })
+  }
+  return workspaces
+}
+
 function authorityScopeText(value: unknown, t: Translator): string | undefined {
   if (!isRecord(value)) return undefined
   const authority = isRecord(value.authority) ? value.authority : undefined
@@ -541,10 +561,13 @@ function authorityScopeText(value: unknown, t: Translator): string | undefined {
   if (!isRecord(scope)) return undefined
   if (scope.kind === 'all') return t('authority.scopeAll')
   if (scope.kind !== 'selected' || !Array.isArray(scope.items)) return undefined
+  const workspaces = authorityScopeWorkspaces(value)
   const items = scope.items
     .filter(isRecord)
     .map(item => (typeof item.workspace === 'string' && typeof item.feature === 'string'
-      ? t('authority.scopePair', { workspace: item.workspace, feature: item.feature })
+      ? t('authority.scopePair', {
+        shortId: portfolioShortId({ workspace: item.workspace, feature: item.feature }, workspaces),
+      })
       : ''))
     .filter(item => item !== '')
   return items.length === 0 ? t('authority.scopeEmpty') : items.join(' · ')

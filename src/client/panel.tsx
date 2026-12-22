@@ -76,6 +76,7 @@ import {
 } from '../feature-schedulability.js'
 import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { FeatureStateTask } from '../feature-state.js'
+import { portfolioShortId } from '../portfolio-short-id.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -2277,7 +2278,7 @@ export function WorkspacePanel({
     if (scope.kind === 'all') return t('authority.scopeAll')
     if (scope.items.length === 0) return t('authority.scopeEmpty')
     return scope.items
-      .map(item => t('authority.scopePair', { workspace: item.workspace, feature: item.feature }))
+      .map(item => t('authority.scopePair', { shortId: portfolioShortId(item, authorityOptions) }))
       .join(' · ')
   }
 
@@ -2696,7 +2697,7 @@ export function WorkspacePanel({
                                   data-authority-dispatch-reason={row.reason}
                                 >
                                   <span data-authority-dispatch-pair>
-                                    {row.workspaceTitle ?? row.workspace} · {row.feature}
+                                    {portfolioShortId(row, authorityOptions)}
                                   </span>
                                   {': '}
                                   <span data-authority-dispatch-feedback>

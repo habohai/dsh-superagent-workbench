@@ -26,6 +26,7 @@ import type { AddedRepository, RepositoryAddRequest } from '../repository-add-co
 import { isRepositoryKind } from '../repository-state-contract.js'
 import type { RepositoryKind } from '../repository-state-contract.js'
 import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type { PortfolioShortIdWorkspace } from '../portfolio-short-id.js'
 import type {
   WorkspacePanelAuthoritySummary,
   WorkspacePanelRoleView,
@@ -77,6 +78,12 @@ export interface PortfolioAuthorityRecord {
 export interface PortfolioAuthorityStatusResult {
   authority?: PortfolioAuthorityRecord
   openDecisions: string[]
+  /**
+   * Known Workspace roots + display titles, additive from the Host. The
+   * command row uses them for the shared `{workspaceTitle}.{feature}` short
+   * id; an older Host omits it and the row falls back to the root.
+   */
+  workspaces?: PortfolioShortIdWorkspace[]
   message: string
 }
 
@@ -183,6 +190,8 @@ export type PortfolioAuthorityRequest =
 export interface PortfolioAuthorityGrantResult {
   status: 'granted'
   authority: PortfolioAuthorityRecord
+  /** Known Workspace roots + display titles, additive from the Host. */
+  workspaces?: PortfolioShortIdWorkspace[]
   message: string
 }
 
@@ -1199,7 +1208,10 @@ export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthority
 function isPortfolioAuthorityWorkspaceOption(value: unknown): value is PortfolioAuthorityWorkspaceOption {
   return isJsonRecord(value)
     && typeof value.root === 'string' && value.root !== ''
-    && typeof value.title === 'string'
+    // An older Host response may omit the title; the shared short-id formatter
+    // then falls back to the root. `readPortfolioAuthorityOptions` normalizes a
+    // missing title to '' so the rest of the panel always sees a string.
+    && (value.title === undefined || typeof value.title === 'string')
     && Array.isArray(value.features)
     && value.features.every(feature => typeof feature === 'string' && feature !== '')
     && (value.featureStates === undefined
@@ -1221,12 +1233,22 @@ function isPortfolioAuthorityWorkspaceOption(value: unknown): value is Portfolio
 export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
   if (isJsonRecord(value) && Array.isArray(value.workspaces)
     && value.workspaces.every(isPortfolioAuthorityWorkspaceOption)) {
-    return value as unknown as PortfolioAuthorityOptionsResult
+    return {
+      workspaces: value.workspaces.map(normalizePortfolioAuthorityWorkspaceOption),
+      message: typeof value.message === 'string' ? value.message : '',
+    }
   }
   throw new WorkspaceClientError(
     'Unexpected response from the run authority option operation.',
     'unexpectedAuthorityOptions',
   )
+}
+
+/** Fill an older Host's missing Workspace title with '' (root fallback). */
+function normalizePortfolioAuthorityWorkspaceOption(
+  workspace: PortfolioAuthorityWorkspaceOption,
+): PortfolioAuthorityWorkspaceOption {
+  return typeof workspace.title === 'string' ? workspace : { ...workspace, title: '' }
 }
 
 /**
@@ -1300,7 +1322,7 @@ export function readWorkspacePanelAuthority(value: unknown): WorkspacePanelAutho
       if (isPortfolioAuthorityWorkspaceOption(value.workspace)) {
         return {
           role: 'domain-lead',
-          workspace: value.workspace,
+          workspace: normalizePortfolioAuthorityWorkspaceOption(value.workspace),
           ...(summary === undefined ? {} : { summary }),
         }
       }

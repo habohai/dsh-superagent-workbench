@@ -417,7 +417,7 @@ test('the panel selects a (workspace, feature) pair, grants it, and shows the re
     const status = section.querySelector<HTMLElement>('[data-authority-status]')
     assert.ok(status)
     assert.match(status.textContent ?? '', /Active/u)
-    assert.match(status.textContent ?? '', /\/w\/one · alpha/u)
+    assert.match(status.textContent ?? '', /One\.alpha/u)
     assert.equal(status.getAttribute('data-authority-state'), 'active')
     assert.match(section.textContent ?? '', /Granted the run authority/u)
   })
@@ -467,6 +467,11 @@ test('after a grant every scope pair gets one feedback line: a draft explains wh
     const alpha = rows.find(row => row.getAttribute('data-authority-dispatch-feature') === 'alpha')
     assert.ok(alpha)
     assert.equal(alpha.getAttribute('data-authority-dispatch-workspace'), '/w/one')
+    assert.equal(
+      alpha.querySelector<HTMLElement>('[data-authority-dispatch-pair]')?.textContent,
+      'One.alpha',
+      'the dispatch feedback pair uses the workspace-dispatch short id, not the root',
+    )
     assert.equal(alpha.getAttribute('data-authority-dispatch-state'), 'no-ready')
     assert.equal(alpha.getAttribute('data-authority-dispatch-reason'), 'draft')
     assert.match(alpha.textContent ?? '', /draft/u)
@@ -588,7 +593,7 @@ test('the panel shows a scope chosen by the human command and revokes the active
     const status = section.querySelector<HTMLElement>('[data-authority-status]')
     assert.ok(status)
     assert.match(status.textContent ?? '', /Active/u)
-    assert.match(status.textContent ?? '', /\/w\/two · gamma/u, 'the command-selected scope is visible in the panel')
+    assert.match(status.textContent ?? '', /Two\.gamma/u, 'the command-selected scope is visible in the panel')
 
     // The form is initialized from the record, so the selected pair is checked.
     const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
@@ -1503,5 +1508,104 @@ test('an archived featureState is never listed as an authority option, and its t
       'the ticket board skips an archived featureState')
     assert.equal(container.querySelector('[data-schedulability-row="archived-one"]'), null,
       'the schedulability list skips an archived featureState')
+  })
+})
+
+test('authorityScopeText uses the workspace-dispatch short id for the whole scope', async () => {
+  const root = '/Users/habo.hai/zdtc/code/ai-platform/feat-superagent-v2'
+  const initial: AuthorityRecord = {
+    id: 'authority-short-id',
+    scope: {
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'agent-robustness' },
+        { workspace: root, feature: 'environment-panel' },
+      ],
+    },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{
+      root,
+      title: 'feat-superagent-v2',
+      features: ['agent-robustness', 'environment-panel'],
+    }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const status = authoritySection(container).querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    const text = status.textContent ?? ''
+    assert.ok(
+      text.includes('feat-superagent-v2.agent-robustness · feat-superagent-v2.environment-panel'),
+      `the scope reads as the same short ids /workspace-dispatch accepts: ${text}`,
+    )
+    assert.equal(text.includes(root), false, 'the granted scope no longer repeats the long absolute root')
+  })
+})
+
+test('a missing Workspace title falls back to the root in the authority scope', async () => {
+  const initial: AuthorityRecord = {
+    id: 'authority-missing-title',
+    scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{ root: '/w/one', title: '', features: ['alpha'] }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const status = authoritySection(container).querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    assert.ok(
+      (status.textContent ?? '').includes('/w/one.alpha'),
+      'without a title the pair falls back to the canonical root',
+    )
+    assert.equal(status.textContent?.includes('One.'), false)
+  })
+})
+
+test('duplicate Workspace titles fall back to the root in the authority scope and dispatch feedback', async () => {
+  const initial: AuthorityRecord = {
+    id: 'authority-duplicate-title',
+    scope: {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'alpha' },
+        { workspace: '/w/two', feature: 'beta' },
+      ],
+    },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [
+      { root: '/w/one', title: 'Same', features: ['alpha'] },
+      { root: '/w/two', title: 'Same', features: ['beta'] },
+    ],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const status = section.querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    const text = status.textContent ?? ''
+    assert.ok(text.includes('/w/one.alpha · /w/two.beta'), `two same-named Workspaces keep their roots: ${text}`)
+    assert.equal(text.includes('Same.alpha'), false, 'an ambiguous title is never shown as a short id')
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    const pairs = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-dispatch-pair]'))
+      .map(pair => pair.textContent)
+    assert.deepEqual(pairs, ['/w/one.alpha', '/w/two.beta'])
   })
 })

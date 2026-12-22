@@ -436,6 +436,15 @@ test('readPortfolioAuthorityOptions keeps the projection and accepts an old resp
   assert.deepEqual(legacy.workspaces[0]?.features, ['alpha'])
   assert.equal(legacy.workspaces[0]?.featureStates, undefined)
 
+  // An older Host may omit the Workspace title entirely. It is normalized to
+  // '' so the shared short-id formatter shows the root fallback.
+  const untitled = readPortfolioAuthorityOptions({
+    workspaces: [{ root: '/w/one', features: ['alpha'] }],
+    message: 'options',
+  })
+  assert.equal(untitled.workspaces[0]?.title, '')
+  assert.deepEqual(untitled.workspaces[0]?.features, ['alpha'])
+
   assert.throws(
     () => readPortfolioAuthorityOptions({
       workspaces: [{
