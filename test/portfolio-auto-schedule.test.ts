@@ -19,7 +19,9 @@ import {
   PORTFOLIO_AUTO_SCHEDULE_STATE_PREFIX,
   buildPortfolioAutoSchedulePrompt,
   createPortfolioAutoScheduler,
+  dependencyGraphRepairFacts,
   portfolioAutoScheduleStateVersion,
+  recordDependencyGraphRepairs,
   scanPortfolioAutoSchedule,
 } from '../src/portfolio-auto-schedule.js'
 import type {
@@ -1600,6 +1602,119 @@ test('a feature dependency cycle reports the full path and schedules neither fea
     assert.equal(row.schedulability.reason, 'dependency-cycle')
     assert.deepEqual(row.schedulability.dependency?.path, ['a', 'b', 'a'])
   }
+})
+
+test('a feature dependency cycle leaves one spec repair request naming the path and involved features, and recovers after the spec edit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-feature-cycle-repair-'))
+  await dependencyFeature(root, 'a', { dependsOn: 'b', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'b', { dependsOn: 'a', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { a: ['a/01'], b: ['b/01'] }))
+  assert.deepEqual(scan.candidates, [])
+  assert.deepEqual(
+    scan.unschedulable.map(row => row.schedulability.reason),
+    ['dependency-cycle', 'dependency-cycle'],
+  )
+  const facts = dependencyGraphRepairFacts(scan.unschedulable[0]!.schedulability)
+  assert.ok(facts, 'the exported projection covers a feature-level cycle')
+  assert.match(facts.phenomenon, /a -> b -> a/u)
+  assert.match(facts.phenomenon, /Features involved: a, b\./u)
+  assert.match(facts.evidence, /Depends on/u)
+  assert.match(facts.suggestion, /Depends on/u)
+  assert.doesNotMatch(facts.suggestion, /Blocked by/u)
+
+  const ledger: RepairRequestState = { version: 1, requests: {} }
+  let writes = 0
+  const store = {
+    read: async () => ({ version: 1 as const, requests: { ...ledger.requests } }),
+    run: async <T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T> => {
+      writes += 1
+      return await mutate(ledger)
+    },
+  }
+  const recorded = await recordDependencyGraphRepairs({
+    unschedulable: scan.unschedulable,
+    requestedBy: 'portfolio-controller',
+    store,
+    now: NOW,
+  })
+  assert.equal(recorded.length, 1, 'the cycle is one defect and leaves one row for the Domain Lead')
+  assert.equal(Object.keys(ledger.requests).length, 1)
+  const request = recorded[0]!
+  assert.equal(request.workspace, root)
+  assert.equal(request.feature, 'a', 'the request is anchored on the first member present')
+  assert.equal(request.task, 'a')
+  assert.equal(request.kind, 'spec')
+  assert.equal(request.risk, 'routine')
+  assert.equal(request.status, 'open')
+  assert.match(request.phenomenon, /a -> b -> a/u)
+  assert.match(request.phenomenon, /Features involved: a, b\./u)
+  assert.match(request.evidence, /\.scratch\/a\/spec\.md/u)
+  assert.match(request.evidence, /\.scratch\/b\/spec\.md/u)
+  assert.match(request.suggestion, /Depends on/u)
+
+  await recordDependencyGraphRepairs({
+    unschedulable: scan.unschedulable,
+    requestedBy: 'portfolio-controller',
+    store,
+    now: NOW + 1000,
+  })
+  assert.equal(writes, 1, 'an unchanged cycle request is not rewritten')
+
+  // The Domain Lead removes the declarations: the very next judgement recovers.
+  await writeFile(join(root, '.scratch', 'a', 'spec.md'), '# a spec\n\n**Depends on:** None\n', 'utf8')
+  await writeFile(join(root, '.scratch', 'b', 'spec.md'), '# b spec\n\n**Depends on:** None\n', 'utf8')
+  const recovered = await scanPortfolioAutoSchedule(dependencyScan(root, { a: ['a/01'], b: ['b/01'] }))
+  assert.deepEqual(recovered.candidates, [
+    { workspace: root, feature: 'a', ready: ['a/01'] },
+    { workspace: root, feature: 'b', ready: ['b/01'] },
+  ])
+  assert.deepEqual(recovered.unschedulable, [])
+})
+
+test('an unresolved feature dependency leaves one spec repair request naming the missing feature, and recovers after the spec edit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-feature-missing-repair-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'missing-feature', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+  assert.deepEqual(scan.candidates, [])
+  const row = scan.unschedulable.find(candidate => candidate.feature === 'demo')
+  assert.equal(row?.schedulability.reason, 'dependency-unresolved')
+  const facts = dependencyGraphRepairFacts(row!.schedulability)
+  assert.ok(facts, 'the exported projection covers a feature-level unresolved reference')
+  assert.match(facts.phenomenon, /Missing feature: missing-feature\./u)
+  assert.match(facts.phenomenon, /Features involved: demo, missing-feature\./u)
+  assert.match(facts.evidence, /\.scratch\/demo\/spec\.md/u)
+  assert.match(facts.evidence, /\.scratch\/missing-feature/u)
+  assert.match(facts.suggestion, /Depends on/u)
+  assert.doesNotMatch(facts.suggestion, /Blocked by/u)
+
+  const ledger: RepairRequestState = { version: 1, requests: {} }
+  const store = {
+    read: async () => ({ version: 1 as const, requests: { ...ledger.requests } }),
+    run: async <T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T> => await mutate(ledger),
+  }
+  const recorded = await recordDependencyGraphRepairs({
+    unschedulable: scan.unschedulable,
+    requestedBy: 'portfolio-controller',
+    store,
+    now: NOW,
+  })
+  assert.equal(recorded.length, 1)
+  const request = recorded[0]!
+  assert.equal(request.feature, 'demo')
+  assert.equal(request.kind, 'spec')
+  assert.equal(request.risk, 'routine')
+  assert.match(request.phenomenon, /Missing feature: missing-feature\./u)
+  assert.match(request.phenomenon, /Features involved: demo, missing-feature\./u)
+  assert.match(request.evidence, /\.scratch\/missing-feature/u)
+  assert.match(request.suggestion, /Depends on/u)
+
+  // The Domain Lead removes the missing declaration: the next judgement recovers.
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n\n**Depends on:** None\n', 'utf8')
+  const recovered = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+  assert.deepEqual(recovered.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/01'] },
+  ])
+  assert.deepEqual(recovered.unschedulable, [])
 })
 
 test('a cross-Workspace Depends on is reported, never silently skipped', async () => {
