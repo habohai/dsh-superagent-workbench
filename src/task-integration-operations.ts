@@ -70,12 +70,14 @@ import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
 import {
+  invalidVerificationConfigResults,
   previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
   verificationGateResult,
   verifyRequirementWorktree,
   VERIFICATION_REFERENCE_PREFIX,
 } from './task-verification.js'
+import { resolveWorkspaceVerifyConfig } from './workspace-verify-config.js'
 import {
   startVerifyLockHeartbeat,
   WorkspaceVerifyLock,
@@ -633,57 +635,86 @@ export function createTaskIntegrationOperations(
         summary: `The ticket declares **Verify:** skip — ${skipReason}; the Host did not run verification.`,
       })))
     } else {
-      gate = await withVerificationReadLock({
-        workspace: root,
-        requestId: input.requestId ?? `verify:${task.id}`,
-        feature,
-        task: task.id,
-        ...(signal === undefined ? {} : { signal }),
-        ...(input.onProgress === undefined ? {} : { progress: input.onProgress }),
-      }, async () => {
-        const results: VerificationRepoResult[] = []
-        const outputs = new Map<string, VerificationOutput>()
-        // The one dirty-worktree re-run budget is per Task and lives in the
-        // ticket's own Execution entries, so a retry never has to keep a second
-        // counter: a previous dirty-worktree verdict spends it.
-        const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
-        for (const resource of resources) {
-          const repoConfig = verifyConfig.repos[resource.repo]
-          await input.onProgress?.({
-            phase: 'verifying',
-            detail: repoConfig?.command ?? resource.repo,
-          })
-          results.push(await verifyRequirementWorktree({
-            repo: resource.repo,
-            requirementPath: resource.requirementWorktree,
-            config: repoConfig,
-            git,
-            ...(signal === undefined ? {} : { signal }),
-            ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
-            onOutput: output => {
-              outputs.set(resource.repo, output)
-            },
-          }))
-          // The command's captured output is the only live progress a
-          // verification produces; recording it here refreshes the heartbeat and
-          // the bounded output tail for the panel and the run record.
-          await input.onProgress?.({
-            output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
-              .filter(part => part !== '')
-              .join('\n'),
-          })
-        }
-        // A failed run keeps its full output under .scratch/<feature>/verifications;
-        // each failed repository result then carries that path into the record.
-        await recordVerificationFailureLog({
-          workspace: root,
+      // A Workspace's own `.scratch/verify-config.json` wins; the plugin
+      // profile `verify` table is only the fallback when that file is absent.
+      const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: verifyConfig })
+      if (resolved.source === 'invalid') {
+        gate = verificationGateResult(invalidVerificationConfigResults(resources, resolved.message))
+      } else if (input.closeout === true && resolved.config.timing !== 'closeout') {
+        // The Workspace asks for `each`: the inline integration verification
+        // already decided this result, so a closeout pass must not run the
+        // command again (and must not write another ticket entry).
+        const current = await tasks.read({
+          agent,
           feature,
           task: task.id,
-          results,
-          outputs,
+          ...(signal === undefined ? {} : { signal }),
         })
-        return verificationGateResult(results)
-      })
+        return {
+          workspace: root,
+          feature,
+          taskId: task.id,
+          outcome: 'skipped',
+          repos: [],
+          verification: [],
+          unresolved: [],
+          message: `Workspace verification timing is ${JSON.stringify(resolved.config.timing)}; `
+            + 'the closeout verification pass did not run.',
+          task: current.task,
+        }
+      } else {
+        gate = await withVerificationReadLock({
+          workspace: root,
+          requestId: input.requestId ?? `verify:${task.id}`,
+          feature,
+          task: task.id,
+          ...(signal === undefined ? {} : { signal }),
+          ...(input.onProgress === undefined ? {} : { progress: input.onProgress }),
+        }, async () => {
+          const results: VerificationRepoResult[] = []
+          const outputs = new Map<string, VerificationOutput>()
+          // The one dirty-worktree re-run budget is per Task and lives in the
+          // ticket's own Execution entries, so a retry never has to keep a second
+          // counter: a previous dirty-worktree verdict spends it.
+          const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
+          for (const resource of resources) {
+            const repoConfig = resolved.config.repos[resource.repo]
+            await input.onProgress?.({
+              phase: 'verifying',
+              detail: repoConfig?.command ?? resource.repo,
+            })
+            results.push(await verifyRequirementWorktree({
+              repo: resource.repo,
+              requirementPath: resource.requirementWorktree,
+              config: repoConfig,
+              git,
+              ...(signal === undefined ? {} : { signal }),
+              ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
+              onOutput: output => {
+                outputs.set(resource.repo, output)
+              },
+            }))
+            // The command's captured output is the only live progress a
+            // verification produces; recording it here refreshes the heartbeat and
+            // the bounded output tail for the panel and the run record.
+            await input.onProgress?.({
+              output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+                .filter(part => part !== '')
+                .join('\n'),
+            })
+          }
+          // A failed run keeps its full output under .scratch/<feature>/verifications;
+          // each failed repository result then carries that path into the record.
+          await recordVerificationFailureLog({
+            workspace: root,
+            feature,
+            task: task.id,
+            results,
+            outputs,
+          })
+          return verificationGateResult(results)
+        })
+      }
     }
     if (gate.outcome === 'not-configured') {
       const current = await tasks.read({
@@ -1562,60 +1593,68 @@ export function createTaskIntegrationOperations(
           durationMs: 0,
           summary: `The ticket declares **Verify:** skip — ${skipReason}; the Host did not run verification.`,
         })))
-      } else if (verifyConfig.timing === 'each') {
-        // The inline post-merge verification shares the verification read
-        // lock: a concurrent merge waits for it, while the write lock the
-        // merge used has already been released.
-        gate = await withVerificationReadLock({
-          workspace: root,
-          requestId: input.requestId ?? `integrate:${task.id}`,
-          feature,
-          task: task.id,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-          ...(input.progress === undefined ? {} : { progress: input.progress }),
-        }, async () => {
-          const results: VerificationRepoResult[] = []
-          const outputs = new Map<string, VerificationOutput>()
-          const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
-          for (const resource of packet.resources.repos) {
-            const repoConfig = verifyConfig.repos[resource.repo]
-            await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
-            const result = await verifyRequirementWorktree({
-              repo: resource.repo,
-              requirementPath: resource.requirementWorktree,
-              config: repoConfig,
-              git,
-              ...(input.signal === undefined ? {} : { signal: input.signal }),
-              ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
-              onOutput: output => {
-                outputs.set(resource.repo, output)
-              },
-            })
-            await input.progress?.({
-              output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
-                .filter(part => part !== '')
-                .join('\n'),
-            })
-            results.push(result)
-            const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
-            if (repoResult !== undefined) repoResult.verification = result
-          }
-          // Persist the full failed output and name its path on the failed repos.
-          await recordVerificationFailureLog({
+      } else {
+        // A Workspace's own `.scratch/verify-config.json` is authoritative for
+        // its timing and per-slot command/timeoutMs; the plugin profile
+        // `verify` table is only the fallback when that file is absent.
+        const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: verifyConfig })
+        if (resolved.source === 'invalid') {
+          gate = verificationGateResult(invalidVerificationConfigResults(packet.resources.repos, resolved.message))
+        } else if (resolved.config.timing === 'each') {
+          // The inline post-merge verification shares the verification read
+          // lock: a concurrent merge waits for it, while the write lock the
+          // merge used has already been released.
+          gate = await withVerificationReadLock({
             workspace: root,
+            requestId: input.requestId ?? `integrate:${task.id}`,
             feature,
             task: task.id,
-            results,
-            outputs,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+            ...(input.progress === undefined ? {} : { progress: input.progress }),
+          }, async () => {
+            const results: VerificationRepoResult[] = []
+            const outputs = new Map<string, VerificationOutput>()
+            const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
+            for (const resource of packet.resources.repos) {
+              const repoConfig = resolved.config.repos[resource.repo]
+              await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
+              const result = await verifyRequirementWorktree({
+                repo: resource.repo,
+                requirementPath: resource.requirementWorktree,
+                config: repoConfig,
+                git,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+                ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
+                onOutput: output => {
+                  outputs.set(resource.repo, output)
+                },
+              })
+              await input.progress?.({
+                output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+                  .filter(part => part !== '')
+                  .join('\n'),
+              })
+              results.push(result)
+              const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
+              if (repoResult !== undefined) repoResult.verification = result
+            }
+            // Persist the full failed output and name its path on the failed repos.
+            await recordVerificationFailureLog({
+              workspace: root,
+              feature,
+              task: task.id,
+              results,
+              outputs,
+            })
+            let inlineGate = verificationGateResult(results)
+            if (inlineGate.outcome === 'not-configured') {
+              // Unconfigured means the gate does not run and records nothing,
+              // exactly as before this feature existed.
+              inlineGate = { ...inlineGate, verification: [] }
+            }
+            return inlineGate
           })
-          let inlineGate = verificationGateResult(results)
-          if (inlineGate.outcome === 'not-configured') {
-            // Unconfigured means the gate does not run and records nothing,
-            // exactly as before this feature existed.
-            inlineGate = { ...inlineGate, verification: [] }
-          }
-          return inlineGate
-        })
+        }
       }
     }
     if (gate !== undefined && gate.outcome === 'failed') {

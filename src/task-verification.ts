@@ -914,6 +914,29 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
 }
 
 /**
+ * Build the per-repository results for a verification configuration that
+ * could not be read or validated (for example an invalid Workspace
+ * `.scratch/verify-config.json`). Every repository the gate would have judged
+ * becomes `invalid-config` with the same readable summary — never
+ * `not-configured` and never skipped.
+ * @param repos - the repositories the gate would have judged.
+ * @param summary - readable reason, naming the invalid file.
+ * @returns one invalid-config result per repository.
+ */
+export function invalidVerificationConfigResults(
+  repos: ReadonlyArray<{ repo: string; requirementWorktree: string }>,
+  summary: string,
+): VerificationRepoResult[] {
+  return repos.map(resource => ({
+    repo: resource.repo,
+    requirementPath: resource.requirementWorktree,
+    status: 'invalid-config' as const,
+    durationMs: 0,
+    summary,
+  }))
+}
+
+/**
  * Aggregate repository results into one Task-level gate outcome.
  * @param repos - per-repository verification results in execution order.
  * @returns the gate outcome plus evidence and readable unresolved reasons.

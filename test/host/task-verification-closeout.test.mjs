@@ -208,6 +208,91 @@ test('closeout timing runs the configured verification once after all integratio
   assert.match(second, /duration \d+ms/)
 })
 
+test('a Workspace verify-config.json supplies the closeout timing and per-slot command', async () => {
+  const provider = nextProvider('workspace-closeout-file')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-closeout-workspace-file', provider)
+  const ticketPath = join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md')
+  await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'verify-config.json'), JSON.stringify({
+    timing: 'closeout',
+    repos: {
+      'repo-a': {
+        command: `printf 'workspace-file:repo-a\\n' >> ${shellQuote(join(workspace, '.workspace-verify-runs'))}`,
+        timeoutMs: 15_000,
+      },
+    },
+  }), 'utf8')
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent)
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual((await readFile(join(workspace, '.workspace-verify-runs'), 'utf8'))
+    .split('\n').filter(line => line !== ''), ['workspace-file:repo-a'],
+  'the closeout verification ran the command from the Workspace file')
+  assert.deepEqual(await verificationRuns(workspace), [],
+    'the profile closeout command did not run')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /Post-integration verification passed for repository "repo-a"/)
+  assert.match(ticket, /workspace-verify-runs/)
+})
+
+test('a Workspace verify-config.json timing each overrides the profile closeout timing', async () => {
+  const provider = nextProvider('workspace-each')
+  const gate = deferred()
+  const worker = scriptedWorker({
+    'demo/02': { gates: [gate.promise] },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-closeout-workspace-each', provider)
+  await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'verify-config.json'), JSON.stringify({
+    timing: 'each',
+    repos: {
+      'repo-a': {
+        command: `printf 'workspace-each:repo-a\\n' >> ${shellQuote(join(workspace, '.workspace-verify-runs'))}`,
+        timeoutMs: 15_000,
+      },
+    },
+  }), 'utf8')
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent)
+  const pending = callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [runPlan('demo', '01'), runPlan('demo', '02')],
+  })
+  const firstTicket = await waitForTicketExecution(workspace, '01-build-widget.md', 'done')
+  assert.match(firstTicket, /^\*\*Execution:\*\* done$/m)
+  assert.equal((await readFile(join(workspace, '.workspace-verify-runs'), 'utf8'))
+    .split('\n').filter(line => line !== '').length, 1,
+  'the Workspace each timing verified right after the first integration')
+
+  gate.resolve()
+  const result = await pending
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  const records = (await readFile(join(workspace, '.workspace-verify-runs'), 'utf8'))
+    .split('\n').filter(line => line !== '')
+  assert.deepEqual(records, ['workspace-each:repo-a', 'workspace-each:repo-a'],
+    'both integrations were verified inline under the Workspace each timing')
+  assert.deepEqual(await verificationRuns(workspace), [],
+    'the profile closeout command never ran for the Workspace each timing')
+})
+
 test('a closeout verification failure blocks the last integrated ticket and the next authorization re-runs only verification', async () => {
   const provider = nextProvider('retry')
   const workerStarts = []

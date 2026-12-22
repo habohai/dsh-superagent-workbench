@@ -8,6 +8,7 @@ import {
   DIRTY_WORKTREE_AFTER_VERIFICATION,
   extractVerificationFailures,
   failureSummaryText,
+  invalidVerificationConfigResults,
   previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
   summarizeCommandOutput,
@@ -267,5 +268,34 @@ describe('verified commit evidence', () => {
     ])
     assert.equal(gate.verifiedCommit, undefined, 'one top-level commit would be ambiguous')
     assert.deepEqual(gate.verifiedCommits, { 'repo-a': commit, 'repo-b': other })
+  })
+})
+
+describe('invalid workspace verification config evidence', () => {
+  test('every judged repository becomes invalid-config and the gate fails read-ably', () => {
+    const summary = 'Invalid Workspace verification config at /ws/.scratch/verify-config.json: '
+      + 'it is not valid JSON. Verification did not run and was not skipped.'
+    const results = invalidVerificationConfigResults([
+      { repo: 'repo-a', requirementWorktree: '/ws/repo-a' },
+      { repo: 'repo-b', requirementWorktree: '/ws/repo-b' },
+    ], summary)
+    assert.deepEqual(results.map(result => [result.repo, result.requirementPath, result.status, result.durationMs]), [
+      ['repo-a', '/ws/repo-a', 'invalid-config', 0],
+      ['repo-b', '/ws/repo-b', 'invalid-config', 0],
+    ])
+    assert.equal(results.every(result => result.summary === summary), true)
+
+    const gate = verificationGateResult(results)
+    assert.equal(gate.outcome, 'failed')
+    assert.equal(gate.repos.length, 2)
+    assert.equal(gate.unresolved.length, 2)
+    for (const line of gate.unresolved) assert.ok(line.includes(summary))
+    assert.ok(gate.verification.some(line => line.includes('repository "repo-b"')))
+    assert.match(gate.message, /verify-config\.json/)
+    assert.match(gate.message, /not skipped/)
+  })
+
+  test('an empty repository list keeps the invalid config from silently passing', () => {
+    assert.deepEqual(invalidVerificationConfigResults([], 'bad config'), [])
   })
 })
