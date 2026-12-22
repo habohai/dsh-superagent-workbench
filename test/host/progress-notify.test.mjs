@@ -361,6 +361,52 @@ async function registerFakeGateway(calls) {
   }))
 }
 
+test('a detected orchestrator failure reaches the gateway urgently as a plain template for all five kinds', async () => {
+  const calls = []
+  const dispose = await registerFakeGateway(calls)
+  const { workspace } = await createFeatureWorkspace('orchestrator-failed')
+  const runtime = await createRuntime(workspace)
+  try {
+    await subscribe(runtime, workspace)
+    const kinds = ['launch-failed', 'run-start-failed', 'model-error', 'report-missing', 'contract-tag-missing']
+    for (const [index, kind] of kinds.entries()) {
+      const at = `2026-12-22T10:00:0${index}.000Z`
+      const events = modules.events.detectNotificationEvents({
+        workspace,
+        feature: FEATURE,
+        tickets: [],
+        orchestratorFailure: { kind, message: `the orchestrator failed with ${kind}`, at },
+      })
+      assert.deepEqual(events.map(event => event.kind), ['run.orchestrator-failed'], kind)
+      const result = await runtime.policy.submit(events[0])
+      assert.equal(result.outcome, 'sent', `${kind} is sent immediately`)
+    }
+    assert.equal(calls.length, kinds.length)
+    for (const [index, kind] of kinds.entries()) {
+      assert.match(calls[index].text, /\[Superagent orchestrator failed\] demo/u)
+      assert.match(calls[index].text, new RegExp(`orchestrator failed \\(${kind}\\)`))
+      assert.match(calls[index].text, new RegExp(`the orchestrator failed with ${kind}`))
+      assert.match(calls[index].text, /re-authorize or retry the run/u)
+    }
+    const replay = modules.events.detectNotificationEvents({
+      workspace,
+      feature: FEATURE,
+      tickets: [],
+      orchestratorFailure: {
+        kind: 'contract-tag-missing',
+        message: 'the orchestrator failed with contract-tag-missing',
+        at: '2026-12-22T10:00:04.000Z',
+      },
+    })
+    const duplicate = await runtime.policy.submit(replay[0])
+    assert.equal(duplicate.outcome, 'suppressed')
+    assert.equal(calls.length, kinds.length, 'the same orchestrator-failure record is not sent twice')
+  } finally {
+    dispose()
+    await rm(runtime.root, { recursive: true, force: true })
+  }
+})
+
 test('the coalescing window sends one message containing every event of one feature', async () => {
   const calls = []
   const dispose = await registerFakeGateway(calls)

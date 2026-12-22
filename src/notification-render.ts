@@ -189,13 +189,16 @@ function kindLabel(kind: NotifyEvent['kind'], language: HostLanguage): string {
     case 'run.completed': return zh ? '交付完成' : 'delivery complete'
     case 'batch.advanced': return zh ? '批次推进' : 'batch advanced'
     case 'run.failed': return zh ? '连续验证失败' : 'verification failed twice'
+    case 'run.orchestrator-failed': return zh ? '编排者失败' : 'orchestrator failed'
   }
 }
 
 /** What a human should do with a group of events. */
 function groupAction(events: readonly NotifyEvent[], language: HostLanguage): string {
   const zh = language === 'zh'
-  const urgent = events.some(event => event.kind === 'run.needs-human' || event.kind === 'run.failed')
+  const urgent = events.some(event => event.kind === 'run.needs-human'
+    || event.kind === 'run.failed'
+    || event.kind === 'run.orchestrator-failed')
   if (urgent) {
     return zh
       ? '请按上面需要处理的事项在这个群里回复。'
@@ -210,6 +213,7 @@ function zhTitle(event: NotifyEvent): string {
     case 'run.completed': return `[Superagent 交付完成] ${event.feature}`
     case 'batch.advanced': return `[Superagent 批次推进] ${event.feature}`
     case 'run.failed': return `[Superagent 连续验证失败] ${event.feature}`
+    case 'run.orchestrator-failed': return `[Superagent 编排者失败] ${event.feature}`
   }
 }
 
@@ -219,6 +223,7 @@ function enTitle(event: NotifyEvent): string {
     case 'run.completed': return `[Superagent delivery complete] ${event.feature}`
     case 'batch.advanced': return `[Superagent batch advanced] ${event.feature}`
     case 'run.failed': return `[Superagent verification failed twice] ${event.feature}`
+    case 'run.orchestrator-failed': return `[Superagent orchestrator failed] ${event.feature}`
   }
 }
 
@@ -256,6 +261,14 @@ function whatHappened(event: NotifyEvent, language: HostLanguage): string {
       ? `批次 ${batchId} 中的该 feature 已通过整体验收（review pass），批次继续推进。`
       : `the feature passed its overall review (review pass) in batch ${batchId}; the batch continues.`
   }
+  if (event.kind === 'run.orchestrator-failed') {
+    const failure = event.orchestratorFailure
+    const failureKind = failure?.kind ?? 'unknown'
+    const detail = failure?.message.trim() ?? ''
+    return zh
+      ? `编排者失败（${failureKind}）${detail === '' ? '' : `：${detail}`}。`
+      : `the orchestrator failed (${failureKind})${detail === '' ? '' : `: ${detail}`}.`
+  }
   const ticket = event.tickets[0]
   const failures = event.verificationFailures ?? 2
   return zh
@@ -284,6 +297,11 @@ function whatToDo(event: NotifyEvent, language: HostLanguage): string {
     return zh
       ? '无需处理；总控会继续开工批次里的下一个待办条目。'
       : 'nothing to do; the Portfolio Controller continues with the next pending item of the batch.'
+  }
+  if (event.kind === 'run.orchestrator-failed') {
+    return zh
+      ? '请到「待你处理」查看这次失败，确认原因后重新授权或重试 run；也可以直接在这个群里回一句你的决定。'
+      : 'open "waiting for you" for this failure, then re-authorize or retry the run; you can also reply in this chat with your decision.'
   }
   return zh
     ? '请查看失败证据，决定是修代码还是只重跑验证；在这个群里回一句你的决定即可。'

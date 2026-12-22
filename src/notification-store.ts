@@ -33,15 +33,16 @@ import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type { ConversationRef } from './conversation-directory.js'
 import type { NotifyEvent } from './notification-events.js'
 
-/** The four event kinds the notification feature may ever send. */
+/** The five event kinds the notification feature may ever send. */
 export const NOTIFY_EVENT_KINDS = [
   'run.needs-human',
   'run.completed',
   'batch.advanced',
   'run.failed',
+  'run.orchestrator-failed',
 ] as const
 
-/** One of the four sendable notification event kinds. */
+/** One of the five sendable notification event kinds. */
 export type NotifyEventKind = (typeof NOTIFY_EVENT_KINDS)[number]
 
 /**

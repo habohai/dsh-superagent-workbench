@@ -165,6 +165,21 @@ function failedEvent(workspace: string, ticket: string): NotifyEvent {
   }
 }
 
+function orchestratorFailedEvent(workspace: string, version: string): NotifyEvent {
+  return {
+    kind: 'run.orchestrator-failed',
+    workspace,
+    feature: FEATURE,
+    stateVersion: version,
+    tickets: [],
+    orchestratorFailure: {
+      kind: 'model-error',
+      message: 'the orchestrator stopped on a model error',
+      at: '2026-12-22T10:00:00.000Z',
+    },
+  }
+}
+
 test('the policy config defaults match the spec and can be overridden', () => {
   assert.deepEqual(normalizeNotifyConfig(), DEFAULT_NOTIFY_CONFIG)
   assert.equal(normalizeNotifyConfig().coalesce.windowMs, 600_000)
@@ -259,6 +274,25 @@ test('run.needs-human and run.failed bypass the coalescing window and send immed
     assert.equal(failed.outcome, 'sent')
     assert.equal(h.sent.length, 2, 'run.failed does not wait for the window')
     assert.match(h.sent[1].text, /verification failed twice/u)
+    assert.equal((await h.store.read()).pending.length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test('run.orchestrator-failed bypasses the coalescing window and sends immediately', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const result = await h.policy.submit(orchestratorFailedEvent(
+      h.workspace,
+      'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z',
+    ))
+    assert.equal(result.outcome, 'sent')
+    assert.equal(h.sent.length, 1, 'the orchestrator failure does not wait for the window')
+    assert.match(h.sent[0].text, /orchestrator failed \(model-error\)/u)
+    assert.match(h.sent[0].text, /model error/u)
+    assert.match(h.sent[0].text, /re-authorize or retry the run/u)
     assert.equal((await h.store.read()).pending.length, 0)
   } finally {
     await h.close()

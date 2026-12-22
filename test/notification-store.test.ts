@@ -326,6 +326,37 @@ test('the dedupe key is the spec four-tuple and ignores the thread', () => {
   assert.equal(parseDedupeKey(JSON.stringify(['chat'])), undefined)
 })
 
+test('run.orchestrator-failed is a recognised kind with its own dedupe slot', async () => {
+  await withStateFile(async (_file, store) => {
+    await store.run(state => subscribe(state, {
+      chatId: CHAT,
+      workspace: WORKSPACE,
+      feature: 'demo',
+      by: 'human',
+      at: NOW,
+    }))
+    const version = 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z'
+    await store.run((state) => {
+      notificationMarkSent(state, key({ eventKind: 'run.failed' }), 'failed:01-first:4')
+      notificationMarkSent(state, key({ eventKind: 'run.orchestrator-failed' }), version)
+    })
+    const state = await store.read()
+    assert.equal(notificationNeedsSend(state, key({ eventKind: 'run.orchestrator-failed' }), version), false)
+    assert.equal(
+      notificationNeedsSend(state, key({ eventKind: 'run.orchestrator-failed' }), 'orchestrator-failed:model-error:2026-12-22T11:00:00.000Z'),
+      true,
+      'a newer orchestrator-failure record notifies again',
+    )
+    assert.equal(
+      notificationNeedsSend(state, key({ eventKind: 'run.failed' }), version),
+      true,
+      'run.failed and run.orchestrator-failed do not share a dedupe slot',
+    )
+    const decoded = parseDedupeKey(dedupeKey(key({ eventKind: 'run.orchestrator-failed' })))
+    assert.equal(decoded?.eventKind, 'run.orchestrator-failed')
+  })
+})
+
 test('matching subscriptions may be selected by chat and feature regardless of thread', () => {
   const state = emptyNotificationState()
   subscribe(state, { chatId: CHAT, threadId: 'om_one', workspace: WORKSPACE, feature: 'demo', by: 'human', at: NOW })

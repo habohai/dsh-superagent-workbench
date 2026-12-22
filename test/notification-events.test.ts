@@ -423,3 +423,127 @@ function view(overrides: Partial<NotificationTicketViewLike> = {}): Notification
     ...overrides,
   }
 }
+
+const ORCHESTRATOR_FAILURE_KINDS = [
+  'launch-failed',
+  'run-start-failed',
+  'model-error',
+  'report-missing',
+  'contract-tag-missing',
+] as const
+
+function orchestratorFailure(
+  overrides: Partial<NonNullable<NotificationObservation['orchestratorFailure']>> = {},
+): NonNullable<NotificationObservation['orchestratorFailure']> {
+  return {
+    kind: 'model-error',
+    message: 'the orchestrator stopped on a model error',
+    at: '2026-12-22T10:00:00.000Z',
+    grantId: 'grant-7',
+    orchestrator: 'orchestrator-session-7',
+    ...overrides,
+  }
+}
+
+test('all five orchestrator-failure kinds produce run.orchestrator-failed', () => {
+  for (const kind of ORCHESTRATOR_FAILURE_KINDS) {
+    const events = detectNotificationEvents(observation({
+      tickets: [ticket({ id: '01-first', execution: 'pending' })],
+      orchestratorFailure: orchestratorFailure({ kind }),
+    }))
+    assert.equal(events.length, 1, kind)
+    const [event] = events
+    assert.equal(event.kind, 'run.orchestrator-failed', kind)
+    assert.equal(event.workspace, WORKSPACE)
+    assert.equal(event.feature, FEATURE)
+    assert.equal(event.orchestratorFailure?.kind, kind)
+    assert.equal(event.orchestratorFailure?.message, 'the orchestrator stopped on a model error')
+    assert.equal(event.orchestratorFailure?.at, '2026-12-22T10:00:00.000Z')
+    assert.equal(event.orchestratorFailure?.grantId, 'grant-7')
+    assert.equal(event.orchestratorFailure?.orchestrator, 'orchestrator-session-7')
+    assert.deepEqual(event.tickets, [], 'an orchestrator failure belongs to the feature, not one ticket')
+    assert.equal(event.stateVersion, `orchestrator-failed:${kind}:2026-12-22T10:00:00.000Z`)
+  }
+})
+
+test('the orchestrator-failed version is stable per record and changes for a new record', () => {
+  const record = orchestratorFailure()
+  const first = detectNotificationEvents(observation({ orchestratorFailure: record }))
+  const again = detectNotificationEvents(observation({ orchestratorFailure: { ...record } }))
+  assert.equal(first.length, 1)
+  assert.equal(again.length, 1)
+  assert.equal(first[0].stateVersion, again[0].stateVersion, 'the same failure record keeps its version across observations')
+
+  const newer = detectNotificationEvents(observation({
+    orchestratorFailure: orchestratorFailure({ at: '2026-12-22T11:00:00.000Z' }),
+  }))
+  assert.notEqual(first[0].stateVersion, newer[0].stateVersion, 'a newer failure record notifies again')
+
+  const anotherKind = detectNotificationEvents(observation({
+    orchestratorFailure: orchestratorFailure({ kind: 'report-missing' }),
+  }))
+  assert.notEqual(first[0].stateVersion, anotherKind[0].stateVersion, 'a different failure kind is a different version')
+})
+
+test('orchestrator-failed is separate from run.failed and adds to the existing four events', () => {
+  const cases: Array<[string, Partial<NotificationObservation>]> = [
+    ['run.needs-human', {
+      tickets: [ticket({ id: '01-first', execution: 'blocked', lastExecution: 2 })],
+    }],
+    ['run.failed', {
+      tickets: [ticket({
+        id: '01-first',
+        execution: 'blocked',
+        verificationFailures: 2,
+        verificationFailureSince: 4,
+        lastExecution: 5,
+      })],
+    }],
+    ['run.completed', {
+      tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
+      review: { verdict: 'pass', cycle: 3, reviewedTaskIds: ['01-first'] },
+    }],
+    ['batch.advanced', {
+      tickets: [ticket({ id: '01-first', execution: 'done', lastExecution: 9 })],
+      batchAdvance: {
+        batchId: 'batch-7',
+        newlyPassed: [{ workspace: WORKSPACE, feature: FEATURE, reviewPassedAt: '2026-12-21T10:00:00.000Z' }],
+      },
+    }],
+  ]
+  for (const [label, extra] of cases) {
+    const without = detectNotificationEvents(observation(extra))
+    assert.deepEqual(without.map(event => event.kind), [label], label)
+    const withFailure = detectNotificationEvents(observation({ ...extra, orchestratorFailure: orchestratorFailure() }))
+    assert.deepEqual(
+      withFailure.filter(event => event.kind !== 'run.orchestrator-failed'),
+      without,
+      `${label} keeps its previous semantics when an orchestrator failure is also present`,
+    )
+    const orchestrator = withFailure.filter(event => event.kind === 'run.orchestrator-failed')
+    assert.equal(orchestrator.length, 1, `${label} adds exactly one run.orchestrator-failed`)
+    assert.equal(orchestrator[0].verificationFailures, undefined, 'the new kind never carries the run.failed streak')
+    assert.equal(orchestrator[0].orchestratorFailure?.kind, 'model-error')
+  }
+})
+
+test('detection rejects a malformed orchestrator-failure record', () => {
+  assert.throws(
+    () => detectNotificationEvents(observation({
+      orchestratorFailure: orchestratorFailure({ kind: 'not-a-kind' as 'model-error' }),
+    })),
+    /unknown orchestrator failure kind/u,
+  )
+  assert.throws(
+    () => detectNotificationEvents(observation({
+      orchestratorFailure: orchestratorFailure({ message: ' ' }),
+    })),
+    /non-empty orchestrator failure message/u,
+  )
+  assert.throws(
+    () => detectNotificationEvents(observation({
+      orchestratorFailure: orchestratorFailure({ at: ' ' }),
+    })),
+    /non-empty orchestrator failure time/u,
+  )
+})
