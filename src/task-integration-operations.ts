@@ -374,6 +374,22 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Resolve after `ms`, or reject with the abort reason when the signal fires. */
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('The operation was aborted.'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function repoArtifact(result: TaskIntegrationRepoResult): string {
   if (result.status === 'integrated') {
     return `${result.repo}: merged ${result.taskBranch ?? 'task branch'} `
@@ -408,6 +424,18 @@ export function createTaskIntegrationOperations(
     heartbeatIntervalMs?: number
     /** Heartbeat age after which a lock holder is judged stalled. */
     heartbeatTimeoutMs?: number
+    /**
+     * How long an integration waits for another actor's in-progress merge to
+     * leave the shared requirement worktree clean before blocking.
+     */
+    sharedWorktreeDirtyWaitMs?: number
+    /**
+     * Short grace for dirt entirely outside this Task's write scope when no Git
+     * operation marker is visible (the other operation may be between steps).
+     */
+    sharedWorktreeOtherDirtyGraceMs?: number
+    /** Poll interval while waiting for the shared requirement worktree to become clean. */
+    sharedWorktreeDirtyPollMs?: number
   },
 ): TaskIntegrationOperations {
   const { tasks, worktrees, git } = deps
@@ -415,6 +443,9 @@ export function createTaskIntegrationOperations(
   const verifyLock = deps.verifyLock ?? new WorkspaceVerifyLock()
   const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_INTERVAL_MS
   const heartbeatTimeoutMs = deps.heartbeatTimeoutMs ?? DEFAULT_WORKSPACE_RUN_HEARTBEAT_TIMEOUT_MS
+  const sharedWorktreeDirtyWaitMs = deps.sharedWorktreeDirtyWaitMs ?? 10 * 60_000
+  const sharedWorktreeOtherDirtyGraceMs = deps.sharedWorktreeOtherDirtyGraceMs ?? 2_000
+  const sharedWorktreeDirtyPollMs = deps.sharedWorktreeDirtyPollMs ?? 250
 
   /**
    * Refresh the held lock and the queue request's own heartbeat on a timer, so
@@ -1297,37 +1328,113 @@ export function createTaskIntegrationOperations(
       }
     }
 
+    const problemsBeforePreflight = [...problems]
     const preflights = new Map<string, TaskRepoPreflight>()
-    for (const resource of packet.resources.repos) {
-      if (resource.branch === undefined || resource.baseline === undefined) {
-        problems.push(`the recovered Task Packet for repository ${JSON.stringify(resource.repo)} has no task branch or baseline`)
-        continue
+    const collectPreflightProblems = async (): Promise<string[]> => {
+      preflights.clear()
+      const collected: string[] = []
+      for (const resource of packet.resources.repos) {
+        if (resource.branch === undefined || resource.baseline === undefined) {
+          collected.push(`the recovered Task Packet for repository ${JSON.stringify(resource.repo)} has no task branch or baseline`)
+          continue
+        }
+        let preflight: TaskRepoPreflight
+        try {
+          preflight = await preflightTaskRepoMerge({
+            repo: resource.repo,
+            requirementPath: resource.requirementWorktree,
+            taskBranch: resource.branch,
+            baseline: resource.baseline,
+            writablePaths: resource.writablePaths,
+            writableModules: resource.writableModules,
+            runner: git,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          })
+        } catch (error) {
+          collected.push(`preflight for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`)
+          continue
+        }
+        preflights.set(resource.repo, preflight)
+        const result = repoResults.find(candidate => candidate.repo === resource.repo)
+        if (result !== undefined) {
+          if (preflight.requirementBranch !== undefined) result.requirementBranch = preflight.requirementBranch
+          if (preflight.taskHead !== undefined) result.taskHead = preflight.taskHead
+          if (preflight.requirementHead !== undefined) result.previousHead = preflight.requirementHead
+        }
+        for (const problem of preflight.problems) collected.push(problem)
       }
-      let preflight: TaskRepoPreflight
-      try {
-        preflight = await preflightTaskRepoMerge({
-          repo: resource.repo,
-          requirementPath: resource.requirementWorktree,
-          taskBranch: resource.branch,
-          baseline: resource.baseline,
-          writablePaths: resource.writablePaths,
-          writableModules: resource.writableModules,
-          runner: git,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-      } catch (error) {
-        problems.push(`preflight for repository ${JSON.stringify(resource.repo)} failed: ${errorText(error)}`)
-        continue
-      }
-      preflights.set(resource.repo, preflight)
-      const result = repoResults.find(candidate => candidate.repo === resource.repo)
-      if (result !== undefined) {
-        if (preflight.requirementBranch !== undefined) result.requirementBranch = preflight.requirementBranch
-        if (preflight.taskHead !== undefined) result.taskHead = preflight.taskHead
-        if (preflight.requirementHead !== undefined) result.previousHead = preflight.requirementHead
-      }
-      for (const problem of preflight.problems) problems.push(problem)
+      return collected
     }
+    let preflightProblems = await collectPreflightProblems()
+
+    const sharedWorktreeDirtyPreflights = (): TaskRepoPreflight[] => (
+      [...preflights.values()].filter(preflight => preflight.dirtyWorktree !== undefined)
+    )
+    const sharedWorktreeOperationInProgress = (): boolean => (
+      sharedWorktreeDirtyPreflights().some(preflight => preflight.dirtyWorktree?.operationInProgress !== undefined)
+    )
+
+    /**
+     * Another actor's merge / conflict resolution in the shared requirement
+     * worktree is a transient condition, not a defect of this Task. Wait for it
+     * to finish and then re-run the whole preflight (HEAD may have moved) before
+     * merging. Dirt entirely outside this Task's write scope gets a short grace
+     * when no Git operation marker is visible (the other operation may be
+     * between steps). Every other preflight problem, and dirt inside this
+     * Task's own write scope without an in-progress Git operation, still blocks
+     * immediately — the genuine dirty-worktree guard is unchanged.
+     */
+    const sharedWorktreeWaitable = (): boolean => {
+      if (preflightProblems.length === 0 || problemsBeforePreflight.length > 0) return false
+      if (!preflightProblems.every(problem => problem.startsWith('requirement worktree is not clean'))) return false
+      const dirty = sharedWorktreeDirtyPreflights()
+      if (dirty.length === 0) return false
+      if (dirty.every(preflight => preflight.dirtyWorktree?.operationInProgress !== undefined)) return true
+      return dirty.every(preflight => preflight.dirtyWorktree?.attribution === 'other-operation')
+    }
+
+    if (sharedWorktreeWaitable()) {
+      const waitStartedAt = Date.now()
+      let lastHeartbeat = waitStartedAt
+      const dirty = sharedWorktreeDirtyPreflights()
+        .map(preflight => `${preflight.repo}: ${(preflight.dirtyWorktree?.paths ?? []).slice(0, 5).join(', ')}`)
+        .join('; ')
+      const operationInProgress = sharedWorktreeOperationInProgress()
+      await input.progress?.({
+        phase: 'waiting',
+        detail: operationInProgress
+          ? `waiting: shared requirement worktree dirty (another merge/conflict resolution in progress): ${dirty}`
+          : `waiting: shared requirement worktree dirty (outside this Task's write scope; waiting for another operation to finish): ${dirty}`,
+      })
+      while (sharedWorktreeWaitable()) {
+        const inProgress = sharedWorktreeOperationInProgress()
+        const waitLimitMs = inProgress ? sharedWorktreeDirtyWaitMs : sharedWorktreeOtherDirtyGraceMs
+        const remaining = waitStartedAt + waitLimitMs - Date.now()
+        if (remaining <= 0) {
+          preflightProblems = [...preflightProblems,
+            inProgress
+              ? `waited ${Math.round(sharedWorktreeDirtyWaitMs / 1000)}s for the shared requirement worktree to become `
+                + 'clean, but another merge/conflict resolution is still in progress; refusing to merge while it is dirty'
+              : `waited ${Math.round(sharedWorktreeOtherDirtyGraceMs / 1000)}s for the shared requirement worktree dirt `
+                + 'outside this Task\'s write scope to clear; refusing to merge while it is dirty']
+          break
+        }
+        await sleepAbortable(Math.min(sharedWorktreeDirtyPollMs, remaining), input.signal)
+        const now = Date.now()
+        if (now - lastHeartbeat >= heartbeatIntervalMs) {
+          lastHeartbeat = now
+          await input.progress?.({ heartbeat: true })
+        }
+        preflightProblems = await collectPreflightProblems()
+      }
+      if (preflightProblems.length === 0) {
+        await input.progress?.({
+          phase: 'preparing',
+          detail: 'shared requirement worktree is clean; retrying integration',
+        })
+      }
+    }
+    for (const problem of preflightProblems) problems.push(problem)
 
     // Pre-merge gates: the task branch must carry new commits and the
     // task worktree must be clean. All repositories are checked before any
