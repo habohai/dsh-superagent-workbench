@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { after, before, test } from 'node:test'
+import { openRealHost } from './helpers/host.mjs'
+import { callTool } from './helpers/workspace-fixture.mjs'
+
+const STATUS_TOOL = 'superagent_status'
+const TASK_TOOL = 'superagent_task'
+const WORKSPACE_TOOL = 'superagent_workspace'
+const STATE_DIR = 'dsh-superagent-workbench'
+const WEBSERVER_PATCH = `- insert:
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: 127.0.0.1
+        port: 0
+`
+
+const SUMMARY_SECTIONS = ['## 目标', '## 最终决策', '## 关键产出', '## 遗留', '## 统计']
+
+let host
+let ctx
+let pluginModule
+let adapterDispose
+const handles = []
+
+before(async () => {
+  host = await openRealHost({ extraPatch: WEBSERVER_PATCH })
+  ctx = host.ctx
+  pluginModule = await import(pathToFileURL(join(host.workspace, 'lib', 'index.js')).href)
+  await ctx.plugin(pluginModule, pluginModule.Config({}))
+  // create binds a fresh Domain Lead whose queued handover prompt runs the
+  // profile's fake model.
+  const { LlmAdapter } = await import(
+    pathToFileURL(join(host.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+  )
+  class ScriptedAdapter extends LlmAdapter {
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'acknowledged' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acknowledged' } }
+      yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  adapterDispose = ctx.llm.registerAdapter(['harness-fake'], new ScriptedAdapter())
+  await waitForRoute()
+})
+
+after(async () => {
+  adapterDispose?.()
+  for (const handle of handles.reverse()) await handle.dispose()
+  await host?.close()
+})
+
+async function waitIdle(agent, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (agent.status !== 'idle' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await agent.whenIdle()
+}
+
+async function createBoundLead(base, label, root, title) {
+  const initiator = await newAgent(label, base)
+  const created = await callTool(ctx, initiator, WORKSPACE_TOOL, { action: 'create', path: root, title })
+  assert.equal(created.isError, false, created.text)
+  const planningSessionId = created.result.value.workspace.planningSessionId
+  assert.ok(planningSessionId)
+  const agent = ctx.agents.get(planningSessionId)
+  assert.ok(agent, 'the created Domain Lead is live')
+  await waitIdle(agent)
+  return agent
+}
+
+async function newAgent(sessionId, cwd) {
+  const handle = await ctx.agents.create({
+    sessionId,
+    meta: { cwd },
+    agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash' },
+  })
+  handles.push(handle)
+  return handle.agent
+}
+
+async function freshDir(label) {
+  return mkdtemp(join(host.home, `${label}-`))
+}
+
+async function waitForRoute() {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const url = new URL('http://webserver/superagent-workbench/api/read')
+    url.searchParams.set('sessionId', 'route-ready-probe')
+    url.searchParams.set('action', 'overview')
+    const response = await ctx.webServer.readResource(
+      new Request(url.toString(), { method: 'GET' }),
+      ctx.connection.browserPeer,
+    )
+    if (response.headers.get('content-type')?.includes('application/json') === true) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error('the Superagent Workbench read route was not registered')
+}
+
+function stateTicket(number, title, execution) {
+  return `# ${number}: ${title}
+
+**What to build:** Exercise the archive compaction.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** none
+**Reports:** none
+`
+}
+
+async function writeFeature(root, feature, options = {}) {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(
+    join(root, '.scratch', feature, 'spec.md'),
+    options.spec ?? `# ${feature}\n`,
+    'utf8',
+  )
+  for (const ticket of options.tickets ?? []) {
+    await writeFile(
+      join(directory, `${ticket.number}-task.md`),
+      stateTicket(ticket.number, ticket.title, ticket.execution),
+      'utf8',
+    )
+  }
+}
+
+async function writePassReview(canonical, feature, taskId, cycle = 1) {
+  const reviewsPath = join(host.home, 'data', STATE_DIR, 'reviews.json')
+  await mkdir(dirname(reviewsPath), { recursive: true })
+  let reviews = { version: 1, reviews: {} }
+  try {
+    reviews = JSON.parse(await readFile(reviewsPath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  reviews.reviews[`${canonical}\u0000${feature}`] = {
+    workspace: canonical,
+    feature,
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: [taskId],
+    cycle,
+    recordedAt: '2026-12-18T00:00:00.000Z',
+    file: `.scratch/${feature}/reviews/main-controller.md`,
+    referenceTaskId: taskId,
+    requestFingerprint: 'fp',
+  }
+  await writeFile(reviewsPath, `${JSON.stringify(reviews)}\n`, 'utf8')
+}
+
+/** Split a SUMMARY.md into its `## ` sections. */
+function summarySections(markdown) {
+  const result = new Map()
+  for (const part of markdown.split(/^## /gmu).slice(1)) {
+    const newline = part.indexOf('\n')
+    result.set(
+      newline === -1 ? part.trim() : part.slice(0, newline).trim(),
+      newline === -1 ? '' : part.slice(newline + 1).trim(),
+    )
+  }
+  return result
+}
+
+test('archive-feature compacts into .scratch/archive: SUMMARY, cold tickets, no scheduling view, still searchable, idempotent', async () => {
+  const base = await freshDir('feature-archive-compaction')
+  const root = join(base, 'archive-ws')
+  const agent = await createBoundLead(base, 'feature-archive-compaction-agent', root, 'Archive Compaction Workspace')
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'done-feature', {
+    spec: '# done-feature\n\n**Goal:** Compact the archived feature into one page.\n\n'
+      + '## Implementation Decisions\n\n- Keep the archive marker where readers already look.\n',
+    tickets: [{ number: '01', title: 'Done task for done-feature', execution: 'done' }],
+  })
+  await writeFeature(root, 'ready-feature', {
+    tickets: [{ number: '01', title: 'Still active', execution: 'pending' }],
+  })
+  await writePassReview(canonical, 'done-feature', 'done-feature/01', 2)
+
+  const before = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(before.isError, false, before.text)
+  assert.deepEqual(before.result.value.features.map(feature => feature.feature), ['done-feature', 'ready-feature'])
+  assert.deepEqual(before.result.value.archived, [])
+
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'done-feature',
+  })
+  assert.equal(archived.isError, false, archived.text)
+  assert.equal(archived.result.value.archived, true)
+  assert.equal(archived.result.value.archivedBy, agent.id)
+
+  // The live feature directory keeps only the archive marker: no ticket file
+  // and no spec remain there.
+  const liveEntries = await readdir(join(root, '.scratch', 'done-feature'))
+  assert.deepEqual(liveEntries, ['.archive.json'])
+  await assert.rejects(() => stat(join(root, '.scratch', 'done-feature', 'spec.md')))
+  await assert.rejects(() => stat(join(root, '.scratch', 'done-feature', 'issues')))
+
+  // The cold copy keeps the exact spec / ticket bytes and a searchable
+  // one-page summary by feature name.
+  const archiveDirectory = join(root, '.scratch', 'archive', 'done-feature')
+  const archivedEntries = await readdir(archiveDirectory)
+  assert.deepEqual(archivedEntries.sort(), ['SUMMARY.md', 'issues', 'spec.md'])
+  assert.match(await readFile(join(archiveDirectory, 'spec.md'), 'utf8'), /Compact the archived feature/u)
+  const archivedTicket = await readFile(join(archiveDirectory, 'issues', '01-task.md'), 'utf8')
+  assert.match(archivedTicket, /done-feature/u, 'search by feature name finds the archived ticket')
+  const summary = await readFile(join(archiveDirectory, 'SUMMARY.md'), 'utf8')
+  assert.match(summary, /done-feature/u, 'search by feature name finds SUMMARY.md')
+  const sections = summarySections(summary)
+  for (const heading of SUMMARY_SECTIONS) {
+    const name = heading.replace(/^## /u, '')
+    assert.notEqual((sections.get(name) ?? '').trim(), '', `the ${name} section is non-empty`)
+  }
+  assert.match(sections.get('最终决策') ?? '', /2026-\d{2}-\d{2}/u, 'decisions carry a date')
+  assert.match(sections.get('统计') ?? '', /Tickets: 1 total, 1 done/u)
+  assert.match(sections.get('统计') ?? '', /Review cycles: 2/u)
+
+  // Full reads drop it from the scheduling view but keep it in the read-only
+  // archived section; need_you has none of its tickets.
+  const after = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(after.isError, false, after.text)
+  assert.deepEqual(after.result.value.features.map(feature => feature.feature), ['ready-feature'])
+  assert.deepEqual(after.result.value.archived.map(feature => feature.feature), ['done-feature'])
+  assert.equal(after.result.value.archived[0]?.stage, 'done')
+  assert.deepEqual(after.result.value.archived[0]?.flags, ['archived'])
+  assert.deepEqual(after.result.value.archived[0]?.counts, { total: 1, done: 1, blocked: 0, ready: 0 },
+    'the cold ticket is still read for the archived projection')
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(
+    needYou.result.value.tasks.some(task => String(task.id).startsWith('done-feature/')),
+    false,
+    'need_you lists none of the archived feature tickets',
+  )
+
+  // Re-archiving is an idempotent no-op: same marker and exactly one SUMMARY.
+  const archivedAt = archived.result.value.archivedAt
+  const again = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'done-feature',
+  })
+  assert.equal(again.isError, false, again.text)
+  assert.equal(again.result.value.archived, true)
+  assert.match(again.text, /already archived/u)
+  assert.equal(again.result.value.archivedAt, archivedAt)
+  assert.deepEqual(await readdir(archiveDirectory), archivedEntries,
+    're-archiving generates no second summary and moves nothing')
+  assert.deepEqual(
+    (await readdir(archiveDirectory)).filter(entry => entry === 'SUMMARY.md'),
+    ['SUMMARY.md'],
+  )
+
+  // Unarchive restores the live content and drops the cold archive directory.
+  const restored = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'unarchive-feature',
+    feature: 'done-feature',
+  })
+  assert.equal(restored.isError, false, restored.text)
+  assert.equal(restored.result.value.archived, false)
+  await assert.rejects(() => stat(join(root, '.scratch', 'done-feature', '.archive.json')))
+  assert.equal((await stat(join(root, '.scratch', 'done-feature', 'spec.md'))).isFile(), true)
+  assert.equal((await stat(join(root, '.scratch', 'done-feature', 'issues', '01-task.md'))).isFile(), true)
+  await assert.rejects(() => stat(archiveDirectory), 'the archive directory is removed after restore')
+  const restoredState = await callTool(ctx, agent, STATUS_TOOL, { feature: 'done-feature' })
+  assert.equal(restoredState.isError, false, restoredState.text)
+  assert.equal(restoredState.result.value.stage, 'done')
+  assert.deepEqual(restoredState.result.value.flags, [])
+})
+
+test('an archived feature still satisfies a dependent feature dependency', async () => {
+  const base = await freshDir('feature-archive-dependency')
+  const root = join(base, 'dependency-ws')
+  const agent = await createBoundLead(base, 'feature-archive-dependency-agent', root, 'Archive Dependency Workspace')
+  const canonical = await realpath(root)
+
+  await writeFeature(root, 'provider', {
+    tickets: [{ number: '01', title: 'Provider done', execution: 'done' }],
+  })
+  await writeFeature(root, 'dependent', {
+    spec: '# dependent\n\n**Depends on:** provider\n',
+    tickets: [{ number: '01', title: 'Dependent ready', execution: 'pending' }],
+  })
+  await writePassReview(canonical, 'provider', 'provider/01', 1)
+
+  const provided = await callTool(ctx, agent, STATUS_TOOL, { feature: 'dependent' })
+  assert.equal(provided.isError, false, provided.text)
+  assert.equal(provided.result.value.stage, 'ready')
+
+  const archived = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'archive-feature',
+    feature: 'provider',
+  })
+  assert.equal(archived.isError, false, archived.text)
+
+  const after = await callTool(ctx, agent, STATUS_TOOL, { feature: 'dependent' })
+  assert.equal(after.isError, false, after.text)
+  assert.equal(after.result.value.stage, 'ready', 'the dependent still schedules')
+  assert.equal(after.result.value.schedulability.schedulable, true)
+  assert.equal(after.result.value.schedulability.reason, 'runnable')
+  assert.equal(after.result.value.schedulability.dependency.state, 'satisfied',
+    'an archived provider satisfies the same-Workspace dependency')
+  assert.equal(after.result.value.schedulability.dependency.providers[0].archived, true)
+})

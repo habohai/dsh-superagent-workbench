@@ -19,6 +19,7 @@
 
 import { lstat, readdir, readFile, rm } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
+import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { GitCommandError } from './git-runner.js'
 import type { GitRunner } from './git-runner.js'
@@ -159,7 +160,9 @@ export async function repositoryFeatureDirectories(workspaceRoot: string): Promi
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .filter(entry => entry.isDirectory()
+      && !entry.name.startsWith('.')
+      && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }

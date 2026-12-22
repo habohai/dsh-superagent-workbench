@@ -52,6 +52,7 @@ import {
 import type { NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
+import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
@@ -264,6 +265,13 @@ export interface TaskQueryInput {
    * Domain Lead omits it and keeps the cwd binding.
    */
   workspace?: string
+  /**
+   * Read the feature's cold-stored `issues/` under `.scratch/archive/<feature>/`
+   * instead of the live directory. The read-only feature-state projection sets
+   * it for an archived feature so its explicit single-feature read still
+   * reports the real tickets; every model-facing operation leaves it unset.
+   */
+  archived?: boolean
 }
 
 /** Result of listing a feature's Tasks. */
@@ -282,6 +290,8 @@ export interface TaskProjectionListInput {
   workspace: string
   feature: string
   signal?: AbortSignal
+  /** Read the cold-stored `.scratch/archive/<feature>/issues/` copy. */
+  archived?: boolean
 }
 
 /** Result of reading the ready frontier. */
@@ -1319,8 +1329,10 @@ function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage
   }
 }
 
-async function loadTickets(root: string, feature: string): Promise<LoadedTicket[]> {
-  const issuesDirectory = join(root, '.scratch', feature, 'issues')
+async function loadTickets(root: string, feature: string, archived = false): Promise<LoadedTicket[]> {
+  const issuesDirectory = archived
+    ? join(root, '.scratch', 'archive', feature, 'issues')
+    : join(root, '.scratch', feature, 'issues')
   let entries
   try {
     entries = await readdir(issuesDirectory, { withFileTypes: true })
@@ -1372,7 +1384,7 @@ async function featureDirectories(root: string): Promise<string[]> {
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory())
+    .filter(entry => entry.isDirectory() && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }
@@ -1705,7 +1717,7 @@ export function createTaskOperations(
     async list(input) {
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
-        const tickets = await loadTickets(root, feature)
+        const tickets = await loadTickets(root, feature, input.archived === true)
         return {
           workspace: root,
           feature,
@@ -1724,7 +1736,7 @@ export function createTaskOperations(
           'listForProjection requires an explicit Workspace root.',
         )
       }
-      const tickets = await loadTickets(workspace, feature)
+      const tickets = await loadTickets(workspace, feature, input.archived === true)
       input.signal?.throwIfAborted()
       return {
         workspace,

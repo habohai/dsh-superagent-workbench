@@ -16,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import type { GitRunner } from './git-runner.js'
 import { createTrackerTokenResolver } from './credential-resolver.js'
 import type { TrackerTokenResolver } from './credential-resolver.js'
@@ -460,7 +461,7 @@ async function featureNames(root: string): Promise<string[]> {
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory())
+    .filter(entry => entry.isDirectory() && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }

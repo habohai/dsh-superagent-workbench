@@ -7,6 +7,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { createTaskOperations, featureRunIntent, featureNeedsRun } from '../src/task-operations.js'
+import {
+  moveFeatureContentToArchive,
+  writeFeatureArchiveMarker,
+} from '../src/feature-archive.js'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import {
@@ -1509,6 +1513,59 @@ test('an archived provider satisfies the dependency', async () => {
     { isArchived: async (_workspace, feature) => feature === 'alpha' },
   ))
   assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+})
+
+test('a compacted feature is skipped by both scopes and the archive root is never a feature', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-compacted-'))
+  await feature(root, 'alpha', { tickets: ['01'] })
+  await feature(root, 'beta', { tickets: ['01'] })
+  // Compact exactly like WorkspaceOperations.archiveFeature: the live
+  // directory keeps only the marker, the spec / issues move to .scratch/archive.
+  await moveFeatureContentToArchive(root, 'alpha')
+  await writeFeatureArchiveMarker(root, 'alpha', {
+    archivedAt: '2026-12-19T10:00:00.000Z',
+    archivedBy: 'planning-session',
+  })
+
+  const all = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({ alpha: ['alpha/01'], beta: ['beta/01'] }) },
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(all.candidates.map(candidate => candidate.feature), ['beta'])
+  assert.equal(
+    all.skipped.some(row => row.feature === 'alpha'),
+    false,
+    'the compacted feature has no live spec / issues, so the all scan never even enumerates it',
+  )
+  assert.equal(
+    all.skipped.some(row => row.feature === 'archive'),
+    false,
+    'the reserved archive root is not a feature',
+  )
+
+  // A selected scope that still names the compacted pair skips it by marker.
+  const selected = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+      ],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({ alpha: ['alpha/01'], beta: ['beta/01'] }) },
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(selected.candidates.map(candidate => candidate.feature), ['beta'])
+  assert.deepEqual(selected.skipped.filter(skip => skip.reason === 'archived'), [
+    { workspace: root, feature: 'alpha', reason: 'archived' },
+  ])
 })
 
 test('the one-way lock keeps the dependent schedulable after the provider adds a ticket', async () => {

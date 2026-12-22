@@ -22,6 +22,7 @@
 
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import type { SessionOrigin } from '@deepseek-ai/dsh-session'
 import {
   conversationKey,
@@ -520,7 +521,9 @@ async function availableFeatures(workspace: string): Promise<string[]> {
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .filter(entry => entry.isDirectory()
+      && !entry.name.startsWith('.')
+      && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }
