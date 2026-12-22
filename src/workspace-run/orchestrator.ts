@@ -1020,6 +1020,19 @@ export function createOrchestratorOperations(
       })
     }
 
+    // Legacy session history: adopt this feature's most recently used
+    // orchestrator as its fixed Session and archive the older orchestrators
+    // and their Worker Sessions before the fixed record is read. Running the
+    // migration here also covers a Host whose startup migration already ran
+    // or whose legacy grants were written afterwards; it checks the Host
+    // archive set first, so a repeated call archives nothing twice. A
+    // migration failure must never block the delegate itself.
+    try {
+      await rt.workspace.migrateLegacySessions({ workspace: root, feature })
+    } catch (error) {
+      ctx.logger.warn('superagent: migrating legacy orchestrator sessions for %s failed: %o', feature, error)
+    }
+
     // One fixed orchestrator Session per feature: the id was reserved when the
     // feature's first ticket was finalised (or by an earlier delegate), so
     // reuse it; only a feature without any record gets one on demand here.
