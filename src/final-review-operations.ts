@@ -481,11 +481,12 @@ function taskReadiness(tasks: readonly TaskView[]): TaskReadiness {
   // The overall-review gate agrees with the ready frontier: a draft is not
   // part of the current Task set, so it cannot make the gate "not ready". It
   // stays in `drafts` so the closeout can list it explicitly.
-  const { finalised, drafts } = partitionFinalisedTasks(tasks)
+  const { finalised: finalisedAll, drafts } = partitionFinalisedTasks(tasks)
   // A dropped ticket is a human decision to cancel it, not unfinished work:
-  // counting it would mean a feature can never pass the overall review once a
-  // ticket was cancelled.
-  const nonDone = finalised.filter(task => task.execution !== 'done' && task.execution !== 'dropped')
+  // it is no longer part of the current Task set and takes no part in the
+  // overall review, exactly like a draft.
+  const finalised = finalisedAll.filter(task => task.execution !== 'dropped')
+  const nonDone = finalised.filter(task => task.execution !== 'done')
   const notIntegrated = finalised.filter(task => task.execution === 'done' && !isIntegrated(task))
   return {
     finalised,

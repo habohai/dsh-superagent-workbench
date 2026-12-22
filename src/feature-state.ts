@@ -220,7 +220,10 @@ export function isCurrentPassReview(
   // outside the current Task set, so it neither invalidates nor extends a pass.
   // Once it is finalised it joins this id set and the old pass becomes stale.
   const { finalised } = partitionFinalisedTasks(tasks)
-  return sameTaskIdSet(review.reviewedTaskIds, finalised.map(task => task.id))
+  // A dropped ticket is cancelled, not reviewed: the pass covers the finalised
+  // tickets that still count.
+  const covered = finalised.filter(task => task.execution !== 'dropped')
+  return sameTaskIdSet(review.reviewedTaskIds, covered.map(task => task.id))
 }
 
 /**
@@ -232,13 +235,17 @@ export function isCurrentPassReview(
  */
 export function deriveFeatureState(input: FeatureStateInput): FeatureState {
   const tasks = input.tasks
+  // A dropped ticket is a human decision to cancel it and is no longer part of
+  // the current Task set: counting it would leave a cancelled feature at
+  // "42/43 done" forever and keep its stage from ever reaching done.
+  const active = tasks.filter(task => task.execution !== 'dropped')
   const counts: FeatureStateCounts = {
-    total: tasks.length,
-    done: tasks.filter(task => task.execution === 'done').length,
-    blocked: tasks.filter(task => task.execution === 'blocked').length,
+    total: active.length,
+    done: active.filter(task => task.execution === 'done').length,
+    blocked: active.filter(task => task.execution === 'blocked').length,
     // `TaskView.ready` is already true only for a pending, unblocked ticket;
     // keep the pending check here so a draft never counts as a ready ticket.
-    ready: tasks.filter(task => task.execution === 'pending' && task.ready).length,
+    ready: active.filter(task => task.execution === 'pending' && task.ready).length,
   }
 
   const flags: FeatureFlag[] = []
@@ -293,7 +300,8 @@ function deriveStage(input: FeatureStateInput, counts: FeatureStateCounts): Feat
   // A draft is not part of the current Task set. The done/unreviewed stages
   // look at the finalised tickets only, matching the overall-review gate; draft
   // tickets stay visible through counts/flags and the review closeout.
-  const { finalised } = partitionFinalisedTasks(input.tasks)
+  const { finalised: finalisedAll } = partitionFinalisedTasks(input.tasks)
+  const finalised = finalisedAll.filter(task => task.execution !== 'dropped')
   const allDone = finalised.length > 0 && finalised.every(task => task.execution === 'done')
 
   // 2. done: every finalised ticket is execution=done and the overall review

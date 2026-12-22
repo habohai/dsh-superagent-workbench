@@ -1379,3 +1379,15 @@ test('the Workspace projection carries the hygiene count and the detail is the s
       'the status read and the detail write no file')
   })
 })
+
+test('a dropped ticket is cancelled, not part of the current Task set: counts and stage ignore it', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'dropped', ready: false, stage: 'ended' }),
+    ],
+  }))
+  assert.equal(state.counts.total, 1, 'the cancelled ticket is not counted in the total')
+  assert.equal(state.counts.done, 1)
+  assert.equal(state.stage, 'unreviewed', 'the remaining done ticket reaches the review gate')
+})
