@@ -481,6 +481,12 @@ function describeReadiness(result: TaskReadinessResult): string {
     for (const error of task.errors) {
       parts.push(`Ticket error on ${task.id}: ${error}`)
     }
+    for (const reason of task.reasons) {
+      if (reason.startsWith('等 ')) parts.push(`Task ${task.id} is waiting: ${reason}.`)
+    }
+  }
+  for (const warning of result.warnings ?? []) {
+    parts.push(`Write-scope warning: ${warning}`)
   }
   return parts.join('\n')
 }
@@ -726,6 +732,9 @@ export function registerTaskTools(
           tasks: result.tasks,
           ready: result.ready,
           ineligible: result.ineligible,
+          ...(result.warnings === undefined || result.warnings.length === 0
+            ? {}
+            : { warnings: result.warnings }),
         }
       }
       if (action === 'set_execution') {

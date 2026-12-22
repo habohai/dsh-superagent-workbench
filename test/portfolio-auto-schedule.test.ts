@@ -1831,3 +1831,86 @@ test('a dependency cycle leaves one structured repair request and recovers after
   assert.equal(prompts.length, 1, 'the recovered feature is woken exactly once')
   scheduler.stop()
 })
+
+test('a feature whose only ready ticket overlaps another feature\'s running write scope is skipped until the holder lands', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-write-scope-'))
+  for (const feature of ['alpha', 'beta']) {
+    await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
+    await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  }
+  const alphaTicket = (execution: string, worker: string): string => [
+    '# 01: Alpha task',
+    '',
+    '**What to build:** Build the alpha widget.',
+    '',
+    '**Docs domain:** runs',
+    '',
+    '**Blocked by:** None (can start immediately)',
+    '',
+    '**Status:** ready-for-agent',
+    '',
+    `**Execution:** ${execution}`,
+    `**Worker:** ${worker}`,
+    '**Reports:** none',
+    '',
+    '**写范围：** `src/shared.ts`',
+    '',
+  ].join('\n')
+  const alphaPath = join(root, '.scratch', 'alpha', 'issues', '01-alpha.md')
+  await writeFile(alphaPath, alphaTicket('running', 'worker-1'), 'utf8')
+  await writeFile(
+    join(root, '.scratch', 'beta', 'issues', '01-beta.md'),
+    [
+      '# 01: Beta task',
+      '',
+      '**What to build:** Build the beta widget.',
+      '',
+      '**Docs domain:** runs',
+      '',
+      '**Blocked by:** None (can start immediately)',
+      '',
+      '**Status:** ready-for-agent',
+      '',
+      '**Execution:** pending',
+      '**Worker:** none',
+      '**Reports:** none',
+      '',
+      '**写范围：** `src/shared.ts`',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  const ctx = { logger: { warn() {} } } as unknown as Context
+  const workspace = {
+    async requireBoundMain() {
+      return { workspace: { root } }
+    },
+  } as unknown as WorkspaceOperations
+  const tasks = createTaskOperations(ctx, workspace)
+  const deps = {
+    authority: authority({
+      kind: 'selected' as const,
+      items: [{ workspace: root, feature: 'beta' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks,
+    runs: runStore(),
+    grants: grantStore(),
+  }
+
+  const held = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(held.candidates, [],
+    'the only ready ticket of beta overlaps alpha/01 running on the same file')
+  assert.equal(
+    held.skipped.find(row => row.workspace === root && row.feature === 'beta')?.reason,
+    'no-ready-task',
+  )
+
+  // alpha/01 lands: the next sweep re-derives readiness with no cache.
+  await writeFile(alphaPath, alphaTicket('done', 'none'), 'utf8')
+  const released = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(released.candidates, [
+    { workspace: root, feature: 'beta', ready: ['beta/01'] },
+  ])
+})

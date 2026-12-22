@@ -243,3 +243,11 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
   node scripts/backfill-repair-cause.mjs --dry-run   # 默认；只打印拟写入结果，不写任何文件
   node scripts/backfill-repair-cause.mjs --apply     # 真正写入后打印按 cause 的分布
   ```
+
+### 派发前的写范围交集检查（agent-robustness/43）
+
+- **每次现算**：`TaskOperations.readiness` / `list` 与 run 循环的派发前闸门都在读取时重新解析票面 `**写范围：**`（也认 `**Write scope:**`）一行中反引号里的路径，可用 `,` / `、` 分隔（同一反引号内也可以）。路径统一 `/`、去掉开头 `./` 后精确比较；以 `/` 结尾的目录写范围覆盖其下所有文件。缺字段、空字段、绝对路径、`..` 或通配符等无法精确比较的 token 让整次解析失败：该票**保守放行**（不阻断），并在 `TaskOperations.readiness` 的 `warnings` 与 `superagent_task` 的 readiness 输出里记 warning；run 循环也会把它并入 run 的 `warnings`。检查不写任何文件、不改任何票的 `Execution`。
+- **谁挡谁**：同一 Workspace 内（含不同 feature），ready 的 `pending` 票若与本 Workspace 任一 `running` / `review` 票的写范围相交，就不在 ready frontier 上：该票 `eligibility` 变成 `waiting`、`stage` 变成 `waiting`、`waitingOn = { kind: 'ticket', ref: <持有票号> }`，`reasons` 追加可读的 `等 <票号> 的 <文件> 落地`（同时给出冲突文件）。不相交的票照常并行，`maxConcurrent` 不变。
+- **同一轮的派发闸门**：run 循环在派发前还会把正在派发的票（`inFlight` 或仍有待完成的 worktree 队列请求）以及本轮更早的候选票的写范围当作占用；票的 `Execution` 要等 Worker 预留后才写成 `running`，仅靠 readiness 看不到这个窗口。被跳过的票本轮不派发，run 的 `warnings` 里记一条含「等 … 的 … 落地」的说明；下一轮 readiness 会把持有票视为 `running` / `review` 并给出同样的等待原因。
+- **无缓存恢复**：持有票 `done`（或 `dropped` / cancelled）后，下一次 `readiness` / `list` / 自动调度扫描就立即把后来的票放回 ready；不跨 Workspace（只扫描当前 Workspace 的 `.scratch/<feature>/issues`）。`featureNeedsRun` 与自动调度都读同一份 readiness，所以被挡住的 feature 不会成为候选；持有票落地后的下一次扫描自动恢复候选。
+- **测试**：`test/task-operations.test.ts` 覆盖解析、waiting 原因、disjoint 就绪、`done` / `dropped` 后下一次读取恢复、跨 Workspace 隔离与只读（票文件字节不变）；`test/workspace-run-lifecycle.test.ts` 覆盖 `no-progressable-work` 停止文案里的 `等 <票号> 的 <文件> 落地`；`test/portfolio-auto-schedule.test.ts` 覆盖被挡 feature 的跳过与下一次扫描恢复；`test/host/workspace-run.test.mjs` 用真实 Host 验证写范围相交的票不并发、不相交的票照常并行、持有票落地后同一 run 继续派发。
