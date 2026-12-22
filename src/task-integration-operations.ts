@@ -58,7 +58,12 @@ import type {
   TaskReportCommitCheck,
 } from './task-integration.js'
 import type { GitRunner } from './git-runner.js'
-import { IntegrationQueue } from './integration-queue.js'
+import { IntegrationQueue, integrationQueueStallSummary } from './integration-queue.js'
+import {
+  DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG,
+} from './config.js'
+import type { IntegrationQueueStallConfig } from './config.js'
+import type { IntegrationQueueCancelResult, IntegrationQueueClock } from './integration-queue.js'
 import type {
   IntegrationQueueProgressReporter,
   IntegrationQueueRequest,
@@ -93,6 +98,7 @@ export type TaskIntegrationErrorCode =
   | 'missing-regression-evidence'
   | 'no-new-commits'
   | 'dirty-task-worktree'
+  | 'queue-request-not-found'
 
 /** Typed Task integration failure for preconditions that never enter merge. */
 export class TaskIntegrationError extends Error {
@@ -139,6 +145,21 @@ export function integrationQueueFailure(request: IntegrationQueueRequest): Error
  */
 export function integrationQueuePayload<T>(request: IntegrationQueueRequest): T {
   if (request.status === 'failed') throw integrationQueueFailure(request)
+  if (request.status === 'cancelled') {
+    throw new Error(
+      `The integration queue request ${request.id} (${request.kind} ${request.task}) was cancelled; `
+        + 'no result was applied and no merged commit was rolled back.',
+    )
+  }
+  if (request.status === 'stalled') {
+    const summary = request.stall === undefined
+      ? `${request.kind} ${request.task} (request ${request.id}) stalled`
+      : integrationQueueStallSummary(request.stall)
+    throw new Error(
+      `The integration queue request ${request.id} (${request.kind} ${request.task}) is stalled, not failed: `
+        + `${summary}. A person must decide; it is never retried automatically.`,
+    )
+  }
   const payload = request.result?.payload as T | undefined
   if (payload === undefined) {
     throw new Error(`The integration queue request ${request.id} finished without a result payload.`)
@@ -216,6 +237,30 @@ export interface TaskVerificationInput {
   signal?: AbortSignal
 }
 
+/** Input for cancelling one integration queue request. */
+export interface TaskIntegrationQueueCancelInput {
+  /** Acting person-facing Session. */
+  agent: Agent
+  /** Queue request id (the stalled row and the repair request name it). */
+  requestId: string
+  /**
+   * Canonical Workspace root the caller is bound to. When given, a request of
+   * another Workspace is refused instead of cancelled.
+   */
+  workspace?: string
+  /** Readable reason recorded on the request. */
+  reason?: string
+  signal?: AbortSignal
+}
+
+/** Result of one cancellation attempt. */
+export interface TaskIntegrationQueueCancelResult extends IntegrationQueueCancelResult {
+  /** Workspace the cancelled request belongs to. */
+  workspace: string
+  /** Feature the cancelled request belongs to. */
+  feature: string
+}
+
 /** Result of one post-integration verification pass. */
 export interface TaskVerificationResult {
   workspace: string
@@ -285,6 +330,16 @@ export interface TaskIntegrationOperations {
    * output tail). Used to record detailed, non-context progress on the run.
    */
   onQueueProgress(listener: (request: IntegrationQueueRequest) => void): () => void
+  /**
+   * Cancel one queued, running or stalled integration queue request.
+   *
+   * A queued request is removed from its lane; a running/stalled request's
+   * process group is terminated and the request is marked `cancelled`. No
+   * merged commit is rolled back and no request is retried automatically. The
+   * queue waiters / terminal listeners are woken in the same turn, so the
+   * orchestrator re-reads the queue instead of waiting for a timeout.
+   */
+  cancelQueueRequest(input: TaskIntegrationQueueCancelInput): Promise<TaskIntegrationQueueCancelResult>
 }
 
 /**
@@ -383,10 +438,43 @@ export function createTaskIntegrationOperations(
     verify?: VerificationConfig
     /** Trailing verification-output lines kept on each queue request; defaults to 20. */
     outputTailLines?: number
+    /** Stalled-request thresholds; omitted fields take the ticket defaults. */
+    stall?: Partial<IntegrationQueueStallConfig>
+    /** Timer/time source for the stalled-request watchdog; tests pass a manual clock. */
+    clock?: IntegrationQueueClock
   },
 ): TaskIntegrationOperations {
   const { tasks, worktrees, git } = deps
   const verifyConfig: VerificationConfig = deps.verify ?? { timing: 'each', repos: {} }
+  const stallConfig: IntegrationQueueStallConfig = {
+    ...DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG,
+    ...(deps.stall ?? {}),
+  }
+  const heartbeatIntervalMs = Math.max(1, stallConfig.heartbeatIntervalMs)
+
+  /**
+   * Keep a live consumer's heartbeat fresh while a stage runs.
+   *
+   * Verification output is captured per command, not streamed, so without this
+   * periodic beat a normal five-minute `pnpm check` would look stale. The
+   * duration threshold (15 minutes for verify) still catches a command that
+   * really hangs, and a consumer that stops reporting entirely still goes
+   * stale.
+   */
+  async function withHeartbeat<T>(
+    progress: IntegrationQueueProgressReporter,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const timer = setInterval(() => {
+      void progress({ heartbeat: true })
+    }, heartbeatIntervalMs)
+    timer.unref?.()
+    try {
+      return await run()
+    } finally {
+      clearInterval(timer)
+    }
+  }
 
   async function recordOutcome(
     agent: Agent,
@@ -1580,16 +1668,19 @@ export function createTaskIntegrationOperations(
 
   const queue = new IntegrationQueue({
     ...(deps.outputTailLines === undefined ? {} : { outputTailLines: deps.outputTailLines }),
-    runner: async (request, progress) => {
+    stall: stallConfig,
+    ...(deps.clock === undefined ? {} : { clock: deps.clock }),
+    runner: async (request, progress, control) => {
       const agent = queuePrincipal(request.workspace)
       if (request.kind === 'worktree') {
         await progress({ phase: 'preparing', detail: 'create task worktree' })
-        const result = await worktrees.create({
+        const result = await withHeartbeat(progress, () => worktrees.create({
           agent,
           feature: request.feature,
           task: request.task,
           repos: request.repos ?? [],
-        })
+          signal: control.signal,
+        }))
         const summary = result.repos.map(repo => `${repo.repo} (${repo.status})`).join(', ')
         return {
           status: 'done' as const,
@@ -1601,13 +1692,14 @@ export function createTaskIntegrationOperations(
         }
       }
       if (request.kind === 'integrate') {
-        const result = await integrateInternal({
+        const result = await withHeartbeat(progress, () => integrateInternal({
           root: request.workspace,
           agent,
           feature: request.feature,
           task: request.task,
+          signal: control.signal,
           progress,
-        })
+        }))
         return {
           status: result.outcome === 'integrated' ? 'done' as const : 'blocked' as const,
           result: {
@@ -1618,22 +1710,28 @@ export function createTaskIntegrationOperations(
           },
         }
       }
-      const read = await tasks.read({ agent, feature: request.feature, task: request.task })
+      const read = await tasks.read({
+        agent,
+        feature: request.feature,
+        task: request.task,
+        signal: control.signal,
+      })
       if (read.workspace !== request.workspace) {
         throw new TaskIntegrationError(
           'workspace-changed',
           `The integration queue Workspace changed from ${request.workspace} to ${read.workspace} while verifying the Task.`,
         )
       }
-      const verified = await verifyTaskInternal({
+      const verified = await withHeartbeat(progress, () => verifyTaskInternal({
         root: request.workspace,
         agent,
         feature: read.feature,
         task: read.task,
         ...(request.repos === undefined ? {} : { repos: request.repos }),
         ...(request.closeout === undefined ? {} : { closeout: request.closeout }),
+        signal: control.signal,
         onProgress: progress,
-      })
+      }))
       return {
         status: verified.outcome === 'failed' ? 'blocked' as const : 'done' as const,
         result: {
@@ -1741,6 +1839,33 @@ export function createTaskIntegrationOperations(
     return await queue.wait(request.id, signal === undefined ? {} : { signal })
   }
 
+  async function cancelQueueRequest(
+    input: TaskIntegrationQueueCancelInput,
+  ): Promise<TaskIntegrationQueueCancelResult> {
+    input.signal?.throwIfAborted()
+    const existing = await queue.get(input.requestId)
+    if (existing === undefined) {
+      throw new TaskIntegrationError(
+        'queue-request-not-found',
+        `The integration queue request ${input.requestId} was not found; nothing was cancelled.`,
+        { requestId: input.requestId },
+      )
+    }
+    const expected = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+    if (expected !== '' && existing.workspace !== expected) {
+      throw new TaskIntegrationError(
+        'workspace-changed',
+        `The integration queue request ${existing.id} belongs to ${existing.workspace}, not ${expected}; `
+          + 'a Workspace may only cancel its own queue requests.',
+        { requestId: existing.id, workspace: existing.workspace },
+      )
+    }
+    const result = await queue.cancel(existing.id, {
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+    })
+    return { ...result, workspace: existing.workspace, feature: existing.feature }
+  }
+
   return {
     async integrate(input) {
       const request = await enqueueIntegrate(input)
@@ -1778,5 +1903,6 @@ export function createTaskIntegrationOperations(
     onQueueProgress(listener) {
       return queue.onProgress(listener)
     },
+    cancelQueueRequest,
   }
 }

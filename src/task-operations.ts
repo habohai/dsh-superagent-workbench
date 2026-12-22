@@ -46,6 +46,7 @@ import {
   deriveWaitingOn,
   isWorkerReportEntry,
   latestWorkerReportEntry,
+  integrationQueueStalledNeedYouRow,
   needYouRowHint,
   needYouTicketKind,
   orchestratorFailureNeedYouRow,
@@ -62,6 +63,8 @@ import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import { requestTaskHardStop } from './workspace-run/run-control.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
+import { IntegrationQueueStore, integrationQueueStallSummary } from './integration-queue.js'
+import type { IntegrationQueueRequest } from './integration-queue.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
 import { convergeRunAfterReviewPass, reviewPassConvergesRun } from './workspace-run/run-state.js'
@@ -1429,6 +1432,51 @@ function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage
   }
 }
 
+/**
+ * Build the synthetic `need-you` Task view for one stalled integration queue
+ * request. It is derived queue state, never a ticket: the id carries the request
+ * id and no ticket file is written or changed. The row disappears as soon as
+ * the request is cancelled (or otherwise settles) because it is derived from the
+ * live queue record on every read.
+ */
+function integrationQueueStalledView(
+  request: IntegrationQueueRequest,
+  language: HostLanguage,
+): NeedYouTaskRow {
+  const row = integrationQueueStalledNeedYouRow({
+    feature: request.feature,
+    requestId: request.id,
+    summary: request.stall === undefined
+      ? `${request.kind} ${request.task} (request ${request.id}) stalled`
+      : integrationQueueStallSummary(request.stall),
+    language,
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'queue',
+    title: row.title,
+    file: '',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['blocked'],
+    rowKind: row.rowKind,
+    hint: row.hint,
+  }
+}
+
 async function loadTickets(root: string, feature: string, archived = false): Promise<LoadedTicket[]> {
   const issuesDirectory = archived
     ? join(root, '.scratch', 'archive', feature, 'issues')
@@ -1976,6 +2024,18 @@ export function createTaskOperations(
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
+        }
+        // A stalled integration queue request is derived from the live queue
+        // record, one row per request, whether or not a run record still points
+        // at it. Cancelling the request clears the row on the next read.
+        try {
+          const queueState = await new IntegrationQueueStore().read()
+          for (const request of queueState.workspaces[root]?.requests ?? []) {
+            if (request.status !== 'stalled') continue
+            tasks.push(integrationQueueStalledView(request, language))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: reading the integration queue for need_you failed: %o', error)
         }
         return { workspace: root, tasks }
       })

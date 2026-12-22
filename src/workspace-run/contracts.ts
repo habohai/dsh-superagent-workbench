@@ -11,10 +11,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { VerificationTiming } from '../config.js'
+import type { IntegrationQueueStallEvidence } from '../integration-queue.js'
 import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { BatchStore } from '../batch-authorization.js'
 import type { ContextOperations } from '../context-operations.js'
 import type { FinalReviewStore } from '../final-review.js'
+import type { RepairRequestStore } from '../repair-requests.js'
 import type { GitRunner } from '../git-runner.js'
 import type { RunGrantStatus, RunGrantStore } from '../run-grant.js'
 import type { TaskIntegrationOperations } from '../task-integration-operations.js'
@@ -308,6 +310,12 @@ export interface StopState {
   reason: string
   taskId?: string
   message: string
+  /**
+   * Evidence recorded when the stop reason is `integration-queue-stalled`, so
+   * the run record keeps the thresholds, heartbeat and output tail a person
+   * needs to judge the stuck queue item.
+   */
+  stall?: IntegrationQueueStallEvidence
 }
 
 /**
@@ -375,6 +383,11 @@ export interface WorkspaceRunDeps {
   verifyTiming?: VerificationTiming
   /** Plugin-owned overall-review state read by the completion hard check. */
   reviews?: FinalReviewStore
+  /**
+   * Repair-request ledger the run loop writes its own structured observation
+   * to (a stalled integration queue request). Omitted means the plugin store.
+   */
+  repairRequests?: RepairRequestStore
   /** Shared batch store, annotated with each Host-parsed orchestrator report. */
   batches?: BatchStore
   /** Shared local Git runner used for contract-tag existence checks before a run starts. */
@@ -402,6 +415,7 @@ export interface WorkspaceRunRuntime {
   heartbeatIntervalMs: number
   verifyTiming: VerificationTiming
   reviews: FinalReviewStore
+  repairRequests: RepairRequestStore
   batches?: BatchStore
   /** Shared local Git runner used for contract-tag existence checks before a run starts. */
   git: GitRunner

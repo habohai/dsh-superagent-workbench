@@ -205,7 +205,9 @@ function indexQueuePositions(queueState: IntegrationQueueState): ReadonlyMap<str
       let position = 0
       for (const request of workspace.requests ?? []) {
         if ((request.kind === 'verify' ? 'verify' : 'integration') !== lane) continue
-        if (request.status === 'done' || request.status === 'blocked' || request.status === 'failed') continue
+        // A stalled request still holds its lane; a cancelled one has released it.
+        if (request.status === 'done' || request.status === 'blocked'
+          || request.status === 'failed' || request.status === 'cancelled') continue
         position += 1
         if (request.status === 'queued') positions.set(request.id, position)
       }

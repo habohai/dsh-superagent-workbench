@@ -8,8 +8,14 @@
  * suspend/resume summary.
  */
 
-import { isIntegrationQueueTerminal } from '../integration-queue.js'
-import type { IntegrationQueueRequest } from '../integration-queue.js'
+import {
+  formatIntegrationQueueDuration,
+  integrationQueueStallEvidenceText,
+  integrationQueueStallSummary,
+  isIntegrationQueueTerminal,
+} from '../integration-queue.js'
+import type { IntegrationQueueRequest, IntegrationQueueStallEvidence } from '../integration-queue.js'
+import { recordIntegrationQueueStallRepair } from '../repair-requests.js'
 import {
   DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
   createSchedulingWakeTicker,
@@ -78,6 +84,7 @@ export function createIntegrationQueue(
     closeoutVerifiedRepos,
     inFlight,
     progress,
+    sessionId,
   } = run
   const { persistProgress, updateRunTask, recordTaskResult } = helpers
 
@@ -372,6 +379,100 @@ export function createIntegrationQueue(
   }
 
   /**
+   * Apply one stalled integration queue request: stop the run with the
+   * distinguishable `integration-queue-stalled` reason, record the detailed
+   * criteria on the run's bounded activity list (the documented fallback for
+   * the orchestrator Session event stream), leave one structured `config`
+   * repair request for the Domain Lead, and record the Task outcome without
+   * changing the ticket.
+   *
+   * A stall is not a failure: the request is not retried, the merged scene is
+   * preserved, and a person decides whether to let it finish or cancel it.
+   */
+  const applyStall = async (
+    request: IntegrationQueueRequest,
+    op: WorkspaceRunPendingRequest,
+  ): Promise<void> => {
+    const taskId = op.taskId
+    const evidence = request.stall
+    const summary = evidence === undefined
+      ? `${request.kind} ${request.task} (request ${request.id}) stalled`
+      : integrationQueueStallSummary(evidence)
+    const message = evidence === undefined
+      ? `The integration queue request ${request.id} (${request.kind} ${request.task}) for Task ${taskId} is `
+        + 'stalled, not failed: it neither finished nor failed. A person decides; the scene is preserved.'
+      : `The integration queue request ${request.id} (${request.kind} ${request.task}) for Task ${taskId} is `
+        + `stalled, not failed. ${summary}\n${integrationQueueStallEvidenceText(evidence)}`
+    run.stop = run.stop ?? {
+      reason: 'integration-queue-stalled',
+      taskId,
+      message,
+      ...(evidence === undefined ? {} : { stall: evidence }),
+    }
+    if (evidence !== undefined) {
+      // The detailed criteria (thresholds, last heartbeat, output tail) go to
+      // the run record's bounded activity list, never into a model prompt; the
+      // panel and need_you receive the one-line summary instead.
+      const phase = request.phase ?? 'preparing'
+      const lines = [
+        `[queue] ${request.kind} ${request.task} stalled: ${formatIntegrationQueueDuration(evidence.elapsedMs)} elapsed `
+          + `(threshold ${formatIntegrationQueueDuration(evidence.thresholdMs)})`,
+        `[queue] ${request.task} last heartbeat ${evidence.heartbeatAt} `
+          + `(${formatIntegrationQueueDuration(evidence.heartbeatAgeMs)} ago; heartbeat threshold `
+          + `${formatIntegrationQueueDuration(evidence.heartbeatThresholdMs)})`,
+        ...(evidence.outputTail === undefined
+          ? []
+          : [`[queue] ${request.task} recent output tail:\n${evidence.outputTail}`]),
+      ]
+      for (const text of lines) {
+        appendRunProgressActivity(progress, { at: evidence.stalledAt, requestId: request.id, phase, text })
+      }
+    }
+    // Record the run-level outcome without writing the ticket: the Task keeps
+    // its execution state (review for an integration, blocked for a retry) and
+    // a later human action decides what happens next.
+    let execution = op.purpose === 'integrate' ? 'review' : 'blocked'
+    try {
+      execution = (await tasks.read({
+        agent,
+        feature,
+        task: taskId,
+        ...signalOption(input.signal),
+      })).task.execution
+    } catch {
+      // A ticket that cannot be read keeps the purpose default for this row.
+    }
+    recordTaskResult({
+      taskId,
+      execution,
+      outcome: 'integration-queue-stalled',
+      attempts: attempts.get(taskId) ?? 0,
+      retried: (attempts.get(taskId) ?? 0) > 1,
+      message: summary,
+    })
+    if (evidence === undefined) return
+    try {
+      const recorded = await recordIntegrationQueueStallRepair({
+        store: rt.repairRequests,
+        workspace: root,
+        feature,
+        request,
+        evidence,
+        requestedBy: sessionId,
+      })
+      warnings.push(
+        `Left a config repair request ${recorded.request.id} for the Domain Lead of feature ${feature}: `
+          + `integration queue request ${request.id} is stalled.`,
+      )
+    } catch (error) {
+      warnings.push(
+        `A config repair request for the stalled integration queue request ${request.id} could not be recorded: `
+          + `${errorText(error)}`,
+      )
+    }
+  }
+
+  /**
    * Reap terminal integration queue requests for the pending ops this
    * run persisted. The op is removed BEFORE its result is applied, so a
    * repeated wake/start can never apply (or merge/dispatch) twice.
@@ -394,6 +495,21 @@ export function createIntegrationQueue(
       if (!isIntegrationQueueTerminal(request.status)) continue
       if (index !== -1) pendingOps.splice(index, 1)
       applied = true
+      if (request.status === 'stalled') {
+        await applyStall(request, op)
+        continue
+      }
+      if (request.status === 'cancelled') {
+        warnings.push(
+          `The integration queue request ${request.id} (${request.kind} ${request.task}) was cancelled by a person; `
+            + 'its result was not applied, no merged commit was rolled back, and the run re-read the queue.',
+        )
+        // A fast cancel can land between the watchdog marking the request
+        // stalled and this run reaping it. The observed stall must still be
+        // reported (and repaired) instead of vanishing with the cancellation.
+        if (request.stall !== undefined) await applyStall(request, op)
+        continue
+      }
       if (op.purpose === 'integrate') {
         const task = (await tasks.read({
           agent,

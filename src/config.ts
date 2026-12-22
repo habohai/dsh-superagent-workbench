@@ -28,6 +28,57 @@ export const DEFAULT_VERIFY_TIMEOUT_MS = 600_000
 /** Default number of trailing verification-output lines kept on a queue request. */
 export const DEFAULT_OUTPUT_TAIL_LINES = 20
 
+/** Default duration threshold for a `verify` queue request: 15 minutes. */
+export const DEFAULT_QUEUE_STALL_VERIFY_MS = 900_000
+
+/** Default duration threshold for an `integrate` queue request: 5 minutes. */
+export const DEFAULT_QUEUE_STALL_INTEGRATE_MS = 300_000
+
+/** Default duration threshold for a `worktree` queue request: 2 minutes. */
+export const DEFAULT_QUEUE_STALL_WORKTREE_MS = 120_000
+
+/** Default age at which a queue request's heartbeat is stale: 3 minutes. */
+export const DEFAULT_QUEUE_STALL_HEARTBEAT_TIMEOUT_MS = 180_000
+
+/** Default cadence of the stalled-queue watchdog scan. */
+export const DEFAULT_QUEUE_STALL_CHECK_INTERVAL_MS = 30_000
+
+/** Default cadence a live queue consumer refreshes the heartbeat while it runs. */
+export const DEFAULT_QUEUE_STALL_HEARTBEAT_INTERVAL_MS = 30_000
+
+/**
+ * Stalled-request detection for the per-Workspace integration queue.
+ *
+ * A request is `stalled` (never `failed`) when it has been running longer than
+ * its kind's duration threshold, or when its heartbeat has not been refreshed
+ * within the heartbeat threshold. Both thresholds are Config-overridable so a
+ * Workspace can tune them without a code change.
+ */
+export interface IntegrationQueueStallConfig {
+  /** Maximum wall-clock duration of a `verify` request before it is stalled. */
+  verifyTimeoutMs: number
+  /** Maximum wall-clock duration of an `integrate` request before it is stalled. */
+  integrateTimeoutMs: number
+  /** Maximum wall-clock duration of a `worktree` request before it is stalled. */
+  worktreeTimeoutMs: number
+  /** Maximum time since the last heartbeat before any running request is stalled. */
+  heartbeatTimeoutMs: number
+  /** How often the Host watchdog scans running requests. */
+  checkIntervalMs: number
+  /** How often a live consumer refreshes a running request's heartbeat. */
+  heartbeatIntervalMs: number
+}
+
+/** Ticket defaults for stalled-request detection. */
+export const DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG: IntegrationQueueStallConfig = {
+  verifyTimeoutMs: DEFAULT_QUEUE_STALL_VERIFY_MS,
+  integrateTimeoutMs: DEFAULT_QUEUE_STALL_INTEGRATE_MS,
+  worktreeTimeoutMs: DEFAULT_QUEUE_STALL_WORKTREE_MS,
+  heartbeatTimeoutMs: DEFAULT_QUEUE_STALL_HEARTBEAT_TIMEOUT_MS,
+  checkIntervalMs: DEFAULT_QUEUE_STALL_CHECK_INTERVAL_MS,
+  heartbeatIntervalMs: DEFAULT_QUEUE_STALL_HEARTBEAT_INTERVAL_MS,
+}
+
 /** Default coalescing window: one feature's events inside ten minutes become one message. */
 export const DEFAULT_NOTIFY_COALESCE_WINDOW_MS = 600_000
 
@@ -205,6 +256,10 @@ export interface Config {
   }
   /** Post-integration full verification from plugin Config, per repository slot. */
   verify: VerificationConfig
+  /** Stalled-request detection for the serial integration queue. */
+  integrationQueue: {
+    stall: IntegrationQueueStallConfig
+  }
   /** Progress-notification coalescing, rate limiting and quiet hours (tickets 03/05). */
   notify: NotifyConfig
 }
@@ -277,6 +332,16 @@ export const Config: z<Config> = z.object({
       timeoutMs: z.natural().min(1).default(DEFAULT_VERIFY_TIMEOUT_MS),
     })).default({}),
   }).default({ timing: 'each', repos: {} }),
+  integrationQueue: z.object({
+    stall: z.object({
+      verifyTimeoutMs: z.natural().min(1_000).default(DEFAULT_QUEUE_STALL_VERIFY_MS),
+      integrateTimeoutMs: z.natural().min(1_000).default(DEFAULT_QUEUE_STALL_INTEGRATE_MS),
+      worktreeTimeoutMs: z.natural().min(1_000).default(DEFAULT_QUEUE_STALL_WORKTREE_MS),
+      heartbeatTimeoutMs: z.natural().min(1_000).default(DEFAULT_QUEUE_STALL_HEARTBEAT_TIMEOUT_MS),
+      checkIntervalMs: z.natural().min(100).default(DEFAULT_QUEUE_STALL_CHECK_INTERVAL_MS),
+      heartbeatIntervalMs: z.natural().min(100).default(DEFAULT_QUEUE_STALL_HEARTBEAT_INTERVAL_MS),
+    }).default(DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG),
+  }).default({ stall: DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG }),
   notify: z.object({
     coalesce: z.object({
       windowMs: z.natural().min(1_000).default(DEFAULT_NOTIFY_COALESCE_WINDOW_MS),

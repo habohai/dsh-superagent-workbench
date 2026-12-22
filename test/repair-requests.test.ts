@@ -12,6 +12,7 @@ import {
   RepairRequestStore,
   convertRepairRequest,
   openMajorRepairRequests,
+  recordIntegrationQueueStallRepair,
   repairRequestKey,
   repairRequestStatePath,
   requestRepair,
@@ -22,6 +23,7 @@ import type {
   RepairRequestActor,
   RepairRequestState,
 } from '../src/repair-requests.js'
+import type { IntegrationQueueStallEvidence } from '../src/integration-queue.js'
 import {
   createPortfolioControllerOperations,
   portfolioControllerScopes,
@@ -69,6 +71,75 @@ async function withHome<T>(label: string, run: (home: string) => Promise<T>): Pr
     await rm(home, { recursive: true, force: true })
   }
 }
+
+test('a stalled integration queue item leaves one config repair request with the same evidence', async () => {
+  const state = emptyState()
+  const store = {
+    async read() { return state },
+    async run<T>(mutate: (current: RepairRequestState) => Promise<T> | T): Promise<T> {
+      return await mutate(state)
+    },
+  } as unknown as RepairRequestStore
+  const evidence: IntegrationQueueStallEvidence = {
+    reasons: ['duration', 'heartbeat'],
+    requestId: 'req-stalled',
+    kind: 'verify' as const,
+    task: 'alpha/01',
+    elapsedMs: 16 * 60_000,
+    startedAt: '2026-12-18T00:00:00.000Z',
+    heartbeatAt: '2026-12-18T00:12:55.000Z',
+    heartbeatAgeMs: 3 * 60_000 + 5_000,
+    thresholdMs: 15 * 60_000,
+    heartbeatThresholdMs: 3 * 60_000,
+    outputTail: 'line 1\n✓ 512 tests passed',
+    stalledAt: '2026-12-18T00:16:00.000Z',
+  }
+  const first = await recordIntegrationQueueStallRepair({
+    store,
+    workspace: '/ws/one',
+    feature: 'alpha',
+    request: { id: 'req-stalled', kind: 'verify', task: 'alpha/01' },
+    evidence,
+    requestedBy: 'orchestrator-session',
+    now: NOW,
+  })
+  assert.equal(first.created, true)
+  assert.equal(first.request.kind, 'config', 'a stall is a config-class observation')
+  assert.equal(first.request.risk, 'routine')
+  assert.equal(first.request.status, 'open')
+  assert.equal(first.request.cause, 'environment', 'a stall may be an environment problem')
+  assert.equal(first.request.requestedBy, 'orchestrator-session')
+  assert.match(first.request.phenomenon, /verify alpha\/01 \(request req-stalled\) stalled/u)
+  assert.match(first.request.phenomenon, /16m 0s elapsed \(threshold 15m 0s\)/u)
+  assert.match(first.request.evidence, /Last heartbeat: .*\(3m 5s ago\); heartbeat threshold 3m 0s/u)
+  assert.match(first.request.evidence, /Recent output tail: line 1\n✓ 512 tests passed/u)
+  assert.match(first.request.evidence, /cancel-queue-request/u, 'the Domain Lead is told the human exit')
+
+  // The ledger dedupe key refreshes the same open row, not a second one.
+  const again = await recordIntegrationQueueStallRepair({
+    store,
+    workspace: '/ws/one',
+    feature: 'alpha',
+    request: { id: 'req-stalled', kind: 'verify', task: 'alpha/01' },
+    evidence,
+    requestedBy: 'orchestrator-session',
+    now: NOW + 1_000,
+  })
+  assert.equal(again.created, false)
+  assert.equal(Object.keys(state.requests).length, 1)
+
+  // The Host may write an observation but never settle: that stays the Domain Lead's.
+  assert.throws(
+    () => settleRepairRequest(state, {
+      id: first.request.id,
+      status: 'accepted',
+      actor: { role: 'host', sessionId: 'orchestrator-session' },
+      workspaceMainSessionId: 'planning-session',
+      now: NOW + 2_000,
+    }),
+    /Domain Lead/u,
+  )
+})
 
 test('the repair-request ledger lives beside runs.json and batches.json with version 1', async () => {
   assert.match(

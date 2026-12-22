@@ -174,6 +174,7 @@ test('a run stop reason maps to the cause injection B counts', () => {
   assert.equal(experienceCauseForRunStop('verification-failed'), 'code')
   assert.equal(experienceCauseForRunStop('dispatch-failed'), 'environment')
   assert.equal(experienceCauseForRunStop('integration-failed'), 'environment')
+  assert.equal(experienceCauseForRunStop('integration-queue-stalled'), 'environment')
   assert.equal(experienceCauseForRunStop('completed'), '')
   assert.equal(experienceCauseForRunStop(undefined), '')
 })

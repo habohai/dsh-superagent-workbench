@@ -192,7 +192,11 @@ const NEED_YOU_DERIVED_PREFIXES = [
   'orchestrator-failure:',
   'orchestrator-report-missing:',
   'contract-tag-missing:',
+  'queue-stalled:',
 ] as const
+
+/** Derived stalled-queue row prefix, used for the Client-side fallback hint. */
+const QUEUE_STALLED_PREFIX = 'queue-stalled:'
 
 /**
  * The Host's additive row kind and hint, each validated independently: an
@@ -239,6 +243,9 @@ function needYouRowHint(
 ): { text: string; fromHost: boolean } {
   const explicit = needYouRowAdditions(task).hint
   if (explicit !== undefined) return { text: explicit, fromHost: true }
+  if (rowKind === 'derived' && task.id.startsWith(QUEUE_STALLED_PREFIX)) {
+    return { text: t('needYou.hint.stalled'), fromHost: false }
+  }
   if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
   if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
   if (kind === 'prerequisite-dropped') {
