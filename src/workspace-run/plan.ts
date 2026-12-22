@@ -23,7 +23,12 @@ import type { TaskPacketFactInput, TaskPacketInput } from '../task-packet-operat
 import { normalizeNumberKey } from '../task-tickets.js'
 import type { WorkspaceRunProgress } from '../workspace-run.js'
 import { WorkspaceRunError } from './contracts.js'
-import type { WorkspaceRunTaskPlan, WorkspaceRunTaskRepair } from './contracts.js'
+import type {
+  StopState,
+  WorkspaceRunTaskPlan,
+  WorkspaceRunTaskRepair,
+  WorkspaceRunTaskResult,
+} from './contracts.js'
 
 /** Fresh accumulated progress for a new run. */
 export function emptyRunProgress(): WorkspaceRunProgress {
@@ -136,6 +141,107 @@ export function noReadyTasksStopMessage(tasks: readonly TaskView[]): string {
   }
   lines.push('The scene is preserved.')
   return lines.join(' ')
+}
+
+/**
+ * The legacy stop reason for one person-stage Worker execution.
+ *
+ * These are the reasons a single-ticket run has always reported; the run loop
+ * keeps them when such a Ticket is the only unfinished Task so that reporting
+ * for the one-Ticket scenario does not change.
+ * @param execution - the Ticket's execution state.
+ * @returns `task-blocked` / `task-needs-decision` / `task-failed`, or undefined.
+ */
+export function personStageStopReason(
+  execution: string | undefined,
+): 'task-blocked' | 'task-needs-decision' | 'task-failed' | undefined {
+  switch (execution) {
+    case 'blocked': return 'task-blocked'
+    case 'needs-decision': return 'task-needs-decision'
+    case 'failed': return 'task-failed'
+    default: return undefined
+  }
+}
+
+/** One unfinished Task and the reason it cannot advance, in readable form. */
+function describeUnfinishedTask(task: TaskView, byId: ReadonlyMap<string, TaskView>): string {
+  const label = `${task.id} (${task.execution})`
+  if (task.stage === 'person') {
+    return task.waitsFor === 'answer'
+      ? `${label} needs a person to answer`
+      : `${label} needs a person (blocked)`
+  }
+  if (task.stage === 'waiting' && task.waitingOn !== undefined) {
+    if (task.waitingOn.kind === 'ticket') {
+      const blocker = byId.get(task.waitingOn.ref)
+      return `${label} is waiting for ticket ${task.waitingOn.ref}`
+        + `${blocker === undefined ? '' : ` (${blocker.execution})`}`
+    }
+    if (task.waitingOn.kind === 'feature') return `${label} is waiting for feature ${task.waitingOn.ref}`
+    return `${label} is waiting for a free Worker slot`
+  }
+  return `${label} has no progressable next step`
+}
+
+/**
+ * The stop state when no progressable work remains.
+ *
+ * A run no longer stops the moment one Ticket becomes `blocked`,
+ * `needs-decision` or `failed`: non-dependent Tickets keep dispatching and only
+ * the Tickets that depend on the stopped one wait. The loop reaches this helper
+ * once nothing is in flight, no queue request is pending, and no ready Task is
+ * left. When every unfinished finalised Task is then either `person` (needs a
+ * person) or `waiting` (a self-healing condition), the run stops with the one
+ * readable `no-progressable-work` reason and a message that names **every**
+ * unfinished Ticket and its own reason — not just the first one that stopped.
+ *
+ * Single-ticket reporting is unchanged: when exactly one unfinished Task is
+ * the Ticket this run settled as `blocked` / `needs-decision` / `failed`, the
+ * legacy reason (`task-blocked`, `task-needs-decision`, `task-failed`) and the
+ * settle message are kept. A feature with only drafts keeps the existing
+ * `no-ready-tasks` path instead (this helper returns undefined for it).
+ * @param input.tasks - the feature's current ticket views (finalised plus drafts).
+ * @param input.results - this run's Task result summary, keyed by Task id.
+ * @returns the stop state, or undefined when the run must not stop this way.
+ */
+export function noProgressableWorkStop(input: {
+  tasks: readonly TaskView[]
+  results: ReadonlyMap<string, WorkspaceRunTaskResult>
+}): StopState | undefined {
+  const { finalised, drafts } = partitionFinalisedTasks(input.tasks)
+  const unfinished = finalised.filter(task => task.execution !== 'done')
+  if (unfinished.length === 0) return undefined
+  if (!unfinished.every(task => task.stage === 'person' || task.stage === 'waiting')) return undefined
+
+  if (unfinished.length === 1) {
+    const only = unfinished[0]!
+    const legacyReason = personStageStopReason(only.execution)
+    const settled = input.results.get(only.id)
+    if (legacyReason !== undefined && settled !== undefined && settled.execution === only.execution) {
+      return { reason: legacyReason, taskId: only.id, message: settled.message }
+    }
+  }
+
+  const byId = new Map(input.tasks.map(task => [task.id, task]))
+  const reasons = unfinished.map(task => describeUnfinishedTask(task, byId))
+  const person = unfinished.filter(task => task.stage === 'person').map(task => task.id)
+  const lines = [
+    'No progressable work remains: every unfinished Task is waiting for a person or for a condition '
+      + `that clears on its own. ${reasons.join('; ')}.`,
+  ]
+  if (drafts.length > 0) {
+    lines.push(
+      `${drafts.length} draft (unfinalised) Task(s) are outside the current Task set: `
+        + `${drafts.map(task => `${task.id} (${task.execution})`).join(', ')}.`,
+    )
+  }
+  lines.push(
+    person.length > 0
+      ? `Next step: handle the person-stage Task(s) ${person.join(', ')}; a new run resumes from the ready frontier.`
+      : 'Next step: the remaining wait clears on its own; a later run or wake resumes from the ready frontier.',
+  )
+  lines.push('The scene is preserved.')
+  return { reason: 'no-progressable-work', message: lines.join(' ') }
 }
 
 export function sameTaskIdSet(left: readonly string[], right: readonly string[]): boolean {

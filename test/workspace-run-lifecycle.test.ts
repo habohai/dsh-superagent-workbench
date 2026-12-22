@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { TaskView } from '../src/task-operations.js'
+import type { WorkspaceRunTaskResult } from '../src/workspace-run/contracts.js'
+import {
+  noProgressableWorkStop,
+  personStageStopReason,
+} from '../src/workspace-run/plan.js'
+
+/** One TaskView with the fields the stop decision reads; everything else is inert. */
+function taskView(id: string, overrides: Partial<TaskView> = {}): TaskView {
+  const number = id.split('/')[1] ?? '01'
+  return {
+    id,
+    feature: 'demo',
+    number,
+    title: `Task ${number}`,
+    file: `.scratch/demo/issues/${number}-task.md`,
+    execution: 'pending',
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'ready',
+    ready: true,
+    reasons: [],
+    errors: [],
+    stage: 'idle',
+    ...overrides,
+  }
+}
+
+/** The persisted per-Task result summary this run records for one dispatch. */
+function taskResult(
+  taskId: string,
+  execution: string,
+  message: string,
+): WorkspaceRunTaskResult {
+  return { taskId, execution, outcome: execution, attempts: 1, retried: false, message }
+}
+
+test('a blocked Ticket with a dependent waiting Ticket stops once and names both reasons', () => {
+  const blocked = taskView('demo/01', {
+    execution: 'blocked',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'person',
+    waitsFor: 'blocked',
+    reasons: ['execution is blocked'],
+  })
+  const dependent = taskView('demo/05', {
+    blockedBy: '01',
+    eligibility: 'waiting',
+    ready: false,
+    stage: 'waiting',
+    waitingOn: { kind: 'ticket', ref: 'demo/01' },
+    reasons: ['blocked by demo/01 (blocked)'],
+  })
+  const stop = noProgressableWorkStop({
+    tasks: [blocked, dependent],
+    results: new Map([['demo/01', taskResult('demo/01', 'blocked', 'Task demo/01 ended blocked; the scene is preserved.')]]),
+  })
+
+  assert.ok(stop, 'all remaining work is person or waiting, so the run must stop')
+  assert.equal(stop.reason, 'no-progressable-work')
+  assert.equal(stop.taskId, undefined, 'the aggregate stop names no single Task')
+  assert.match(stop.message, /No progressable work remains/u)
+  assert.match(stop.message, /demo\/01 \(blocked\) needs a person \(blocked\)/u)
+  assert.match(stop.message, /demo\/05 \(pending\) is waiting for ticket demo\/01 \(blocked\)/u)
+  assert.match(stop.message, /person-stage Task\(s\) demo\/01/u)
+  assert.match(stop.message, /The scene is preserved\./u)
+})
+
+test('a ready non-dependent Ticket keeps the run alive instead of stopping', () => {
+  const blocked = taskView('demo/01', {
+    execution: 'blocked',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'person',
+    waitsFor: 'blocked',
+  })
+  const ready = taskView('demo/02')
+  const stop = noProgressableWorkStop({
+    tasks: [blocked, ready],
+    results: new Map([['demo/01', taskResult('demo/01', 'blocked', 'Task demo/01 ended blocked.')]]),
+  })
+
+  assert.equal(stop, undefined, 'a dispatchable ready Task is progressable work')
+})
+
+test('single-ticket blocked / needs-decision / failed reporting keeps its legacy reason and message', () => {
+  const cases = [
+    ['blocked', 'task-blocked'],
+    ['needs-decision', 'task-needs-decision'],
+    ['failed', 'task-failed'],
+  ] as const
+  for (const [execution, reason] of cases) {
+    const message = `Task demo/01 ended ${execution} without another automatic re-dispatch; the scene is preserved for follow-up.`
+    const only = taskView('demo/01', {
+      execution,
+      eligibility: 'not-pending',
+      ready: false,
+      stage: 'person',
+      waitsFor: execution === 'needs-decision' ? 'answer' : 'blocked',
+    })
+    const stop = noProgressableWorkStop({
+      tasks: [only],
+      results: new Map([['demo/01', taskResult('demo/01', execution, message)]]),
+    })
+
+    assert.ok(stop)
+    assert.equal(stop.reason, reason)
+    assert.equal(stop.taskId, 'demo/01', 'the single-Ticket stop still names the Ticket')
+    assert.equal(stop.message, message, 'the single-Ticket message is unchanged')
+  }
+})
+
+test('a single person Ticket this run never settled stops with the aggregate reason', () => {
+  const blocked = taskView('demo/01', {
+    execution: 'blocked',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'person',
+    waitsFor: 'blocked',
+  })
+  const stop = noProgressableWorkStop({ tasks: [blocked], results: new Map() })
+
+  assert.ok(stop)
+  assert.equal(stop.reason, 'no-progressable-work')
+  assert.equal(stop.taskId, undefined)
+  assert.match(stop.message, /demo\/01 \(blocked\) needs a person \(blocked\)/u)
+})
+
+test('a draft-only feature keeps the no-ready-tasks path', () => {
+  const draft = taskView('demo/01', {
+    execution: 'draft',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'idle',
+  })
+  assert.equal(noProgressableWorkStop({ tasks: [draft], results: new Map() }), undefined)
+})
+
+test('drafts are named beside the unfinished person and waiting Tasks', () => {
+  const blocked = taskView('demo/01', {
+    execution: 'blocked',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'person',
+    waitsFor: 'blocked',
+  })
+  const waiting = taskView('demo/02', {
+    execution: 'pending',
+    blockedBy: '01',
+    eligibility: 'waiting',
+    ready: false,
+    stage: 'waiting',
+    waitingOn: { kind: 'ticket', ref: 'demo/01' },
+  })
+  const draft = taskView('demo/03', {
+    execution: 'draft',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'idle',
+  })
+  const stop = noProgressableWorkStop({
+    tasks: [blocked, waiting, draft],
+    results: new Map([['demo/01', taskResult('demo/01', 'blocked', 'Task demo/01 ended blocked.')]]),
+  })
+
+  assert.ok(stop)
+  assert.match(stop.message, /1 draft \(unfinalised\) Task\(s\) are outside the current Task set: demo\/03 \(draft\)/u)
+})
+
+test('feature and slot waits are reported with their own reasons', () => {
+  const featureWait = taskView('demo/01', {
+    blockedBy: 'other-feature release',
+    eligibility: 'waiting',
+    ready: false,
+    stage: 'waiting',
+    waitingOn: { kind: 'feature', ref: 'ui-gaps' },
+  })
+  const slotWait = taskView('demo/02', {
+    eligibility: 'waiting',
+    ready: false,
+    stage: 'waiting',
+    waitingOn: { kind: 'slot', ref: '' },
+  })
+  const stop = noProgressableWorkStop({ tasks: [featureWait, slotWait], results: new Map() })
+
+  assert.ok(stop)
+  assert.match(stop.message, /demo\/01 \(pending\) is waiting for feature ui-gaps/u)
+  assert.match(stop.message, /demo\/02 \(pending\) is waiting for a free Worker slot/u)
+  assert.match(stop.message, /the remaining wait clears on its own/u)
+})
+
+test('personStageStopReason only maps the three person-stage Worker executions', () => {
+  assert.equal(personStageStopReason('blocked'), 'task-blocked')
+  assert.equal(personStageStopReason('needs-decision'), 'task-needs-decision')
+  assert.equal(personStageStopReason('failed'), 'task-failed')
+  for (const execution of ['pending', 'running', 'review', 'done', 'draft', undefined]) {
+    assert.equal(personStageStopReason(execution), undefined)
+  }
+})
