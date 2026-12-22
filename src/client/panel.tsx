@@ -1023,7 +1023,7 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
           return (
             <div key={workspace.root} data-schedulability-workspace={workspace.root}>
               <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
-                {workspace.title} · {workspace.root}
+                {workspace.title}
               </div>
               {states.length === 0
                 ? (
@@ -2292,12 +2292,29 @@ export function WorkspacePanel({
     ? authorityError
     : undefined
   const authorityRecord = authorityStatus?.authority
-  const authorityScopeText = (scope: PortfolioAuthorityScope): string => {
-    if (scope.kind === 'all') return t('authority.scopeAll')
-    if (scope.items.length === 0) return t('authority.scopeEmpty')
-    return scope.items
-      .map(item => t('authority.scopePair', { shortId: portfolioShortId(item, authorityOptions) }))
-      .join(' · ')
+  // The authorized scope reads as one (workspace, feature) pair per line. A
+  // selected scope is a real list (never a ` · `-joined sentence); `all` and
+  // an empty selection stay one short fallback line.
+  const authorityScopeList = (scope: PortfolioAuthorityScope): ReactNode => {
+    if (scope.kind !== 'selected' || scope.items.length === 0) {
+      return (
+        <div data-authority-scope-fallback>
+          {scope.kind === 'all' ? t('authority.scopeAll') : t('authority.scopeEmpty')}
+        </div>
+      )
+    }
+    return (
+      <ul data-authority-scope-list style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+        {scope.items.map((item, index) => (
+          <li
+            key={`${item.workspace}\u0000${item.feature}\u0000${index}`}
+            data-authority-scope-item
+          >
+            {t('authority.scopePair', { shortId: portfolioShortId(item, authorityOptions) })}
+          </li>
+        ))}
+      </ul>
+    )
   }
 
   const authorityFeatureRow = (
@@ -2490,19 +2507,24 @@ export function WorkspacePanel({
                       >
                         {authorityRecord === undefined
                           ? t('authority.none')
-                          : authorityRecord.status === 'active'
-                            ? t('authority.summary.active', {
-                              by: authorityRecord.grantedBy,
-                              at: authorityRecord.grantedAt,
-                              scope: authorityScopeText(authorityRecord.scope),
-                            })
-                            : t('authority.summary.revoked', {
-                              at: authorityRecord.revokedAt === undefined
-                                ? ''
-                                : t('authority.revokedAt', { at: authorityRecord.revokedAt }),
-                              by: authorityRecord.grantedBy,
-                              scope: authorityScopeText(authorityRecord.scope),
-                            })}
+                          : (
+                            <>
+                              <div>
+                                {authorityRecord.status === 'active'
+                                  ? t('authority.summary.active', {
+                                    by: authorityRecord.grantedBy,
+                                    at: authorityRecord.grantedAt,
+                                  })
+                                  : t('authority.summary.revoked', {
+                                    at: authorityRecord.revokedAt === undefined
+                                      ? ''
+                                      : t('authority.revokedAt', { at: authorityRecord.revokedAt }),
+                                    by: authorityRecord.grantedBy,
+                                  })}
+                              </div>
+                              {authorityScopeList(authorityRecord.scope)}
+                            </>
+                          )}
                       </div>
                     )}
 
@@ -2569,7 +2591,7 @@ export function WorkspacePanel({
                                 style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
                               >
                                 <legend style={{ fontSize: 12, color: labelSecondary }}>
-                                  {workspace.title} · {workspace.root}
+                                  {workspace.title}
                                 </legend>
                                 {workspace.features.length === 0
                                   ? (
@@ -2773,14 +2795,28 @@ export function WorkspacePanel({
                   style={{ fontSize: 12, overflowWrap: 'anywhere' }}
                 >
                   {authoritySummary.inScope
-                    ? t('authority.domainLead.line', {
-                      scope: authoritySummary.scope ?? 'all',
-                      features: authoritySummary.features.length === 0
-                        ? t('authority.domainLead.allFeatures')
-                        : authoritySummary.features.join(t('authority.domainLead.featureSeparator')),
-                      by: authoritySummary.grantedBy ?? '',
-                      at: authoritySummary.grantedAt ?? '',
-                    })
+                    ? (
+                      <>
+                        <div>
+                          {t('authority.domainLead.line', {
+                            scope: authoritySummary.scope ?? 'all',
+                            by: authoritySummary.grantedBy ?? '',
+                            at: authoritySummary.grantedAt ?? '',
+                          })}
+                        </div>
+                        <ul
+                          data-authority-domain-lead-scope-list
+                          aria-label={t('authority.domainLead.featuresLabel')}
+                          style={{ margin: '4px 0 0', paddingLeft: 18 }}
+                        >
+                          {authoritySummary.features.length === 0
+                            ? <li data-authority-domain-lead-scope-item>{t('authority.domainLead.allFeatures')}</li>
+                            : authoritySummary.features.map(feature => (
+                              <li key={feature} data-authority-domain-lead-scope-item>{feature}</li>
+                            ))}
+                        </ul>
+                      </>
+                    )
                     : t('authority.domainLead.none')}
                 </div>
               )}

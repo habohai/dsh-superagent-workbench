@@ -995,6 +995,15 @@ test('the Domain Lead sees a read-only run-authority summary for only its own Wo
     assert.ok(line)
     assert.match(line.textContent ?? '', /scope selected/u)
     assert.match(line.textContent ?? '', /alpha/u)
+    const featureList = line.querySelector<HTMLElement>('[data-authority-domain-lead-scope-list]')
+    assert.ok(featureList, 'the Domain Lead scope renders as a list')
+    assert.equal(featureList.tagName, 'UL')
+    assert.deepEqual(
+      Array.from(featureList.querySelectorAll<HTMLElement>('[data-authority-domain-lead-scope-item]'))
+        .map(item => item.textContent),
+      ['alpha'],
+      'the authorised feature reads as its own list item',
+    )
     assert.match(line.textContent ?? '', /human/u)
     assert.match(line.textContent ?? '', /2026-12-20T03:00:00\.000Z/u)
     assert.equal(line.textContent?.includes('beta'), false, 'an ungranted feature of this Workspace is not listed as authorised')
@@ -1029,6 +1038,12 @@ test('the Domain Lead summary names every own Workspace feature for an all-featu
     assert.match(line.textContent ?? '', /scope all/u)
     assert.match(line.textContent ?? '', /alpha/u)
     assert.match(line.textContent ?? '', /beta/u)
+    assert.deepEqual(
+      Array.from(line.querySelectorAll<HTMLElement>('[data-authority-domain-lead-scope-item]'))
+        .map(item => item.textContent),
+      ['alpha', 'beta'],
+      'every own Workspace feature gets its own list item',
+    )
     assert.equal(summary.textContent?.includes('gamma'), false, 'another Workspace feature is never shown')
   })
 })
@@ -1518,7 +1533,7 @@ test('an archived featureState is never listed as an authority option, and its t
   })
 })
 
-test('authorityScopeText uses the workspace-dispatch short id for the whole scope', async () => {
+test('the granted scope renders as a one-pair-per-line list using the workspace-dispatch short id', async () => {
   const root = '/Users/habo.hai/zdtc/code/ai-platform/feat-superagent-v2'
   const initial: AuthorityRecord = {
     id: 'authority-short-id',
@@ -1546,9 +1561,20 @@ test('authorityScopeText uses the workspace-dispatch short id for the whole scop
     const status = authoritySection(container).querySelector<HTMLElement>('[data-authority-status]')
     assert.ok(status)
     const text = status.textContent ?? ''
-    assert.ok(
+    const list = status.querySelector<HTMLElement>('[data-authority-scope-list]')
+    assert.ok(list, 'the granted scope renders as a list')
+    assert.equal(list.tagName, 'UL')
+    const items = Array.from(list.querySelectorAll<HTMLElement>('[data-authority-scope-item]'))
+    assert.deepEqual(
+      items.map(item => item.textContent),
+      ['feat-superagent-v2.agent-robustness', 'feat-superagent-v2.environment-panel'],
+      `each scope pair reads as the same short id /workspace-dispatch accepts: ${text}`,
+    )
+    assert.equal(items.every(item => item.tagName === 'LI'), true, 'one (workspace, feature) pair per list item')
+    assert.equal(
       text.includes('feat-superagent-v2.agent-robustness · feat-superagent-v2.environment-panel'),
-      `the scope reads as the same short ids /workspace-dispatch accepts: ${text}`,
+      false,
+      'the scope is no longer a single ` · `-joined string',
     )
     assert.equal(text.includes(root), false, 'the granted scope no longer repeats the long absolute root')
   })
@@ -1605,7 +1631,11 @@ test('duplicate Workspace titles fall back to the root in the authority scope an
     const status = section.querySelector<HTMLElement>('[data-authority-status]')
     assert.ok(status)
     const text = status.textContent ?? ''
-    assert.ok(text.includes('/w/one.alpha · /w/two.beta'), `two same-named Workspaces keep their roots: ${text}`)
+    const items = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-scope-item]'))
+      .map(item => item.textContent)
+    assert.deepEqual(items, ['/w/one.alpha', '/w/two.beta'],
+      `two same-named Workspaces keep their roots, one list item per pair: ${text}`)
+    assert.equal(text.includes('/w/one.alpha · /w/two.beta'), false, 'the roots are not joined into one line')
     assert.equal(text.includes('Same.alpha'), false, 'an ambiguous title is never shown as a short id')
 
     const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
@@ -1615,4 +1645,74 @@ test('duplicate Workspace titles fall back to the root in the authority scope an
       .map(pair => pair.textContent)
     assert.deepEqual(pairs, ['/w/one.alpha', '/w/two.beta'])
   })
+})
+
+test('the schedulability heading shows only the Workspace title, never its root', async () => {
+  const harness = createAuthorityHarness({
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: ['alpha'],
+      featureStates: [{
+        name: 'alpha',
+        hasSpec: true,
+        stage: 'ready',
+        flags: [],
+        counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+      }],
+    }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = container.querySelector<HTMLElement>('[data-schedulability]')
+    assert.ok(section, 'the controller schedulability section renders')
+    const workspace = section.querySelector<HTMLElement>('[data-schedulability-workspace="/w/one"]')
+    assert.ok(workspace)
+    assert.equal(
+      workspace.firstElementChild?.textContent?.trim(),
+      'One',
+      'the schedulability heading is the Workspace title only',
+    )
+    assert.equal(
+      section.textContent?.includes('/w/one') ?? false,
+      false,
+      'the schedulability section never repeats the Workspace root',
+    )
+  })
+})
+
+test('the known feature directories legend shows only the Workspace title', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.ok(selectedRadio)
+    await click(selectedRadio)
+    const legends = Array.from(section.querySelectorAll<HTMLElement>('fieldset[data-authority-workspace] > legend'))
+      .map(legend => legend.textContent?.trim())
+    assert.deepEqual(legends, ['One', 'Two'], 'each legend is the Workspace title only')
+    assert.equal(
+      legends.some(legend => legend?.includes('/w/') ?? false),
+      false,
+      'the legend never repeats the Workspace root',
+    )
+  })
+})
+
+test('the scope-list copy exists in both languages and the summaries carry no {scope} placeholder', () => {
+  const enMessages = en as Record<string, string>
+  const zhMessages = zh as Record<string, string>
+  for (const key of ['authority.command.grantedList', 'authority.domainLead.featuresLabel']) {
+    assert.ok(enMessages[key], `en has ${key}`)
+    assert.ok(zhMessages[key], `zh has ${key}`)
+  }
+  for (const key of ['authority.summary.active', 'authority.summary.revoked']) {
+    assert.equal(key in enMessages, true, `en has ${key}`)
+    assert.equal(key in zhMessages, true, `zh has ${key}`)
+    assert.equal(enMessages[key]?.includes('{scope}') ?? false, false, `en ${key} renders the scope as its own list`)
+    assert.equal(zhMessages[key]?.includes('{scope}') ?? false, false, `zh ${key} renders the scope as its own list`)
+  }
+  for (const key of ['authority.domainLead.line']) {
+    assert.equal(enMessages[key]?.includes('{features}') ?? false, false, `en ${key} renders the features as its own list`)
+    assert.equal(zhMessages[key]?.includes('{features}') ?? false, false, `zh ${key} renders the features as its own list`)
+  }
 })
