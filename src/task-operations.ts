@@ -38,6 +38,7 @@ import {
 import {
   conflictingReportNeeds,
   deriveTaskStage,
+  deriveWaitingOn,
   isWorkerReportEntry,
   latestWorkerReportEntry,
   needYouRowHint,
@@ -46,7 +47,7 @@ import {
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { NeedYouRowKind, TaskBlockedCause, TaskStage } from './task-stage.js'
+import type { NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
 import { isVerificationReference } from './task-verification.js'
@@ -157,10 +158,16 @@ export interface TaskView {
   ready: boolean
   reasons: string[]
   errors: string[]
-  /** Pure `need-you` stage derived from execution, latest Report status, and needs. */
+  /** Pure derived stage; `waiting` is self-healing and never a person row. */
   stage: TaskStage
   /** What a person must still do; present only when stage is `person`. */
   waitsFor?: ReportNeed
+  /**
+   * The self-healing condition this ticket waits for; present exactly when
+   * `stage` is `waiting`. A waiting ticket is never a `need_you` row: the
+   * dependency graph / feature graph / Worker capacity will resolve it.
+   */
+  waitingOn?: TaskWaitingOn
   /**
    * Why a `blocked` ticket is blocked, when its latest Execution entry carries
    * the Host's marker: a failed post-integration verification (retry the
@@ -996,19 +1003,27 @@ function buildTaskView(
   const latestReport = execution === 'draft'
     ? undefined
     : latestWorkerReportEntry(ticket.parsed.executionEntries)
-  const stage = deriveTaskStage({
-    execution,
-    ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
-    ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
-  })
-  const blockedCause = taskBlockedCause(execution, ticket.parsed.executionEntries)
-  const worker = ticket.parsed.worker ?? 'none'
-  const reportsSummary = ticket.parsed.reports ?? 'none'
   const blockers = resolveBlockedBy(
     ticket.parsed.blockedBy,
     feature,
     blockerCandidates(allTickets, feature),
   )
+  // A pending ticket whose `Blocked by` names an unfinished ticket of the same
+  // feature is waiting on a condition that arrives on its own. The condition is
+  // derived here from the current ticket files (never cached), so the next read
+  // after the blocker finishes shows the ticket as schedulable again.
+  const waitingOn = execution === 'pending' && executionValid
+    ? deriveWaitingOn({ blockedBy: blockers })
+    : undefined
+  const stage = deriveTaskStage({
+    execution,
+    ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
+    ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
+    ...(waitingOn === undefined ? {} : { waitingOn }),
+  })
+  const blockedCause = taskBlockedCause(execution, ticket.parsed.executionEntries)
+  const worker = ticket.parsed.worker ?? 'none'
+  const reportsSummary = ticket.parsed.reports ?? 'none'
   const unresolvedBlockers = blockers
     .filter(blocker => !blocker.resolved)
     .map(blocker => ({ raw: blocker.raw, reason: blocker.reason ?? 'unresolved blocker' }))
@@ -1106,6 +1121,7 @@ function buildTaskView(
     errors,
     stage: stage.stage,
     ...(stage.waitsFor === undefined ? {} : { waitsFor: stage.waitsFor }),
+    ...(stage.waitingOn === undefined ? {} : { waitingOn: stage.waitingOn }),
     ...(blockedCause === undefined ? {} : { blockedCause }),
     ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
   }

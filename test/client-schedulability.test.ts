@@ -106,12 +106,22 @@ const WORKSPACE = {
   registered: true,
 }
 
+interface StageTask {
+  id: string
+  number: string
+  title: string
+  execution: string
+  stage: string
+  waitingOn?: { kind: string; ref: string }
+}
+
 interface FeatureOption {
   name: string
   hasSpec: boolean
   stage: string
   flags: string[]
   counts: { total: number; done: number; blocked: number; ready: number }
+  tasks?: StageTask[]
   degraded?: string
   schedulability?: {
     feature: string
@@ -133,6 +143,8 @@ interface WorkspaceOption {
 interface Scenario {
   role: 'controller' | 'domain-lead' | 'other'
   workspaces: WorkspaceOption[]
+  /** Person rows the need-you read returns; the panel's todo is this list only. */
+  needYouTasks?: unknown[]
 }
 
 function workspaceOption(root: string, title: string, featureStates: FeatureOption[]): WorkspaceOption {
@@ -223,20 +235,16 @@ async function withPanel(
     sidebarRightTabs: { register() { return () => {} } },
     remote: {
       commands: {
-        async execute() {
+        async execute(_agentId: string, line: string) {
+          // The panel's need-you read falls back to the command when the
+          // read route is absent, exactly like the overview read.
+          const request = JSON.parse(line.slice('/superagent-workspace '.length)) as { action?: string }
+          const value = request.action === 'need-you'
+            ? { workspace: WORKSPACE.root, tasks: scenario.needYouTasks ?? [] }
+            : { workspaces: [WORKSPACE], init: { found: false }, role: scenario.role }
           return {
             ok: true,
-            value: {
-              commandId: 'cmd',
-              result: {
-                kind: 'success',
-                text: JSON.stringify({
-                  workspaces: [WORKSPACE],
-                  init: { found: false },
-                  role: scenario.role,
-                }),
-              },
-            },
+            value: { commandId: 'cmd', result: { kind: 'success', text: JSON.stringify(value) } },
           }
         },
       },
@@ -411,5 +419,97 @@ test('another Session role renders no schedulability section', async () => {
   }, async ({ container }) => {
     assert.ok(container.querySelector('[data-other-view]'))
     assert.equal(container.querySelector('[data-schedulability]'), null)
+  })
+})
+
+test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting ticket is never a person row', async () => {
+  const mod = loadClient()
+  const en = translator(mod.messages.en)
+  const waitingFeature: FeatureOption = {
+    name: 'demo',
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: 3, done: 0, blocked: 1, ready: 0 },
+    tasks: [
+      { id: 'demo/01', number: '01', title: 'Running ticket', execution: 'running', stage: 'working' },
+      {
+        id: 'demo/02',
+        number: '02',
+        title: 'Dependent ticket',
+        execution: 'pending',
+        stage: 'waiting',
+        waitingOn: { kind: 'ticket', ref: 'demo/01' },
+      },
+      { id: 'demo/03', number: '03', title: 'Blocked ticket', execution: 'blocked', stage: 'person' },
+    ],
+    schedulability: {
+      feature: 'demo',
+      schedulable: false,
+      reason: 'no-ready-ticket',
+      nextStep: 'advance-tickets',
+    },
+  }
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [workspaceOption(WORKSPACE.root, WORKSPACE.title, [waitingFeature])],
+    needYouTasks: [{
+      id: 'demo/03',
+      feature: 'demo',
+      title: 'Blocked ticket',
+      waitsFor: 'blocked',
+      execution: 'blocked',
+      rowKind: 'ticket',
+    }],
+  }, async ({ container, rerender }) => {
+    const board = container.querySelector<HTMLElement>('[data-ticket-stages]')
+    assert.ok(board, 'the ticket board renders next to the human todo')
+    assert.match(board!.textContent ?? '', /进行中/u)
+    assert.match(board!.textContent ?? '', /等待中/u)
+
+    const working = board!.querySelector<HTMLElement>('[data-ticket-stage-group="working"]')
+    const waiting = board!.querySelector<HTMLElement>('[data-ticket-stage-group="waiting"]')
+    assert.ok(working, 'the in-progress group renders')
+    assert.ok(waiting, 'the waiting group renders')
+    assert.equal(working!.querySelectorAll('[data-ticket-stage-row]').length, 1)
+    assert.equal(
+      working!.querySelector<HTMLElement>('[data-ticket-stage-ticket]')?.textContent?.trim(),
+      'demo/01',
+    )
+
+    // The waiting row names the structured condition in readable zh copy.
+    const waitingRow = waiting!.querySelector<HTMLElement>('[data-ticket-stage-row="demo/02"]')
+    assert.ok(waitingRow, 'the waiting ticket is a board row')
+    assert.equal(waitingRow!.getAttribute('data-ticket-stage'), 'waiting')
+    assert.equal(waitingRow!.getAttribute('data-waiting-on-kind'), 'ticket')
+    assert.equal(
+      waitingRow!.querySelector<HTMLElement>('[data-ticket-waiting-on]')?.textContent?.trim(),
+      '等待票 demo/01 完成',
+    )
+
+    // waiting is board-only: the human todo still contains exactly the person row.
+    const todoTickets = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-need-you-row] [data-need-you-ticket]'),
+    ).map(node => node.textContent?.trim())
+    assert.deepEqual(todoTickets, ['demo/03'])
+    assert.equal(
+      container.querySelector('[data-need-you] [data-ticket-stage-row="demo/02"]'),
+      null,
+      'a waiting ticket never appears in the human todo',
+    )
+    assert.equal(
+      board!.querySelector('[data-ticket-stage-row="demo/03"]'),
+      null,
+      'a person ticket stays in the todo, not on the board',
+    )
+
+    // The same board copy follows the Client locale in English.
+    await rerender(en)
+    assert.match(container.querySelector<HTMLElement>('[data-ticket-stages]')?.textContent ?? '', /In progress/u)
+    assert.match(container.querySelector<HTMLElement>('[data-ticket-stages]')?.textContent ?? '', /Waiting/u)
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-ticket-waiting-on]')?.textContent?.trim(),
+      'waiting for ticket demo/01 to finish',
+    )
   })
 })

@@ -14,6 +14,12 @@
  * Stage order is fixed and first hit wins:
  *   empty -> done -> unreviewed -> running -> waiting -> ready -> stalled -> stopped
  *
+ * `waiting` covers both a run suspended at `waiting-integration` and a feature
+ * whose only remaining tickets are themselves waiting on a self-healing
+ * condition (a ticket of the same feature, a dependent feature, or a Worker
+ * slot). A waiting ticket is never a person row, so a feature with waiting work
+ * is visible instead of looking silently stalled.
+ *
  * `flags` are independent of the stage. `counts` count tickets, never
  * sub-states, and `counts.ready` is exactly `TaskView.ready` /
  * `TaskOperations.readiness().ready`.
@@ -33,6 +39,7 @@ import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import { TaskOperationError, normalizeTaskFeature, partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
+import type { TaskStage, TaskWaitingOn } from './task-stage.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
@@ -58,6 +65,28 @@ export const FEATURE_FLAGS = ['blocked', 'awaiting-human', 'repair-request', 'ar
 /** One independent feature flag. */
 export type FeatureFlag = (typeof FEATURE_FLAGS)[number]
 
+/**
+ * One ticket row of the feature projection, for the panel's stage board.
+ *
+ * It is copied verbatim from the same `TaskView` the readiness read uses, so
+ * the panel never re-derives a stage or a wait condition. The field is
+ * additive: an older consumer that only reads `stage` / `flags` / `counts`
+ * keeps working, and an older Host may omit it entirely.
+ */
+export interface FeatureStateTask {
+  /** Task id `<feature>/<number>`. */
+  id: string
+  /** Ticket number as written in the ticket file (such as `01`). */
+  number: string
+  title: string
+  /** The ticket's recorded `**Execution:**` value. */
+  execution: string
+  /** Derived Task stage; `waiting` is self-healing, never a person row. */
+  stage: TaskStage
+  /** What the ticket waits for; present exactly when `stage` is `waiting`. */
+  waitingOn?: TaskWaitingOn
+}
+
 /** Ticket counts exposed by the projection. */
 export interface FeatureStateCounts {
   total: number
@@ -75,6 +104,13 @@ export interface FeatureState {
   stage: FeatureStage
   flags: FeatureFlag[]
   counts: FeatureStateCounts
+  /**
+   * The feature's tickets as the shared Task views describe them, in ticket
+   * order. Additive: the panel's 进行中 / 等待中 board reads it, while an older
+   * Host may omit it. Every call re-reads the tickets, so a cleared wait
+   * condition shows up on the very next projection.
+   */
+  tasks?: FeatureStateTask[]
   /**
    * The one readable schedulability verdict of this feature: whether a run may
    * start under the existing admission rules, and when not, the single reason
@@ -193,6 +229,14 @@ export function deriveFeatureState(input: FeatureStateInput): FeatureState {
     stage,
     flags,
     counts,
+    tasks: tasks.map(task => ({
+      id: task.id,
+      number: task.number,
+      title: task.title,
+      execution: task.execution,
+      stage: task.stage,
+      ...(task.waitingOn === undefined ? {} : { waitingOn: task.waitingOn }),
+    })),
     schedulability,
   }
 }
@@ -226,8 +270,10 @@ function deriveStage(input: FeatureStateInput, counts: FeatureStateCounts): Feat
   // 4. running: the run record is currently running.
   if (status === 'running') return 'running'
 
-  // 5. waiting: the run is waiting for an integration queue request.
+  // 5. waiting: the run is waiting for an integration queue request, or the
+  //    only remaining finalised tickets wait on a self-healing condition.
   if (status === 'waiting-integration') return 'waiting'
+  if (counts.ready === 0 && finalised.some(task => task.stage === 'waiting')) return 'waiting'
 
   // 6. ready: at least one pending ticket is unblocked. `TaskView.ready` is the
   //    exact predicate `TaskOperations.readiness().ready` filters on. A draft

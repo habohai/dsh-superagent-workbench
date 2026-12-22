@@ -12,7 +12,7 @@ import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
-import type { FeatureFlag, FeatureStage, FeatureStateCounts } from '../feature-state.js'
+import type { FeatureFlag, FeatureStage, FeatureStateCounts, FeatureStateTask } from '../feature-state.js'
 import type {
   InitClaimResult,
   InitRange,
@@ -99,6 +99,13 @@ export interface PortfolioAuthorityFeatureOption {
   flags: FeatureFlag[]
   /** Ticket counts of the projection. */
   counts: FeatureStateCounts
+  /**
+   * The feature's tickets with their derived stages and wait conditions, read
+   * verbatim from the Host projection. Additive and absent on a degraded or
+   * older response; the panel's ticket board then renders no rows instead of
+   * guessing a stage or a wait.
+   */
+  tasks?: FeatureStateTask[]
   /** Readable reason when the projection could not be computed. */
   degraded?: string
   /**
@@ -127,6 +134,13 @@ export interface PortfolioAuthorityArchivedFeature {
   flags: FeatureFlag[]
   /** Ticket counts of the projection. */
   counts: FeatureStateCounts
+  /**
+   * The feature's tickets with their derived stages and wait conditions, read
+   * verbatim from the Host projection. Additive and absent on a degraded or
+   * older response; the panel's ticket board then renders no rows instead of
+   * guessing a stage or a wait.
+   */
+  tasks?: FeatureStateTask[]
   /** Readable reason when the projection could not be computed. */
   degraded?: string
   /** The one shared schedulability verdict, when the projection computed one. */

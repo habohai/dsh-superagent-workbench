@@ -224,7 +224,7 @@ test('the tool returns the whole Workspace projection by default and one feature
     const one = await definition.execute({ feature: 'zeta' }, exec) as FeatureState
     assert.deepEqual(
       Object.keys(one).sort(),
-      ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+      ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage', 'tasks'],
     )
     assert.equal(one.feature, 'zeta')
     assert.equal(one.hasSpec, true)

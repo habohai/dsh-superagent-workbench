@@ -56,7 +56,7 @@ export interface WorkspacePanelTicketRow {
   title: string
   /** The ticket's recorded `**Execution:**` value. */
   execution: string
-  /** Derived TaskView stage (`person` / `working` / `idle` / `ended`). */
+  /** Derived TaskView stage (`person` / `working` / `waiting` / `idle` / `ended`). */
   stage: string
 }
 

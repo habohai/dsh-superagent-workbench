@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { appendExecutionReport } from '../src/task-tickets.js'
+import { createTaskOperations } from '../src/task-operations.js'
+import type { TaskOperations } from '../src/task-operations.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
+
+const TICKET_TEMPLATE = (number: string, execution: string, blockedBy: string) => `# ${number}: Task ${number}
+
+**What to build:** Do the task.
+
+**Blocked by:** ${blockedBy}
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** none
+**Reports:** none
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+interface TicketSpec {
+  number: string
+  execution?: string
+  blockedBy?: string
+  /** A blocked Worker Report left on the ticket while its execution stays pending. */
+  blockedReport?: boolean
+}
+
+async function writeFeature(
+  root: string,
+  feature: string,
+  tickets: readonly TicketSpec[],
+): Promise<void> {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  for (const ticket of tickets) {
+    let content = TICKET_TEMPLATE(
+      ticket.number,
+      ticket.execution ?? 'pending',
+      ticket.blockedBy ?? 'None (can start immediately)',
+    )
+    if (ticket.blockedReport === true) {
+      content = appendExecutionReport(content, {
+        status: 'blocked',
+        worker: 'worker-1',
+        needs: ['blocked'],
+        summary: 'A previous attempt could not finish.',
+        time: '2026-12-22T00:00:00.000Z',
+      }).content
+    }
+    await writeFile(join(directory, `${ticket.number}-task.md`), content, 'utf8')
+  }
+}
+
+async function withHome<T>(
+  label: string,
+  run: (root: string, tasks: TaskOperations, agent: Agent) => Promise<T>,
+): Promise<T> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), `${label}-`))
+  const root = join(home, 'workspace')
+  await mkdir(root, { recursive: true })
+  process.env.DSH_HOME = home
+  try {
+    const ctx = {
+      logger: { warn() {} },
+      agents: { get: () => undefined },
+    } as unknown as Context
+    const workspaceOperations = {
+      async requireBoundMain() {
+        return { workspace: { root } }
+      },
+    } as unknown as WorkspaceOperations
+    const tasks = createTaskOperations(ctx, workspaceOperations)
+    const agent = {
+      id: 'planning-session',
+      session: { header: { id: 'planning-session', origin: 'normal' } },
+    } as unknown as Agent
+    return await run(root, tasks, agent)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+test('a pending ticket blocked by an unfinished ticket is waiting with a ticket ref and is not in need_you', async () => {
+  await withHome('task-waiting-stage', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01' },
+      { number: '02', blockedBy: '01' },
+      { number: '03', execution: 'blocked' },
+    ])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const waiting = listing.tasks.find(task => task.id === 'demo/02')
+    assert.ok(waiting)
+    assert.equal(waiting.stage, 'waiting')
+    assert.deepEqual(waiting.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+    assert.equal(waiting.eligibility, 'waiting')
+    assert.equal(waiting.ready, false)
+
+    // need_you only ever collects person rows: the waiting ticket is absent,
+    // while the explicitly blocked ticket is present.
+    const needYou = await tasks.needYou({ agent })
+    assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/03'])
+    assert.equal(needYou.tasks.every(task => task.stage === 'person'), true)
+
+    // The panel reads the same TaskView stage through the feature projection.
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual(readiness.ready, ['demo/01'])
+  })
+})
+
+test('a waiting ticket carrying blocked traces is never classified as person', async () => {
+  await withHome('task-waiting-blocked-traces', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01' },
+      { number: '02', blockedBy: '01', blockedReport: true },
+    ])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const waiting = listing.tasks.find(task => task.id === 'demo/02')
+    assert.ok(waiting)
+    // The blocked Report is visible on the view, but the self-healing wait wins.
+    assert.deepEqual(waiting.needs, ['blocked'])
+    assert.equal(waiting.stage, 'waiting')
+    assert.deepEqual(waiting.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+
+    const needYou = await tasks.needYou({ agent })
+    assert.deepEqual(needYou.tasks, [], 'the blocked traces must not make the waiting ticket a person row')
+  })
+})
+
+test('a cleared wait condition shows up on the very next read (no caching)', async () => {
+  await withHome('task-waiting-clears', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01' },
+      { number: '02', blockedBy: '01' },
+    ])
+    const before = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(before.tasks.find(task => task.id === 'demo/02')?.stage, 'waiting')
+
+    // The blocker finishes: the next read derives the new frontier from the
+    // current ticket files, with no cached waiting row.
+    const blocker = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    await writeFile(
+      blocker,
+      TICKET_TEMPLATE('01', 'done', 'None (can start immediately)'),
+      'utf8',
+    )
+    const after = await tasks.list({ agent, feature: 'demo' })
+    const ready = after.tasks.find(task => task.id === 'demo/02')
+    assert.ok(ready)
+    assert.equal(ready.stage, 'idle')
+    assert.equal(ready.waitingOn, undefined)
+    assert.equal(ready.ready, true)
+    assert.equal(ready.eligibility, 'ready')
+    assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/02'])
+
+    // Still nothing for a person: a cleared wait is schedulable, not a todo.
+    assert.deepEqual((await tasks.needYou({ agent })).tasks, [])
+  })
+})
