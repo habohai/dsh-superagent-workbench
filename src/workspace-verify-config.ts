@@ -23,6 +23,7 @@
 
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_VERIFY_TIMEOUT_MS,
   VERIFY_TIMINGS,
@@ -194,6 +195,158 @@ export async function resolveWorkspaceVerifyConfig(input: {
     return { source: 'invalid', path: read.path, error: read.error, message: read.message }
   }
   return { source: 'workspace', path: read.path, config: read.config }
+}
+
+
+/**
+ * What the state / panel read knows about one Workspace's verification
+ * configuration. It never changes config semantics: it only names whether the
+ * Workspace file or the profile fallback supplies a config, or whether there
+ * is none at all (verification would then silently not run).
+ */
+export interface WorkspaceVerifyVisibility {
+  /** `configured` for a valid Workspace file or a non-empty profile fallback. */
+  status: 'configured' | 'unconfigured' | 'invalid'
+  /** Which side supplies the effective config; absent when unconfigured or invalid. */
+  source?: 'workspace' | 'profile'
+  /** Absolute path of the Workspace verification config file that was checked. */
+  path: string
+  /** True exactly when neither the Workspace file nor the profile fallback configures verification. */
+  unconfigured: boolean
+  /** Readable validation problem when the Workspace file exists but is invalid. */
+  error?: string
+  /** Readable problem message (the same wording the verification gate uses). */
+  message?: string
+  /**
+   * Reminder for the Domain Lead (Host-facing, English): probe verification
+   * candidates from the repository files and have the human confirm one before
+   * writing the config. Present exactly when `unconfigured` is true. It never
+   * blocks a run.
+   */
+  reminder?: string
+  /** Machine-readable next step for the Domain Lead; present exactly when unconfigured. */
+  nextStep?: 'probe-and-confirm'
+}
+
+/**
+ * The Domain Lead reminder the state read carries when no verification is
+ * configured. It names the probe + human-confirmation path (verify-config/03)
+ * and says plainly that runs continue unaffected.
+ */
+export const WORKSPACE_VERIFY_UNCONFIGURED_REMINDER =
+  'This Workspace has no verification configured: post-integration verification is skipped and the run still continues. '
+  + 'Domain Lead: probe verification-command candidates from the repository files (package.json scripts, Makefile, CI, README) '
+  + 'and have the human confirm one before writing .scratch/verify-config.json (for example through /workspace-init or '
+  + 'superagent_workspace set-verify-config).'
+
+/**
+ * Classify one Workspace's verification configuration for the state / panel read.
+ *
+ * - a valid `.scratch/verify-config.json` -> configured (source: workspace),
+ *   even when it only sets `timing`;
+ * - an absent file with a non-empty profile `verify.repos` -> configured
+ *   (source: profile);
+ * - an invalid file -> invalid with the same readable problem the gate uses;
+ * - no file and an empty (or absent) profile table -> unconfigured, with the
+ *   Domain Lead reminder and the probe-and-confirm next step.
+ *
+ * Read-only and never throws for a missing file; it never changes any config
+ * semantics and never blocks a run.
+ * @param input - Workspace root and the profile `verify` fallback.
+ * @returns the visibility the Workspace state / panel exposes.
+ */
+export async function readWorkspaceVerifyVisibility(input: {
+  workspace: string
+  /** Plugin profile verify config fallback; an empty repos table is no config. */
+  profile?: VerificationConfig
+}): Promise<WorkspaceVerifyVisibility> {
+  const read = await readWorkspaceVerifyConfig(input.workspace)
+  if (read.status === 'valid') {
+    return { status: 'configured', source: 'workspace', path: read.path, unconfigured: false }
+  }
+  if (read.status === 'invalid') {
+    return {
+      status: 'invalid',
+      path: read.path,
+      unconfigured: false,
+      error: read.error,
+      message: read.message,
+    }
+  }
+  if (Object.keys(input.profile?.repos ?? {}).length > 0) {
+    return { status: 'configured', source: 'profile', path: read.path, unconfigured: false }
+  }
+  return {
+    status: 'unconfigured',
+    path: read.path,
+    unconfigured: true,
+    reminder: WORKSPACE_VERIFY_UNCONFIGURED_REMINDER,
+    nextStep: 'probe-and-confirm',
+  }
+}
+
+/**
+ * Pull the `verify` table out of one already-resolved plugin config object.
+ * Returns undefined for anything that does not carry the verification shape.
+ */
+function verifyConfigOf(value: unknown): VerificationConfig | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const verify = (value as { verify?: unknown }).verify
+  if (verify === null || typeof verify !== 'object') return undefined
+  const timing = (verify as { timing?: unknown }).timing
+  const repos = (verify as { repos?: unknown }).repos
+  if (timing !== 'each' && timing !== 'closeout') return undefined
+  if (repos === null || typeof repos !== 'object' || Array.isArray(repos)) return undefined
+  return verify as VerificationConfig
+}
+
+/** Minimal Cordis loader view used to find this plugin's own entry. */
+interface LoaderEntryLike {
+  options?: { readonly name?: unknown; readonly config?: unknown }
+  fiber?: { readonly effectiveConfig?: unknown }
+}
+
+interface LoaderLike {
+  entries(): Iterable<LoaderEntryLike>
+}
+
+/**
+ * Read this plugin's own profile `verify` config from the active Host context.
+ *
+ * `apply(ctx, config)` receives the validated Config and the Cordis fiber keeps
+ * it as `effectiveConfig`. When a context has no usable fiber config (a bare
+ * test context), fall back to the Cordis loader entries and pick this plugin's
+ * own entry by name. Returns undefined when neither carries the verify shape,
+ * which is treated as an empty profile table (no fallback configured).
+ * @param ctx - Host context the plugin was applied with.
+ * @returns the profile verification config, or undefined when unavailable.
+ */
+export function profileVerifyConfigOf(ctx: Context | undefined): VerificationConfig | undefined {
+  if (ctx === undefined) return undefined
+  try {
+    const fiber = (ctx as unknown as { fiber?: { effectiveConfig?: unknown } }).fiber
+    const own = verifyConfigOf(fiber?.effectiveConfig)
+    if (own !== undefined) return own
+  } catch {
+    // Fall through to the loader lookup below.
+  }
+  try {
+    const get = (ctx as unknown as { get?: (name: string) => unknown }).get
+    const loader = typeof get === 'function' ? get.call(ctx, 'loader') as LoaderLike | undefined : undefined
+    if (loader === undefined || typeof loader.entries !== 'function') return undefined
+    for (const entry of loader.entries()) {
+      const name = entry.options?.name
+      if (typeof name !== 'string'
+        || !(name === 'dsh-superagent-workbench' || name.endsWith('/dsh-superagent-workbench'))) {
+        continue
+      }
+      const config = verifyConfigOf(entry.fiber?.effectiveConfig ?? entry.options?.config)
+      if (config !== undefined) return config
+    }
+  } catch {
+    // An unavailable loader falls back to "no profile verify config".
+  }
+  return undefined
 }
 
 

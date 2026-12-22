@@ -193,8 +193,13 @@ test('superagent_status and the read route state action return the same projecti
   const projected = viaTool.result.value
   assert.deepEqual(
     Object.keys(projected).sort(),
-    ['archived', 'features', 'hygiene', 'sessions', 'workspace'],
+    ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'],
   )
+  // The fixture has no .scratch/verify-config.json and the default profile
+  // verify.repos is empty: the state says so and carries the DL reminder.
+  assert.equal(projected.verify?.status, 'unconfigured')
+  assert.equal(projected.verify?.unconfigured, true)
+  assert.match(projected.verify?.reminder ?? '', /Domain Lead/)
   assert.deepEqual(
     projected.hygiene,
     { count: 1 },

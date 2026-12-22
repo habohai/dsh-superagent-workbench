@@ -1165,12 +1165,24 @@ interface BoardFeature {
   tasks?: BoardTask[]
 }
 
+interface BoardVerifyVisibility {
+  status: 'configured' | 'unconfigured' | 'invalid'
+  source?: 'workspace' | 'profile'
+  path: string
+  unconfigured: boolean
+  reminder?: string
+  nextStep?: string
+  error?: string
+  message?: string
+}
+
 interface BoardWorkspaceOption {
   root: string
   title: string
   features: string[]
   archived: unknown[]
   featureStates: BoardFeature[]
+  verify?: BoardVerifyVisibility
 }
 
 function boardWorkspace(
@@ -1395,5 +1407,107 @@ test('the ticket board renders no empty draft group, and a draft-only feature st
   ])
   await withTicketBoard('domain-lead', [boardWorkspace('/w/board', 'Board', [noBoard])], async ({ container }) => {
     assert.equal(container.querySelector('[data-ticket-stages]'), null, 'no working, waiting, dropped or draft ticket means no board')
+  })
+})
+
+test('an unconfigured Workspace renders the verification notice with zh and en copy plus the Domain Lead reminder', async () => {
+  const workspace: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/unconfigured', 'No Verify', [boardFeature('demo', [])]),
+    verify: {
+      status: 'unconfigured',
+      path: '/w/unconfigured/.scratch/verify-config.json',
+      unconfigured: true,
+      reminder: 'Domain Lead: probe candidates and have the human confirm one.',
+      nextStep: 'probe-and-confirm',
+    },
+  }
+  await withTicketBoard('domain-lead', [workspace], async ({ container, messages, rerender }) => {
+    assert.equal(messages.zh['verify.unconfigured.title'], '本 Workspace 未配置验证')
+    assert.match(messages.en['verify.unconfigured.title'], /not configured/i)
+    assert.match(messages.zh['verify.unconfigured.reminder'], /领域主责/)
+    assert.match(messages.zh['verify.unconfigured.reminder'], /确认/)
+    assert.match(messages.en['verify.unconfigured.reminder'], /Domain Lead/)
+    assert.match(messages.en['verify.unconfigured.reminder'], /confirm/i)
+
+    const notice = container.querySelector<HTMLElement>('[data-verify-unconfigured="/w/unconfigured"]')
+    assert.ok(notice, 'the unconfigured Workspace renders its notice')
+    assert.equal(
+      notice.querySelector('[data-verify-unconfigured-title]')?.textContent?.trim(),
+      '本 Workspace 未配置验证',
+    )
+    const reminder = notice.querySelector('[data-verify-unconfigured-reminder]')?.textContent ?? ''
+    assert.match(reminder, /领域主责/)
+    assert.match(reminder, /人确认|经人确认/)
+    assert.match(reminder, /不会.*阻断/)
+    assert.match(reminder, /verify-config\.json/)
+
+    await rerender(boardTranslator(messages.en))
+    assert.equal(
+      container.querySelector('[data-verify-unconfigured-title]')?.textContent?.trim(),
+      messages.en['verify.unconfigured.title'],
+    )
+    assert.match(
+      container.querySelector('[data-verify-unconfigured-reminder]')?.textContent ?? '',
+      /Domain Lead/,
+    )
+  })
+})
+
+test('a configured Workspace — by file or by profile fallback — renders no unconfigured verification notice', async () => {
+  const configuredByFile: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/file', 'File Config', [boardFeature('file', [])]),
+    verify: {
+      status: 'configured',
+      source: 'workspace',
+      path: '/w/file/.scratch/verify-config.json',
+      unconfigured: false,
+    },
+  }
+  const configuredByProfile: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/profile', 'Profile Fallback', [boardFeature('profile', [])]),
+    verify: {
+      status: 'configured',
+      source: 'profile',
+      path: '/w/profile/.scratch/verify-config.json',
+      unconfigured: false,
+    },
+  }
+  // An older Host response omits the additive `verify` field entirely.
+  const olderHost: BoardWorkspaceOption = boardWorkspace('/w/old', 'Older Host', [boardFeature('old', [])])
+  await withTicketBoard('controller', [configuredByFile, configuredByProfile, olderHost], async ({ container, messages }) => {
+    assert.equal(container.querySelector('[data-verify-unconfigured-section]'), null)
+    assert.equal(container.querySelector('[data-verify-unconfigured]'), null)
+    assert.equal(
+      (container.textContent ?? '').includes(messages.zh['verify.unconfigured.title']),
+      false,
+      'the "本 Workspace 未配置验证" line does not appear when any config exists',
+    )
+  })
+})
+
+test('the controller shows the verification notice only for the unconfigured Workspace among several', async () => {
+  const configured: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/configured', 'Configured', [boardFeature('configured', [])]),
+    verify: {
+      status: 'configured',
+      source: 'workspace',
+      path: '/w/configured/.scratch/verify-config.json',
+      unconfigured: false,
+    },
+  }
+  const unconfigured: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/unconfigured', 'Unconfigured', [boardFeature('unconfigured', [])]),
+    verify: {
+      status: 'unconfigured',
+      path: '/w/unconfigured/.scratch/verify-config.json',
+      unconfigured: true,
+      reminder: 'Domain Lead: probe candidates and have the human confirm one.',
+      nextStep: 'probe-and-confirm',
+    },
+  }
+  await withTicketBoard('controller', [configured, unconfigured], async ({ container }) => {
+    const notices = Array.from(container.querySelectorAll<HTMLElement>('[data-verify-unconfigured]'))
+    assert.deepEqual(notices.map(node => node.getAttribute('data-verify-unconfigured')), ['/w/unconfigured'])
+    assert.equal(container.querySelectorAll('[data-verify-unconfigured-title]').length, 1)
   })
 })

@@ -9,6 +9,7 @@
  */
 
 import type { FeatureSchedulability } from '../feature-schedulability.js'
+import type { WorkspaceVerifyVisibility } from '../workspace-verify-config.js'
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
@@ -171,6 +172,13 @@ export interface PortfolioAuthorityWorkspaceOption {
    * in an older Host response; the panel then shows no archive controls.
    */
   archived?: PortfolioAuthorityArchivedFeature[]
+  /**
+   * Whether this Workspace has any verification configured (Workspace file or
+   * profile fallback), with the Domain Lead reminder when it has none. Same
+   * read as the Workspace feature-state projection exposes; absent from an
+   * older Host response, where the panel shows no verification notice.
+   */
+  verify?: WorkspaceVerifyVisibility
 }
 
 /** Read-only result of the scope-option query. */

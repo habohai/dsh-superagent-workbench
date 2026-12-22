@@ -1140,6 +1140,61 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
   )
 }
 
+/**
+ * The read-only "this Workspace has no verification configured" notice.
+ *
+ * The data comes straight from the Host's additive `verify` read on each
+ * Workspace option (the role-scoped `authority` action for the controller and
+ * the Domain Lead). It renders only when the Host says `unconfigured` (neither
+ * a Workspace `.scratch/verify-config.json` nor a profile fallback): a
+ * configured Workspace — by file or by profile — shows nothing here. The notice
+ * is informational only and never blocks a run; it reminds the Domain Lead to
+ * probe verification candidates and get the human confirmation first.
+ * @param props - the role-visible Workspace options, the read's loaded flag and the translator.
+ * @returns the notice section, or null when every Workspace is configured.
+ */
+function VerifyConfigSection({ workspaces, loaded, t }: {
+  workspaces: readonly PortfolioAuthorityWorkspaceOption[]
+  loaded: boolean
+  t: Translator
+}): ReactNode {
+  if (!loaded) return null
+  const unconfigured = workspaces.filter(workspace => workspace.verify?.unconfigured === true)
+  if (unconfigured.length === 0) return null
+  return (
+    <section
+      data-verify-unconfigured-section
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {unconfigured.map(workspace => (
+          <div key={workspace.root} data-verify-unconfigured={workspace.root}>
+            {workspace.title === undefined || workspace.title === ''
+              ? null
+              : (
+                <div
+                  data-verify-unconfigured-workspace-title
+                  style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}
+                >
+                  {workspace.title}
+                </div>
+              )}
+            <div data-verify-unconfigured-title style={{ fontWeight: 600, fontSize: 12 }}>
+              {t('verify.unconfigured.title')}
+            </div>
+            <div
+              data-verify-unconfigured-reminder
+              style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
+            >
+              {t('verify.unconfigured.reminder')}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
 /** Local state of one inline 回答 form, keyed by `needYouAnswerKey`. */
 interface NeedYouAnswerUiState {
   open: boolean
@@ -3996,13 +4051,22 @@ export function WorkspacePanel({
 
       {activeRole === 'controller' || activeRole === 'domain-lead'
         ? (
-          <SchedulabilitySection
-            workspaces={activeRole === 'controller'
-              ? authorityOptions
-              : requirementOption === undefined ? [] : [requirementOption]}
-            loaded={authorityLoaded}
-            t={t}
-          />
+          <>
+            <VerifyConfigSection
+              workspaces={activeRole === 'controller'
+                ? authorityOptions
+                : requirementOption === undefined ? [] : [requirementOption]}
+              loaded={authorityLoaded}
+              t={t}
+            />
+            <SchedulabilitySection
+              workspaces={activeRole === 'controller'
+                ? authorityOptions
+                : requirementOption === undefined ? [] : [requirementOption]}
+              loaded={authorityLoaded}
+              t={t}
+            />
+          </>
         )
         : null}
 

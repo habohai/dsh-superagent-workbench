@@ -75,6 +75,11 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
       'the notify source enum lets the Host refuse an agent subscription',
     )
 
+    const status = tools.find(tool => tool.name === 'superagent_status')
+    assert.ok(status, 'the status tool is registered')
+    assert.match(status.description, /verify/, 'the Chinese status description names the verify visibility')
+    assert.match(status.description, /未配置/, 'the Chinese status description carries the unconfigured copy')
+
     const task = tools.find(tool => tool.name === 'superagent_task')
     assert.equal(task.name, 'superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'),
@@ -132,6 +137,9 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
   try {
     const workspace = host.ctx.tools.get('superagent_workspace')
     assert.match(workspace.description, /^Recognize, create, import/)
+    const status = host.ctx.tools.get('superagent_status')
+    assert.match(status.description, /verify/, 'the English status description names the verify visibility')
+    assert.match(status.description, /unconfigured/, 'the English status description carries the unconfigured copy')
     const task = host.ctx.tools.get('superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'))
     assert.match(task.parameters.properties.reason.description, /drop the Task/u)
