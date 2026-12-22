@@ -249,7 +249,7 @@ test('superagent_status and the read route state action return the same projecti
   assert.deepEqual(oneFeature.result.value, projected.features[0])
   assert.deepEqual(
     Object.keys(oneFeature.result.value).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage', 'tasks'],
   )
 
   // Explicitly naming the same bound Workspace returns the same values.

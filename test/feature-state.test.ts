@@ -716,7 +716,9 @@ test('stage=ready implies readiness().ready non-empty; with no run the converse 
     assert.equal(readyState.stage, 'ready')
     const waitingState = await reader.feature({ agent, workspace: root, feature: 'waiting-feature' })
     assert.notEqual(waitingState.stage, 'ready')
-    assert.equal(waitingState.stage, 'stalled')
+    // Ticket 02 waits on ticket 01, which is still blocked: the feature is
+    // waiting on a condition inside its own ticket graph, not silently stalled.
+    assert.equal(waitingState.stage, 'waiting')
     const doneState = await reader.feature({ agent, workspace: root, feature: 'done-feature' })
     assert.equal(doneState.stage, 'unreviewed')
   })
@@ -964,14 +966,44 @@ test('all files under the data directory exist before and after the aggregate ca
   })
 })
 
-test('a feature state has the stable { feature, hasSpec, stage, flags, counts, schedulability } shape', () => {
+test('a feature state has the stable projection shape plus its ticket rows', () => {
   const state: FeatureState = deriveFeatureState(input())
   assert.deepEqual(
     Object.keys(state).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage', 'tasks'],
   )
   assert.equal(typeof state.feature, 'string')
   assert.equal(typeof state.hasSpec, 'boolean')
+  assert.deepEqual(state.tasks, [{
+    id: 'demo/01',
+    number: '01',
+    title: 'Task 01',
+    execution: 'pending',
+    stage: 'idle',
+  }])
+})
+
+test('the projection carries ticket stages and waitingOn, and re-derives after the wait clears', async () => {
+  await withHome('feature-state-waiting-tickets', async (root) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'blocked' },
+      { number: '02', blockedBy: '01' },
+    ])
+    const { agent, reader } = makeFixture(root)
+    const before = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(before.stage, 'waiting')
+    const waiting = before.tasks?.find(task => task.id === 'demo/02')
+    assert.equal(waiting?.stage, 'waiting')
+    assert.deepEqual(waiting?.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+
+    // The next read reflects the cleared condition: no cached waiting row.
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const after = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(after.stage, 'ready')
+    const ready = after.tasks?.find(task => task.id === 'demo/02')
+    assert.equal(ready?.stage, 'idle')
+    assert.equal(ready?.waitingOn, undefined)
+  })
 })
 
 test('a draft ticket is not a ready pending ticket until set_execution pending', async () => {

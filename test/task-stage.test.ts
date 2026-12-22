@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  TASK_STAGES,
+  TASK_WAITING_ON_KINDS,
   conflictingReportNeeds,
   deriveTaskStage,
+  deriveWaitingOn,
   executionStateForReportStatus,
   latestWorkerReportEntry,
+  normalizeWaitingOn,
   runDispatchFailedNeedYouRow,
   RUN_DISPATCH_FAILED_ROW_PREFIX,
 } from '../src/task-stage.js'
@@ -61,6 +65,78 @@ test('pending is idle (waiting on dependencies) and never person, even with need
   assert.deepEqual(
     deriveTaskStage({ execution: 'pending', reportStatus: 'needs-decision', needs: ['answer'] }),
     { stage: 'idle' },
+  )
+})
+
+test('the stage set includes waiting and names the three waiting kinds', () => {
+  assert.deepEqual([...TASK_STAGES], ['person', 'working', 'waiting', 'idle', 'ended'])
+  assert.deepEqual([...TASK_WAITING_ON_KINDS], ['ticket', 'feature', 'slot'])
+})
+
+test('a ticket blocked by an unfinished ticket derives waitingOn.kind=ticket', () => {
+  const waitingOn = deriveWaitingOn({
+    blockedBy: [
+      { raw: '01', resolved: true, taskId: 'demo/01', execution: 'done' },
+      { raw: '03', resolved: true, taskId: 'demo/03', execution: 'pending' },
+    ],
+  })
+  assert.deepEqual(waitingOn, { kind: 'ticket', ref: 'demo/03' })
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'pending', waitingOn }),
+    { stage: 'waiting', waitingOn: { kind: 'ticket', ref: 'demo/03' } },
+  )
+})
+
+test('a ticket waiting for another feature derives waitingOn.kind=feature', () => {
+  const waitingOn = deriveWaitingOn({ feature: 'alpha', ready: false })
+  assert.deepEqual(waitingOn, { kind: 'feature', ref: 'alpha' })
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'pending', waitingOn }),
+    { stage: 'waiting', waitingOn: { kind: 'feature', ref: 'alpha' } },
+  )
+})
+
+test('a ready ticket with no free Worker slot derives waitingOn.kind=slot', () => {
+  const waitingOn = deriveWaitingOn({ ready: true, slotAvailable: false })
+  assert.deepEqual(waitingOn, { kind: 'slot', ref: '' })
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'pending', waitingOn }),
+    { stage: 'waiting', waitingOn: { kind: 'slot', ref: '' } },
+  )
+  // A ready ticket with a free slot has no wait condition at all.
+  assert.equal(deriveWaitingOn({ ready: true, slotAvailable: true }), undefined)
+})
+
+test('deriveTaskStage checks waiting before person, even with blocked traces on the ticket', () => {
+  const waitingOn = { kind: 'ticket' as const, ref: 'demo/03' }
+  // Execution-state blocked evidence, a blocked Report status, and blocked
+  // needs are all present: the self-healing wait still wins.
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'blocked', reportStatus: 'blocked', needs: ['blocked'], waitingOn }),
+    { stage: 'waiting', waitingOn },
+  )
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'pending', reportStatus: 'failed', needs: ['blocked'], waitingOn }),
+    { stage: 'waiting', waitingOn },
+  )
+  // Without waiting evidence those same traces are a person row.
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'blocked', reportStatus: 'blocked', needs: ['blocked'] }),
+    { stage: 'person', waitsFor: 'blocked' },
+  )
+})
+
+test('a malformed waitingOn is dropped so it cannot hide a real person row', () => {
+  assert.equal(normalizeWaitingOn({ kind: 'ticket', ref: '  ' }), undefined)
+  assert.equal(normalizeWaitingOn({ kind: 'unknown', ref: '03' }), undefined)
+  assert.deepEqual(normalizeWaitingOn({ kind: 'slot', ref: '' }), { kind: 'slot', ref: '' })
+  assert.deepEqual(
+    deriveTaskStage({
+      execution: 'blocked',
+      needs: ['blocked'],
+      waitingOn: { kind: 'ticket', ref: '' },
+    }),
+    { stage: 'person', waitsFor: 'blocked' },
   )
 })
 

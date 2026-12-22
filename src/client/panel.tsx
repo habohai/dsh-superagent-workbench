@@ -58,6 +58,7 @@ import {
   FEATURE_SCHEDULABILITY_REASONS,
 } from '../feature-schedulability.js'
 import type { FeatureSchedulability } from '../feature-schedulability.js'
+import type { FeatureStateTask } from '../feature-state.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -306,6 +307,162 @@ function groupNeedYouTasks(
     left.title.localeCompare(right.title) || left.key.localeCompare(right.key)
   ))
   return result
+}
+
+/** One ticket row of the panel's 进行中 / 等待中 board. */
+interface TicketBoardRow {
+  key: string
+  workspace: string
+  /** Workspace title, when the Host returned one. */
+  workspaceTitle: string
+  feature: string
+  task: FeatureStateTask
+}
+
+/**
+ * Read the ticket rows the Host projection already carries.
+ *
+ * The Client never derives a stage or a wait condition: it copies every ticket
+ * from `featureStates` (controller) or the Domain Lead's own workspace option
+ * and only splits the rows by the Host's `stage`. An old Host without `tasks`
+ * yields no rows, so the board simply does not render.
+ * @param workspaces - the role-scoped Workspace options from the authority read.
+ * @returns every returned ticket row, sorted by Workspace then feature then ticket id.
+ */
+function ticketBoardRows(
+  workspaces: readonly PortfolioAuthorityWorkspaceOption[],
+): TicketBoardRow[] {
+  const rows: TicketBoardRow[] = []
+  for (const workspace of workspaces) {
+    for (const option of workspace.featureStates ?? []) {
+      // A malformed / older payload must never crash the panel: only an array
+      // of ticket rows is read, and a row without a string id is skipped.
+      const tasks = Array.isArray(option.tasks) ? option.tasks : []
+      for (const task of tasks) {
+        if (typeof task?.id !== 'string' || task.id === '') continue
+        rows.push({
+          key: `${workspace.root}\u0000${option.name}\u0000${task.id}`,
+          workspace: workspace.root,
+          workspaceTitle: workspace.title,
+          feature: option.name,
+          task,
+        })
+      }
+    }
+  }
+  rows.sort((left, right) => (
+    left.workspaceTitle.localeCompare(right.workspaceTitle)
+    || left.feature.localeCompare(right.feature)
+    || left.task.id.localeCompare(right.task.id)
+  ))
+  return rows
+}
+
+/**
+ * The readable, localized description of one waiting condition. The kind and
+ * ref are the Host's structured `waitingOn`; the sentence around them is the
+ * Client's zh/en copy, so a waiting row never shows raw JSON.
+ * @param task - one waiting ticket row.
+ * @param t - panel translator.
+ * @returns one sentence naming what the ticket waits for.
+ */
+function ticketWaitingOnText(task: FeatureStateTask, t: Translator): string {
+  const waitingOn = task.waitingOn
+  if (waitingOn === undefined) return t('ticketStages.waitingOn.unknown')
+  if (waitingOn.kind === 'ticket') return t('ticketStages.waitingOn.ticket', { ref: waitingOn.ref })
+  if (waitingOn.kind === 'feature') return t('ticketStages.waitingOn.feature', { ref: waitingOn.ref })
+  if (waitingOn.kind === 'slot') return t('ticketStages.waitingOn.slot')
+  return t('ticketStages.waitingOn.unknown')
+}
+
+/**
+ * The 票进度 board: 进行中 / 等待中 tickets, separate from the 待你处理 block.
+ *
+ * The Host's derived `stage` decides the group and `waitingOn` supplies the
+ * readable description. A waiting ticket is shown here only; it is never fed
+ * into the human todo, which stays sourced from `need_you`'s person rows.
+ * @param props - the ticket rows and the translator.
+ * @returns the board, or null when no ticket is working or waiting.
+ */
+function TicketStagesSection({ rows, t }: {
+  rows: readonly TicketBoardRow[]
+  t: Translator
+}): ReactNode {
+  const working = rows.filter(row => row.task.stage === 'working')
+  const waiting = rows.filter(row => row.task.stage === 'waiting')
+  if (working.length === 0 && waiting.length === 0) return null
+  // Only non-empty groups render: an empty waiting group under a populated
+  // working group would claim "nothing is waiting", which is a different fact.
+  const groups = [
+    { stage: 'working' as const, label: t('ticketStages.group.working'), rows: working },
+    { stage: 'waiting' as const, label: t('ticketStages.group.waiting'), rows: waiting },
+  ].filter(group => group.rows.length > 0)
+  return (
+    <section
+      data-ticket-stages
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: 2 }}>{t('ticketStages.title')}</div>
+      <div style={{ color: labelSecondary, fontSize: 11.5, marginBottom: 6 }}>
+        {t('ticketStages.hint')}
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {groups.map(group => (
+          <div
+            key={group.stage}
+            data-ticket-stage-group={group.stage}
+            style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
+              <span
+                data-ticket-stage-group-title
+                style={{ fontWeight: 600, fontSize: 12 }}
+              >
+                {group.label}
+              </span>
+              <span data-ticket-stage-group-count style={featureStateBadge}>
+                {t('ticketStages.count', { count: group.rows.length })}
+              </span>
+            </div>
+            {group.rows.map(row => (
+              <div
+                key={row.key}
+                data-ticket-stage-row={row.task.id}
+                data-ticket-stage={row.task.stage}
+                {...(row.task.waitingOn === undefined
+                  ? {}
+                  : { 'data-waiting-on-kind': row.task.waitingOn.kind })}
+                style={{ paddingTop: 4, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+              >
+                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                  <span
+                    data-ticket-stage-ticket
+                    style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}
+                  >
+                    {row.task.id}
+                  </span>
+                  <span style={{ fontWeight: 500 }}>{row.task.title}</span>
+                  <span style={{ color: labelSecondary, fontSize: 11.5 }}>
+                    {t('ticketStages.workspace', { workspace: row.workspaceTitle })}
+                  </span>
+                </div>
+                {row.task.stage === 'waiting'
+                  ? (
+                    <div
+                      data-ticket-waiting-on
+                      style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
+                    >
+                      {ticketWaitingOnText(row.task, t)}
+                    </div>
+                  )
+                  : null}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+    </section>
+  )
 }
 
 /**
@@ -1570,6 +1727,16 @@ export function WorkspacePanel({
   const needYouGroups = needYou === undefined || needYou.tasks.length === 0
     ? []
     : groupNeedYouTasks(needYou.tasks, needYouViewMode, workspaces, needYou.workspace)
+  // The ticket-stage board reads only the projection the authority read
+  // already returned: every Workspace for the controller, its own Workspace
+  // for a Domain Lead. It never re-reads or re-derives a ticket.
+  const ticketRows = ticketBoardRows(
+    activeRole === 'controller'
+      ? authorityOptions
+      : requirementOption === undefined
+        ? []
+        : [requirementOption],
+  )
   const roleTitle = activeRole === 'controller'
     ? t('panel.title.controller')
     : activeRole === 'domain-lead'
@@ -2202,6 +2369,8 @@ export function WorkspacePanel({
       {activeRole === 'controller' || activeRole === 'domain-lead' || activeRole === 'legacy'
         ? (
           <>
+      <TicketStagesSection rows={ticketRows} t={t} />
+
       {needYouError !== undefined
         ? (
           <div role="alert" data-need-you-error style={{ color: danger, marginBottom: 10, overflowWrap: 'anywhere' }}>

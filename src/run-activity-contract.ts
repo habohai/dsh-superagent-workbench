@@ -43,7 +43,7 @@ export interface RunActivityTicket {
   title: string
   /** The ticket's recorded `**Execution:**` value. */
   execution: string
-  /** The derived TaskView stage (`person` / `working` / `idle` / `ended`). */
+  /** The derived TaskView stage (`person` / `working` / `waiting` / `idle` / `ended`). */
   stage: string
   /** State the ticket's status icon shows; display only, never aggregated. */
   state: RunActivityStatus
