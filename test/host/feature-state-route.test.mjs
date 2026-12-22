@@ -191,7 +191,15 @@ test('superagent_status and the read route state action return the same projecti
   const viaTool = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(viaTool.isError, false, viaTool.text)
   const projected = viaTool.result.value
-  assert.deepEqual(Object.keys(projected).sort(), ['archived', 'features', 'sessions', 'workspace'])
+  assert.deepEqual(
+    Object.keys(projected).sort(),
+    ['archived', 'features', 'hygiene', 'sessions', 'workspace'],
+  )
+  assert.deepEqual(
+    projected.hygiene,
+    { count: 1 },
+    'the status read carries the hygiene count of the over-budget demo spec',
+  )
   assert.deepEqual(projected.archived, [])
   assert.equal(projected.workspace, canonical)
   assert.deepEqual(
@@ -590,4 +598,139 @@ test('the read route reports a dependency cycle with the full path, not "no read
   assert.equal(afterDone.isError, false, afterDone.text)
   assert.notEqual(afterDone.result.value.schedulability.reason, 'dependency-cycle')
   assert.equal(afterDone.result.value.schedulability.reason, 'dependency-unresolved')
+})
+
+/** A ticket whose measured line count reaches `lines`. */
+function longTicket(number, title, execution, lines) {
+  let text = stateTicket(number, title, execution)
+  while (text.split('\n').length - 1 < lines) {
+    text += `- filler ${text.split('\n').length}\n`
+  }
+  return text
+}
+
+async function readFileOrNull(path) {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+test('the hygiene count rides on the status read and the detail entry names the groups without sending', async () => {
+  const base = await freshDir('hygiene-route')
+  const root = join(base, 'feat-hygiene')
+  const agent = await createBoundLead(base, 'hygiene-route-agent', root, 'Hygiene Workspace')
+  const canonical = await realpath(root)
+
+  // One anomaly per aimed group: an over-budget spec that also references a
+  // deleted path, an over-budget ticket and a ticket blocked by a missing
+  // ticket number.
+  await writeFeature(root, 'alpha', [
+    { number: '01', title: 'Stale reference', execution: 'pending', blockedBy: '09' },
+    { number: '02', title: 'Long ticket', execution: 'pending' },
+  ])
+  await writeFile(
+    join(root, '.scratch', 'alpha', 'spec.md'),
+    `# alpha\n\nSee \`src/gone.ts\`.\n${Array.from({ length: 220 }, (_, index) => `- spec line ${index + 1}`).join('\n')}\n`,
+    'utf8',
+  )
+  await writeFile(
+    join(root, '.scratch', 'alpha', 'issues', '02-task.md'),
+    longTicket('02', 'Long ticket', 'pending', 61),
+    'utf8',
+  )
+
+  // A counting fake gateway: the sweep must never invoke it.
+  const sends = []
+  const { defineTool } = await import('@deepseek-ai/dsh-tools')
+  const disposeGateway = ctx.tools.register(defineTool({
+    name: 'feishu_send_to_chat',
+    description: 'Fake Feishu gateway used by the hygiene sweep host test.',
+    parameters: {
+      chat: { type: 'string', required: true },
+      text: { type: 'string', required: true },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          chat: { type: 'string' },
+          messageId: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `sent to ${String(value.chat)}` }],
+    },
+    async execute(args) {
+      sends.push(args)
+      return { ok: true, chat: args.chat, messageId: 'om_fake_message' }
+    },
+  }))
+
+  try {
+    const dataDirectory = join(host.home, 'data', 'dsh-superagent-workbench')
+    const notificationsPath = join(dataDirectory, 'notifications.json')
+    const workspaceBefore = await snapshotDirectory(root)
+    const notificationsBefore = await readFileOrNull(notificationsPath)
+    const sendCountBefore = sends.length
+
+    // The status read carries only the count and pushes nothing.
+    const status = await callTool(ctx, agent, STATUS_TOOL, {})
+    assert.equal(status.isError, false, status.text)
+    assert.equal(status.result.value.workspace, canonical)
+    assert.deepEqual(status.result.value.hygiene, { count: 4 })
+
+    // The on-demand detail names every anomaly and keeps the same count.
+    const detail = await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})
+    assert.equal(detail.isError, false, detail.text)
+    const sweep = detail.result.value
+    assert.equal(sweep.workspace, canonical)
+    assert.equal(sweep.count, status.result.value.hygiene.count)
+    assert.equal(sweep.zombieDays, 90)
+    assert.deepEqual(sweep.groups.specOverBudget.map(row => row.feature), ['alpha'])
+    assert.ok(sweep.groups.specOverBudget[0].lineExcess > 0, 'the excess is named, not only the size')
+    assert.deepEqual(sweep.groups.ticketOverBudget.map(row => row.ticket), ['02'])
+    assert.deepEqual(
+      sweep.groups.danglingReferences.map(row => row.kind).sort(),
+      ['missing-path', 'missing-ticket'],
+    )
+    assert.ok(
+      sweep.groups.danglingReferences.every(row => row.feature === 'alpha'),
+      'every dangling row names the feature',
+    )
+    assert.deepEqual(sweep.groups.zombieTickets, [])
+    assert.deepEqual(sweep.groups.shouldArchive, [])
+    assert.deepEqual(sweep.groups.unconvertedCandidates, [])
+
+    // Repeated reads are stable, and neither entry sent a message or wrote.
+    assert.deepEqual((await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})).result.value, sweep)
+    assert.equal(sends.length, sendCountBefore, 'the sweep never called the notification gateway')
+    assert.equal(await readFileOrNull(notificationsPath), notificationsBefore,
+      'no notification state was written')
+    assert.deepEqual(await snapshotDirectory(root), workspaceBefore,
+      'the sweep wrote no ticket, spec or .scratch file')
+
+    // Fix every anomaly: the count and the detail decrease together.
+    await writeFeature(root, 'alpha', [
+      { number: '01', title: 'Stale reference', execution: 'pending' },
+      { number: '02', title: 'Long ticket', execution: 'pending' },
+    ])
+    await writeFile(join(root, '.scratch', 'alpha', 'spec.md'), '# alpha\n', 'utf8')
+
+    const fixed = await callTool(ctx, agent, STATUS_TOOL, {})
+    assert.equal(fixed.isError, false, fixed.text)
+    assert.deepEqual(fixed.result.value.hygiene, { count: 0 })
+    const fixedDetail = await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})
+    assert.equal(fixedDetail.isError, false, fixedDetail.text)
+    assert.equal(fixedDetail.result.value.count, 0)
+    for (const group of Object.values(fixedDetail.result.value.groups)) {
+      assert.deepEqual(group, [], 'every group is empty after the fix')
+    }
+    assert.equal(sends.length, sendCountBefore, 'fixing the anomalies sends nothing either')
+  } finally {
+    disposeGateway()
+  }
 })

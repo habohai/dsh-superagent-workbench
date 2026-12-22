@@ -36,16 +36,23 @@ import {
   isFeatureArchived,
 } from './feature-archive.js'
 import {
+  measureSpecBudget,
   readFeatureDependencyState,
-  readFeatureSpecBudget,
+  readFeatureSpecContent,
   schedulabilityFromTasks,
 } from './feature-schedulability-read.js'
 import type { FeatureDependencyReaders, SpecBudget } from './feature-schedulability-read.js'
 import type { FeatureDependencyStatus, FeatureSchedulability } from './feature-schedulability.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
+import { HYGIENE_ZOMBIE_DAYS, computeHygieneSweep, readMissingSpecPaths } from './hygiene-sweep.js'
+import type {
+  HygieneSweepFeatureFact,
+  HygieneSweepResult,
+  HygieneSweepTicketFact,
+} from './hygiene-sweep.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
-import { RepairRequestStore } from './repair-requests.js'
+import { RepairRequestStore, checkCandidates } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import { TaskOperationError, normalizeTaskFeature, partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
@@ -455,6 +462,19 @@ export interface WorkspaceFeatureState {
   archived: FeatureState[]
   /** The Workspace-level Session section (not repeated per feature). */
   sessions: WorkspaceSessionsView
+  /**
+   * The hygiene count: how many anomalies the read-only sweep found right now.
+   * It is a count only — nothing is pushed, scheduled or written — and it is
+   * the same derivation the on-demand detail entry (`hygiene()`) lists. The
+   * object stays open so a newer Host may add a field.
+   */
+  hygiene: WorkspaceHygieneCount
+}
+
+/** The count the Workspace status read carries. */
+export interface WorkspaceHygieneCount {
+  /** Every anomaly row across the six hygiene groups. */
+  count: number
 }
 
 /** Query for one feature's projection. */
@@ -509,6 +529,16 @@ export interface FeatureStateDependencies {
    * facts instead of writing those records.
    */
   dependencyReaders?: FeatureDependencyReaders
+  /**
+   * Optional hygiene-sweep options. The plugin passes nothing (the default is
+   * 90 days and `Date.now()`); tests inject a fixed clock and threshold.
+   */
+  hygiene?: {
+    /** Clock reading in epoch milliseconds; defaults to `Date.now()`. */
+    now?: () => number
+    /** Zombie threshold in days; defaults to 90. */
+    zombieDays?: number
+  }
 }
 
 /** The projection entry points used by tools and the panel read route. */
@@ -517,6 +547,21 @@ export interface FeatureStateOperations {
   feature(input: FeatureStateQuery): Promise<FeatureState>
   /** Derive every feature plus the Workspace-level `sessions` section. */
   workspace(input: WorkspaceFeatureStateQuery): Promise<WorkspaceFeatureState>
+  /**
+   * Run the read-only hygiene sweep and return its six groups. The status
+   * read's `hygiene.count` is this result's `count`, from the same single
+   * derivation, so fixing one anomaly moves both together.
+   */
+  hygiene(input: HygieneSweepQuery): Promise<HygieneSweepResult>
+}
+
+/** Query for the on-demand hygiene detail. */
+export interface HygieneSweepQuery extends WorkspaceFeatureStateQuery {
+  /**
+   * Zombie threshold in days. Omitted uses the plugin default (90) or the
+   * `FeatureStateDependencies.hygiene.zombieDays` override.
+   */
+  zombieDays?: number
 }
 
 function isEnoent(error: unknown): boolean {
@@ -585,6 +630,22 @@ function reviewRecordFor(root: string, feature: string, state: FinalReviewState)
   const direct = state.reviews[finalReviewStateKey(root, feature)]
   if (direct !== undefined) return direct
   return Object.values(state.reviews).find(record => record.workspace === root && record.feature === feature)
+}
+
+/** One feature's derivation plus the facts the hygiene sweep reads. */
+interface DerivedFeature {
+  state: FeatureState
+  tasks: TaskView[]
+  run?: WorkspaceRunRecord
+  dependency?: FeatureDependencyStatus
+  /** Whole `spec.md` content, absent when the feature has no live spec. */
+  specContent?: string
+}
+
+/** The Workspace projection together with the sweep from the same pass. */
+interface WorkspaceDerivation {
+  state: WorkspaceFeatureState
+  sweep: HygieneSweepResult
 }
 
 /**
@@ -683,7 +744,7 @@ export function createFeatureStateOperations(
     crossWorkspace: boolean,
     features: readonly string[] | undefined,
     signal?: AbortSignal,
-  ): Promise<{ state: FeatureState; tasks: TaskView[]; run?: WorkspaceRunRecord }> {
+  ): Promise<DerivedFeature> {
     const archived = await isFeatureArchived(workspace, feature)
     const tasks = await readTickets(
       agent,
@@ -696,6 +757,11 @@ export function createFeatureStateOperations(
     const hasSpec = await hasSpecFile(workspace, feature, archived)
     const run = runRecordFor(workspace, feature, runState)
     const review = reviewRecordFor(workspace, feature, reviewState)
+    // One spec read per feature per call: the dependency graph, the size budget
+    // and the hygiene sweep's path references all measure the exact same
+    // content. A caller-injected reader is still the only source.
+    const readSpec = deps.dependencyReaders?.readSpec ?? readFeatureSpecContent
+    const specContent = await readSpec(workspace, feature)
     // The same-Workspace dependency graph is derived from the specs on disk;
     // nothing is cached or written, so a fixed `Depends on:` line is seen by
     // the very next projection. A feature that declares none returns undefined
@@ -705,12 +771,15 @@ export function createFeatureStateOperations(
       feature,
       ...(features === undefined ? {} : { features }),
       ...(deps.dependencyReaders ?? {}),
+      readSpec: (targetWorkspace, targetFeature) => (
+        targetWorkspace === workspace && targetFeature === feature
+          ? Promise.resolve(specContent)
+          : readSpec(targetWorkspace, targetFeature)
+      ),
       ...(signal === undefined ? {} : { signal }),
     })
-    // The spec budget uses the same spec reader as the dependency graph (a
-    // caller-injected reader feeds both), so the measurement never reads a
-    // different source. A missing spec means there is no budget to report.
-    const specBudget = await readFeatureSpecBudget(workspace, feature, deps.dependencyReaders?.readSpec)
+    // A missing spec means there is no budget to report.
+    const specBudget = specContent === undefined ? undefined : measureSpecBudget(feature, specContent)
     const state = deriveFeatureState({
       feature,
       hasSpec,
@@ -722,7 +791,154 @@ export function createFeatureStateOperations(
       ...(dependency === undefined ? {} : { dependency }),
       ...(specBudget === undefined ? {} : { specBudget }),
     })
-    return { state, tasks, ...(run === undefined ? {} : { run }) }
+    return {
+      state,
+      tasks,
+      ...(run === undefined ? {} : { run }),
+      ...(dependency === undefined ? {} : { dependency }),
+      ...(specContent === undefined ? {} : { specContent }),
+    }
+  }
+
+  /** Read one feature's ticket modification times, only for pending tickets. */
+  async function pendingTicketUpdatedAt(
+    workspace: string,
+    tasks: readonly TaskView[],
+  ): Promise<Map<string, number>> {
+    const updated = new Map<string, number>()
+    await Promise.all(tasks
+      .filter(task => task.execution === 'pending')
+      .map(async (task) => {
+        try {
+          const info = await stat(join(workspace, task.file))
+          updated.set(task.number, info.mtimeMs)
+        } catch (error) {
+          // A ticket that disappeared between the list and the stat simply has
+          // no measured last change; it is not a zombie row and never fails
+          // the read.
+          if (!isEnoent(error)) throw error
+        }
+      }))
+    return updated
+  }
+
+  /** Project one already-derived feature into the pure sweep's facts. */
+  async function hygieneFeatureFact(
+    workspace: string,
+    derived: DerivedFeature,
+  ): Promise<HygieneSweepFeatureFact> {
+    const updatedAt = await pendingTicketUpdatedAt(workspace, derived.tasks)
+    const missingPaths = await readMissingSpecPaths(workspace, derived.specContent)
+    const tickets: HygieneSweepTicketFact[] = derived.tasks.map(task => ({
+      number: task.number,
+      title: task.title,
+      execution: task.execution,
+      ...(task.size === undefined ? {} : { lines: task.size.lines }),
+      ...(task.unresolvedBlockers.length === 0
+        ? {}
+        : { unresolvedBlockers: task.unresolvedBlockers.map(blocker => ({ ...blocker })) }),
+      ...(updatedAt.has(task.number) ? { updatedAt: updatedAt.get(task.number)! } : {}),
+    }))
+    return {
+      feature: derived.state.feature,
+      stage: derived.state.stage,
+      tickets,
+      ...(derived.specContent === undefined ? {} : { spec: derived.specContent }),
+      ...(derived.state.specBudget === undefined ? {} : { specBudget: derived.state.specBudget }),
+      ...(derived.dependency === undefined ? {} : { dependency: derived.dependency }),
+      ...(missingPaths.length === 0 ? {} : { missingPaths }),
+    }
+  }
+
+  /** Resolve the clock / threshold once per derivation. */
+  function hygieneNow(): number {
+    const now = deps.hygiene?.now
+    return typeof now === 'function' ? now() : Date.now()
+  }
+
+  /** The per-call override wins over the injected default; invalid values refuse. */
+  function resolveZombieDays(override: number | undefined): number {
+    const value = override ?? deps.hygiene?.zombieDays
+    if (value === undefined) return HYGIENE_ZOMBIE_DAYS
+    if (!Number.isInteger(value) || value < 1) {
+      throw new TaskOperationError(
+        'invalid-request',
+        `zombieDays must be a positive integer; received ${JSON.stringify(value)}.`,
+      )
+    }
+    return value
+  }
+
+  async function deriveWorkspace(
+    input: WorkspaceFeatureStateQuery,
+    zombieDaysOverride?: number,
+  ): Promise<WorkspaceDerivation> {
+    const [runState, reviewState, repairState, controllerState, workspaceState] = await Promise.all([
+      runs.read(),
+      reviews.read(),
+      repairs.read(),
+      controller.read(),
+      workspaces.read(),
+    ])
+    const zombieDays = resolveZombieDays(zombieDaysOverride)
+    const names = await listFeatureNames(input.workspace)
+    const features: FeatureState[] = []
+    const archived: FeatureState[] = []
+    const sessionFacts: FeatureSessionsInput[] = []
+    const hygieneFacts: HygieneSweepFeatureFact[] = []
+    for (const name of names) {
+      const derived = await deriveOne(
+        input.agent,
+        input.workspace,
+        name,
+        runState,
+        reviewState,
+        repairState,
+        input.crossWorkspace === true,
+        names,
+        input.signal,
+      )
+      if (derived.state.flags.includes('archived')) {
+        // Full reads skip an archived feature: it stays out of `features`,
+        // out of the Session section and out of the hygiene sweep (cold
+        // storage is already outside the working set).
+        archived.push(derived.state)
+        continue
+      }
+      features.push(derived.state)
+      sessionFacts.push({
+        feature: name,
+        tasks: derived.tasks,
+        ...(derived.run === undefined ? {} : { run: derived.run }),
+      })
+      hygieneFacts.push(await hygieneFeatureFact(input.workspace, derived))
+    }
+    const record = workspaceState.workspaces[input.workspace]
+      ?? Object.values(workspaceState.workspaces).find(candidate => candidate.root === input.workspace)
+    const sessions = deriveWorkspaceSessions({
+      ...(controllerState.controller?.sessionId === undefined
+        ? {}
+        : { controllerSessionId: controllerState.controller.sessionId }),
+      ...(record?.planningSessionId === undefined ? {} : { planningSessionId: record.planningSessionId }),
+      features: sessionFacts,
+      sessionStatus: sessionId => ctx.agents.get(sessionId as Agent['id'])?.status,
+    })
+    // One sweep feeds both entries: the status read keeps only the count, the
+    // detail entry returns these same groups. No message, timer or file write
+    // happens here.
+    const sweep = computeHygieneSweep({
+      workspace: input.workspace,
+      features: hygieneFacts,
+      candidates: checkCandidates(Object.values(repairState.requests), {
+        workspace: input.workspace,
+      }),
+      now: hygieneNow(),
+      zombieDays,
+    })
+    return {
+      state: { workspace: input.workspace, features, archived, sessions, hygiene: { count: sweep.count } },
+      sweep,
+    }
   }
 
   return {
@@ -747,53 +963,11 @@ export function createFeatureStateOperations(
     },
 
     async workspace(input) {
-      const [runState, reviewState, repairState, controllerState, workspaceState] = await Promise.all([
-        runs.read(),
-        reviews.read(),
-        repairs.read(),
-        controller.read(),
-        workspaces.read(),
-      ])
-      const names = await listFeatureNames(input.workspace)
-      const features: FeatureState[] = []
-      const archived: FeatureState[] = []
-      const sessionFacts: FeatureSessionsInput[] = []
-      for (const name of names) {
-        const derived = await deriveOne(
-          input.agent,
-          input.workspace,
-          name,
-          runState,
-          reviewState,
-          repairState,
-          input.crossWorkspace === true,
-          names,
-          input.signal,
-        )
-        if (derived.state.flags.includes('archived')) {
-          // Full reads skip an archived feature: it stays out of `features`
-          // and its Sessions section entry disappears as well.
-          archived.push(derived.state)
-          continue
-        }
-        features.push(derived.state)
-        sessionFacts.push({
-          feature: name,
-          tasks: derived.tasks,
-          ...(derived.run === undefined ? {} : { run: derived.run }),
-        })
-      }
-      const record = workspaceState.workspaces[input.workspace]
-        ?? Object.values(workspaceState.workspaces).find(candidate => candidate.root === input.workspace)
-      const sessions = deriveWorkspaceSessions({
-        ...(controllerState.controller?.sessionId === undefined
-          ? {}
-          : { controllerSessionId: controllerState.controller.sessionId }),
-        ...(record?.planningSessionId === undefined ? {} : { planningSessionId: record.planningSessionId }),
-        features: sessionFacts,
-        sessionStatus: sessionId => ctx.agents.get(sessionId as Agent['id'])?.status,
-      })
-      return { workspace: input.workspace, features, archived, sessions }
+      return (await deriveWorkspace(input)).state
+    },
+
+    async hygiene(input) {
+      return (await deriveWorkspace(input, input.zombieDays)).sweep
     },
   }
 }

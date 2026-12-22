@@ -213,6 +213,16 @@ const TASK_SCHEMA = {
     verify: TICKET_VERIFY_SCHEMA,
     executionEntries: { type: 'array', required: true, items: EXECUTION_ENTRY_SCHEMA },
     externals: { type: 'array', required: true, items: EXTERNAL_REFERENCE_SCHEMA },
+    // The measured ticket size is additive: the hygiene sweep reads `lines`
+    // from the same parse, so the tool output must admit the field.
+    size: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        lines: { type: 'integer', required: true },
+        bytes: { type: 'integer', required: true },
+      },
+    },
     eligibility: { type: 'string', required: true },
     ready: { type: 'boolean', required: true },
     reasons: { type: 'array', required: true, items: { type: 'string' } },
