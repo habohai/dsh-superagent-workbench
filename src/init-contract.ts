@@ -47,6 +47,18 @@ export const INIT_RANGE_QUESTION_ID = 'workspace-init-range'
 /** Stable question id used for the fixed optional requirement-source question. */
 export const INIT_SOURCE_QUESTION_ID = 'workspace-init-requirement-source'
 
+/** Stable prefix of the per-slot verification-config confirmation question ids. */
+export const INIT_VERIFY_QUESTION_PREFIX = 'workspace-init-verify:'
+
+/**
+ * Stable question id used to confirm one repository slot's verification command.
+ * @param slot - repository slot named by the WORKSPACE.md repository table.
+ * @returns the question id for that slot.
+ */
+export function initVerifyQuestionId(slot: string): string {
+  return `${INIT_VERIFY_QUESTION_PREFIX}${slot}`
+}
+
 /** Marker that an omitted requirement source is deliberately pending. */
 export const REQUIREMENT_SOURCE_PENDING = '待补'
 
@@ -167,6 +179,14 @@ export function initializationPrompt(input: InitializationPromptInput): string {
   if (input.range === 4) {
     lines.push(
       'Range 4 means no initialization: do not create or modify any Workspace file and do not write a context record.',
+    )
+  }
+  if (input.range === 1 || input.range === 2) {
+    lines.push(
+      'In the same "execute" call, after the fixed interview, the tool also probes each WORKSPACE.md repository slot '
+        + 'for verification-command candidates (package.json scripts, Makefile, CI configuration, README), asks the '
+        + 'human to confirm one command for every slot that is not configured yet, and writes .scratch/verify-config.json '
+        + 'only after that confirmation. Do not ask those questions yourself and do not write that file yourself.',
     )
   }
   return lines.join('\n')

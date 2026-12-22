@@ -21,7 +21,7 @@
  * read path and any future writer so both sides reject the same shapes.
  */
 
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   DEFAULT_VERIFY_TIMEOUT_MS,
@@ -513,4 +513,349 @@ export function applyWorkspaceVerifyConfigUpdate(
       auditPath,
     }
   })
+}
+
+// ---------------------------------------------------------------------------
+// Initial discovery: verification-command candidates from repository files
+// ---------------------------------------------------------------------------
+
+/** One verification-command candidate read from a repository file. */
+export interface WorkspaceVerifyCandidate {
+  /** Exact command text, ready to run in that repository's requirement worktree. */
+  command: string
+  /** Repository-relative file the candidate was read from. */
+  source: string
+  /** Where inside that file it was read (for example `scripts.check`). */
+  origin: string
+  /** Whether this candidate is also the related-test entry for the slot. */
+  tests: boolean
+}
+
+/** What probing one repository slot for verification candidates found. */
+export interface WorkspaceVerifySlotProbe {
+  slot: string
+  /** Full-verification candidates, in preference order and de-duplicated. */
+  candidates: WorkspaceVerifyCandidate[]
+  /** Repository-relative files that were actually read for this slot. */
+  readFiles: string[]
+  /** Readable problems met while reading (missing directory, bad JSON, ...). */
+  notes: string[]
+}
+
+/** Input for probing repository slots for verification candidates. */
+export interface WorkspaceVerifyProbeInput {
+  /** Workspace root. */
+  workspace: string
+  /** Repository slots named by the Workspace `WORKSPACE.md` repository table. */
+  slots: readonly string[]
+}
+
+/** Maximum number of verification candidates offered for one slot. */
+export const MAX_VERIFY_CANDIDATES = 6
+
+/**
+ * Rank a script or Make target name as a full-verification candidate.
+ * @param name - package.json script or Make target name.
+ * @returns lower is preferred; undefined when the name is not verification-like.
+ */
+function verificationNameRank(name: string): number | undefined {
+  const value = name.toLowerCase()
+  if (value === 'check') return 0
+  if (value === 'verify') return 1
+  if (value === 'validate') return 2
+  if (value === 'ci') return 3
+  if (value === 'all') return 4
+  if (value === 'test' || value === 'tests') return 5
+  if (/^test[:_-]/u.test(value)) return 6
+  if (value === 'typecheck' || value === 'type-check' || value === 'types') return 7
+  if (value === 'lint') return 8
+  if (value === 'build') return 9
+  if (/^(?:check|verify|validate|typecheck|lint)[:_-]/u.test(value)) return 10
+  if (/test/u.test(value)) return 11
+  if (/(?:check|verify|validate|lint|typecheck)/u.test(value)) return 12
+  if (/build/u.test(value)) return 13
+  return undefined
+}
+
+function isTestNamed(name: string): boolean {
+  return /test/iu.test(name)
+}
+
+function safeVerifySlot(slot: string): boolean {
+  return slot !== ''
+    && slot !== '.'
+    && slot !== '..'
+    && !slot.startsWith('.')
+    && !slot.includes('/')
+    && !slot.includes('\\')
+    && !slot.includes('\0')
+}
+
+async function isFileAt(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile()
+  } catch {
+    return false
+  }
+}
+
+async function packageManagerOf(directory: string): Promise<'pnpm' | 'npm' | 'yarn' | 'bun'> {
+  if (await isFileAt(join(directory, 'pnpm-lock.yaml'))) return 'pnpm'
+  if (await isFileAt(join(directory, 'yarn.lock'))) return 'yarn'
+  if (await isFileAt(join(directory, 'bun.lock')) || await isFileAt(join(directory, 'bun.lockb'))) return 'bun'
+  if (await isFileAt(join(directory, 'package-lock.json'))) return 'npm'
+  return 'pnpm'
+}
+
+async function readRepositoryText(directory: string, relative: string): Promise<string | undefined> {
+  try {
+    return await readFile(join(directory, relative), 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+function rankedNames(names: readonly string[]): Array<{ name: string; rank: number; index: number }> {
+  return names
+    .map((name, index) => ({ name, rank: verificationNameRank(name), index }))
+    .filter((entry): entry is { name: string; rank: number; index: number } => entry.rank !== undefined)
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+}
+
+async function packageJsonCandidates(
+  directory: string,
+  readFiles: string[],
+  notes: string[],
+): Promise<WorkspaceVerifyCandidate[]> {
+  const text = await readRepositoryText(directory, 'package.json')
+  if (text === undefined) return []
+  readFiles.push('package.json')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    notes.push('package.json is not valid JSON')
+    return []
+  }
+  if (!isPlainObject(parsed)) {
+    notes.push('package.json is not a JSON object')
+    return []
+  }
+  if (!isPlainObject(parsed.scripts)) return []
+  const manager = await packageManagerOf(directory)
+  return rankedNames(Object.keys(parsed.scripts)).map(entry => ({
+    command: `${manager} run ${entry.name}`,
+    source: 'package.json',
+    origin: `scripts.${entry.name}`,
+    tests: isTestNamed(entry.name),
+  }))
+}
+
+const MAKEFILE_NAMES = ['GNUmakefile', 'Makefile', 'makefile'] as const
+
+async function makefileCandidates(
+  directory: string,
+  readFiles: string[],
+  notes: string[],
+): Promise<WorkspaceVerifyCandidate[]> {
+  for (const name of MAKEFILE_NAMES) {
+    const text = await readRepositoryText(directory, name)
+    if (text === undefined) continue
+    readFiles.push(name)
+    const targets: string[] = []
+    const declared = new Set<string>()
+    for (const line of text.split(/\r?\n/u)) {
+      const match = /^([A-Za-z0-9_.-]+)\s*:(?!=)/u.exec(line)
+      if (match === null) continue
+      const target = match[1] as string
+      if (target.startsWith('.') || declared.has(target)) continue
+      declared.add(target)
+      targets.push(target)
+    }
+    return rankedNames(targets).map(entry => ({
+      command: `make ${entry.name}`,
+      source: name,
+      origin: `target ${entry.name}`,
+      tests: isTestNamed(entry.name),
+    }))
+  }
+  return []
+}
+
+const CI_SINGLE_FILES = [
+  '.gitlab-ci.yml',
+  '.circleci/config.yml',
+  'azure-pipelines.yml',
+  '.travis.yml',
+  'Jenkinsfile',
+  '.gitee-ci.yml',
+  '.gitee-ci.yaml',
+] as const
+
+const CI_WORKFLOW_DIRECTORIES = ['.github/workflows', '.gitee/workflows'] as const
+
+async function ciFilesOf(directory: string): Promise<string[]> {
+  const files: string[] = []
+  for (const relative of CI_SINGLE_FILES) {
+    if (await isFileAt(join(directory, relative))) files.push(relative)
+  }
+  for (const relativeDirectory of CI_WORKFLOW_DIRECTORIES) {
+    let entries
+    try {
+      entries = await readdir(join(directory, relativeDirectory), { withFileTypes: true })
+    } catch {
+      continue
+    }
+    const names = entries
+      .filter(entry => entry.isFile() && /\.ya?ml$/iu.test(entry.name))
+      .map(entry => entry.name)
+      .sort()
+    for (const name of names) files.push(`${relativeDirectory}/${name}`)
+  }
+  return [...new Set(files)]
+}
+
+async function readmeFilesOf(directory: string): Promise<string[]> {
+  let entries
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  return entries
+    .filter(entry => entry.isFile() && /^readme(?:\.|$)/iu.test(entry.name))
+    .map(entry => entry.name)
+    .sort()
+}
+
+const PACKAGE_COMMAND_PATTERN = /\b(pnpm|npm|yarn|bun)\s+(?:run\s+)?([A-Za-z][\w:.-]*)/gu
+const MAKE_COMMAND_PATTERN = /\b(?:make|gmake)\s+([A-Za-z][\w.-]*)/gu
+const OTHER_COMMAND_PATTERNS: ReadonlyArray<{ pattern: RegExp; tests: boolean }> = [
+  { pattern: /\bgo\s+test\b[^\r\n`]*/gu, tests: true },
+  { pattern: /\bcargo\s+test\b[^\r\n`]*/gu, tests: true },
+  { pattern: /\bpytest\b[^\r\n`]*/gu, tests: true },
+  { pattern: /\bgo\s+(?:build|vet)\b[^\r\n`]*/gu, tests: false },
+  { pattern: /\bcargo\s+(?:check|clippy)\b[^\r\n`]*/gu, tests: false },
+]
+
+function trimCommandText(value: string): string {
+  return value.trim().replace(/[`"')\],;]+$/u, '').trim()
+}
+
+function lineOf(text: string, index: number): number {
+  return text.slice(0, index).split('\n').length
+}
+
+/**
+ * Read verification-like command text out of a CI configuration or README.
+ * Only command text that actually appears in the file is offered; nothing is
+ * composed. The examples are package-manager script runs, Make targets, and a
+ * few common test/build entry points.
+ */
+function commandsInText(text: string, source: string): WorkspaceVerifyCandidate[] {
+  const found: WorkspaceVerifyCandidate[] = []
+  const seen = new Set<string>()
+  const add = (command: string, tests: boolean, index: number): void => {
+    const value = trimCommandText(command)
+    if (value === '' || seen.has(value)) return
+    seen.add(value)
+    found.push({ command: value, source, origin: `line ${lineOf(text, index)}`, tests })
+  }
+  for (const match of text.matchAll(PACKAGE_COMMAND_PATTERN)) {
+    const name = match[2] ?? ''
+    if (verificationNameRank(name) === undefined) continue
+    add(match[0], isTestNamed(name), match.index ?? 0)
+  }
+  for (const match of text.matchAll(MAKE_COMMAND_PATTERN)) {
+    const name = match[1] ?? ''
+    if (verificationNameRank(name) === undefined) continue
+    add(match[0], isTestNamed(name), match.index ?? 0)
+  }
+  for (const { pattern, tests } of OTHER_COMMAND_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      add(match[0], tests, match.index ?? 0)
+    }
+  }
+  return found
+}
+
+async function ciCandidates(
+  directory: string,
+  readFiles: string[],
+): Promise<WorkspaceVerifyCandidate[]> {
+  const candidates: WorkspaceVerifyCandidate[] = []
+  for (const relative of await ciFilesOf(directory)) {
+    const text = await readRepositoryText(directory, relative)
+    if (text === undefined) continue
+    readFiles.push(relative)
+    candidates.push(...commandsInText(text, relative))
+  }
+  return candidates
+}
+
+async function readmeCandidates(
+  directory: string,
+  readFiles: string[],
+): Promise<WorkspaceVerifyCandidate[]> {
+  const candidates: WorkspaceVerifyCandidate[] = []
+  for (const relative of await readmeFilesOf(directory)) {
+    const text = await readRepositoryText(directory, relative)
+    if (text === undefined) continue
+    readFiles.push(relative)
+    candidates.push(...commandsInText(text, relative))
+  }
+  return candidates
+}
+
+async function probeOneSlot(workspace: string, slot: string): Promise<WorkspaceVerifySlotProbe> {
+  const empty = (notes: string[]): WorkspaceVerifySlotProbe => ({ slot, candidates: [], readFiles: [], notes })
+  if (!safeVerifySlot(slot)) {
+    return empty([`repository slot ${JSON.stringify(slot)} is not a safe directory name and was not probed`])
+  }
+  const directory = join(workspace, slot)
+  try {
+    const info = await stat(directory)
+    if (!info.isDirectory()) return empty([`repository directory ${slot} is not a directory`])
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return empty([`repository directory ${slot} could not be read (${reason})`])
+  }
+  const readFiles: string[] = []
+  const notes: string[] = []
+  const found: WorkspaceVerifyCandidate[] = []
+  found.push(...await packageJsonCandidates(directory, readFiles, notes))
+  found.push(...await makefileCandidates(directory, readFiles, notes))
+  found.push(...await ciCandidates(directory, readFiles))
+  found.push(...await readmeCandidates(directory, readFiles))
+  const seen = new Set<string>()
+  const deduped = found.filter((candidate) => {
+    if (seen.has(candidate.command)) return false
+    seen.add(candidate.command)
+    return true
+  })
+  if (deduped.length > MAX_VERIFY_CANDIDATES) {
+    notes.push(
+      `${deduped.length - MAX_VERIFY_CANDIDATES} further candidate(s) were read but are not offered `
+        + `(the first ${MAX_VERIFY_CANDIDATES} are shown)`,
+    )
+  }
+  return { slot, candidates: deduped.slice(0, MAX_VERIFY_CANDIDATES), readFiles, notes }
+}
+
+/**
+ * Probe each repository slot for verification-command candidates.
+ *
+ * Every candidate is read from a real repository file (`package.json` scripts,
+ * `Makefile` targets, CI configuration commands, or README commands). The
+ * probe is read-only: it writes nothing and invents nothing. A slot whose
+ * directory cannot be read simply yields no candidates plus a readable note.
+ * @param input - Workspace root and the repository slots to probe.
+ * @returns one probe result per slot, in the given order.
+ */
+export async function probeWorkspaceVerifyCandidates(
+  input: WorkspaceVerifyProbeInput,
+): Promise<WorkspaceVerifySlotProbe[]> {
+  const probes: WorkspaceVerifySlotProbe[] = []
+  for (const slot of input.slots) probes.push(await probeOneSlot(input.workspace, slot))
+  return probes
 }
