@@ -850,10 +850,12 @@ export function createOrchestratorOperations(
   /**
    * Handle the terminal answer of any orchestrator activation, including cold
    * resumes woken by a Host message. A valid `SUPERAGENT_REPORT` line is
-   * delivered to the grant's authorizer and recorded on the batch. With no
-   * valid line and a terminal run, the Host records the
-   * `orchestrator-report-missing` need_you row carrying the actual closing
-   * text; a model crash keeps its existing model-error row.
+   * delivered to the grant's authorizer and recorded on the batch. `waiting`
+   * takes the same path; the controller records it only, as a self-healing
+   * wait (no notification, no need_you row). With no valid line and a terminal
+   * run, the Host records the `orchestrator-report-missing` need_you row
+   * carrying the actual closing text; a model crash keeps its existing
+   * model-error row.
    */
   async function handleOrchestratorEnd(info: SubagentRunEndInfo): Promise<void> {
     const scope = orchestratorScopes.get(String(info.id))

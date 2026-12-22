@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
+  ORCHESTRATOR_REPORT_STATES,
   ORCHESTRATOR_TOOL_ALLOWLIST,
   assistantOutputText,
   orchestratorPrompt,
@@ -16,6 +17,7 @@ import {
   withOrchestratorWorkspaceBinding,
 } from '../src/orchestrator.js'
 import { orchestratorFailureNeedYouRow } from '../src/task-stage.js'
+import { portfolioControllerPrompt } from '../src/portfolio-controller.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { RunGrantRecord } from '../src/run-grant.js'
 import type { WorkspaceOperations, WorkspaceResult } from '../src/workspace-operations.js'
@@ -112,15 +114,33 @@ test('the orchestrator prompt names the grant, the loop action, and the boundary
   assert.match(prompt, /findingTasks/u)
   assert.match(prompt, /close_issues/u)
   assert.equal(prompt.includes('send_message'), false, 'the prompt never names a messaging tool')
-  assert.match(prompt, /SUPERAGENT_REPORT completed/u)
-  assert.match(prompt, /SUPERAGENT_REPORT need-human/u)
-  assert.match(prompt, /SUPERAGENT_REPORT failed/u)
+  assert.deepEqual([...ORCHESTRATOR_REPORT_STATES], ['completed', 'need-human', 'waiting', 'failed'])
+  for (const state of ORCHESTRATOR_REPORT_STATES) {
+    assert.ok(prompt.includes(`SUPERAGENT_REPORT ${state}`), `the prompt offers the ${state} report state`)
+  }
+  assert.match(prompt, /self-healing wait/u)
+  assert.match(prompt, /no-progressable-work/u)
+  assert.match(prompt, /no human action is required/u)
+  assert.match(prompt, /never failed/u)
+  assert.match(prompt, /real failure/u)
   assert.match(prompt, /final answer/u)
   assert.match(prompt, /Host parses this line/u)
   assert.equal(prompt.includes('"lead"'), false, 'the prompt never hard-codes a recipient')
 })
 
-test('the orchestrator report parser reads the three states and keeps the free-form detail', () => {
+test('the Portfolio Controller prompt records a waiting report without notifying or reading need_you', () => {
+  const prompt = portfolioControllerPrompt()
+  assert.match(prompt, /- "waiting":/u)
+  assert.match(prompt, /self-healing wait/u)
+  assert.match(prompt, /no-progressable-work/u)
+  assert.match(prompt, /Record the report only/u)
+  assert.match(prompt, /do not notify the human/u)
+  assert.match(prompt, /do not read need_you/u)
+  assert.match(prompt, /do not call batch_advance/u)
+  assert.match(prompt, /do not urge anyone/u)
+})
+
+test('the orchestrator report parser reads the four states and keeps the free-form detail', () => {
   const completed = parseOrchestratorReport(
     'SUPERAGENT_REPORT completed\nworkspace: /ws\nfeature: demo\ngrant: grant-1\nThe review passed.',
   )
@@ -130,6 +150,10 @@ test('the orchestrator report parser reads the three states and keeps the free-f
   assert.equal(completed?.text, 'SUPERAGENT_REPORT completed\nworkspace: /ws\nfeature: demo\ngrant: grant-1\nThe review passed.')
 
   assert.equal(parseOrchestratorReport('SUPERAGENT_REPORT need-human')?.state, 'need-human')
+  const waiting = parseOrchestratorReport('SUPERAGENT_REPORT waiting\nwaiting for another feature to finish')
+  assert.equal(waiting?.state, 'waiting')
+  assert.match(waiting?.detail ?? '', /waiting for another feature to finish/u)
+  assert.equal(parseOrchestratorReport('SUPERAGENT_REPORT waiting')?.state, 'waiting')
   assert.equal(parseOrchestratorReport('SUPERAGENT_REPORT failed')?.state, 'failed')
   // A marker line after a short preamble is still a valid report.
   const late = parseOrchestratorReport('Finished the loop.\r\n**SUPERAGENT_REPORT completed**\r\nreview.md')
@@ -152,6 +176,16 @@ test('the Host renders the parsed report with authoritative facts and reads term
   })
   assert.match(text, /^SUPERAGENT_REPORT need-human\nworkspace: \/ws\nfeature: demo\ngrant: grant-1\n/u)
   assert.match(text, /waiting for the header colour/u)
+
+  const waitingParsed = parseOrchestratorReport('SUPERAGENT_REPORT waiting\nwaiting on feature verify-config')
+  assert.ok(waitingParsed)
+  const waitingText = renderOrchestratorReport(waitingParsed, {
+    workspace: '/ws',
+    feature: 'demo',
+    grantId: 'grant-1',
+  })
+  assert.match(waitingText, /^SUPERAGENT_REPORT waiting\nworkspace: \/ws\nfeature: demo\ngrant: grant-1\n/u)
+  assert.match(waitingText, /waiting on feature verify-config/u)
 
   assert.equal(
     assistantOutputText([

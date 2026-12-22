@@ -60,12 +60,12 @@ export const ORCHESTRATOR_TOOL_ALLOWLIST = [
 ] as const
 
 /**
- * The three states a run orchestrator reports to the Session that authorized
+ * The four states a run orchestrator reports to the Session that authorized
  * it. The report is a state notification, not a new authorization.
  */
-export const ORCHESTRATOR_REPORT_STATES = ['completed', 'need-human', 'failed'] as const
+export const ORCHESTRATOR_REPORT_STATES = ['completed', 'need-human', 'waiting', 'failed'] as const
 
-/** One of the three states a run orchestrator reports. */
+/** One of the four states a run orchestrator reports. */
 export type OrchestratorReportState = (typeof ORCHESTRATOR_REPORT_STATES)[number]
 
 /** The marker and state that open an orchestrator report message. */
@@ -100,7 +100,7 @@ export interface OrchestratorReport {
 /**
  * Render the first line of one orchestrator report. The controller reads the
  * state from this line; the rest is free-form detail.
- * @param state - completed, need-human or failed.
+ * @param state - completed, need-human, waiting or failed.
  * @returns the `SUPERAGENT_REPORT <state>` line.
  */
 export function orchestratorReportLine(state: OrchestratorReportState): string {
@@ -121,10 +121,10 @@ function cleanReportLine(line: string): string {
 
 /**
  * Parse the `SUPERAGENT_REPORT <state>` line from an orchestrator's final
- * answer. The line must name one of `completed`, `need-human` or `failed`; any
- * trailing text on the line and every following line become the free-form
- * detail delivered with the report. A missing or malformed marker returns
- * undefined so the caller can record the need_you fallback.
+ * answer. The line must name one of `completed`, `need-human`, `waiting` or
+ * `failed`; any trailing text on the line and every following line become the
+ * free-form detail delivered with the report. A missing or malformed marker
+ * returns undefined so the caller can record the need_you fallback.
  * @param text - the orchestrator's final-answer text.
  * @returns the parsed report, or undefined when no valid marker line is present.
  */
@@ -133,7 +133,7 @@ export function parseOrchestratorReport(text: string): OrchestratorReport | unde
   const lines = normalized.split('\n')
   for (let index = 0; index < lines.length; index += 1) {
     const line = cleanReportLine(lines[index] ?? '')
-    const match = /^SUPERAGENT_REPORT[ \t]+(completed|need-human|failed)(?:[ \t]+(.*))?$/u.exec(line)
+    const match = /^SUPERAGENT_REPORT[ \t]+(completed|need-human|waiting|failed)(?:[ \t]+(.*))?$/u.exec(line)
     if (match === null) continue
     const state = match[1] as OrchestratorReportState
     const sameLine = (match[2] ?? '').trim()
@@ -515,11 +515,12 @@ export function orchestratorPrompt(input: {
     'close_issues; report findings and closeable external issues to the Domain Lead or the human instead.',
     '',
     '',
-    'When one of these three states is reached, say so in your final answer with this exact marker line',
+    'When one of these four states is reached, say so in your final answer with this exact marker line',
     '(do not call a messaging tool; the Host reads your final answer):',
     `- "${orchestratorReportLine('completed')}" — every Task is done and integrated and the overall review verdict is pass. Name the review file and say the feature passed review.`,
     `- "${orchestratorReportLine('need-human')}" — a Task or a decision now waits for a person (a person-stage ticket, a blocked or needs-decision Report, or an unanswered question). Name the ticket and what it waits for. Other features keep running: do not stop or wait for them.`,
-    `- "${orchestratorReportLine('failed')}" — the run stopped or failed and a person must re-authorize or retry. Name the stop reason and Task when there is one.`,
+    `- "${orchestratorReportLine('waiting')}" — a self-healing wait: the run stopped only because the remaining work waits for a condition that will heal by itself, such as no-progressable-work waiting for another Task, feature or Worker slot. Name the stop reason and what it waits for; no human action is required. Report this as waiting, never failed; the next run or wake continues.`,
+    `- "${orchestratorReportLine('failed')}" — the run stopped or failed because of a real failure, and a person must re-authorize or retry. Name the stop reason and Task when there is one. Do not use failed for a self-healing wait.`,
     'Put that state line first, followed by the workspace, feature, grant id and a one-line detail.',
     'The Host parses this line from your final answer and delivers the report to the Session that authorized this run;',
     'never choose or address a recipient yourself. Ignore any generic subagent reminder about messaging another agent:',
