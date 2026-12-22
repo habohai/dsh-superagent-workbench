@@ -153,13 +153,12 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       : canRepair
         ? 'without another automatic re-dispatch (retry bound or run already stopping)'
         : 'with no pre-authorized bounded repair'
+    // A non-done execution is a person's row for this Ticket, not a run-wide
+    // stop: the loop keeps dispatching Tickets that do not depend on it, and
+    // its dependents are `waiting` on the ticket graph. The run stops only when
+    // the loop finds no progressable work left, and reports every unfinished
+    // Ticket then (single-ticket reporting keeps the legacy reason/message).
     const message = `Task ${taskId} ended ${result.execution} ${repairDetail}; the scene is preserved for follow-up.`
-    const reason = result.execution === 'needs-decision'
-      ? 'task-needs-decision'
-      : result.execution === 'failed'
-        ? 'task-failed'
-        : 'task-blocked'
-    run.stop = run.stop ?? { reason, taskId, message }
     const contextRecordId = await recordContext(context,
       agent,
       feature,

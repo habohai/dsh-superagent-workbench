@@ -43,6 +43,7 @@ import {
   emptyRunProgress,
   errorText,
   isIntegratedTask,
+  noProgressableWorkStop,
   noReadyTasksStopMessage,
   normalizeRunProgress,
   resolveFeature,
@@ -894,6 +895,19 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 taskId => inFlight.has(taskId) || pendingOps.some(op => op.taskId === taskId),
               ).length > 0
               if (stillReady) continue
+              // The stop condition is "no progressable work", not "one Ticket
+              // stopped": a Ticket blocked/needs-decision/failed no longer sets
+              // run.stop when it settles. Reaching this point with only person
+              // and waiting Tickets means nothing can advance on its own, so the
+              // run stops once and names every unfinished Ticket and its reason.
+              const noProgressable = noProgressableWorkStop({
+                tasks: readiness.tasks,
+                results: taskResults,
+              })
+              if (noProgressable !== undefined) {
+                run.stop = noProgressable
+                break
+              }
               // Drafts are excluded from the current Task set: an unfinished
               // finalised Task still stops the run, but a leftover draft never
               // prevents the overall-review closeout. A feature with only
