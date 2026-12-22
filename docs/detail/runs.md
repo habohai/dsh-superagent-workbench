@@ -253,3 +253,10 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 - **同一轮的派发闸门**：run 循环在派发前还会把正在派发的票（`inFlight` 或仍有待完成的 worktree 队列请求）以及本轮更早的候选票的写范围当作占用；票的 `Execution` 要等 Worker 预留后才写成 `running`，仅靠 readiness 看不到这个窗口。被跳过的票本轮不派发，run 的 `warnings` 里记一条含「等 … 的 … 落地」的说明；下一轮 readiness 会把持有票视为 `running` / `review` 并给出同样的等待原因。
 - **无缓存恢复**：持有票 `done`（或 `dropped` / cancelled）后，下一次 `readiness` / `list` / 自动调度扫描就立即把后来的票放回 ready；不跨 Workspace（只扫描当前 Workspace 的 `.scratch/<feature>/issues`）。`featureNeedsRun` 与自动调度都读同一份 readiness，所以被挡住的 feature 不会成为候选；持有票落地后的下一次扫描自动恢复候选。
 - **测试**：`test/task-operations.test.ts` 覆盖解析、waiting 原因、disjoint 就绪、`done` / `dropped` 后下一次读取恢复、跨 Workspace 隔离与只读（票文件字节不变）；`test/workspace-run-lifecycle.test.ts` 覆盖 `no-progressable-work` 停止文案里的 `等 <票号> 的 <文件> 落地`；`test/portfolio-auto-schedule.test.ts` 覆盖被挡 feature 的跳过与下一次扫描恢复；`test/host/workspace-run.test.mjs` 用真实 Host 验证写范围相交的票不并发、不相交的票照常并行、持有票落地后同一 run 继续派发。
+
+### 验收标题写法（agent-robustness/58）
+
+- **三种验收写法都能派生**：`src/scheduling-wake.ts` 的 `ticketSectionItems` 除二级标题 `## 验收` / `## Acceptance` 外，也把粗体段落标签 `**验收**`（含 `**验收：**` 这种写法）当作验收段。粗体段在下一个标题或粗体标签行结束，所以后面的 `**Docs domain:**` 等元数据及其列表不会混入验收。三种写法的 `- [ ]` / 数字条目都进入自动派生的 Task Packet 的 `acceptance`，不会在就绪时误报缺验收。
+- **缺验收仍可读**：没有任何可接受的验收标题或空条目时，派生仍以 `missing-acceptance` 等新一轮，错误文案同时点名 `## 验收`、`## Acceptance` 与 `**验收**`，不静默丢弃验收标准。
+- **票面规范**：`workspace-to-tickets` skill 的票模板写明验收必须使用 `## 验收` 二级标题（新票不写 `**验收**` 粗体段；`## Acceptance` 与旧票的 `**验收**` 仍可被自动 plan 读取）。
+- **测试**：`test/scheduling-wake.test.ts` 覆盖 `## 验收`、`## Acceptance`、`**验收**` 三种写法派生同一个 `acceptance`、`**验收**` 票被 `absorbTicketFrontier` 当场派发，以及不支持的标题得到可读的 `missing-acceptance`；`test/host/host-i18n.test.mjs` 校验注册的 `workspace-to-tickets` skill 文案写明 `## 验收` 二级标题。
