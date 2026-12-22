@@ -554,12 +554,17 @@ function authorityScopeWorkspaces(value: Record<string, unknown>): PortfolioShor
   return workspaces
 }
 
-function authorityScopeText(value: unknown, t: Translator): string | undefined {
+/** One authorized scope formatted for the command summary: a short sentence or a row list. */
+type AuthorityScopeSummary =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'list'; readonly items: readonly string[] }
+
+function authorityScopeSummary(value: unknown, t: Translator): AuthorityScopeSummary | undefined {
   if (!isRecord(value)) return undefined
   const authority = isRecord(value.authority) ? value.authority : undefined
   const scope = authority?.scope
   if (!isRecord(scope)) return undefined
-  if (scope.kind === 'all') return t('authority.scopeAll')
+  if (scope.kind === 'all') return { kind: 'text', text: t('authority.scopeAll') }
   if (scope.kind !== 'selected' || !Array.isArray(scope.items)) return undefined
   const workspaces = authorityScopeWorkspaces(value)
   const items = scope.items
@@ -570,7 +575,9 @@ function authorityScopeText(value: unknown, t: Translator): string | undefined {
       })
       : ''))
     .filter(item => item !== '')
-  return items.length === 0 ? t('authority.scopeEmpty') : items.join(' · ')
+  return items.length === 0
+    ? { kind: 'text', text: t('authority.scopeEmpty') }
+    : { kind: 'list', items }
 }
 
 function authorityStateText(value: unknown, t: Translator): string {
@@ -584,7 +591,7 @@ function authorityOutcomeSummary(
   node: ClientCommandNode | undefined,
   outcome: ClientCommandOutcome | null,
   t: Translator,
-): string {
+): ReactNode {
   if (outcome === null) return t('command.summary.running')
   if (outcome.kind === 'error') return failedSummary(outcome.text, t)
   const args = readAuthorityArgs(parseJsonText(node?.args))
@@ -593,10 +600,33 @@ function authorityOutcomeSummary(
   const result = parseJsonText(outcome.text)
   switch (args.request.action) {
     case 'grant': {
-      const scope = result.kind === 'ok' ? authorityScopeText(result.value, t) : undefined
-      return scope === undefined
-        ? t('authority.command.fallback')
-        : t('authority.command.granted', { scope })
+      const scope = result.kind === 'ok' ? authorityScopeSummary(result.value, t) : undefined
+      if (scope === undefined) return t('authority.command.fallback')
+      if (scope.kind === 'text') return t('authority.command.granted', { scope: scope.text })
+      // A selected scope is a list, one (workspace, feature) pair per line.
+      // A `<span>` keeps the summary inside the native `<button>` valid HTML;
+      // the ARIA list roles keep the rows exposed as a list.
+      return (
+        <>
+          <span style={{ display: 'block' }}>{t('authority.command.grantedList')}</span>
+          <span
+            role="list"
+            data-authority-command-scope-list
+            style={{ display: 'block', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+          >
+            {scope.items.map((item, index) => (
+              <span
+                key={`${item}\u0000${index}`}
+                role="listitem"
+                data-authority-command-scope-item
+                style={{ display: 'block' }}
+              >
+                {item}
+              </span>
+            ))}
+          </span>
+        </>
+      )
     }
     case 'revoke':
       return result.kind === 'ok' && isRecord(result.value) && result.value.status === 'none'
