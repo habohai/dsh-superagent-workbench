@@ -19,6 +19,8 @@ import {
 import type {
   PlanningWakeupDeps,
   PlanningWakeupItem,
+  PlanningWakeupLiveRun,
+  PlanningWakeupLiveTicket,
   PlanningWakeupTaskRow,
 } from '../src/planning-wakeup.js'
 import { createTaskOperations } from '../src/task-operations.js'
@@ -65,7 +67,8 @@ function ticketRow(id: string, execution: string, extra: Partial<PlanningWakeupT
     id,
     feature: id.split('/')[0] ?? 'demo',
     execution,
-    waitsFor: execution === 'blocked' ? 'blocked' : 'answer',
+    waitsFor: execution === 'blocked' || execution === 'failed' ? 'blocked' : 'answer',
+    rowKind: 'ticket',
     ...extra,
   }
 }
@@ -93,6 +96,10 @@ interface HarnessOptions {
   records?: { root: string; planningSessionId?: string }[]
   rows?: PlanningWakeupTaskRow[]
   requests?: RepairRequest[]
+  /** Live ticket values: an entry overrides the scanned row, `null` means gone. */
+  liveTickets?: Record<string, PlanningWakeupLiveTicket | null>
+  /** Live run records by feature; absent means no run record exists. */
+  liveRuns?: Record<string, PlanningWakeupLiveRun>
   busy?: boolean
   cold?: boolean
   debounceMs?: number
@@ -104,6 +111,10 @@ interface Harness {
   warnings: string[]
   rows: PlanningWakeupTaskRow[]
   requests: RepairRequest[]
+  /** Every (workspace, feature, task) the wake re-read from a ticket file. */
+  liveTicketReads: { workspace: string; feature: string; task: string }[]
+  /** Every feature whose run record the wake re-read. */
+  liveRunReads: { workspace: string; feature: string }[]
 }
 
 function harness(options: HarnessOptions = {}): Harness {
@@ -111,6 +122,8 @@ function harness(options: HarnessOptions = {}): Harness {
   const warnings: string[] = []
   const rows = options.rows ?? []
   const requests = options.requests ?? []
+  const liveTicketReads: Harness['liveTicketReads'] = []
+  const liveRunReads: Harness['liveRunReads'] = []
   const records = options.records ?? [{ root: WORKSPACE, planningSessionId: SESSION }]
   const agent = { id: SESSION, status: options.busy === true ? 'running' : 'idle' } as unknown as Agent
   const deps: PlanningWakeupDeps = {
@@ -135,6 +148,28 @@ function harness(options: HarnessOptions = {}): Harness {
         }
       },
     },
+    live: {
+      async ticket(input) {
+        liveTicketReads.push({ workspace: input.workspace, feature: input.feature, task: input.task })
+        const overrides = options.liveTickets ?? {}
+        if (Object.prototype.hasOwnProperty.call(overrides, input.task)) {
+          return overrides[input.task] ?? undefined
+        }
+        // Default: the scanned row doubles as its own live value, so tests that
+        // are not about staleness keep exercising the normal path.
+        const row = rows.find(candidate => candidate.id === input.task)
+        return row === undefined
+          ? undefined
+          : {
+            execution: row.execution,
+            ...(row.waitsFor === undefined ? {} : { waitsFor: row.waitsFor }),
+          }
+      },
+      async run(input) {
+        liveRunReads.push({ workspace: input.workspace, feature: input.feature })
+        return options.liveRuns?.[input.feature]
+      },
+    },
     runtime: {
       agent: sessionId => (options.cold === true ? undefined : (sessionId === SESSION ? agent : undefined)),
       async prompt(request) {
@@ -146,7 +181,7 @@ function harness(options: HarnessOptions = {}): Harness {
     },
     debounceMs: options.debounceMs ?? 20,
   }
-  return { wakeup: createPlanningWakeup(deps), prompts, warnings, rows, requests }
+  return { wakeup: createPlanningWakeup(deps), prompts, warnings, rows, requests, liveTicketReads, liveRunReads }
 }
 
 async function waitFor(predicate: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
@@ -459,6 +494,122 @@ test('an empty inventory never produces a wake even when an event fired', async 
   await sleep(60)
   assert.deepEqual(result.delivered, [])
   assert.deepEqual(prompts, [])
+})
+
+test('a wake drops a ticket that already terminated even when the scan still lists it', async () => {
+  const { wakeup, prompts, liveTicketReads } = harness({
+    rows: [ticketRow('demo/01', 'blocked')],
+    liveTickets: { 'demo/01': { execution: 'done', stage: 'ended' } },
+  })
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  const result = await wakeup.flush()
+  assert.deepEqual(result.delivered, [])
+  assert.deepEqual(prompts, [], 'an all-stale inventory sends no message at all')
+  assert.deepEqual(
+    liveTicketReads,
+    [{ workspace: WORKSPACE, feature: 'demo', task: 'demo/01' }],
+    'the decision re-read the ticket file instead of trusting the scanned row',
+  )
+})
+
+test('a wake keeps only the entries that still need a person and carries their live values', async () => {
+  const { wakeup, prompts } = harness({
+    rows: [ticketRow('demo/01', 'blocked'), ticketRow('demo/02', 'blocked')],
+    liveTickets: {
+      'demo/01': { execution: 'done', stage: 'ended' },
+      'demo/02': { execution: 'needs-decision', waitsFor: 'answer', stage: 'person' },
+    },
+  })
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  const result = await wakeup.flush()
+  assert.equal(prompts.length, 1)
+  assert.equal(result.delivered.length, 1)
+  assert.deepEqual(promptItems(prompts[0]!), [{
+    kind: 'ticket',
+    workspace: WORKSPACE,
+    feature: 'demo',
+    task: 'demo/02',
+    execution: 'needs-decision',
+    waitsFor: 'answer',
+  }], 'the terminated ticket is gone and the live needs-decision value is delivered')
+  assert.match(promptText(prompts[0]!), /demo\/02 \(needs-decision, waiting for answer\)/u)
+  assert.doesNotMatch(promptText(prompts[0]!), /demo\/01/u)
+})
+
+test('settling the delivered entries sends nothing, and a newly blocked ticket is still delivered', async () => {
+  const { wakeup, prompts, rows, requests } = harness({
+    rows: [ticketRow('demo/01', 'blocked')],
+    requests: [requestRecord()],
+  })
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  wakeup.repairRequestRecorded({ workspace: WORKSPACE, requestId: 'request-1' })
+  await wakeup.flush()
+  assert.equal(prompts.length, 1)
+  assert.deepEqual(
+    promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
+    ['demo/01', 'request-1'],
+  )
+
+  // Everything the first wake named is terminal now: the ticket is done and the
+  // request is accepted. A new scan over the same stale snapshot must stay
+  // silent instead of re-delivering the old inventory.
+  rows[0] = ticketRow('demo/01', 'done')
+  requests[0] = requestRecord({ status: 'accepted' })
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  const stale = await wakeup.flush()
+  assert.deepEqual(stale.delivered, [])
+  assert.equal(prompts.length, 1, 'an all-stale wake is never delivered')
+
+  // A genuinely new blocked ticket is a new inventory and is delivered alone.
+  rows.push(ticketRow('demo/02', 'blocked'))
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'blocked' })
+  const fresh = await wakeup.flush()
+  assert.equal(prompts.length, 2)
+  assert.equal(fresh.delivered.length, 1)
+  assert.deepEqual(promptItems(prompts[1]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)), ['demo/02'])
+  assert.match(promptText(prompts[1]!), /0 open repair request\(s\)/u)
+})
+
+test('a run-derived row is delivered only while its run still needs a person', async () => {
+  const runs: Record<string, PlanningWakeupLiveRun> = { demo: { status: 'running' } }
+  const { wakeup, prompts, liveRunReads } = harness({
+    rows: [{
+      id: 'run-dispatch-failed:demo',
+      feature: 'demo',
+      execution: 'failed',
+      waitsFor: 'blocked',
+      rowKind: 'derived',
+    }],
+    liveRuns: runs,
+  })
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'failed' })
+  const stale = await wakeup.flush()
+  assert.deepEqual(stale.delivered, [])
+  assert.deepEqual(prompts, [], 'a run that moved on does not derive a wake row')
+  assert.deepEqual(liveRunReads, [{ workspace: WORKSPACE, feature: 'demo' }])
+
+  runs.demo = { status: 'stopped', stopReason: 'dispatch-failed' }
+  wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'failed' })
+  const fresh = await wakeup.flush()
+  assert.equal(prompts.length, 1)
+  assert.equal(fresh.delivered.length, 1)
+  assert.deepEqual(promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)), [
+    'run-dispatch-failed:demo',
+  ])
+})
+
+test('a stale entry beside a live one keeps the wake idempotent across unchanged scans', async () => {
+  const { wakeup, prompts } = harness({
+    rows: [ticketRow('demo/01', 'blocked'), ticketRow('demo/02', 'blocked')],
+    liveTickets: { 'demo/01': { execution: 'done', stage: 'ended' } },
+  })
+  const first = await wakeup.scan()
+  assert.equal(first.delivered.length, 1)
+  assert.deepEqual(promptItems(prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)), ['demo/02'])
+
+  const second = await wakeup.scan()
+  assert.deepEqual(second.delivered, [], 'the same filtered inventory is not delivered twice')
+  assert.equal(prompts.length, 1)
 })
 
 test('a busy Domain Lead still receives the message in queue mode', async () => {

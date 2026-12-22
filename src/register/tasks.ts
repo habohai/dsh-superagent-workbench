@@ -11,7 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { requireWorkspaceRegistration } from './shared.js'
 import type { RegisterShared } from './shared.js'
-import { createTaskOperations } from '../task-operations.js'
+import { TaskOperationError, createTaskOperations } from '../task-operations.js'
 import type { TaskOperations } from '../task-operations.js'
 import { createPlanningWakeup } from '../planning-wakeup.js'
 import type { PlanningWakeup } from '../planning-wakeup.js'
@@ -35,6 +35,7 @@ import { createWorkerPolicyRegistry } from '../worker-policy.js'
 import type { WorkerPolicyRegistry } from '../worker-policy.js'
 import { GlobalWorkerCapacityLimiter } from '../worker-capacity.js'
 import { createWorkerOperations } from '../worker-operations.js'
+import { workspaceRunStateKey } from '../workspace-run.js'
 import type { WorkerOperations } from '../worker-operations.js'
 import { registerWorkerTools } from '../worker-tools.js'
 
@@ -412,6 +413,51 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
       },
     },
     repairRequests: repairRequestStore,
+    // Real-state re-reads used to drop entries that already terminated between
+    // the need_you scan and the delivery: the ticket file, never the scan row.
+    live: {
+      async ticket(input) {
+        const tasks = taskOperationsRef.current
+        if (tasks === undefined) {
+          throw new Error('superagent-workbench: the planning wake-up ran before TaskOperations were created')
+        }
+        let result
+        try {
+          result = await tasks.read({
+            agent: input.agent,
+            workspace: input.workspace,
+            feature: input.feature,
+            task: input.task,
+          })
+        } catch (error) {
+          // A ticket that no longer resolves is gone, not unreadable: the wake
+          // must drop it instead of failing open on a deleted / renamed ticket.
+          if (error instanceof TaskOperationError
+            && (error.code === 'task-not-found'
+              || error.code === 'feature-not-found'
+              || error.code === 'task-id-ambiguous'
+              || error.code === 'invalid-task-id')) {
+            return undefined
+          }
+          throw error
+        }
+        return {
+          execution: result.task.execution,
+          ...(result.task.waitsFor === undefined ? {} : { waitsFor: result.task.waitsFor }),
+          stage: result.task.stage,
+        }
+      },
+      async run(input) {
+        // Read the run state again instead of trusting the scanned derived row.
+        const state = await shared.runStore.read()
+        const record = state.runs[workspaceRunStateKey(input.workspace, input.feature)]
+        if (record === undefined) return undefined
+        return {
+          status: record.status,
+          ...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
+        }
+      },
+    },
     runtime: {
       agent: sessionId => ctx.agents.get(SessionId(sessionId)),
       prompt: (request, signal) => ctx.sessionController.prompt(request, signal),
