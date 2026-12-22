@@ -22,6 +22,17 @@ const CONTEXT_TOOL = 'superagent_context'
 const REVIEW_TOOL = 'superagent_review'
 const REVIEW_HEADING = '# Read-only auxiliary review'
 
+/** A complete finding-task draft: a review ticket missing any field is refused. */
+function findingTask(title, overrides = {}) {
+  return {
+    title,
+    docsDomain: ['runs'],
+    writeScope: ['src/header.ts'],
+    acceptance: ['The finding is resolved and covered by a test.'],
+    ...overrides,
+  }
+}
+
 let host
 let ctx
 let LlmAdapter
@@ -397,24 +408,47 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false)
   assert.equal((await readdir(join(workspace, '.scratch', 'demo', 'issues'))).length, 1)
 
+  const incompleteFindingTask = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
+    verdict: 'findings',
+    summary: 'Findings review with an incomplete finding Task.',
+    findings: ['The header validation is missing.'],
+    findingTasks: [{ title: 'Validate the header input' }],
+  }))
+  assert.equal(incompleteFindingTask.isError, true, 'a findingTask missing docsDomain/writeScope/acceptance is refused')
+  assert.match(incompleteFindingTask.text, /docsDomain|writeScope|acceptance/)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'reviews')), false,
+    'the refused findings review records nothing')
+  assert.equal((await readdir(join(workspace, '.scratch', 'demo', 'issues'))).length, 1,
+    'the refused findingTask creates no ticket')
+
   const findings = [
     'The header input validation required by the Task acceptance criteria is missing.',
     'The spec asks for a documented test command that the completed Task did not record.',
+  ]
+  const findingDrafts = [
+    {
+      title: 'Validate the header input',
+      whatToBuild: 'Add input validation for the header and cover it with tests.',
+      docsDomain: ['tasks', 'client'],
+      writeScope: ['src/header.ts', 'src/client/run-activity.tsx', 'test/header.test.ts'],
+      acceptance: [
+        'Invalid header input is rejected with a readable error.',
+        'A test covers valid and invalid header input.',
+      ],
+    },
+    {
+      title: 'Record the documented test command',
+      whatToBuild: 'Document the test command required by the spec acceptance criteria.',
+      docsDomain: ['runs'],
+      writeScope: ['docs/detail/runs.md', 'docs/detail/runs.en.md'],
+      acceptance: ['The documented test command matches the spec acceptance criteria.'],
+    },
   ]
   const recorded = await callTool(ctx, agent, REVIEW_TOOL, reviewRecord({
     verdict: 'findings',
     summary: 'The implementation is incomplete against two acceptance criteria.',
     findings,
-    findingTasks: [
-      {
-        title: 'Validate the header input',
-        whatToBuild: 'Add input validation for the header and cover it with tests.',
-      },
-      {
-        title: 'Record the documented test command',
-        whatToBuild: 'Document the test command required by the spec acceptance criteria.',
-      },
-    ],
+    findingTasks: findingDrafts,
   }))
   assert.equal(recorded.isError, false, recorded.text)
   const value = recorded.result.value
@@ -431,6 +465,44 @@ test('review findings create new Tasks and a human-readable closeout without tou
   assert.equal(issueFiles.length, 3, 'one new Task ticket per finding task')
   assert.ok(issueFiles.includes('02-validate-the-header-input.md'))
   assert.ok(issueFiles.includes('03-record-the-documented-test-command.md'))
+  const firstFindingTicket = await readFile(
+    join(workspace, '.scratch', 'demo', 'issues', '02-validate-the-header-input.md'),
+    'utf8',
+  )
+  assert.match(firstFindingTicket, /^\*\*Docs domain:\*\* tasks, client$/m,
+    'the review-generated ticket carries its Docs domain line')
+  assert.match(
+    firstFindingTicket,
+    /^\*\*写范围：\*\* `src\/header\.ts`、`src\/client\/run-activity\.tsx`、`test\/header\.test\.ts`$/m,
+    'the review-generated ticket carries its write scope paths',
+  )
+  assert.match(firstFindingTicket, /^## 验收$/m, 'the review-generated ticket carries its acceptance section')
+  for (const criterion of findingDrafts[0].acceptance) {
+    assert.ok(firstFindingTicket.includes(`- [ ] ${criterion}`), `the acceptance item is written: ${criterion}`)
+  }
+  const secondFindingTicket = await readFile(
+    join(workspace, '.scratch', 'demo', 'issues', '03-record-the-documented-test-command.md'),
+    'utf8',
+  )
+  assert.match(secondFindingTicket, /^\*\*Docs domain:\*\* runs$/m)
+  assert.match(secondFindingTicket, /^\*\*写范围：\*\* `docs\/detail\/runs\.md`、`docs\/detail\/runs\.en\.md`$/m)
+  assert.match(secondFindingTicket, /^## 验收$/m)
+
+  const schedulingWake = await import(pathToFileURL(join(host.workspace, 'lib', 'scheduling-wake.js')).href)
+  const derived = schedulingWake.deriveTaskPlanFromTicket({
+    feature: 'demo',
+    taskId: 'demo/02',
+    title: 'Validate the header input',
+    content: firstFindingTicket,
+    repoSlots: ['repo-a'],
+  })
+  assert.equal(derived.kind, 'plan', 'the review-generated finding ticket yields a Task Packet')
+  assert.deepEqual(
+    derived.plan.repos[0]?.writablePaths,
+    ['src/client/run-activity.tsx', 'src/header.ts', 'test/header.test.ts'],
+    'the Task Packet writablePaths cover every file the ticket mentions',
+  )
+
   const reviewFile = await readFile(join(workspace, value.review.file), 'utf8')
   assert.match(reviewFile, /Verdict:\*\* findings/)
   for (const finding of findings) assert.ok(reviewFile.includes(finding))
@@ -480,16 +552,7 @@ test('review findings create new Tasks and a human-readable closeout without tou
     verdict: 'findings',
     summary: 'The implementation is incomplete against two acceptance criteria.',
     findings,
-    findingTasks: [
-      {
-        title: 'Validate the header input',
-        whatToBuild: 'Add input validation for the header and cover it with tests.',
-      },
-      {
-        title: 'Record the documented test command',
-        whatToBuild: 'Document the test command required by the spec acceptance criteria.',
-      },
-    ],
+    findingTasks: findingDrafts,
   }))
   assert.equal(repeat.isError, false, repeat.text)
   assert.equal(repeat.result.value.alreadyRecorded, true)
@@ -618,7 +681,7 @@ test('a main-session pass review settles a run left in needs-decision and remove
     verdict: 'findings',
     summary: 'The first overall review found one gap.',
     findings: ['The header validation still needs a follow-up Task.'],
-    findingTasks: [{ title: 'Follow up the header validation' }],
+    findingTasks: [findingTask('Follow up the header validation')],
   }))
   assert.equal(findings.isError, false, findings.text)
   assert.deepEqual([...findings.result.value.createdTaskIds], ['demo/02'])
@@ -940,6 +1003,53 @@ test('an auxiliary reviewer is read-only, has no Task ticket, and records the re
     'the review itself modifies no implementation')
 })
 
+test('an auxiliary reviewer findingTasks are stored with Docs domain, write scope and acceptance', async () => {
+  const provider = nextProvider('auxiliary-findings')
+  registerAdapter(provider, providerHandler({
+    worker: scriptedWorker(),
+    reviewer: async function* () {
+      yield* emitStructured({
+        verdict: 'findings',
+        summary: 'The auxiliary review found one gap.',
+        findings: ['The header validation is missing.'],
+        findingTasks: [{
+          title: 'Validate the header input',
+          whatToBuild: 'Add input validation for the header and cover it with tests.',
+          docsDomain: ['tasks'],
+          writeScope: ['src/header.ts'],
+          acceptance: ['Invalid header input is rejected with a readable error.'],
+        }],
+      })
+    },
+  }))
+  const { workspace, agent } = await createBoundWorkspace('review-aux-findings', provider)
+  await mkdir(join(workspace, '.scratch', 'demo'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'demo', 'spec.md'), '# Spec placeholder\n', 'utf8')
+  await writeTicket(workspace, 'demo', '01-build-header.md', ticketBody('01', 'Build header'))
+  await runFeature(agent, 'demo', ['01'])
+
+  const result = await callTool(ctx, agent, REVIEW_TOOL, {
+    action: 'auxiliary',
+    feature: 'demo',
+    reviewer: 'aux-findings',
+  })
+  assert.equal(result.isError, false, result.text)
+  const value = result.result.value
+  assert.equal(value.outcome, 'recorded')
+  assert.equal(value.review.verdict, 'findings')
+  assert.deepEqual([...value.createdTaskIds], ['demo/02'])
+  const ticket = await readFile(
+    join(workspace, '.scratch', 'demo', 'issues', '02-validate-the-header-input.md'),
+    'utf8',
+  )
+  assert.match(ticket, /^\*\*Docs domain:\*\* tasks$/m,
+    'the auxiliary-route finding ticket carries its Docs domain line')
+  assert.match(ticket, /^\*\*写范围：\*\* `src\/header\.ts`$/m,
+    'the auxiliary-route finding ticket carries its write scope')
+  assert.match(ticket, /^## 验收$/m, 'the auxiliary-route finding ticket carries its acceptance section')
+  assert.ok(ticket.includes('- [ ] Invalid header input is rejected with a readable error.'))
+})
+
 test('a review can be recorded in the PR review directory when a PR already exists', async () => {
   const provider = nextProvider('pr')
   registerAdapter(provider, providerHandler({ worker: scriptedWorker() }))
@@ -1070,7 +1180,7 @@ test('a findings review never converges a stopped verification-failed run', asyn
     verdict: 'findings',
     summary: 'The overall review still finds a gap.',
     findings: ['The header validation needs a follow-up Task.'],
-    findingTasks: [{ title: 'Follow up the header validation' }],
+    findingTasks: [findingTask('Follow up the header validation')],
   }))
   assert.equal(findings.isError, false, findings.text)
   assert.equal(findings.result.value.review.verdict, 'findings')
