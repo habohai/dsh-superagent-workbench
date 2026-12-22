@@ -97,6 +97,13 @@
 - **去重不被削弱**：勿扰期间入队的条目仍走 01/03 的 `needsSend`；同一版本重复提交不会入队第二次，digest 真正送达后由 `sendMany` 逐条 `markSent`，之后再提交同一版本是 `suppressed`，不会「先攒着、以后再补发一遍」。
 - **Host 接线与测试**：`src/index.ts` 已把 `effective.notify`（含 `quietHours`）传给 policy，`tick` 仍挂在 `startPortfolioAutoScheduler` 的既有 interval 上，没有新增定时器。`test/notification-quiet-hours.test.ts` 覆盖跨零点、start 含 / end 不含、`allow: []` 与放行列表、`perChat` 只影响该群、`enabled: false`、10 条夜间事件只出 1 条且每 feature ≤ 2 行、08:00 前后边界、以及入队事件在 digest 后不重发；`test/host/progress-notify.test.mjs` 用真实 Host 验证夜间 `needs-human` 立即发、另外两类在 08:00 tick 合并成一条 digest；`test/config.test.ts` 覆盖新默认值与非法 `HH:MM` / allow / 时区拒绝。
 
+### 飞书网关 ConversationDirectory 适配器（notify-binding/01）
+
+- **只读网关绑定表**：`createFeishuConversationDirectory`（`src/conversation-directory.ts`）每次调用重读 `$DSH_HOME/feishu-bot/binding-state.v2.jsonl` 与 `chats.json`，把网关的 `bind` / `unbind` 追加日志折成当前 grant：`candidate` 与 `replaced` 历史记录忽略；`unbind` 清掉该会话的全部 bot grant；换了 Session 的 `bind` 把 grant 重置给新 owner。缺 `botId` 的迁移旧记录按当前 gateway bot 计（与网关的 defaultBotId 一致）。没有写路径，不改网关。
+- **唯一可通知目标**：只列「总控 Session（`portfolio-controller.json` 的 `controller.sessionId`）+ gateway 当前 bot（habo-assistant 配置的 `botOpenId`）+ `chats.json` 里 `kind: "p2p"`」的 active grant。`listBySession` 对其它 Session 永远返回 `[]`；`resolve` / `canSend` 只在这个集合内命中（`threadId` 的 p2p 话题也算 p2p，按 `chatId::threadId` 精确匹配）；群（group）、别的 Session、别的 bot 都是未绑定。多个 p2p 由既有 `notify-operations` 报 `notify-conversation-ambiguous` 并列出候选（`chatId` 可指定一个）。
+- **降级**：状态文件缺失、不可读、行 / 整个 JSON 解析失败、`chats.json` 没有可确认的 p2p kind、读不到 controller Session、读不到 botOpenId 或 loader 失败都按未绑定返回（`[]` / `undefined` / `false`），不抛异常；损坏的日志行只跳过该行。`src/index.ts` 用 `createFeishuConversationDirectory` 替换 `createEmptyConversationDirectory()`：controller 读 `shared.portfolioControllerStore.read()`，bot / stateDir 经公开 Cordis loader 的 `habo-assistant` 条目懒读（`configuredFeishuGateway`，缺省 stateDir 为 `$DSH_HOME/feishu-bot`），所以网关晚于本插件激活也能命中。
+- **测试**：`test/notify-operations.test.ts` 覆盖只命中总控 gateway-bot p2p（群 / 别 Session / 别 bot / candidate / replaced / unbind 不命中）、日志最新操作与 grant 语义、`on` 成功写订阅、只有群绑定 → `notify-conversation-unbound` 且不写、多个 p2p → `notify-conversation-ambiguous` 列候选且不写、`canSend` 随日志实时变化、缺文件 / 坏 JSON / 坏 chats / 抛错 controller 的降级，以及 `configuredFeishuGateway` 只认 active 的 habo-assistant loader 条目。
+
 ### 运行中吸收中途定稿的票（agent-robustness/34）
 
 - 在飞的 run 不再等当前集成 / 验证排空才看见中途定稿的票，计划外的新票也不再停掉整条 run。run 阻塞在 `waiting-integration` 时，循环把排队请求与调度唤醒 tick（`src/scheduling-wake.ts`）一起 race，并按配置的 `run.heartbeatIntervalMs` 节奏重读派生图（票图 + spec 的 `Depends on`）。排队中的验证既不取消也不重复提交：它照常完成，结果照常写回票。
