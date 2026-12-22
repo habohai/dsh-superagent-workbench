@@ -1467,7 +1467,6 @@ function dependencyScan(
     grants: grantStore(),
     dependencyReaders: {
       readReview: readers.readReview ?? (async () => undefined),
-      readRunStatus: async () => undefined,
       ...(readers.isArchived === undefined ? {} : { isArchived: readers.isArchived }),
     },
   }

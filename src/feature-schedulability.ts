@@ -474,8 +474,6 @@ export interface FeatureDependencyProviderFacts {
    * stays a one-way lock instead of regressing the dependent.
    */
   reviewed?: boolean
-  /** Whether the provider's latest run record finished `completed`. */
-  finished?: boolean
 }
 
 /** One provider of a declared dependency, for the readable progress line. */
@@ -511,13 +509,14 @@ export interface FeatureDependencyStatus {
  * precondition). `reviewed` is the durable lock: a `pass` review whose
  * reviewed tickets are all done keeps satisfying the dependency after the
  * provider adds a new ticket, so the dependent never falls back to waiting.
+ * A completed run record alone is never satisfaction: the provider must have
+ * passed an overall review (or be archived).
  * @param provider - the provider's derived ticket / review / archive facts.
  * @returns true when the dependency on this provider is satisfied.
  */
 export function featureDependencyProviderSatisfied(provider: FeatureDependencyProviderFacts): boolean {
   if (provider.archived === true) return true
   if (provider.reviewed === true) return true
-  if (provider.finished === true) return true
   return false
 }
 
