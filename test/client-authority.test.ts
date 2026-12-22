@@ -1464,3 +1464,44 @@ test('the post-grant dispatch copy exists in both languages for every reason', (
   assert.match(zhMessages['authority.dispatch.ready'], /自动调度派发/u)
   assert.match(zhMessages['authority.dispatch.ready'], /不承诺立即/u)
 })
+
+test('an archived featureState is never listed as an authority option, and its tickets stay off the ticket board', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'archived-one',
+      hasSpec: true,
+      stage: 'done',
+      flags: ['archived'],
+      counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+      tasks: [
+        { id: 'archived-one/01', number: '01', title: 'Archived ticket', execution: 'running', stage: 'working' },
+      ],
+    },
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [{ root: '/w/one', title: 'One', features: ['archived-one', 'alpha'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.ok(selectedRadio)
+    await click(selectedRadio)
+
+    assert.equal(section.querySelector('[data-authority-feature-row="archived-one"]'), null,
+      'an archived feature never appears in the authority feature list')
+    assert.equal(section.querySelector('[data-authority-feature="archived-one"]'), null)
+    assert.ok(section.querySelector('[data-authority-feature-row="alpha"]'),
+      'the active neighbour keeps its normal row')
+    assert.equal(container.querySelector('[data-ticket-stage-row="archived-one/01"]'), null,
+      'the ticket board skips an archived featureState')
+    assert.equal(container.querySelector('[data-schedulability-row="archived-one"]'), null,
+      'the schedulability list skips an archived featureState')
+  })
+})

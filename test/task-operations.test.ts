@@ -996,3 +996,43 @@ test('a running ticket holds the same file across features of one Workspace, not
     assert.deepEqual([...betaAfter.ready].sort(), ['beta/01', 'beta/02'])
   })
 })
+
+test('an archived feature never reaches need_you, even through a surviving run record', async () => {
+  await withHome('task-archived-need-you', async (root, tasks, agent) => {
+    await writeFeature(root, 'live', [
+      { number: '01', execution: 'blocked' },
+      { number: '02' },
+    ])
+    await writeFeature(root, 'gone', [
+      { number: '01', execution: 'blocked' },
+      { number: '02' },
+    ])
+    await writeFile(
+      join(root, '.scratch', 'gone', '.archive.json'),
+      `${JSON.stringify({ archivedAt: '2026-12-22T00:00:00.000Z', archivedBy: 'planning-session' })}\n`,
+      'utf8',
+    )
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'gone')] = {
+        workspace: root,
+        feature: 'gone',
+        planningSessionId: 'planning-session',
+        status: 'stopped',
+        stopReason: 'dispatch-failed',
+        stopMessage: 'Task gone/01 could not be prepared.',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const needYou = await tasks.needYou({ agent })
+    assert.deepEqual(
+      needYou.tasks.map(task => task.id),
+      ['live/01', 'authorization:live'],
+      'neither the archived ticket / authorization row nor its derived run row is listed',
+    )
+  })
+})

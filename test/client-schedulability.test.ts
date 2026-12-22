@@ -193,6 +193,56 @@ function runnable(name: string): FeatureOption {
   }
 }
 
+function doneFeature(name: string): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'done',
+    flags: [],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    schedulability: { feature: name, schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+  }
+}
+
+function unreviewedFeature(name: string): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'unreviewed',
+    flags: [],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    schedulability: { feature: name, schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+  }
+}
+
+function archivedFeature(name: string, tasks?: StageTask[]): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'done',
+    flags: ['archived'],
+    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+    ...(tasks === undefined ? {} : { tasks }),
+    schedulability: { feature: name, schedulable: false, reason: 'archived', nextStep: 'none' },
+  }
+}
+
+function dependencyWaiting(name: string): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: 2, done: 1, blocked: 0, ready: 0 },
+    schedulability: {
+      feature: name,
+      schedulable: false,
+      reason: 'dependency-waiting',
+      nextStep: 'wait',
+    },
+  }
+}
+
 function jsonResponse(value: unknown, status = 200) {
   return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(value) }
 }
@@ -419,6 +469,94 @@ test('another Session role renders no schedulability section', async () => {
   }, async ({ container }) => {
     assert.ok(container.querySelector('[data-other-view]'))
     assert.equal(container.querySelector('[data-schedulability]'), null)
+  })
+})
+
+test('done and archived features leave the schedulability list; unreviewed gets only the review hint; a filtered-empty Workspace is not reported as spec-less', async () => {
+  const mod = loadClient()
+  const zh = mod.messages.zh
+  const en = mod.messages.en
+  await withPanel({
+    role: 'controller',
+    workspaces: [
+      workspaceOption('/w/one', 'One', [
+        doneFeature('done-feature'),
+        unreviewedFeature('unreviewed-feature'),
+        runnable('ready-feature'),
+        archivedFeature('archived-feature', [
+          { id: 'archived-feature/01', number: '01', title: 'Still working', execution: 'running', stage: 'working' },
+        ]),
+        dependencyWaiting('waiting-feature'),
+      ]),
+      workspaceOption('/w/two', 'Two', [doneFeature('done-only')]),
+      workspaceOption('/w/three', 'Three', [doneFeature('done-three'), specMissing('empty-three')]),
+    ],
+  }, async ({ container, rerender }) => {
+    assert.equal(container.querySelector('[data-schedulability-row="done-feature"]'), null,
+      'a done feature never gets a schedulability row')
+    assert.equal(container.querySelector('[data-schedulability-row="done-only"]'), null)
+    assert.equal(container.querySelector('[data-schedulability-row="archived-feature"]'), null,
+      'an archived featureState is never a schedulability option')
+
+    // Still-schedulable and genuinely waiting features render exactly as before.
+    const readyRow = container.querySelector('[data-schedulability-row="ready-feature"]')
+    assert.ok(readyRow)
+    assert.equal(
+      readyRow.querySelector('[data-schedulability-verdict]')?.textContent?.trim(),
+      zh['schedulability.schedulable'],
+    )
+    assert.equal(
+      readyRow.querySelector('[data-schedulability-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.none'],
+    )
+    const waitingRow = container.querySelector('[data-schedulability-row="waiting-feature"]')
+    assert.ok(waitingRow)
+    assert.equal(waitingRow.getAttribute('data-schedulability-reason'), 'dependency-waiting')
+    assert.equal(
+      waitingRow.querySelector('[data-schedulability-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.wait'],
+    )
+
+    // Unreviewed: a review hint only — no misleading draft / Blocked-by advice.
+    const unreviewedRow = container.querySelector('[data-schedulability-row="unreviewed-feature"]')
+    assert.ok(unreviewedRow)
+    assert.equal(unreviewedRow.querySelector('[data-schedulability-next-step]'), null)
+    assert.equal(
+      unreviewedRow.querySelector('[data-schedulability-review-hint]')?.textContent?.trim(),
+      zh['schedulability.unreviewed.hint'],
+    )
+    assert.doesNotMatch(unreviewedRow.textContent ?? '', /定稿 draft 票|解除 Blocked by|superagent_task set_execution/u)
+    assert.match(unreviewedRow.textContent ?? '', /评审/u)
+
+    // /w/two had features, but all were filtered away: no false "no spec".
+    const closedOnly = container.querySelector('[data-schedulability-workspace="/w/two"]')
+    assert.ok(closedOnly, 'the Workspace block stays visible')
+    assert.equal(closedOnly.querySelector('[data-schedulability-workspace-no-spec]'), null)
+    assert.equal(closedOnly.querySelector('[data-schedulability-workspace-empty]'), null)
+    assert.equal(closedOnly.querySelector('[data-schedulability-row]'), null)
+
+    // /w/three still has one visible spec-less feature: count only the visible one.
+    const withSpecMissing = container.querySelector('[data-schedulability-workspace="/w/three"]')
+    assert.ok(withSpecMissing)
+    assert.equal(
+      withSpecMissing.querySelector('[data-schedulability-workspace-no-spec]')?.textContent?.trim(),
+      zh['schedulability.workspace.noSpec'].replace('{count}', '1'),
+    )
+
+    // An archived featureState's tickets do not reappear on the ticket board.
+    assert.equal(container.querySelector('[data-ticket-stage-row="archived-feature/01"]'), null)
+    assert.equal(container.querySelector('[data-ticket-stages]'), null)
+
+    // zh / en copy from the same dictionary.
+    await rerender(translator(en))
+    assert.equal(
+      container.querySelector('[data-schedulability-review-hint]')?.textContent?.trim(),
+      en['schedulability.unreviewed.hint'],
+    )
+    assert.match(
+      container.querySelector('[data-schedulability-row="unreviewed-feature"]')?.textContent ?? '',
+      /overall review/iu,
+    )
   })
 })
 
