@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import {
+  DIRTY_WORKTREE_AFTER_VERIFICATION,
   extractVerificationFailures,
   failureSummaryText,
+  previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
   summarizeCommandOutput,
+  verificationGateResult,
 } from '../src/task-verification.js'
 import type { VerificationRepoResult } from '../src/task-verification.js'
 
@@ -138,5 +141,107 @@ describe('post-integration verification failure evidence', () => {
     assert.equal(results[0]?.logPath, undefined)
     assert.equal(existsSync(join(workspace, '.scratch', 'demo', 'verifications')), false)
     assert.equal(summarizeCommandOutput('all good', ''), 'all good')
+  })
+})
+
+describe('dirty-worktree verification verdicts', () => {
+  /** One recorded verdict summary in the shape the gate writes. */
+  function verdictSummary(prefix: string, rerunFacts: string): string {
+    return `${prefix}: ${DIRTY_WORKTREE_AFTER_VERIFICATION} (exitCode: 0); changed files: ?? verify-dirty.txt${rerunFacts}`
+  }
+
+  test('a blocked verdict whose command exited 0 on a dirty worktree spends the one re-run', () => {
+    const entries = [{
+      execution: 2,
+      status: 'blocked',
+      reference: 'verification:01-first',
+      summary: verdictSummary('Post-integration verification superseded for Task 01-first', '; not a code failure'),
+    }]
+    assert.equal(previousDirtyWorktreeVerdict('01-first', entries), true)
+  })
+
+  test('a HEAD move, a genuine failure, a pass and another ticket never spend it', () => {
+    const headMove = {
+      execution: 2,
+      status: 'blocked',
+      reference: 'verification:01-first',
+      summary: 'Post-integration verification superseded for Task 01-first: HEAD moved while verification ran',
+    }
+    const genuineFailure = {
+      execution: 2,
+      status: 'blocked',
+      reference: 'verification:01-first',
+      summary: `Post-integration verification failed for Task 01-first: exit 1 in 10ms; ${DIRTY_WORKTREE_AFTER_VERIFICATION}: ?? x.txt`,
+    }
+    const passed = {
+      execution: 2,
+      status: 'done',
+      reference: 'verification:01-first',
+      summary: 'Post-integration verification passed',
+    }
+    const otherTicket = {
+      execution: 3,
+      status: 'blocked',
+      reference: 'verification:02-second',
+      summary: verdictSummary('Post-integration verification superseded for Task 02-second', ''),
+    }
+    assert.equal(previousDirtyWorktreeVerdict('01-first', []), false)
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [headMove]), false)
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [genuineFailure]), false,
+      'a non-zero exit is never re-readable as the re-runnable dirty case')
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [passed]), false)
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [otherTicket]), false)
+  })
+
+  test('the highest-numbered verification entry decides, and the evidence text counts too', () => {
+    const superseded = {
+      execution: 2,
+      status: 'blocked',
+      reference: 'verification:01-first',
+      summary: verdictSummary('Post-integration verification superseded for Task 01-first', ''),
+    }
+    const passedAfter = {
+      execution: 4,
+      status: 'done',
+      reference: 'verification:01-first',
+      summary: 'Post-integration verification passed',
+    }
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [superseded, passedAfter]), false,
+      'a later pass resets the dirty verdict')
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [
+      { ...superseded, execution: 5 },
+      passedAfter,
+    ]), true, 'the entry number, not the array position, wins')
+
+    const evidenceOnly = {
+      execution: 5,
+      status: 'blocked',
+      reference: 'verification:01-first',
+      summary: 'Post-integration verification superseded for Task 01-first',
+      verification: [verdictSummary('Post-integration verification for repository "repo-a" is superseded', '')],
+    }
+    assert.equal(previousDirtyWorktreeVerdict('01-first', [evidenceOnly]), true,
+      'the persisted evidence lines carry the same facts as the summary')
+  })
+
+  test('the dirty supersede aggregates to superseded and the two-strike fallback to failed', () => {
+    const superseded = verificationGateResult([failedRepo({
+      status: 'superseded',
+      exitCode: 0,
+      supersedeReason: 'dirty-worktree',
+      dirtyPaths: ['?? verify-dirty.txt'],
+      summary: verdictSummary('superseded for repository "repo-a"', ''),
+    })])
+    assert.equal(superseded.outcome, 'superseded')
+    assert.deepEqual(superseded.unresolved, [], 'a dirty supersede is not an unresolved failure')
+
+    const fallback = verificationGateResult([failedRepo({
+      status: 'failed',
+      exitCode: 0,
+      dirtyPaths: ['?? verify-dirty.txt'],
+      summary: verdictSummary('failed for repository "repo-a"', '; the automatic re-run also found the worktree dirty'),
+    })])
+    assert.equal(fallback.outcome, 'failed')
+    assert.equal(fallback.unresolved.length, 1)
   })
 })

@@ -7,8 +7,11 @@
  * from the plugin Config (per repository slot with its own timeout) and never
  * from the Task Packet's free-text testEnvironment. A verification run never
  * changes the git scene: the requirement worktree must still be clean and on
- * the same HEAD afterwards, otherwise the gate reports failure instead of
- * counting as passed.
+ * the same HEAD afterwards. A moved HEAD or a worktree that became dirty while
+ * a passing command ran is a superseded verdict, not a code failure: nothing
+ * was proven about the merged result, so the Host re-runs verification once
+ * (shared one-re-run budget) and only a second consecutive dirty verdict falls
+ * back to a failure.
  */
 
 import { spawn } from 'node:child_process'
@@ -53,19 +56,35 @@ export const VERIFICATION_REFERENCE_PREFIX = 'verification:'
 /** First words of every evidence line the gate writes into a ticket. */
 export const VERIFICATION_EVIDENCE_PREFIX = 'Post-integration verification'
 
+/**
+ * Stable phrase the gate writes when the judged command exited 0 but the
+ * requirement worktree was dirty afterwards. The next verification reads it
+ * from the ticket's Execution entries to spend the one dirty-worktree re-run.
+ */
+export const DIRTY_WORKTREE_AFTER_VERIFICATION = 'the requirement worktree is not clean after verification'
+
+/** Why a repository verification verdict is superseded. */
+export type VerificationSupersedeReason = 'head-move' | 'dirty-worktree'
+
 /** Outcome of one repository verification attempt. */
 export type VerificationRepoStatus =
   | 'passed'
   | 'failed'
   | 'timeout'
+  /**
+   * The requirement worktree was already dirty before the command could run,
+   * so nothing was verified. Kept as a failure: no passing verdict exists.
+   */
   | 'dirty'
   | 'invalid-config'
   | 'not-configured'
   | 'skipped'
   /**
-   * The requirement HEAD moved while the command ran (another feature merged
-   * into the same requirement worktree), so the verdict belongs to a tree that
-   * no longer exists. Not a code failure: the result needs a re-run.
+   * The verdict was invalidated while the command ran, so it belongs to a
+   * scene that no longer exists. Not a code failure: another feature advanced
+   * the requirement HEAD (`head-move`) or a concurrent change left the
+   * worktree dirty after a passing command (`dirty-worktree`); the result
+   * needs the one automatic re-run.
    */
   | 'superseded'
 
@@ -100,6 +119,18 @@ export interface VerificationRepoResult {
    * the command; the verdict then belongs to the last attempt only.
    */
   headMoves?: VerificationHeadMove[]
+  /**
+   * Why the verdict is superseded: another feature advanced the requirement
+   * HEAD, or a concurrent change dirtied the worktree after a passing command.
+   * Present exactly for a `superseded` status.
+   */
+  supersedeReason?: VerificationSupersedeReason
+  /**
+   * Workspace-relative changed paths that made a `superseded` (or the
+   * two-strike `failed`) verdict dirty. Present only when a passing command
+   * left the worktree dirty; a genuine failure keeps its old summary shape.
+   */
+  dirtyPaths?: string[]
   /** One-line, human-readable result summary. */
   summary: string
   /**
@@ -448,6 +479,74 @@ function dirtyText(paths: readonly string[]): string {
   return `${shown.join('; ')}${more}`
 }
 
+/** The subset of one Execution entry the dirty-worktree re-run budget reads. */
+export interface VerificationVerdictEntryLike {
+  /** Entry number; the highest-numbered matching entry wins. */
+  execution?: number
+  status: string
+  reference?: string
+  summary?: string
+  verification?: readonly string[]
+  continuation?: string
+}
+
+/**
+ * Whether the Task's latest verification verdict already ended with a passing
+ * command on a dirty requirement worktree. Such a Task has spent its one
+ * automatic dirty-worktree re-run: another dirty verdict is the failure
+ * fallback instead of a second supersede, so the rescheduling loop is bounded.
+ * @param taskId - Task id the verification entry belongs to.
+ * @param entries - the Task's append-only Execution entries.
+ * @returns true when the latest `verification:<Task>` verdict is a dirty pass.
+ */
+export function previousDirtyWorktreeVerdict(
+  taskId: string,
+  entries: readonly VerificationVerdictEntryLike[],
+): boolean {
+  const reference = `${VERIFICATION_REFERENCE_PREFIX}${taskId}`
+  let latest: VerificationVerdictEntryLike | undefined
+  for (const entry of entries) {
+    if ((typeof entry.reference === 'string' ? entry.reference : '') !== reference) continue
+    if (latest === undefined || (entry.execution ?? 0) >= (latest.execution ?? 0)) latest = entry
+  }
+  return latest !== undefined && isDirtyWorktreeVerdict(latest)
+}
+
+/**
+ * Whether one verification verdict says the command passed yet the worktree
+ * was dirty. The gate writes both the stable phrase and the explicit
+ * `exitCode: 0`, so a genuine non-zero-exit failure with dirty paths is never
+ * mistaken for the re-runnable case.
+ * @param entry - one ticket Execution entry.
+ * @returns true for a dirty-worktree verdict.
+ */
+function isDirtyWorktreeVerdict(entry: VerificationVerdictEntryLike): boolean {
+  if (entry.status !== 'blocked') return false
+  const haystack = [entry.summary ?? '', entry.continuation ?? '', ...(entry.verification ?? [])].join('\n')
+  return haystack.includes(DIRTY_WORKTREE_AFTER_VERIFICATION) && haystack.includes('exitCode: 0')
+}
+
+/**
+ * Explain a dirty-worktree verdict in one line for a ticket record. The first
+ * verdict says the result is superseded and that the Host re-runs verification
+ * once; the two-strike fallback says the automatic re-run also found the
+ * worktree dirty. Both name the changed files and the exit code, and neither
+ * reads as a code failure.
+ * @param paths - changed paths observed after the command.
+ * @param rerun - true when this is the second consecutive dirty verdict.
+ * @returns the sentence.
+ */
+function dirtyWorktreeVerdictText(paths: readonly string[], rerun: boolean): string {
+  const facts = `${DIRTY_WORKTREE_AFTER_VERIFICATION} (exitCode: 0); changed files: ${dirtyText(paths)}`
+  return rerun
+    ? `the command exited 0 but ${facts}; the automatic re-run also found the worktree dirty, `
+      + 'so the Host reports this as a failure and stops: it is an environment problem, not a code failure, '
+      + 'the merged scene is preserved, and a person must clean the named paths before the next verification'
+    : `the command exited 0 but ${facts}; this is not a code failure: a concurrent change dirtied the `
+      + 'requirement worktree while the command ran, so the Host re-runs verification once after the next '
+      + 'authorization and the merged scene is preserved'
+}
+
 /**
  * Run the configured verification for one requirement worktree and check that
  * the worktree is still clean and on the same HEAD afterwards.
@@ -462,6 +561,12 @@ export async function verifyRequirementWorktree(input: {
   signal?: AbortSignal
   /** Receives the judged command run's captured output for the failure log. */
   onOutput?: (output: VerificationOutput) => void
+  /**
+   * True when this Task's previous verification verdict already ended with a
+   * passing command on a dirty worktree. The one automatic re-run is spent, so
+   * a second dirty verdict is the failure fallback instead of a supersede.
+   */
+  dirtyWorktreeRerun?: boolean
 }): Promise<VerificationRepoResult> {
   const base = {
     repo: input.repo,
@@ -508,6 +613,7 @@ export async function verifyRequirementWorktree(input: {
       command,
       timeoutMs,
       durationMs: 0,
+      dirtyPaths: before.dirtyPaths ?? [],
       summary: `The requirement worktree is not clean before verification: ${dirtyText(before.dirtyPaths ?? [])}. The command did not run.`,
     }
   }
@@ -554,25 +660,46 @@ export async function verifyRequirementWorktree(input: {
     headMoves.push({ from: headBefore, to: after.head })
     superseded = true
   }
-  if (!superseded && (after.dirtyPaths ?? []).length > 0) {
+  const dirtyAfter = superseded ? [] : (after.dirtyPaths ?? [])
+  // A command that exited 0 but left the worktree dirty proves nothing about the
+  // merged result: someone or something touched the requirement worktree while
+  // the command ran. The first such verdict is superseded and spends the one
+  // automatic re-run; a second consecutive dirty verdict is the failure
+  // fallback that stops the rescheduling loop. The check itself is unchanged
+  // (tracked modifications plus untracked files); only the verdict word is.
+  const dirtyWorktreeVerdict: 'superseded' | 'failed' | undefined = !superseded
+    && after.error === undefined
+    && run.status === 'passed'
+    && dirtyAfter.length > 0
+    ? (input.dirtyWorktreeRerun === true ? 'failed' : 'superseded')
+    : undefined
+  if (dirtyWorktreeVerdict === undefined && dirtyAfter.length > 0) {
+    // A non-zero exit already fails on its own; its summary keeps naming the
+    // dirty paths exactly as before.
     problems.push(
-      `the requirement worktree is not clean after verification: ${dirtyText(after.dirtyPaths ?? [])}`,
+      `${DIRTY_WORKTREE_AFTER_VERIFICATION}: ${dirtyText(dirtyAfter)}`,
     )
   }
   input.onOutput?.({ stdout: run.stdout, stderr: run.stderr })
   const headMoveText = verificationHeadMoveText(headMoves, superseded)
+  const dirtySummary = dirtyWorktreeVerdict === undefined
+    ? ''
+    : dirtyWorktreeVerdictText(dirtyAfter, dirtyWorktreeVerdict === 'failed')
   const status: VerificationRepoStatus = superseded
     ? 'superseded'
-    : run.status === 'timeout'
+    : dirtyWorktreeVerdict ?? (run.status === 'timeout'
       ? 'timeout'
       : run.status === 'failed'
         ? 'failed'
-        : problems.length > 0
-          ? ((after.dirtyPaths ?? []).length > 0 ? 'dirty' : 'failed')
-          : 'passed'
-  // The HEAD-race fact comes first so a truncated summary still says this is a
-  // concurrent-merge race, not a code problem.
-  const summary = [headMoveText, run.summary, ...problems].filter(part => part !== '').join('; ')
+        : problems.length > 0 ? 'failed' : 'passed')
+  const supersedeReason: VerificationSupersedeReason | undefined = status !== 'superseded'
+    ? undefined
+    : superseded ? 'head-move' : 'dirty-worktree'
+  // The invalidation fact comes first so a truncated summary still says why the
+  // verdict is unusable and that this is not a code problem.
+  const summary = [headMoveText, dirtySummary, run.summary, ...problems]
+    .filter(part => part !== '')
+    .join('; ')
   return {
     ...base,
     status,
@@ -584,6 +711,8 @@ export async function verifyRequirementWorktree(input: {
     ...(after.head === undefined ? {} : { headAfter: after.head }),
     attempts,
     ...(headMoves.length === 0 ? {} : { headMoves }),
+    ...(supersedeReason === undefined ? {} : { supersedeReason }),
+    ...(dirtyWorktreeVerdict === undefined ? {} : { dirtyPaths: dirtyAfter }),
     summary,
   }
 }

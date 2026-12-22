@@ -76,6 +76,9 @@ const VERIFICATION_REPO_SCHEMA = {
     headAfter: { type: 'string' },
     attempts: { type: 'number' },
     headMoves: { type: 'array', items: VERIFICATION_HEAD_MOVE_SCHEMA },
+    supersedeReason: { type: 'string' },
+    dirtyPaths: { type: 'array', items: { type: 'string' } },
+    logPath: { type: 'string' },
     summary: { type: 'string', required: true },
   },
 } as const
