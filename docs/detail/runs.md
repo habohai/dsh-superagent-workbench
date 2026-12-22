@@ -17,7 +17,7 @@
 - run 循环的 done Report 约定：写任务的 done Report 必须在 `commits` 字段列出至少一个 commit SHA，且每个 SHA 都是某个已分配仓库 `baseline..taskBranch` 内的真实提交；只写在 Artifacts 或 Verification 叙述里不算（集成器只读 `commits`，缺失时拒绝并报 `the done Report lists no commits in commits`）。`workspace-to-tickets` 的票模板让新建写任务的验收带上同一条提醒，Task Packet delivery contract 也会重复该要求。
 - 集成重试的幂等边界：重复提交在 `queued` / `running` 时加入同一请求，已完成的 `integrate` 直接复用结果；但 Host 重启会把遗留的 `running` 请求放回 `queued`，下次认领时 `attempts + 1`，所以一次 `integrate` 可能在 merge 已经写进 requirement worktree 之后重新进入。重试时若 task branch 已是 requirement HEAD 的祖先（merge-base 即 `state.baseline` 等于 task commit），视为这次 merge 已完成：不报 baseline 不匹配、不再产生第二个 merge commit，继续同一流程的提交范围校验、集成后验证和 done 记录；从未 merge 的分支仍按记录的 baseline 校验并拒绝。
 - 非 `done` Report 后最多自动重派一次，且只在总控**预授权有界 repair** 时生效：只允许补已确认 Context fact 引用和/或重新确保既有 Task worktree，不能改变 scope/验收/权限/仓库/只读标记/写边界；无可用 repair 或需要新授权即停止。
-- 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成、或无法在现有授权内修复；集成后验证失败也会停止（`stopReason: verification-failed`）；验证期间需求 HEAD 被别的 feature 推进不算失败：先自动重排一次验证，仍移动则记 `superseded` 并以 `stopReason: verification-superseded` 停止（票只 blocked 等验证重跑）。
+- 停止条件保留现场：任务最终 `blocked`/`needs-decision`/`failed`、需要改 scope/验收/权限、没有就绪任务但仍有未完成的**已定稿** Task、或无法在现有授权内修复；集成后验证失败也会停止（`stopReason: verification-failed`）；验证期间需求 HEAD 被别的 feature 推进不算失败：先自动重排一次验证，仍移动则记 `superseded` 并以 `stopReason: verification-superseded` 停止（票只 blocked 等验证重跑）。`draft` 不算未完成的 Task：feature 只剩 draft 票（或未完成的已定稿票之外还有 draft）时，`no-ready-tasks` 的文案会点名 draft 张数与下一步（人类同意后用 `superagent_task` 的 `set_execution` 定稿为 `pending`），不会把 draft 说成 unfinished；完全没有票时维持原路径（不进入这条停止分支）。
 - `needs-decision` 的人工闭环：人回答后，绑定 Workspace 的领域主责用 `superagent_task` 的 `answer` action 把答案追加进票的 `## Executions` 并把票放回 `pending`（不手改票文件）；就绪前沿恢复后，控制面可按其现有授权再次调度该票（例如 `delegate` 或重开 run）。`done` 票永不重开，其他执行状态不接受 `answer`。
 - `answer` 之后的重跑：`answer` 把票放回 `pending` 后，同一 run 的恢复不会因为本轮 `launched` 已含这张票就跳过它——只要该票在就绪前沿上且没有仍在进行的 Worker 派发或队列请求（`inFlight` / `pendingOps`），run 会再次派发它，Worker dispatch 照常把 `Execution` 从 `pending` 推到 `running`，之后的 done Report → `review` → 集成 → `done` 全程合法。若 answer 发生时旧的 `integrate` 请求还在 running（例如卡在集成后验证），集成在写 done/blocked 前会重读票面：执行态已不是 `review` 时丢弃这份过期结果——不追加 Report、不写状态，结果记为 `superseded`（队列请求以 `blocked` 收尾，后续提交不会复用它）；run 记一条 warning 后继续，恢复为 `pending` 的票再次派发，下一轮 done Report → review → integration → done 才是它的记录。集成 / write-done 路径不会在 `pending` 票上硬写 `done`；验证重跑写结果前同样重读执行态，变了就拒绝记录旧结果。
 - `blocked` 的人工闭环：人手工解冲突/合并并跑通验证后，绑定 Workspace 的领域主责用 `superagent_task` 的 `resolve` action 记录处置说明与证据（merge commit / 验证输出），票直接到 `done`（或处置为 `needs-decision` 后再走 `answer`），不伪造 Worker，也不走 `running -> review -> done` 三跳；就绪前沿与 `isIntegrated` 门禁读到的都是同一条真实记录。若目标是「重新走 Host 集成」而不是人工收尾，则用 `requeue_integration`：要求非空 `resolution` 与 `evidence`，追加 `Status: requeued`、`Worker: none`、`Reference: integration-requeue:<task>` 的执行记录，把票写回 `review`（待集成），`featureNeedsRun` 的 `awaiting-integration` 因此命中，下一次 run 的集成步骤重新 merge + 验证。它只接受冲突类 blocked；验证失败类只能走既有验证重跑，其他 blocked 票走 `resolve`。解冲突须让 done Report 里的 commit SHAs 仍在 `baseline..taskBranch` 内（在 task 分支上提交解冲突，不重写已报 commit），否则集成按既有 commit 证据门禁拒绝。
@@ -129,7 +129,7 @@
 
 ### 整体 review 与收尾
 
-`superagent_review` 只在所有 Task 都 `done` 且已集成后允许记录，且每个完成的 Task 集只做一次。「已集成」的判据是票内存在 `done` + `reference: integration:<task>` 的执行条目：集成+验证一次通过时由集成写入；集成成功但验证失败、之后验证重跑通过时，由重跑在 `verification:<task>` 条目之后补写同样格式的一条，重复重跑不会重复追加。
+`superagent_review` 只在当前 Task 集（已定稿的票；`draft` 不属于该集合）都 `done` 且已集成后允许记录，且每个完成的 Task 集只做一次。`draft` 不阻塞评审，但 closeout 与 `superagent_review status` 必须显式列出被排除的 draft（票号 + 一句「未参与本次评审」）：`unfinishedTaskIds` 只列未完成的已定稿票，`unfinalisedTaskIds` 单独列 draft；全部票都是 draft 时拒绝评审并给可读原因「没有已定稿的票」，不静默 pass。`draft -> pending` 后这张票立刻回到评审闸门，旧的 `pass` 因 `reviewedTaskIds` 不再覆盖当前已定稿集合而变 stale。「已集成」的判据是票内存在 `done` + `reference: integration:<task>` 的执行条目：集成+验证一次通过时由集成写入；集成成功但验证失败、之后验证重跑通过时，由重跑在 `verification:<task>` 条目之后补写同样格式的一条，重复重跑不会重复追加。
 
 - 该 feature 的 run 编排者或领域主责自己做 review，或调用 `auxiliary` 通过官方 subagent runtime 派只读辅助审阅者（无 Task 票、不是 Worker，只允许只读工具与 `structured_output`）。编排者可调用 `status` / `record`（可写 findings 文本）/ `auxiliary`，但 `record` 带 `findingTasks` 被拒、`close_issues` 被拒。领域主责不再被要求做这个 feature 的整体 review，但仍保留定义与 Context 权威。
 - 评审按工作区约定落盘：PR 前 `.scratch/<feature>/reviews/<agent>.md`，有 PR 时 `docs/pr/<n>/review-<agent>.md`，并在最后完成的 Task 的 `## Executions` 中追加 `review:` 引用。
@@ -147,16 +147,16 @@
 | 顺序 | stage | 判据 |
 | --- | --- | --- |
 | 1 | `empty` | 没有 `.scratch/<feature>/spec.md`，或有 spec 但没有任何票 |
-| 2 | `done` | 票全部 `Execution: done`，且有覆盖当前全部票的 `pass` 整体 review |
-| 3 | `unreviewed` | 票全部 `Execution: done`，但没有当前的 `pass` 整体 review（含 run 停在 `waiting-review`） |
+| 2 | `done` | 已定稿的票全部 `Execution: done`（`draft` 不在当前 Task 集），且有覆盖当前已定稿票 id 集合的 `pass` 整体 review |
+| 3 | `unreviewed` | 已定稿的票全部 `Execution: done`，但没有覆盖当前已定稿票 id 集合的 `pass` 整体 review（含 run 停在 `waiting-review`） |
 | 4 | `running` | run 记录状态为 `running` |
 | 5 | `waiting` | run 记录状态为 `waiting-integration` |
 | 6 | `ready` | 存在 `execution=pending` 且 `Blocked by` 全部 done 的票（`TaskView.ready`） |
 | 7 | `stalled` | 没有可推进的票、没有 run 在跑，且 run 不是以 `stopped` / `failed` 结束（典型：票全部 blocked） |
 | 8 | `stopped` | run 以 `stopped` / `failed` 结束，且之后没有新的 ready 票（顺序 6 会先命中） |
 
-- run 状态映射：`running` → `running`（4）；`waiting-integration` → `waiting`（5）；`waiting-review` → `unreviewed`（3，不是 `waiting`：票已全 done 只差整体验收）；`stopped` / `failed` 在没有任何新 ready 票时才落到 `stopped`（8），之后出现 ready 票会先在 6 命中 `ready`；`completed` 只有「票全 done + 当前 pass 整体 review」才落到 `done`（2），否则按余下顺序判定。
-- 3 个 flag 仍独立于 stage：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（有 `open` 的修复请求）；`counts = { total, done, blocked, ready }`，其中 `ready` 与 `TaskOperations.readiness().ready` 同一谓词，`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 同一判据，`done` 的当前 review 与 run 完成门禁同一判据（`reviewedTaskIds` 覆盖当前票集合且 verdict 为 `pass`）。
+- run 状态映射：`running` → `running`（4）；`waiting-integration` → `waiting`（5）；`waiting-review` → `unreviewed`（3，不是 `waiting`：已定稿票已全 done 只差整体验收）；`stopped` / `failed` 在没有任何新 ready 票时才落到 `stopped`（8），之后出现 ready 票会先在 6 命中 `ready`；`completed` 只有「已定稿票全 done + 覆盖当前已定稿集合的 pass 整体 review」才落到 `done`（2，剩余 draft 不改变该判定），否则按余下顺序判定。
+- 3 个 flag 仍独立于 stage：`blocked`（有 `execution=blocked` 的票）、`awaiting-human`（有 `TaskView.stage === 'person'` 的票）、`repair-request`（有 `open` 的修复请求）；`counts = { total, done, blocked, ready }`，其中 `ready` 与 `TaskOperations.readiness().ready` 同一谓词，`awaiting-human` 与 `needYou()` 的 `stage === 'person'` 同一判据，`done` 的当前 review 与 run 完成门禁同一判据（`reviewedTaskIds` 覆盖当前已定稿票集合且 verdict 为 `pass`；`draft` 定稿后加入集合并使旧 pass 变 stale）。
 - Workspace 聚合的 `sessions` 段是 Workspace 级的（不按 feature 重复）：`controller` / `planning` / `orchestrators` / `workers`，每项 `{ sessionId?, state }`，`state` 由 `ctx.agents.get(sessionId)` 现查为 `idle` / `busy` / `cold` / `unrecorded`。编排者 id 取 run record 的 `owner`（缺 `owner` 的旧记录退回 `planningSessionId`），Worker 只列 `execution=running` 的票上的活动 `worker`。投影只读：不修改票、run、grant、修复请求或会话，也不写任何文件。
 
 - 投影的两个只读暴露入口共用同一份实现：模型工具 `superagent_status`（`src/feature-state-tools.ts`，`src/index.ts` 注册）与面板只读 route 的 `action=state`（`src/workspace-read-route.ts`）。两者都只经 `createFeatureStateReader` 调用 `feature-state.ts` 的 `createFeatureStateOperations`；`runs.json` 的 run 记录只是它们每次现算的输入，只读入口不写 run 记录、租约、grant、修复请求或会话状态，连续调用结果稳定。工具入参 `{ workspace?, feature? }`（`feature` 省略时返回 Workspace 聚合 `{ workspace, features, sessions }`），route 的 `state` action 与 `overview` / `need-you` 同一套 admission / sessionId 校验并返回与工具相同的 Workspace 聚合（同一形状、同一取值）。形状只增不改，`stage` / `flags` 为开放字符串，未知值由消费方降级；两个入口不得各自实现或分叉形状。真实 Host 契约测试在 `test/host/feature-state-route.test.mjs`。

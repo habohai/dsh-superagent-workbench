@@ -31,7 +31,7 @@ import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
 import { PortfolioControllerStore } from './portfolio-controller.js'
 import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
-import { TaskOperationError, normalizeTaskFeature } from './task-operations.js'
+import { TaskOperationError, normalizeTaskFeature, partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
@@ -125,23 +125,29 @@ function sameTaskIdSet(reviewed: readonly string[], taskIds: readonly string[]):
 }
 
 /**
- * Whether the recorded overall review is the *current* pass for this ticket
- * set: its `reviewedTaskIds` cover exactly the feature's current ticket ids
- * and its verdict is `pass`.
+ * Whether the recorded overall review is the *current* pass for this Task set:
+ * its `reviewedTaskIds` cover exactly the feature's current finalised ticket
+ * ids (a draft is outside the current Task set) and its verdict is `pass`.
  *
- * This is the same currentness the existing run completion gate uses
- * (`reviewedTaskIds` equals the current ticket id set), so a review recorded
- * before a ticket was added is stale and never yields `done`.
+ * This is the same currentness the run completion gate uses
+ * (`reviewedTaskIds` equals the current finalised id set), so a review recorded
+ * before a ticket was added is stale and never yields `done`; finalising a
+ * draft adds it to the set, so the older pass becomes stale in exactly the
+ * same way.
  * @param tasks - the feature's current ticket views.
  * @param review - the recorded overall-review summary, when any.
  * @returns true only for a current `pass` review.
  */
 export function isCurrentPassReview(
-  tasks: readonly Pick<TaskView, 'id'>[],
+  tasks: readonly Pick<TaskView, 'id' | 'execution'>[],
   review: FeatureStateReviewInput | undefined,
 ): boolean {
   if (review === undefined || review.verdict !== 'pass') return false
-  return sameTaskIdSet(review.reviewedTaskIds, tasks.map(task => task.id))
+  // The overall review covers the finalised Task set only: a draft ticket is
+  // outside the current Task set, so it neither invalidates nor extends a pass.
+  // Once it is finalised it joins this id set and the old pass becomes stale.
+  const { finalised } = partitionFinalisedTasks(tasks)
+  return sameTaskIdSet(review.reviewedTaskIds, finalised.map(task => task.id))
 }
 
 /**
@@ -201,14 +207,18 @@ function deriveStage(input: FeatureStateInput, counts: FeatureStateCounts): Feat
   // 1. empty: no spec.md, or a spec without any ticket.
   if (!input.hasSpec || counts.total === 0) return 'empty'
 
-  const allDone = counts.done === counts.total
+  // A draft is not part of the current Task set. The done/unreviewed stages
+  // look at the finalised tickets only, matching the overall-review gate; draft
+  // tickets stay visible through counts/flags and the review closeout.
+  const { finalised } = partitionFinalisedTasks(input.tasks)
+  const allDone = finalised.length > 0 && finalised.every(task => task.execution === 'done')
 
-  // 2. done: every ticket is execution=done and the overall review is a
-  //    current pass for exactly this ticket set.
+  // 2. done: every finalised ticket is execution=done and the overall review
+  //    is a current pass for exactly this finalised ticket set.
   if (allDone && isCurrentPassReview(input.tasks, input.review)) return 'done'
 
-  // 3. unreviewed: every ticket is done but there is no current pass review
-  //    (this includes a run suspended at `waiting-review`).
+  // 3. unreviewed: every finalised ticket is done but there is no current pass
+  //    review (this includes a run suspended at `waiting-review`).
   if (allDone) return 'unreviewed'
 
   const status: string | undefined = input.run?.status

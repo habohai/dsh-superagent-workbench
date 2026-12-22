@@ -217,7 +217,8 @@ function coversEveryTask(reviewed: readonly string[], currentTaskIds: readonly s
  * `needs-decision` record an earlier findings verdict left behind.
  * @param record - the persisted run record.
  * @param review - the just-recorded (or currently recorded) overall review.
- * @param currentTaskIds - ids of every current ticket of the feature.
+ * @param currentTaskIds - ids of every current finalised ticket of the feature
+ *   (drafts are outside the current Task set).
  * @returns true only for a pass that covers every current ticket.
  */
 export function reviewPassConvergesRun(

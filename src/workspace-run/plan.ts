@@ -17,6 +17,7 @@ import type { ContextOperations } from '../context-operations.js'
 import type { ContextScopeEntry } from '../context-record.js'
 import type { FinalReviewRecord } from '../final-review.js'
 import { isWorkerReportEntry } from '../task-integration-operations.js'
+import { partitionFinalisedTasks } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { TaskPacketFactInput, TaskPacketInput } from '../task-packet-operations.js'
 import { normalizeNumberKey } from '../task-tickets.js'
@@ -96,6 +97,45 @@ export function dispatchablePendingTasks(
     && task.execution === 'pending'
     && !occupied(task.id)
   ))
+}
+
+/**
+ * The stop message when no ready Task remains.
+ *
+ * Draft tickets are excluded from the current Task set, so they are reported
+ * separately from unfinished Tasks: the message names how many drafts exist
+ * and the next step (`set_execution` pending) instead of calling them
+ * "unfinished Tasks". A feature with no tickets at all keeps the old path (the
+ * loop schedules the closeout instead of stopping), so this helper is only
+ * called when there is an unfinished finalised Task or at least one draft.
+ * @param tasks - the feature's current ticket views.
+ * @returns the human-readable stop message.
+ */
+export function noReadyTasksStopMessage(tasks: readonly TaskView[]): string {
+  const { finalised, drafts } = partitionFinalisedTasks(tasks)
+  const unfinished = finalised.filter(task => task.execution !== 'done')
+  const lines: string[] = []
+  if (unfinished.length > 0) {
+    lines.push(
+      `No ready Task remains, but unfinished Tasks exist: ${unfinished.map(task => `${task.id} (${task.execution})`).join(', ')}.`,
+    )
+  } else if (drafts.length > 0) {
+    lines.push(
+      'No ready Task remains and there is no finalised Task to review: '
+        + `all ${drafts.length} remaining ticket(s) are still draft.`,
+    )
+  }
+  if (drafts.length > 0) {
+    lines.push(
+      `There ${drafts.length === 1 ? 'is' : 'are'} ${drafts.length} draft (unfinalised) Task(s): `
+        + `${drafts.map(task => `${task.id} (${task.execution})`).join(', ')}. `
+        + 'A draft is outside the current Task set, so it neither blocks the overall review nor joins the ready frontier. '
+        + 'Next step: after the human explicitly approves it, finalise each one with superagent_task action set_execution '
+        + 'and state pending (draft -> pending); it then rejoins the ready frontier and the overall-review gate.',
+    )
+  }
+  lines.push('The scene is preserved.')
+  return lines.join(' ')
 }
 
 export function sameTaskIdSet(left: readonly string[], right: readonly string[]): boolean {
