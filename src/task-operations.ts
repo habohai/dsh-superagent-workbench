@@ -48,6 +48,7 @@ import {
   authorizationNeedYouRow,
   deriveTaskStage,
   deriveWaitingOn,
+  derivedNeedYouRowOwner,
   isWorkerReportEntry,
   latestWorkerReportEntry,
   needYouOwner,
@@ -284,7 +285,9 @@ export interface NeedYouTaskRow extends TaskView {
    * Who should act on this row, derived from the row's guidance kind by the
    * one kind → owner map in `task-stage.ts`: a human decision (a
    * `needs-decision` ticket, a major repair request, an authorization) or the
-   * Domain Lead's own work (blocked / conflict / ... / every derived row).
+   * Domain Lead's own work (blocked / conflict / ... / other derived rows).
+   * The `orchestrator-failure:<feature>` derived row is the one row-level
+   * exception: it is owned by `human` (see `derivedNeedYouRowOwner`).
    */
   owner: NeedYouOwner
 }
@@ -1427,7 +1430,7 @@ function orchestratorFailureView(
     needs: ['blocked'],
     rowKind: row.rowKind,
     hint: row.hint,
-    owner: needYouOwner('derived'),
+    owner: derivedNeedYouRowOwner(row.id),
   }
 }
 

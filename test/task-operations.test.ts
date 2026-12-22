@@ -20,6 +20,7 @@ import {
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
+import { recordOrchestratorFailure } from '../src/orchestrator.js'
 import {
   readSchedulingWake,
   registerSchedulingWakeWaiter,
@@ -1227,5 +1228,85 @@ test('a live saturated run surfaces ready pending tickets as waiting on a slot a
     // An explicit slotAvailable:false still marks the ready pending tickets.
     const supplied = await tasks.list({ agent, feature: 'demo', slotAvailable: false })
     assert.deepEqual(supplied.tasks.find(task => task.id === 'demo/02')?.waitingOn, { kind: 'slot', ref: '' })
+  })
+})
+
+test('the orchestrator-failure derived row is owned by a human; every other derived row stays with the Domain Lead', async () => {
+  await withHome('task-orchestrator-failure-owner', async (root, tasks, agent) => {
+    for (const feature of ['failed', 'missing', 'tag', 'decision', 'dispatch']) {
+      await writeFeature(root, feature, [])
+    }
+    await recordOrchestratorFailure({
+      workspace: root,
+      feature: 'failed',
+      kind: 'model-error',
+      message: 'the model call failed',
+      at: '2026-12-22T00:00:00.000Z',
+    })
+    await recordOrchestratorFailure({
+      workspace: root,
+      feature: 'missing',
+      kind: 'report-missing',
+      message: 'the orchestrator finished without a valid SUPERAGENT_REPORT line',
+      at: '2026-12-22T00:00:00.000Z',
+    })
+    await recordOrchestratorFailure({
+      workspace: root,
+      feature: 'tag',
+      kind: 'contract-tag-missing',
+      message: 'the contract repository has no contract tag',
+      at: '2026-12-22T00:00:00.000Z',
+    })
+
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'decision')] = {
+        workspace: root,
+        feature: 'decision',
+        planningSessionId: 'planning-session',
+        status: 'needs-decision',
+        stopMessage: 'The overall review recorded findings.',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+      state.runs[workspaceRunStateKey(root, 'dispatch')] = {
+        workspace: root,
+        feature: 'dispatch',
+        planningSessionId: 'planning-session',
+        status: 'stopped',
+        stopReason: 'dispatch-failed',
+        stopMessage: 'Task dispatch/01 could not be prepared: the worktree is not clean.',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const result = await tasks.needYou({ agent })
+    const rows = new Map(result.tasks.map(row => [row.id, row]))
+    assert.equal(rows.get('orchestrator-failure:failed')?.owner, 'human', 'the real orchestrator failure is in 待你处理')
+    assert.equal(rows.get('orchestrator-failure:failed')?.stage, 'person')
+    assert.equal(rows.get('orchestrator-failure:failed')?.waitsFor, 'blocked')
+    assert.equal(rows.get('orchestrator-report-missing:missing')?.owner, 'domain-lead')
+    assert.equal(rows.get('contract-tag-missing:tag')?.owner, 'domain-lead')
+    assert.equal(rows.get('run-needs-decision:decision')?.owner, 'domain-lead')
+    assert.equal(rows.get('run-dispatch-failed:dispatch')?.owner, 'domain-lead')
+    assert.equal(rows.size, 5, 'the fixtures derive exactly the five rows under test')
+
+    const human = await tasks.needYou({ agent, owner: 'human' })
+    assert.deepEqual(human.tasks.map(row => row.id), ['orchestrator-failure:failed'])
+    const domainLead = await tasks.needYou({ agent, owner: 'domain-lead' })
+    assert.deepEqual(
+      domainLead.tasks.map(row => row.id).sort(),
+      [
+        'contract-tag-missing:tag',
+        'orchestrator-report-missing:missing',
+        'run-dispatch-failed:dispatch',
+        'run-needs-decision:decision',
+      ],
+    )
   })
 })

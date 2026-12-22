@@ -536,6 +536,22 @@ export interface ReportNeedsConflictInput {
 export const ORCHESTRATOR_FAILURE_ROW_PREFIX = 'orchestrator-failure:'
 
 /**
+ * The owner of a derived `need-you` row. Derived rows belong to the Domain
+ * Lead, except a real orchestrator failure (`orchestrator-failure:<feature>`):
+ * that row is a person's decision and enters 待你处理. The
+ * `orchestrator-report-missing:` and `contract-tag-missing:` derived rows keep
+ * the Domain Lead owner.
+ * @param id - the derived row id, for example `orchestrator-failure:demo`.
+ * @returns `human` only for the `orchestrator-failure:` row, else
+ * `needYouOwner('derived')`.
+ */
+export function derivedNeedYouRowOwner(id: string): NeedYouOwner {
+  return id.startsWith(ORCHESTRATOR_FAILURE_ROW_PREFIX)
+    ? 'human'
+    : needYouOwner('derived')
+}
+
+/**
  * Id prefix of the derived `orchestrator-report-missing` row in `need-you`.
  * The row is not a ticket: it exists only while the Host has recorded that an
  * orchestrator finished without a valid `SUPERAGENT_REPORT` line.
