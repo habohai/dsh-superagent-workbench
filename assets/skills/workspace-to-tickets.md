@@ -48,8 +48,12 @@ You are the Domain Lead bound to one Workspace. Workers never run this skill.
    format: a `# NN: <title>` heading, `**What to build:**`, the mandatory
    `**Docs domain:** <domain>[, <domain>...]` line, `**Blocked by:**`,
    `**Status:** ready-for-agent`, and checkable acceptance criteria as `- [ ]`
-   items. Do not create or close a parent issue, and do not create or modify an
-   external work item.
+   items under the `## 验收` second-level heading. Acceptance must use the
+   `## 验收` second-level heading — not a bold paragraph such as `**验收**`.
+   The automatic plan derivation also reads `## Acceptance` and, for older
+   tickets, a bold `**验收**` paragraph, but a new ticket always writes
+   `## 验收`. Do not create or close a parent issue, and do not create or modify
+   an external work item.
 
    `Docs domain` is mandatory whenever this skill writes tickets. Its values are
    exactly the six documentation domains and nothing else: `runs`, `tasks`,

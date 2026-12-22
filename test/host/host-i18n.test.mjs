@@ -119,6 +119,11 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     for (const skill of skills) {
       assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
     }
+    const toTickets = await host.ctx.skills.get('workspace-to-tickets')
+    assert.ok(toTickets, 'the workspace-to-tickets skill is registered')
+    assert.match(toTickets.content, /## 验收/u, 'the ticket template requires the ## 验收 heading')
+    assert.match(toTickets.content, /Acceptance must use the\s+`## 验收` second-level heading/u,
+      'the skill copy says acceptance must use the ## 验收 second-level heading')
 
     const command = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(command)
