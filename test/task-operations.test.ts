@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -7,12 +7,15 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { appendExecutionReport } from '../src/task-tickets.js'
 import { createTaskOperations } from '../src/task-operations.js'
+import type { TaskExperienceDeps, TaskOperations } from '../src/task-operations.js'
 import { featureDependencyGraph } from '../src/feature-schedulability.js'
 import {
   schedulabilityFromTasks,
   schedulabilityTickets,
 } from '../src/feature-schedulability-read.js'
-import type { TaskOperations } from '../src/task-operations.js'
+import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
+import type { RepairRequestState } from '../src/repair-requests.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 const TICKET_TEMPLATE = (number: string, execution: string, blockedBy: string) => `# ${number}: Task ${number}
@@ -67,9 +70,15 @@ async function writeFeature(
   }
 }
 
+interface HomeOptions {
+  language?: 'en' | 'zh'
+  experience?: TaskExperienceDeps
+}
+
 async function withHome<T>(
   label: string,
   run: (root: string, tasks: TaskOperations, agent: Agent) => Promise<T>,
+  options: HomeOptions = {},
 ): Promise<T> {
   const previousHome = process.env.DSH_HOME
   const home = await mkdtemp(join(tmpdir(), `${label}-`))
@@ -79,6 +88,16 @@ async function withHome<T>(
   try {
     const ctx = {
       logger: { warn() {} },
+      reflect: {
+        get(name: string) {
+          if (name !== 'settings') return undefined
+          return {
+            describe: () => [
+              { ns: 'locale', value: { preference: (options.language ?? 'en') === 'zh' ? 'zh-CN' : 'en-US' } },
+            ],
+          }
+        },
+      },
       agents: { get: () => undefined },
     } as unknown as Context
     const workspaceOperations = {
@@ -86,7 +105,12 @@ async function withHome<T>(
         return { workspace: { root } }
       },
     } as unknown as WorkspaceOperations
-    const tasks = createTaskOperations(ctx, workspaceOperations)
+    const tasks = createTaskOperations(
+      ctx,
+      workspaceOperations,
+      undefined,
+      options.experience ?? {},
+    )
     const agent = {
       id: 'planning-session',
       session: { header: { id: 'planning-session', origin: 'normal' } },
@@ -299,5 +323,265 @@ test('a failed Report records cause and files, and an illegal cause is rejected 
     const task = afterReject.tasks.find(candidate => candidate.id === 'demo/01')
     assert.equal(task?.executionEntries.length, 1, 'the rejected Report appended nothing')
     assert.equal(task?.executionEntries.at(-1)?.cause, 'environment')
+  })
+})
+
+interface ExperienceSeed {
+  task: string
+  conclusion: string
+  cause?: string
+  files?: string[]
+  convertedTo?: string
+  createdAt?: string
+}
+
+/** Seed the plugin-owned repair-request ledger at the fixture's DSH home. */
+async function seedExperience(root: string, seeds: readonly ExperienceSeed[]): Promise<void> {
+  const store = new RepairRequestStore()
+  await store.run(async (state) => {
+    for (const [index, seed] of seeds.entries()) {
+      const created = requestRepair(state, {
+        workspace: root,
+        feature: 'demo',
+        task: seed.task,
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: seed.conclusion,
+        suggestion: seed.conclusion,
+        ...(seed.cause === undefined ? {} : { cause: seed.cause }),
+        ...(seed.files === undefined ? {} : { files: seed.files }),
+        actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+        now: Date.parse(seed.createdAt ?? `2026-01-0${index + 1}T00:00:00.000Z`),
+      })
+      if (seed.convertedTo !== undefined) created.request.convertedTo = seed.convertedTo
+    }
+  })
+}
+
+const BUG_BASE = {
+  feature: 'demo',
+  title: 'Host fixture fails',
+  phenomenon: 'The existing host fixture stops matching.',
+  reproduction: '1) run the host test 2) observe the mismatch',
+  expected: 'The fixture keeps matching.',
+  actual: 'The fixture fails.',
+  regressionOf: '无',
+  discoverySource: 'a user report on 2026-12-22',
+} as const
+
+test('injection A returns at most three ranked history entries and silently creates the ticket on a miss', async () => {
+  await withHome('task-experience-injection-a', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await seedExperience(root, [
+      {
+        task: 'demo/08',
+        conclusion: 'The host fixture failed.',
+        cause: 'definition',
+        files: ['test/fixtures/x.ts'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        task: 'demo/09',
+        conclusion: 'The host fixture failed.',
+        cause: 'definition',
+        files: ['test/fixtures/x.ts'],
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+      {
+        task: 'demo/10',
+        conclusion: 'The host fixture failed.',
+        cause: 'code',
+        files: ['test/fixtures/x.ts'],
+        createdAt: '2026-01-03T00:00:00.000Z',
+      },
+      {
+        task: 'demo/11',
+        conclusion: 'The host fixture failed.',
+        cause: 'code',
+        files: ['test/fixtures/x.ts'],
+        convertedTo: '写范围补全',
+        createdAt: '2026-01-04T00:00:00.000Z',
+      },
+    ])
+
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      title: 'Host fixture fails after the fixture change',
+      files: ['test/fixtures/x.ts'],
+    })
+    assert.equal(created.changed, true)
+    assert.equal(created.experience.length, 3, 'injection A never returns more than three entries')
+    assert.deepEqual(
+      created.experience.map(match => match.task),
+      ['demo/11', 'demo/10', 'demo/09'],
+      'equal relevance falls back to newest first',
+    )
+    for (const match of created.experience) {
+      assert.ok(match.task.startsWith('demo/'), 'each entry carries its ticket/request id')
+      assert.ok(match.conclusion.length > 0, 'each entry carries a one-line conclusion')
+    }
+    assert.ok(created.experienceHint.includes('这张票改的文件以前踩过（3 条）：') === false,
+      'the default Host language is English')
+    assert.ok(created.experienceHint.includes("This ticket's files were touched before (3 entries):"),
+      created.experienceHint)
+    assert.ok(created.experienceHint.includes('demo/08') === false, 'the capped fourth entry is absent')
+    assert.ok(created.experienceHint.includes('fixed by "写范围补全"'), created.experienceHint)
+    assert.ok(created.experienceHint.includes('已由') === false, 'the English hint uses the English clause')
+    const ticket = await readFile(join(root, created.file), 'utf8')
+    assert.match(ticket, /^\*\*Kind:\*\* bug$/m, 'the ticket was created despite the lookup')
+
+    const misses = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      title: 'Completely unrelated behaviour',
+      files: ['src/unrelated.ts'],
+    })
+    assert.deepEqual(misses.experience, [], 'no match returns an empty list')
+    assert.equal(misses.experienceHint, '', 'no match produces no output at all')
+    const missTicket = await readFile(join(root, misses.file), 'utf8')
+    assert.match(missTicket, /^\*\*Kind:\*\* bug$/m, 'a miss still creates the ticket')
+  })
+})
+
+test('injection A renders the convertedTo clause in Chinese without blocking creation', async () => {
+  await withHome('task-experience-injection-a-zh', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await seedExperience(root, [
+      {
+        task: 'demo/08',
+        conclusion: 'test/fixtures 改动曾导致既有 host 夹具失效。',
+        cause: 'definition',
+        files: ['test/fixtures/x.ts'],
+        convertedTo: '写范围补全',
+      },
+    ])
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      title: 'host 夹具失效',
+      files: ['test/fixtures/x.ts'],
+    })
+    assert.equal(created.experience.length, 1)
+    assert.ok(created.experienceHint.includes('这张票改的文件以前踩过（1 条）：'), created.experienceHint)
+    assert.ok(created.experienceHint.includes('已由「写范围补全」处理'), created.experienceHint)
+    assert.ok(created.experienceHint.includes('demo/08'), created.experienceHint)
+  }, { language: 'zh' })
+})
+
+test('a failed or timed-out experience lookup only warns and still creates the ticket', async () => {
+  const warned: string[] = []
+  const hanging: { read(): Promise<RepairRequestState> } = {
+    read() {
+      return new Promise<RepairRequestState>(() => undefined)
+    },
+  }
+  await withHome('task-experience-injection-timeout', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      files: ['test/fixtures/x.ts'],
+    })
+    assert.equal(created.changed, true, 'the ticket is created even when the lookup hangs')
+    assert.deepEqual(created.experience, [])
+    assert.equal(created.experienceHint, '')
+    const ticket = await readFile(join(root, created.file), 'utf8')
+    assert.match(ticket, /^\*\*Kind:\*\* bug$/m)
+    assert.equal(warned.length, 1, 'the timeout is logged exactly once')
+    assert.match(warned[0] ?? '', /reading the experience pool failed/u)
+  }, { experience: { repairs: hanging, timeoutMs: 5, warn: message => warned.push(message) } })
+})
+
+test('injection B appends the same-class summary to existing blocked copy and never adds a row', async () => {
+  await withHome('task-experience-injection-b', async (root, tasks, agent) => {
+    await seedExperience(root, [
+      {
+        task: 'demo/01',
+        conclusion: 'Concurrent head move caused the merge conflict.',
+        cause: 'race',
+        files: ['src/race.ts'],
+        convertedTo: '验证期 HEAD 移动',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        task: 'demo/02',
+        conclusion: 'A second concurrent merge conflict.',
+        cause: 'race',
+        files: ['src/race.ts'],
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+      {
+        task: 'demo/03',
+        conclusion: 'A code bug in the same files.',
+        cause: 'code',
+        files: ['src/race.ts'],
+        createdAt: '2026-01-03T00:00:00.000Z',
+      },
+    ])
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'running' }])
+    await tasks.appendReport({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      status: 'blocked',
+      worker: 'worker-1',
+      summary: 'Integration stopped on a merge conflict.',
+      cause: 'race',
+      files: ['src/race.ts'],
+    })
+    await tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'blocked' })
+
+    const before = await tasks.needYou({ agent })
+    assert.equal(before.tasks.length, 1, 'one blocked ticket stays exactly one row')
+    const row = before.tasks[0]!
+    assert.equal(row.reasons.length, 1, 'the summary is appended to the existing reason, not a new one')
+    assert.match(row.reasons[0] ?? '', /execution is blocked/u, 'the existing copy is preserved')
+    assert.match(row.reasons[0] ?? '', /同类历史 3 次，其中 2 次是竞态（已由「验证期 HEAD 移动」修复）/u)
+    assert.match(row.hint, /^处置（resolve），或改票后重跑。 同类历史 3 次/u)
+    assert.equal(before.tasks.length, 1, 'the message/row count is unchanged')
+  }, { language: 'zh' })
+})
+
+test('injection B expands an existing run stop message without adding a derived row', async () => {
+  await withHome('task-experience-run-b', async (root, tasks, agent) => {
+    await seedExperience(root, [
+      {
+        task: 'demo/01',
+        conclusion: 'An untracked file blocked dispatch.',
+        cause: 'environment',
+        files: ['README.md'],
+      },
+      {
+        task: 'demo/02',
+        conclusion: 'A dirty worktree blocked dispatch again.',
+        cause: 'environment',
+        files: ['README.md'],
+      },
+    ])
+    await mkdir(join(root, '.scratch', 'alpha'), { recursive: true })
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'alpha')] = {
+        workspace: root,
+        feature: 'alpha',
+        planningSessionId: 'planning-session',
+        status: 'stopped',
+        stopReason: 'dispatch-failed',
+        stopMessage: 'Task alpha/01 could not be prepared: README.md is untracked.',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        updatedAt: '2026-12-21T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const result = await tasks.needYou({ agent })
+    assert.equal(result.tasks.length, 1, 'the run stop still produces exactly one derived row')
+    const row = result.tasks[0]!
+    assert.equal(row.id, 'run-dispatch-failed:alpha')
+    assert.match(row.title, /README\.md is untracked\./u, 'the existing stop copy is preserved')
+    assert.match(row.title, /Same-class history 2 times/u)
+    assert.equal(row.reasons.length, 1, 'no extra message row is added')
   })
 })

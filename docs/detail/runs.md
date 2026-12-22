@@ -210,6 +210,7 @@
 - **读取端降级**：台账或票面被手改、或由更新版本写入时，未知的 `cause` 在读取时降级为「未分类」，**不抛错**、不影响同文件其他记录；非法值不会让整个台账不可读。`files` 同理：不是「非空字符串数组」时读成空数组。
 - **`files` 是检索键**：数组、可为空；每个条目是文件或模块路径（写入时要求非空单行、去重）。`RepairRequestStore.byFile(path)` 与导出的 `repairRequestsByFile(requests, path)` 按精确路径（统一 `/`、去掉开头 `./` 与结尾 `/` 后比较）反查记录，结果按 `createdAt` 倒序。票的执行记录在 `## Executions` 里以 `- **Cause:**` 与 `- **Files:**` 列表持久化，读取端在 `TaskView.executionEntries` 上返回同样的字段。
 - **只读聚合**：`RepairRequestStore.aggregate({ files?, workspace? })` 与纯函数 `aggregateCauseCounts(records, { files?, workspace? })` 按 `cause` 分组计数，供 02/03 复用；空 `cause` 的记录不出现在任何分组里，`total` 只统计已分类记录。`files` 过滤取「记录的 `files` 与过滤集合有交集」，空过滤数组表示不过滤；`workspace` 过滤先于 `files`。`aggregateCauseCounts` 也接受票的 `executionEntries`，因此执行记录可用同一口径聚合。
+- **`convertedTo` 与经验注入**：`RepairRequest.convertedTo` 记录「这类问题已治理」的唯一凭据（票号或检查名），由领域主责在结算时填写；02 只读它，读取端把多行/空白归一为单行或 `undefined`，缺失时注入点 B 只写次数。`src/experience-injection.ts` 是经验池的纯消费层：`experienceRecordsFromRepairs(requests, workspace)` 把修复请求压成单行记录，`rankExperienceRecords` 按写范围文件 + 标题给出 ≤3 条（`EXPERIENCE_MATCH_LIMIT`），`renderExperienceHint` 无命中返回空串；`summarizeExperience` / `renderExperienceSummary` 按同一组规范化文件统计同类次数与其中的 `cause` 分布，`convertedTo` 非空时附「已由 X 修复」。`withExperienceTimeout` 默认 250ms，失败/超时由调用方记 warning 并继续，不阻塞建票。
 - **存量回填（一次性）**：`scripts/backfill-repair-cause.mjs` 按现象文本做保守匹配——只有恰好命中一个类别才提议，零命中或同时命中多个类别一律留空（宁可少分类，不要错分类）；已有合法 `cause` 的记录不改，非法值原样保留并在报告里点名。默认读 `$DSH_HOME/data/dsh-superagent-workbench/repair-requests.json`（无 `DSH_HOME` 时回落 `~/.dsh/...`），也可 `--file` 指定。用法：
 
   ```bash

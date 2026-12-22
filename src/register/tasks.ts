@@ -411,7 +411,9 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
       warn: (message, detail) => ctx.logger.warn(message, detail),
     },
   })
-  const taskOperations = createTaskOperations(ctx, workspaceOperations, planningWakeup)
+  const taskOperations = createTaskOperations(ctx, workspaceOperations, planningWakeup, {
+    repairs: repairRequestStore,
+  })
   taskOperationsRef.current = taskOperations
 
   // The repair report is the Domain Lead's own read path: a human asking

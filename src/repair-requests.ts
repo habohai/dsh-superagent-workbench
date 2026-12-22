@@ -134,6 +134,13 @@ export interface RepairRequest {
    * write scope. Absent means unknown and is read as an empty list.
    */
   files?: string[]
+  /**
+   * Ticket id or check name this class of problem was converted into, filled by
+   * the Domain Lead when settling. Absent means "not yet governed": it is the
+   * one credential injection B's `已由 X 修复` clause reads, and it is never
+   * inferred.
+   */
+  convertedTo?: string
 }
 
 /** Entire plugin-owned repair-request ledger. */
@@ -467,6 +474,19 @@ export function settleRepairRequest(
 }
 
 /**
+ * Read one stored `convertedTo` value without ever throwing. A missing,
+ * blank or non-string value means "not governed"; a multi-line value degrades
+ * to one readable line instead of making the ledger unreadable.
+ * @param value - stored value.
+ * @returns the one-line ticket id or check name, or undefined.
+ */
+export function readConvertedTo(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.replace(/\s+/gu, ' ').trim()
+  return text === '' ? undefined : text
+}
+
+/**
  * Every open major request, optionally narrowed to one Workspace. These are the
  * rows a need_you read surfaces as needing human approval; nothing here is an
  * execution instruction.
@@ -574,11 +594,17 @@ export class RepairRequestStore {
       // ledger may carry an unknown cause, and degrading that one record to
       // unclassified must not make the whole ledger unreadable.
       const stored = record as unknown as Record<string, unknown>
-      requests[id] = {
+      const convertedTo = readConvertedTo(stored.convertedTo)
+      const request: RepairRequest = {
         ...(record as unknown as RepairRequest),
         cause: readCause(stored.cause),
         files: readCauseFiles(stored.files),
       }
+      // Never leave an explicit `undefined` key: the model-facing tool output
+      // must stay lossless JSON, the same way an absent field always has.
+      if (convertedTo === undefined) delete request.convertedTo
+      else request.convertedTo = convertedTo
+      requests[id] = request
     }
     return { version: 1, requests }
   }
