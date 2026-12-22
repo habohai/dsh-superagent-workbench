@@ -146,7 +146,7 @@ export function dispatchablePendingTasks(
  */
 export function noReadyTasksStopMessage(tasks: readonly TaskView[]): string {
   const { finalised, drafts } = partitionFinalisedTasks(tasks)
-  const unfinished = finalised.filter(task => task.execution !== 'done')
+  const unfinished = finalised.filter(task => task.execution !== 'done' && task.execution !== 'dropped')
   const lines: string[] = []
   if (unfinished.length > 0) {
     lines.push(
@@ -242,7 +242,7 @@ export function noProgressableWorkStop(input: {
   results: ReadonlyMap<string, WorkspaceRunTaskResult>
 }): StopState | undefined {
   const { finalised, drafts } = partitionFinalisedTasks(input.tasks)
-  const unfinished = finalised.filter(task => task.execution !== 'done')
+  const unfinished = finalised.filter(task => task.execution !== 'done' && task.execution !== 'dropped')
   if (unfinished.length === 0) return undefined
   if (!unfinished.every(task => task.stage === 'person' || task.stage === 'waiting')) return undefined
 

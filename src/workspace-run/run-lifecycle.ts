@@ -1041,7 +1041,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
 
         if (maxConcurrent === 0) {
           const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
-          if (readiness.tasks.some(task => task.execution !== 'done')) {
+          if (readiness.tasks.some(task => task.execution !== 'done' && task.execution !== 'dropped')) {
             run.stop = {
               reason: 'capacity-exhausted',
               message: 'No Worker slot is available under Config worker.maxConcurrent and the DSH subagent capacity; no Task was dispatched.',
@@ -1181,7 +1181,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               // drafts has nothing to review yet and stops with a readable,
               // draft-aware message instead.
               const { finalised, drafts } = partitionFinalisedTasks(readiness.tasks)
-              const unfinished = finalised.filter(task => task.execution !== 'done')
+              const unfinished = finalised.filter(task => task.execution !== 'done' && task.execution !== 'dropped')
               // A ticket held as waiting for a new plan is no progressable work.
               // When it (or they) is all that remains, stop with the same
               // `no-progressable-work` reason and name the un-mappable write

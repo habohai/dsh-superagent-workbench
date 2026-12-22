@@ -908,6 +908,15 @@ test('draft -> pending immediately rejoins the review gate and the next pass cov
   }
 })
 
+test('the no-ready-tasks stop message does not call a dropped ticket unfinished', () => {
+  const message = noReadyTasksStopMessage([
+    doneTask('01'),
+    task({ number: '02', execution: 'dropped', eligibility: 'not-pending', ready: false }),
+  ])
+  assert.doesNotMatch(message, /unfinished Tasks exist/)
+  assert.doesNotMatch(message, /demo\/02 \(dropped\)/)
+})
+
 test('the no-ready-tasks stop message names the draft count and set_execution next step', () => {
   const unfinishedAndDraft = noReadyTasksStopMessage([
     task({ number: '01', execution: 'blocked' }),

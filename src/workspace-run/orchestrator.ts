@@ -394,7 +394,7 @@ export function createOrchestratorOperations(
       const { finalised, drafts } = partitionFinalisedTasks(listed.tasks)
       const finalisedIds = new Set(finalised.map(task => task.id))
       const unfinished = taskSummaries
-        .filter(task => finalisedIds.has(task.id) && task.execution !== 'done')
+        .filter(task => finalisedIds.has(task.id) && task.execution !== 'done' && task.execution !== 'dropped')
         .map(task => task.id)
       const draftIds = drafts.map(task => task.id)
       const intent = featureRunIntent({ ready, tasks: listed.tasks })
