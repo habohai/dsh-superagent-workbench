@@ -213,6 +213,16 @@ const TASK_SCHEMA = {
     errors: { type: 'array', required: true, items: { type: 'string' } },
     stage: { type: 'string', required: true },
     waitsFor: { type: 'string' },
+    // Ticket 30 made `waiting` a first-class stage; its structured reason is
+    // part of the Task view, so the tool output schema must admit it.
+    waitingOn: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        kind: { type: 'string', required: true },
+        ref: { type: 'string', required: true },
+      },
+    },
     blockedCause: { type: 'string' },
     needs: { type: 'array', items: { type: 'string' } },
     rowKind: { type: 'string' },
