@@ -1036,3 +1036,82 @@ test('an archived feature never reaches need_you, even through a surviving run r
     )
   })
 })
+
+test('a live saturated run surfaces ready pending tickets as waiting on a slot and clears when capacity returns', async () => {
+  await withHome('task-slot-wait', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'running', worker: 'worker-1' },
+      { number: '02' },
+      { number: '03' },
+    ])
+    const control = {
+      workspace: root,
+      feature: 'demo',
+      ownerSessionId: 'orchestrator',
+      grantId: 'slot-grant',
+      hardStop: new AbortController(),
+      stopInterrupt: new AbortController(),
+      runningWorkers: new Set(['worker-1']),
+      taskStops: new Map(),
+      taskWorkers: new Map([['demo/01', 'worker-1']]),
+    } as ActiveRunControl
+    const store = new WorkspaceRunStore()
+    const writeRun = async (maxConcurrent: number): Promise<void> => {
+      await store.run(async (state) => {
+        state.runs[workspaceRunStateKey(root, 'demo')] = {
+          workspace: root,
+          feature: 'demo',
+          planningSessionId: 'planning-session',
+          owner: 'orchestrator',
+          grantId: 'slot-grant',
+          status: 'running',
+          startedAt: '2026-12-22T00:00:00.000Z',
+          updatedAt: '2026-12-22T00:00:00.000Z',
+          maxConcurrent,
+          tasks: { 'demo/01': { taskId: 'demo/01', attempts: 1, lastWorker: 'worker-1', execution: 'running' } },
+        }
+      })
+    }
+    registerLiveRunControl(control)
+    try {
+      await writeRun(1)
+      const saturated = await tasks.list({ agent, feature: 'demo' })
+      const waiting = saturated.tasks.find(task => task.id === 'demo/02')
+      assert.ok(waiting)
+      assert.equal(waiting.stage, 'waiting')
+      assert.deepEqual(waiting.waitingOn, { kind: 'slot', ref: '' })
+      assert.equal(waiting.eligibility, 'waiting')
+      assert.equal(waiting.ready, false)
+      assert.equal(waiting.execution, 'pending', 'the wait is derived, the ticket is not rewritten')
+      assert.equal(saturated.tasks.find(task => task.id === 'demo/01')?.stage, 'working')
+      assert.equal(saturated.tasks.find(task => task.id === 'demo/03')?.stage, 'waiting')
+
+      const readiness = await tasks.readiness({ agent, feature: 'demo' })
+      assert.deepEqual(readiness.ready, [], 'a slot-held ticket is not offered as dispatchable')
+      const logical = await tasks.readiness({ agent, feature: 'demo', slotAvailable: true })
+      assert.deepEqual(logical.ready, ['demo/02', 'demo/03'],
+        'an explicit free-slot fact restores the logical frontier')
+
+      // One slot frees up: the very next read no longer claims a slot wait.
+      await writeRun(2)
+      const relaxed = await tasks.readiness({ agent, feature: 'demo' })
+      const freed = relaxed.tasks.find(task => task.id === 'demo/02')
+      assert.ok(freed)
+      assert.equal(freed.stage, 'idle')
+      assert.equal(freed.waitingOn, undefined)
+      assert.equal(freed.ready, true)
+      assert.deepEqual(relaxed.ready, ['demo/02', 'demo/03'])
+    } finally {
+      unregisterLiveRunControl(control)
+    }
+
+    // The saturated record is now stale (no live run control): never fake a wait.
+    const afterRun = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(afterRun.tasks.find(task => task.id === 'demo/02')?.stage, 'idle')
+    assert.equal(afterRun.tasks.find(task => task.id === 'demo/02')?.ready, true)
+
+    // An explicit slotAvailable:false still marks the ready pending tickets.
+    const supplied = await tasks.list({ agent, feature: 'demo', slotAvailable: false })
+    assert.deepEqual(supplied.tasks.find(task => task.id === 'demo/02')?.waitingOn, { kind: 'slot', ref: '' })
+  })
+})

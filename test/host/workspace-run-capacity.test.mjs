@@ -298,3 +298,117 @@ test('a blocked orchestrator holds a DSH slot without squeezing Worker capacity'
     await capacityHost.close()
   }
 })
+
+test('a run resolved to zero Worker slots reports ready tickets as waiting for a slot under no-progressable-work', async () => {
+  // maxActiveSubagents 1 and one live child subagent fill the DSH pool, so a
+  // run started by the Domain Lead resolves to maxConcurrent 0.
+  const capacityHost = await openRealHost({
+    extraPatch: `- id: subagent
+  config:
+    maxDepth: 2
+    maxActiveSubagents: 1
+`,
+  })
+  const adapters = []
+  let holder
+  let mainHandle
+  let holderGate
+  try {
+    const capacityCtx = capacityHost.ctx
+    const pluginModule = await import(pathToFileURL(join(capacityHost.workspace, 'lib', 'index.js')).href)
+    await capacityCtx.plugin(pluginModule, pluginModule.Config({}))
+    const { LlmAdapter: CapacityLlmAdapter } = await import(
+      pathToFileURL(join(capacityHost.install, '..', 'dsh-llm', 'lib', 'index.js')).href
+    )
+    const registerOn = (provider, handler) => {
+      class ScriptedAdapter extends CapacityLlmAdapter {
+        async *stream(options) {
+          yield* handler(options)
+        }
+      }
+      adapters.push(capacityCtx.llm.registerAdapter([provider], new ScriptedAdapter()))
+    }
+
+    registerOn('slot-zero-main', scriptedMain({
+      ctx: capacityCtx,
+      mainRunArgs: { action: 'start', plan: [runPlan('demo', '01')] },
+      worker: scriptedWorker({}),
+    }))
+    holderGate = deferred()
+    registerOn('slot-zero-holder', async function* holderModel() {
+      await holderGate.promise
+      yield* emitText('holder released')
+    })
+
+    const base = await mkdtemp(join(capacityHost.home, 'slot-zero-'))
+    const workspace = join(base, 'workspace')
+    await createWorkbenchWorkspace(workspace, {
+      title: 'slot zero workbench',
+      repos: [{ slot: 'repo-a', main: join(base, 'repo-a-main'), branch: 'feature/slot-zero' }],
+    })
+    mainHandle = await capacityCtx.agents.create({
+      sessionId: 'slot-zero-main',
+      meta: { cwd: base },
+      agentOptions: { provider: 'slot-zero-main', model: 'fake-model' },
+    })
+    const agent = mainHandle.agent
+    const entered = await callTool(capacityCtx, agent, WORKSPACE_TOOL, { action: 'enter', path: workspace })
+    assert.equal(entered.isError, false, entered.text)
+
+    const ticketDir = join(workspace, '.scratch', 'demo', 'issues')
+    await mkdir(ticketDir, { recursive: true })
+    await writeFile(join(ticketDir, '01-task.md'), ticketBody('01', 'First'), 'utf8')
+
+    const holderDir = await mkdtemp(join(capacityHost.home, 'slot-zero-holder-'))
+    holder = await capacityCtx.subagents.startActivation({
+      provider: 'spawn',
+      label: 'Slot holder',
+      name: 'slot-holder',
+      parent: agent,
+      signal: new AbortController().signal,
+      cwd: holderDir,
+      prompt: [{ type: 'text', text: 'hold the only DSH subagent slot' }],
+      delivery: 'caller',
+      agentOptions: { provider: 'slot-zero-holder', model: 'fake-model' },
+    })
+    await waitFor(() => capacityCtx.subagents.capacityOf(agent).running === 1, 'the holder child to occupy the only slot')
+
+    agent.followup({
+      id: 'slot-zero-user',
+      role: 'user',
+      content: [{ type: 'text', text: 'run this feature' }],
+      source: { kind: 'user' },
+    })
+    const idle = agent.whenIdle()
+    await idle
+
+    const status = await callTool(capacityCtx, agent, 'superagent_run', { action: 'status' })
+    assert.equal(status.isError, false, status.text)
+    assert.equal(status.result.value.run?.maxConcurrent, 0, 'the run resolved to zero free Worker slots')
+    assert.equal(status.result.value.run?.status, 'stopped')
+    assert.equal(status.result.value.run?.stopReason, 'no-progressable-work')
+    assert.match(status.result.value.run?.stopMessage ?? '', /No progressable work remains/u)
+    assert.match(status.result.value.run?.stopMessage ?? '', /demo\/01 \(pending\) is waiting for a free Worker slot/u)
+    assert.match(status.result.value.run?.stopMessage ?? '', /later run or wake resumes from the ready frontier/u)
+
+    holderGate.resolve()
+    await holder?.result
+    holder = undefined
+  } finally {
+    holderGate?.resolve()
+    for (const dispose of adapters.reverse()) {
+      try {
+        dispose()
+      } catch {
+        // The Host may already have disposed the adapter registration.
+      }
+    }
+    try {
+      await holder?.dispose()
+    } catch {
+      // The activation may already have settled.
+    }
+    await mainHandle?.dispose()
+    await capacityHost.close()
+  }
+})
