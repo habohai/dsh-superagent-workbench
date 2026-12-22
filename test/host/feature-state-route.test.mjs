@@ -171,6 +171,13 @@ test('superagent_status and the read route state action return the same projecti
     { number: '01', title: 'Ready task', execution: 'pending' },
     { number: '02', title: 'Blocked task', execution: 'blocked' },
   ])
+  // Give demo an over-budget spec: the size flag is reported, while the
+  // feature must stay exactly as runnable as the same tickets under budget.
+  await writeFile(
+    join(root, '.scratch', 'demo', 'spec.md'),
+    `${Array.from({ length: 220 }, (_, index) => `- spec line ${index + 1}`).join('\n')}\n`,
+    'utf8',
+  )
   await mkdir(join(root, '.scratch', 'empty-feature'), { recursive: true })
   await writeFile(join(root, '.scratch', 'empty-feature', 'spec.md'), '# empty-feature\n', 'utf8')
   await writeFeature(root, 'unreviewed-feature', [
@@ -206,6 +213,14 @@ test('superagent_status and the read route state action return the same projecti
     flags: ['blocked', 'awaiting-human'],
     counts: { total: 2, done: 0, blocked: 1, ready: 1 },
   })
+  assert.equal(projected.features[0].specBudget.lines, 220)
+  assert.equal(projected.features[0].specBudget.lineExcess, 20)
+  assert.equal(projected.features[0].specBudget.overBudget, true)
+  assert.equal(
+    projected.features[0].stage,
+    'ready',
+    'an over-budget spec never blocks scheduling',
+  )
   assert.deepEqual(projectionFields(projected.features[1]), {
     feature: 'empty-feature',
     hasSpec: true,
@@ -249,7 +264,7 @@ test('superagent_status and the read route state action return the same projecti
   assert.deepEqual(oneFeature.result.value, projected.features[0])
   assert.deepEqual(
     Object.keys(oneFeature.result.value).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage', 'tasks'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'specBudget', 'stage', 'tasks'],
   )
 
   // Explicitly naming the same bound Workspace returns the same values.

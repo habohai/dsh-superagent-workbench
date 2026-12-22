@@ -21,7 +21,7 @@
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isFeatureArchived } from './feature-archive.js'
-import { EXECUTION_STATES, normalizeNumberKey, parseTicketContent } from './task-tickets.js'
+import { EXECUTION_STATES, measureTextSize, normalizeNumberKey, parseTicketContent } from './task-tickets.js'
 import { featureRunIntent } from './task-operations.js'
 import type { TaskView } from './task-operations.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
@@ -126,13 +126,100 @@ export interface ReadFeatureDependencyStateInput extends FeatureDependencyReader
 }
 
 /** Whole spec content of one feature, or undefined when there is no spec file. */
-async function readFeatureSpecContent(workspace: string, feature: string): Promise<string | undefined> {
+export async function readFeatureSpecContent(
+  workspace: string,
+  feature: string,
+): Promise<string | undefined> {
   try {
     return await readFile(join(workspace, '.scratch', feature, 'spec.md'), 'utf8')
   } catch (error) {
     if (isNotFound(error)) return undefined
     throw error
   }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Documentation size budget (`spec.md` at most 200 lines and 8 KiB)
+ * ------------------------------------------------------------------------- */
+
+/** The spec line budget: at most 200 lines. */
+export const SPEC_LINE_BUDGET = 200
+
+/** The spec byte budget: at most 8 KiB (8192 UTF-8 bytes). */
+export const SPEC_BYTE_BUDGET = 8 * 1024
+
+/**
+ * One spec's measured size plus its budget verdict.
+ *
+ * `lines` and `bytes` are always present, so a caller can report the current
+ * size even when it is within budget. `overLineBudget` / `overByteBudget` use
+ * a strictly greater-than comparison (exactly 200 lines and exactly 8192
+ * bytes are fine), and each dimension reports its own excess. The budget is a
+ * hygiene flag only: it is never fed into the schedulability verdict.
+ */
+export interface SpecBudget {
+  /** Feature directory name under `.scratch/`. */
+  feature: string
+  /** Measured line count of `spec.md`. */
+  lines: number
+  /** Measured UTF-8 byte length of `spec.md`. */
+  bytes: number
+  /** True when either dimension is over budget. */
+  overBudget: boolean
+  /** True when `lines > SPEC_LINE_BUDGET`. */
+  overLineBudget: boolean
+  /** True when `bytes > SPEC_BYTE_BUDGET`. */
+  overByteBudget: boolean
+  /** Lines above the budget; 0 while within budget. */
+  lineExcess: number
+  /** UTF-8 bytes above the budget; 0 while within budget. */
+  byteExcess: number
+}
+
+/**
+ * Measure one spec against the line and byte budgets.
+ *
+ * Pure and cheap: it reads only the content it is given (one line split plus
+ * one byte count), never a second file or a cache.
+ * @param feature - the feature the spec belongs to.
+ * @param content - whole `spec.md` content.
+ * @returns the measured counts and each dimension's excess.
+ */
+export function measureSpecBudget(feature: string, content: string): SpecBudget {
+  const { lines, bytes } = measureTextSize(content)
+  const overLineBudget = lines > SPEC_LINE_BUDGET
+  const overByteBudget = bytes > SPEC_BYTE_BUDGET
+  return {
+    feature,
+    lines,
+    bytes,
+    overBudget: overLineBudget || overByteBudget,
+    overLineBudget,
+    overByteBudget,
+    lineExcess: overLineBudget ? lines - SPEC_LINE_BUDGET : 0,
+    byteExcess: overByteBudget ? bytes - SPEC_BYTE_BUDGET : 0,
+  }
+}
+
+/**
+ * Read one feature's spec budget from the same `spec.md` reader the
+ * schedulability path uses.
+ *
+ * The measurement rides along with the read: no timer, no whole-repository
+ * scan and no cache file. A feature without `spec.md` has no budget to report.
+ * An over-budget spec is still schedulable; the flag only names the excess.
+ * @param workspace - canonical Workspace root.
+ * @param feature - feature directory name under `.scratch/`.
+ * @param readSpec - whole-spec reader; defaults to the real filesystem.
+ * @returns the measured budget, or undefined when the feature has no spec.
+ */
+export async function readFeatureSpecBudget(
+  workspace: string,
+  feature: string,
+  readSpec: (workspace: string, feature: string) => Promise<string | undefined> = readFeatureSpecContent,
+): Promise<SpecBudget | undefined> {
+  const content = await readSpec(workspace, feature)
+  return content === undefined ? undefined : measureSpecBudget(feature, content)
 }
 
 /** Feature directory names under `.scratch/`, sorted, dot directories excluded. */

@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import {
   DEFAULT_EXECUTION_STATE,
   EXECUTION_STATES,
+  TICKET_LINE_BUDGET,
   appendExecutionReport,
   bugTextSimilarity,
   isBugKind,
   isNoRegression,
+  measureTextSize,
   normalizeTicketKind,
   parseDocsDomains,
   parseRegressionReference,
   parseTicketContent,
   parseVerifyDirectiveLine,
   renderBugTicket,
+  ticketBudgetOverrun,
   ticketSlug,
 } from '../src/task-tickets.js'
 
@@ -239,4 +243,36 @@ test('parses the explicit **Verify:** skip directive together with its stated re
 **Reason:** docs-only change
 `, '01-docs.md')
   assert.deepEqual(multiline.verify, { skip: true, reason: 'docs-only change' })
+})
+
+test('a ticket of exactly 60 lines is within budget; one line more is flagged with number and count', () => {
+  const ticketLines = (count: number) => `${Array.from(
+    { length: count },
+    (_, index) => `line ${index + 1}`,
+  ).join('\n')}\n`
+
+  assert.equal(TICKET_LINE_BUDGET, 60)
+  assert.equal(ticketBudgetOverrun('07', ticketLines(60)), undefined, 'the boundary is strict')
+  assert.deepEqual(ticketBudgetOverrun('07', ticketLines(61)), {
+    number: '07',
+    lines: 61,
+    budgetLines: 60,
+    excessLines: 1,
+  })
+  assert.equal(
+    ticketBudgetOverrun('09', ticketLines(220))?.excessLines,
+    160,
+    'the flag gives the exact excess, not only a boolean',
+  )
+})
+
+test('ticket size counts a trailing newline as a terminator and multibyte text as bytes', () => {
+  const chinese = '中文票面的一行\n'.repeat(10)
+  const size = measureTextSize(chinese)
+  assert.equal(size.lines, 10, 'a trailing newline does not add an empty line')
+  assert.equal(size.bytes, Buffer.byteLength(chinese, 'utf8'))
+  assert.ok(size.bytes > chinese.length, 'Chinese characters are measured in UTF-8 bytes')
+
+  const parsed = parseTicketContent('# 05: 中文\n\n**What to build:** 中文内容。\n', '05-cn.md')
+  assert.deepEqual(parsed.size, measureTextSize('# 05: 中文\n\n**What to build:** 中文内容。\n'))
 })

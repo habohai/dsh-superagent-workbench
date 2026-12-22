@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,6 +25,13 @@ import { repairRequestStatePath } from '../src/repair-requests.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskOperations, TaskView } from '../src/task-operations.js'
 import type { FeatureDependencyStatus } from '../src/feature-schedulability.js'
+import {
+  SPEC_BYTE_BUDGET,
+  SPEC_LINE_BUDGET,
+  measureSpecBudget,
+  readFeatureSchedulability,
+  readFeatureSpecBudget,
+} from '../src/feature-schedulability-read.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import { workspaceStatePath } from '../src/workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey, workspaceRunStatePath } from '../src/workspace-run.js'
@@ -1116,4 +1124,132 @@ test('stage: finalising a draft rejoins the current Task set and makes the old p
     ],
     review,
   }), 'unreviewed', 'the old pass covered only the formerly finalised set')
+})
+
+const specLines = (count: number): string => Array.from(
+  { length: count },
+  (_, index) => `- spec line ${index + 1}`,
+).join('\n')
+
+test('the spec budget uses the strict 200-line and 8 KiB boundaries and reports each excess', () => {
+  assert.equal(SPEC_LINE_BUDGET, 200)
+  assert.equal(SPEC_BYTE_BUDGET, 8 * 1024)
+
+  const exactlyLines = measureSpecBudget('demo', `${specLines(200)}\n`)
+  assert.equal(exactlyLines.lines, 200, 'a trailing newline does not add a line')
+  assert.equal(exactlyLines.bytes, Buffer.byteLength(`${specLines(200)}\n`))
+  assert.equal(exactlyLines.overLineBudget, false, 'exactly 200 lines is fine')
+  assert.equal(exactlyLines.lineExcess, 0)
+  assert.equal(exactlyLines.overBudget, false)
+
+  const overLines = measureSpecBudget('demo', specLines(220))
+  assert.equal(overLines.lines, 220)
+  assert.equal(overLines.overLineBudget, true)
+  assert.equal(overLines.lineExcess, 20, 'the line excess is exact')
+  assert.equal(overLines.overByteBudget, false)
+  assert.equal(overLines.byteExcess, 0)
+  assert.equal(overLines.overBudget, true)
+
+  const exactlyBytes = measureSpecBudget('demo', 'x'.repeat(SPEC_BYTE_BUDGET))
+  assert.equal(exactlyBytes.bytes, SPEC_BYTE_BUDGET)
+  assert.equal(exactlyBytes.overByteBudget, false, 'exactly 8 KiB is fine')
+  assert.equal(exactlyBytes.byteExcess, 0)
+  assert.equal(exactlyBytes.overBudget, false)
+
+  const overBytes = measureSpecBudget('demo', 'x'.repeat(SPEC_BYTE_BUDGET + 1))
+  assert.equal(overBytes.overByteBudget, true)
+  assert.equal(overBytes.byteExcess, 1, 'the byte excess is exact')
+  assert.equal(overBytes.overLineBudget, false)
+  assert.equal(overBytes.overBudget, true)
+})
+
+test('a spec over both budgets reports both dimensions', () => {
+  const budget = measureSpecBudget('demo', `${specLines(220)}${'x'.repeat(SPEC_BYTE_BUDGET)}`)
+  assert.equal(budget.lines, 220)
+  assert.equal(budget.overLineBudget, true)
+  assert.equal(budget.lineExcess, 20)
+  assert.equal(budget.overByteBudget, true)
+  assert.ok(budget.byteExcess > 0, 'the byte dimension reports its own excess')
+})
+
+test('a Chinese spec is measured in UTF-8 bytes, not characters', () => {
+  const chineseLine = '这是中文规格说明的正文内容。'
+  const content = Array.from({ length: 200 }, () => chineseLine).join('\n')
+  const budget = measureSpecBudget('cn', content)
+  assert.equal(budget.lines, 200)
+  assert.equal(budget.bytes, Buffer.byteLength(content, 'utf8'))
+  assert.ok(content.length < SPEC_BYTE_BUDGET, 'the character count alone stays under 8 KiB')
+  assert.ok(budget.bytes > SPEC_BYTE_BUDGET, 'the UTF-8 byte count is over 8 KiB')
+  assert.equal(budget.overLineBudget, false)
+  assert.equal(budget.overByteBudget, true)
+  assert.equal(budget.lineExcess, 0)
+  assert.equal(budget.byteExcess, budget.bytes - SPEC_BYTE_BUDGET)
+})
+
+test('reading a spec returns line and byte counts without writing a cache and never blocks scheduling', async () => {
+  await withHome('feature-state-spec-budget', async (root, home) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'pending' }])
+    const specPath = join(root, '.scratch', 'demo', 'spec.md')
+    const overBudgetSpec = `${specLines(220)}\n`
+    await writeFile(specPath, overBudgetSpec, 'utf8')
+    const { agent, reader, tasks } = makeFixture(root)
+
+    const before = await snapshotTree(root)
+    const homeBefore = await snapshotTree(home)
+    const state = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    const budget = await readFeatureSpecBudget(root, 'demo')
+    assert.deepEqual(await snapshotTree(root), before, 'the budget read writes no cache file')
+    assert.deepEqual(await snapshotTree(home), homeBefore, 'the budget read writes nothing under DSH_HOME either')
+
+    assert.deepEqual(budget, {
+      feature: 'demo',
+      lines: 220,
+      bytes: Buffer.byteLength(overBudgetSpec, 'utf8'),
+      overBudget: true,
+      overLineBudget: true,
+      overByteBudget: false,
+      lineExcess: 20,
+      byteExcess: 0,
+    })
+    assert.deepEqual(state.specBudget, budget)
+
+    assert.equal(state.stage, 'ready')
+    assert.equal(state.schedulability?.schedulable, true)
+    assert.equal(state.schedulability?.reason, 'runnable')
+
+    // The scheduler's own read path ignores the budget too: the same
+    // over-budget spec is still runnable for the controller.
+    const listing = await tasks.list({ agent, feature: 'demo', workspace: root })
+    const verdict = await readFeatureSchedulability({
+      workspace: root,
+      feature: 'demo',
+      tasks: listing.tasks,
+    })
+    assert.equal(verdict.schedulable, true)
+    assert.equal(verdict.reason, 'runnable')
+
+    // Compressing the spec into budget changes only the budget facts; the
+    // scheduling verdict must stay field-for-field identical.
+    await writeFile(specPath, `${specLines(150)}\n`, 'utf8')
+    const compressed = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(compressed.specBudget?.lines, 150)
+    assert.equal(compressed.specBudget?.overBudget, false)
+    assert.equal(compressed.stage, state.stage)
+    assert.deepEqual(
+      compressed.schedulability,
+      state.schedulability,
+      'an over-budget spec never changes scheduling',
+    )
+  })
+})
+
+test('a feature without spec.md reports no spec budget', async () => {
+  await withHome('feature-state-spec-budget-missing', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }], { spec: false })
+    const { agent, reader } = makeFixture(root)
+    const state = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(state.hasSpec, false)
+    assert.equal(state.specBudget, undefined)
+    assert.equal(await readFeatureSpecBudget(root, 'demo'), undefined)
+  })
 })
