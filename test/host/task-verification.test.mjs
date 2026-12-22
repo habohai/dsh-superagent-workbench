@@ -1300,6 +1300,53 @@ test('a Workspace verify-config.json overrides the profile timing and per-slot c
   assert.equal(repoB?.timeoutMs, 22_000, 'repo-b used its own timeoutMs')
 })
 
+test('a Workspace verify-config.json closeout timing overrides the profile each timing for run scheduling', async () => {
+  const provider = nextProvider('workspace-closeout-profile-each')
+  const gate = deferred()
+  const worker = scriptedWorker({
+    'demo/02': { gates: [gate.promise] },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos(
+    'verify-workspace-closeout-profile-each', ['repo-a'], provider)
+  const firstTicketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const secondTicketPath = await writeTicket(workspace, 'demo', '02-second.md', ticketBody('02', 'Second widget'))
+  await writeWorkspaceVerifyConfig(workspace, {
+    timing: 'closeout',
+    repos: {
+      'repo-a': { command: workspaceVerifyCommand('closeout'), timeoutMs: 21_000 },
+    },
+  })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const pending = startRun(agent, grantId, [runPlan('demo', '01'), runPlan('demo', '02')])
+  await waitForCondition(async () => /^\*\*Execution:\*\* done$/m.test(await readFile(firstTicketPath, 'utf8')),
+    'the first integration under the Workspace closeout timing')
+  assert.deepEqual(await workspaceVerificationRuns(workspace), [],
+    'the Workspace closeout timing did not verify inline after the first integration')
+
+  gate.resolve()
+  const result = await pending
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual(await workspaceVerificationRuns(workspace), ['closeout:repo-a'],
+    'the Workspace closeout timing verified once after all integrations')
+  assert.deepEqual(await verificationRuns(workspace), [],
+    'the profile each command did not verify inline')
+
+  const queueState = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json'), 'utf8'))
+  const closeoutRequests = (queueState.workspaces[workspace]?.requests ?? [])
+    .filter(request => request.kind === 'verify' && request.closeout === true)
+  assert.equal(closeoutRequests.length, 1,
+    'the run loop scheduled the closeout verification pass from the Workspace timing')
+
+  const second = await readFile(secondTicketPath, 'utf8')
+  assert.match(second, /Post-integration verification passed for repository "repo-a"/)
+  assert.match(second, /workspace-verify\.mjs/)
+})
+
 test('a Workspace verify-config.json invalid config is a readable failure, never a silent skip', async () => {
   const cases = [
     { label: 'bad-json', text: '{ "timing": "each", ', expected: /not valid JSON/ },
