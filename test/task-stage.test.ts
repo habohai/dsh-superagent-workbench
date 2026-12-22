@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   TASK_STAGES,
   TASK_WAITING_ON_KINDS,
+  authorizationNeedYouRow,
   conflictingReportNeeds,
   deriveTaskStage,
   deriveWaitingOn,
@@ -329,4 +330,44 @@ test('the prerequisite-dropped blocked cause has its own need-you guidance', () 
   )
   assert.match(needYouRowHint('prerequisite-dropped', 'zh'), /前置票已取消/u)
   assert.match(needYouRowHint('prerequisite-dropped', 'en'), /prerequisite was cancelled/u)
+})
+
+test('the authorization need-you row names the ready ticket and explains authorizing and revoking', () => {
+  const ready = [{
+    id: 'verify-config/05',
+    title: 'Verify failure attribution',
+    whatToBuild: 'Attribute a failed verification to its command.',
+  }]
+  const en = authorizationNeedYouRow({ feature: 'verify-config', ready, language: 'en' })
+  assert.equal(en.id, 'authorization:verify-config')
+  assert.match(en.title, /verify-config\/05/u)
+  assert.match(en.title, /Verify failure attribution/u)
+  assert.match(en.title, /what to build: Attribute a failed verification to its command\./u)
+  assert.match(en.title, /row disappears after authorizing/u)
+  assert.match(en.title, /auto-start a run/u)
+  assert.match(en.title, /dispatch these tickets/u)
+  assert.match(en.title, /only blocks new starts/u)
+  assert.match(en.hint, /auto-start a run/u)
+  assert.match(en.hint, /dispatch these tickets/u)
+  assert.match(en.hint, /revoke/u)
+  assert.match(en.hint, /only blocks new starts/u)
+  assert.match(en.hint, /does not stop runs already in progress/u)
+  assert.match(en.hint, /row disappears after authorizing/u)
+
+  const zh = authorizationNeedYouRow({ feature: 'verify-config', ready, language: 'zh' })
+  assert.match(zh.title, /verify-config\/05 — Verify failure attribution/u)
+  assert.match(zh.title, /要做什么：Attribute a failed verification to its command\./u)
+  assert.match(zh.title, /授权后这行会消失/u)
+  assert.match(zh.title, /自动开 run/u)
+  assert.match(zh.title, /派发这些票/u)
+  assert.match(zh.title, /撤销只挡新开工/u)
+  assert.match(zh.hint, /自动开 run/u)
+  assert.match(zh.hint, /派发这些票/u)
+  assert.match(zh.hint, /撤销只挡新开工/u)
+  assert.match(zh.hint, /在跑的 run/u)
+  assert.match(zh.hint, /授权后这行会消失/u)
+
+  // A bare ready id is still accepted and renders exactly the id.
+  const idsOnly = authorizationNeedYouRow({ feature: 'demo', ready: ['demo/01'], language: 'en' })
+  assert.match(idsOnly.title, /Ready Task\(s\): demo\/01\./u)
 })
