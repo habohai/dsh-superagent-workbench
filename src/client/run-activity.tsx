@@ -321,9 +321,28 @@ function pickWaitRequest(run: RunActivityRun): RunActivityWaitingRequest | undef
 }
 
 /**
+ * Render one elapsed duration with the panel's localized units. Seconds stay
+ * exact below a minute; longer waits use minutes (and hours) so a 20-minute
+ * wait does not read as `1200s`.
+ * @param seconds - whole seconds elapsed, never negative.
+ * @param t - locale-bound translator.
+ * @returns the short duration label.
+ */
+function elapsedLabel(seconds: number, t: Translator): string {
+  if (seconds < 60) return t('activity.elapsed.seconds', { seconds })
+  if (seconds < 3600) {
+    return t('activity.elapsed.minutes', { minutes: Math.floor(seconds / 60), seconds: seconds % 60 })
+  }
+  return t('activity.elapsed.hours', {
+    hours: Math.floor(seconds / 3600),
+    minutes: Math.floor((seconds % 3600) / 60),
+  })
+}
+
+/**
  * Trailing timestamp the DSH panel uses for ordering and its own built-in
  * elapsed/relative rendering. Suspended runs use the waited queue request's
- * `startedAt`, which is also the origin of the "已运行 Ns" label in the text.
+ * `startedAt`, which is also the origin of the elapsed label in the text.
  */
 function runTimeOf(run: RunActivityRun): number | undefined {
   if (run.waiting?.reason === 'waiting-integration') {
@@ -338,22 +357,74 @@ function runTimeOf(run: RunActivityRun): number | undefined {
   return isoMs(run.updatedAt) ?? isoMs(run.startedAt)
 }
 
-function runTextOf(run: RunActivityRun, now: number, t: Translator): string {
-  const head = `${run.feature} · ${t('activity.orchestrator', { orchestrator: run.orchestrator })}`
+/**
+ * The ONE summary line of an orchestrator row. It answers "what is it waiting
+ * for" only: verifying with elapsed, merging with ticket and elapsed, queue
+ * position, N Workers running, or idle. It never names the output tail.
+ * @param run - one run row.
+ * @param now - current time for elapsed labels.
+ * @param t - locale-bound translator.
+ * @returns the summary text, or undefined for a terminal run with nothing to add.
+ */
+function runSummaryOf(run: RunActivityRun, now: number, t: Translator): string | undefined {
+  if (run.waiting?.reason === 'waiting-review') {
+    const seconds = secondsSince(run.updatedAt, now)
+    return seconds === undefined
+      ? t('activity.wait.review', { seconds: 0 })
+      : t('activity.wait.review', { seconds })
+  }
   if (run.waiting?.reason === 'waiting-integration') {
     const request = pickWaitRequest(run)
-    if (request === undefined) return `${head} · ${t('activity.wait.queue')}`
+    if (request === undefined) return t('activity.summary.queueUnknown')
     const seconds = secondsSince(request.startedAt, now)
-    if (seconds === undefined) {
-      return `${head} · ${t('activity.wait.integrateQueued', { kind: request.kind, task: request.task })}`
+    const elapsed = seconds === undefined ? undefined : elapsedLabel(seconds, t)
+    const running = request.status === 'running'
+      || (request.status === undefined && request.phase !== undefined)
+    if (running) {
+      if (request.phase === undefined) {
+        // An older queue record has no stage: keep the previous copy that
+        // names the request kind and task instead of inventing one.
+        return seconds === undefined
+          ? t('activity.wait.integrateQueued', { kind: request.kind, task: request.task })
+          : t('activity.wait.integrate', { kind: request.kind, task: request.task, seconds })
+      }
+      switch (request.phase) {
+        case 'verifying':
+          return t('activity.summary.verifying', {
+            detail: request.detail ?? `${request.kind} ${request.task}`,
+            elapsed: elapsed ?? '',
+          })
+        case 'merging':
+          return t('activity.summary.merging', { task: request.task, elapsed: elapsed ?? '' })
+        case 'cleanup':
+          return t('activity.summary.cleanup', { task: request.task, elapsed: elapsed ?? '' })
+        case 'preparing':
+          return t('activity.summary.preparing', { task: request.task, elapsed: elapsed ?? '' })
+        case 'done':
+          break
+        default:
+          if (elapsed !== undefined) return t('activity.summary.running', { elapsed })
+      }
     }
-    return `${head} · ${t('activity.wait.integrate', { kind: request.kind, task: request.task, seconds })}`
+    if (request.status === 'queued') {
+      return request.position === undefined
+        ? t('activity.summary.queueUnknown')
+        : t('activity.summary.queue', { position: request.position })
+    }
+    return t('activity.summary.queueUnknown')
   }
-  if (run.waiting?.reason === 'waiting-review') {
-    const seconds = secondsSince(run.updatedAt, now) ?? 0
-    return `${head} · ${t('activity.wait.review', { seconds })}`
+  if (run.runStatus === 'running') {
+    const workers = run.tickets.filter(ticket => ticket.execution === 'running').length
+    if (workers > 0) return t('activity.summary.workers', { count: workers })
+    return t('activity.summary.idle')
   }
-  return head
+  return undefined
+}
+
+function runTextOf(run: RunActivityRun, now: number, t: Translator): string {
+  const head = `${run.feature} · ${t('activity.orchestrator', { orchestrator: run.orchestrator })}`
+  const summary = runSummaryOf(run, now, t)
+  return summary === undefined ? head : `${head} · ${summary}`
 }
 
 function runDescriptionOf(run: RunActivityRun, t: Translator): readonly string[] {

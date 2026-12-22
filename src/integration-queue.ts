@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import { DEFAULT_OUTPUT_TAIL_LINES } from './config.js'
 
 /** The three stages of the Workspace serial integration flow (plus the `verify` re-run). */
 export type IntegrationQueueRequestKind = 'worktree' | 'integrate' | 'verify'
@@ -62,6 +63,55 @@ export type IntegrationQueueStatus = 'queued' | 'running' | 'done' | 'blocked' |
 
 /** Terminal states that end a `wait` call. */
 export const INTEGRATION_QUEUE_TERMINAL_STATUSES: readonly IntegrationQueueStatus[] = ['done', 'blocked', 'failed']
+
+/**
+ * The stage a running request is currently in, so a person can tell
+ * "preparing the merge" from "running the verification" without reading logs.
+ *
+ * `done` is the terminal marker: a request keeps its last phase when it
+ * settles, and `done` says the queue item itself has no further stage.
+ */
+export type IntegrationQueuePhase = 'preparing' | 'merging' | 'verifying' | 'cleanup' | 'done'
+
+/** One progress update a runner reports while consuming a request. */
+export interface IntegrationQueueProgressUpdate {
+  /** New stage; omitted keeps the current one. */
+  phase?: IntegrationQueuePhase
+  /** Short human-readable subject for the stage (for example the verify command). */
+  detail?: string
+  /**
+   * Complete output captured so far. The queue keeps only its trailing
+   * `outputTailLines` lines; an empty value clears the tail.
+   */
+  output?: string
+  /** Refresh `heartbeatAt` without changing anything else. */
+  heartbeat?: boolean
+}
+
+/**
+ * Report one progress update for the request currently being consumed.
+ * Persistence failures are logged and never abort the operation itself.
+ */
+export type IntegrationQueueProgressReporter = (update: IntegrationQueueProgressUpdate) => Promise<void>
+
+/**
+ * Keep the trailing `limit` non-empty lines of captured output. The result is
+ * bounded in both line count and per-line length, so a chatty command cannot
+ * grow the queue file without limit.
+ * @param output - combined stdout/stderr captured from one command.
+ * @param limit - maximum number of trailing lines to keep.
+ * @returns the bounded tail, or undefined when there is no content to keep.
+ */
+export function integrationQueueOutputTail(output: string, limit: number): string | undefined {
+  const bounded = Math.max(1, Math.floor(limit))
+  const lines = output
+    .replace(/\r\n/gu, '\n')
+    .split('\n')
+    .map(line => line.replace(/\r/gu, '').slice(0, 500))
+  while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
+  if (lines.length === 0) return undefined
+  return lines.slice(-bounded).join('\n')
+}
 
 /** Serializable description of an exception thrown while consuming a request. */
 export interface IntegrationQueueFailure {
@@ -108,6 +158,16 @@ export interface IntegrationQueueRequest {
   updatedAt: string
   startedAt?: string
   finishedAt?: string
+  /** Stage of a running request; absent before the first claim. */
+  phase?: IntegrationQueuePhase
+  /** Time the current `phase` started. */
+  phaseAt?: string
+  /** Short subject of the current phase (for example the verification command). */
+  detail?: string
+  /** Most recent moment the request made progress (claim, phase change, output). */
+  heartbeatAt?: string
+  /** Bounded trailing lines of the verification output. */
+  outputTail?: string
 }
 
 /** All requests queued for one Workspace root, in FIFO submission order. */
@@ -207,8 +267,15 @@ export interface IntegrationQueueRunnerOutcome {
   result: IntegrationQueueResult
 }
 
-/** The Host-side consumer's execution of one request (never a model Session). */
-export type IntegrationQueueRunner = (request: IntegrationQueueRequest) => Promise<IntegrationQueueRunnerOutcome>
+/**
+ * The Host-side consumer's execution of one request (never a model Session).
+ * It reports stage changes and captured output through `progress`; the queue
+ * persists them onto the request in the same serialized store as the status.
+ */
+export type IntegrationQueueRunner = (
+  request: IntegrationQueueRequest,
+  progress: IntegrationQueueProgressReporter,
+) => Promise<IntegrationQueueRunnerOutcome>
 
 /** Input for submitting one integration queue request. */
 export interface IntegrationQueueSubmitInput {
@@ -275,24 +342,30 @@ export class IntegrationQueue {
   readonly store: IntegrationQueueStore
   private readonly runner: IntegrationQueueRunner
   private readonly log: (message: string, error: unknown) => void
+  /** How many trailing verification-output lines a request keeps. */
+  private readonly outputTailLines: number
   /** Lane consumers by `laneKey(root, lane)`; one pump per Workspace lane. */
   private readonly pumps = new Map<string, Promise<void>>()
   private readonly wakeAgain = new Set<string>()
   private readonly waiters = new Map<string, Set<() => void>>()
   private readonly terminalListeners = new Set<(request: IntegrationQueueRequest) => void>()
+  private readonly progressListeners = new Set<(request: IntegrationQueueRequest) => void>()
   private stopped = false
   private started = false
 
   /**
-   * @param options - persistent store, request runner, and optional warning sink.
+   * @param options - persistent store, request runner, output-tail bound and optional warning sink.
    */
   constructor(options: {
     store?: IntegrationQueueStore
     runner: IntegrationQueueRunner
+    /** Trailing verification-output lines kept on each request; defaults to 20. */
+    outputTailLines?: number
     log?: (message: string, error: unknown) => void
   }) {
     this.store = options.store ?? new IntegrationQueueStore()
     this.runner = options.runner
+    this.outputTailLines = Math.max(1, Math.floor(options.outputTailLines ?? DEFAULT_OUTPUT_TAIL_LINES))
     this.log = options.log ?? (() => undefined)
   }
 
@@ -320,6 +393,13 @@ export class IntegrationQueue {
           if (request.status === 'running') {
             request.status = 'queued'
             request.updatedAt = new Date().toISOString()
+            // A request requeued after a Host restart starts a fresh attempt;
+            // the previous attempt's stage and tail must not look current.
+            delete request.phase
+            delete request.phaseAt
+            delete request.detail
+            delete request.heartbeatAt
+            delete request.outputTail
           }
         }
       }
@@ -365,6 +445,103 @@ export class IntegrationQueue {
         this.log(`superagent: an integration queue terminal listener failed: ${errorText(error)}`, error)
       }
     }
+  }
+
+  /**
+   * Observe a running request's progress (stage, detail, heartbeat, output
+   * tail) after each persisted update. The listener is process-local and
+   * receives the request as persisted; it does not replace the durable record.
+   * @param listener - called after a progress update was persisted.
+   * @returns a disposer that stops future notifications.
+   */
+  onProgress(listener: (request: IntegrationQueueRequest) => void): () => void {
+    this.progressListeners.add(listener)
+    return () => {
+      this.progressListeners.delete(listener)
+    }
+  }
+
+  /** Tell process-local observers that a request's progress was persisted. */
+  private notifyProgressListeners(request: IntegrationQueueRequest): void {
+    for (const listener of [...this.progressListeners]) {
+      try {
+        listener(request)
+      } catch (error) {
+        this.log(`superagent: an integration queue progress listener failed: ${errorText(error)}`, error)
+      }
+    }
+  }
+
+  /**
+   * Persist one progress update for a running request. The update is ignored
+   * when the request is unknown or already terminal, so a late output report
+   * cannot reopen or overwrite a settled result.
+   * @param id - request id.
+   * @param update - stage, detail or captured output to record.
+   * @returns the persisted request, or undefined when nothing was updated.
+   */
+  private async reportProgress(
+    id: string,
+    update: IntegrationQueueProgressUpdate,
+  ): Promise<IntegrationQueueRequest | undefined> {
+    let updated: IntegrationQueueRequest | undefined
+    try {
+      await this.store.run(async (state) => {
+        for (const workspace of Object.values(state.workspaces)) {
+          const target = workspace.requests.find(request => request.id === id)
+          if (target === undefined) continue
+          if (isIntegrationQueueTerminal(target.status)) return
+          const now = new Date().toISOString()
+          if (update.phase !== undefined) {
+            target.phase = update.phase
+            target.phaseAt = now
+          }
+          if (update.detail !== undefined) {
+            if (update.detail === '') delete target.detail
+            else target.detail = update.detail
+          }
+          if (update.output !== undefined) {
+            const tail = integrationQueueOutputTail(update.output, this.outputTailLines)
+            if (tail === undefined) delete target.outputTail
+            else target.outputTail = tail
+          }
+          target.heartbeatAt = now
+          target.updatedAt = now
+          updated = { ...target }
+          return
+        }
+      })
+    } catch (error) {
+      // Progress is diagnostic: a store failure must not abort the operation.
+      this.log(`superagent: recording progress for integration queue request ${id} failed: ${errorText(error)}`, error)
+      return undefined
+    }
+    if (updated !== undefined) this.notifyProgressListeners(updated)
+    return updated
+  }
+
+  /**
+   * Read one queued request's position in its lane's non-terminal FIFO order.
+   * A running request has no queue position (`undefined`).
+   * @param id - request id.
+   * @returns the 1-based position and how many requests are ahead, or undefined.
+   */
+  async position(id: string): Promise<{ position: number; ahead: number; lane: IntegrationQueueLane } | undefined> {
+    const state = await this.store.read()
+    for (const workspace of Object.values(state.workspaces)) {
+      const target = workspace.requests.find(request => request.id === id)
+      if (target === undefined) continue
+      if (target.status !== 'queued') return undefined
+      const lane = integrationQueueLane(target.kind)
+      let position = 0
+      for (const request of workspace.requests) {
+        if (integrationQueueLane(request.kind) !== lane) continue
+        if (!isIntegrationQueueTerminal(request.status)) position += 1
+        if (request.id === id) break
+      }
+      return position === 0 ? undefined : { position, ahead: position - 1, lane }
+    }
+    return undefined
   }
 
   /** List requests; with a Workspace root, only that Workspace's FIFO list. */
@@ -521,6 +698,11 @@ export class IntegrationQueue {
       next.attempts += 1
       next.startedAt = now
       next.updatedAt = now
+      next.phase = 'preparing'
+      next.phaseAt = now
+      next.heartbeatAt = now
+      delete next.detail
+      delete next.outputTail
       delete next.finishedAt
       next.result = null
       return { ...next }
@@ -530,9 +712,13 @@ export class IntegrationQueue {
   private async pump(root: string, lane: IntegrationQueueLane): Promise<void> {
     let current = await this.claimNext(root, lane)
     while (current !== undefined && !this.stopped) {
+      const claimed = current
+      const progress: IntegrationQueueProgressReporter = async (update) => {
+        await this.reportProgress(claimed.id, update)
+      }
       let outcome: IntegrationQueueRunnerOutcome
       try {
-        outcome = await this.runner(current)
+        outcome = await this.runner(claimed, progress)
       } catch (error) {
         outcome = {
           status: 'failed',
@@ -557,6 +743,10 @@ export class IntegrationQueue {
           target.result = outcome.result
           target.finishedAt = finishedAt
           target.updatedAt = finishedAt
+          target.phase = 'done'
+          target.phaseAt = finishedAt
+          target.heartbeatAt = finishedAt
+          delete target.detail
         }
         const next = workspace?.requests.find(request => request.status === 'queued'
           && integrationQueueLane(request.kind) === lane)
@@ -566,6 +756,11 @@ export class IntegrationQueue {
         next.attempts += 1
         next.startedAt = now
         next.updatedAt = now
+        next.phase = 'preparing'
+        next.phaseAt = now
+        next.heartbeatAt = now
+        delete next.detail
+        delete next.outputTail
         delete next.finishedAt
         next.result = null
         return { ...next }

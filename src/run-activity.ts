@@ -82,11 +82,17 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
       })
       const workspaceState = featureState as WorkspaceFeatureState
       const root = workspaceState.workspace
-      const [runState, queueState] = await Promise.all([runs.read(), queue.read()])
+      // A missing or unreadable run/queue file degrades the section to the
+      // rows the remaining facts can describe; it never throws at the panel.
+      const [runState, queueState] = await Promise.all([
+        readOrEmpty(() => runs.read(), { runs: {} } as Awaited<ReturnType<typeof runs.read>>),
+        readOrEmpty(() => queue.read(), { version: 1, workspaces: {} } as Awaited<ReturnType<typeof queue.read>>),
+      ])
       const projectionByFeature = new Map(
         [...workspaceState.features, ...workspaceState.archived].map(feature => [feature.feature, feature]),
       )
       const queueRequests = indexQueueRequests(queueState)
+      const queuePositionById = indexQueuePositions(queueState)
 
       const related = Object.values(runState.runs)
         .filter(run => run.workspace === root)
@@ -97,7 +103,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
       for (const run of related) {
         const projection = projectionByFeature.get(run.feature)
         const tickets = await readTickets(sources.tasks, input, run)
-        const waiting = waitingOf(run, queueRequests)
+        const waiting = waitingOf(run, queueRequests, queuePositionById)
         items.push({
           id: `run:${run.feature}`,
           feature: run.feature,
@@ -160,6 +166,22 @@ async function readTickets(
   }
 }
 
+/**
+ * Run one read, returning its fallback when the underlying store is missing
+ * or unreadable. A damaged queue/run file must not hide the rest of the
+ * activity section.
+ * @param read - the store read to attempt.
+ * @param fallback - value used when the read throws.
+ * @returns the read value or the fallback.
+ */
+async function readOrEmpty<T>(read: () => Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await read()
+  } catch {
+    return fallback
+  }
+}
+
 /** Index every integration queue request by its id (ids are unique across a Workspace queue). */
 function indexQueueRequests(queueState: IntegrationQueueState): ReadonlyMap<string, IntegrationQueueRequest> {
   const index = new Map<string, IntegrationQueueRequest>()
@@ -167,6 +189,29 @@ function indexQueueRequests(queueState: IntegrationQueueState): ReadonlyMap<stri
     for (const request of workspace.requests ?? []) index.set(request.id, request)
   }
   return index
+}
+
+/**
+ * Compute every queued request's 1-based position within its lane's
+ * non-terminal FIFO order. A running request is ahead of every queued one but
+ * is not itself a queue position.
+ * @param queueState - the persisted queue state.
+ * @returns request id to position.
+ */
+function indexQueuePositions(queueState: IntegrationQueueState): ReadonlyMap<string, number> {
+  const positions = new Map<string, number>()
+  for (const workspace of Object.values(queueState.workspaces)) {
+    for (const lane of ['integration', 'verify'] as const) {
+      let position = 0
+      for (const request of workspace.requests ?? []) {
+        if ((request.kind === 'verify' ? 'verify' : 'integration') !== lane) continue
+        if (request.status === 'done' || request.status === 'blocked' || request.status === 'failed') continue
+        position += 1
+        if (request.status === 'queued') positions.set(request.id, position)
+      }
+    }
+  }
+  return positions
 }
 
 /**
@@ -180,6 +225,7 @@ function indexQueueRequests(queueState: IntegrationQueueState): ReadonlyMap<stri
 function waitingOf(
   run: WorkspaceRunRecord,
   queueRequests: ReadonlyMap<string, IntegrationQueueRequest>,
+  queuePositions: ReadonlyMap<string, number>,
 ): RunActivityWaiting | undefined {
   if (run.status === 'waiting-review') {
     return { reason: 'waiting-review', requests: [] }
@@ -194,6 +240,12 @@ function waitingOf(
       task: record?.task ?? entry.taskId,
       ...(record?.status === undefined ? {} : { status: record.status }),
       ...(record?.startedAt === undefined ? {} : { startedAt: record.startedAt }),
+      ...(record?.phase === undefined ? {} : { phase: record.phase }),
+      ...(record?.detail === undefined ? {} : { detail: record.detail }),
+      ...(record?.heartbeatAt === undefined ? {} : { heartbeatAt: record.heartbeatAt }),
+      ...(queuePositions.get(entry.requestId) === undefined
+        ? {}
+        : { position: queuePositions.get(entry.requestId)! }),
     }
   })
   return { reason: 'waiting-integration', requests }

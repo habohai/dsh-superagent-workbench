@@ -21,7 +21,7 @@ import { partitionFinalisedTasks } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { TaskPacketFactInput, TaskPacketInput } from '../task-packet-operations.js'
 import { normalizeNumberKey } from '../task-tickets.js'
-import type { WorkspaceRunProgress } from '../workspace-run.js'
+import type { WorkspaceRunProgress, WorkspaceRunProgressActivity } from '../workspace-run.js'
 import { WorkspaceRunError } from './contracts.js'
 import type {
   StopState,
@@ -29,6 +29,9 @@ import type {
   WorkspaceRunTaskRepair,
   WorkspaceRunTaskResult,
 } from './contracts.js'
+
+/** Maximum detailed queue-progress lines kept on one run record. */
+export const RUN_PROGRESS_ACTIVITY_LIMIT = 40
 
 /** Fresh accumulated progress for a new run. */
 export function emptyRunProgress(): WorkspaceRunProgress {
@@ -45,9 +48,32 @@ export function emptyRunProgress(): WorkspaceRunProgress {
     pending: [],
     verificationTaskIds: [],
     closeoutVerifiedRepos: [],
+    activity: [],
     wokenRequestIds: [],
     reviewWoken: false,
   }
+}
+
+/**
+ * Append one detailed progress line to the run's bounded activity list.
+ * Repeating the exact same line (for example the same heartbeat) is a no-op,
+ * so a stalled request does not fill the list with copies.
+ * @param progress - the persisted progress object to mutate.
+ * @param entry - the line to append.
+ * @returns true when the list changed.
+ */
+export function appendRunProgressActivity(
+  progress: WorkspaceRunProgress,
+  entry: WorkspaceRunProgressActivity,
+): boolean {
+  const activity = progress.activity ?? (progress.activity = [])
+  const last = activity[activity.length - 1]
+  if (last !== undefined && last.text === entry.text) return false
+  activity.push(entry)
+  if (activity.length > RUN_PROGRESS_ACTIVITY_LIMIT) {
+    activity.splice(0, activity.length - RUN_PROGRESS_ACTIVITY_LIMIT)
+  }
+  return true
 }
 
 /** Copy a persisted progress object into a complete shape (tolerant of older records). */
@@ -65,6 +91,7 @@ export function normalizeRunProgress(raw: Partial<WorkspaceRunProgress> | undefi
     pending: [...(raw?.pending ?? [])],
     verificationTaskIds: [...(raw?.verificationTaskIds ?? [])],
     closeoutVerifiedRepos: [...(raw?.closeoutVerifiedRepos ?? [])],
+    activity: [...(raw?.activity ?? [])].slice(-RUN_PROGRESS_ACTIVITY_LIMIT),
     wokenRequestIds: [...(raw?.wokenRequestIds ?? [])],
     ...(raw?.reviewWoken === true ? { reviewWoken: true } : {}),
   }

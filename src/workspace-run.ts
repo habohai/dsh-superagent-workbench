@@ -79,6 +79,25 @@ export interface WorkspaceRunCloseoutRepo {
 }
 
 /**
+ * One detailed, human-readable progress line recorded while the run waits on
+ * the integration queue.
+ *
+ * These entries are deliberately NOT model context: they live in the run
+ * record only, never in a Session event, message or prompt, so a run that
+ * reports its own progress cannot feed its own context.
+ */
+export interface WorkspaceRunProgressActivity {
+  /** RFC 3339 time the line was recorded. */
+  at: string
+  /** Queue request the line belongs to. */
+  requestId: string
+  /** Queue stage the line describes (`preparing` / `merging` / `verifying` / `cleanup` / `done`). */
+  phase: string
+  /** Human-readable line, for example `[queue] integrate demo/01 → verifying (pnpm check)`. */
+  text: string
+}
+
+/**
  * Accumulated run-loop progress persisted with the run record.
  *
  * Keeping the summary and the pending queue requests durable is what makes a
@@ -100,6 +119,11 @@ export interface WorkspaceRunProgress {
   verificationTaskIds: string[]
   /** Repository slots whose closeout verification request was already applied. */
   closeoutVerifiedRepos: string[]
+  /**
+   * Detailed queue progress lines, oldest first and bounded. Visible to a
+   * person reading the run record; never enters model context.
+   */
+  activity?: WorkspaceRunProgressActivity[]
   /** Queue request ids for which a Host wake message was already sent. */
   wokenRequestIds: string[]
   /** True once the Host prompted the orchestrator to perform the overall review. */

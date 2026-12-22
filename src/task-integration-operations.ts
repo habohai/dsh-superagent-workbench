@@ -59,7 +59,11 @@ import type {
 } from './task-integration.js'
 import type { GitRunner } from './git-runner.js'
 import { IntegrationQueue } from './integration-queue.js'
-import type { IntegrationQueueRequest, IntegrationQueueRequestKind } from './integration-queue.js'
+import type {
+  IntegrationQueueProgressReporter,
+  IntegrationQueueRequest,
+  IntegrationQueueRequestKind,
+} from './integration-queue.js'
 import { orchestratorScopes } from './orchestrator.js'
 import type { VerificationConfig } from './config.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
@@ -266,10 +270,21 @@ export interface TaskIntegrationOperations {
   /** Wait until one queue request reaches a terminal status (the Host consumer keeps draining). */
   waitQueueRequest(id: string, signal?: AbortSignal): Promise<IntegrationQueueRequest>
   /**
+   * One queued request's position in its lane's non-terminal FIFO order, or
+   * undefined when it is running / unknown. Read-only: the panel and the run
+   * record use it to say "第 N 位".
+   */
+  queuePosition(id: string): Promise<{ position: number; ahead: number } | undefined>
+  /**
    * Observe requests reaching a terminal status. The run Host wake-up uses
    * this to send a message to the Session that submitted the request.
    */
   onQueueTerminal(listener: (request: IntegrationQueueRequest) => void): () => void
+  /**
+   * Observe a running request's persisted progress (phase, detail, heartbeat,
+   * output tail). Used to record detailed, non-context progress on the run.
+   */
+  onQueueProgress(listener: (request: IntegrationQueueRequest) => void): () => void
 }
 
 /**
@@ -366,6 +381,8 @@ export function createTaskIntegrationOperations(
     git: GitRunner
     /** Validated plugin Config `verify` section; omitted means unconfigured. */
     verify?: VerificationConfig
+    /** Trailing verification-output lines kept on each queue request; defaults to 20. */
+    outputTailLines?: number
   },
 ): TaskIntegrationOperations {
   const { tasks, worktrees, git } = deps
@@ -498,6 +515,8 @@ export function createTaskIntegrationOperations(
     repos?: string[] | undefined
     closeout?: boolean | undefined
     signal?: AbortSignal | undefined
+    /** Reports phase/detail/output while the verification command runs. */
+    onProgress?: IntegrationQueueProgressReporter | undefined
   }): Promise<TaskVerificationResult> {
     const { root, agent, feature, task } = input
     const signal = input.signal
@@ -535,10 +554,15 @@ export function createTaskIntegrationOperations(
       // counter: a previous dirty-worktree verdict spends it.
       const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
       for (const resource of resources) {
+        const repoConfig = verifyConfig.repos[resource.repo]
+        await input.onProgress?.({
+          phase: 'verifying',
+          detail: repoConfig?.command ?? resource.repo,
+        })
         results.push(await verifyRequirementWorktree({
           repo: resource.repo,
           requirementPath: resource.requirementWorktree,
-          config: verifyConfig.repos[resource.repo],
+          config: repoConfig,
           git,
           ...(signal === undefined ? {} : { signal }),
           ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
@@ -546,6 +570,14 @@ export function createTaskIntegrationOperations(
             outputs.set(resource.repo, output)
           },
         }))
+        // The command's captured output is the only live progress a
+        // verification produces; recording it here refreshes the heartbeat and
+        // the bounded output tail for the panel and the run record.
+        await input.onProgress?.({
+          output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+            .filter(part => part !== '')
+            .join('\n'),
+        })
       }
       // A failed run keeps its full output under .scratch/<feature>/verifications;
       // each failed repository result then carries that path into the record.
@@ -746,6 +778,8 @@ export function createTaskIntegrationOperations(
     feature: string
     task: string
     signal?: AbortSignal
+    /** Reports phase/detail/output while the merge and verification run. */
+    progress?: IntegrationQueueProgressReporter | undefined
   }): Promise<TaskIntegrationResult> {
     const root = input.root
     const read = await tasks.read({
@@ -773,6 +807,7 @@ export function createTaskIntegrationOperations(
           feature,
           task,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.progress === undefined ? {} : { onProgress: input.progress }),
         })
         const retriedRepos: TaskIntegrationRepoResult[] = verified.repos.map(repo => ({
           repo: repo.repo,
@@ -978,6 +1013,7 @@ export function createTaskIntegrationOperations(
       // Do not clean up or write done when the review was withdrawn: the
       // reopened Task is dispatched again and still needs its worktree.
       if (recorded.superseded === true) return superseded(recorded.task)
+      await input.progress?.({ phase: 'cleanup', detail: `clean up ${task.id}` })
       let cleanup: TaskIntegrationCleanupResult
       try {
         const cleaned = await worktrees.cleanup({
@@ -1290,6 +1326,7 @@ export function createTaskIntegrationOperations(
       )
     }
 
+    await input.progress?.({ phase: 'merging', detail: task.id })
     let stopReason: string | undefined
     /** The stop was an aborted merge conflict, not any other merge failure. */
     let mergeConflict = false
@@ -1396,16 +1433,23 @@ export function createTaskIntegrationOperations(
         const outputs = new Map<string, VerificationOutput>()
         const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
         for (const resource of packet.resources.repos) {
+          const repoConfig = verifyConfig.repos[resource.repo]
+          await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
           const result = await verifyRequirementWorktree({
             repo: resource.repo,
             requirementPath: resource.requirementWorktree,
-            config: verifyConfig.repos[resource.repo],
+            config: repoConfig,
             git,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
             ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
             onOutput: output => {
               outputs.set(resource.repo, output)
             },
+          })
+          await input.progress?.({
+            output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+              .filter(part => part !== '')
+              .join('\n'),
           })
           results.push(result)
           const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
@@ -1535,9 +1579,11 @@ export function createTaskIntegrationOperations(
   }
 
   const queue = new IntegrationQueue({
-    runner: async (request) => {
+    ...(deps.outputTailLines === undefined ? {} : { outputTailLines: deps.outputTailLines }),
+    runner: async (request, progress) => {
       const agent = queuePrincipal(request.workspace)
       if (request.kind === 'worktree') {
+        await progress({ phase: 'preparing', detail: 'create task worktree' })
         const result = await worktrees.create({
           agent,
           feature: request.feature,
@@ -1560,6 +1606,7 @@ export function createTaskIntegrationOperations(
           agent,
           feature: request.feature,
           task: request.task,
+          progress,
         })
         return {
           status: result.outcome === 'integrated' ? 'done' as const : 'blocked' as const,
@@ -1585,6 +1632,7 @@ export function createTaskIntegrationOperations(
         task: read.task,
         ...(request.repos === undefined ? {} : { repos: request.repos }),
         ...(request.closeout === undefined ? {} : { closeout: request.closeout }),
+        onProgress: progress,
       })
       return {
         status: verified.outcome === 'failed' ? 'blocked' as const : 'done' as const,
@@ -1720,8 +1768,15 @@ export function createTaskIntegrationOperations(
     async waitQueueRequest(id, signal) {
       return await queue.wait(id, signal === undefined ? {} : { signal })
     },
+    async queuePosition(id) {
+      const position = await queue.position(id)
+      return position === undefined ? undefined : { position: position.position, ahead: position.ahead }
+    },
     onQueueTerminal(listener) {
       return queue.onTerminal(listener)
+    },
+    onQueueProgress(listener) {
+      return queue.onProgress(listener)
     },
   }
 }
