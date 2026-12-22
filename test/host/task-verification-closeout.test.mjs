@@ -325,6 +325,17 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   assert.equal(first.result.value.stopReason, 'verification-failed')
   assert.equal(first.result.value.stopTaskId, 'demo/02')
   assert.equal(workerStarts.length, 2)
+  // The closeout stopMessage carries the same command attribution as a
+  // per-ticket failure: command, exit code, output path and the zh/en hint.
+  const stopMessage = first.result.value.stopMessage
+  assert.match(stopMessage, /command "/)
+  assert.match(stopMessage, /exit code: 1/)
+  assert.match(stopMessage, /full output: \.scratch\/demo\/verifications\//)
+  assert.match(stopMessage, /命令错，不是代码错/)
+  assert.match(stopMessage, /a command problem, not a code failure/)
+  assert.match(stopMessage, /set-verify-config/)
+  assert.match(stopMessage, /不会自动改配置/)
+  assert.match(stopMessage, /never changed automatically/)
 
   const firstTicket = await readFile(join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md'), 'utf8')
   const secondTicketPath = join(workspace, '.scratch', 'demo', 'issues', '02-second.md')
@@ -332,6 +343,10 @@ test('a closeout verification failure blocks the last integrated ticket and the 
   assert.match(firstTicket, /^\*\*Execution:\*\* done$/m)
   assert.match(secondTicket, /^\*\*Execution:\*\* blocked$/m)
   assert.match(secondTicket, /Post-integration verification failed/)
+  assert.match(secondTicket, /exit code: 1/)
+  assert.match(secondTicket, /full output: \.scratch\/demo\/verifications\//)
+  assert.match(secondTicket, /命令错，不是代码错/)
+  assert.match(secondTicket, /existing verification re-run path/)
   assert.equal((await verificationRuns(workspace)).length, 1)
   const beforeRetry = executionEntries(secondTicket)
   assert.equal(beforeRetry.filter(entry => entry.status === 'done'

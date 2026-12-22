@@ -57,6 +57,50 @@ export const VERIFICATION_REFERENCE_PREFIX = 'verification:'
 export const VERIFICATION_EVIDENCE_PREFIX = 'Post-integration verification'
 
 /**
+ * Readable Chinese line for a verification failure: a suspected wrong
+ * verification command is attributed by the Domain Lead (DL), confirmed by a
+ * human, written through the 02 `set-verify-config` entry, and re-run through
+ * the existing verification-only retry path. The config is never edited
+ * automatically. Written together with the English line below so every
+ * persistent failure record and stop message stays readable in both languages.
+ */
+export const VERIFICATION_COMMAND_FIX_HINT_ZH =
+  '若怀疑验证命令/路径不对（命令错，不是代码错）：由领域主责 DL 提新命令 + 证据 → 人确认 → '
+  + '用 superagent_workspace set-verify-config 改 verify-config（.scratch/verify-config.json）→ 走现有验证重跑路径'
+  + '（下一次新授权只重跑验证）；不会自动改配置。'
+
+/** Readable English line for the same verification-command fix path. */
+export const VERIFICATION_COMMAND_FIX_HINT_EN =
+  'If you suspect the verification command or path is wrong (a command problem, not a code failure): '
+  + 'the Domain Lead (DL) proposes a new command + evidence → a human confirms → change verify-config '
+  + '(.scratch/verify-config.json) via superagent_workspace set-verify-config → use the existing verification '
+  + 're-run path (the next new authorization re-runs verification only); the config is never changed automatically.'
+
+/**
+ * Both languages of the command-attribution hint, exactly as written into the
+ * failure record and stopMessage. It deliberately contains no state change:
+ * nothing in the gate ever edits the verification config.
+ * @returns the bilingual readable hint.
+ */
+export function verificationCommandFixHint(): string {
+  return `${VERIFICATION_COMMAND_FIX_HINT_ZH} ${VERIFICATION_COMMAND_FIX_HINT_EN}`
+}
+
+/**
+ * The facts a person needs to attribute a verification failure to the code or
+ * to the command: the command that ran, its exit code, and where the complete
+ * output was persisted.
+ * @param result - one failed repository verification result.
+ * @returns a one-line summary of the command, exit code, and output path.
+ */
+export function verificationFailureFacts(result: VerificationRepoResult): string {
+  const command = result.command === undefined ? '(none)' : JSON.stringify(result.command)
+  const exitCode = result.exitCode === undefined ? 'none' : String(result.exitCode)
+  const output = result.logPath === undefined ? '(not persisted)' : result.logPath
+  return `command ${command}; exit code: ${exitCode}; full output: ${output}`
+}
+
+/**
  * Stable phrase the gate writes when the judged command exited 0 but the
  * requirement worktree was dirty afterwards. The next verification reads it
  * from the ticket's Execution entries to spend the one dirty-worktree re-run.
@@ -883,18 +927,19 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
     case 'invalid-config': {
       const command = result.command === undefined ? '' : `command ${JSON.stringify(result.command)}; `
       const duration = `duration ${result.durationMs}ms; `
-      const exit = result.exitCode === undefined ? '' : `exit ${result.exitCode}; `
+      const exit = `exit code: ${result.exitCode === undefined ? 'none' : result.exitCode}; `
       const log = result.logPath === undefined ? '' : `; full output: ${result.logPath}`
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} failed for repository ${repo}: ${command}${duration}${exit}`
           + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
-          + `summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}`,
+          + `summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}; `
+          + verificationCommandFixHint(),
       ]
     }
     case 'superseded': {
       const command = result.command === undefined ? '' : `command ${JSON.stringify(result.command)}; `
       const duration = `duration ${result.durationMs}ms; `
-      const exit = result.exitCode === undefined ? '' : `exit ${result.exitCode}; `
+      const exit = `exit code: ${result.exitCode === undefined ? 'none' : result.exitCode}; `
       const log = result.logPath === undefined ? '' : `; full output: ${result.logPath}`
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} superseded for repository ${repo}: ${command}${duration}${exit}`
@@ -947,7 +992,8 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
     .filter(repo => repo.status === 'failed' || repo.status === 'timeout'
       || repo.status === 'dirty' || repo.status === 'invalid-config')
     .map(repo => (
-      `${VERIFICATION_EVIDENCE_PREFIX} failed for repository ${JSON.stringify(repo.repo)}: ${repo.summary}`
+      `${VERIFICATION_EVIDENCE_PREFIX} failed for repository ${JSON.stringify(repo.repo)}: `
+        + `${verificationFailureFacts(repo)}; ${repo.summary}`
     ))
   const superseded = repos.filter(repo => repo.status === 'superseded')
   let outcome: VerificationGateOutcome = 'passed'
@@ -956,7 +1002,7 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
   else if (repos.length > 0 && repos.every(repo => repo.status === 'not-configured')) outcome = 'not-configured'
   else if (repos.length > 0 && repos.every(repo => repo.status === 'skipped')) outcome = 'skipped'
   const message = outcome === 'failed'
-    ? unresolved.join('; ')
+    ? `${unresolved.join('; ')}. ${verificationCommandFixHint()}`
     : outcome === 'superseded'
       ? superseded
         .map(repo => (

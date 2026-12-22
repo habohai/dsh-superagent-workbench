@@ -439,6 +439,31 @@ test('a verification failure blocks the ticket, stops the run, and preserves the
   assert.equal(result.result.value.stopTaskId, 'demo/01')
   assert.ok(result.result.value.stoppedTaskIds.includes('demo/01'))
 
+  // The message back to the DL attributes the failure to the command as well
+  // as to the code: the command, its exit code and the persisted output path.
+  const stopMessage = result.result.value.stopMessage
+  assert.match(stopMessage, /command "/)
+  assert.match(stopMessage, /exit code: 1/)
+  assert.match(stopMessage, /full output: \.scratch\/demo\/verifications\//)
+  assert.match(stopMessage, /full output: \.scratch\/demo\/verifications\/[^;\s]+\.log/)
+  assert.match(stopMessage, /verify\.mjs/)
+  // ... plus the readable zh/en path for a suspected command problem: DL
+  // proposes a new command + evidence, a human confirms, change verify-config
+  // through the 02 entry, then re-run the existing verification path.
+  assert.match(stopMessage, /命令错，不是代码错/)
+  assert.match(stopMessage, /新命令 \+ 证据/)
+  assert.match(stopMessage, /人确认/)
+  assert.match(stopMessage, /set-verify-config/)
+  assert.match(stopMessage, /验证重跑路径/)
+  assert.match(stopMessage, /不会自动改配置/)
+  assert.match(stopMessage, /a command problem, not a code failure/)
+  assert.match(stopMessage, /proposes a new command \+ evidence/)
+  assert.match(stopMessage, /a human confirms/)
+  assert.match(stopMessage, /existing verification re-run path/)
+  assert.match(stopMessage, /never changed automatically/)
+  assert.equal(await pathExists(join(workspace, '.scratch', 'verify-config.json')), false,
+    'a verification failure never auto-creates or edits the Workspace verify config')
+
   const headAfter = runGit(['rev-parse', 'HEAD'], requirement).trim()
   assert.notEqual(headAfter, headBefore, 'the successful merge commit is preserved, not rolled back')
   assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'), 'task demo/01 repo-a\n')
@@ -453,6 +478,10 @@ test('a verification failure blocks the ticket, stops the run, and preserves the
   assert.match(ticket, /verification failed intentionally/)
   assert.match(ticket, /duration \d+ms/)
   assert.match(ticket, /^- \*\*Reference:\*\* verification:demo\/01$/m)
+  assert.match(ticket, /exit code: 1/)
+  assert.match(ticket, /命令错，不是代码错/)
+  assert.match(ticket, /a command problem, not a code failure/)
+  assert.match(ticket, /set-verify-config/)
 
   const verification = executionEntries(ticket).find(entry => entry.reference === 'verification:demo/01')
   assert.ok(verification, 'the ticket carries the verification Execution record')
@@ -840,6 +869,87 @@ test('after the next authorization verification re-runs without re-dispatching t
   assert.equal(branchExists(requirement, 'task/demo/01-build-widget'), false,
     'the preserved task branch is cleaned up after the passed re-run')
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
+})
+
+test('a human-confirmed set-verify-config change lets the existing verification retry recover the blocked ticket', async () => {
+  const provider = nextProvider('config-fix')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-config-fix', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  const configPath = join(workspace, '.scratch', 'verify-config.json')
+  const auditPath = join(workspace, '.scratch', 'verify-config-audit.jsonl')
+  await setVerifyControl(workspace, { default: 'fail' })
+
+  // Configure the failing command through the 02 Domain Lead entry: the same
+  // write path a human-confirmed command uses.
+  const initialWrite = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', command: verifyCommand, timeoutMs: 10_000 }],
+    reason: '用户确认：先使用当前验证命令',
+  })
+  assert.equal(initialWrite.isError, false, initialWrite.text)
+  const failingConfig = await readFile(configPath, 'utf8')
+  assert.equal(JSON.parse(failingConfig).repos['repo-a'].command, verifyCommand)
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.equal(workerStarts.length, 1)
+  assert.equal(await readFile(configPath, 'utf8'), failingConfig,
+    'a verification failure leaves the verify config byte-identical (no auto edit)')
+  assert.equal((await readFile(auditPath, 'utf8')).trim().split('\n').length, 1,
+    'a verification failure writes no verify-config audit record')
+  const blockedTicket = await readFile(ticketPath, 'utf8')
+  assert.match(blockedTicket, /^\*\*Execution:\*\* blocked$/m)
+  assert.equal(first.result.value.stopMessage.includes(verifyCommand), true,
+    'the failure message names the command that actually ran')
+  assert.match(first.result.value.stopMessage, /exit code: 1/)
+  assert.match(first.result.value.stopMessage, /full output: \.scratch\/demo\/verifications\//)
+  assert.match(first.result.value.stopMessage, /set-verify-config/)
+  const mergeHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const beforeRetry = executionEntries(blockedTicket)
+
+  // The DL proposes the new command and a human confirms it; the 02 entry
+  // writes the config and its audit record. Nothing in the gate did this.
+  const changed = await callTool(ctx, agent, WORKSPACE_TOOL, {
+    action: 'set-verify-config',
+    repos: [{ slot: 'repo-a', command: workspaceVerifyCommand('fixed'), timeoutMs: 15_000 }],
+    reason: '用户确认：旧命令是代码错，改用工作区验证脚本',
+  })
+  assert.equal(changed.isError, false, changed.text)
+  assert.equal(changed.result.value.verifyConfig.repos['repo-a'].command, workspaceVerifyCommand('fixed'))
+  assert.match(changed.text, /Updated Workspace verification config/)
+
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed', second.result.value.stopMessage ?? '')
+  assert.equal(workerStarts.length, 1, 'the verification retry dispatches no Worker again')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), mergeHead, 'nothing is merged again')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'the old command did not run again after the config change')
+  assert.deepEqual(await workspaceVerificationRuns(workspace), ['fixed:repo-a'],
+    'the existing verification retry path ran the command written through set-verify-config')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  const afterRetry = executionEntries(ticket)
+  assert.deepEqual(afterRetry.slice(0, beforeRetry.length), beforeRetry,
+    'the earlier failed verification record stays untouched and in order')
+  assert.ok(afterRetry.find(entry => entry.reference === 'verification:demo/01' && entry.status === 'done'),
+    'the passing re-run appends its own verification evidence entry')
+  assert.equal(afterRetry.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/01').length, 1,
+  'the recovery writes the integration evidence exactly once')
 })
 
 test('a feature whose only ticket is verification-failed blocked starts with an empty plan and re-runs only verification', async () => {
