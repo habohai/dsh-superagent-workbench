@@ -16,6 +16,7 @@ import { WORKSPACE_REPOSITORIES_CHANGED_EVENT, isWorkspaceRepositoriesRead } fro
 import type { WorkspaceRepositoryState } from '../repository-state-contract.js'
 import {
   WorkspaceClientError,
+  isMajorRepairRequestRow,
   needYouKind,
   readControllerSession,
   readDomainLeadBinding,
@@ -58,6 +59,7 @@ import {
   needYouAnswerKeys,
 } from './need-you-actions.js'
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
+import { RepairRequestActions } from './need-you-actions.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
 import {
@@ -256,6 +258,7 @@ function needYouRowHint(
 ): { text: string; fromHost: boolean } {
   const explicit = needYouRowAdditions(task).hint
   if (explicit !== undefined) return { text: explicit, fromHost: true }
+  if (kind === 'repair-request') return { text: t('needYou.hint.repairRequest'), fromHost: false }
   if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
   if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
   if (kind === 'prerequisite-dropped') {
@@ -1329,6 +1332,30 @@ export function WorkspacePanel({
       setLoaded(true)
     }
   }, [initTarget, openForm, overview, run, sessionId])
+
+  /**
+   * Settle one major repair request from its need-you row's approve / reject
+   * control. The accepted / rejected decision and the resolution go through
+   * the `settle-repair-request` Host command, which runs the same settle write
+   * as the superagent_repair `settle` action. On success the row is dropped
+   * locally and the need-you read is refreshed so a settled request can no
+   * longer linger; a rejected command throws the readable Host error back to
+   * the row.
+   */
+  const settleRepairRequest = async (
+    requestId: string,
+    status: 'accepted' | 'rejected',
+    resolution: string,
+  ): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      throw new Error('Open a Session to settle a repair request.')
+    }
+    await run(sessionId, { action: 'settle-repair-request', requestId, status, resolution })
+    setNeedYou(current => current === undefined
+      ? current
+      : { ...current, tasks: current.tasks.filter(task => task.id !== requestId) })
+    await refresh(true)
+  }
 
   useEffect(() => {
     void refresh()
@@ -2826,7 +2853,9 @@ export function WorkspacePanel({
                                             ? t('needYou.kind.needsDecision')
                                             : kind === 'prerequisite-dropped'
                                               ? t('needYou.kind.prerequisiteDropped')
-                                              : t(`needYou.kind.${kind}`)}
+                                              : kind === 'repair-request'
+                                                ? t('needYou.kind.repairRequest')
+                                                : t(`needYou.kind.${kind}`)}
                                         </span>
                                         <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
                                       </div>
@@ -2863,6 +2892,17 @@ export function WorkspacePanel({
                                                       answerState?.draft ?? '',
                                                     )
                                                   }}
+                                                />
+                                              )
+                                              : null}
+                                            {isMajorRepairRequestRow(task)
+                                              ? (
+                                                <RepairRequestActions
+                                                  task={task}
+                                                  t={t}
+                                                  onSettle={(decision, resolution) => (
+                                                    settleRepairRequest(task.id, decision, resolution)
+                                                  )}
                                                 />
                                               )
                                               : null}

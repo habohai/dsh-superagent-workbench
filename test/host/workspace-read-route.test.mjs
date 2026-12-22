@@ -1054,3 +1054,76 @@ test('the overview read scopes the five Session-role workbench views without lea
   const after = await Promise.all(roleAgents.map(commandCount))
   assert.deepEqual(after, before, 'role-scoped overview and need-you reads write no command lines into any Session')
 })
+
+test('the read route and command fallback return a Domain Lead its open major repair requests as human approval rows', async () => {
+  const base = await freshDir('read-repair-approval')
+  const root = join(base, 'feat-repair-approval')
+  const initiator = await newAgent('route-repair-approval-agent', base)
+  const created = await callTool(ctx, initiator, TOOL, {
+    action: 'create',
+    path: root,
+    title: 'Repair Approval Workspace',
+  })
+  assert.equal(created.isError, false, created.text)
+  const lead = await boundLead(created, 'route-repair-approval-agent')
+  const canonical = await realpath(root)
+
+  const ledgerDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(ledgerDir, { recursive: true })
+  const request = (id, risk, task, phenomenon) => ({
+    id,
+    workspace: canonical,
+    feature: 'demo',
+    task,
+    kind: 'authorization',
+    risk,
+    status: 'open',
+    phenomenon,
+    evidence: '.scratch/demo/issues/01.md',
+    suggestion: 'Ask a person.',
+    createdAt: '2026-12-22T08:00:00.000Z',
+    requestedBy: 'controller-session',
+  })
+  await writeFile(join(ledgerDir, 'repair-requests.json'), `${JSON.stringify({
+    version: 1,
+    requests: {
+      'read-repair-major': request(
+        'read-repair-major',
+        'major',
+        'demo/01',
+        'The change moves an authorization boundary.',
+      ),
+      'read-repair-routine': request(
+        'read-repair-routine',
+        'routine',
+        'demo/02',
+        'A routine docs improvement.',
+      ),
+    },
+  }, null, 2)}\n`, 'utf8')
+
+  const route = await readRoute({ sessionId: lead.id, action: 'need-you' })
+  assert.equal(route.status, 200, route.text)
+  const repairRows = route.value.tasks.filter(row => row.source === 'repair-request')
+  assert.deepEqual(
+    repairRows.map(row => row.id),
+    ['read-repair-major'],
+    'the Domain Lead need-you read includes its open major repair requests and no routine request',
+  )
+  const row = repairRows[0]
+  assert.equal(row.feature, 'demo')
+  assert.equal(row.title, 'The change moves an authorization boundary.')
+  assert.equal(row.execution, 'needs-approval')
+  assert.equal(row.waitsFor, 'blocked')
+  assert.equal(row.rowKind, 'derived')
+  assert.equal(row.owner, 'human')
+  assert.equal(row.risk, 'major')
+  assert.equal(row.repairKind, 'authorization')
+  assert.equal(row.approvalRequired, true)
+  assert.equal(typeof row.hint, 'string')
+  assert.notEqual(row.hint.trim(), '')
+
+  const viaCommand = await callPanel(ctx, lead, { action: 'need-you' })
+  assert.equal(viaCommand.ok, true, viaCommand.text)
+  assert.deepEqual(viaCommand.value, route.value, 'the command fallback returns the same approval rows')
+})

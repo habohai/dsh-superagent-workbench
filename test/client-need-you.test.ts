@@ -41,6 +41,11 @@ interface NeedYouTask {
   hint?: string
   /** Host-derived owner; absent on an older Host (read as human). */
   owner?: 'human' | 'domain-lead'
+  /** Host repair-request metadata: only an open major request is a human approval row. */
+  source?: 'repair-request'
+  repairKind?: string
+  risk?: 'routine' | 'major'
+  approvalRequired?: boolean
 }
 
 interface WorkspaceFixture {
@@ -122,6 +127,7 @@ function installDom() {
     document: globals.document,
     HTMLElement: globals.HTMLElement,
     HTMLInputElement: globals.HTMLInputElement,
+    HTMLTextAreaElement: globals.HTMLTextAreaElement,
     Event: globals.Event,
     MouseEvent: globals.MouseEvent,
     Node: globals.Node,
@@ -131,6 +137,7 @@ function installDom() {
   globals.document = dom.window.document
   globals.HTMLElement = dom.window.HTMLElement
   globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.HTMLTextAreaElement = dom.window.HTMLTextAreaElement
   globals.Event = dom.window.Event
   globals.MouseEvent = dom.window.MouseEvent
   globals.Node = dom.window.Node
@@ -164,6 +171,19 @@ async function typeInto(input: HTMLInputElement, value: string) {
     setter.call(input, value)
     input.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
     input.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+  })
+}
+
+/** Type into a controlled textarea through React's input listener. */
+async function typeIntoTextarea(element: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(
+    (globalThis as unknown as { HTMLTextAreaElement: typeof HTMLTextAreaElement }).HTMLTextAreaElement.prototype,
+    'value',
+  )?.set
+  assert.ok(setter, 'HTMLTextAreaElement value setter exists')
+  await act(async () => {
+    setter.call(element, value)
+    element.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
   })
 }
 
@@ -227,6 +247,11 @@ function createHarness(options: PanelOptions) {
       }
       return await options.answerTask(request)
     }
+
+    if (request.action === 'settle-repair-request') {
+      if (options.settle === undefined) return commandFailure('this test provides no repair settle handler')
+      return await options.settle(request)
+    }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
   const parsedRequests = () => requests.map(
@@ -243,6 +268,13 @@ interface AnswerTaskRequest {
   workspace?: string
 }
 
+interface SettleRepairRequest {
+  action: 'settle-repair-request'
+  requestId: string
+  status: 'accepted' | 'rejected'
+  resolution: string
+}
+
 interface PanelOptions {
   tasks: NeedYouTask[]
   role?: Role
@@ -254,6 +286,10 @@ interface PanelOptions {
   answerTask?: (
     request: AnswerTaskRequest,
   ) => RemoteResult<CommandExecution> | Promise<RemoteResult<CommandExecution>>
+  /** Answer the panel's settle-repair-request command in a test. */
+  settle?: (request: SettleRepairRequest) =>
+    | RemoteResult<CommandExecution | undefined>
+    | Promise<RemoteResult<CommandExecution | undefined>>
 }
 
 async function withPanel(
@@ -1280,5 +1316,311 @@ test('while submitting, repeat clicks are disabled and one answer writes only on
     assert.equal(answerCalls, 1, 'one answer wrote exactly once')
     submit = container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
     assert.equal(submit, null, 'the form is gone with its row')
+  })
+})
+
+/** One major repair-request need-you row as both Host shapes return it. */
+function repairRow(overrides: Partial<NeedYouTask> = {}): NeedYouTask {
+  return {
+    id: 'repair-1',
+    feature: 'alpha',
+    title: 'The change moves an authorization boundary.',
+    waitsFor: 'blocked',
+    execution: 'needs-approval',
+    rowKind: 'derived',
+    owner: 'human',
+    source: 'repair-request',
+    repairKind: 'authorization',
+    risk: 'major',
+    approvalRequired: true,
+    hint: 'A major repair request needs your approval; approve or reject it here.',
+    ...overrides,
+  }
+}
+
+test('only a major repair-request row renders approve / reject, with zh and en accessible names', async () => {
+  const tasks: NeedYouTask[] = [
+    repairRow(),
+    // A routine repair request must never offer the approval control.
+    repairRow({ id: 'repair-routine', risk: 'routine', approvalRequired: false, repairKind: 'ticket' }),
+    // Any other kind of human row (or a domain-lead ticket) carries no control.
+    ticket('alpha', '02', { waitsFor: 'answer', execution: 'needs-decision', owner: 'human' }),
+    ticket('alpha', '03', { owner: 'domain-lead' }),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container, rerender }) => {
+    const major = rowByTicket(container, 'repair-1')!
+    assert.equal(major.getAttribute('data-need-you-kind'), 'repair-request')
+    assert.ok(major.querySelector('[data-need-you-actions] [data-need-you-repair-actions="repair-1"]'))
+    const approve = major.querySelector<HTMLButtonElement>('[data-need-you-repair-approve="repair-1"]')
+    const reject = major.querySelector<HTMLButtonElement>('[data-need-you-repair-reject="repair-1"]')
+    assert.ok(approve, 'a major repair-request row has an approve button')
+    assert.ok(reject, 'a major repair-request row has a reject button')
+    assert.equal(approve.textContent?.trim(), 'Approve')
+    assert.equal(reject.textContent?.trim(), 'Reject')
+    assert.equal(
+      approve.getAttribute('aria-label'),
+      'Approve repair request: The change moves an authorization boundary.',
+      'the approve button has an accessible name',
+    )
+    assert.equal(
+      reject.getAttribute('aria-label'),
+      'Reject repair request: The change moves an authorization boundary.',
+      'the reject button has an accessible name',
+    )
+
+    const routine = rowByTicket(container, 'repair-routine')!
+    assert.equal(routine.querySelector('[data-need-you-repair-approve]'), null, 'a routine request renders no approve button')
+    assert.equal(routine.querySelector('[data-need-you-repair-reject]'), null, 'a routine request renders no reject button')
+    assert.equal(routine.querySelector('[data-need-you-repair-actions]'), null)
+    assert.equal(routine.querySelectorAll('button').length, 0)
+
+    const answerRow = rowByTicket(container, 'alpha/02')!
+    assert.equal(answerRow.querySelector('[data-need-you-repair-approve]'), null, 'another kind renders no approve button')
+    // After 02 merged, a human needs-decision row also carries the 回答 control:
+    // exactly one button (the answer opener), still no approve / reject.
+    assert.equal(answerRow.querySelectorAll('button').length, 1)
+    assert.ok(answerRow.querySelector('[data-need-you-answer-open="alpha/02"]'))
+    const leadRow = rowByTicket(container, 'alpha/03')!
+    assert.equal(leadRow.querySelectorAll('button').length, 0)
+
+    const mod = loadClient()
+    await rerender(translator(mod.messages.zh))
+    const zhMajor = rowByTicket(container, 'repair-1')!
+    const zhApprove = zhMajor.querySelector<HTMLButtonElement>('[data-need-you-repair-approve="repair-1"]')!
+    const zhReject = zhMajor.querySelector<HTMLButtonElement>('[data-need-you-repair-reject="repair-1"]')!
+    assert.equal(zhApprove.textContent?.trim(), '批准')
+    assert.equal(zhReject.textContent?.trim(), '驳回')
+    assert.match(zhApprove.getAttribute('aria-label') ?? '', /^批准修复请求：/u)
+    assert.match(zhReject.getAttribute('aria-label') ?? '', /^驳回修复请求：/u)
+    assert.match(zhMajor.textContent ?? '', /修复请求/u)
+  })
+})
+
+test('approving a major repair request prompts for a resolution and sends the shared settle command', async () => {
+  const tasks: NeedYouTask[] = [repairRow()]
+  const sent: SettleRepairRequest[] = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    settle: async (request) => {
+      sent.push({ ...request })
+      const index = tasks.findIndex(task => task.id === request.requestId)
+      if (index >= 0) tasks.splice(index, 1)
+      return commandSuccess({
+        id: request.requestId,
+        status: request.status,
+        resolution: request.resolution,
+      })
+    },
+  }, async ({ container }) => {
+    let row = rowByTicket(container, 'repair-1')!
+    await click(row.querySelector<HTMLButtonElement>('[data-need-you-repair-approve="repair-1"]')!)
+
+    row = rowByTicket(container, 'repair-1')!
+    const form = row.querySelector<HTMLElement>('[data-need-you-repair-form="repair-1"]')
+    assert.ok(form, 'choosing approve opens the resolution form')
+    const textarea = form.querySelector<HTMLTextAreaElement>('[data-need-you-repair-resolution="repair-1"]')
+    assert.ok(textarea)
+    assert.match(textarea.getAttribute('aria-label') ?? '', /Resolution note/u)
+    assert.equal(
+      form.querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')?.textContent?.trim(),
+      'Submit approval',
+    )
+
+    await typeIntoTextarea(textarea, 'The spec allows this boundary change.')
+    await click(form.querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!)
+    await settle()
+
+    assert.deepEqual(sent, [{
+      action: 'settle-repair-request',
+      requestId: 'repair-1',
+      status: 'accepted',
+      resolution: 'The spec allows this boundary change.',
+    }], 'the accepted decision and the resolution go to the Host settle command')
+    assert.equal(rowByTicket(container, 'repair-1'), undefined, 'the settled row disappears')
+    assert.equal(container.querySelectorAll('[data-need-you-row]').length, 0)
+  })
+})
+
+test('rejecting a major repair request sends rejected with the resolution and drops the row', async () => {
+  const tasks: NeedYouTask[] = [repairRow()]
+  const sent: SettleRepairRequest[] = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    settle: async (request) => {
+      sent.push({ ...request })
+      const index = tasks.findIndex(task => task.id === request.requestId)
+      if (index >= 0) tasks.splice(index, 1)
+      return commandSuccess({ id: request.requestId, status: request.status, resolution: request.resolution })
+    },
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'repair-1')!
+    await click(row.querySelector<HTMLButtonElement>('[data-need-you-repair-reject="repair-1"]')!)
+    const form = rowByTicket(container, 'repair-1')!.querySelector<HTMLElement>('[data-need-you-repair-form="repair-1"]')!
+    const submit = form.querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!
+    assert.equal(submit.textContent?.trim(), 'Submit rejection')
+    await typeIntoTextarea(
+      form.querySelector<HTMLTextAreaElement>('[data-need-you-repair-resolution="repair-1"]')!,
+      'The spec explicitly forbids this change.',
+    )
+    await click(submit)
+    await settle()
+    assert.deepEqual(sent, [{
+      action: 'settle-repair-request',
+      requestId: 'repair-1',
+      status: 'rejected',
+      resolution: 'The spec explicitly forbids this change.',
+    }])
+    assert.equal(rowByTicket(container, 'repair-1'), undefined)
+  })
+})
+
+test('an empty resolution is refused inline and never reaches the Host', async () => {
+  const tasks: NeedYouTask[] = [repairRow()]
+  const sent: SettleRepairRequest[] = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    settle: async (request) => {
+      sent.push({ ...request })
+      return commandSuccess({})
+    },
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'repair-1')!
+    await click(row.querySelector<HTMLButtonElement>('[data-need-you-repair-approve="repair-1"]')!)
+    const submit = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!
+    await click(submit)
+
+    const error = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLElement>('[data-need-you-repair-error="repair-1"]')
+    assert.ok(error, 'an empty resolution shows an inline error')
+    assert.equal(error.getAttribute('role'), 'alert')
+    assert.equal(error.textContent?.trim(), 'Write a resolution note before submitting.')
+    assert.equal(sent.length, 0, 'no settle command is sent for an empty resolution')
+    assert.ok(rowByTicket(container, 'repair-1'), 'the row stays open')
+
+    // Whitespace-only is empty too: refused without a Host call.
+    const textarea = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLTextAreaElement>('[data-need-you-repair-resolution="repair-1"]')!
+    await typeIntoTextarea(textarea, '    ')
+    await click(submit)
+    assert.equal(sent.length, 0)
+    assert.ok(
+      rowByTicket(container, 'repair-1')!.querySelector('[data-need-you-repair-error="repair-1"]'),
+    )
+
+    // Cancel closes the form without writing anything either.
+    const cancel = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLButtonElement>('[data-need-you-repair-cancel="repair-1"]')!
+    await click(cancel)
+    assert.equal(rowByTicket(container, 'repair-1')!.querySelector('[data-need-you-repair-form]'), null)
+    assert.ok(rowByTicket(container, 'repair-1')!.querySelector('[data-need-you-repair-approve="repair-1"]'))
+    assert.equal(sent.length, 0)
+  })
+})
+
+test('a Host settle error is readable inline, the row stays, and the control can be submitted again', async () => {
+  const tasks: NeedYouTask[] = [repairRow()]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    settle: async () => commandFailure('Repair request repair-1 is already accepted; only open -> accepted / rejected is legal.'),
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'repair-1')!
+    await click(row.querySelector<HTMLButtonElement>('[data-need-you-repair-approve="repair-1"]')!)
+    const form = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLElement>('[data-need-you-repair-form="repair-1"]')!
+    await typeIntoTextarea(
+      form.querySelector<HTMLTextAreaElement>('[data-need-you-repair-resolution="repair-1"]')!,
+      'Try to settle.',
+    )
+    await click(form.querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!)
+    await settle()
+
+    const error = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLElement>('[data-need-you-repair-error="repair-1"]')
+    assert.ok(error, 'the Host failure is shown inline')
+    assert.match(error.textContent ?? '', /already accepted; only open -> accepted \/ rejected is legal/u)
+    assert.ok(rowByTicket(container, 'repair-1'), 'the row stays after a refused settle')
+    const submit = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!
+    assert.equal(submit.disabled, false, 'the control is enabled again after the failure')
+  })
+})
+
+test('while a settle is in flight every control is disabled and a second click sends no second decision', async () => {
+  const tasks: NeedYouTask[] = [repairRow()]
+  const sent: SettleRepairRequest[] = []
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    settle: async (request) => {
+      sent.push({ ...request })
+      await gate
+      const index = tasks.findIndex(task => task.id === request.requestId)
+      if (index >= 0) tasks.splice(index, 1)
+      return commandSuccess({ id: request.requestId, status: request.status, resolution: request.resolution })
+    },
+  }, async ({ container }) => {
+    const row = rowByTicket(container, 'repair-1')!
+    await click(row.querySelector<HTMLButtonElement>('[data-need-you-repair-approve="repair-1"]')!)
+    const textarea = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLTextAreaElement>('[data-need-you-repair-resolution="repair-1"]')!
+    await typeIntoTextarea(textarea, 'Approve it.')
+    const submit = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!
+    // Two synthetic clicks inside one tick: only the first may enter submit.
+    await act(async () => {
+      submit.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+      submit.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
+    })
+    await settle()
+
+    assert.equal(sent.length, 1, 'the first click submits once')
+    const pendingSubmit = rowByTicket(container, 'repair-1')!
+      .querySelector<HTMLButtonElement>('[data-need-you-repair-submit="repair-1"]')!
+    assert.equal(pendingSubmit.disabled, true, 'the submit button is disabled while the settle is in flight')
+    assert.equal(
+      rowByTicket(container, 'repair-1')!
+        .querySelector<HTMLTextAreaElement>('[data-need-you-repair-resolution="repair-1"]')!.disabled,
+      true,
+      'the resolution field is disabled while the settle is in flight',
+    )
+    assert.equal(
+      rowByTicket(container, 'repair-1')!
+        .querySelector<HTMLButtonElement>('[data-need-you-repair-cancel="repair-1"]')!.disabled,
+      true,
+      'cancel is disabled while the settle is in flight',
+    )
+
+    // Even a second dispatched click cannot settle the same request twice.
+    await click(pendingSubmit)
+    await click(pendingSubmit)
+    assert.equal(sent.length, 1, 'a repeated click sends no second decision')
+
+    release()
+    await settle()
+    await settle()
+    assert.equal(sent.length, 1)
+    assert.equal(rowByTicket(container, 'repair-1'), undefined, 'the row disappears once the settle completes')
   })
 })

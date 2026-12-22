@@ -104,6 +104,7 @@ async function fixture(label: string): Promise<AnswerCommandFixture> {
     tasks,
     {} as never,
     {} as never,
+    {} as never,
   )
   return {
     root,

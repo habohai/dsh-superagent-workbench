@@ -417,6 +417,43 @@ export interface NeedYouTaskRow {
    * Client reads the row as `human` (the same place it appeared before).
    */
   owner?: NeedYouOwner
+  /**
+   * `repair-request` when this row is derived from an open Portfolio
+   * Controller repair request (the row id is then the request id), absent for
+   * every ticket / run row. An older Host omits it.
+   */
+  source?: 'repair-request'
+  /**
+   * The repair-request kind (`ticket`, `spec`, `docs`, ...), passed through
+   * from the Host when `source` is `repair-request`. Kept apart from a ticket's
+   * own kind field. An older Host omits it.
+   */
+  repairKind?: string
+  /**
+   * The repair request's risk tier. Only a `major` request needs human
+   * approval; a `routine` request renders no approve / reject control.
+   */
+  risk?: 'routine' | 'major'
+  /**
+   * True when the Host marked this row as human approval state that cannot
+   * proceed before a person decides. Additive; absent on an older Host.
+   */
+  approvalRequired?: boolean
+}
+
+/**
+ * Whether one need-you row is an open major repair request awaiting human
+ * approval. That is the only row kind that carries the panel's approve /
+ * reject control: a routine repair request, a ticket and every other derived
+ * row do not. Both the source and the risk tier come from the Host; an older
+ * Host that omits them renders no control.
+ * @param task - one need-you row.
+ * @returns true only for a major repair-request row.
+ */
+export function isMajorRepairRequestRow(
+  task: Pick<NeedYouTaskRow, 'source' | 'risk'>,
+): boolean {
+  return task.source === 'repair-request' && task.risk === 'major'
 }
 
 /** Result of the read-only need-you action. */
@@ -459,23 +496,27 @@ export interface PlanningRequirementRunResult {
   message: string
 }
 
-/** The five person-stage row kinds the panel distinguishes. */
+/** The person-stage row kinds the panel distinguishes. */
 export type NeedYouKind =
   | 'review'
   | 'blocked'
   | 'prerequisite-dropped'
   | 'failed'
   | 'needs-decision'
+  | 'repair-request'
 
 /**
  * Classify one person-stage row. `waitsFor` alone merges blocked and failed;
- * the ticket execution state tells them apart.
+ * the ticket execution state tells them apart. A major repair-request row is
+ * its own kind so the panel can label it and mount its approve / reject
+ * control.
  * @param task - person-stage row fields.
  * @returns the panel kind for that row.
  */
 export function needYouKind(
-  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause'>,
+  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause' | 'source' | 'risk'>,
 ): NeedYouKind {
+  if (task.source === 'repair-request' && task.risk === 'major') return 'repair-request'
   if (task.waitsFor === 'answer') return 'needs-decision'
   if (task.waitsFor === 'review') return 'review'
   if (task.execution === 'blocked' && task.blockedCause === 'prerequisite-dropped') {
@@ -575,6 +616,7 @@ export interface WorkspaceRequest {
     | 'archive-feature'
     | 'unarchive-feature'
     | 'answer-task'
+    | 'settle-repair-request'
   path?: string
   title?: string
   takeover?: boolean
@@ -606,6 +648,12 @@ export interface WorkspaceRequest {
    * is never bound to one Workspace. A Domain Lead omits it.
    */
   workspace?: string
+  /** Id of the repair request the approve / reject control settles. */
+  requestId?: string
+  /** Panel decision: accepted (approve) or rejected (reject). */
+  status?: 'accepted' | 'rejected'
+  /** Non-empty resolution note recorded with the settlement. */
+  resolution?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
