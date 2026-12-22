@@ -22,6 +22,8 @@ Four fixed ranges with no default value; the panel's fixed form, the `superagent
 - For a new Workspace, the prompt is shown automatically at most once: skip, close, and timeout all count as shown; afterward it can only be reopened manually.
 - Initialization state is stored in the plugin's own data and compared against the most recent initialization Context record; conflicts are reported, with workspace files as the source of truth.
 
+- Range 1/2 `execute` automatically probes verification candidates after the fixed interview: it read-only reads each `WORKSPACE.md` repository slot's package.json scripts / Makefile / CI configuration / README and offers full-verification command candidates plus the related-test entry; a fixed `ask_user_question` card asks the human to confirm every slot that is not configured yet (a custom command or a skip is accepted). Only that confirmation writes `.scratch/verify-config.json` through the Domain Lead verify-config write entry (same validation and audit trail); a skip / timeout / empty answer writes nothing. When nothing is detected it says "no verification command was detected" plainly and never guesses; configured slots are not asked or overwritten (timing is kept), and an invalid existing file is not overwritten and is reported. The tool result carries `verifyDiscovery` (per-slot candidates, source, status and write result). See the initial discovery section of [Verification and integration](verify.en.md).
+
 ### Requirement Grill (`workspace-grill-with-docs`)
 
 - Optional, human-triggered only: before a spec, the human explicitly runs `/workspace-grill-with-docs`; it is not a mandatory gate, does not block `/workspace-dispatch`, and neither the model nor a Worker can invoke it.

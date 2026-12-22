@@ -112,6 +112,9 @@ function answerInterview(request) {
       if (question.id === 'workspace-init-requirement-source') {
         return { id: question.id, selected: [], custom: 'manual source' }
       }
+      if (question.id.startsWith('workspace-init-verify:')) {
+        return { id: question.id, selected: [] }
+      }
       return { id: question.id, selected: [], custom: `answer-${question.id}` }
     }),
   }
@@ -142,6 +145,9 @@ function defaultInterview(overrides = {}) {
     answers: request.questions.map(question => {
       if (Object.hasOwn(overrides, question.id)) {
         return { id: question.id, ...overrides[question.id] }
+      }
+      if (question.id.startsWith('workspace-init-verify:')) {
+        return { id: question.id, selected: [] }
       }
       return { id: question.id, selected: [], custom: `answer-${question.id}` }
     }),
@@ -182,9 +188,13 @@ test('range 2 runs the same fixed interview, drafts missing PRD/design with TBD 
   assert.match(executed.text, /range 2/i)
   assert.deepEqual(
     questions.map(question => question.id),
-    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions'],
-    'range 2 reuses the exact fixed range-1 requirements interview and asks nothing extra',
+    ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions', 'workspace-init-verify:api'],
+    'range 2 reuses the fixed requirements interview, then asks the verification-config confirmation for the listed slot',
   )
+  const verifyQuestion = questions.find(question => question.id === 'workspace-init-verify:api')
+  assert.match(verifyQuestion.question, /没有探测到/u, 'no verification command is claimed when none was detected')
+  assert.equal(verifyQuestion.options, undefined, 'no verification command is invented')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'verify-config.json')), false, 'a skipped confirmation writes nothing')
 
   const agents = await readFile(join(workspace, 'AGENTS.md'), 'utf8')
   for (const key of ['proto.link', 'test.env.front', 'test.env.back', 'test.env.creds', 'repo.start', 'conventions']) {

@@ -22,6 +22,8 @@
 - 新 Workspace 的提示最多自动展示一次：跳过、关闭、超时都记为已展示；之后只能手动重新打开。
 - 初始化状态保存在插件自有数据中，并与最近初始化 Context record 比对；冲突时报告，以工作区文件为事实。
 
+- 范围 1/2 的 `execute` 在固定访谈后自动探测验证候选：只读每个 `WORKSPACE.md` 仓库 slot 的 `package.json` scripts / `Makefile` / CI 配置 / README，给出全量验证命令候选与「相关测试」入口；用固定 `ask_user_question` 卡片让每个尚未配置的 slot 由人确认（可自填命令或跳过）。只有确认后才经 DL 验证配置写入口写进 `.scratch/verify-config.json`（同一校验与审计）；未确认 / 超时 / 空答案不写；探测不到时明说「没有探测到验证命令」、不猜；已配置的 slot 不问不覆盖（timing 保持），已有文件非法时不覆盖并报告。工具结果带 `verifyDiscovery`（每 slot 的候选、来源、状态与写入结果）。详见[验证与集成](verify.md)的初始发现段。
+
 ### 需求 Grill（`workspace-grill-with-docs`）
 
 - 可选、仅人触发：spec 前由人显式 `/workspace-grill-with-docs` 启动；不做强制闸门，不拦 `/workspace-dispatch`，模型与 Worker 都不能调用。

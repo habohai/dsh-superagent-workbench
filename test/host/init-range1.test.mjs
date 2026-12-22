@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
 import { openRealHost } from './helpers/host.mjs'
@@ -10,6 +10,7 @@ import {
   callTool,
   createGitRepo,
   snapshotDirectory,
+  workspaceIndex,
 } from './helpers/workspace-fixture.mjs'
 
 const INIT_TOOL = 'superagent_init'
@@ -611,4 +612,298 @@ test('executing range 4 changes no Workspace files and writes no context record'
   assert.match(executed.text, /no Workspace files or context record/i)
   assert.deepEqual(await snapshotDirectory(workspace), before)
   assert.equal(await pathExists(join(workspace, 'docs', 'notes', 'context.md')), false)
+})
+
+
+async function readVerifyConfig(workspace) {
+  return JSON.parse(await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'))
+}
+
+async function readVerifyAudit(workspace) {
+  const text = await readFile(join(workspace, '.scratch', 'verify-config-audit.jsonl'), 'utf8')
+  return text.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+}
+
+async function installRepoSlots(workspace, title, slots) {
+  for (const { slot, files = {} } of slots) {
+    await mkdir(join(workspace, slot), { recursive: true })
+    for (const [relative, content] of Object.entries(files)) {
+      const path = join(workspace, slot, relative)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+  }
+  await writeFile(join(workspace, 'WORKSPACE.md'), workspaceIndex(title, slots.map(({ slot }) => ({
+    slot,
+    repository: `${slot}-repo`,
+    branch: `feat-${slot}`,
+  }))), 'utf8')
+}
+
+test('range 1 probes every repository slot for verification candidates, confirms them, and writes through the verify-config entry', async () => {
+  const title = 'Verify Discovery'
+  const { workspace, agent } = await createWorkspace('range1-verify-discovery', title)
+  await installRepoSlots(workspace, title, [
+    {
+      slot: 'api',
+      files: {
+        'package.json': JSON.stringify({ scripts: { check: 'tsc -p . && node --test', test: 'node --test' } }),
+        'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+        'Makefile': 'check:\n\techo check\n',
+      },
+    },
+    {
+      slot: 'web',
+      files: {
+        'Makefile': 'verify:\n\techo verify\ntest:\n\techo test\n',
+        'README.md': '# Web\n\nRun `make verify` before opening a PR.\n',
+      },
+    },
+  ])
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:api') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['make verify'] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: '' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const verifyQuestions = questions.filter(question => question.id.startsWith('workspace-init-verify:'))
+  assert.deepEqual(verifyQuestions.map(question => question.id), [
+    'workspace-init-verify:api',
+    'workspace-init-verify:web',
+  ], 'every repository slot gets its own verification candidate question')
+  const apiQuestion = verifyQuestions[0]
+  assert.deepEqual(apiQuestion.options.map(option => option.label), [
+    'pnpm run check',
+    'pnpm run test',
+    'make check',
+  ])
+  assert.match(apiQuestion.detail, /package\.json/)
+  assert.match(apiQuestion.detail, /scripts\.check/)
+  assert.match(apiQuestion.detail, /相关测试入口/u)
+  assert.match(apiQuestion.detail, /pnpm run test/u)
+  const webQuestion = verifyQuestions[1]
+  assert.ok(webQuestion.options.some(option => option.label === 'make verify'))
+  assert.match(webQuestion.detail, /Makefile/u)
+  assert.match(webQuestion.detail, /README\.md/u)
+
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.timing, 'each')
+  assert.equal(config.repos.api.command, 'pnpm run check')
+  assert.equal(config.repos.web.command, 'make verify')
+  assert.ok(config.repos.api.timeoutMs > 0)
+  const audit = await readVerifyAudit(workspace)
+  assert.equal(audit.length, 1)
+  assert.equal(audit[0].before, null)
+  assert.deepEqual(audit[0].after, config)
+  assert.equal(audit[0].by, String(agent.session.header.id))
+  assert.match(audit[0].reason, /human confirmed/u)
+
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'written')
+  assert.deepEqual(discovery.written, ['api', 'web'])
+  assert.equal(discovery.slots.find(slot => slot.slot === 'api').command, 'pnpm run check')
+  assert.equal(discovery.slots.find(slot => slot.slot === 'api').candidates[0].source, 'package.json')
+  assert.match(executed.text, /Verification config discovery/u)
+})
+
+test('range 1 verification discovery says when nothing was detected, writes nothing without confirmation, and accepts a human-entered command later', async () => {
+  const title = 'Verify No Detection'
+  const { workspace, agent } = await createWorkspace('range1-verify-undetected', title)
+  await installRepoSlots(workspace, title, [
+    { slot: 'docs', files: { 'README.md': '# Docs\n\nOnly prose lives here.\n' } },
+    {
+      slot: 'api',
+      files: { 'package.json': JSON.stringify({ scripts: { check: 'node --test', test: 'node --test' } }) },
+    },
+  ])
+  await selectRange(agent, workspace, 1)
+
+  const questions = []
+  let off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id.startsWith('workspace-init-verify:')) return { id: question.id, selected: [] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const verifyQuestions = questions.filter(question => question.id.startsWith('workspace-init-verify:'))
+  assert.deepEqual(verifyQuestions.map(question => question.id), [
+    'workspace-init-verify:docs',
+    'workspace-init-verify:api',
+  ])
+  const docsQuestion = verifyQuestions[0]
+  assert.match(docsQuestion.question, /没有探测到/u)
+  assert.equal(docsQuestion.options, undefined, 'no verification command is invented')
+  assert.match(docsQuestion.detail, /README\.md/u)
+  assert.equal(verifyQuestions[1].options.length, 2)
+
+  assert.equal(
+    await pathExists(join(workspace, '.scratch', 'verify-config.json')),
+    false,
+    'a skipped confirmation writes no verify-config.json',
+  )
+  assert.equal(
+    await pathExists(join(workspace, '.scratch', 'verify-config-audit.jsonl')),
+    false,
+    'a skipped confirmation writes no audit record',
+  )
+  assert.match(executed.text, /no verification command was detected/i)
+  assert.equal(executed.result.value.verifyDiscovery.status, 'skipped')
+  assert.deepEqual(executed.result.value.verifyDiscovery.written, [])
+
+  const secondQuestions = []
+  off = ctx.on('user-questions/request', async (request) => {
+    secondQuestions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:docs') {
+          return { id: question.id, selected: [], custom: 'node --test docs' }
+        }
+        if (question.id === 'workspace-init-verify:api') {
+          return { id: question.id, selected: ['pnpm run check'] }
+        }
+        return { id: question.id, selected: [], custom: '' }
+      }),
+    }
+  })
+  let second
+  try {
+    second = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(second.isError, false, second.text)
+  assert.deepEqual(
+    secondQuestions.filter(question => question.id.startsWith('workspace-init-verify:')).map(question => question.id),
+    ['workspace-init-verify:docs', 'workspace-init-verify:api'],
+  )
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.repos.docs.command, 'node --test docs', 'a human-entered command is accepted after an explicit answer')
+  assert.equal(config.repos.api.command, 'pnpm run check')
+})
+
+test('range 1 verification discovery asks only for missing slots and leaves an existing slot and timing untouched', async () => {
+  const title = 'Verify Existing'
+  const { workspace, agent } = await createWorkspace('range1-verify-existing', title)
+  await installRepoSlots(workspace, title, [
+    { slot: 'api', files: { 'package.json': JSON.stringify({ scripts: { check: 'node --test' } }) } },
+    { slot: 'web', files: { 'package.json': JSON.stringify({ scripts: { check: 'vite build && node --test' } }) } },
+  ])
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  const existing = {
+    timing: 'closeout',
+    repos: { api: { command: 'human-api-command', timeoutMs: 1234 } },
+  }
+  await writeFile(
+    join(workspace, '.scratch', 'verify-config.json'),
+    `${JSON.stringify(existing, null, 2)}\n`,
+    'utf8',
+  )
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'workspace-init-verify:web') return { id: question.id, selected: ['pnpm run check'] }
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+
+  const verifyQuestions = questions.filter(question => question.id.startsWith('workspace-init-verify:'))
+  assert.deepEqual(verifyQuestions.map(question => question.id), [
+    'workspace-init-verify:web',
+  ], 'an existing slot is not asked again')
+  const config = await readVerifyConfig(workspace)
+  assert.equal(config.timing, 'closeout', 'the existing timing is preserved')
+  assert.deepEqual(config.repos.api, { command: 'human-api-command', timeoutMs: 1234 })
+  assert.equal(config.repos.web.command, 'pnpm run check')
+  const audit = await readVerifyAudit(workspace)
+  assert.equal(audit.length, 1)
+  assert.equal(audit[0].before.repos.api.command, 'human-api-command')
+  assert.equal(audit[0].after.repos.api.command, 'human-api-command')
+  assert.equal(audit[0].after.timing, 'closeout')
+  assert.equal(executed.result.value.verifyDiscovery.slots.find(slot => slot.slot === 'api').status, 'existing')
+})
+
+test('range 1 verification discovery refuses to overwrite an invalid existing verify-config.json', async () => {
+  const title = 'Verify Invalid Existing'
+  const { workspace, agent } = await createWorkspace('range1-verify-invalid', title)
+  await installRepoSlots(workspace, title, [
+    { slot: 'api', files: { 'package.json': JSON.stringify({ scripts: { check: 'node --test' } }) } },
+  ])
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  const invalidText = '{ not json'
+  await writeFile(join(workspace, '.scratch', 'verify-config.json'), invalidText, 'utf8')
+
+  await selectRange(agent, workspace, 1)
+  const questions = []
+  const off = ctx.on('user-questions/request', async (request) => {
+    questions.push(...request.questions)
+    return {
+      answers: request.questions.map(question => {
+        if (question.id === 'repo.start') return { id: question.id, selected: [], custom: 'make dev' }
+        return { id: question.id, selected: [], custom: `answer-${question.id}` }
+      }),
+    }
+  })
+  let executed
+  try {
+    executed = await callTool(ctx, agent, INIT_TOOL, { action: 'execute' })
+  } finally {
+    off()
+  }
+  assert.equal(executed.isError, false, executed.text)
+  assert.equal(
+    questions.some(question => question.id.startsWith('workspace-init-verify:')),
+    false,
+    'no candidate is asked while the existing config is invalid',
+  )
+  assert.equal(
+    await readFile(join(workspace, '.scratch', 'verify-config.json'), 'utf8'),
+    invalidText,
+    'the invalid existing file is byte-for-byte unchanged',
+  )
+  assert.equal(await pathExists(join(workspace, '.scratch', 'verify-config-audit.jsonl')), false)
+  assert.match(executed.text, /invalid/i)
+  const discovery = executed.result.value.verifyDiscovery
+  assert.equal(discovery.status, 'invalid-config')
+  assert.deepEqual(discovery.written, [])
 })

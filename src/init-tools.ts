@@ -18,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const INIT_TOOL_NAME = 'superagent_init'
 
 /** Chinese text for the `superagent_init` tool description. */
-export const INIT_TOOL_DESCRIPTION_ZH = "解析已绑定 Workspace 的 Superagent 工作台初始化范围。以 action \"prepare\" 调用可继续 workspace 初始化：仅当尚未选择范围时，才向用户询问固定的范围问题（以及范围 2 的固定可选需求来源问题），并返回遵循 workspace-init skill 的固定指令。以 action \"execute\" 调用可执行选定范围：对于范围 1，本工具负责固定的五问访谈以及探测得到的启动命令确认，只填充可填充的 AGENTS.md 槽位，并追加初始化上下文记录。对于范围 2，它执行相同的固定访谈和 AGENTS.md 补全，然后仅在缺失时起草 docs/prd.md 和 docs/design.md（已有文件绝不覆盖，并报告为已跳过），把已记录的需求来源或 待补 写入缺失的草稿和范围 2 的初始化上下文记录，将未知项标记为 待补，且不提出额外问题。不得通过任何其他工具询问初始化范围、需求来源或需求访谈，也不得自行选择范围或自行编写需求来源/PRD/design。Action \"recon\" 执行选定的范围 3 侦察：读取现有仓库和文档，写入一份唯一的、带日期的现状笔记，并追加范围 3 的初始化上下文记录；它不提出访谈问题，也绝不更改 PRD 或 design。Action \"status\" 报告已记录的状态。"
+export const INIT_TOOL_DESCRIPTION_ZH = "解析已绑定 Workspace 的 Superagent 工作台初始化范围。以 action \"prepare\" 调用可继续 workspace 初始化：仅当尚未选择范围时，才向用户询问固定的范围问题（以及范围 2 的固定可选需求来源问题），并返回遵循 workspace-init skill 的固定指令。以 action \"execute\" 调用可执行选定范围：对于范围 1，本工具负责固定的五问访谈以及探测得到的启动命令确认，只填充可填充的 AGENTS.md 槽位，并追加初始化上下文记录。对于范围 2，它执行相同的固定访谈和 AGENTS.md 补全，然后仅在缺失时起草 docs/prd.md 和 docs/design.md（已有文件绝不覆盖，并报告为已跳过），把已记录的需求来源或 待补 写入缺失的草稿和范围 2 的初始化上下文记录，将未知项标记为 待补，且不提出额外的需求问题。执行范围 1 和 2 时，它还会从真实文件（package.json scripts、Makefile、CI 配置、README）探测每个 WORKSPACE.md 仓库槽位的验证命令候选，请人为每个尚未配置的槽位确认一条命令，并且只在人确认后通过共享的 verify-config 写入口写入 .scratch/verify-config.json；绝不覆盖已有槽位，探测不到时明说。不得通过任何其他工具询问初始化范围、需求来源或需求访谈，也不得自行选择范围或自行编写需求来源/PRD/design。Action \"recon\" 执行选定的范围 3 侦察：读取现有仓库和文档，写入一份唯一的、带日期的现状笔记，并追加范围 3 的初始化上下文记录；它不提出访谈问题，也绝不更改 PRD 或 design。Action \"status\" 报告已记录的状态。"
 
 const INIT_RESULT_SCHEMA = {
   type: 'object',
@@ -50,8 +50,63 @@ const INIT_RESULT_SCHEMA = {
     skippedSlots: { type: 'array', items: { type: 'string' } },
     answeredSlots: { type: 'array', items: { type: 'string' } },
     createdAgents: { type: 'boolean' },
+    verifyDiscovery: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        status: { type: 'string' },
+        message: { type: 'string' },
+        configPath: { type: 'string' },
+        auditPath: { type: 'string' },
+        written: { type: 'array', items: { type: 'string' } },
+        slots: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              slot: { type: 'string' },
+              status: { type: 'string' },
+              command: { type: 'string' },
+              message: { type: 'string' },
+              relatedTests: { type: 'array', items: { type: 'string' } },
+              candidates: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    command: { type: 'string' },
+                    source: { type: 'string' },
+                    origin: { type: 'string' },
+                    tests: { type: 'boolean' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
   },
 } as const
+
+/** Loose mirror of the verifyDiscovery output schema (all fields optional). */
+type InitToolVerifyDiscovery = {
+  status?: string
+  message?: string
+  configPath?: string
+  auditPath?: string
+  written?: string[]
+  slots?: Array<{
+    slot?: string
+    status?: string
+    command?: string
+    message?: string
+    relatedTests?: string[]
+    candidates?: Array<{ command?: string; source?: string; origin?: string; tests?: boolean }>
+  }>
+}
 
 type InitToolResult = {
   action: string
@@ -80,6 +135,7 @@ type InitToolResult = {
   skippedSlots?: string[]
   answeredSlots?: string[]
   createdAgents?: boolean
+  verifyDiscovery?: InitToolVerifyDiscovery
 }
 
 function render(result: InitToolResult): string {
@@ -105,7 +161,7 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
       + '2 it runs the same fixed interview and AGENTS.md completion, then drafts docs/prd.md and docs/design.md only '
       + 'when they are missing (existing files are never overwritten and are reported skipped), writes the recorded '
       + 'requirement source or 待补 into the missing drafts and the range-2 initialization context record, marks '
-      + 'unknown items 待补, and asks no extra questions. Do not ask the initialization range, requirement source, '
+      + 'unknown items 待补, and asks no extra requirements questions. During range 1 and 2 execution the tool also probes every WORKSPACE.md repository slot for verification-command candidates read from package.json scripts, Makefile, CI configuration, and README, asks the human to confirm one command for each slot that is not already configured, and writes .scratch/verify-config.json through the shared verify-config entry only after that confirmation. It never overwrites an existing slot, reports plainly when nothing is detected, and does not let the model author the command or the file. Do not ask the initialization range, requirement source, '
       + 'or requirements interview through any other tool and do '
       + 'not choose a range yourself or write the source/PRD/design yourself. Action "recon" executes the selected range-3 '
       + 'reconnaissance: it reads existing repos and docs, writes a unique dated current-state note, and appends the '
@@ -215,6 +271,7 @@ export function registerInitTools(ctx: Context, operations: InitOperations): voi
           ...(result.answered === undefined ? {} : { answeredSlots: result.answered }),
           ...(result.createdAgents === undefined ? {} : { createdAgents: result.createdAgents }),
           ...(result.pending === undefined ? {} : { pending: result.pending }),
+          ...(result.verifyDiscovery === undefined ? {} : { verifyDiscovery: result.verifyDiscovery }),
           ...(result.init.conflict === undefined ? {} : { conflictMessage: result.init.conflict.message }),
         }
       }

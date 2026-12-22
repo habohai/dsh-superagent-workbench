@@ -9,7 +9,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { readFile, realpath, rm } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
@@ -29,6 +29,7 @@ import {
   initRangeOptionLabel,
   initializationPrompt,
   isInitRange,
+  initVerifyQuestionId,
   parseInitializationStatement,
 } from './init-contract.js'
 import type {
@@ -51,6 +52,17 @@ import { appendInitializationRecord, localDateString } from './initialization-re
 import type { SlotKey } from './agents-md.js'
 import { runRange1Interview } from './range1-interview.js'
 import { runRange2Docs } from './init-range2-docs.js'
+import { singleLine } from './agents-md.js'
+import { parseWorkspaceIndex } from './workspace-layout.js'
+import {
+  applyWorkspaceVerifyConfigUpdate,
+  probeWorkspaceVerifyCandidates,
+  readWorkspaceVerifyConfig,
+  workspaceVerifyConfigAuditPath,
+  workspaceVerifyConfigPath,
+  type WorkspaceVerifyCandidate,
+  type WorkspaceVerifySlotProbe,
+} from './workspace-verify-config.js'
 
 /** How long a fixed initialization question waits for a human answer. */
 export const INIT_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
@@ -133,6 +145,39 @@ export interface InitExecuteResult {
   generatedDocs?: string[]
   skippedDocs?: string[]
   links?: string[]
+  verifyDiscovery?: InitVerifyDiscovery
+}
+
+/** What workspace-init did for one repository slot's verification command. */
+export type InitVerifySlotStatus = 'written' | 'skipped' | 'not-detected' | 'existing' | 'failed'
+
+/** Result of the workspace-init verification-command probe for one slot. */
+export interface InitVerifySlotReport {
+  slot: string
+  status: InitVerifySlotStatus
+  /** Candidate commands read from the repository files for this slot. */
+  candidates: WorkspaceVerifyCandidate[]
+  /** Candidate commands that are also the related-test entry. */
+  relatedTests: string[]
+  /** The human-confirmed command written by this run. */
+  command?: string
+  /** Readable per-slot explanation of what happened. */
+  message: string
+}
+
+/** Summary of the workspace-init verification discovery and confirmation. */
+export interface InitVerifyDiscovery {
+  status: 'written' | 'existing' | 'skipped' | 'not-detected' | 'invalid-config' | 'no-slots' | 'write-failed'
+  /** One report per repository slot, in WORKSPACE.md table order. */
+  slots: InitVerifySlotReport[]
+  /** Slots whose verification command was written by this run. */
+  written: string[]
+  /** Path of `.scratch/verify-config.json`. */
+  configPath: string
+  /** Path of the audit trail, when this run wrote. */
+  auditPath?: string
+  /** Readable summary suitable for the tool message. */
+  message: string
 }
 
 /** Operations exposed to the init tool and panel command. */
@@ -538,6 +583,280 @@ export function createInitOperations(
     return statusView(record, await readInitializationFacts(root))
   }
 
+  async function verifySlotsOf(root: string): Promise<string[] | undefined> {
+    try {
+      const index = parseWorkspaceIndex(await readFile(join(root, 'WORKSPACE.md'), 'utf8'))
+      return index.repos.map(repo => repo.slot)
+    } catch {
+      return undefined
+    }
+  }
+
+  function verifyRelatedTestsOf(probe: WorkspaceVerifySlotProbe): string[] {
+    return probe.candidates.filter(candidate => candidate.tests).map(candidate => candidate.command)
+  }
+
+  function verifyCandidateSummary(probe: WorkspaceVerifySlotProbe): string {
+    return probe.candidates
+      .map(candidate => `${candidate.command} (${candidate.source} · ${candidate.origin})`)
+      .join('; ')
+  }
+
+  function verifyQuestionFor(probe: WorkspaceVerifySlotProbe): AskUserQuestionItem {
+    const id = initVerifyQuestionId(probe.slot)
+    const header = `验证命令 · ${probe.slot}`
+    const notes = probe.notes.length === 0 ? '' : ` ${probe.notes.join('; ')}.`
+    if (probe.candidates.length === 0) {
+      const read = probe.readFiles.length === 0 ? '没有读到仓库文件' : `已读取 ${probe.readFiles.join(', ')}`
+      return {
+        id,
+        header,
+        question: `没有探测到仓库槽位 ${probe.slot} 的验证命令。要给它写什么全量验证命令？`,
+        detail: `${read}，没有从 package.json scripts、Makefile、CI 配置或 README 找到验证命令候选。${notes}`
+          + '你可以自己填写命令，或跳过；跳过不会写这个 slot。',
+      }
+    }
+    const related = probe.candidates.filter(candidate => candidate.tests)
+    return {
+      id,
+      header,
+      question: `仓库槽位 ${probe.slot} 用什么命令做全量验证？`,
+      detail: `从 ${probe.readFiles.join(', ')} 真实读到全量验证候选：${verifyCandidateSummary(probe)}。`
+        + `相关测试入口：${related.length === 0
+          ? '未探测到单独的相关测试入口'
+          : verifyCandidateSummary({ ...probe, candidates: related })}。${notes}`
+        + '选一个候选、另填自己的全量验证命令，或跳过；跳过不会写这个 slot，也不会覆盖已有配置。',
+      options: probe.candidates.map(candidate => ({
+        label: candidate.command,
+        description: `${candidate.source} · ${candidate.origin}`,
+      })),
+    }
+  }
+
+  async function discoverVerifyConfig(
+    agent: Agent,
+    root: string,
+    signal: AbortSignal | undefined,
+  ): Promise<InitVerifyDiscovery> {
+    const configPath = workspaceVerifyConfigPath(root)
+    const slots = await verifySlotsOf(root)
+    if (slots === undefined) {
+      return {
+        status: 'no-slots',
+        slots: [],
+        written: [],
+        configPath,
+        message: 'Verification config discovery skipped: the repository slots could not be read from WORKSPACE.md; '
+          + 'no verification command was probed or written.',
+      }
+    }
+    if (slots.length === 0) {
+      return {
+        status: 'no-slots',
+        slots: [],
+        written: [],
+        configPath,
+        message: 'Verification config discovery skipped: WORKSPACE.md lists no repository slots, so no verification '
+          + 'command was probed or written.',
+      }
+    }
+    const current = await readWorkspaceVerifyConfig(root)
+    if (current.status === 'invalid') {
+      return {
+        status: 'invalid-config',
+        slots: [],
+        written: [],
+        configPath,
+        message: `Verification config discovery skipped: the existing verification config at ${current.path} is invalid `
+          + `(${current.error}); it was not overwritten and no candidate was asked or written. Fix or remove the `
+          + 'invalid file first.',
+      }
+    }
+    const existing = current.status === 'valid' ? current.config.repos : {}
+    const reports = new Map<string, InitVerifySlotReport>()
+    for (const slot of slots) {
+      const configured = existing[slot]
+      if (configured === undefined) continue
+      reports.set(slot, {
+        slot,
+        status: 'existing',
+        candidates: [],
+        relatedTests: [],
+        message: `Slot ${JSON.stringify(slot)} already has verification command ${JSON.stringify(configured.command)}; `
+          + 'it was not asked and is left unchanged.',
+      })
+    }
+    const reportList = (): InitVerifySlotReport[] => slots
+      .map(slot => reports.get(slot))
+      .filter((report): report is InitVerifySlotReport => report !== undefined)
+    const missing = slots.filter(slot => existing[slot] === undefined)
+    if (missing.length === 0) {
+      return {
+        status: 'existing',
+        slots: reportList(),
+        written: [],
+        configPath,
+        message: `Verification config already covers every repository slot (${slots.join(', ')}); no candidate was `
+          + 'asked and nothing was overwritten.',
+      }
+    }
+
+    const probes = await probeWorkspaceVerifyCandidates({ workspace: root, slots: missing })
+    const answer = await askFixed(agent, probes.map(verifyQuestionFor), signal)
+
+    const skippedMessage = (probe: WorkspaceVerifySlotProbe): string => (
+      probe.candidates.length === 0
+        ? `No verification command was detected for slot ${JSON.stringify(probe.slot)} in package.json scripts, `
+          + 'Makefile, CI configuration, or README'
+          + (probe.readFiles.length > 0 ? ` (read: ${probe.readFiles.join(', ')})` : ' (no repository file could be read)')
+          + (probe.notes.length > 0 ? `; ${probe.notes.join('; ')}` : '')
+          + '; nothing was guessed or written.'
+        : `Slot ${JSON.stringify(probe.slot)}: the human did not confirm a command, so nothing was written. `
+          + `Read candidates: ${verifyCandidateSummary(probe)}.`
+    )
+
+    if (answer === undefined) {
+      for (const probe of probes) {
+        reports.set(probe.slot, {
+          slot: probe.slot,
+          status: probe.candidates.length > 0 ? 'skipped' : 'not-detected',
+          candidates: probe.candidates,
+          relatedTests: verifyRelatedTestsOf(probe),
+          message: skippedMessage(probe),
+        })
+      }
+      return {
+        status: probes.some(probe => probe.candidates.length > 0) ? 'skipped' : 'not-detected',
+        slots: reportList(),
+        written: [],
+        configPath,
+        message: 'Verification config discovery got no confirmation (the question was skipped or timed out); '
+          + `no verification command was written. ${probes.map(probe => skippedMessage(probe)).join(' ')}`,
+      }
+    }
+
+    const confirmed: Array<{ probe: WorkspaceVerifySlotProbe; command: string }> = []
+    for (const probe of probes) {
+      const item = answer.answers.find(candidate => candidate.id === initVerifyQuestionId(probe.slot))
+      const custom = item?.custom?.trim() ?? ''
+      const selected = item?.selected?.map(value => value.trim()).find(value => value !== '') ?? ''
+      const command = singleLine(custom !== '' ? custom : selected)
+      if (command === '') {
+        reports.set(probe.slot, {
+          slot: probe.slot,
+          status: probe.candidates.length > 0 ? 'skipped' : 'not-detected',
+          candidates: probe.candidates,
+          relatedTests: verifyRelatedTestsOf(probe),
+          message: skippedMessage(probe),
+        })
+        continue
+      }
+      confirmed.push({ probe, command })
+    }
+
+    if (confirmed.length > 0) {
+      // The confirmation can stay open for a long time: re-read the config so
+      // a slot that appeared meanwhile is never overwritten.
+      const latest = await readWorkspaceVerifyConfig(root)
+      if (latest.status === 'invalid') {
+        for (const { probe } of confirmed) {
+          reports.set(probe.slot, {
+            slot: probe.slot,
+            status: 'failed',
+            candidates: probe.candidates,
+            relatedTests: verifyRelatedTestsOf(probe),
+            message: `Slot ${JSON.stringify(probe.slot)} was confirmed but the verification config became invalid `
+              + `while the question was open (${latest.error}); nothing was written.`,
+          })
+        }
+      } else {
+        const latestRepos = latest.status === 'valid' ? latest.config.repos : {}
+        const writes: Array<{ probe: WorkspaceVerifySlotProbe; command: string }> = []
+        for (const confirmedSlot of confirmed) {
+          const currentCommand = latestRepos[confirmedSlot.probe.slot]
+          if (currentCommand !== undefined) {
+            reports.set(confirmedSlot.probe.slot, {
+              slot: confirmedSlot.probe.slot,
+              status: 'existing',
+              candidates: confirmedSlot.probe.candidates,
+              relatedTests: verifyRelatedTestsOf(confirmedSlot.probe),
+              message: `Slot ${JSON.stringify(confirmedSlot.probe.slot)} was configured while the confirmation was open `
+                + `(${JSON.stringify(currentCommand.command)}); the existing config is left unchanged.`,
+            })
+            continue
+          }
+          writes.push(confirmedSlot)
+        }
+        if (writes.length > 0) {
+          const reason = 'workspace-init: the human confirmed verification command'
+            + (writes.length === 1 ? '' : 's') + ' from repository-file candidates — '
+            + writes.map(({ probe, command }) => {
+              const source = probe.candidates.find(candidate => candidate.command === command)
+              return `${probe.slot}: ${JSON.stringify(command)} `
+                + `(${source === undefined ? 'human-entered command' : `${source.source} · ${source.origin}`})`
+            }).join('; ')
+          const updated = await applyWorkspaceVerifyConfigUpdate({
+            workspace: root,
+            allowedSlots: slots,
+            repos: writes.map(({ probe, command }) => ({ slot: probe.slot, command })),
+            reason,
+            by: String(agent.session.header.id),
+          })
+          if (updated.ok) {
+            for (const { probe, command } of writes) {
+              const source = probe.candidates.find(candidate => candidate.command === command)
+              reports.set(probe.slot, {
+                slot: probe.slot,
+                status: 'written',
+                candidates: probe.candidates,
+                relatedTests: verifyRelatedTestsOf(probe),
+                command,
+                message: `Slot ${JSON.stringify(probe.slot)}: the human confirmed ${JSON.stringify(command)}`
+                  + (source === undefined
+                    ? probe.candidates.length === 0
+                      ? ` (no verification command was detected there; read: `
+                        + `${probe.readFiles.join(', ') || 'no repository file'}); the human entered this command themselves`
+                      : ' (human-entered command)'
+                    : ` (read from ${source.source} · ${source.origin})`)
+                  + `; wrote it to ${updated.configPath} via the Domain Lead verify-config entry `
+                  + `(audit: ${updated.auditPath}).`,
+              })
+            }
+          } else {
+            for (const { probe } of writes) {
+              reports.set(probe.slot, {
+                slot: probe.slot,
+                status: 'failed',
+                candidates: probe.candidates,
+                relatedTests: verifyRelatedTestsOf(probe),
+                message: `Slot ${JSON.stringify(probe.slot)} was confirmed but writing the verification config failed: `
+                  + `${updated.error}. Nothing was written for it.`,
+              })
+            }
+          }
+        }
+      }
+    }
+
+    const finalReports = reportList()
+    const written = finalReports.filter(report => report.status === 'written').map(report => report.slot)
+    const status: InitVerifyDiscovery['status'] = finalReports.some(report => report.status === 'failed')
+      ? 'write-failed'
+      : written.length > 0
+        ? 'written'
+        : probes.some(probe => probe.candidates.length > 0)
+          ? 'skipped'
+          : 'not-detected'
+    return {
+      status,
+      slots: finalReports,
+      written,
+      configPath,
+      ...(written.length > 0 ? { auditPath: workspaceVerifyConfigAuditPath(root) } : {}),
+      message: `Verification config discovery: ${finalReports.map(report => report.message).join(' ')}`,
+    }
+  }
+
   const operations: InitOperations = {
     async status(input) {
       input.signal?.throwIfAborted()
@@ -831,6 +1150,7 @@ export function createInitOperations(
         const docsMessage = result.docs
           .map(doc => `${doc.status === 'generated' ? 'generated' : 'skipped existing'} ${doc.path}`)
           .join('; ')
+        const verifyDiscovery = await discoverVerifyConfig(input.agent, root, input.signal)
         return {
           action: 'execute',
           outcome: 'executed',
@@ -841,7 +1161,8 @@ export function createInitOperations(
           message: `Initialization range 2 completed for ${prepared.workspace.title}: asked ${result.asked.length} slot(s), `
             + `filled ${result.filled.length}, skipped ${result.skipped.length}, already answered ${result.answered.length}. `
             + `PRD/design: ${docsMessage}. `
-            + `Appended initialization context record ${result.recordId}.`,
+            + `Appended initialization context record ${result.recordId}. `
+            + verifyDiscovery.message,
           ...(result.recordId === undefined ? {} : { recordId: result.recordId }),
           ...(result.recordPath === undefined ? {} : { recordPath: result.recordPath }),
           asked: result.asked,
@@ -854,6 +1175,7 @@ export function createInitOperations(
           generatedDocs: result.generatedDocs,
           skippedDocs: result.skippedDocs,
           links: result.links,
+          verifyDiscovery,
         }
       }
       const result = await runRange1Interview({
@@ -867,11 +1189,15 @@ export function createInitOperations(
       const record = await readRecord(root)
       const facts = await readInitializationFacts(root)
       const status = statusView(record, facts)
+      const verifyDiscovery = result.pending
+        ? undefined
+        : await discoverVerifyConfig(input.agent, root, input.signal)
       const message = result.pending
         ? `The fixed range 1 requirements interview timed out or was skipped for ${prepared.workspace.title}; no answers were written to AGENTS.md and no initialization record was added.`
         : `Initialization range 1 completed for ${prepared.workspace.title}: asked ${result.asked.length} slot(s), `
           + `filled ${result.filled.length}, skipped ${result.skipped.length}, already answered ${result.answered.length}. `
-          + `Appended initialization context record ${result.recordId}.`
+          + `Appended initialization context record ${result.recordId}. `
+          + (verifyDiscovery?.message ?? '')
       return {
         action: 'execute',
         outcome: result.pending ? 'pending' : 'executed',
@@ -888,6 +1214,7 @@ export function createInitOperations(
         answered: result.answered,
         createdAgents: result.created,
         ...(result.pending ? { pending: true } : {}),
+        ...(verifyDiscovery === undefined ? {} : { verifyDiscovery }),
       }
     },
 

@@ -6,9 +6,11 @@ import { describe, test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
+  MAX_VERIFY_CANDIDATES,
   WORKSPACE_VERIFY_CONFIG_AUDIT_RELATIVE_PATH,
   WORKSPACE_VERIFY_CONFIG_RELATIVE_PATH,
   parseWorkspaceVerifyConfig,
+  probeWorkspaceVerifyCandidates,
   readWorkspaceVerifyConfig,
   readWorkspaceVerifyConfigAudit,
   resolveWorkspaceVerifyConfig,
@@ -529,5 +531,127 @@ describe('Workspace verification config writer and audit trail', () => {
       const allowed = await operations.readVerifyConfig({ agent: main })
       assert.equal(allowed.status, 'absent')
     })
+  })
+})
+
+async function makeRepoWorkspace(slots: Record<string, Record<string, string>>): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-verify-probe-'))
+  for (const [slot, files] of Object.entries(slots)) {
+    await mkdir(join(root, slot), { recursive: true })
+    for (const [relative, content] of Object.entries(files)) {
+      const path = join(root, slot, relative)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+  }
+  return root
+}
+
+describe('Workspace verification candidate probe', () => {
+  test('reads full-verification and related-test candidates from package.json scripts', async () => {
+    const root = await makeRepoWorkspace({
+      api: {
+        'package.json': JSON.stringify({
+          scripts: { dev: 'vite', check: 'tsc && node --test', 'test:unit': 'node --test', build: 'tsc' },
+        }),
+        'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+      },
+    })
+    const [probe] = await probeWorkspaceVerifyCandidates({ workspace: root, slots: ['api'] })
+    assert.ok(probe)
+    assert.deepEqual(probe.candidates.map(candidate => candidate.command), [
+      'pnpm run check',
+      'pnpm run test:unit',
+      'pnpm run build',
+    ])
+    assert.equal(probe.candidates[0]?.source, 'package.json')
+    assert.equal(probe.candidates[0]?.origin, 'scripts.check')
+    assert.deepEqual(probe.candidates.filter(candidate => candidate.tests).map(candidate => candidate.command), [
+      'pnpm run test:unit',
+    ])
+    assert.deepEqual(probe.readFiles, ['package.json'])
+    assert.deepEqual(probe.notes, [])
+    assert.ok(!probe.candidates.some(candidate => candidate.command.includes('dev')), 'a dev server is not verification')
+  })
+
+  test('uses the package manager named by the repository lockfile', async () => {
+    const root = await makeRepoWorkspace({
+      npmrepo: {
+        'package.json': JSON.stringify({ scripts: { test: 'node --test' } }),
+        'package-lock.json': '{}',
+      },
+    })
+    const [probe] = await probeWorkspaceVerifyCandidates({ workspace: root, slots: ['npmrepo'] })
+    assert.equal(probe.candidates[0]?.command, 'npm run test')
+    assert.equal(probe.candidates[0]?.tests, true)
+  })
+
+  test('reads candidates from a Makefile, CI configuration and README and de-duplicates them', async () => {
+    const root = await makeRepoWorkspace({
+      web: {
+        Makefile: 'verify:\n\techo verify\ntest:\n\techo test\nserve:\n\techo serve\n',
+        '.github/workflows/ci.yml': 'jobs:\n  test:\n    steps:\n      - run: pnpm install --frozen-lockfile\n'
+          + '      - run: pnpm run verify\n      - run: |\n          echo hello\n          pnpm check\n',
+        'README.md': '# Web\n\nRun `make verify` or pnpm run verify before opening a PR.\n',
+      },
+    })
+    const [probe] = await probeWorkspaceVerifyCandidates({ workspace: root, slots: ['web'] })
+    assert.deepEqual(probe.candidates.map(candidate => candidate.command), [
+      'make verify',
+      'make test',
+      'pnpm run verify',
+      'pnpm check',
+    ])
+    assert.equal(probe.candidates[0]?.source, 'Makefile')
+    assert.equal(probe.candidates[2]?.source, '.github/workflows/ci.yml')
+    assert.equal(probe.candidates[2]?.origin, 'line 5')
+    assert.equal(probe.candidates[3]?.origin, 'line 8')
+    assert.deepEqual(probe.readFiles, ['Makefile', '.github/workflows/ci.yml', 'README.md'])
+    assert.ok(probe.candidates.some(candidate => candidate.tests && candidate.command === 'make test'))
+    assert.ok(!probe.candidates.some(candidate => candidate.command.includes('install')))
+  })
+
+  test('reports no candidates when no verification command is found, without inventing one', async () => {
+    const root = await makeRepoWorkspace({
+      docs: {
+        'README.md': '# Docs\n\nThis repository only holds prose.\n',
+        'package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+      },
+    })
+    const [probe] = await probeWorkspaceVerifyCandidates({ workspace: root, slots: ['docs'] })
+    assert.deepEqual(probe.candidates, [])
+    assert.deepEqual(probe.readFiles, ['package.json', 'README.md'])
+  })
+
+  test('a malformed package.json, a missing directory and an unsafe slot are reported instead of guessed', async () => {
+    const root = await makeRepoWorkspace({ broken: { 'package.json': '{ not json' } })
+    const probes = await probeWorkspaceVerifyCandidates({
+      workspace: root,
+      slots: ['broken', 'missing', '../outside'],
+    })
+    assert.deepEqual(probes[0]?.candidates, [])
+    assert.match(probes[0]?.notes.join(' ') ?? '', /not valid JSON/)
+    assert.deepEqual(probes[1]?.candidates, [])
+    assert.match(probes[1]?.notes.join(' ') ?? '', /could not be read/)
+    assert.deepEqual(probes[2]?.candidates, [])
+    assert.match(probes[2]?.notes.join(' ') ?? '', /not a safe directory name/)
+  })
+
+  test('keeps candidate order stable, de-duplicated and capped', async () => {
+    const scripts: Record<string, string> = {}
+    for (const name of ['check', 'verify', 'validate', 'ci', 'all', 'test', 'build', 'lint']) {
+      scripts[name] = 'echo ok'
+    }
+    const root = await makeRepoWorkspace({
+      api: {
+        'package.json': JSON.stringify({ scripts }),
+        'README.md': 'Run `pnpm run check` and `pnpm run verify`.\n',
+      },
+    })
+    const [probe] = await probeWorkspaceVerifyCandidates({ workspace: root, slots: ['api'] })
+    assert.equal(probe.candidates.length, MAX_VERIFY_CANDIDATES)
+    assert.equal(new Set(probe.candidates.map(candidate => candidate.command)).size, MAX_VERIFY_CANDIDATES)
+    assert.equal(probe.candidates[0]?.command, 'pnpm run check')
+    assert.match(probe.notes.join(' '), /not offered/)
   })
 })
