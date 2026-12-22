@@ -372,7 +372,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
     'repair-request': 'A major repair request needs your approval; approve or reject it in this conversation.',
-    authorization: 'A feature needs a run but no authorization covers it: grant or revoke the run authority here.',
+    authorization: 'Authorizing adds this feature to the Portfolio Controller run-authority scope, so the controller will auto-start a run and dispatch these tickets. You can revoke it at any time; revoking only blocks new starts and does not stop runs already in progress. The row disappears after authorizing.',
   },
   zh: {
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
@@ -383,7 +383,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
     'repair-request': '一条 major 修复请求需要你审批；在对话里批准或拒绝即可。',
-    authorization: '有 feature 需要 run 但还没有授权覆盖：在这里授予或撤销 run 权限。',
+    authorization: '授权会把这个 feature 加进总控 run 权限的所选范围，总控就会自动开 run 并派发这些票。授权可随时撤销；撤销只挡新开工，不会停掉在跑的 run。授权后这行会消失。',
   },
 }
 
@@ -602,12 +602,25 @@ export function contractTagMissingNeedYouRow(
  */
 export const AUTHORIZATION_ROW_PREFIX = 'authorization:'
 
+/** One ready Task that witnesses why a feature needs a run. */
+export interface AuthorizationReadyTask {
+  /** Ready Task id (`<feature>/<number>`). */
+  id: string
+  /** The ticket title, so the row names what the ready work is. */
+  title?: string
+  /** Optional one-line "what to build" excerpt from the ticket body. */
+  whatToBuild?: string
+}
+
 /** Input for the pure authorization need-you row derivation. */
 export interface AuthorizationNeedYouInput {
   /** Feature whose next run still needs a human authorization decision. */
   feature: string
-  /** Ready Task ids that witness why the feature needs a run; may be empty. */
-  ready?: readonly string[]
+  /**
+   * Ready Tasks that witness why the feature needs a run; may be empty. A bare
+   * id string stays accepted and renders just the id.
+   */
+  ready?: readonly (string | AuthorizationReadyTask)[]
   /** Host language for the row hint and title; defaults to English. */
   language?: HostLanguage
 }
@@ -625,6 +638,30 @@ export interface AuthorizationNeedYouRow {
   hint: string
 }
 
+/** Longest one-line "what to build" excerpt an authorization row quotes. */
+const AUTHORIZATION_WHAT_TO_BUILD_LIMIT = 160
+
+/** Collapse a ticket text to one readable line. */
+function authorizationOneLine(value: string | undefined): string {
+  return (value ?? '').replace(/\s+/gu, ' ').trim()
+}
+
+/** One ready Task's display text: id, title, and an optional what-to-build. */
+function authorizationReadyTaskText(task: AuthorizationReadyTask, language: HostLanguage): string {
+  const id = task.id.trim()
+  const title = authorizationOneLine(task.title)
+  if (title === '') return id
+  const base = `${id} — ${title}`
+  const whatToBuild = authorizationOneLine(task.whatToBuild)
+  if (whatToBuild === '') return base
+  const excerpt = whatToBuild.length <= AUTHORIZATION_WHAT_TO_BUILD_LIMIT
+    ? whatToBuild
+    : `${whatToBuild.slice(0, AUTHORIZATION_WHAT_TO_BUILD_LIMIT - 1)}…`
+  return language === 'zh'
+    ? `${base}（要做什么：${excerpt}）`
+    : `${base} (what to build: ${excerpt})`
+}
+
 /**
  * Derive the `authorization` row of `need-you`.
  *
@@ -634,25 +671,32 @@ export interface AuthorizationNeedYouRow {
  * authorization covers it. The caller proves "needs a run and has no active
  * run authority / pending batch item / active run grant", and the row
  * disappears by itself as soon as one of those sources covers the feature.
- * The row title names the ready Tasks so a person sees why the decision is
- * due; the hint carries the shared authorization copy.
- * @param input - feature, ready Task ids and Host language.
+ * The row title names the ready Tasks by id and title (plus a one-line
+ * what-to-build) so a person sees what the decision is about; the hint carries
+ * what authorizing does, the revocable boundary and the row-disappears line.
+ * @param input - feature, ready Tasks and Host language.
  * @returns the row text and the `blocked` wait reason.
  */
 export function authorizationNeedYouRow(
   input: AuthorizationNeedYouInput,
 ): AuthorizationNeedYouRow {
-  const ready = (input.ready ?? []).filter(id => id.trim() !== '')
-  const reason = ready.length === 0
-    ? input.language === 'zh'
+  const ready = (input.ready ?? [])
+    .map(item => (typeof item === 'string' ? { id: item } : item))
+    .filter(item => item.id.trim() !== '')
+  const readyText = ready
+    .map(item => authorizationReadyTaskText(item, input.language ?? 'en'))
+    .join('; ')
+  const reason = input.language === 'zh'
+    ? ready.length === 0
       ? `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。`
-      : `Feature ${input.feature} needs a run, but no authorization covers it.`
-    : input.language === 'zh'
-      ? `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。就绪的 Task：${ready.join(', ')}。`
-      : `Feature ${input.feature} needs a run, but no authorization covers it. Ready Task(s): ${ready.join(', ')}.`
+      : `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。就绪的 Task：${readyText}。`
+    : ready.length === 0
+      ? `Feature ${input.feature} needs a run, but no authorization covers it.`
+      : `Feature ${input.feature} needs a run, but no authorization covers it. Ready Task(s): ${readyText}.`
+  const guidance = needYouRowHint('authorization', input.language)
   const message = input.language === 'zh'
-    ? `${reason} 请授予或撤销该 feature 的 run 权限；授权后这行会消失。`
-    : `${reason} Grant or revoke the run authority for this feature; the row disappears after authorizing.`
+    ? `${reason} 请授予或撤销该 feature 的 run 权限。${guidance}`
+    : `${reason} Grant or revoke the run authority for this feature. ${guidance}`
   return {
     id: `${AUTHORIZATION_ROW_PREFIX}${input.feature}`,
     feature: input.feature,

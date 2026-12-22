@@ -57,7 +57,7 @@ import {
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { NeedYouOwner, NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
+import type { AuthorizationReadyTask, NeedYouOwner, NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
 import { markSlotWaiting, runSlotCapacityFacts, runSlotsSaturated } from './task-slot-waits.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
@@ -1629,7 +1629,7 @@ function authorizationWasRevoked(input: {
  */
 function authorizationView(input: {
   feature: string
-  ready: string[]
+  ready: readonly (string | AuthorizationReadyTask)[]
   language: HostLanguage
 }): NeedYouTaskRow {
   const row = authorizationNeedYouRow({
@@ -2243,7 +2243,7 @@ export function createTaskOperations(
         /** Current ticket ids per feature, used to decide run-record convergence. */
         const featureTaskIds = new Map<string, string[]>()
         /** Features that need a run and carry a spec, checked for authorization below. */
-        const authorizationCandidates: Array<{ feature: string; ready: string[] }> = []
+        const authorizationCandidates: Array<{ feature: string; ready: AuthorizationReadyTask[] }> = []
         for (const name of await featureDirectories(root)) {
           let feature: string
           try {
@@ -2288,9 +2288,22 @@ export function createTaskOperations(
           // An authorization row is derived only for a feature that needs a
           // run now (the same shared predicate the controller's delegate and
           // the auto-scheduler use) and carries the spec.md those checks need.
-          const ready = views.filter(view => view.ready).map(view => view.id)
+          // The ready list keeps each ticket's title and one-line what-to-build
+          // so the person sees which work the decision is about.
+          const readyViews = views.filter(view => view.ready)
+          const ready = readyViews.map(view => view.id)
           if (featureNeedsRun({ ready, tasks: views }) && await featureHasSpecFile(root, feature)) {
-            authorizationCandidates.push({ feature, ready })
+            authorizationCandidates.push({
+              feature,
+              ready: readyViews.map(view => {
+                const ticket = tickets.find(candidate => candidate.number === view.number)
+                return {
+                  id: view.id,
+                  title: view.title,
+                  whatToBuild: ticket?.parsed.whatToBuild,
+                }
+              }),
+            })
           }
         }
         try {

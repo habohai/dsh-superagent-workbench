@@ -403,8 +403,17 @@ test('a ready feature without authorization derives one human authorization row,
     assert.equal(row.stage, 'person')
     assert.equal(row.waitsFor, 'blocked')
     assert.equal(row.hint, needYouRowHint('authorization', 'en'))
-    assert.match(row.title, /Ready Task\(s\): demo\/01/u)
+    assert.match(row.title, /Ready Task\(s\): demo\/01 — Ready ticket/u)
+    assert.match(row.title, /what to build: Exercise the derived need-you row\./u)
     assert.match(row.title, /no authorization covers it/u)
+    assert.match(row.title, /row disappears after authorizing/u)
+    assert.match(row.title, /auto-start a run/u)
+    assert.match(row.title, /dispatch these tickets/u)
+    assert.match(row.title, /only blocks new starts/u)
+    assert.match(row.hint, /auto-start a run/u)
+    assert.match(row.hint, /dispatch these tickets/u)
+    assert.match(row.hint, /only blocks new starts/u)
+    assert.match(row.hint, /does not stop runs already in progress/u)
     assert.equal(
       before.tasks.some(task => task.id === 'demo/01'),
       false,
@@ -433,6 +442,30 @@ test('a ready feature without authorization derives one human authorization row,
       false,
       'a revoked authorization never produces the authorization row again',
     )
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the authorization row copy is Chinese too: the ready ticket title, what authorizing does and the revoke boundary', async () => {
+  const f = await fixture('need-you-authorization-rows-zh', 'zh')
+  try {
+    await writeTicket(f.root, 'demo', '05', 'Ready ticket', 'pending')
+    await writeSpec(f.root, 'demo')
+    const before = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    const row = before.tasks.find(task => task.id === 'authorization:demo')
+    assert.ok(row, 'a ready feature with no authorization is an authorization row in Chinese')
+    assert.equal(row.hint, needYouRowHint('authorization', 'zh'))
+    assert.match(row.title, /就绪的 Task：demo\/05 — Ready ticket/u)
+    assert.match(row.title, /要做什么：Exercise the derived need-you row\./u)
+    assert.match(row.title, /授权后这行会消失/u)
+    assert.match(row.title, /自动开 run/u)
+    assert.match(row.title, /派发这些票/u)
+    assert.match(row.title, /撤销只挡新开工/u)
+    assert.match(row.hint, /自动开 run/u)
+    assert.match(row.hint, /派发这些票/u)
+    assert.match(row.hint, /撤销只挡新开工/u)
+    assert.match(row.hint, /在跑的 run/u)
   } finally {
     await f.cleanup()
   }

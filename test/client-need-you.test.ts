@@ -1649,12 +1649,12 @@ function authorizationRow(feature = 'alpha'): NeedYouTask {
   return {
     id: `authorization:${feature}`,
     feature,
-    title: `Feature ${feature} needs a run, but no authorization covers it. Ready Task(s): ${feature}/01.`,
+    title: `Feature ${feature} needs a run, but no authorization covers it. Ready Task(s): ${feature}/01 — Ready ticket (what to build: Do the thing.). Grant or revoke the run authority for this feature. Authorizing adds this feature to the Portfolio Controller’s run-authority scope, so the controller will auto-start a run and dispatch these tickets. You can revoke it at any time; revoking only blocks new starts and does not stop runs already in progress. The row disappears after authorizing.`,
     waitsFor: 'blocked',
     execution: 'blocked',
     owner: 'human',
     rowKind: 'derived',
-    hint: 'A feature needs a run but no authorization covers it: grant or revoke the run authority here.',
+    hint: 'Authorizing adds this feature to the Portfolio Controller’s run-authority scope, so the controller will auto-start a run and dispatch these tickets. You can revoke it at any time; revoking only blocks new starts and does not stop runs already in progress. The row disappears after authorizing.',
   }
 }
 
@@ -1690,6 +1690,12 @@ test('an authorization human row offers grant and revoke through the existing au
     assert.equal(row!.getAttribute('data-need-you-kind'), 'authorization')
     assert.equal(row!.getAttribute('data-need-you-owner'), 'human')
     assert.match(row!.textContent ?? '', /Waiting for an authorization decision/u)
+    assert.match(row!.textContent ?? '', /alpha\/01 — Ready ticket/u)
+    assert.match(row!.textContent ?? '', /what to build: Do the thing\./u)
+    assert.match(row!.textContent ?? '', /auto-start a run/u)
+    assert.match(row!.textContent ?? '', /dispatch these tickets/u)
+    assert.match(row!.textContent ?? '', /only blocks new starts/u)
+    assert.match(row!.textContent ?? '', /does not stop runs already in progress/u)
     const grant = row!.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')
     const revoke = row!.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
     assert.ok(grant, 'the grant control renders')
@@ -1843,5 +1849,39 @@ test('the authorization controls have zh and en copy and accessible names', asyn
     assert.equal(revoke.textContent?.trim(), 'Revoke')
     assert.equal(grant.getAttribute('aria-label'), 'Grant the run authority for alpha')
     assert.equal(revoke.getAttribute('aria-label'), 'Revoke the run authority for alpha')
+  })
+})
+
+test('an older Host authorization row without a hint falls back to the zh/en copy that explains authorizing and revoking', async () => {
+  const mod = loadClient()
+  const tasks: NeedYouTask[] = [{ ...authorizationRow(), hint: undefined }]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    t: translator(mod.messages.zh),
+    tasks,
+  }, async ({ container, rerender }) => {
+    let row = rowByTicket(container, 'authorization:alpha')!
+    assert.ok(
+      (row.textContent ?? '').includes(mod.messages.zh['needYou.hint.authorization']),
+      'the Chinese fallback hint is rendered',
+    )
+    assert.match(row.textContent ?? '', /授权会把这个 feature 加进总控 run 权限的所选范围/u)
+    assert.match(row.textContent ?? '', /自动开 run 并派发这些票/u)
+    assert.match(row.textContent ?? '', /撤销只挡新开工/u)
+    assert.match(row.textContent ?? '', /授权后这行会消失/u)
+
+    await rerender(translator(mod.messages.en))
+    row = rowByTicket(container, 'authorization:alpha')!
+    assert.ok(
+      (row.textContent ?? '').includes(mod.messages.en['needYou.hint.authorization']),
+      'the English fallback hint is rendered',
+    )
+    assert.match(row.textContent ?? '', /auto-start a run/u)
+    assert.match(row.textContent ?? '', /dispatch these tickets/u)
+    assert.match(row.textContent ?? '', /only blocks new starts/u)
+    assert.match(row.textContent ?? '', /row disappears after authorizing/u)
+    assert.notEqual(mod.messages.zh['needYou.hint.authorization'], mod.messages.en['needYou.hint.authorization'])
   })
 })
