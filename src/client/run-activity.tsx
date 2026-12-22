@@ -676,16 +676,25 @@ interface RunActivityBodyProps {
   readonly t: Translator
 }
 
+/** Newest ticket number first; the id breaks ties so the order stays deterministic. */
+function compareTicketNumbersNewestFirst(left: RunActivityTicket, right: RunActivityTicket): number {
+  return right.number.localeCompare(left.number, undefined, { numeric: true })
+    || left.id.localeCompare(right.id)
+}
+
 /**
  * Non-terminal tickets first, then newest ticket first inside each group: the
  * highest ticket number is the top row (id breaks ties). `done` / `dropped`
  * are the terminal executions; every other execution is still work.
+ *
+ * `draft` is deliberately never part of this list: a draft is not finalised or
+ * part of the current Task set, so it gets its own group after the finalised
+ * tickets (`RunDraftTickets`).
  */
 function ticketsNewestFirst(tickets: readonly RunActivityTicket[]): RunActivityTicket[] {
   return [...tickets].sort((left, right) => (
     terminalTicketRank(left.execution) - terminalTicketRank(right.execution)
-    || right.number.localeCompare(left.number, undefined, { numeric: true })
-    || left.id.localeCompare(right.id)
+    || compareTicketNumbersNewestFirst(left, right)
   ))
 }
 
@@ -695,21 +704,67 @@ function terminalTicketRank(execution: string): number {
 }
 
 function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): ReactNode {
-  const tickets = ticketsNewestFirst(run.tickets)
+  const finalised = ticketsNewestFirst(run.tickets.filter(ticket => ticket.execution !== 'draft'))
+  const drafts = [...run.tickets]
+    .filter(ticket => ticket.execution === 'draft')
+    .sort(compareTicketNumbersNewestFirst)
   return (
     <div data-run-activity-content={run.id}>
-      {tickets.length === 0
+      {run.tickets.length === 0
         ? <div data-run-activity-tickets-empty="">{t('activity.tickets.empty')}</div>
         : (
-          <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-            {tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
-          </ul>
+          <>
+            {finalised.length === 0
+              ? null
+              : (
+                <ul
+                  data-run-activity-ticket-list=""
+                  data-run-activity-ticket-group="finalised"
+                  style={{ listStyle: 'none', margin: 0, padding: 0 }}
+                >
+                  {finalised.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
+                </ul>
+              )}
+            {drafts.length === 0
+              ? null
+              : <RunDraftTickets tickets={drafts} t={t} />}
+          </>
         )}
       {(run.activity?.length ?? 0) > 0
         ? <RunActivityProgress entries={run.activity ?? []} t={t} />
         : null}
       <RunStopControl run={run} sessionId={sessionId} stopRun={stopRun} t={t} />
     </div>
+  )
+}
+
+/**
+ * The draft tickets of one run, listed after every finalised ticket and never
+ * mixed into that list. A draft awaits the human's decision, so the group
+ * names its count and the three routes: finalise (dispatch), adjust (edit the
+ * ticket), or cancel it. The group renders only when it has at least one row.
+ */
+function RunDraftTickets({ tickets, t }: {
+  readonly tickets: readonly RunActivityTicket[]
+  readonly t: Translator
+}): ReactNode {
+  return (
+    <section
+      data-run-activity-draft-group=""
+      data-run-activity-ticket-group="draft"
+      aria-label={t('activity.tickets.draft.title', { count: tickets.length })}
+      style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+    >
+      <div data-run-activity-draft-title="" style={{ fontWeight: 600, fontSize: 12 }}>
+        {t('activity.tickets.draft.title', { count: tickets.length })}
+      </div>
+      <div data-run-activity-draft-next-step="" style={{ opacity: 0.8, fontSize: 11.5 }}>
+        {t('activity.tickets.draft.nextStep')}
+      </div>
+      <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+        {tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
+      </ul>
+    </section>
   )
 }
 
