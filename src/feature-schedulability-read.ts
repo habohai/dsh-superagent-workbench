@@ -8,6 +8,11 @@
  * the verdict the same way. It never writes anything and never changes the
  * admission rules: `spec.md` plus a run entry is still what makes a feature
  * startable.
+ *
+ * The ticket dependency graph is projected here from the same `TaskView`
+ * blockers the readiness frontier already resolved. Nothing is cached: every
+ * call rebuilds the edges from the current ticket views, so a ticket edited or
+ * moved to `done` is reflected by the very next verdict.
  */
 
 import { readdir, stat } from 'node:fs/promises'
@@ -21,6 +26,7 @@ import type {
   FeatureSchedulability,
   FeatureSchedulabilityTicket,
   FeatureSchedulabilityTicketDefect,
+  FeatureSchedulabilityUnresolvedBlocker,
 } from './feature-schedulability.js'
 
 function isNotFound(error: unknown): boolean {
@@ -75,18 +81,52 @@ function ticketDefects(task: TaskView): FeatureSchedulabilityTicketDefect[] {
 }
 
 /**
+ * The declared dependency edges of one ticket: every blocker that resolved to
+ * a ticket of this feature. The classifier prunes the `done` tickets from the
+ * live graph; keeping the declared edges here is what lets it still name an
+ * all-`done` cycle as a stale declaration instead of losing it silently.
+ * @param task - one Task view.
+ * @returns the resolved blocker ids, in declared order.
+ */
+function declaredBlockedBy(task: TaskView): string[] {
+  const edges: string[] = []
+  for (const blocker of task.blockers ?? []) {
+    if (!blocker.resolved || blocker.taskId === undefined) continue
+    edges.push(blocker.taskId)
+  }
+  return edges
+}
+
+/**
+ * The unresolved / ambiguous blockers of one ticket, kept exactly as the Task
+ * view reports them so the raw `Blocked by` segment stays readable.
+ * @param task - one Task view.
+ * @returns the unresolved blockers of an unfinished ticket.
+ */
+function unresolvedBlockers(task: TaskView): FeatureSchedulabilityUnresolvedBlocker[] {
+  if (task.execution === 'done') return []
+  return (task.unresolvedBlockers ?? []).map(blocker => ({ raw: blocker.raw, reason: blocker.reason }))
+}
+
+/**
  * Project Task views onto the classifier's per-ticket input.
  * @param tasks - the feature's ticket views.
- * @returns one entry per ticket, with its named defects.
+ * @returns one entry per ticket, with its named defects and dependency edges.
  */
 export function schedulabilityTickets(tasks: readonly TaskView[]): FeatureSchedulabilityTicket[] {
   return tasks.map((task) => {
+    const done = task.execution === 'done'
     const defects = ticketDefects(task)
+    const blockedBy = declaredBlockedBy(task)
+    const unresolved = unresolvedBlockers(task)
     return {
       id: task.id,
       ready: task.ready,
+      done,
+      ...(blockedBy.length === 0 ? {} : { blockedBy: [...blockedBy] }),
+      ...(unresolved.length === 0 ? {} : { unresolvedBlockers: unresolved }),
       ...(defects.length === 0 ? {} : { defects }),
-      ...(task.reasons.length === 0 ? {} : { detail: task.reasons.join('; ') }),
+      ...((task.reasons ?? []).length === 0 ? {} : { detail: (task.reasons ?? []).join('; ') }),
     }
   })
 }

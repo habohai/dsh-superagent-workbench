@@ -156,3 +156,12 @@
 2. **只读诊断，不改准入。** `docsDomain` 只被可调度性判定读取：缺该行（或没有合法域）是一张票的 `missing-docs-domain` 缺陷，和 `invalid-execution` 一样会被点名。就绪判定、`featureNeedsRun`、`delegate` / `start` 的准入（spec + 可开工票）一律不变——一张已经 ready 的票不会因为缺 `Docs domain` 变得不可调度；只有在该 feature 本来就不可调度时，这个缺陷才会成为被点名的那条原因。
 3. **缺陷去重。** `feature-schedulability-read.ts` 的 `ticketDefects`：`Execution` 非法只报 `invalid-execution`（不再叠加一个同因的 `ineligible`），`Execution` 合法但 `eligibility === 'ineligible'` 才报 `ineligible`；`done` 票不报任何合规缺陷（它本来就不在就绪前沿）。
 4. **测试。** `test/task-tickets.test.ts` 覆盖合法多域、大小写 / 全角分隔、去重、未知值不猜、缺行；`test/feature-schedulability.test.ts` 与 `test/portfolio-auto-schedule.test.ts` 覆盖缺 `Docs domain` / 非法 `Execution` 被逐字段点名，以及合规票照常调度。
+
+#### 决策记录：票依赖图在每次可调度性判定时现算（agent-robustness/31）
+
+1. **图是派生量。** `src/feature-schedulability.ts` 的 `featureDependencyGraph` 从 `FeatureSchedulabilityTicket.blockedBy`（`schedulabilityTickets` 由 `TaskView.blockers` 投影）现算邻接表；不缓存、不落盘、无后台扫描。`blockedBy` 保留声明边（含指向 `done` 的边）以便识别陈旧环，活跃边则同时剪掉 `done` 源与 `done` 目标。
+2. **两类原因与完整路径。** 未完成票构成的活跃环判 `dependency-cycle`，`problems[].detail` 是完整闭环路径（`01 → 02 → 03 → 01`，自引用为 `01 → 01`）；未完成票上的未解析 / 歧义引用判 `dependency-unresolved`，detail 保留 `unresolved blocker "<raw>": <reason>`。两者 `nextStep` 都是 `fix-dependencies`，且在 `runnable` 之前判定：有环或悬空引用的 feature 即使还有一张 ready 票也拒绝起 run。
+3. **`done` 立即出图。** `done` 票不作为活跃节点、不贡献活跃边，它自己的 `Blocked by` 失效，依赖它的票也不再等待；环上全部成员都 `done` 时只输出 `stale-dependency-cycle` 提示，`schedulable` 保持原判（有可开工票时仍是 `runnable`），不会被陈旧声明永久误判成死锁。
+4. **共享判定与拒绝。** 面板（`feature-state` 投影 / `superagent_status` / read route）、总控 `delegate`、自动调度 tick 都调用同一 `classifyFeatureSchedulability`；自动调度在把 pair 当候选之前先取这份判定，不可调度就进 `unschedulable` 并带按 `skipReasonForSchedulability` 映射的 `dependency-cycle` / `dependency-unresolved` skip reason，原因文本与面板逐字一致，不是警告、也不是静默跳过。
+5. **反馈闭环。** `recordDependencyGraphRepairs`（`src/portfolio-auto-schedule.ts`，由调度 tick 调用）为每个图缺陷 feature 写一条 `repair-requests`：`kind: ticket`、`risk: routine`，`phenomenon` 含原因、完整路径和全部涉及票号，`suggestion` 指向要检查 / 去掉的冗余 `Blocked by` 边；键是 `(workspace, feature, task, kind)`，未变化的 open 记录不重写。领域主责改票后下一次判定自动恢复，无需清状态、重启或重排 DAG。
+6. **测试。** `test/feature-schedulability.test.ts` 覆盖三票环、自引用、悬空、`done` 剪枝、陈旧环、无环回归与无缓存恢复；`test/task-operations.test.ts` 覆盖真实票面到图投影；`test/portfolio-auto-schedule.test.ts` 覆盖共享 skip reason、断环恢复、`done` 后依赖票可调度与修复请求；真实 Host 契约测试在 `test/host/feature-state-route.test.mjs` 与 `test/host/portfolio-controller.test.mjs`。

@@ -7,6 +7,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { appendExecutionReport } from '../src/task-tickets.js'
 import { createTaskOperations } from '../src/task-operations.js'
+import { featureDependencyGraph } from '../src/feature-schedulability.js'
+import {
+  schedulabilityFromTasks,
+  schedulabilityTickets,
+} from '../src/feature-schedulability-read.js'
 import type { TaskOperations } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
@@ -168,5 +173,68 @@ test('a cleared wait condition shows up on the very next read (no caching)', asy
 
     // Still nothing for a person: a cleared wait is schedulable, not a todo.
     assert.deepEqual((await tasks.needYou({ agent })).tasks, [])
+  })
+})
+
+test('the schedulability projection derives the live graph and keeps every raw blocker readable', async () => {
+  await withHome('task-dependency-graph-projection', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', blockedBy: '03' },
+      { number: '02', blockedBy: '01' },
+      { number: '03', blockedBy: '02' },
+      { number: '04', blockedBy: '99' },
+      // A done self-reference is terminal: it must not count as a live cycle.
+      { number: '05', execution: 'done', blockedBy: '05' },
+    ])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const projected = schedulabilityTickets(listing.tasks)
+    const graph = featureDependencyGraph(projected)
+
+    assert.deepEqual(graph.cycles, [['demo/01', 'demo/03', 'demo/02', 'demo/01']])
+    assert.equal(
+      graph.unresolved.some(row => row.ticket === 'demo/04' && row.raw === '99'),
+      true,
+      'the raw dangling reference survives the projection',
+    )
+    assert.deepEqual(
+      projected.find(ticket => ticket.id === 'demo/05')?.blockedBy,
+      ['demo/05'],
+      'the declared edge is kept, while the live graph below prunes the done ticket',
+    )
+    assert.deepEqual(
+      graph.staleCycles,
+      [['demo/05', 'demo/05']],
+      'the done self-reference is only a stale declaration',
+    )
+
+    const verdict = schedulabilityFromTasks({
+      feature: 'demo',
+      hasSpec: true,
+      tasks: listing.tasks,
+    })
+    assert.equal(verdict.schedulable, false)
+    assert.equal(verdict.reason, 'dependency-cycle')
+    assert.deepEqual(verdict.problems?.map(problem => problem.code), [
+      'dependency-cycle',
+      'dependency-unresolved',
+      'stale-dependency-cycle',
+    ])
+
+    // Breaking one declared edge restores schedulability on the next read: no
+    // cached graph and no ticket write beyond the one the person made.
+    await writeFeature(root, 'demo', [
+      { number: '01', blockedBy: '03' },
+      { number: '02', blockedBy: '01' },
+      { number: '03' },
+      { number: '04', blockedBy: '99' },
+      { number: '05', execution: 'done', blockedBy: '05' },
+    ])
+    const broken = await tasks.list({ agent, feature: 'demo' })
+    const recovered = schedulabilityFromTasks({
+      feature: 'demo',
+      hasSpec: true,
+      tasks: broken.tasks,
+    })
+    assert.equal(recovered.reason, 'dependency-unresolved', 'the cycle is gone, the dangling reference remains')
   })
 })
