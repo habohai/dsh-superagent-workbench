@@ -10,7 +10,6 @@ import type { InitOperations } from './init-operations.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { DomainLeadBinding, DomainLeadChoice } from './workspace-operations.js'
 import type { PortfolioControllerOperations } from './portfolio-controller.js'
-import type { TaskIntegrationOperations } from './task-integration-operations.js'
 import { isRepositoryAddRequest } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
@@ -19,7 +18,7 @@ import { guardToolFromWorkers } from './worker-tool-visibility.js'
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控），或取消一条卡住的集成队列请求（cancel-queue-request；只有绑定该 Workspace 的领域主责）：queued 请求直接从队列移除，running / stalled 请求终止其进程组并标记 cancelled，不回滚任何已合并提交；正在等待它的编排者会立刻醒来。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -198,12 +197,6 @@ const WORKSPACE_RESULT_SCHEMA = {
     status: { type: 'string' },
     workspaceTitle: { type: 'string' },
     controllerSessionId: { type: 'string' },
-    queueRequestId: { type: 'string' },
-    queueRequestKind: { type: 'string' },
-    queueRequestTask: { type: 'string' },
-    queuePreviousStatus: { type: 'string' },
-    queueCancelled: { type: 'boolean' },
-    queueTerminated: { type: 'boolean' },
   },
 } as const
 
@@ -244,11 +237,10 @@ export function registerWorkspaceTools(
   operations: WorkspaceOperations,
   _initOperations: InitOperations,
   controller?: Pick<PortfolioControllerOperations, 'runRequirement'>,
-  queue?: Pick<TaskIntegrationOperations, 'cancelQueueRequest'>,
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant), or cancel one stuck integration queue request (cancel-queue-request, only the bound Domain Lead): a queued request is removed from its lane, a running or stalled request\'s process group is terminated, and the request is marked cancelled without rolling back any merged commit; the orchestrator waiting on it is woken at once. After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -265,7 +257,6 @@ export function registerWorkspaceTools(
           'archive-feature',
           'unarchive-feature',
           'run-requirement',
-          'cancel-queue-request',
         ],
         required: true,
         description: localizeHostText(ctx, 'Workspace operation to perform.', "要执行的 Workspace 操作。"),
@@ -304,20 +295,12 @@ export function registerWorkspaceTools(
         type: 'string',
         description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for the archive-feature, unarchive-feature and run-requirement actions. run-requirement also accepts the bound Workspace qualified id {workspaceTitle}.{feature}.', 'archive-feature、unarchive-feature 与 run-requirement 操作必填：.scratch/ 下的 feature 目录名。run-requirement 也接受绑定 Workspace 的限定 id {workspaceTitle}.{feature}。'),
       },
-      queueRequestId: {
-        type: 'string',
-        description: localizeHostText(ctx, 'Integration queue request id to cancel with the cancel-queue-request action. The stalled need_you row and the run stop message name it.', 'cancel-queue-request 操作要取消的集成队列请求 id。stalled 的 need_you 行与 run 停止信息里会给出它。'),
-      },
-      reason: {
-        type: 'string',
-        description: localizeHostText(ctx, 'Optional readable reason recorded on the cancelled queue request (cancel-queue-request only).', '可选：记录在被取消队列请求上的可读原因（仅 cancel-queue-request）。'),
-      },
     },
     output: {
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature, queueRequestId, reason }, exec) {
+    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -347,35 +330,6 @@ export function registerWorkspaceTools(
         )
       }
       const choice: DomainLeadChoice | undefined = binding
-      if (action === 'cancel-queue-request') {
-        if (queue === undefined) {
-          throw new Error('cancel-queue-request is unavailable: the integration queue is not registered.')
-        }
-        if (queueRequestId === undefined || queueRequestId.trim() === '') {
-          throw new Error('queueRequestId is required for cancel-queue-request')
-        }
-        const bound = await operations.requireBoundMain({ agent, signal: exec.signal })
-        const result = await queue.cancelQueueRequest({
-          agent,
-          requestId: queueRequestId.trim(),
-          workspace: bound.workspace.root,
-          ...(reason === undefined || reason.trim() === '' ? {} : { reason: reason.trim() }),
-          signal: exec.signal,
-        })
-        return {
-          action,
-          message: result.message,
-          workspace: bound.workspace,
-          feature: result.feature,
-          status: result.request.status,
-          queueRequestId: result.request.id,
-          queueRequestKind: result.request.kind,
-          queueRequestTask: result.request.task,
-          queuePreviousStatus: result.previousStatus,
-          queueCancelled: result.cancelled,
-          queueTerminated: result.terminated,
-        }
-      }
       if (action === 'run-requirement') {
         if (controller === undefined) {
           throw new Error('run-requirement is unavailable: the Portfolio Controller operations are not registered.')

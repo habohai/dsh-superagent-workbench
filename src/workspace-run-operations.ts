@@ -21,7 +21,6 @@ import type { VerificationTiming } from './config.js'
 import type { ContextOperations } from './context-operations.js'
 import type { GitRunner } from './git-runner.js'
 import type { FinalReviewStore } from './final-review.js'
-import type { RepairRequestStore } from './repair-requests.js'
 import type { RunGrantStore } from './run-grant.js'
 import type { TaskIntegrationOperations } from './task-integration-operations.js'
 import type { TaskOperations } from './task-operations.js'
@@ -78,11 +77,6 @@ export function createWorkspaceRunOperations(
     verifyTiming?: VerificationTiming
     /** Plugin-owned overall-review state read by the completion hard check. */
     reviews?: FinalReviewStore
-    /**
-     * Repair-request ledger the run loop writes its own structured observation
-     * to (a stalled integration queue request). Omitted means the plugin store.
-     */
-    repairRequests?: RepairRequestStore
     /** Shared batch store, annotated with each Host-parsed orchestrator report. */
     batches?: BatchStore
     /** Shared local Git runner used for contract-tag existence checks before a run starts. */

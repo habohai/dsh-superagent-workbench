@@ -13,7 +13,6 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
-import type { IntegrationQueueStallEvidence } from './integration-queue.js'
 
 /**
  * Lifecycle status of the persisted run record.
@@ -208,13 +207,6 @@ export interface WorkspaceRunRecord {
   plan?: WorkspaceRunTaskPlan[]
   /** Accumulated loop summary and pending integration requests across suspensions. */
   progress?: WorkspaceRunProgress
-  /**
-   * Evidence of the stalled integration queue request that stopped the run.
-   * Present exactly while `stopReason` is `integration-queue-stalled`; the
-   * need_you row is derived from the live queue record instead, so cancelling
-   * the request clears the row.
-   */
-  integrationStall?: IntegrationQueueStallEvidence
   /**
    * Set only when a recorded overall-review pass converged a stale failure to
    * `completed`. `stopReason` / `stopMessage` are cleared then, so the record

@@ -23,26 +23,13 @@
  * attempt counted again) when the consumers start, and every lane with pending
  * work is drained again, so a restart resumes unfinished work instead of
  * silently dropping it.
- *
- * A request that neither finishes nor fails is **stalled**: a watchdog below
- * marks it `stalled` (never `failed`) once it has run past its kind's duration
- * threshold or its heartbeat has gone stale. A stalled request is terminal for
- * every waiter, so the run loop and the orchestrator wake at once; it is
- * deliberately not retried automatically. A person can then either let it run
- * or cancel it through `cancel`, which removes a queued request and terminates
- * a running/stalled request's process group without rolling back merged
- * commits.
  */
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
-import {
-  DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG,
-  DEFAULT_OUTPUT_TAIL_LINES,
-} from './config.js'
-import type { IntegrationQueueStallConfig } from './config.js'
+import { DEFAULT_OUTPUT_TAIL_LINES } from './config.js'
 
 /** The three stages of the Workspace serial integration flow (plus the `verify` re-run). */
 export type IntegrationQueueRequestKind = 'worktree' | 'integrate' | 'verify'
@@ -71,42 +58,11 @@ function laneKey(root: string, lane: IntegrationQueueLane): string {
   return `${root}\u0000${lane}`
 }
 
-/**
- * Lifecycle of one queue request.
- *
- * `stalled` and `cancelled` are terminal for every waiter: the run loop and the
- * orchestrator wake immediately, and no later runner result may overwrite them.
- * `stalled` is not `failed`: it means "nobody knows whether it is still moving"
- * and a person decides; `cancelled` means a person stopped it.
- */
-export type IntegrationQueueStatus =
-  | 'queued'
-  | 'running'
-  | 'stalled'
-  | 'done'
-  | 'blocked'
-  | 'failed'
-  | 'cancelled'
-
-/**
- * Whether a person can still cancel a request. `stalled` ends every wait but is
- * exactly the state a person must be able to cancel, so it is cancellable; a
- * settled request (done / blocked / failed / cancelled) is not.
- * @param status - request status.
- * @returns true for `queued`, `running` and `stalled`.
- */
-export function isIntegrationQueueCancellable(status: IntegrationQueueStatus): boolean {
-  return status === 'queued' || status === 'running' || status === 'stalled'
-}
+/** Lifecycle of one queue request. */
+export type IntegrationQueueStatus = 'queued' | 'running' | 'done' | 'blocked' | 'failed'
 
 /** Terminal states that end a `wait` call. */
-export const INTEGRATION_QUEUE_TERMINAL_STATUSES: readonly IntegrationQueueStatus[] = [
-  'done',
-  'blocked',
-  'failed',
-  'stalled',
-  'cancelled',
-]
+export const INTEGRATION_QUEUE_TERMINAL_STATUSES: readonly IntegrationQueueStatus[] = ['done', 'blocked', 'failed']
 
 /**
  * The stage a running request is currently in, so a person can tell
@@ -212,165 +168,6 @@ export interface IntegrationQueueRequest {
   heartbeatAt?: string
   /** Bounded trailing lines of the verification output. */
   outputTail?: string
-  /** Present exactly while the request is `stalled`; the watchdog's evidence. */
-  stall?: IntegrationQueueStallEvidence
-  /** Time a person cancelled the request. */
-  cancelledAt?: string
-  /** Readable reason a person gave for cancelling the request. */
-  cancelReason?: string
-}
-
-/** Why the stalled-request watchdog judged one running request stuck. */
-export type IntegrationQueueStallReason = 'duration' | 'heartbeat'
-
-/**
- * The evidence the watchdog records on a `stalled` request.
- *
- * The same facts feed the one-line need_you summary, the detailed run-record
- * activity lines, the structured repair request left for the Domain Lead and
- * the run stop message, so a person reads one consistent story.
- */
-export interface IntegrationQueueStallEvidence {
-  /** What tripped the watchdog; at least one reason is always present. */
-  reasons: IntegrationQueueStallReason[]
-  requestId: string
-  kind: IntegrationQueueRequestKind
-  task: string
-  /** Wall-clock duration from the claim to the detection. */
-  elapsedMs: number
-  /** Claim time the elapsed value is measured from (RFC 3339). */
-  startedAt: string
-  /** Most recent heartbeat at detection (RFC 3339). */
-  heartbeatAt: string
-  /** Age of that heartbeat at detection. */
-  heartbeatAgeMs: number
-  /** The duration threshold applied to this kind. */
-  thresholdMs: number
-  /** The heartbeat threshold applied to every kind. */
-  heartbeatThresholdMs: number
-  /** Bounded output tail captured at detection, when there was any output. */
-  outputTail?: string
-  /** Detection time (RFC 3339). */
-  stalledAt: string
-}
-
-/** The timer surface the stalled-request watchdog and the tests use. */
-export interface IntegrationQueueClock {
-  /** Current wall-clock time in milliseconds. */
-  now(): number
-  /** Schedule one callback; the returned handle is opaque. */
-  setTimeout(handler: () => void, ms: number): unknown
-  /** Cancel one scheduled callback. */
-  clearTimeout(handle: unknown): void
-}
-
-/**
- * Per-request control handed to the queue runner.
- *
- * `signal` is aborted when a person cancels the request, so the runner can
- * terminate its process group (the verification command already kills the
- * whole group on abort). `onCancel` lets a runner register an additional direct
- * terminator without owning the status write.
- */
-export interface IntegrationQueueRunControl {
-  /** Aborted when a person cancels this request. */
-  readonly signal: AbortSignal
-  /**
-   * Register a concrete terminator invoked on cancel.
-   * @param handler - called after the signal aborts.
-   * @returns a disposer that removes the handler.
-   */
-  onCancel(handler: () => void): () => void
-}
-
-/** Input for cancelling one queued, running or stalled request. */
-export interface IntegrationQueueCancelOptions {
-  /** Readable reason recorded on the request. */
-  reason?: string
-  /** Clock override for tests. */
-  now?: number
-}
-
-/** Result of one cancellation attempt. */
-export interface IntegrationQueueCancelResult {
-  /** The request as persisted after the attempt. */
-  request: IntegrationQueueRequest
-  /** Status the request had before the attempt. */
-  previousStatus: IntegrationQueueStatus
-  /** Whether this call actually changed the request. */
-  cancelled: boolean
-  /**
-   * Whether a live consumer was terminated. A queued request has no process
-   * group, so this is false for it.
-   */
-  terminated: boolean
-  /** Readable summary of what happened. */
-  message: string
-}
-
-/** Format one duration as `16m 0s` / `3m 5s` / `42s` / `1h 2m`. */
-export function formatIntegrationQueueDuration(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1_000))
-  if (total < 60) return `${total}s`
-  if (total < 3_600) return `${Math.floor(total / 60)}m ${total % 60}s`
-  return `${Math.floor(total / 3_600)}h ${Math.floor((total % 3_600) / 60)}m`
-}
-
-/**
- * The duration threshold of one request kind.
- * @param kind - request kind.
- * @param stall - configured thresholds.
- * @returns the kind's duration threshold in milliseconds.
- */
-export function integrationQueueStallThreshold(
-  kind: IntegrationQueueRequestKind,
-  stall: IntegrationQueueStallConfig,
-): number {
-  if (kind === 'verify') return stall.verifyTimeoutMs
-  if (kind === 'integrate') return stall.integrateTimeoutMs
-  return stall.worktreeTimeoutMs
-}
-
-/**
- * The one-line stalled summary used by need_you, the panel and the run result.
- * It always names the request, its kind and Task, the elapsed time and its
- * threshold, the last heartbeat and its threshold, and the recent output tail.
- * @param evidence - the watchdog's evidence.
- * @returns one physical line (the tail's last non-empty line; the full tail
- *   stays in the detailed evidence text).
- */
-export function integrationQueueStallSummary(evidence: IntegrationQueueStallEvidence): string {
-  const tail = evidence.outputTail === undefined
-    ? 'no captured output'
-    : evidence.outputTail.split('\n').filter(line => line.trim() !== '').slice(-1)[0]?.trim() ?? 'no captured output'
-  return `${evidence.kind} ${evidence.task} (request ${evidence.requestId}) stalled: `
-    + `${formatIntegrationQueueDuration(evidence.elapsedMs)} elapsed (threshold ${formatIntegrationQueueDuration(evidence.thresholdMs)}), `
-    + `last heartbeat ${formatIntegrationQueueDuration(evidence.heartbeatAgeMs)} ago (heartbeat threshold ${formatIntegrationQueueDuration(evidence.heartbeatThresholdMs)}), `
-    + `recent output: ${tail}`
-}
-
-/**
- * The detailed stalled evidence: the same facts as one multi-line block for the
- * repair request and the run stop message. `need_you` and the panel use the
- * one-line {@link integrationQueueStallSummary} instead.
- * @param evidence - the watchdog's evidence.
- * @returns a multi-line evidence block.
- */
-export function integrationQueueStallEvidenceText(evidence: IntegrationQueueStallEvidence): string {
-  return [
-    `Integration queue request ${evidence.requestId} (${evidence.kind} ${evidence.task}) is stalled, not failed.`,
-    `- Trigger: ${evidence.reasons.includes('duration') ? 'duration over threshold' : ''}`
-      + `${evidence.reasons.length > 1 ? ' and ' : ''}`
-      + `${evidence.reasons.includes('heartbeat') ? 'heartbeat stale' : ''}`,
-    `- Elapsed: ${formatIntegrationQueueDuration(evidence.elapsedMs)} since ${evidence.startedAt}; `
-      + `duration threshold ${formatIntegrationQueueDuration(evidence.thresholdMs)}`,
-    `- Last heartbeat: ${evidence.heartbeatAt} (${formatIntegrationQueueDuration(evidence.heartbeatAgeMs)} ago); `
-      + `heartbeat threshold ${formatIntegrationQueueDuration(evidence.heartbeatThresholdMs)}`,
-    `- Recent output tail: ${evidence.outputTail === undefined ? '(none captured)' : evidence.outputTail}`,
-    `- Detected at: ${evidence.stalledAt}`,
-    'A person decides: let it finish, or cancel it with superagent_workspace action "cancel-queue-request" '
-      + `and queueRequestId ${JSON.stringify(evidence.requestId)}. It is never retried automatically.`,
-  ].join('\n')
 }
 
 /** All requests queued for one Workspace root, in FIFO submission order. */
@@ -393,21 +190,9 @@ function emptyState(): IntegrationQueueState {
   return { version: 1, workspaces: {} }
 }
 
-/** Whether a request status is terminal (`done` / `blocked` / `failed` / `stalled` / `cancelled`). */
+/** Whether a request status is terminal (`done` / `blocked` / `failed`). */
 export function isIntegrationQueueTerminal(status: IntegrationQueueStatus): boolean {
-  return (INTEGRATION_QUEUE_TERMINAL_STATUSES as readonly string[]).includes(status)
-}
-
-/**
- * Whether a request still holds its lane: a queued, running or stalled request
- * does; every terminal status releases it (a stalled request keeps its lane
- * until a person lets it finish or cancels it, but it no longer delays a
- * waiter).
- * @param status - request status.
- * @returns true for `queued`, `running` and `stalled`.
- */
-export function integrationQueueHoldsLane(status: IntegrationQueueStatus): boolean {
-  return status === 'queued' || status === 'running' || status === 'stalled'
+  return status === 'done' || status === 'blocked' || status === 'failed'
 }
 
 /**
@@ -486,15 +271,10 @@ export interface IntegrationQueueRunnerOutcome {
  * The Host-side consumer's execution of one request (never a model Session).
  * It reports stage changes and captured output through `progress`; the queue
  * persists them onto the request in the same serialized store as the status.
- * `control.signal` is aborted when a person cancels the request, so the runner
- * can terminate its own process group instead of leaking it. A runner that
- * awaits after registering its listener must also check `signal.aborted`
- * before suspending, because a cancel may arrive before it starts.
  */
 export type IntegrationQueueRunner = (
   request: IntegrationQueueRequest,
   progress: IntegrationQueueProgressReporter,
-  control: IntegrationQueueRunControl,
 ) => Promise<IntegrationQueueRunnerOutcome>
 
 /** Input for submitting one integration queue request. */
@@ -557,13 +337,6 @@ function errorText(error: unknown): string {
  * request that throws is recorded as `failed` and never blocks later requests
  * of that lane. The integration and verify lanes of one Workspace run
  * independently.
- *
- * A periodic watchdog marks a running request `stalled` when it exceeds its
- * kind's duration threshold or its heartbeat goes stale, so a request that
- * neither finishes nor fails can never hang a waiter silently. `cancel` is the
- * human exit: a queued request is removed, a running/stalled request's process
- * group is terminated, and in both cases the request is marked `cancelled`
- * without rolling back any merged commit.
  */
 export class IntegrationQueue {
   readonly store: IntegrationQueueStore
@@ -577,54 +350,22 @@ export class IntegrationQueue {
   private readonly waiters = new Map<string, Set<() => void>>()
   private readonly terminalListeners = new Set<(request: IntegrationQueueRequest) => void>()
   private readonly progressListeners = new Set<(request: IntegrationQueueRequest) => void>()
-  /** Abort controllers / direct terminators of the requests this process runs. */
-  private readonly runningControls = new Map<string, {
-    controller: AbortController
-    handlers: Set<() => void>
-  }>()
-  /** Stalled-request thresholds and scan cadence. */
-  private readonly stall: IntegrationQueueStallConfig
-  /** Timer/time source; tests pass a manual clock. */
-  private readonly clock: IntegrationQueueClock
-  private stallTimer: unknown
   private stopped = false
   private started = false
 
   /**
-   * @param options - persistent store, request runner, output-tail bound,
-   *   stalled-request thresholds/clock and optional warning sink.
+   * @param options - persistent store, request runner, output-tail bound and optional warning sink.
    */
   constructor(options: {
     store?: IntegrationQueueStore
     runner: IntegrationQueueRunner
     /** Trailing verification-output lines kept on each request; defaults to 20. */
     outputTailLines?: number
-    /** Partial stalled-request thresholds; omitted fields take the ticket defaults. */
-    stall?: Partial<IntegrationQueueStallConfig>
-    /** Timer/time source for the stalled-request watchdog; defaults to the real clock. */
-    clock?: IntegrationQueueClock
     log?: (message: string, error: unknown) => void
   }) {
     this.store = options.store ?? new IntegrationQueueStore()
     this.runner = options.runner
     this.outputTailLines = Math.max(1, Math.floor(options.outputTailLines ?? DEFAULT_OUTPUT_TAIL_LINES))
-    const stall = { ...DEFAULT_INTEGRATION_QUEUE_STALL_CONFIG, ...(options.stall ?? {}) }
-    if (!(stall.heartbeatIntervalMs < stall.heartbeatTimeoutMs)) {
-      // A live consumer must refresh the heartbeat before it can look stale.
-      stall.heartbeatIntervalMs = Math.max(1, Math.floor(stall.heartbeatTimeoutMs / 3))
-    }
-    this.stall = stall
-    this.clock = options.clock ?? {
-      now: () => Date.now(),
-      setTimeout: (handler, ms) => {
-        const handle = setTimeout(handler, ms)
-        if (typeof (handle as { unref?: () => void }).unref === 'function') {
-          (handle as { unref: () => void }).unref()
-        }
-        return handle
-      },
-      clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
-    }
     this.log = options.log ?? (() => undefined)
   }
 
@@ -636,7 +377,6 @@ export class IntegrationQueue {
     if (this.started) return
     this.started = true
     this.stopped = false
-    this.ensureStallWatchdog()
     const snapshot = await this.store.read()
     const pendingLanes = new Map<string, { root: string; lane: IntegrationQueueLane }>()
     for (const [root, workspace] of Object.entries(snapshot.workspaces)) {
@@ -670,10 +410,6 @@ export class IntegrationQueue {
   /** Stop claiming new requests. An in-flight request is allowed to finish. */
   stop(): void {
     this.stopped = true
-    if (this.stallTimer !== undefined) {
-      this.clock.clearTimeout(this.stallTimer)
-      this.stallTimer = undefined
-    }
   }
 
   /** Read one request by id. */
@@ -785,100 +521,6 @@ export class IntegrationQueue {
   }
 
   /**
-   * Ensure the stalled-request watchdog is scheduled. The timer is unref'd, so
-   * an idle Host can exit; it is restarted after every scan until `stop`.
-   */
-  private ensureStallWatchdog(): void {
-    if (this.stopped || this.stallTimer !== undefined) return
-    this.stallTimer = this.clock.setTimeout(() => {
-      this.stallTimer = undefined
-      void this.scanStalled()
-        .catch((error) => {
-          this.log(`superagent: scanning the integration queue for stalled requests failed: ${errorText(error)}`, error)
-        })
-        .finally(() => {
-          this.ensureStallWatchdog()
-        })
-    }, this.stall.checkIntervalMs)
-  }
-
-  /**
-   * Compute the stall evidence of one running request, or undefined when it is
-   * still within both thresholds. The duration threshold depends on the kind;
-   * the heartbeat threshold is the same for every kind.
-   */
-  private stallEvidenceFor(
-    request: IntegrationQueueRequest,
-    now: number,
-  ): IntegrationQueueStallEvidence | undefined {
-    if (request.status !== 'running') return undefined
-    const startedAt = Date.parse(request.startedAt ?? request.createdAt)
-    if (!Number.isFinite(startedAt)) return undefined
-    const heartbeatText = request.heartbeatAt ?? request.startedAt ?? request.createdAt
-    const heartbeatMs = Date.parse(heartbeatText)
-    if (!Number.isFinite(heartbeatMs)) return undefined
-    const elapsedMs = Math.max(0, now - startedAt)
-    const heartbeatAgeMs = Math.max(0, now - heartbeatMs)
-    const thresholdMs = integrationQueueStallThreshold(request.kind, this.stall)
-    const reasons: IntegrationQueueStallReason[] = []
-    if (elapsedMs > thresholdMs) reasons.push('duration')
-    if (heartbeatAgeMs > this.stall.heartbeatTimeoutMs) reasons.push('heartbeat')
-    if (reasons.length === 0) return undefined
-    return {
-      reasons,
-      requestId: request.id,
-      kind: request.kind,
-      task: request.task,
-      elapsedMs,
-      startedAt: new Date(startedAt).toISOString(),
-      heartbeatAt: new Date(heartbeatMs).toISOString(),
-      heartbeatAgeMs,
-      thresholdMs,
-      heartbeatThresholdMs: this.stall.heartbeatTimeoutMs,
-      ...(request.outputTail === undefined ? {} : { outputTail: request.outputTail }),
-      stalledAt: new Date(now).toISOString(),
-    }
-  }
-
-  /**
-   * One watchdog scan: mark every running request past its duration threshold
-   * or with a stale heartbeat as `stalled`, persist the evidence, and wake its
-   * waiters / terminal listeners. A request that settled between the read and
-   * the write is left as it is.
-   */
-  private async scanStalled(): Promise<void> {
-    if (this.stopped) return
-    const now = this.clock.now()
-    const snapshot = await this.store.read()
-    const candidates: Array<{ root: string; id: string }> = []
-    for (const [root, workspace] of Object.entries(snapshot.workspaces)) {
-      for (const request of workspace.requests) {
-        if (this.stallEvidenceFor(request, now) === undefined) continue
-        candidates.push({ root, id: request.id })
-      }
-    }
-    if (candidates.length === 0) return
-    const marked: IntegrationQueueRequest[] = []
-    await this.store.run(async (state) => {
-      for (const candidate of candidates) {
-        const target = state.workspaces[candidate.root]?.requests.find(request => request.id === candidate.id)
-        if (target === undefined) continue
-        const evidence = this.stallEvidenceFor(target, now)
-        if (evidence === undefined) continue
-        target.status = 'stalled'
-        target.stall = evidence
-        target.updatedAt = evidence.stalledAt
-        marked.push({ ...target })
-      }
-    })
-    for (const request of marked) {
-      this.notifyTerminal(request.id)
-      this.notifyTerminalListeners(request)
-      this.notifyProgressListeners(request)
-    }
-  }
-
-  /**
    * Read one queued request's position in its lane's non-terminal FIFO order.
    * A running request has no queue position (`undefined`).
    * @param id - request id.
@@ -894,9 +536,7 @@ export class IntegrationQueue {
       let position = 0
       for (const request of workspace.requests) {
         if (integrationQueueLane(request.kind) !== lane) continue
-        // A stalled request still holds the lane (its process may still run), so
-        // it counts ahead of the queued ones; every other terminal state does not.
-        if (integrationQueueHoldsLane(request.status)) position += 1
+        if (!isIntegrationQueueTerminal(request.status)) position += 1
         if (request.id === id) break
       }
       return position === 0 ? undefined : { position, ahead: position - 1, lane }
@@ -955,106 +595,7 @@ export class IntegrationQueue {
       return next
     })
     if (created) this.schedule(input.workspace, integrationQueueLane(input.kind))
-    // A queue used without `start` (the tests, an embedded consumer) still needs
-    // the watchdog: a submitted request must never hang silently.
-    this.ensureStallWatchdog()
     return { request, created }
-  }
-
-  /**
-   * Cancel one queued, running or stalled request.
-   *
-   * - `queued`: removed from the lane (`cancelled`) before it starts;
-   * - `running` / `stalled`: the request's process group is terminated through
-   *   the runner's abort signal / cancel handlers, then it is marked
-   *   `cancelled`;
-   * - an already terminal request is left exactly as is.
-   *
-   * Cancelling never touches a merged commit: the integration result is not
-   * rolled back, and this method never runs git. Waiters and terminal listeners
-   * are woken in the same turn, so an orchestrator long-polling the queue
-   * re-reads it immediately instead of waiting for a timeout.
-   * @param id - request id.
-   * @param options - readable reason and a clock override for tests.
-   * @returns what happened, including the request as persisted.
-   */
-  async cancel(
-    id: string,
-    options: IntegrationQueueCancelOptions = {},
-  ): Promise<IntegrationQueueCancelResult> {
-    const before = await this.get(id)
-    if (before === undefined) {
-      throw new Error(`superagent-workbench: integration queue request ${id} was not found`)
-    }
-    const previousStatus = before.status
-    if (!isIntegrationQueueCancellable(previousStatus)) {
-      return {
-        request: before,
-        previousStatus,
-        cancelled: false,
-        terminated: false,
-        message: `Integration queue request ${id} (${before.kind} ${before.task}) is already ${previousStatus}; nothing was changed.`,
-      }
-    }
-    const at = new Date(options.now ?? this.clock.now()).toISOString()
-    const reason = typeof options.reason === 'string' ? options.reason.trim() : ''
-    const control = this.runningControls.get(id)
-    const processNote = previousStatus === 'queued'
-      ? 'It was removed from the queue before it started.'
-      : control === undefined
-        ? 'No live consumer of this Host was running it any more, so only the request record was cancelled.'
-        : 'Its process group was terminated.'
-    const message = `Integration queue request ${id} (${before.kind} ${before.task}) was cancelled by a person`
-      + `${reason === '' ? '' : `: ${reason}`}. ${processNote} No merged commit was rolled back.`
-    let cancelled: IntegrationQueueRequest | undefined
-    await this.store.run(async (state) => {
-      for (const workspace of Object.values(state.workspaces)) {
-        const target = workspace.requests.find(request => request.id === id)
-        if (target === undefined) continue
-        if (!isIntegrationQueueCancellable(target.status)) return
-        target.status = 'cancelled'
-        target.result = { outcome: 'cancelled', message }
-        target.cancelledAt = at
-        target.updatedAt = at
-        if (reason !== '') target.cancelReason = reason
-        target.phase = 'done'
-        target.phaseAt = at
-        target.heartbeatAt = at
-        delete target.detail
-        cancelled = { ...target }
-        return
-      }
-    })
-    if (cancelled === undefined) {
-      const latest = (await this.get(id)) ?? before
-      return {
-        request: latest,
-        previousStatus,
-        cancelled: false,
-        terminated: false,
-        message: `Integration queue request ${id} settled before the cancellation was applied; nothing was changed.`,
-      }
-    }
-    let terminated = false
-    if (control !== undefined) {
-      terminated = true
-      this.runningControls.delete(id)
-      const abortReason = new Error(
-        `Integration queue request ${id} was cancelled by a person; the process group was terminated.`,
-      )
-      if (!control.controller.signal.aborted) control.controller.abort(abortReason)
-      for (const handler of [...control.handlers]) {
-        try {
-          handler()
-        } catch (error) {
-          this.log(`superagent: a cancel handler for integration queue request ${id} failed: ${errorText(error)}`, error)
-        }
-      }
-    }
-    this.notifyTerminal(id)
-    this.notifyTerminalListeners(cancelled)
-    this.notifyProgressListeners(cancelled)
-    return { request: cancelled, previousStatus, cancelled: true, terminated, message }
   }
 
   /**
@@ -1175,29 +716,9 @@ export class IntegrationQueue {
       const progress: IntegrationQueueProgressReporter = async (update) => {
         await this.reportProgress(claimed.id, update)
       }
-      // One control per claim: a person's cancel aborts it (and runs every
-      // registered terminator), so the verification command's process group is
-      // killed instead of leaking behind a cancelled request.
-      const controller = new AbortController()
-      const handlers = new Set<() => void>()
-      this.runningControls.set(claimed.id, { controller, handlers })
-      const control: IntegrationQueueRunControl = {
-        signal: controller.signal,
-        onCancel(handler: () => void): () => void {
-          // A runner that registers after a cancel must still terminate.
-          if (controller.signal.aborted) {
-            handler()
-            return () => undefined
-          }
-          handlers.add(handler)
-          return () => {
-            handlers.delete(handler)
-          }
-        },
-      }
       let outcome: IntegrationQueueRunnerOutcome
       try {
-        outcome = await this.runner(claimed, progress, control)
+        outcome = await this.runner(claimed, progress)
       } catch (error) {
         outcome = {
           status: 'failed',
@@ -1207,21 +728,16 @@ export class IntegrationQueue {
             failure: failureOf(error),
           },
         }
-      } finally {
-        this.runningControls.delete(claimed.id)
       }
       const status: IntegrationQueueStatus = outcome.status
       const finished = current
-      let settledTerminal = false
       // Record the terminal state and claim the next queued request of this
       // lane in one serialized write, so a finished request does not cause
       // extra queue writes (and wake-up churn) while the run loop continues.
-      // A request the watchdog already stalled, or a person already cancelled,
-      // is terminal: the runner's late result must never overwrite it.
       current = await this.store.run(async (state) => {
         const workspace = state.workspaces[root]
         const target = workspace?.requests.find(request => request.id === finished.id)
-        if (target !== undefined && workspace !== undefined && target.status === 'running') {
+        if (target !== undefined && workspace !== undefined) {
           const finishedAt = new Date().toISOString()
           target.status = status
           target.result = outcome.result
@@ -1231,7 +747,6 @@ export class IntegrationQueue {
           target.phaseAt = finishedAt
           target.heartbeatAt = finishedAt
           delete target.detail
-          settledTerminal = true
         }
         const next = workspace?.requests.find(request => request.status === 'queued'
           && integrationQueueLane(request.kind) === lane)
@@ -1250,11 +765,9 @@ export class IntegrationQueue {
         next.result = null
         return { ...next }
       })
-      if (settledTerminal) {
-        this.notifyTerminal(finished.id)
-        const settled = await this.get(finished.id)
-        if (settled !== undefined) this.notifyTerminalListeners(settled)
-      }
+      this.notifyTerminal(finished.id)
+      const settled = await this.get(finished.id)
+      if (settled !== undefined) this.notifyTerminalListeners(settled)
     }
   }
 }

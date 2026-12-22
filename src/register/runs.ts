@@ -206,7 +206,6 @@ export function registerRuns(ctx: Context, shared: RegisterShared): void {
     heartbeatTimeoutMs: shared.config.run.heartbeatTimeoutMs,
     verifyTiming: shared.config.verify.timing,
     reviews: shared.finalReviewStore,
-    repairRequests: shared.repairRequestStore,
     batches: shared.batchStore,
     git,
   })

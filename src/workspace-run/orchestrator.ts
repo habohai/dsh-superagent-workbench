@@ -209,22 +209,12 @@ export function createOrchestratorOperations(
       // request must not send a second message.
       if ((progress.wokenRequestIds ?? []).length > 0) return
       const outcome = request.result?.message ?? request.result?.outcome ?? request.status
-      // A stalled or cancelled request never produced a result: saying it was
-      // applied to the Ticket would be a lie, and the orchestrator must re-read
-      // the queue (and stop with integration-queue-stalled for a stall).
-      const ticketNote = request.status === 'stalled'
-        ? 'The request is stalled, not failed: no result was applied to the Ticket and a person must decide. '
-          + 'Call start to re-read it; the Host then stops the run with reason integration-queue-stalled instead of waiting.'
-        : request.status === 'cancelled'
-          ? 'The request was cancelled by a person: no result was applied and no merged commit was rolled back. '
-            + 'Call start to re-read the queue; do not repeat the cancelled request automatically.'
-          : 'The queue result has already been applied to the Ticket; do not repeat the integration or dispatch a Worker again.'
       const text = [
-        `The integration queue request ${request.id} for Task ${request.task} (${request.kind}) reached status ${request.status}.`,
+        `The integration queue request ${request.id} for Task ${request.task} (${request.kind}) finished with status ${request.status}.`,
         `Result: ${outcome}`,
         `The Superagent run for feature ${record.feature} is still suspended in waiting-integration under the same run grant ${record.grantId}.`,
         `Call superagent_run with {"action": "start", "grantId": ${JSON.stringify(record.grantId)}} to continue under that same grant. Do not issue a new grant.`,
-        ticketNote,
+        'The queue result has already been applied to the Ticket; do not repeat the integration or dispatch a Worker again.',
       ].join('\n')
       await deliverSuspendedWake(key, record, grant, [request.id], text)
     } catch (error) {

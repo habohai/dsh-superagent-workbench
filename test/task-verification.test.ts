@@ -10,7 +10,6 @@ import {
   failureSummaryText,
   previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
-  runVerificationCommand,
   summarizeCommandOutput,
   verificationGateResult,
 } from '../src/task-verification.js'
@@ -55,28 +54,6 @@ function failedRepo(overrides: Partial<VerificationRepoResult> = {}): Verificati
     ...overrides,
   }
 }
-
-describe('cancelling a running verification', () => {
-  test('aborting the request kills the command process group instead of waiting for its timeout', async () => {
-    const controller = new AbortController()
-    const started = Date.now()
-    const running = runVerificationCommand({
-      command: 'node -e "setInterval(() => {}, 1000)"',
-      cwd: process.cwd(),
-      timeoutMs: 60_000,
-      signal: controller.signal,
-    })
-    // Give the child time to start, then cancel it like a person cancelling the
-    // stalled queue request does.
-    await new Promise<void>(resolve => setTimeout(resolve, 120))
-    controller.abort()
-    const result = await running
-    assert.equal(result.status, 'failed', 'a cancelled verification is not a passing verdict')
-    assert.match(result.summary, /aborted after \d+ms/u)
-    assert.equal(Date.now() - started < 5_000, true,
-      'the whole process group was killed instead of waiting out the 60s timeout')
-  })
-})
 
 describe('post-integration verification failure evidence', () => {
   test('extracts every failing test with its file:line and first error line', () => {

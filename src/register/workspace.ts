@@ -140,7 +140,6 @@ export function registerWorkspace(ctx: Context, shared: RegisterShared): void {
       workspaceOperations,
       initOperations,
       portfolio.portfolioControllerOperations,
-      tasks.taskIntegrationOperations,
     )
     registerWorkspaceReadRoute(
       ctx,

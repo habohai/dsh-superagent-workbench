@@ -13,11 +13,3 @@
         verify:
           timing: each
           repos: {}
-        integrationQueue:
-          stall:
-            verifyTimeoutMs: 900000
-            integrateTimeoutMs: 300000
-            worktreeTimeoutMs: 120000
-            heartbeatTimeoutMs: 180000
-            checkIntervalMs: 30000
-            heartbeatIntervalMs: 30000

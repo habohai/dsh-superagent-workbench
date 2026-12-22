@@ -10,8 +10,6 @@ import type { TaskOperations } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import { needYouRowHint, needYouTicketKind } from '../src/task-stage.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
-import { IntegrationQueueStore } from '../src/integration-queue.js'
-import type { IntegrationQueueRequest, IntegrationQueueStallEvidence } from '../src/integration-queue.js'
 import {
   createPortfolioControllerOperations,
   portfolioControllerScopes,
@@ -188,77 +186,6 @@ test('derived run rows carry rowKind derived and the derived guidance', async ()
   }
 })
 
-test('a stalled integration queue request becomes one derived need-you row with its evidence', async () => {
-  const f = await fixture('need-you-stalled-queue')
-  try {
-    // The row is derived from the live queue record, not from a ticket, so the
-    // feature only needs its .scratch directory.
-    await mkdir(join(f.root, '.scratch', 'demo'), { recursive: true })
-    const stall: IntegrationQueueStallEvidence = {
-      reasons: ['duration', 'heartbeat'],
-      requestId: 'req-stalled',
-      kind: 'verify',
-      task: 'demo/01',
-      elapsedMs: 16 * 60_000,
-      startedAt: '2026-12-22T10:00:00.000Z',
-      heartbeatAt: '2026-12-22T10:12:55.000Z',
-      heartbeatAgeMs: 3 * 60_000 + 5_000,
-      thresholdMs: 15 * 60_000,
-      heartbeatThresholdMs: 3 * 60_000,
-      outputTail: 'line 1\n✓ 512 tests passed',
-      stalledAt: '2026-12-22T10:16:00.000Z',
-    }
-    const request: IntegrationQueueRequest = {
-      id: 'req-stalled',
-      kind: 'verify',
-      workspace: f.root,
-      feature: 'demo',
-      task: 'demo/01',
-      submitter: 's1',
-      status: 'stalled',
-      attempts: 1,
-      result: null,
-      createdAt: '2026-12-22T10:00:00.000Z',
-      updatedAt: '2026-12-22T10:16:00.000Z',
-      startedAt: '2026-12-22T10:00:00.000Z',
-      heartbeatAt: '2026-12-22T10:12:55.000Z',
-      outputTail: stall.outputTail,
-      stall,
-    }
-    const store = new IntegrationQueueStore()
-    await store.run(async (state) => {
-      state.workspaces[f.root] = { requests: [request] }
-    })
-
-    const result = await f.operations.needYou({ agent: f.agent, workspace: f.root })
-    assert.equal(result.tasks.length, 1, 'one stalled queue request is exactly one need_you row')
-    const row = result.tasks[0]!
-    assert.equal(row.id, 'queue-stalled:req-stalled')
-    assert.equal(row.rowKind, 'derived', 'the stalled row is derived queue state, never a ticket')
-    assert.equal(row.feature, 'demo')
-    assert.equal(row.stage, 'person')
-    assert.equal(row.waitsFor, 'blocked')
-    assert.deepEqual(row.needs, ['blocked'])
-    // The one line carries each fact the ticket requires.
-    assert.match(row.title, /verify demo\/01/u, 'kind + task')
-    assert.match(row.title, /16m 0s elapsed \(threshold 15m 0s\)/u, 'elapsed + threshold')
-    assert.match(row.title, /last heartbeat 3m 5s ago \(heartbeat threshold 3m 0s\)/u, 'last heartbeat + threshold')
-    assert.match(row.title, /recent output: ✓ 512 tests passed/u, 'recent output tail')
-    assert.match(row.title, /request req-stalled/u, 'the cancel handle')
-    assert.match(row.hint ?? '', /cancel-queue-request/u, 'the hint names the human exit')
-
-    // Cancelling the request (the person's exit) clears the row on the next read.
-    await store.run(async (state) => {
-      const target = state.workspaces[f.root]!.requests[0]!
-      target.status = 'cancelled'
-    })
-    const after = await f.operations.needYou({ agent: f.agent, workspace: f.root })
-    assert.deepEqual(after.tasks, [], 'a cancelled request no longer needs a person')
-  } finally {
-    await f.cleanup()
-  }
-})
-
 test('the controller cross-Workspace aggregate passes rowKind and hint through', async () => {
   const f = await fixture('need-you-row-kind-controller')
   try {
@@ -287,7 +214,7 @@ test('the controller cross-Workspace aggregate passes rowKind and hint through',
 })
 
 test('the hint table covers every guidance category in both Host languages', () => {
-  for (const kind of ['needs-decision', 'blocked', 'failed', 'review', 'derived', 'repair-request', 'stalled-queue'] as const) {
+  for (const kind of ['needs-decision', 'blocked', 'failed', 'review', 'derived', 'repair-request'] as const) {
     assert.notEqual(needYouRowHint(kind, 'en').trim(), '')
     assert.notEqual(needYouRowHint(kind, 'zh').trim(), '')
     assert.notEqual(needYouRowHint(kind, 'en'), needYouRowHint(kind, 'zh'))

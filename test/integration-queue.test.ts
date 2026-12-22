@@ -9,12 +9,9 @@ import {
   isIntegrationQueueTerminal,
 } from '../src/integration-queue.js'
 import type {
-  IntegrationQueueClock,
   IntegrationQueueProgressReporter,
   IntegrationQueueRequest,
-  IntegrationQueueRunnerOutcome,
   IntegrationQueueStatus,
-  IntegrationQueueStallEvidence,
 } from '../src/integration-queue.js'
 import {
   RUN_PROGRESS_ACTIVITY_LIMIT,
@@ -27,7 +24,6 @@ import type { WorkspaceRunExecution } from '../src/workspace-run/run-state.js'
 import type {
   ActiveRunControl,
   SettledDispatch,
-  StopState,
   WorkspaceRunTaskPlan,
   WorkspaceRunTaskResult,
 } from '../src/workspace-run/contracts.js'
@@ -35,19 +31,10 @@ import type { SchedulingWakeClock } from '../src/scheduling-wake.js'
 import type { TaskView } from '../src/task-operations.js'
 
 /** A manual clock: timers fire only when the test advances time. */
-class FakeClock implements SchedulingWakeClock, IntegrationQueueClock {
-  private time: number
+class FakeClock implements SchedulingWakeClock {
+  private time = 0
   private nextId = 1
   private readonly timers = new Map<number, { at: number; handler: () => void }>()
-
-  /** @param base - starting wall-clock time; stall tests pass `Date.now()`. */
-  constructor(base = 0) {
-    this.time = base
-  }
-
-  now(): number {
-    return this.time
-  }
 
   setTimeout(handler: () => void, ms: number): unknown {
     const id = this.nextId++
@@ -222,20 +209,6 @@ class FakeQueue {
     this.waiters.delete(id)
   }
 
-  /** Cancel a request the way the real queue does: persist and wake its waiter. */
-  cancel(id: string): void {
-    const current = this.requests.get(id)
-    assert.ok(current)
-    const request: IntegrationQueueRequest = {
-      ...current,
-      status: 'cancelled',
-      result: { outcome: 'cancelled', message: 'cancelled by a person' },
-    }
-    this.requests.set(id, request)
-    for (const waiter of this.waiters.get(id) ?? []) waiter.resolve(request)
-    this.waiters.delete(id)
-  }
-
   /** A terminal verification result written back to the ticket. */
   completePassingVerification(id: string): void {
     const task = blockedTask('done')
@@ -277,20 +250,6 @@ function fakeStore(key: string, grantId: string) {
   }
 }
 
-/** In-memory repair ledger the run loop's host-role write lands in. */
-function fakeRepairStore() {
-  const state = { version: 1 as const, requests: {} as Record<string, Record<string, unknown>> }
-  return {
-    state,
-    async read() {
-      return state
-    },
-    async run<T>(mutate: (current: typeof state) => Promise<T> | T): Promise<T> {
-      return await mutate(state)
-    },
-  }
-}
-
 /** Build one run execution whose only pending work is a verification request. */
 function pendingVerificationRun() {
   const key = 'ws\u0000demo'
@@ -310,11 +269,9 @@ function pendingVerificationRun() {
   }
   const progress = emptyRunProgress()
   progress.pending = [{ requestId: 'req-1', purpose: 'verify', taskId: task.id }]
-  const repairs = fakeRepairStore()
   const run = {
     rt: {
       ctx: { logger: { warn: () => undefined } },
-      repairRequests: repairs,
       tasks: {
         async readiness() {
           return { workspace: '/ws', feature: 'demo', tasks: [task], ready: [], ineligible: [] }
@@ -344,10 +301,10 @@ function pendingVerificationRun() {
     runControl,
     progress,
     taskResults: new Map<string, WorkspaceRunTaskResult>(),
-    dispatchedTaskIds: [] as string[],
-    completedTaskIds: [] as string[],
-    stoppedTaskIds: [] as string[],
-    contextRecordIds: [] as string[],
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
     attempts: new Map<string, number>([[task.id, 1]]),
     launched: new Set<string>(),
     inFlight: new Map<string, Promise<void>>(),
@@ -360,7 +317,7 @@ function pendingVerificationRun() {
     verificationTaskIds: [task.id],
     closeoutVerifiedRepos: [] as string[],
     capacityWaits: new Map<string, string>(),
-    stop: undefined as StopState | undefined,
+    stop: undefined,
   }
   const helpers = createRunStateHelpers(run as unknown as WorkspaceRunExecution)
   const queueOperations = createIntegrationQueue(
@@ -368,7 +325,7 @@ function pendingVerificationRun() {
     helpers,
     { applyWorktreeRequest: async () => undefined } as never,
   )
-  return { run, queue, queueOperations, repairs }
+  return { run, queue, queueOperations }
 }
 
 test('a ticket absorbed while waiting on verification is dispatched without touching the queue request', async () => {
@@ -627,348 +584,4 @@ test('the detailed run progress list is bounded and drops an immediate duplicate
   })
   assert.equal(appended, false, 'repeating the exact line is a no-op')
   assert.equal(progress.activity?.length, before)
-})
-
-/** A real-timer delay used to bound "wakes immediately" assertions. */
-async function delay(ms: number): Promise<undefined> {
-  await new Promise<void>(resolve => setTimeout(resolve, ms))
-  return undefined
-}
-
-test('a verify request past 15 minutes turns stalled (not failed) and keeps its evidence', async () => {
-  await withQueueHome(async () => {
-    const clock = new FakeClock(Date.now())
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
-    const queue = new IntegrationQueue({
-      clock,
-      stall: {
-        verifyTimeoutMs: 15 * 60_000,
-        heartbeatTimeoutMs: 3 * 60_000,
-        checkIntervalMs: 1_000,
-      },
-      runner: async (_request, progress) => {
-        await progress({
-          phase: 'verifying',
-          detail: 'pnpm check',
-          output: 'line 1\nline 2\n✓ 512 tests passed',
-        })
-        await gate
-        return { status: 'done', result: { outcome: 'passed', message: 'verification passed' } }
-      },
-    })
-    const { request } = await queue.submit({
-      kind: 'verify',
-      workspace: '/ws/stall-duration',
-      feature: 'demo',
-      task: 'demo/01',
-      submitter: 's1',
-    })
-    await waitForStatus(queue, request.id, 'running')
-    await clock.advance(16 * 60_000)
-    const stalled = await waitForStatus(queue, request.id, 'stalled')
-    assert.equal(stalled.status, 'stalled', 'a request over its duration threshold is stalled')
-    assert.notEqual(stalled.status, 'failed', 'stalled is a distinct terminal state, not a failure')
-    assert.equal(isIntegrationQueueTerminal(stalled.status), true, 'a stalled request wakes its waiter')
-    const evidence = stalled.stall
-    assert.ok(evidence !== undefined, 'the stalled request keeps structured evidence')
-    assert.equal(evidence.reasons.includes('duration'), true)
-    assert.equal(evidence.thresholdMs, 15 * 60_000)
-    assert.equal(evidence.heartbeatThresholdMs, 3 * 60_000)
-    assert.equal(evidence.elapsedMs > evidence.thresholdMs, true)
-    assert.equal(evidence.outputTail, 'line 1\nline 2\n✓ 512 tests passed')
-    assert.equal(Number.isFinite(Date.parse(evidence.stalledAt)), true)
-
-    // A late runner result must never overwrite the terminal stalled state.
-    release()
-    await settle()
-    const after = await queue.get(request.id)
-    assert.equal(after?.status, 'stalled', 'the runner result is dropped after a stall')
-    assert.equal(after?.result, null)
-    queue.stop()
-  })
-})
-
-test('a stale heartbeat stalls a request even under its duration threshold', async () => {
-  await withQueueHome(async () => {
-    const clock = new FakeClock(Date.now())
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
-    const queue = new IntegrationQueue({
-      clock,
-      stall: {
-        integrateTimeoutMs: 5 * 60_000,
-        heartbeatTimeoutMs: 3 * 60_000,
-        checkIntervalMs: 1_000,
-      },
-      runner: async (_request, progress) => {
-        // One heartbeat, then the consumer silently stops reporting.
-        await progress({ phase: 'merging' })
-        await gate
-        return { status: 'done', result: { outcome: 'integrated', message: 'merged' } }
-      },
-    })
-    const { request } = await queue.submit({
-      kind: 'integrate',
-      workspace: '/ws/stall-heartbeat',
-      feature: 'demo',
-      task: 'demo/01',
-      submitter: 's1',
-    })
-    await waitForStatus(queue, request.id, 'running')
-    await clock.advance(3 * 60_000 + 5_000)
-    const stalled = await waitForStatus(queue, request.id, 'stalled')
-    assert.equal(stalled.status, 'stalled')
-    const evidence = stalled.stall
-    assert.ok(evidence !== undefined)
-    assert.deepEqual(evidence.reasons, ['heartbeat'], 'the heartbeat alone is enough to stall')
-    assert.equal(evidence.elapsedMs < evidence.thresholdMs, true, 'the duration threshold was not reached')
-    assert.equal(evidence.heartbeatAgeMs > evidence.heartbeatThresholdMs, true)
-    release()
-    // Let the settling write land before the test restores DSH_HOME; a late
-    // write would otherwise land in the next test's queue file.
-    await settle()
-    queue.stop()
-  })
-})
-
-test('cancelling a queued request removes it from the lane without running it', async () => {
-  await withQueueHome(async () => {
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
-    const seen: string[] = []
-    const queue = new IntegrationQueue({
-      runner: async (request) => {
-        seen.push(request.task)
-        await gate
-        return { status: 'done', result: { outcome: 'integrated', message: 'merged' } }
-      },
-    })
-    const first = await queue.submit({
-      kind: 'integrate', workspace: '/ws/cancel-queued', feature: 'demo', task: 'demo/01', submitter: 's1',
-    })
-    const second = await queue.submit({
-      kind: 'integrate', workspace: '/ws/cancel-queued', feature: 'demo', task: 'demo/02', submitter: 's1',
-    })
-    await waitForStatus(queue, first.request.id, 'running')
-    assert.deepEqual(await queue.position(second.request.id), { position: 2, ahead: 1, lane: 'integration' })
-
-    const result = await queue.cancel(second.request.id)
-    assert.equal(result.cancelled, true)
-    assert.equal(result.previousStatus, 'queued')
-    assert.equal(result.terminated, false, 'a queued request has no process group')
-    assert.equal(result.request.status, 'cancelled')
-    assert.equal(result.request.result?.outcome, 'cancelled')
-    assert.equal((await queue.position(second.request.id)), undefined, 'a cancelled request has no queue position')
-
-    release()
-    await waitForStatus(queue, first.request.id, 'done')
-    assert.deepEqual(seen, ['demo/01'], 'the cancelled request never reached the runner')
-    assert.equal((await queue.get(second.request.id))?.status, 'cancelled')
-    await settle()
-    queue.stop()
-  })
-})
-
-test('cancelling a running request terminates its process group and wakes the waiter at once', async () => {
-  await withQueueHome(async () => {
-    const clock = new FakeClock(Date.now())
-    let aborted = false
-    let cancelHandlers = 0
-    let observing!: () => void
-    const observingSignal = new Promise<void>((resolve) => { observing = resolve })
-    const terminal: string[] = []
-    const queue = new IntegrationQueue({
-      clock,
-      stall: { verifyTimeoutMs: 15 * 60_000, heartbeatTimeoutMs: 3 * 60_000, checkIntervalMs: 60_000 },
-      runner: async (_request, progress, control) => {
-        await progress({ phase: 'verifying', detail: 'pnpm check' })
-        control.onCancel(() => { cancelHandlers += 1 })
-        const stopped = new Promise<IntegrationQueueRunnerOutcome>((resolve) => {
-          control.signal.addEventListener('abort', () => {
-            aborted = true
-            resolve({ status: 'failed', result: { outcome: 'aborted', message: 'the process group was killed' } })
-          }, { once: true })
-        })
-        observing()
-        return await stopped
-      },
-    })
-    queue.onTerminal(request => terminal.push(`${request.id}:${request.status}`))
-    const { request } = await queue.submit({
-      kind: 'verify', workspace: '/ws/cancel-running', feature: 'demo', task: 'demo/01', submitter: 's1',
-    })
-    await waitForStatus(queue, request.id, 'running')
-    await observingSignal
-    const waiting = queue.wait(request.id)
-    const started = Date.now()
-    const result = await queue.cancel(request.id, { reason: 'the verify looks dead' })
-    assert.equal(result.cancelled, true)
-    assert.equal(result.previousStatus, 'running')
-    assert.equal(result.terminated, true, 'the live consumer was terminated')
-    assert.equal(aborted, true, 'the runner observed the abort signal')
-    assert.equal(cancelHandlers, 1, 'the registered terminator ran')
-
-    const woken = await Promise.race([waiting, delay(2_000)])
-    const elapsed = Date.now() - started
-    assert.ok(woken !== undefined, 'the waiter woke instead of waiting for the 15 minute threshold')
-    assert.equal(woken.status, 'cancelled')
-    assert.equal(elapsed < 1_000, true, `the waiter woke within ${elapsed}ms, far below the 15 minute threshold`)
-    assert.deepEqual(terminal, [`${request.id}:cancelled`])
-
-    await settle()
-    const after = await queue.get(request.id)
-    assert.equal(after?.status, 'cancelled', 'the runner result never overwrites the cancelled state')
-    assert.match(result.request.cancelReason ?? '', /verify looks dead/u)
-    queue.stop()
-  })
-})
-
-test('cancelling a stalled request terminates it and marks it cancelled', async () => {
-  await withQueueHome(async () => {
-    const clock = new FakeClock(Date.now())
-    let aborted = false
-    const queue = new IntegrationQueue({
-      clock,
-      stall: { worktreeTimeoutMs: 2 * 60_000, heartbeatTimeoutMs: 3 * 60_000, checkIntervalMs: 1_000 },
-      runner: async (_request, _progress, control) => {
-        return await new Promise((resolve) => {
-          control.signal.addEventListener('abort', () => {
-            aborted = true
-            resolve({ status: 'failed', result: { outcome: 'aborted', message: 'killed' } })
-          }, { once: true })
-        })
-      },
-    })
-    const { request } = await queue.submit({
-      kind: 'worktree', workspace: '/ws/cancel-stalled', feature: 'demo', task: 'demo/01', submitter: 's1',
-    })
-    await waitForStatus(queue, request.id, 'running')
-    await clock.advance(3 * 60_000)
-    await waitForStatus(queue, request.id, 'stalled')
-    const result = await queue.cancel(request.id)
-    assert.equal(result.previousStatus, 'stalled')
-    assert.equal(result.cancelled, true)
-    assert.equal(result.terminated, true)
-    assert.equal(aborted, true)
-    assert.equal(result.request.status, 'cancelled')
-    await settle()
-    queue.stop()
-  })
-})
-
-test('a stalled queue request stops the run with integration-queue-stalled and leaves the evidence', async () => {
-  const { run, queue, queueOperations, repairs } = pendingVerificationRun()
-  const evidence: IntegrationQueueStallEvidence = {
-    reasons: ['duration', 'heartbeat'],
-    requestId: 'req-1',
-    kind: 'verify',
-    task: 'demo/01',
-    elapsedMs: 16 * 60_000,
-    startedAt: '2026-12-22T10:00:00.000Z',
-    heartbeatAt: '2026-12-22T10:12:55.000Z',
-    heartbeatAgeMs: 3 * 60_000 + 5_000,
-    thresholdMs: 15 * 60_000,
-    heartbeatThresholdMs: 3 * 60_000,
-    outputTail: '✓ 512 tests passed\n✖ 1 failing test: demo',
-    stalledAt: '2026-12-22T10:16:00.000Z',
-  }
-  const current = queue.requests.get('req-1')
-  assert.ok(current !== undefined)
-  queue.requests.set('req-1', { ...current, status: 'stalled', stall: evidence })
-
-  assert.equal(await queueOperations.applyPendingResults(), true)
-  assert.equal(run.pendingOps.length, 0, 'the stalled request is reaped exactly once')
-  assert.equal(run.stop?.reason, 'integration-queue-stalled')
-  assert.notEqual(run.stop?.reason, 'integration-blocked', 'the stall reason is distinguishable')
-  assert.equal(run.stop?.stall?.requestId, 'req-1')
-  assert.match(run.stop?.message ?? '', /16m 0s elapsed \(threshold 15m 0s\)/u)
-  assert.match(run.stop?.message ?? '', /last heartbeat 3m 5s ago \(heartbeat threshold 3m 0s\)/u)
-  assert.match(run.stop?.message ?? '', /✖ 1 failing test: demo/u)
-  assert.equal(run.stop?.taskId, 'demo/01')
-
-  const lines = (run.progress.activity ?? []).map(entry => entry.text)
-  assert.ok(lines.some(line => /\[queue\] verify demo\/01 stalled: 16m 0s elapsed/u.test(line)),
-    'the detailed duration and threshold reach the run record activity')
-  assert.ok(lines.some(line => /last heartbeat .*heartbeat threshold/u.test(line)),
-    'the detailed heartbeat reaches the run record activity')
-  assert.ok(lines.some(line => /recent output tail:\n✓ 512 tests passed/u.test(line)),
-    'the detailed output tail reaches the run record activity')
-
-  const repairsRecorded = Object.values(repairs.state.requests)
-  assert.equal(repairsRecorded.length, 1, 'one structured repair request is left for the Domain Lead')
-  const repair = repairsRecorded[0]!
-  assert.equal(repair.kind, 'config')
-  assert.equal(repair.status, 'open')
-  assert.equal(repair.task, 'demo/01')
-  assert.match(String(repair.evidence), /heartbeat threshold 3m 0s/u)
-  assert.match(String(repair.evidence), /cancel-queue-request/u)
-  assert.equal(run.taskResults.get('demo/01')?.outcome, 'integration-queue-stalled')
-  assert.equal(run.taskResults.get('demo/01')?.execution, 'blocked')
-  assert.equal(run.stoppedTaskIds.includes('demo/01'), true)
-})
-
-test('a cancelled pending request is reaped with no applied result and lets the run re-read the queue', async () => {
-  const { run, queue, queueOperations } = pendingVerificationRun()
-  const current = queue.requests.get('req-1')
-  assert.ok(current !== undefined)
-  queue.requests.set('req-1', {
-    ...current,
-    status: 'cancelled',
-    result: { outcome: 'cancelled', message: 'cancelled by a person' },
-  })
-  assert.equal(await queueOperations.applyPendingResults(), true)
-  assert.equal(run.pendingOps.length, 0)
-  assert.equal(run.stop, undefined, 'a cancellation is not a run failure')
-  assert.equal(run.taskResults.size, 0, 'no ticket result is invented for a cancelled request')
-  assert.ok(run.warnings.some(line => /cancelled by a person/u.test(line)))
-})
-
-test('a run waiting on a queue request continues as soon as a person cancels it', async () => {
-  const { run, queue, queueOperations } = pendingVerificationRun()
-  const clock = new FakeClock()
-  const waiting = queueOperations.suspendOrWait({ clock, async pollWake() { return false } })
-  await settle()
-  // The run is blocked in the long poll; cancelling wakes it without advancing
-  // the fake clock (the stalled/verify threshold is not involved at all).
-  const started = Date.now()
-  queue.cancel('req-1')
-  assert.equal(await waiting, 'continue')
-  assert.equal(Date.now() - started < 1_000, true,
-    'the run woke immediately instead of waiting for a timeout')
-  assert.equal(await queueOperations.applyPendingResults(), true)
-  assert.equal(run.pendingOps.length, 0)
-  assert.equal(run.stop, undefined, 'a cancellation does not fail the run')
-})
-
-test('a cancel that lands after the watchdog stalled the request still reports the stall', async () => {
-  const { run, queue, queueOperations, repairs } = pendingVerificationRun()
-  const evidence: IntegrationQueueStallEvidence = {
-    reasons: ['duration'],
-    requestId: 'req-1',
-    kind: 'verify',
-    task: 'demo/01',
-    elapsedMs: 16 * 60_000,
-    startedAt: '2026-12-22T10:00:00.000Z',
-    heartbeatAt: '2026-12-22T10:15:30.000Z',
-    heartbeatAgeMs: 30_000,
-    thresholdMs: 15 * 60_000,
-    heartbeatThresholdMs: 3 * 60_000,
-    stalledAt: '2026-12-22T10:16:00.000Z',
-  }
-  const current = queue.requests.get('req-1')
-  assert.ok(current !== undefined)
-  queue.requests.set('req-1', {
-    ...current,
-    status: 'cancelled',
-    stall: evidence,
-    result: { outcome: 'cancelled', message: 'cancelled by a person' },
-  })
-  assert.equal(await queueOperations.applyPendingResults(), true)
-  assert.equal(run.stop?.reason, 'integration-queue-stalled',
-    'a person cancelling fast never erases the stall the watchdog observed')
-  assert.equal(run.stop?.stall?.requestId, 'req-1')
-  assert.ok(run.warnings.some(line => /cancelled by a person/u.test(line)))
-  assert.equal(Object.values(repairs.state.requests).length, 1,
-    'the stall still leaves its config repair request')
 })
