@@ -592,6 +592,25 @@ function authorityPairFromKey(key: string): PortfolioAuthorityItem {
   return { workspace: key.slice(0, index), feature: key.slice(index + 1) }
 }
 
+/** Outcome of the need-you row's feature-scoped revoke command. */
+type NeedYouAuthorityRevokeOutcome = 'revoked' | 'removed' | 'none'
+
+/**
+ * Read the Host outcome of the feature-scoped revoke: `removed` leaves the
+ * record active with the other pairs, `revoked` is the whole record (also
+ * when removing the last pair emptied the scope), and `none` is a no-op.
+ */
+function readNeedYouAuthorityRevokeOutcome(value: unknown): NeedYouAuthorityRevokeOutcome {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const status = (value as { status?: unknown }).status
+    if (status === 'revoked' || status === 'removed' || status === 'none') return status
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority revoke operation.',
+    'unexpectedAuthorityRevoke',
+  )
+}
+
 /**
  * A feature is complete exactly when the projection says so: `done` (all
  * tickets done and the overall review passed) or `unreviewed` (all tickets
@@ -2125,12 +2144,17 @@ export function WorkspacePanel({
   }
 
   /**
-   * The authorization-class controls of one human need-you row. `grant`
-   * grants the durable Portfolio Controller run authority for exactly this
-   * (workspace, feature) pair; `revoke` revokes the one recorded authority.
-   * Both go through the same human-only /superagent-authority command the
-   * authority panel uses, never through a new grant path. A failure stays
-   * inline on the row; while submitting, both buttons are disabled.
+   * The authorization-class controls of one human need-you row.
+   *
+   * `grant` unions this (workspace, feature) pair into the recorded run
+   * authority's scope (the Host merges it inside the record write lock, so
+   * the other selected pairs stay, `all` stays `all`, and an already-covered
+   * pair is a no-op). `revoke` removes only this pair from a selected scope;
+   * when it was the last pair the Host revokes the whole record, and a pair
+   * that is not in the scope is a no-op without an error. Both go through the
+   * same human-only /superagent-authority command the authority panel uses,
+   * never through a new grant path. A failure stays inline on the row; while
+   * submitting, both buttons are disabled.
    */
   const authorizeNeedYouRow = async (
     task: NeedYouTaskRow,
@@ -2148,19 +2172,43 @@ export function WorkspacePanel({
     setNeedYouActionError(undefined)
     setNeedYouActionNotice(undefined)
     try {
+      const rowScope: PortfolioAuthorityScope = {
+        kind: 'selected',
+        items: [{ workspace: root, feature: task.feature }],
+      }
       if (action === 'grant') {
-        const value = await authorityRun(sessionId, {
+        // Add this pair to the recorded scope. The Host unions it inside the
+        // authority record write lock: other selected pairs stay, `all` stays
+        // `all`, and an already-covered pair changes nothing.
+        const request: PortfolioAuthorityRequest & { mode: 'union' } = {
           action: 'grant',
-          scope: { kind: 'selected', items: [{ workspace: root, feature: task.feature }] },
-        })
+          scope: rowScope,
+          mode: 'union',
+        }
+        const value = await authorityRun(sessionId, request)
         readPortfolioAuthorityGrant(value)
         setNeedYouActionNotice({ key, text: t('needYou.authorization.granted', { feature: task.feature }) })
       } else {
-        const value = await authorityRun(sessionId, { action: 'revoke' })
-        readPortfolioAuthorityRevoke(value)
-        setNeedYouActionNotice({ key, text: t('needYou.authorization.revoked') })
+        // Remove only this feature's pair. The Host removes it from the
+        // selected scope, revokes the record when it was the last pair, and
+        // treats a pair that is not in the scope as a no-op without error.
+        const request: PortfolioAuthorityRequest & { scope: PortfolioAuthorityScope } = {
+          action: 'revoke',
+          scope: rowScope,
+        }
+        const outcome = readNeedYouAuthorityRevokeOutcome(await authorityRun(sessionId, request))
+        const text = outcome === 'removed'
+          ? t('needYou.authorization.removed', { feature: task.feature })
+          : outcome === 'revoked'
+            ? t('needYou.authorization.revoked', { feature: task.feature })
+            : t('needYou.authorization.unchanged', { feature: task.feature })
+        setNeedYouActionNotice({ key, text })
       }
       await reloadNeedYou()
+      // The controller's authority block and the Domain Lead's read-only
+      // summary read the same record; reload it so the union / removal is
+      // visible immediately instead of leaving the pre-click scope on screen.
+      if (activeRole !== undefined) await loadAuthority(activeRole)
     } catch (caught) {
       setNeedYouActionError({ key, error: errorOf(caught) })
     } finally {

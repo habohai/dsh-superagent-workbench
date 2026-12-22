@@ -131,6 +131,13 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.ok(command)
     assert.match(command.description, CJK)
 
+    const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
+    assert.ok(authorityCommand, 'the human-only authority command is registered')
+    assert.match(authorityCommand.description, CJK)
+    assert.match(authorityCommand.description, /mode/u, 'the description names the union grant mode')
+    assert.match(authorityCommand.description, /union/u)
+    assert.match(authorityCommand.description, /scope/u, 'the description names the scoped revoke')
+
     const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
     assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), '编排者 · demo')
     assert.equal(labels.workerActivationLabel(host.ctx, 'demo/01'), 'Worker · demo/01')
@@ -172,6 +179,13 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(portfolio.parameters.properties.owner.description, /domain-lead/i)
     assert.equal(CJK.test(portfolio.parameters.properties.owner.description), false, 'the owner description stays English')
     assert.match(portfolio.description, /owner/i)
+
+    const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
+    assert.ok(authorityCommand, 'the human-only authority command is registered')
+    assert.match(authorityCommand.description, /mode/u, 'the description names the union grant mode')
+    assert.match(authorityCommand.description, /union/u)
+    assert.match(authorityCommand.description, /scope/u, 'the description names the scoped revoke')
+    assert.equal(CJK.test(authorityCommand.description), false, 'the authority command description stays English')
 
     const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
     assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), 'Orchestrator · demo')

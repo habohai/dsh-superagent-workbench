@@ -5,6 +5,8 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
+import { unionPortfolioRunAuthorityScope } from '../src/portfolio-run-authority-operations.js'
+import type { PortfolioRunAuthorityScope } from '../src/portfolio-run-authority.js'
 
 const require = createRequire(import.meta.url)
 const COMMAND_PREFIX = '/superagent-workspace '
@@ -1702,8 +1704,8 @@ test('an authorization human row offers grant and revoke through the existing au
     assert.ok(revoke, 'the revoke control renders')
     assert.equal(grant!.textContent?.trim(), 'Authorize')
     assert.equal(revoke!.textContent?.trim(), 'Revoke')
-    assert.equal(grant!.getAttribute('aria-label'), 'Grant the run authority for alpha')
-    assert.equal(revoke!.getAttribute('aria-label'), 'Revoke the run authority for alpha')
+    assert.equal(grant!.getAttribute('aria-label'), 'Add alpha to the run-authority scope')
+    assert.equal(revoke!.getAttribute('aria-label'), 'Remove alpha from the run-authority scope')
     assert.equal(grant!.disabled, false)
 
     await click(grant!)
@@ -1711,6 +1713,7 @@ test('an authorization human row offers grant and revoke through the existing au
     assert.deepEqual(authorityRequests[0], {
       action: 'grant',
       scope: { kind: 'selected', items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }] },
+      mode: 'union',
     })
     assert.equal(rowByTicket(container, 'authorization:alpha'), undefined, 'the row disappears after authorizing')
   })
@@ -1738,7 +1741,10 @@ test('the authorization row revoke control calls the existing authority revoke a
       ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
     assert.ok(revoke)
     await click(revoke!)
-    assert.deepEqual(authorityRequests[0], { action: 'revoke' })
+    assert.deepEqual(authorityRequests[0], {
+      action: 'revoke',
+      scope: { kind: 'selected', items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }] },
+    })
     assert.equal(rowByTicket(container, 'authorization:alpha'), undefined)
   })
 })
@@ -1838,8 +1844,8 @@ test('the authorization controls have zh and en copy and accessible names', asyn
     let revoke = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')!
     assert.equal(grant.textContent?.trim(), '授权')
     assert.equal(revoke.textContent?.trim(), '撤销')
-    assert.equal(grant.getAttribute('aria-label'), '为 alpha 授予 run 权限')
-    assert.equal(revoke.getAttribute('aria-label'), '撤销 alpha 的 run 权限')
+    assert.equal(grant.getAttribute('aria-label'), '把 alpha 加入 run 权限范围')
+    assert.equal(revoke.getAttribute('aria-label'), '把 alpha 从 run 权限范围移除')
 
     await rerender(translator(mod.messages.en))
     row = rowByTicket(container, 'authorization:alpha')!
@@ -1847,8 +1853,8 @@ test('the authorization controls have zh and en copy and accessible names', asyn
     revoke = row.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')!
     assert.equal(grant.textContent?.trim(), 'Authorize')
     assert.equal(revoke.textContent?.trim(), 'Revoke')
-    assert.equal(grant.getAttribute('aria-label'), 'Grant the run authority for alpha')
-    assert.equal(revoke.getAttribute('aria-label'), 'Revoke the run authority for alpha')
+    assert.equal(grant.getAttribute('aria-label'), 'Add alpha to the run-authority scope')
+    assert.equal(revoke.getAttribute('aria-label'), 'Remove alpha from the run-authority scope')
   })
 })
 
@@ -1883,5 +1889,208 @@ test('an older Host authorization row without a hint falls back to the zh/en cop
     assert.match(row.textContent ?? '', /only blocks new starts/u)
     assert.match(row.textContent ?? '', /row disappears after authorizing/u)
     assert.notEqual(mod.messages.zh['needYou.hint.authorization'], mod.messages.en['needYou.hint.authorization'])
+  })
+})
+
+
+test('authorizing a need-you row sends a union grant so other selected pairs stay in the scope', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow('gamma')]
+  let scope: PortfolioRunAuthorityScope = {
+    kind: 'selected',
+    items: [
+      { workspace: WORKSPACE_ONE.root, feature: 'alpha' },
+      { workspace: WORKSPACE_ONE.root, feature: 'beta' },
+    ],
+  }
+  const authorityRequests: Array<Record<string, unknown>> = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      authorityRequests.push(request)
+      // The real Host unions inside the authority record write lock; mirror
+      // that here and return the updated record, like the real command does.
+      scope = unionPortfolioRunAuthorityScope(scope, request.scope as PortfolioRunAuthorityScope)
+      tasks.splice(0, tasks.length)
+      return commandSuccess({
+        status: 'granted',
+        authority: { ...authorityRecord(), scope },
+        message: 'Granted.',
+      })
+    },
+  }, async ({ container }) => {
+    const grant = rowByTicket(container, 'authorization:gamma')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')
+    assert.ok(grant)
+    await click(grant!)
+    assert.equal(authorityRequests.length, 1)
+    assert.deepEqual(authorityRequests[0], {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: WORKSPACE_ONE.root, feature: 'gamma' }] },
+      mode: 'union',
+    })
+    assert.deepEqual(scope, {
+      kind: 'selected',
+      items: [
+        { workspace: WORKSPACE_ONE.root, feature: 'alpha' },
+        { workspace: WORKSPACE_ONE.root, feature: 'beta' },
+        { workspace: WORKSPACE_ONE.root, feature: 'gamma' },
+      ],
+    }, 'the existing alpha and beta pairs stay and the clicked feature is appended once')
+    assert.equal(rowByTicket(container, 'authorization:gamma'), undefined)
+  })
+})
+
+test('authorizing a need-you row leaves an all-features authority scope as all', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow('gamma')]
+  let scope: PortfolioRunAuthorityScope = { kind: 'all' }
+  const authorityRequests: Array<Record<string, unknown>> = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      authorityRequests.push(request)
+      scope = unionPortfolioRunAuthorityScope(scope, request.scope as PortfolioRunAuthorityScope)
+      tasks.splice(0, tasks.length)
+      return commandSuccess({
+        status: 'granted',
+        authority: { ...authorityRecord(), scope },
+        message: 'Granted.',
+      })
+    },
+  }, async ({ container }) => {
+    const grant = rowByTicket(container, 'authorization:gamma')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-grant]')
+    assert.ok(grant)
+    await click(grant!)
+    assert.equal(authorityRequests[0]?.mode, 'union')
+    assert.deepEqual(scope, { kind: 'all' }, 'the all-features scope is never shrunk to the one clicked pair')
+  })
+})
+
+test('revoking a need-you row removes only that feature from a selected scope and keeps the others', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow('gamma')]
+  let scope: PortfolioRunAuthorityScope = {
+    kind: 'selected',
+    items: [
+      { workspace: WORKSPACE_ONE.root, feature: 'alpha' },
+      { workspace: WORKSPACE_ONE.root, feature: 'gamma' },
+    ],
+  }
+  const authorityRequests: Array<Record<string, unknown>> = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      authorityRequests.push(request)
+      const removeScope = request.scope as PortfolioRunAuthorityScope
+      assert.equal(removeScope.kind, 'selected')
+      if (removeScope.kind === 'selected') {
+        scope = {
+          kind: 'selected',
+          items: (scope as { kind: 'selected'; items: Array<{ workspace: string; feature: string }> }).items
+            .filter(item => !removeScope.items.some(
+              removed => removed.workspace === item.workspace && removed.feature === item.feature,
+            )),
+        }
+      }
+      return commandSuccess({
+        status: 'removed',
+        authority: { ...authorityRecord(), scope },
+        message: 'Removed.',
+      })
+    },
+  }, async ({ container }) => {
+    const revoke = rowByTicket(container, 'authorization:gamma')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
+    assert.ok(revoke)
+    await click(revoke!)
+    assert.deepEqual(authorityRequests[0], {
+      action: 'revoke',
+      scope: { kind: 'selected', items: [{ workspace: WORKSPACE_ONE.root, feature: 'gamma' }] },
+    })
+    assert.deepEqual(scope, {
+      kind: 'selected',
+      items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }],
+    }, 'only gamma is removed; alpha stays in the selected scope')
+    const notice = container.querySelector<HTMLElement>('[data-need-you-action-notice]')
+    assert.match(notice?.textContent ?? '', /Removed gamma from the run-authority scope/u)
+    assert.equal(container.querySelector('[data-need-you-action-error]'), null)
+  })
+})
+
+test('revoking a feature that is not in the recorded scope is a no-op without an error', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow('gamma')]
+  const scope: PortfolioRunAuthorityScope = {
+    kind: 'selected',
+    items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }],
+  }
+  const authorityRequests: Array<Record<string, unknown>> = []
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      authorityRequests.push(request)
+      return commandSuccess({
+        status: 'none',
+        authority: { ...authorityRecord(), scope },
+        message: 'Nothing changed.',
+      })
+    },
+  }, async ({ container }) => {
+    const revoke = rowByTicket(container, 'authorization:gamma')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
+    assert.ok(revoke)
+    await click(revoke!)
+    assert.deepEqual(authorityRequests[0], {
+      action: 'revoke',
+      scope: { kind: 'selected', items: [{ workspace: WORKSPACE_ONE.root, feature: 'gamma' }] },
+    })
+    assert.deepEqual(scope, {
+      kind: 'selected',
+      items: [{ workspace: WORKSPACE_ONE.root, feature: 'alpha' }],
+    }, 'the recorded scope is unchanged')
+    assert.equal(container.querySelector('[data-need-you-action-error]'), null, 'a missing pair is not an error')
+    const notice = container.querySelector<HTMLElement>('[data-need-you-action-notice]')
+    assert.match(notice?.textContent ?? '', /No change: gamma is not in the run-authority scope/u)
+  })
+})
+
+test('revoking the last selected feature revokes the whole authority and says so', async () => {
+  const tasks: NeedYouTask[] = [authorizationRow('gamma')]
+  let scope: PortfolioRunAuthorityScope = {
+    kind: 'selected',
+    items: [{ workspace: WORKSPACE_ONE.root, feature: 'gamma' }],
+  }
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+    authority: (request) => {
+      assert.equal(request.action, 'revoke')
+      scope = { kind: 'selected', items: [] }
+      return commandSuccess({
+        status: 'revoked',
+        authority: { ...authorityRecord('revoked'), scope },
+        message: 'Revoked.',
+      })
+    },
+  }, async ({ container }) => {
+    const revoke = rowByTicket(container, 'authorization:gamma')
+      ?.querySelector<HTMLButtonElement>('[data-need-you-authorization-revoke]')
+    assert.ok(revoke)
+    await click(revoke!)
+    const notice = container.querySelector<HTMLElement>('[data-need-you-action-notice]')
+    assert.match(notice?.textContent ?? '', /run-authority scope is now empty, so the run authority is revoked/u)
+    assert.equal(container.querySelector('[data-need-you-action-error]'), null)
   })
 })
