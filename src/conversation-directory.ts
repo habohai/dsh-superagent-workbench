@@ -16,9 +16,11 @@ import { dshHomePath, dshPath } from '@deepseek-ai/dsh-home-paths'
  * conversation or validates it before a send goes through this interface, so
  * moving the bindings never rewrites the notification state.
  *
- * `createMemoryConversationDirectory` is the reference implementation: it is
- * what tests use to simulate a bound or unbound conversation, and it is the
- * default the plugin installs until the gateway adapter lands.
+ * `createFeishuConversationDirectory` is the directory the plugin installs: it
+ * reports only the Portfolio Controller Session's active `p2p` grants for the
+ * gateway's current bot (`botOpenId`), and treats groups, other Sessions and
+ * other bots as unbound. `createMemoryConversationDirectory` is the in-memory
+ * implementation tests use to simulate a bound or unbound conversation.
  */
 
 /** One addressable conversation: a chat, optionally narrowed to a thread. */
@@ -113,10 +115,14 @@ export function sameConversation(left: ConversationRef, right: ConversationRef):
 /**
  * Build a directory that reports every conversation as unbound.
  *
- * The plugin installs this until the gateway adapter is wired (ticket 02): an
- * unbound directory makes `superagent_notify on` fail with a readable reason
- * instead of recording a subscription that could never send, which keeps the
- * default-off guarantee intact even when no transport is available.
+ * The plugin no longer installs this: the wired directory is
+ * `createFeishuConversationDirectory`, which exposes only the Portfolio
+ * Controller Session's active p2p grants for the gateway's current bot
+ * (`botOpenId`). This all-unbound directory remains exported for callers that
+ * explicitly want one; an unbound directory makes `superagent_notify on`
+ * fail with a readable reason instead of recording a subscription that could
+ * never send, which keeps the default-off guarantee intact even when no
+ * transport is available.
  * @returns the empty directory.
  */
 export function createEmptyConversationDirectory(): ConversationDirectory {
