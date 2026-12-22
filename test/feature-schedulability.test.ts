@@ -297,7 +297,25 @@ test('all tickets done plus a pass review satisfies the dependency and makes it 
   const verdict = classify({ needsRun: true, dependency })
   assert.equal(verdict.schedulable, true)
   assert.equal(verdict.reason, 'runnable')
-  assert.match(renderSchedulabilityLine(verdict, 'en'), /Dependencies satisfied: alpha: 9\/9 tickets done, overall review passed/u)
+  const line = renderSchedulabilityLine(verdict, 'en')
+  assert.match(line, /Dependencies satisfied: alpha: 9\/9 tickets done, overall review passed/u)
+  assert.doesNotMatch(line, /overall review not passed/u)
+})
+
+test('all tickets done without a current pass review or archive does not satisfy the dependency', () => {
+  const provider = { feature: 'alpha', done: 3, total: 3 }
+  assert.equal(featureDependencyProviderSatisfied(provider), false)
+  const dependency = featureDependencyStatus({
+    feature: 'demo',
+    graph: dependencyGraph([['demo', '**Depends on:** alpha\n'], ['alpha', '']]),
+    providers: [provider],
+  })
+  assert.equal(dependency?.state, 'waiting')
+  const verdict = classify({ needsRun: true, dependency })
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-waiting')
+  const line = renderSchedulabilityLine(verdict, 'en')
+  assert.match(line, /alpha: 3\/3 tickets done, overall review not passed/u)
 })
 
 test('an archived provider satisfies the dependency and the line says it is archived', () => {
@@ -425,7 +443,6 @@ test('the dependency reader reports an unfinished provider with its ticket progr
     workspace: root,
     feature: 'demo',
     readReview: async () => undefined,
-    readRunStatus: async () => undefined,
   })
   assert.equal(status?.state, 'waiting')
   assert.deepEqual(status?.waitingOn, { kind: 'feature', ref: 'alpha' })
@@ -441,7 +458,6 @@ test('the dependency reader accepts a done provider only with a covering pass re
     workspace: root,
     feature: 'demo',
     readReview: async () => undefined,
-    readRunStatus: async () => undefined,
   })
   assert.equal(noReview?.state, 'waiting')
 
@@ -449,7 +465,6 @@ test('the dependency reader accepts a done provider only with a covering pass re
     workspace: root,
     feature: 'demo',
     readReview: async () => ({ verdict: 'findings', reviewedTaskIds: ['alpha/01'] }),
-    readRunStatus: async () => undefined,
   })
   assert.equal(findings?.state, 'waiting')
 
@@ -457,7 +472,6 @@ test('the dependency reader accepts a done provider only with a covering pass re
     workspace: root,
     feature: 'demo',
     readReview: async () => ({ verdict: 'pass', reviewedTaskIds: ['alpha/01'] }),
-    readRunStatus: async () => undefined,
   })
   assert.equal(pass?.state, 'satisfied')
   assert.deepEqual(pass?.providers, [{ feature: 'alpha', done: 1, total: 1, reviewed: true }])
@@ -472,7 +486,6 @@ test('the dependency reader treats an archived provider as satisfied', async () 
     workspace: root,
     feature: 'demo',
     readReview: async () => undefined,
-    readRunStatus: async () => undefined,
   })
   assert.equal(status?.state, 'satisfied')
   assert.deepEqual(status?.providers, [{ feature: 'alpha', archived: true, done: 0, total: 1 }])
@@ -488,7 +501,6 @@ test('readFeatureSchedulability carries dependency-waiting and refuses the depen
     needsRun: true,
     dependencyReaders: {
       readReview: async () => undefined,
-      readRunStatus: async () => undefined,
     },
   })
   assert.equal(verdict.schedulable, false)
