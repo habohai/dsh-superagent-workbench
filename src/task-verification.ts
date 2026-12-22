@@ -111,6 +111,14 @@ export interface VerificationRepoResult {
   headBefore?: string
   /** Requirement HEAD after the judged (last) command run. */
   headAfter?: string
+  /**
+   * The requirement HEAD the verification started from: the target commit it
+   * was pinned to before the first command ran. With the per-Workspace
+   * verify/merge lock held, a passing or failing verification is about this
+   * commit (HEAD stays unchanged during the command); a superseded verdict
+   * names it as the target that was invalidated.
+   */
+  verifiedCommit?: string
   /** How many times the configured command ran (2 when a moved HEAD requeued it). */
   attempts?: number
   /**
@@ -153,6 +161,13 @@ export interface VerificationGateResult {
   /** Readable failure reasons; empty when the gate passed or was superseded. */
   unresolved: string[]
   message: string
+  /**
+   * The verified target commit, present when every repository the gate judged
+   * was pinned to the same commit (the common single-repository case).
+   */
+  verifiedCommit?: string
+  /** The verified target commit per repository slot, whenever one was recorded. */
+  verifiedCommits?: Record<string, string>
 }
 
 /** Outcome of one configured verification command. */
@@ -614,6 +629,7 @@ export async function verifyRequirementWorktree(input: {
       timeoutMs,
       durationMs: 0,
       dirtyPaths: before.dirtyPaths ?? [],
+      ...(before.head === undefined ? {} : { verifiedCommit: before.head }),
       summary: `The requirement worktree is not clean before verification: ${dirtyText(before.dirtyPaths ?? [])}. The command did not run.`,
     }
   }
@@ -707,6 +723,7 @@ export async function verifyRequirementWorktree(input: {
     timeoutMs,
     durationMs: run.durationMs,
     ...(run.exitCode === null || run.exitCode === undefined ? {} : { exitCode: run.exitCode }),
+    ...(before.head === undefined ? {} : { verifiedCommit: before.head }),
     ...(headBefore === undefined ? {} : { headBefore }),
     ...(after.head === undefined ? {} : { headAfter: after.head }),
     attempts,
@@ -857,6 +874,7 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} passed for repository ${repo}: `
           + `command ${JSON.stringify(result.command ?? '')}; duration ${result.durationMs}ms; exit 0; `
+          + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
           + `summary: ${oneLine(result.summary)}`,
       ]
     case 'failed':
@@ -869,6 +887,7 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
       const log = result.logPath === undefined ? '' : `; full output: ${result.logPath}`
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} failed for repository ${repo}: ${command}${duration}${exit}`
+          + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
           + `summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}`,
       ]
     }
@@ -879,6 +898,7 @@ export function verificationEvidence(result: VerificationRepoResult): string[] {
       const log = result.logPath === undefined ? '' : `; full output: ${result.logPath}`
       return [
         `${VERIFICATION_EVIDENCE_PREFIX} superseded for repository ${repo}: ${command}${duration}${exit}`
+          + `${result.verifiedCommit === undefined ? '' : `verified commit ${result.verifiedCommit}; `}`
           + `attempts ${result.attempts ?? 1}; summary: ${oneLine(result.summary, FAILURE_SUMMARY_LIMIT)}${log}`,
       ]
     }
@@ -925,7 +945,20 @@ export function verificationGateResult(repos: VerificationRepoResult[]): Verific
         : outcome === 'skipped'
           ? 'Post-integration verification was skipped by the ticket.'
           : `Post-integration verification passed for ${repos.map(repo => JSON.stringify(repo.repo)).join(', ')}.`
-  return { outcome, repos, verification, unresolved, message }
+  const verifiedCommits: Record<string, string> = {}
+  for (const repo of repos) {
+    if (repo.verifiedCommit !== undefined) verifiedCommits[repo.repo] = repo.verifiedCommit
+  }
+  const distinct = [...new Set(Object.values(verifiedCommits))]
+  return {
+    outcome,
+    repos,
+    verification,
+    unresolved,
+    message,
+    ...(distinct.length === 1 ? { verifiedCommit: distinct[0]! } : {}),
+    ...(Object.keys(verifiedCommits).length === 0 ? {} : { verifiedCommits }),
+  }
 }
 
 /**

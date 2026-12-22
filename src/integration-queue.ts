@@ -70,8 +70,11 @@ export const INTEGRATION_QUEUE_TERMINAL_STATUSES: readonly IntegrationQueueStatu
  *
  * `done` is the terminal marker: a request keeps its last phase when it
  * settles, and `done` says the queue item itself has no further stage.
+ * `waiting` means the request is waiting for the per-Workspace verify/merge
+ * lock; its `detail` names the readable wait reason (for example
+ * `waiting: verify-in-progress`).
  */
-export type IntegrationQueuePhase = 'preparing' | 'merging' | 'verifying' | 'cleanup' | 'done'
+export type IntegrationQueuePhase = 'preparing' | 'waiting' | 'merging' | 'verifying' | 'cleanup' | 'done'
 
 /** One progress update a runner reports while consuming a request. */
 export interface IntegrationQueueProgressUpdate {

@@ -77,6 +77,7 @@ const VERIFICATION_REPO_SCHEMA = {
     exitCode: { type: 'number' },
     headBefore: { type: 'string' },
     headAfter: { type: 'string' },
+    verifiedCommit: { type: 'string' },
     attempts: { type: 'number' },
     headMoves: { type: 'array', items: VERIFICATION_HEAD_MOVE_SCHEMA },
     supersedeReason: { type: 'string' },
@@ -95,6 +96,8 @@ const VERIFICATION_GATE_SCHEMA = {
     verification: { type: 'array', required: true, items: { type: 'string' } },
     unresolved: { type: 'array', required: true, items: { type: 'string' } },
     message: { type: 'string', required: true },
+    verifiedCommit: { type: 'string' },
+    verifiedCommits: { type: 'object', additionalProperties: true },
   },
 } as const
 
@@ -334,6 +337,8 @@ const INTEGRATION_SCHEMA = {
     repos: { type: 'array', required: true, items: INTEGRATION_REPO_SCHEMA },
     cleanup: INTEGRATION_CLEANUP_SCHEMA,
     verification: VERIFICATION_GATE_SCHEMA,
+    verifiedCommit: { type: 'string' },
+    verifiedCommits: { type: 'object', additionalProperties: true },
     recordExecution: { type: 'integer' },
   },
 } as const
@@ -1248,6 +1253,8 @@ export function registerTaskTools(
             repos: result.repos,
             ...(result.cleanup === undefined ? {} : { cleanup: result.cleanup }),
             ...(result.verification === undefined ? {} : { verification: result.verification }),
+            ...(result.verifiedCommit === undefined ? {} : { verifiedCommit: result.verifiedCommit }),
+            ...(result.verifiedCommits === undefined ? {} : { verifiedCommits: result.verifiedCommits }),
             ...(result.recordExecution === undefined ? {} : { recordExecution: result.recordExecution }),
           },
         }

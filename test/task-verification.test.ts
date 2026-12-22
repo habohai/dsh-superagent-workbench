@@ -245,3 +245,27 @@ describe('dirty-worktree verification verdicts', () => {
     assert.equal(fallback.unresolved.length, 1)
   })
 })
+
+
+describe('verified commit evidence', () => {
+  const commit = 'a'.repeat(40)
+  const other = 'b'.repeat(40)
+
+  test('the gate carries the verifiedCommit and the evidence names the verified commit', () => {
+    const gate = verificationGateResult([
+      failedRepo({ status: 'passed', exitCode: 0, verifiedCommit: commit }),
+    ])
+    assert.equal(gate.verifiedCommit, commit)
+    assert.deepEqual(gate.verifiedCommits, { 'repo-a': commit })
+    assert.match(gate.verification[0] ?? '', new RegExp(`verified commit ${commit}`))
+  })
+
+  test('repositories verified at different commits keep a per-repository map', () => {
+    const gate = verificationGateResult([
+      failedRepo({ status: 'passed', exitCode: 0, verifiedCommit: commit }),
+      failedRepo({ repo: 'repo-b', status: 'passed', exitCode: 0, verifiedCommit: other }),
+    ])
+    assert.equal(gate.verifiedCommit, undefined, 'one top-level commit would be ambiguous')
+    assert.deepEqual(gate.verifiedCommits, { 'repo-a': commit, 'repo-b': other })
+  })
+})

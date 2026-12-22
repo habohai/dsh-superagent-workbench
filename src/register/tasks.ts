@@ -510,6 +510,8 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     git,
     verify: shared.config.verify,
     outputTailLines: shared.config.run.outputTailLines,
+    heartbeatIntervalMs: shared.config.run.heartbeatIntervalMs,
+    heartbeatTimeoutMs: shared.config.run.heartbeatTimeoutMs,
   })
   const externalIssueOperations = createExternalIssueOperations(ctx, {
     workspace: workspaceOperations,
