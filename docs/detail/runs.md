@@ -212,7 +212,7 @@
 
 队列请求新增 `phase`（`preparing` / `waiting` / `merging` / `verifying` / `cleanup` / `done`）、`phaseAt`、`detail`（例如验证命令）、`heartbeatAt` 与 `outputTail`。`waiting` 是 merge 在等验证释放共享读锁时的阶段，`detail` 为 `waiting: verify-in-progress`，该等待原因也进入「运行」活动分栏的编排者摘要行（`waiting: verify-in-progress · <elapsed>`）。认领请求即进入 `preparing`，runner 在阶段推进时通过进度回调写回；验证命令结束捕获输出时刷新 `heartbeatAt`，`outputTail` 只保留末尾 `run.outputTailLines` 行（默认 20，可配，行内长度也有上限），所以队列文件不会随命令输出无限增长。请求终结时写 `done`，`detail` 清空，尾部保留供人查阅。
 
-run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已跑时长、最近一行输出与队列位次变化写成 `progress.activity` 条目（有界，最多 40 条）。这些条目只进 run 记录，**不写 Session 事件、不发消息、不进模型上下文**，因此不会唤醒模型；这也是本插件在无法安全调用 Session 的 plugin-record 写入 API 时对「编排者 Session 事件流」的降级实现。面板只读队列/run 数据，不写文件、不发命令。
+run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已跑时长、最近一行输出与队列位次变化写成 `progress.activity` 条目（有界，最多 40 条）。这些条目只进 run 记录，**不写 Session 事件、不发消息、不进模型上下文**，因此不会唤醒模型。当前 DSH（0.3.0-rc.4）只有 `@deepseek-ai/dsh-session-store` 导出的实验性 `appendPluginRecord(session, type, data)` 能追加 `plugin:` 记录；它的文档明确该入口只用于 `packages/experimental/` 内的包、仓库外插件不得调用，`ctx.sessions` 也没有 plugin-record 写入方法，`session.append` 只接受 `SessionEventMap` 的事件，因此本插件没有可安全调用的 Session plugin-record 写入 API。降级实现（fallback）是在「运行」活动分栏的展开内容里渲染 `progress.activity`（区块标题与说明明示 fallback）：`activity` 读路由为每条 run 多带一个有界的 `activity` 数组（最多 40 条，无效条目跳过），面板逐条显示阶段切换（`data-progress-phase`）、已跑时长、最近输出行与队列位次变化；单行摘要仍不显示输出尾行。面板只读队列/run 数据，不写文件、不发命令。
 
 恢复逻辑仍由既有的 `src/run-recovery-operations.ts` 承担（该文件原本就不包含在这个 3506 行文件中；本次未改）。此次拆分只搬移代码与调整 import/scoping：判据、日志文本、错误码、状态转换与时序均未改变。
 
