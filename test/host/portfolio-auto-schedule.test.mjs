@@ -69,6 +69,16 @@ function wakeMessagesOf(options) {
     && messageText({ messages: [message] }).includes('integration queue request'))
 }
 
+function orchestratorPromptsOf(options) {
+  return (options.messages ?? []).filter(message => message.role === 'user'
+    && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+}
+
+function lastUserMessageText(options) {
+  const userMessages = (options.messages ?? []).filter(message => message.role === 'user')
+  return userMessages.length === 0 ? '' : messageText({ messages: [userMessages.at(-1)] })
+}
+
 async function waitIdle(agent, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs
   while (agent.status !== 'idle' && Date.now() < deadline) {
@@ -248,16 +258,20 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* worker(options)
           return
         }
-        const text = messageText(options)
-        if (text.includes('Superagent Run Orchestrator')) {
-          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
+        const prompts = orchestratorPromptsOf(options)
+        if (prompts.length > 0) {
+          // A fixed orchestrator Session keeps its whole history across runs
+          // and Host restarts, so the LAST orchestrator prompt is the one
+          // naming the grant this turn works under (never a stale earlier one).
+          const promptText = messageText({ messages: [prompts.at(-1)] })
+          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
           assert.ok(grantId, 'the orchestrator prompt names its grant')
           // The Host will not complete the delegated run until the overall
           // review is recorded; answer its prompt with one pass review.
-          if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          if (lastUserMessageText(options).includes('SUPERAGENT_REVIEW_REQUIRED')) {
             if (!reviewedGrants.has(grantId)) {
               reviewedGrants.add(grantId)
-              const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
+              const feature = /Superagent feature "([^"]+)"/u.exec(promptText)?.[1]
               assert.ok(feature, 'the orchestrator prompt names the feature')
               yield* emitToolCall(REVIEW_TOOL, {
                 action: 'record',
@@ -271,7 +285,11 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
             yield* emitText('orchestrator recorded the overall review')
             return
           }
-          const wakes = wakeMessagesOf(options)
+          // Wakes from an earlier run stay in the kept history: only the ones
+          // naming this turn's grant count for the continued orchestrator.
+          const wakes = wakeMessagesOf(options).filter(message => (
+            messageText({ messages: [message] }).includes(`"grantId": "${grantId}"`)
+          ))
           const handled = state.handledWakes.get(grantId) ?? 0
           if (wakes.length > handled) {
             state.handledWakes.set(grantId, wakes.length)
@@ -289,6 +307,7 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* emitText('orchestrator finished')
           return
         }
+        const text = messageText(options)
         const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
         if (pairs !== undefined) {
           state.prompts += 1
@@ -792,6 +811,8 @@ test('the authority and automatic scheduling resume after a Host restart without
   let firstSessionId
   let workspace
   let firstGrantId
+  let firstOrchestrator
+  let fixedSpawnedAt
   try {
     const firstCtx = firstHost.ctx
     await mountPlugin(firstCtx, firstHost)
@@ -861,6 +882,15 @@ test('the authority and automatic scheduling resume after a Host restart without
             return firstRun?.status === 'completed'
           }, 'the first auto run to complete before the restart')
           firstGrantId = firstRun.grantId
+          firstOrchestrator = firstRun.owner
+          const firstFixed = JSON.parse(await readFile(
+            join(firstHost.home, 'data', STATE_DIR, 'fixed-orchestrators.json'),
+            'utf8',
+          )).orchestrators[`${workspace}\u0000resume-auto`]
+          assert.equal(firstFixed.sessionId, firstOrchestrator,
+            'the first run is owned by the feature fixed orchestrator Session')
+          fixedSpawnedAt = firstFixed.spawnedAt
+          assert.ok(fixedSpawnedAt, 'the first delegate materialised the fixed orchestrator')
           await firstCtx.sessionPersistence.flush()
         } finally {
           await mainHandle.dispose()
@@ -929,13 +959,34 @@ test('the authority and automatic scheduling resume after a Host restart without
       // A newly ready Task in the same feature makes scheduling resume.
       const directory = join(workspace, '.scratch', 'resume-auto', 'issues')
       await writeFile(join(directory, '02-build-widget.md'), ticketBody('02', 'Build widget again'), 'utf8')
+      let secondRun
       await waitUntil(async () => {
         const state = JSON.parse(
           await readFile(join(secondHost.home, 'data', STATE_DIR, 'runs.json'), 'utf8'),
         )
         const record = state.runs[`${workspace}\u0000resume-auto`]
+        secondRun = record
         return record?.status === 'completed' && record.grantId !== firstGrantId
       }, 'the resumed scheduling to start and finish the newly ready Task')
+      assert.ok(secondRun?.grantId)
+      assert.equal(secondRun.owner, firstOrchestrator,
+        'the restarted Host reuses the same fixed orchestrator Session for the new run')
+      assert.match(
+        await readFile(join(workspace, '.scratch', 'resume-auto', 'issues', '02-build-widget.md'), 'utf8'),
+        /^\*\*Execution:\*\* done$/m,
+        'the resumed run integrated the newly ready Task',
+      )
+
+      let secondGrant
+      await waitUntil(async () => {
+        const state = JSON.parse(
+          await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
+        )
+        secondGrant = state.grants[secondRun.grantId]
+        return secondGrant?.status === 'revoked'
+      }, 'the resumed run grant to be revoked at its terminal run')
+      assert.equal(secondGrant.orchestrator, firstOrchestrator,
+        'the new grant points at the same fixed orchestrator Session')
 
       const grantsState = JSON.parse(
         await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
@@ -943,7 +994,25 @@ test('the authority and automatic scheduling resume after a Host restart without
       const grants = Object.values(grantsState.grants)
         .filter(grant => grant.workspace === workspace && grant.feature === 'resume-auto')
       assert.equal(grants.length, 2, 'exactly one new run started after the restart')
+      assert.equal(new Set(grants.map(grant => grant.id)).size, 2,
+        'one run, one grant: the restart issued no duplicate grant')
       assert.equal(grants.filter(grant => grant.id === firstGrantId).length, 1)
+      assert.equal(grants.filter(grant => grant.orchestrator === firstOrchestrator).length, 2,
+        'both runs are bound to the one fixed orchestrator Session')
+
+      const fixedAfter = JSON.parse(await readFile(
+        join(secondHost.home, 'data', STATE_DIR, 'fixed-orchestrators.json'),
+        'utf8',
+      )).orchestrators[`${workspace}\u0000resume-auto`]
+      assert.equal(fixedAfter.sessionId, firstOrchestrator,
+        'the restarted Host kept the feature fixed orchestrator Session id')
+      assert.equal(fixedAfter.spawnedAt, fixedSpawnedAt,
+        'the restarted Host continued the fixed Session instead of spawning a second orchestrator')
+      const orchestrators = (await secondCtx.subagents.listDescendants(firstSessionId))
+        .filter(row => row.kind === 'child' && row.depth === 1)
+      assert.equal(orchestrators.length, 1,
+        `the controller catalog has one orchestrator Session: ${orchestrators.map(row => row.name).join(', ')}`)
+      assert.equal(orchestrators[0].id, firstOrchestrator)
     } finally {
       await anchor.dispose()
     }
