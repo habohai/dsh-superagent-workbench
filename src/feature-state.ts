@@ -29,7 +29,12 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { isFeatureArchived } from './feature-archive.js'
+import {
+  featureArchivedIssuesPath,
+  featureArchivedSpecPath,
+  isFeatureArchiveDirectoryName,
+  isFeatureArchived,
+} from './feature-archive.js'
 import {
   readFeatureDependencyState,
   readFeatureSpecBudget,
@@ -528,9 +533,15 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
-async function hasSpecFile(root: string, feature: string): Promise<boolean> {
+async function hasSpecFile(root: string, feature: string, archived: boolean): Promise<boolean> {
   try {
-    return (await stat(join(root, '.scratch', feature, 'spec.md'))).isFile()
+    if ((await stat(join(root, '.scratch', feature, 'spec.md'))).isFile()) return true
+  } catch (error) {
+    if (!isEnoent(error)) throw error
+  }
+  if (!archived) return false
+  try {
+    return (await stat(featureArchivedSpecPath(root, feature))).isFile()
   } catch (error) {
     if (isEnoent(error)) return false
     throw error
@@ -549,6 +560,8 @@ async function listFeatureNames(root: string): Promise<string[]> {
   const names: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    // `.scratch/archive/` is the cold-storage root, never a feature.
+    if (isFeatureArchiveDirectoryName(entry.name)) continue
     try {
       // Reject directory names `TaskOperations` would reject, instead of
       // letting one odd directory fail the whole Workspace projection.
@@ -600,8 +613,15 @@ export function createFeatureStateOperations(
     workspace: string,
     feature: string,
     crossWorkspace: boolean,
+    archived: boolean,
     signal?: AbortSignal,
   ): Promise<TaskView[]> {
+    // An archived feature keeps its real tickets under `.scratch/archive/`;
+    // read that cold copy so the explicit single-feature projection still
+    // reports its stage and counts. A legacy marker without a cold copy keeps
+    // reading the live directory.
+    const archivedTickets = archived
+      && await isDirectory(featureArchivedIssuesPath(workspace, feature))
     try {
       let listing
       if (crossWorkspace) {
@@ -618,6 +638,7 @@ export function createFeatureStateOperations(
         listing = await deps.tasks.listForProjection({
           workspace,
           feature,
+          ...(archivedTickets ? { archived: true } : {}),
           ...(signal === undefined ? {} : { signal }),
         })
       } else {
@@ -625,6 +646,7 @@ export function createFeatureStateOperations(
           agent,
           feature,
           workspace,
+          ...(archivedTickets ? { archived: true } : {}),
           ...(signal === undefined ? {} : { signal }),
         })
       }
@@ -634,7 +656,8 @@ export function createFeatureStateOperations(
       // views; it is a valid `empty` feature. A missing feature directory is a
       // real "feature not found" and keeps propagating.
       if (error instanceof TaskOperationError && error.code === 'feature-not-found'
-        && await isDirectory(join(workspace, '.scratch', feature))) {
+        && (await isDirectory(join(workspace, '.scratch', feature))
+          || await isDirectory(featureArchivedIssuesPath(workspace, feature)))) {
         return []
       }
       throw error
@@ -661,9 +684,16 @@ export function createFeatureStateOperations(
     features: readonly string[] | undefined,
     signal?: AbortSignal,
   ): Promise<{ state: FeatureState; tasks: TaskView[]; run?: WorkspaceRunRecord }> {
-    const tasks = await readTickets(agent, workspace, feature, crossWorkspace, signal)
-    const hasSpec = await hasSpecFile(workspace, feature)
     const archived = await isFeatureArchived(workspace, feature)
+    const tasks = await readTickets(
+      agent,
+      workspace,
+      feature,
+      crossWorkspace,
+      archived,
+      signal,
+    )
+    const hasSpec = await hasSpecFile(workspace, feature, archived)
     const run = runRecordFor(workspace, feature, runState)
     const review = reviewRecordFor(workspace, feature, reviewState)
     // The same-Workspace dependency graph is derived from the specs on disk;

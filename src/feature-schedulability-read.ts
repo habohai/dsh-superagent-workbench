@@ -20,7 +20,7 @@
 
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { isFeatureArchived } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { EXECUTION_STATES, measureTextSize, normalizeNumberKey, parseTicketContent } from './task-tickets.js'
 import { featureRunIntent } from './task-operations.js'
 import type { TaskView } from './task-operations.js'
@@ -232,7 +232,9 @@ async function listWorkspaceFeatureNames(workspace: string): Promise<readonly st
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .filter(entry => entry.isDirectory()
+      && !entry.name.startsWith('.')
+      && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }

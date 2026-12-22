@@ -12,6 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { randomUUID } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
+import { isFeatureArchiveDirectoryName } from '../feature-archive.js'
 import { join } from 'node:path'
 import type { ContextOperations } from '../context-operations.js'
 import type { ContextScopeEntry } from '../context-record.js'
@@ -283,6 +284,7 @@ export async function featureDirectories(root: string): Promise<string[]> {
   const features: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    if (isFeatureArchiveDirectoryName(entry.name)) continue
     try {
       const info = await stat(join(root, '.scratch', entry.name, 'issues'))
       if (info.isDirectory()) features.push(entry.name)

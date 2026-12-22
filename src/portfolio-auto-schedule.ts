@@ -52,7 +52,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { isFeatureArchived } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import {
   classifyFeatureSchedulability,
   renderSchedulabilityLine,
@@ -259,6 +259,8 @@ async function listFeatureDirectories(root: string): Promise<string[]> {
   const features: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    // `.scratch/archive/` is the cold-storage root, never a candidate.
+    if (isFeatureArchiveDirectoryName(entry.name)) continue
     const directory = join(root, '.scratch', entry.name)
     // A feature directory carries a spec, a ticket directory, or both. Listing
     // only `issues/` used to hide a migrated / spec-less feature entirely, so

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -277,7 +278,7 @@ async function writePassReview(root: string, feature: string, taskId: string): P
   await writeFile(finalReviewStatePath(), `${JSON.stringify(state)}\n`, 'utf8')
 }
 
-test('archive-feature writes the marker only for a bound Domain Lead and only for a done feature', async () => {
+test('archive-feature compacts a done feature into cold storage for a bound Domain Lead only', async () => {
   await withHome('feature-state-tool-archive', async (root) => {
     await writeFeature(root, 'done-feature', [{ number: '01', execution: 'done' }])
     await writeFeature(root, 'ready-feature', [{ number: '01', execution: 'pending' }])
@@ -336,13 +337,34 @@ test('archive-feature writes the marker only for a bound Domain Lead and only fo
     const afterArchive = await snapshotTree(root)
     assert.deepEqual(
       Object.keys(afterArchive).filter(key => afterArchive[key] !== before[key]).sort(),
-      ['.scratch/done-feature/.archive.json'],
-      'archiving adds only the marker file; the feature directory keeps every existing file',
+      [
+        '.scratch/archive/done-feature/SUMMARY.md',
+        '.scratch/archive/done-feature/issues/01-task.md',
+        '.scratch/archive/done-feature/spec.md',
+        '.scratch/done-feature/.archive.json',
+      ],
+      'archiving compacts the spec / issues into the archive and writes the marker',
     )
-    assert.deepEqual(
-      afterArchive['.scratch/done-feature/issues/01-task.md'],
+    assert.equal(
+      afterArchive['.scratch/archive/done-feature/issues/01-task.md'],
       before['.scratch/done-feature/issues/01-task.md'],
+      'the cold-stored ticket keeps its exact bytes',
     )
+    assert.equal(
+      afterArchive['.scratch/archive/done-feature/spec.md'],
+      before['.scratch/done-feature/spec.md'],
+      'the cold-stored spec keeps its exact bytes',
+    )
+    assert.equal(afterArchive['.scratch/done-feature/issues/01-task.md'], undefined,
+      'the live feature directory keeps no ticket file')
+    assert.equal(afterArchive['.scratch/done-feature/spec.md'], undefined,
+      'the live spec moved into cold storage')
+    const summary = afterArchive['.scratch/archive/done-feature/SUMMARY.md'] ?? ''
+    const summaryText = Buffer.from(summary, 'hex').toString('utf8')
+    for (const heading of ['## 目标', '## 最终决策', '## 关键产出', '## 遗留', '## 统计']) {
+      assert.match(summaryText, new RegExp(heading, 'u'))
+    }
+    assert.match(summaryText, /done-feature/u, 'SUMMARY.md stays searchable by feature name')
 
     // Projection: the explicit single-feature read still returns it with the
     // archived flag; the Workspace list and its archived section are split.
@@ -367,6 +389,8 @@ test('archive-feature writes the marker only for a bound Domain Lead and only fo
     assert.equal(again.archived, true)
     assert.match(again.message, /already archived/u)
     assert.equal((await readFile(markerPath, 'utf8')), `${JSON.stringify(marker, null, 2)}\n`)
+    assert.deepEqual(await snapshotTree(root), afterArchive,
+      're-archiving is idempotent: no second summary and no move')
 
     const restored = await workspaceOperations.unarchiveFeature({ agent, feature: 'done-feature' })
     assert.equal(restored.archived, false)

@@ -25,7 +25,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { localizeHostText } from './host-i18n.js'
-import { isFeatureArchived } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import { classifyFeatureSchedulability } from './feature-schedulability.js'
 import type { FeatureSchedulability } from './feature-schedulability.js'
@@ -340,7 +340,9 @@ async function listAuthorityFeatureDirectories(root: string): Promise<string[]> 
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .filter(entry => entry.isDirectory()
+      && !entry.name.startsWith('.')
+      && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }

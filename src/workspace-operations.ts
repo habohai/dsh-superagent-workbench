@@ -7,7 +7,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
@@ -19,13 +19,22 @@ import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
 import {
   FEATURE_ARCHIVE_MARKER_NAME,
+  FEATURE_ARCHIVE_ROOT_DIRECTORY,
+  FEATURE_ARCHIVE_SUMMARY_NAME,
+  buildFeatureSummary,
+  hasArchivedFeatureContent,
+  moveFeatureContentToArchive,
   readFeatureArchiveMarker,
   removeFeatureArchiveMarker,
+  restoreFeatureContentFromArchive,
   writeFeatureArchiveMarker,
+  writeFeatureArchiveSummary,
 } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStateOperations } from './feature-state.js'
 import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
+import type { TaskOperations } from './task-operations.js'
+import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { workspacesBoundToSession } from './domain-lead-binding.js'
 import type { WorkspaceOrigin, WorkspaceRecord, WorkspaceState } from './workspace-store.js'
@@ -393,6 +402,50 @@ function summarize(ctx: Context, record: WorkspaceRecord): WorkspaceSummary {
   }
 }
 
+/** Whether one file is missing (ENOENT) rather than unreadable. */
+function isMissingFile(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'code' in error
+    && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+/**
+ * Read the spec the archive summary is built from: the live copy first, then
+ * the cold copy, so a retried archive after a partial move still compacts.
+ */
+async function readArchiveSummarySpec(root: string, feature: string): Promise<string | undefined> {
+  const candidates = [
+    join(root, '.scratch', feature, 'spec.md'),
+    join(root, '.scratch', FEATURE_ARCHIVE_ROOT_DIRECTORY, feature, 'spec.md'),
+  ]
+  for (const path of candidates) {
+    try {
+      return await readFile(path, 'utf8')
+    } catch (error) {
+      if (!isMissingFile(error)) throw error
+    }
+  }
+  return undefined
+}
+
+/** The overall-review cycle recorded for one feature, or 0 when none exists. */
+async function archiveReviewCycles(root: string, feature: string): Promise<number> {
+  const state = await new FinalReviewStore().read()
+  const record = state.reviews[finalReviewStateKey(root, feature)]
+    ?? Object.values(state.reviews).find(candidate => (
+      candidate.workspace === root && candidate.feature === feature
+    ))
+  return record?.cycle ?? 0
+}
+
+/** Readable list of what one restore moved back. */
+function describeRestored(restored: { spec: boolean; issues: boolean }): string {
+  const parts = [
+    ...(restored.spec ? ['spec.md'] : []),
+    ...(restored.issues ? ['issues/'] : []),
+  ]
+  return parts.length === 0 ? 'no cold-stored file' : parts.join(' and ')
+}
+
 /**
  * Create the plugin's Workspace operation surface.
  * @param ctx - real DSH Host context.
@@ -701,6 +754,20 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
   }
 
   let featureStates: FeatureStateOperations | undefined
+  let archiveTaskOperations: TaskOperations | undefined
+
+  /**
+   * The ticket reader shared by the archive gate and the summary input. One
+   * instance keeps the two reads on the same implementation; the summary needs
+   * the full Task views (execution entries), which the projection does not
+   * expose.
+   */
+  function archiveTasks(self: WorkspaceOperations): TaskOperations {
+    if (archiveTaskOperations === undefined) {
+      archiveTaskOperations = createTaskOperations(ctx, self)
+    }
+    return archiveTaskOperations
+  }
 
   /**
    * The shared feature-state projection, built lazily only when archive needs
@@ -709,7 +776,7 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
    */
   function archiveFeatureStates(self: WorkspaceOperations): FeatureStateOperations {
     if (featureStates === undefined) {
-      featureStates = createFeatureStateOperations(ctx, { tasks: createTaskOperations(ctx, self) })
+      featureStates = createFeatureStateOperations(ctx, { tasks: archiveTasks(self) })
     }
     return featureStates
   }
@@ -1228,20 +1295,83 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           archived: true,
           ...(existing.archivedAt === undefined ? {} : { archivedAt: existing.archivedAt }),
           ...(existing.archivedBy === undefined ? {} : { archivedBy: existing.archivedBy }),
-          message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker was left unchanged.`,
+          message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker, `
+            + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`,
         }
       }
-      const marker = await writeFeatureArchiveMarker(root, feature, {
-        archivedBy: String(input.agent.session.header.id),
-      })
-      return {
-        workspace: binding.workspace,
+
+      // Read the summary inputs before the move: the spec and the full ticket
+      // views (including Execution entries) disappear from the live directory.
+      const spec = await readArchiveSummarySpec(root, feature)
+      if (spec === undefined) {
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Cannot archive feature ${JSON.stringify(feature)}: its spec.md is missing, `
+            + 'so there is nothing to compact into a summary.',
+        )
+      }
+      const listing = await archiveTasks(operations).list({
+        agent: input.agent,
         feature,
-        archived: true,
-        archivedAt: marker.archivedAt,
-        archivedBy: marker.archivedBy,
-        message: `Archived feature ${JSON.stringify(feature)}: wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
-          + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). The feature directory was not moved.`,
+        workspace: root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      const archivedAt = new Date().toISOString()
+      const reworkCount = listing.tasks.reduce(
+        (total, task) => total + Math.max(0, task.executionEntries.length - 1),
+        0,
+      )
+      const summary = buildFeatureSummary({
+        feature,
+        archivedAt,
+        spec,
+        tasks: listing.tasks.map(task => ({
+          id: task.id,
+          execution: task.execution,
+          executionEntries: task.executionEntries,
+        })),
+        statistics: {
+          ...state.counts,
+          reviewCycles: await archiveReviewCycles(root, feature),
+          reworkCount,
+        },
+      })
+
+      let moved
+      try {
+        moved = await moveFeatureContentToArchive(root, feature)
+        await writeFeatureArchiveSummary(root, feature, summary)
+        const marker = await writeFeatureArchiveMarker(root, feature, {
+          archivedAt,
+          archivedBy: String(input.agent.session.header.id),
+        })
+        const movedParts = [
+          ...(moved.spec ? ['spec.md'] : []),
+          ...(moved.issues ? ['issues/'] : []),
+        ]
+        return {
+          workspace: binding.workspace,
+          feature,
+          archived: true,
+          archivedAt: marker.archivedAt,
+          archivedBy: marker.archivedBy,
+          message: `Archived feature ${JSON.stringify(feature)}: compacted it into `
+            + `.scratch/${FEATURE_ARCHIVE_ROOT_DIRECTORY}/${feature}/${FEATURE_ARCHIVE_SUMMARY_NAME}`
+            + `${movedParts.length === 0 ? '' : `, moved ${movedParts.join(' and ')} there`}`
+            + `, and wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
+            + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
+            + 'The archived content is cold storage: full reads skip it, search still finds it.',
+        }
+      } catch (error) {
+        // A partial move must not leave the live feature looking empty while
+        // no marker marks it archived. Put back whatever moved; the summary is
+        // derived and is removed by the restore.
+        try {
+          await restoreFeatureContentFromArchive(root, feature)
+        } catch {
+          // The original failure is the useful one; keep it.
+        }
+        throw error
       }
     },
 
@@ -1253,14 +1383,36 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       })
       const root = binding.workspace.root
       const feature = archiveFeatureName(input.feature)
-      const existed = await removeFeatureArchiveMarker(root, feature)
+      const existing = await readFeatureArchiveMarker(root, feature)
+      if (existing === undefined) {
+        // A complete cold copy without a marker is a half-written archive or a
+        // leftover; do not pretend it is active content.
+        if (await hasArchivedFeatureContent(root, feature)) {
+          const restored = await restoreFeatureContentFromArchive(root, feature)
+          return {
+            workspace: binding.workspace,
+            feature,
+            archived: false,
+            message: `Feature ${JSON.stringify(feature)} had no archive marker but had cold-stored content; `
+              + `restored ${describeRestored(restored)}.`,
+          }
+        }
+        return {
+          workspace: binding.workspace,
+          feature,
+          archived: false,
+          message: `Feature ${JSON.stringify(feature)} was not archived; no archive marker was present.`,
+        }
+      }
+      const restored = await restoreFeatureContentFromArchive(root, feature)
+      await removeFeatureArchiveMarker(root, feature)
       return {
         workspace: binding.workspace,
         feature,
         archived: false,
-        message: existed
-          ? `Unarchived feature ${JSON.stringify(feature)}: removed its archive marker; the feature directory was not moved.`
-          : `Feature ${JSON.stringify(feature)} was not archived; no archive marker was present.`,
+        message: `Unarchived feature ${JSON.stringify(feature)}: removed its archive marker`
+          + `${restored.spec || restored.issues ? ` and restored ${describeRestored(restored)}` : ''}`
+          + `${restored.summary ? `; ${FEATURE_ARCHIVE_SUMMARY_NAME} was removed with the archive directory` : ''}.`,
       }
     },
 

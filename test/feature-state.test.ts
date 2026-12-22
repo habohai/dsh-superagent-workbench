@@ -20,6 +20,12 @@ import type {
   WorkspaceSessionsInput,
 } from '../src/feature-state.js'
 import { finalReviewStateKey, finalReviewStatePath } from '../src/final-review.js'
+import {
+  featureArchivedIssuesPath,
+  featureArchivedSpecPath,
+  moveFeatureContentToArchive,
+  writeFeatureArchiveMarker,
+} from '../src/feature-archive.js'
 import { portfolioControllerStatePath } from '../src/portfolio-controller.js'
 import { repairRequestStatePath } from '../src/repair-requests.js'
 import { createTaskOperations } from '../src/task-operations.js'
@@ -709,6 +715,62 @@ test('an archived done feature is skipped by the Workspace full read yet still r
       'reading the projection leaves the archive marker unchanged')
     assert.equal((await stat(join(root, '.scratch', 'alpha', 'spec.md'))).isFile(), true,
       'the feature directory itself is still in place')
+  })
+})
+
+test('a compacted archived feature still projects done and its cold tickets stay readable', async () => {
+  await withHome('feature-state-compacted', async (root, home) => {
+    await writeFeature(root, 'alpha', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'beta', [{ number: '01', execution: 'pending' }])
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    await writeFile(finalReviewStatePath(), `${JSON.stringify({
+      version: 1,
+      reviews: {
+        [finalReviewStateKey(root, 'alpha')]: {
+          workspace: root,
+          feature: 'alpha',
+          reviewer: 'main-controller',
+          reviewerKind: 'main-controller',
+          verdict: 'pass',
+          summary: 'Looks good.',
+          findings: [],
+          findingTaskIds: [],
+          reviewedTaskIds: ['alpha/01'],
+          cycle: 2,
+          recordedAt: '2026-12-18T00:00:00.000Z',
+          file: '.scratch/alpha/reviews/main-controller.md',
+          referenceTaskId: 'alpha/01',
+          requestFingerprint: 'fp',
+        },
+      },
+    })}\n`, 'utf8')
+
+    // Compact exactly like WorkspaceOperations.archiveFeature: move the spec
+    // and issues into .scratch/archive/alpha, then write the marker last.
+    const moved = await moveFeatureContentToArchive(root, 'alpha')
+    assert.deepEqual(moved, { spec: true, issues: true })
+    await writeFeatureArchiveMarker(root, 'alpha', {
+      archivedAt: '2026-12-19T10:00:00.000Z',
+      archivedBy: 'planning-session',
+    })
+
+    const { agent, reader } = makeFixture(root)
+    const whole = await readWorkspace(reader, agent, root)
+    assert.deepEqual(whole.features.map(feature => feature.feature), ['beta'])
+    assert.deepEqual(whole.archived.map(feature => feature.feature), ['alpha'])
+    assert.equal(whole.archived[0]?.stage, 'done')
+    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
+    assert.deepEqual(whole.archived[0]?.counts, { total: 1, done: 1, blocked: 0, ready: 0 },
+      'the cold-stored ticket is still read')
+
+    const one = await reader.feature({ agent, workspace: root, feature: 'alpha' })
+    assert.equal(one.stage, 'done')
+    assert.deepEqual(one.flags, ['archived'])
+    assert.deepEqual(one.counts, { total: 1, done: 1, blocked: 0, ready: 0 })
+    assert.equal((await stat(featureArchivedSpecPath(root, 'alpha'))).isFile(), true)
+    assert.equal((await stat(join(featureArchivedIssuesPath(root, 'alpha'), '01-task.md'))).isFile(), true)
+    await assert.rejects(() => stat(join(root, '.scratch', 'alpha', 'spec.md')))
   })
 })
 
