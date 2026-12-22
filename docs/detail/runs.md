@@ -220,6 +220,12 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 
 恢复逻辑仍由既有的 `src/run-recovery-operations.ts` 承担（该文件原本就不包含在这个 3506 行文件中；本次未改）。此次拆分只搬移代码与调整 import/scoping：判据、日志文本、错误码、状态转换与时序均未改变。
 
+### 验证按 (workspace, repo, HEAD) 合并（queue-priority/01）
+
+同一 Workspace 里，对同一 `(workspace, repo, HEAD commit)` 的 `verify` 请求只跑一次配置的验证命令，结果由所有挂靠的票共享（closeout 与 blocked 票的 verification retry 都参与；不合并 `integrate` / `worktree`）。`IntegrationQueue` 的 verify 请求在认领时（以及提交时）通过注入的 key resolver 读取 Task Packet 的 requirement worktree 当前 HEAD，把 `workspace + repo@HEAD` 作为共享键：同键请求在 leader 认领时或在 leader 运行中提交时成为 running 的 follower（`verifyLeader` 指向 leader 的请求 id，`verifyKey` 记下该键），leader 的 runner 只调用一次验证命令。leader 终结后，每个 follower 用自己的 runner 从 leader 的 terminal result 取共享 gate，写自己票的 `verification:<task>` 执行条目与状态转换（各票各自的 result / record），不重跑命令；共享失败时 leader 与每个 follower 各自记一条 verification 失败并 `blocked`，各自仍可 retry。正在运行的共享验证在新请求到达时立即挂靠（该请求一提交即成为 running follower），不等下一个 verify 周期；已排队的同键请求在 leader 认领时一起挂上。不同 HEAD 的键不同，不共享；排队中的 verify 在认领时重新解析当前 HEAD，HEAD 变了就按新键开始（或挂靠）验证，不复用旧 HEAD 的结果。共享 run 终结后组即关闭，同 HEAD 的后续新请求会重新跑一次验证。重启用 `start()` 把 running 放回 queued 时清掉 `verifyLeader` / `verifyKey`，按当前 HEAD 重新判。`verify` lane 仍一次只跑一个 leader，`integrate` / `worktree` 的语义不变。
+
+测试：`test/integration-queue.test.ts` 覆盖同键共享、在跑加入、排队加入、不同 HEAD、共享失败与重启；`test/host/task-verification-closeout.test.mjs` 用真实 Host 验证两张票共享一次命令、共享失败都 blocked 且各自可再 retry 到 done。
+
 ### 按域注册（`src/register/`）
 
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -26,7 +26,7 @@ const disposers = []
 let adapterCounter = 0
 let verifyCommand
 
-const VERIFY_SCRIPT = `import { appendFileSync, readFileSync } from 'node:fs'
+const VERIFY_SCRIPT = `import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 const cwd = process.cwd()
@@ -37,6 +37,16 @@ try {
 } catch {}
 const mode = control.default ?? 'pass'
 appendFileSync(join(workspace, '.verify-runs'), basename(cwd) + '\\n')
+if (mode === 'gate-fail' || mode === 'gate-pass') {
+  while (!existsSync(join(workspace, '.verify-release'))) {
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  if (mode === 'gate-fail') {
+    process.stderr.write('shared verification failed intentionally\\n')
+    process.exit(1)
+  }
+  process.exit(0)
+}
 if (mode === 'bump-always') {
   execFileSync('git', [
     '-c', 'user.name=Verification Race',
@@ -434,4 +444,132 @@ test('a closeout verification whose HEAD keeps moving is superseded, not failed,
   assert.equal(workerStarts.length, 2, 'the verification-only re-run dispatched no Worker again')
   assert.equal((await verificationRuns(workspace)).length, 3)
   assert.match(await readFile(secondTicketPath, 'utf8'), /^\*\*Execution:\*\* done$/m)
+})
+
+/** Async poll helper for the queue state of one test workspace. */
+async function waitForCondition(predicate, label, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+/** The verify requests persisted for one test Workspace. */
+async function verifyQueueRequests(workspace) {
+  const state = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json'), 'utf8'))
+  return (state.workspaces[workspace]?.requests ?? []).filter(request => request.kind === 'verify')
+}
+
+test('two verification retries on the same HEAD share one verify run; a shared failure blocks both and both stay retryable', async () => {
+  const provider = nextProvider('shared-head')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+    'demo/02': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-shared-head', provider)
+  await writeTicket(workspace, '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeTicket(workspace, '02-second.md', ticketBody('02', 'Second widget'))
+  const ticketOnePath = join(workspace, '.scratch', 'demo', 'issues', '01-build-widget.md')
+  const ticketTwoPath = join(workspace, '.scratch', 'demo', 'issues', '02-second.md')
+  const controlPath = join(workspace, '.verify-control.json')
+  const releasePath = join(workspace, '.verify-release')
+  await writeFile(controlPath, JSON.stringify({ default: 'fail' }), 'utf8')
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent)
+  const first = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId: firstGrant,
+    plan: [runPlan('demo', '01'), runPlan('demo', '02')],
+  })
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-failed')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'])
+
+  // The closeout failure blocked only the last integrated ticket. Record the
+  // same verification-blocked state for the first ticket so both tickets wait
+  // on verification at the same HEAD.
+  const blocked = await callTool(ctx, agent, 'superagent_task', {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'blocked',
+    summary: 'Post-integration verification failed for Task demo/01: fixture',
+    reference: 'verification:demo/01',
+  })
+  assert.equal(blocked.isError, false, blocked.text)
+  const beforeSecondRun = await readFile(ticketOnePath, 'utf8')
+  await writeFile(ticketOnePath,
+    beforeSecondRun.replace(/^\*\*Execution:\*\* done$/m, '**Execution:** blocked'), 'utf8')
+
+  // Both tickets retry at the same HEAD; the command waits so the second
+  // request is guaranteed to arrive while the first one is still running.
+  await writeFile(controlPath, JSON.stringify({ default: 'gate-fail' }), 'utf8')
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent)
+  const secondPending = callTool(ctx, agent, RUN_TOOL, {
+    action: 'start', feature: 'demo', grantId: secondGrant, plan: [],
+  })
+  await waitForCondition(async () => (await verifyQueueRequests(workspace))
+    .filter(request => request.closeout !== true).length === 2, 'both retry verify requests')
+  await writeFile(releasePath, 'go', 'utf8')
+  const second = await secondPending
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'stopped')
+  assert.equal(second.result.value.stopReason, 'verification-failed')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'both tickets shared one verify command, which failed once')
+
+  const retriesAfterFailure = (await verifyQueueRequests(workspace)).filter(request => request.closeout !== true)
+  assert.equal(retriesAfterFailure.length, 2)
+  const leader = retriesAfterFailure.find(request => request.verifyLeader === undefined)
+  const follower = retriesAfterFailure.find(request => request.verifyLeader !== undefined)
+  assert.ok(leader !== undefined, 'one retry request led the shared verification')
+  assert.ok(follower !== undefined, 'the other retry request joined it as a follower')
+  assert.equal(follower.verifyLeader, leader.id)
+  assert.equal(follower.verifyKey, leader.verifyKey)
+  assert.equal(leader.status, 'blocked')
+  assert.equal(follower.status, 'blocked', 'the shared failure blocked the follower as well')
+  for (const [path, taskId] of [[ticketOnePath, 'demo/01'], [ticketTwoPath, 'demo/02']]) {
+    const text = await readFile(path, 'utf8')
+    assert.match(text, /^\*\*Execution:\*\* blocked$/m)
+    const latest = executionEntries(text).at(-1)
+    assert.equal(latest.reference, `verification:${taskId}`, 'each ticket has its own verification record')
+    assert.equal(latest.status, 'blocked')
+    assert.match(text, /Post-integration verification failed/)
+  }
+
+  // Both blocked tickets remain retryable: the next authorization runs one
+  // shared passing verification through the same gate and both become done.
+  await rm(releasePath, { force: true })
+  await writeFile(controlPath, JSON.stringify({ default: 'gate-pass' }), 'utf8')
+  await followupUser(agent, 'run this feature')
+  const thirdGrant = await issueGrant(agent)
+  const thirdPending = callTool(ctx, agent, RUN_TOOL, {
+    action: 'start', feature: 'demo', grantId: thirdGrant, plan: [],
+  })
+  await waitForCondition(async () => (await verifyQueueRequests(workspace))
+    .filter(request => request.closeout !== true).length === 4, 'both retry verify requests again')
+  await writeFile(releasePath, 'go again', 'utf8')
+  const third = await thirdPending
+  assert.equal(third.isError, false, third.text)
+  assert.equal(third.result.value.status, 'completed')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a', 'repo-a'],
+    'the two blocked tickets shared one passing verify command')
+  assert.equal(workerStarts.length, 2, 'verification-only retries dispatched no Worker again')
+  for (const [path, taskId] of [[ticketOnePath, 'demo/01'], [ticketTwoPath, 'demo/02']]) {
+    const text = await readFile(path, 'utf8')
+    assert.match(text, /^\*\*Execution:\*\* done$/m)
+    const verification = executionEntries(text)
+      .filter(entry => entry.reference === `verification:${taskId}`).at(-1)
+    assert.equal(verification?.status, 'done')
+    assert.match(text, /Post-integration verification passed for repository "repo-a"/)
+  }
 })

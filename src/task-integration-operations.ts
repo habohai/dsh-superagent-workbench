@@ -63,6 +63,8 @@ import type {
   IntegrationQueueProgressReporter,
   IntegrationQueueRequest,
   IntegrationQueueRequestKind,
+  IntegrationQueueResult,
+  IntegrationQueueVerifyTarget,
 } from './integration-queue.js'
 import { orchestratorScopes } from './orchestrator.js'
 import type { VerificationConfig } from './config.js'
@@ -334,6 +336,35 @@ function needsIntegrationEvidence(
   return !task.executionEntries.some(entry => (
     entry.status === 'done' && entry.reference === `integration:${task.id}`
   ))
+}
+
+/**
+ * Read the shared verification gate out of the leader queue request's result.
+ * Returns undefined when the leader ended before producing a verification
+ * gate (for example it threw), so the follower runs its own verification.
+ */
+function sharedVerificationGate(result: IntegrationQueueResult): VerificationGateResult | undefined {
+  const payload = result.payload as Partial<TaskVerificationResult> | undefined
+  if (payload === undefined || payload === null || typeof payload !== 'object') return undefined
+  const outcome = payload.outcome
+  if (outcome !== 'passed' && outcome !== 'failed' && outcome !== 'skipped'
+    && outcome !== 'not-configured' && outcome !== 'superseded') return undefined
+  if (!Array.isArray(payload.repos) || !Array.isArray(payload.verification)
+    || !Array.isArray(payload.unresolved)) return undefined
+  const verifiedCommits = payload.verifiedCommits
+  return {
+    outcome,
+    repos: payload.repos.map(repo => ({
+      ...repo,
+      ...(repo.headMoves === undefined ? {} : { headMoves: repo.headMoves.map(move => ({ ...move })) }),
+      ...(repo.dirtyPaths === undefined ? {} : { dirtyPaths: [...repo.dirtyPaths] }),
+    })),
+    verification: [...payload.verification],
+    unresolved: [...payload.unresolved],
+    message: typeof payload.message === 'string' ? payload.message : '',
+    ...(typeof payload.verifiedCommit === 'string' ? { verifiedCommit: payload.verifiedCommit } : {}),
+    ...(verifiedCommits === undefined ? {} : { verifiedCommits: { ...verifiedCommits } }),
+  }
 }
 
 export function isWorkerReportEntry(entry: ExecutionEntry): boolean {
@@ -636,6 +667,13 @@ export function createTaskIntegrationOperations(
     requestId?: string | undefined
     /** Reports phase/detail/output while the verification command runs. */
     onProgress?: IntegrationQueueProgressReporter | undefined
+    /**
+     * Gate of a verification another request already ran for the same
+     * (workspace, repo, HEAD). Present when this request joined that shared
+     * verification: no command runs here and only this ticket's own record and
+     * state transition are written.
+     */
+    sharedGate?: VerificationGateResult | undefined
   }): Promise<TaskVerificationResult> {
     const { root, agent, feature, task } = input
     const signal = input.signal
@@ -648,16 +686,23 @@ export function createTaskIntegrationOperations(
         { task: task.id, execution: task.execution },
       )
     }
-    const recovered = await recoverVerificationPacket(task)
-    const resources = recovered.packet.resources.repos.filter(resource => (
-      input.repos === undefined || input.repos.includes(resource.repo)
-    ))
+    const recovered = input.sharedGate === undefined ? await recoverVerificationPacket(task) : undefined
+    const resources = recovered === undefined
+      ? []
+      : recovered.packet.resources.repos.filter(resource => (
+        input.repos === undefined || input.repos.includes(resource.repo)
+      ))
     const directive = task.verify
     const skipReason = directive?.skip === true && directive.reason !== undefined && directive.reason !== ''
       ? directive.reason
       : undefined
     let gate: VerificationGateResult
-    if (skipReason !== undefined) {
+    if (input.sharedGate !== undefined) {
+      // This request joined a shared verification of the same HEAD: reuse the
+      // leader's command outcome and evidence, record this ticket's own
+      // execution entry and state transition below, and run no command again.
+      gate = input.sharedGate
+    } else if (skipReason !== undefined) {
       gate = verificationGateResult(resources.map(resource => ({
         repo: resource.repo,
         requirementPath: resource.requirementWorktree,
@@ -1870,9 +1915,56 @@ export function createTaskIntegrationOperations(
     return principal
   }
 
+  /**
+   * Resolve the shared-verification key of a verify request from the current
+   * requirement HEADs: `(workspace, repo, HEAD)` for every repository the
+   * request would verify. A ticket-declared skip or a closeout request whose
+   * timing is not `closeout` runs no command, so neither takes part in
+   * sharing. An unreadable task/HEAD or an ineligible ticket also returns
+   * undefined and the request runs (and records) on its own.
+   */
+  async function resolveVerifySharingKey(target: IntegrationQueueVerifyTarget): Promise<string | undefined> {
+    try {
+      const agent = queuePrincipal(target.workspace)
+      const read = await tasks.read({ agent, feature: target.feature, task: target.task })
+      if (read.workspace !== target.workspace) return undefined
+      const task = read.task
+      const directive = task.verify
+      if (directive?.skip === true && directive.reason !== undefined && directive.reason !== '') return undefined
+      if (!isVerificationBlockedTask(task) && !(target.closeout === true && task.execution === 'done')) return undefined
+      if (target.closeout === true) {
+        const resolved = await resolveWorkspaceVerifyConfig({ workspace: target.workspace, profile: verifyConfig })
+        if (resolved.source !== 'invalid' && resolved.config.timing !== 'closeout') return undefined
+      }
+      const recovered = await recoverVerificationPacket(task)
+      const resources = recovered.packet.resources.repos.filter(resource => (
+        target.repos === undefined || target.repos.includes(resource.repo)
+      ))
+      if (resources.length === 0) return undefined
+      const pairs: string[] = []
+      for (const resource of resources) {
+        const head = await git.run(['rev-parse', 'HEAD'], { cwd: resource.requirementWorktree })
+        const commit = head.stdout.trim()
+        if (commit === '') return undefined
+        pairs.push(`${resource.repo}@${commit}`)
+      }
+      pairs.sort()
+      return `${target.workspace}\u0000${pairs.join('\u0000')}`
+    } catch (error) {
+      ctx.logger.warn(
+        'superagent: could not resolve the shared verification key for %s/%s: %o',
+        target.feature,
+        target.task,
+        error,
+      )
+      return undefined
+    }
+  }
+
   const queue = new IntegrationQueue({
     ...(deps.outputTailLines === undefined ? {} : { outputTailLines: deps.outputTailLines }),
-    runner: async (request, progress) => {
+    verifyKeyResolver: resolveVerifySharingKey,
+    runner: async (request, progress, context) => {
       const agent = queuePrincipal(request.workspace)
       if (request.kind === 'worktree') {
         await progress({ phase: 'preparing', detail: 'create task worktree' })
@@ -1918,6 +2010,10 @@ export function createTaskIntegrationOperations(
           `The integration queue Workspace changed from ${request.workspace} to ${read.workspace} while verifying the Task.`,
         )
       }
+      const sharedVerification = context?.sharedVerification
+      const sharedGate = sharedVerification === undefined
+        ? undefined
+        : sharedVerificationGate(sharedVerification.result)
       const verified = await verifyTaskInternal({
         root: request.workspace,
         agent,
@@ -1926,6 +2022,7 @@ export function createTaskIntegrationOperations(
         requestId: request.id,
         ...(request.repos === undefined ? {} : { repos: request.repos }),
         ...(request.closeout === undefined ? {} : { closeout: request.closeout }),
+        ...(sharedGate === undefined ? {} : { sharedGate }),
         onProgress: progress,
       })
       return {
