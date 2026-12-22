@@ -15,6 +15,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import type {} from '@deepseek-ai/dsh-subagent'
 import { inspectWorkspaceLayout, parseWorkspaceIndex, scaffoldWorkspace } from './workspace-layout.js'
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
 import {
@@ -22,6 +23,7 @@ import {
   FEATURE_ARCHIVE_ROOT_DIRECTORY,
   FEATURE_ARCHIVE_SUMMARY_NAME,
   buildFeatureSummary,
+  featureArchiveSessionIds,
   hasArchivedFeatureContent,
   moveFeatureContentToArchive,
   readFeatureArchiveMarker,
@@ -33,7 +35,9 @@ import {
 import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStateOperations } from './feature-state.js'
 import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
-import type { TaskOperations } from './task-operations.js'
+import type { TaskOperations, TaskView } from './task-operations.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import { readFixedOrchestrator } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { workspacesBoundToSession } from './domain-lead-binding.js'
@@ -165,6 +169,22 @@ export interface FeatureArchiveInput {
   signal?: AbortSignal
 }
 
+/** One Session the Host refused to archive / unarchive while the feature archive still succeeded. */
+export interface FeatureArchiveSessionFailure {
+  sessionId: string
+  message: string
+}
+
+/** What the Host Session archive / unarchive sweep did for one feature. */
+export interface FeatureArchiveSessionResult {
+  /** Every Session id targeted: the fixed orchestrator plus its Worker Sessions. */
+  sessionIds: string[]
+  /** Session ids the Host accepted for archive (archive-feature) or unarchive (unarchive-feature). */
+  appliedSessionIds: string[]
+  /** Sessions that could not be processed; the feature archive itself still succeeded. */
+  failures: FeatureArchiveSessionFailure[]
+}
+
 /** Result of archiving or restoring one feature. */
 export interface FeatureArchiveResult {
   workspace: WorkspaceSummary
@@ -175,6 +195,8 @@ export interface FeatureArchiveResult {
   archivedAt?: string
   /** The bound Domain Lead Session id recorded in the marker, when one exists. */
   archivedBy?: string
+  /** Host Session archive facts; absent when the feature had no associated Session. */
+  sessionArchive?: FeatureArchiveSessionResult
   message: string
 }
 
@@ -891,6 +913,140 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
   }
 
   /**
+   * Collect every Session associated with one feature's archive: its fixed
+   * orchestrator Session plus every Worker Session known from the tickets
+   * (all `## Executions` entries, so historical runs count too), the run
+   * record's Worker references and the orchestrator's DSH subagent catalogs.
+   *
+   * Reads are best-effort: a missing or malformed auxiliary state file never
+   * prevents the existing feature-archive flow from running.
+   */
+  async function archiveSessionTargets(
+    root: string,
+    feature: string,
+    tasks: readonly TaskView[],
+  ): Promise<string[]> {
+    let orchestratorId: string | undefined
+    try {
+      orchestratorId = (await readFixedOrchestrator(root, feature))?.sessionId
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the fixed orchestrator for %s failed: %o', feature, error)
+    }
+    const workerIds: (string | undefined)[] = []
+    for (const task of tasks) {
+      workerIds.push(task.worker)
+      for (const entry of task.executionEntries) workerIds.push(entry.worker)
+    }
+    try {
+      const record = (await new WorkspaceRunStore().read()).runs[workspaceRunStateKey(root, feature)]
+      if (record !== undefined) {
+        for (const result of Object.values(record.progress?.tasks ?? {})) workerIds.push(result.worker)
+        for (const task of Object.values(record.tasks ?? {})) workerIds.push(task.lastWorker)
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run record for %s failed while collecting sessions: %o', feature, error)
+    }
+    const descendantIds: string[] = []
+    if (orchestratorId !== undefined && typeof ctx.subagents?.listDescendants === 'function') {
+      try {
+        const rows = await ctx.subagents.listDescendants(SessionId(orchestratorId))
+        for (const row of rows) {
+          if (row.kind === 'child') descendantIds.push(String(row.id))
+        }
+      } catch (error) {
+        ctx.logger.warn('superagent: listing descendant sessions of orchestrator %s failed: %o', orchestratorId, error)
+      }
+    }
+    return featureArchiveSessionIds({ orchestratorId, workerIds, descendantIds })
+  }
+
+  /**
+   * Call the DSH Host's Session archive / unarchive API for every Session of
+   * one feature. One refused Session is recorded and the remaining Sessions
+   * are still tried; this function never throws, so the feature-archive flow
+   * (marker moves, unarchive restore) is never broken by a Session failure.
+   */
+  async function sweepFeatureSessions(
+    feature: string,
+    sessionIds: readonly string[],
+    direction: 'archive' | 'unarchive',
+  ): Promise<FeatureArchiveSessionResult> {
+    const appliedSessionIds: string[] = []
+    const failures: FeatureArchiveSessionFailure[] = []
+    const registry = ctx.workspaceRegistry
+    const run = direction === 'archive' ? registry?.archiveSession : registry?.unarchiveSession
+    if (typeof run === 'function') {
+      for (const sessionId of sessionIds) {
+        try {
+          if (direction === 'archive') await registry.archiveSession(SessionId(sessionId))
+          else await registry.unarchiveSession(SessionId(sessionId))
+          appliedSessionIds.push(sessionId)
+        } catch (error) {
+          failures.push({ sessionId, message: failureMessage(error) })
+          ctx.logger.warn(
+            'superagent: Host %s session %s for feature %s failed: %o',
+            direction, sessionId, feature, error,
+          )
+        }
+      }
+    }
+    return { sessionIds: [...sessionIds], appliedSessionIds, failures }
+  }
+
+  /**
+   * One readable sentence describing a Session archive sweep, appended to the
+   * feature archive / unarchive message. Failures are named but never turned
+   * into an error: the feature archive itself already succeeded.
+   */
+  function featureSessionArchiveNote(
+    outcome: FeatureArchiveSessionResult,
+    verb: 'Archived' | 'Unarchived',
+  ): string {
+    const parts: string[] = []
+    if (outcome.appliedSessionIds.length > 0) {
+      parts.push(`${verb} ${outcome.appliedSessionIds.length} associated Session(s) through the Host session archive.`)
+    }
+    if (outcome.failures.length > 0) {
+      parts.push(
+        `The Host session archive could not ${verb === 'Archived' ? 'archive' : 'unarchive'} `
+        + `${outcome.failures.length} Session(s): `
+        + outcome.failures.map(failure => `${failure.sessionId} (${failure.message})`).join('; ') + '.',
+      )
+    }
+    return parts.join(' ')
+  }
+
+  /**
+   * Collect the Sessions to restore after the cold feature content is back in
+   * the live directory. The marker's recorded ids come first, then the Session
+   * set re-derived from the restored tickets / orchestrator record; unarchiving
+   * an id that is not archived is a Host no-op, so the union is safe.
+   */
+  async function unarchiveRestoredSessions(
+    root: string,
+    feature: string,
+    input: FeatureArchiveInput,
+    recordedSessionIds: readonly string[] = [],
+  ): Promise<FeatureArchiveSessionResult> {
+    let targets: string[] = []
+    try {
+      const listing = await archiveTasks(operations).list({
+        agent: input.agent,
+        feature,
+        workspace: root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      targets = await archiveSessionTargets(root, feature, listing.tasks)
+    } catch (error) {
+      ctx.logger.warn('superagent: collecting the sessions to unarchive %s failed: %o', feature, error)
+    }
+    const sessionIds = featureArchiveSessionIds({
+      workerIds: [...recordedSessionIds, ...targets],
+    })
+    return await sweepFeatureSessions(feature, sessionIds, 'unarchive')
+  }
+
+  /**
    * Undo a partially applied migration: forget the plugin record and remove the
    * new Workspace (or empty an existing directory again). The old Workbench
    * directory is never touched and the acting Session's working directory was
@@ -1387,14 +1543,30 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       }
       const existing = await readFeatureArchiveMarker(root, feature)
       if (existing !== undefined) {
+        // The files are already compacted; re-archiving stays an idempotent
+        // file no-op, but still retries the Host Session sweep so a Session
+        // the Host refused earlier can be archived on a later call.
+        let retryTargets: string[] = []
+        try {
+          retryTargets = await archiveSessionTargets(root, feature, [])
+        } catch (error) {
+          ctx.logger.warn('superagent: collecting retry sessions for %s failed: %o', feature, error)
+        }
+        const sessionIds = featureArchiveSessionIds({
+          workerIds: [...(existing.sessionIds ?? []), ...retryTargets],
+        })
+        const sessionArchive = await sweepFeatureSessions(feature, sessionIds, 'archive')
+        const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
         return {
           workspace: binding.workspace,
           feature,
           archived: true,
           ...(existing.archivedAt === undefined ? {} : { archivedAt: existing.archivedAt }),
           ...(existing.archivedBy === undefined ? {} : { archivedBy: existing.archivedBy }),
+          ...(sessionIds.length === 0 ? {} : { sessionArchive }),
           message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker, `
-            + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`,
+            + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`
+            + (sessionNote === '' ? '' : ` ${sessionNote}`),
         }
       }
 
@@ -1435,31 +1607,27 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         },
       })
 
+      // Collect the Sessions while the tickets are still live: their full
+      // Execution histories name every historical Worker, and the fixed
+      // orchestrator record names the Session whose subagent catalog holds
+      // them. Collection is best-effort: it must never block the archive flow.
+      let sessionIds: string[] = []
+      try {
+        sessionIds = await archiveSessionTargets(root, feature, listing.tasks)
+      } catch (error) {
+        ctx.logger.warn('superagent: collecting the sessions to archive with %s failed: %o', feature, error)
+      }
+
       let moved
+      let marker
       try {
         moved = await moveFeatureContentToArchive(root, feature)
         await writeFeatureArchiveSummary(root, feature, summary)
-        const marker = await writeFeatureArchiveMarker(root, feature, {
+        marker = await writeFeatureArchiveMarker(root, feature, {
           archivedAt,
           archivedBy: String(input.agent.session.header.id),
+          sessionIds,
         })
-        const movedParts = [
-          ...(moved.spec ? ['spec.md'] : []),
-          ...(moved.issues ? ['issues/'] : []),
-        ]
-        return {
-          workspace: binding.workspace,
-          feature,
-          archived: true,
-          archivedAt: marker.archivedAt,
-          archivedBy: marker.archivedBy,
-          message: `Archived feature ${JSON.stringify(feature)}: compacted it into `
-            + `.scratch/${FEATURE_ARCHIVE_ROOT_DIRECTORY}/${feature}/${FEATURE_ARCHIVE_SUMMARY_NAME}`
-            + `${movedParts.length === 0 ? '' : `, moved ${movedParts.join(' and ')} there`}`
-            + `, and wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
-            + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
-            + 'The archived content is cold storage: full reads skip it, search still finds it.',
-        }
       } catch (error) {
         // A partial move must not leave the live feature looking empty while
         // no marker marks it archived. Put back whatever moved; the summary is
@@ -1470,6 +1638,32 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           // The original failure is the useful one; keep it.
         }
         throw error
+      }
+
+      // Only after the feature is durably archived do we ask the Host to
+      // archive its Sessions, so a refused / failed feature archive never
+      // archives a Session. A Session failure is reported, not thrown: the
+      // existing feature archive already succeeded.
+      const sessionArchive = await sweepFeatureSessions(feature, sessionIds, 'archive')
+      const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
+      const movedParts = [
+        ...(moved.spec ? ['spec.md'] : []),
+        ...(moved.issues ? ['issues/'] : []),
+      ]
+      return {
+        workspace: binding.workspace,
+        feature,
+        archived: true,
+        archivedAt: marker.archivedAt,
+        archivedBy: marker.archivedBy,
+        ...(sessionIds.length === 0 ? {} : { sessionArchive }),
+        message: `Archived feature ${JSON.stringify(feature)}: compacted it into `
+          + `.scratch/${FEATURE_ARCHIVE_ROOT_DIRECTORY}/${feature}/${FEATURE_ARCHIVE_SUMMARY_NAME}`
+          + `${movedParts.length === 0 ? '' : `, moved ${movedParts.join(' and ')} there`}`
+          + `, and wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
+          + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
+          + 'The archived content is cold storage: full reads skip it, search still finds it.'
+          + (sessionNote === '' ? '' : ` ${sessionNote}`),
       }
     },
 
@@ -1487,12 +1681,16 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         // leftover; do not pretend it is active content.
         if (await hasArchivedFeatureContent(root, feature)) {
           const restored = await restoreFeatureContentFromArchive(root, feature)
+          const sessionArchive = await unarchiveRestoredSessions(root, feature, input)
+          const sessionNote = featureSessionArchiveNote(sessionArchive, 'Unarchived')
           return {
             workspace: binding.workspace,
             feature,
             archived: false,
+            ...(sessionArchive.sessionIds.length === 0 ? {} : { sessionArchive }),
             message: `Feature ${JSON.stringify(feature)} had no archive marker but had cold-stored content; `
-              + `restored ${describeRestored(restored)}.`,
+              + `restored ${describeRestored(restored)}.`
+              + (sessionNote === '' ? '' : ` ${sessionNote}`),
           }
         }
         return {
@@ -1502,15 +1700,23 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           message: `Feature ${JSON.stringify(feature)} was not archived; no archive marker was present.`,
         }
       }
+      const recordedSessionIds = existing.sessionIds ?? []
       const restored = await restoreFeatureContentFromArchive(root, feature)
+      // The marker recorded the Session set at archive time; the restored
+      // tickets and the fixed orchestrator record let a legacy marker without
+      // that list (and any Session added later) still be restored.
+      const sessionArchive = await unarchiveRestoredSessions(root, feature, input, recordedSessionIds)
       await removeFeatureArchiveMarker(root, feature)
+      const sessionNote = featureSessionArchiveNote(sessionArchive, 'Unarchived')
       return {
         workspace: binding.workspace,
         feature,
         archived: false,
+        ...(sessionArchive.sessionIds.length === 0 ? {} : { sessionArchive }),
         message: `Unarchived feature ${JSON.stringify(feature)}: removed its archive marker`
           + `${restored.spec || restored.issues ? ` and restored ${describeRestored(restored)}` : ''}`
-          + `${restored.summary ? `; ${FEATURE_ARCHIVE_SUMMARY_NAME} was removed with the archive directory` : ''}.`,
+          + `${restored.summary ? `; ${FEATURE_ARCHIVE_SUMMARY_NAME} was removed with the archive directory` : ''}.`
+          + (sessionNote === '' ? '' : ` ${sessionNote}`),
       }
     },
 

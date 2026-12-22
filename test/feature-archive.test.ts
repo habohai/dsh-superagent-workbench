@@ -10,6 +10,7 @@ import {
   FEATURE_SUMMARY_SECTIONS,
   buildFeatureSummary,
   featureArchiveDirectoryPath,
+  featureArchiveSessionIds,
   featureArchiveSummaryPath,
   featureArchivedIssuesPath,
   featureArchivedSpecPath,
@@ -17,6 +18,7 @@ import {
   isFeatureArchiveDirectoryName,
   isFeatureArchived,
   moveFeatureContentToArchive,
+  readFeatureArchiveMarker,
   restoreFeatureContentFromArchive,
   writeFeatureArchiveMarker,
 } from '../src/feature-archive.js'
@@ -181,4 +183,39 @@ test('a legacy marker without a cold copy still reports archived', async () => {
   const entries = await readdir(join(root, '.scratch'))
   assert.deepEqual(entries, ['legacy'])
   assert.equal(Buffer.from(await readFile(join(root, '.scratch', 'legacy', '.archive.json'))).length > 0, true)
+})
+
+test('featureArchiveSessionIds keeps the orchestrator first and de-duplicates Worker references', () => {
+  assert.deepEqual(
+    featureArchiveSessionIds({
+      orchestratorId: ' orch-1 ',
+      workerIds: ['worker-1', 'none', '', 'orch-1', 'worker-2', undefined],
+      descendantIds: ['worker-2', 'worker-3'],
+    }),
+    ['orch-1', 'worker-1', 'worker-2', 'worker-3'],
+  )
+  assert.deepEqual(
+    featureArchiveSessionIds({ workerIds: ['none', ' NONE ', undefined, '  '] }),
+    [],
+    'the none placeholder never becomes a Session id',
+  )
+  assert.deepEqual(featureArchiveSessionIds({}), [])
+})
+
+test('the archive marker round-trips the recorded Session ids and ignores non-strings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'feature-archive-session-marker-'))
+  await mkdir(join(root, '.scratch', 'demo'), { recursive: true })
+  await writeFeatureArchiveMarker(root, 'demo', {
+    archivedBy: 'planning-session',
+    sessionIds: ['orch-1', 'worker-1'],
+  })
+  const read = await readFeatureArchiveMarker(root, 'demo')
+  assert.deepEqual(read?.sessionIds, ['orch-1', 'worker-1'])
+
+  const markerPath = join(root, '.scratch', 'demo', '.archive.json')
+  const raw = JSON.parse(await readFile(markerPath, 'utf8')) as Record<string, unknown>
+  raw.sessionIds = ['orch-1', '', 7, null, 'worker-1']
+  await writeFile(markerPath, JSON.stringify(raw), 'utf8')
+  assert.deepEqual((await readFeatureArchiveMarker(root, 'demo'))?.sessionIds, ['orch-1', 'worker-1'],
+    'blank and non-string entries are dropped from a hand-written marker')
 })
