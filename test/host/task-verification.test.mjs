@@ -26,6 +26,16 @@ const handles = []
 const disposers = []
 let adapterCounter = 0
 let verifyCommand
+let workspaceVerifyCommand
+
+const WORKSPACE_VERIFY_SCRIPT = `import { appendFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+const cwd = process.cwd()
+const tag = process.argv[2] ?? 'workspace'
+appendFileSync(join(dirname(cwd), '.workspace-verify-runs'), tag + ':' + basename(cwd) + '\\n')
+process.stdout.write('workspace verify ' + tag + ' for ' + basename(cwd) + '\\n')
+process.exit(0)
+`
 
 const VERIFY_SCRIPT = `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -127,6 +137,10 @@ before(async () => {
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
   verifyCommand = `${shellQuote(process.execPath)} ${shellQuote(scriptPath)}`
+  const workspaceScriptPath = join(scriptDir, 'workspace-verify.mjs')
+  await writeFile(workspaceScriptPath, WORKSPACE_VERIFY_SCRIPT, 'utf8')
+  workspaceVerifyCommand = (tag) =>
+    `${shellQuote(process.execPath)} ${shellQuote(workspaceScriptPath)} ${shellQuote(tag)}`
   await ctx.plugin(pluginModule, pluginModule.Config({
     verify: {
       timing: 'each',
@@ -243,6 +257,25 @@ async function verificationRuns(workspace) {
 
 async function setVerifyControl(workspace, control) {
   await writeFile(join(workspace, '.verify-control.json'), JSON.stringify(control), 'utf8')
+}
+
+async function writeWorkspaceVerifyConfig(workspace, config) {
+  await writeRawWorkspaceVerifyConfig(workspace, JSON.stringify(config))
+}
+
+async function writeRawWorkspaceVerifyConfig(workspace, text) {
+  await mkdir(join(workspace, '.scratch'), { recursive: true })
+  await writeFile(join(workspace, '.scratch', 'verify-config.json'), text, 'utf8')
+}
+
+async function workspaceVerificationRuns(workspace) {
+  try {
+    const text = await readFile(join(workspace, '.workspace-verify-runs'), 'utf8')
+    return text.split('\n').filter(line => line !== '')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
 }
 
 async function pathExists(path) {
@@ -1226,4 +1259,97 @@ test('a verify lock held past its queue heartbeat timeout is stalled and enters 
   assert.equal(fresh.isError, false, fresh.text)
   assert.equal(fresh.result.value.tasks.some(task => task.id === `verify-lock-stalled:${requestId}`), false,
     'a fresh queue heartbeat means the holder is not stalled')
+})
+
+test('a Workspace verify-config.json overrides the profile timing and per-slot command/timeoutMs', async () => {
+  const provider = nextProvider('workspace-file')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-workspace-file', ['repo-a', 'repo-b'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await writeWorkspaceVerifyConfig(workspace, {
+    timing: 'each',
+    repos: {
+      'repo-a': { command: workspaceVerifyCommand('slot-a'), timeoutMs: 21_000 },
+      'repo-b': { command: workspaceVerifyCommand('slot-b'), timeoutMs: 22_000 },
+    },
+  })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01', ['repo-a', 'repo-b'])])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual((await workspaceVerificationRuns(workspace)).sort(), ['slot-a:repo-a', 'slot-b:repo-b'],
+    'each repo slot ran the command from the Workspace file')
+  assert.deepEqual(await verificationRuns(workspace), [], 'the profile verify commands did not run')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /Post-integration verification passed for repository "repo-a"/)
+  assert.match(ticket, /Post-integration verification passed for repository "repo-b"/)
+  assert.match(ticket, /workspace-verify\.mjs/)
+
+  const queueState = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json'), 'utf8'))
+  const integrated = (queueState.workspaces[workspace]?.requests ?? [])
+    .find(request => request.kind === 'integrate' && request.task === 'demo/01' && request.status === 'done')
+  const repoA = integrated?.result?.payload?.verification?.repos?.find(repo => repo.repo === 'repo-a')
+  const repoB = integrated?.result?.payload?.verification?.repos?.find(repo => repo.repo === 'repo-b')
+  assert.equal(repoA?.command, workspaceVerifyCommand('slot-a'))
+  assert.equal(repoA?.timeoutMs, 21_000, 'repo-a used its own timeoutMs')
+  assert.equal(repoB?.command, workspaceVerifyCommand('slot-b'))
+  assert.equal(repoB?.timeoutMs, 22_000, 'repo-b used its own timeoutMs')
+})
+
+test('a Workspace verify-config.json invalid config is a readable failure, never a silent skip', async () => {
+  const cases = [
+    { label: 'bad-json', text: '{ "timing": "each", ', expected: /not valid JSON/ },
+    {
+      label: 'empty-command',
+      text: JSON.stringify({ repos: { 'repo-a': { command: '   ', timeoutMs: 10_000 } } }),
+      expected: /needs a non-empty string command/,
+    },
+    {
+      label: 'non-positive-timeout',
+      text: JSON.stringify({ repos: { 'repo-a': { command: 'true', timeoutMs: 0 } } }),
+      expected: /needs a positive number timeoutMs/,
+    },
+  ]
+  for (const item of cases) {
+    const provider = nextProvider(`workspace-invalid-${item.label}`)
+    registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+    const { workspace, agent } = await createBoundWorkspaceWithRepos(
+      `verify-workspace-invalid-${item.label}`, ['repo-a'], provider)
+    const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+    await writeRawWorkspaceVerifyConfig(workspace, item.text)
+
+    await followupUser(agent, 'run this feature')
+    const grantId = await issueGrant(agent, 'demo')
+    const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+    assert.equal(result.isError, false, result.text)
+    assert.equal(result.result.value.status, 'stopped', item.label)
+    assert.equal(result.result.value.stopReason, 'verification-failed', item.label)
+    assert.match(result.result.value.stopMessage, /Invalid Workspace verification config/, item.label)
+    const ticket = await readFile(ticketPath, 'utf8')
+    assert.match(ticket, /^\*\*Execution:\*\* blocked$/m, item.label)
+    assert.match(ticket, /Invalid Workspace verification config/, item.label)
+    assert.match(ticket, /verify-config\.json/, item.label)
+    assert.match(ticket, item.expected, item.label)
+    assert.deepEqual(await verificationRuns(workspace), [], 'no command ran for the invalid config')
+  }
+})
+
+test('a workspace without verify-config.json falls back to the profile verify commands', async () => {
+  const provider = nextProvider('profile-fallback')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-profile-fallback', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'with no Workspace file the profile verify command still runs')
+  assert.deepEqual(await workspaceVerificationRuns(workspace), [])
 })
