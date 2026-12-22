@@ -60,20 +60,41 @@ interface DispatchFixture {
   results: WorkspaceRunTaskResult[]
   appended: unknown[]
   updated: Array<{ taskId: string; patch: Record<string, unknown> }>
+  workerCalls: string[]
+  worktreeCalls: string[]
 }
 
-function createFixture(execution: string): DispatchFixture {
+interface DispatchFixtureOptions {
+  /** Fields overriding the settled Ticket view. */
+  ticket?: Partial<TaskView>
+  /** Offer a repair so a non-done outcome would retry without the guard. */
+  repair?: boolean
+}
+
+function createFixture(execution: string, options: DispatchFixtureOptions = {}): DispatchFixture {
   const results: WorkspaceRunTaskResult[] = []
   const appended: unknown[] = []
   const updated: Array<{ taskId: string; patch: Record<string, unknown> }> = []
-  const ticket = settledTicket(execution)
+  const workerCalls: string[] = []
+  const worktreeCalls: string[] = []
+  const ticket = { ...settledTicket(execution), ...(options.ticket ?? {}) }
   const run = {
     rt: {
       ctx: { logger: { warn: () => {} } },
       taskPackets: { validate: async () => {} },
-      workers: { dispatch: async () => dispatchResult(execution) },
+      workers: {
+        dispatch: async (input: { taskId: string }) => {
+          workerCalls.push(input.taskId)
+          return dispatchResult(execution)
+        },
+      },
       tasks: { read: async () => ({ workspace: '/tmp/workspace', feature: 'demo', task: ticket }) },
-      integration: {},
+      integration: {
+        enqueueCreateWorktree: async (input: { task: string }) => {
+          worktreeCalls.push(input.task)
+          return { id: 'queue-1', status: 'queued' }
+        },
+      },
       context: {
         append: async (entry: unknown) => {
           appended.push(entry)
@@ -84,7 +105,11 @@ function createFixture(execution: string): DispatchFixture {
     input: {},
     agent: { id: 'test-agent' },
     feature: 'demo',
-    runControl: {},
+    runControl: {
+      hardStop: new AbortController(),
+      taskStops: new Map<string, AbortController>(),
+      taskWorkers: new Map<string, string>(),
+    },
     warnings: [],
     capacityWaits: new Map<string, string>(),
     attempts: new Map<string, number>([['demo/01', 1]]),
@@ -105,7 +130,7 @@ function createFixture(execution: string): DispatchFixture {
       results.push(result)
     },
   }
-  return { run, dispatch: createWorkerDispatch(run, helpers), results, appended, updated }
+  return { run, dispatch: createWorkerDispatch(run, helpers), results, appended, updated, workerCalls, worktreeCalls }
 }
 
 test('a non-done Worker execution never stops the whole run', async () => {
@@ -144,4 +169,90 @@ test('a non-done Worker execution never stops the whole run', async () => {
       'the run record first sees the dispatch result and then the final execution state',
     )
   }
+})
+
+/** A minimal valid Task Packet plan for the dispatch guards. */
+function planFor(): Parameters<ReturnType<typeof createWorkerDispatch>['beginDispatch']>[1] {
+  return {
+    task: 'demo/01',
+    goal: 'Build it.',
+    acceptance: ['It is built.'],
+    nonGoals: [],
+    repos: [{ repo: 'repo-a', writablePaths: ['src/task-01.ts'] }],
+    permissions: {
+      tools: [],
+      skills: [],
+      readBoundary: [],
+      writeBoundary: [],
+      whenToReportOrAsk: [],
+    },
+  } as unknown as Parameters<ReturnType<typeof createWorkerDispatch>['beginDispatch']>[1]
+}
+
+test('beginDispatch never queues a Ticket cancelled before dispatch', async () => {
+  const fixture = createFixture('dropped', { ticket: { stage: 'ended', waitsFor: undefined } })
+
+  await fixture.dispatch.beginDispatch('demo/01', planFor(), false)
+
+  assert.equal(fixture.worktreeCalls.length, 0, 'the cancelled Task gets no worktree request')
+  assert.equal(fixture.workerCalls.length, 0, 'the cancelled Task gets no Worker')
+  assert.equal(fixture.run.stop, undefined, 'the run keeps going for the other Tickets')
+  assert.match(fixture.run.warnings.join(' '), /was cancelled \(dropped\)/u)
+  assert.equal(fixture.run.plans.has('demo/01'), false)
+})
+
+test('a queued worktree request that completes after cancellation never dispatches a Worker', async () => {
+  const fixture = createFixture('blocked', {
+    ticket: { blockedCause: 'prerequisite-dropped' },
+  })
+  const request = {
+    id: 'queue-1',
+    status: 'done',
+    kind: 'integration',
+    repo: 'repo-a',
+    createdAt: '2026-12-22T00:00:00.000Z',
+  } as unknown as Parameters<ReturnType<typeof createWorkerDispatch>['applyWorktreeRequest']>[0]
+
+  await fixture.dispatch.applyWorktreeRequest(request, {
+    requestId: 'queue-1',
+    purpose: 'worktree',
+    taskId: 'demo/01',
+  })
+
+  assert.equal(fixture.workerCalls.length, 0, 'no Worker is started for the invalidated dependent')
+  assert.equal(fixture.run.stop, undefined)
+  assert.match(fixture.run.warnings.join(' '), /was cancelled \(prerequisite-dropped\)/u)
+})
+
+test('a dispatch error caused by cancellation is recorded, not turned into a run stop', async () => {
+  const fixture = createFixture('dropped', { ticket: { stage: 'ended', waitsFor: undefined } })
+  const item = {
+    taskId: 'demo/01',
+    error: new Error('Task demo/01 was cancelled before its Worker dispatch'),
+    plan: planFor(),
+  }
+
+  await fixture.dispatch.handleSettled(item)
+
+  assert.equal(fixture.run.stop, undefined, 'the cancellation must not stop the run')
+  assert.equal(fixture.results.length, 1)
+  assert.equal(fixture.results[0]?.outcome, 'cancelled')
+  assert.equal(fixture.results[0]?.execution, 'dropped')
+  assert.match(fixture.results[0]?.message ?? '', /hard-stopped/u)
+  assert.deepEqual(fixture.updated.at(-1)?.patch.lastOutcome, 'cancelled')
+})
+
+test('a hard-stopped running dependent is not integrated or retried', async () => {
+  const fixture = createFixture('blocked', {
+    ticket: { blockedCause: 'prerequisite-dropped' },
+  })
+
+  await fixture.dispatch.handleDispatchResult('demo/01', dispatchResult('blocked'), true, planFor())
+
+  assert.equal(fixture.run.stop, undefined, 'one cancelled dependent does not stop the run')
+  assert.equal(fixture.run.integrationDue.has('demo/01'), false, 'a cancelled dependent is never integrated')
+  assert.equal(fixture.results[0]?.outcome, 'cancelled')
+  assert.equal(fixture.results[0]?.execution, 'blocked')
+  assert.match(fixture.results[0]?.message ?? '', /prerequisite-dropped/u)
+  assert.deepEqual(fixture.updated.at(-1)?.patch.lastOutcome, 'cancelled')
 })

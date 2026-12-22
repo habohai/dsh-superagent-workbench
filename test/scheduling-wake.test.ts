@@ -238,7 +238,22 @@ test('the derived-graph diff reports every ticket change kind, including spec De
     ...base,
     tickets: base.tickets.map(ticket => ticket.id === 'demo/03' ? { ...ticket, blockedBy: '02' } : ticket),
   })
-  assert.deepEqual(blockers.map(change => change.kind), ['ticket-blockers'])
+  assert.deepEqual(blockers.map(change => change.kind), ['ticket-blockers'],
+    'adding a Blocked by edge writes a wake like every other ticket change')
+
+  const cancelled = diffSchedulingSnapshots(base, {
+    ...base,
+    tickets: base.tickets.map(ticket => ticket.id === 'demo/03' ? { ...ticket, execution: 'dropped' } : ticket),
+  })
+  assert.deepEqual(cancelled.map(change => change.kind), ['ticket-cancelled'],
+    'a cancelled (dropped) ticket is its own wake kind so an in-flight run re-reads the graph')
+
+  const reverted = diffSchedulingSnapshots(base, {
+    ...base,
+    tickets: base.tickets.map(ticket => ticket.id === 'demo/03' ? { ...ticket, execution: 'draft' } : ticket),
+  })
+  assert.deepEqual(reverted.map(change => change.kind), ['ticket-draft'],
+    'returning a finalised ticket to draft writes a wake too')
 
   const dependencies = diffSchedulingSnapshots(base, { ...base, dependsOn: ['ui-gaps'] })
   assert.deepEqual(dependencies.map(change => change.kind), ['feature-dependencies'])

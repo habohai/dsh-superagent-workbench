@@ -91,7 +91,7 @@
 ### 运行中吸收中途定稿的票（agent-robustness/34）
 
 - 在飞的 run 不再等当前集成 / 验证排空才看见中途定稿的票，计划外的新票也不再停掉整条 run。run 阻塞在 `waiting-integration` 时，循环把排队请求与调度唤醒 tick（`src/scheduling-wake.ts`）一起 race，并按配置的 `run.heartbeatIntervalMs` 节奏重读派生图（票图 + spec 的 `Depends on`）。排队中的验证既不取消也不重复提交：它照常完成，结果照常写回票。
-- 唤醒记录是持久的：票或 feature 图变动写一条以 `workspace + feature` 为 key 的记录（插件数据目录下的 `scheduling-wakes.json`，沿用串行读改写 + 临时文件 rename）。记录对同一 key 幂等（只有一条，`revision` 单调递增）并带 `consumedRevision`，所以模拟 Host 重启后文件仍在、未处理的唤醒仍能被读到。`superagent_task` 的写操作（`set_execution`（含 draft → pending 定稿与退回 draft）、`answer`、`resolve`、`requeue_integration`、验证状态、`append_report`、建 bug 票）会通知同一 key 的在飞 run；工具之外的手改（手改 `Blocked by`、spec 的 `Depends on`、删除（取消）票）由 run 自己的派生图快照 diff 发现并写同一条唤醒。没有在飞 run 时不写记录：下一次 start 会重新派生整张图。
+- 唤醒记录是持久的：票或 feature 图变动写一条以 `workspace + feature` 为 key 的记录（插件数据目录下的 `scheduling-wakes.json`，沿用串行读改写 + 临时文件 rename）。记录对同一 key 幂等（只有一条，`revision` 单调递增）并带 `consumedRevision`，所以模拟 Host 重启后文件仍在、未处理的唤醒仍能被读到。`superagent_task` 的写操作（`set_execution`（含 draft → pending 定稿与退回 draft）、`answer`、`resolve`、`requeue_integration`、`cancel`（目标票记 `ticket-cancelled`，级联依赖票记 `ticket-state`）、验证状态、`append_report`、建 bug 票）会通知同一 key 的在飞 run；工具之外的手改（手改 `Blocked by`、spec 的 `Depends on`、删除票）由 run 自己的派生图快照 diff 发现并写同一条唤醒，票被改成 `dropped` 时 diff 记 `ticket-cancelled`。没有在飞 run 时不写记录：下一次 start 会重新派生整张图。
 - 吸收不引入新的运行控制输入：唤醒只让循环重读派生图；Worker 在飞时的每一轮等待也按同一节奏重读。写范围映射干净的新票当场派发，不需要等新一轮；不在派发计划里的票从票面派生（goal = 标题 + `What to build`，acceptance = `## 验收` / `## Acceptance` 条目，writes = `**写范围：**` / `**Write scope:**` 反引号路径映射到 Workspace 仓库槽位；只有一个可写槽位时接受仓库相对路径，多个槽位时每条路径必须点名槽位）。`start` 也按同一规则派生，不再以 `plan-required` 拒绝。
 - 派生不干净时（缺验收段、缺写范围、多仓库 Workspace 里路径映射不到任何槽位），该票以 `plan-waiting` 等新一轮：不派发，也不停其它票。run 只在没有可推进的活时停止（33 的规则），该停止以 `no-progressable-work` 一次性点名每张等待票及映射原因，绝不再是 `plan-required`。
 - 测试：`test/scheduling-wake.test.ts` 覆盖唤醒记录的幂等与重启恢复、每一种变动（新增 / 删除取消 / 定稿 / 退回 draft / 执行态 / `Blocked by` / spec `Depends on`）、严格的写范围派生与假时钟 ticker；`test/integration-queue.test.ts` 覆盖排队验证不被吸收打断（结果随后写回）、没有新票时不空转、以及停止不影响在途验证；`test/workspace-run-lifecycle.test.ts` 覆盖计划外票的派生计划与映射不干净时的 `no-progressable-work` 等待。
@@ -108,6 +108,15 @@
 - run 真正开始之前先做契约 tag 预检：`start` 在解析 plan 之后、取租约 / 标记 grant 开始 / 写 run record 之前，校验 plan 引用到的每个 `contract` 仓库在仓库表里的 `契约 tag` 存在（`refs/tags/<tag>^{commit}`，本地，不 fetch）。缺失或不存在的 tag 以 `contract-tag-missing` 拒绝（details 带每个问题仓库 / tag），不启动 run、不派发 Worker，并在 `orchestrator-failures.json` 记一条 `kind: contract-tag-missing`；`need_you` 据此派生 `contract-tag-missing:<feature>` 行（`stage=person`、`waitsFor=blocked`、`execution=failed`），标题与 `errors` 逐条写明哪个契约仓缺哪个 tag。补 / 换 tag 后同一张 grant 仍可 `start`；成功 start 清除该行（与旧 orchestrator failure 清除同一路径），无需重新授权。
 - 权限：只有 run 的拥有者（发起 `start` 的会话或编排者）或其创建祖先链上的 live Agent 可以 stop（总控是编排者的父，经祖先链授权；面板以命令接收 Session 为 actor）。越权调用抛 `stop-not-authorized`，不取消任何 Worker；Worker 仍不能调用 `superagent_run`。
 - stop 不自动续跑：run 终态后其 grant 照旧作废；下一次 run 需要总控按 run 权限 / 批次重新签发 grant。硬停留下的 `blocked` 票与任务分支提交保留，供后续 run 续跑。
+
+### 单票取消与级联失效（agent-robustness/35）
+
+- **入口与终态**：`superagent_task` 的 `cancel` action（人 / 领域主责用）要求非空 `reason`。它先把理由作为一条 `Status: dropped` / `Worker: none` / `Reference: cancel:<task>` 的执行记录追加到 `## Executions`，再把票头写成 `Execution: dropped`。`dropped` 是新终态：`set_execution` 既不能创建它，也不能把它改到任何其它状态；重复 `cancel` 是幂等的，不会重复追加记录。
+- **级联（传递闭包）**：取消沿 `Blocked by` 边反向传播。直接与间接依赖票转 `blocked` + `blockedCause: prerequisite-dropped`，各追加一条 `Reference: prerequisite-dropped:<被取消票>` 的记录（间接票的 Summary 写明经由哪张票），并立即作为 person 行进入 `need_you`；不依赖被取消票的票保持就绪，run 继续派发，不因为一次取消而停。传播遇到已 `done` / 已合并的依赖票就停止，并把该票列进取消结果的 `preserved`——集成结果永不回滚。`blocked(prerequisite-dropped)` 是粘性的：即使被硬停的 Worker 之后又追加一条自己的 blocked Report，`TaskView.blockedCause` 仍报 `prerequisite-dropped`。
+- **单票硬停（不硬停整条 run）**：每个在跑的 Worker dispatch 都在 `ActiveRunControl.taskStops` 里注册该票专属的 `AbortController`，并把它的 signal 与 run 级 `hardStop` 合并后交给 Worker。取消时先对这些目标/依赖票逐一 abort 该 controller，并由 Host 用 run owner（编排者，Worker 的直接父级；领域主责不在 Worker 的创建祖先链上）的 `{ kind: "ancestor" }` 权限 `ctx.subagents.interrupt` 取消激活，再写票面；run 只停止这些票，同一 run 的其它 Worker 照常运行，`run.stop` 不被设置。task worktree 与 task 分支不清理，现场保留。
+- **已合并拒绝**：对 `Execution: done`（或带 `Status: done` + `Reference: integration:<task>` 集成标记）的票取消会抛 `task-not-cancellable`，文案说明集成结果不回滚并要求新开一张修正票；票面与依赖图都不变。
+- **在飞 run 不派发失效票**：取消/级联写票后照常写持久唤醒；run 的每轮重读、worktree 队列完成后的续派、Worker 结果处理三处都会重读票面，已 `dropped` / `blocked(prerequisite-dropped)` 的票不会被派发、不会被重试、也不会进集成；被硬停的派发只记一条 `cancelled` 结果，不触发 `dispatch-failed` 一类的 run 停止。
+- **测试**：`test/task-operations.test.ts` 覆盖 dropped 终态、三层级联、need_you、硬停与 worktree 保留、已合并拒绝与三次唤醒写入；`test/worker-dispatch.test.ts` 覆盖排队/在飞派发在取消后不再派出 Worker、硬停结果不触发 run.stop；`test/workspace-run-lifecycle.test.ts` 覆盖 dropped 不是 person 停止原因；`test/scheduling-wake.test.ts` 覆盖 `ticket-cancelled` 与新增 `Blocked by` 的唤醒；`test/client-need-you.test.ts` 与 `test/client-authority.test.ts` 覆盖面板 zh/en 区分。
 
 ### 编排者会话与 run grant
 

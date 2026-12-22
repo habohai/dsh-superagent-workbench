@@ -32,6 +32,8 @@ interface NeedYouTask {
   title: string
   waitsFor: 'answer' | 'review' | 'blocked'
   execution: string
+  /** Host blocked cause, present on a blocked ticket that names one. */
+  blockedCause?: 'verification-failed' | 'integration-conflict' | 'prerequisite-dropped'
   workspace?: string
   /** Host structural row kind; absent on an older Host. */
   rowKind?: 'derived' | 'ticket'
@@ -735,6 +737,42 @@ test('the controller renders a Host ticket hint that its own local copy would hi
       row!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent?.trim(),
       'HOST CONTROLLER HINT',
       'a Host hint is rendered even in the controller view',
+    )
+  })
+})
+
+test('the panel distinguishes blocked(prerequisite-dropped) from a generic blocked row in zh and en', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', { execution: 'blocked', waitsFor: 'blocked', blockedCause: 'prerequisite-dropped' }),
+    ticket('alpha', '02', { execution: 'blocked', waitsFor: 'blocked' }),
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    tasks,
+  }, async ({ container, rerender }) => {
+    const affected = rowByTicket(container, 'alpha/01')
+    const generic = rowByTicket(container, 'alpha/02')
+    assert.ok(affected)
+    assert.ok(generic)
+    assert.equal(affected.getAttribute('data-need-you-kind'), 'prerequisite-dropped')
+    assert.equal(generic.getAttribute('data-need-you-kind'), 'blocked')
+    assert.match(affected.textContent ?? '', /Prerequisite cancelled/u)
+    assert.match(
+      affected.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /redefine the ticket or cancel it too/u,
+    )
+    assert.doesNotMatch(generic.textContent ?? '', /Prerequisite cancelled/u)
+
+    const mod = loadClient()
+    await rerender(translator(mod.messages.zh))
+    const zhAffected = rowByTicket(container, 'alpha/01')
+    assert.ok(zhAffected)
+    assert.match(zhAffected.textContent ?? '', /前置已取消/u)
+    assert.match(
+      zhAffected.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /请重新定义这张票，或一并取消/u,
     )
   })
 })

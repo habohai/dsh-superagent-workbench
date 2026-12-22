@@ -212,6 +212,10 @@ export function deriveWaitingOn(facts: TaskWaitingFacts): TaskWaitingOn | undefi
   for (const blocker of facts.blockedBy ?? []) {
     if (blocker.resolved === false) continue
     if (blocker.execution === undefined || blocker.execution === 'done') continue
+    // A dropped prerequisite is terminal but never satisfied: it is not a
+    // self-healing wait. Cancelling a ticket cascades its dependents to
+    // `blocked(prerequisite-dropped)`, which is what surfaces them to a person.
+    if (blocker.execution === 'dropped') continue
     const ref = `${blocker.taskId ?? blocker.raw ?? ''}`.trim()
     if (ref !== '') return { kind: 'ticket', ref }
   }
@@ -248,7 +252,9 @@ function declaredNeeds(needs: readonly string[] | undefined): Set<ReportNeed> {
  */
 export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   const execution = typeof input.execution === 'string' ? input.execution : ''
-  if (execution === 'done') return { stage: 'ended' }
+  // A dropped ticket is the human decision not to build it: a terminal state
+  // like done, never a person row and never dispatchable.
+  if (execution === 'done' || execution === 'dropped') return { stage: 'ended' }
   // A draft is not finalised yet: legacy Report status/needs cannot make it person.
   if (execution === 'draft') return { stage: 'idle' }
   if (execution === 'running') return { stage: 'working' }
@@ -288,10 +294,15 @@ export type NeedYouRowKind = 'derived' | 'ticket'
  * never dispatched again. `integration-conflict` means a merge conflict
  * stopped integration: the merge was aborted, the Task's own commits are
  * preserved, and a person must resolve the conflict before the integration can
- * be requeued. A `blocked` Task without either marker (for example a Worker's
- * own blocked Report) has no cause here.
+ * be requeued. `prerequisite-dropped` means a prerequisite was cancelled: the
+ * condition can never become true, so the Task must be redefined or cancelled
+ * by the Domain Lead instead of waiting. A `blocked` Task without any marker
+ * (for example a Worker's own blocked Report) has no cause here.
  */
-export type TaskBlockedCause = 'verification-failed' | 'integration-conflict'
+export type TaskBlockedCause =
+  | 'verification-failed'
+  | 'integration-conflict'
+  | 'prerequisite-dropped'
 
 /**
  * Guidance category of one `need-you` row. The ticket categories match the
@@ -304,6 +315,7 @@ export type NeedYouHintKind =
   | 'needs-decision'
   | 'blocked'
   | 'conflict'
+  | 'prerequisite-dropped'
   | 'failed'
   | 'review'
   | 'derived'
@@ -315,6 +327,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     'needs-decision': 'Answer in this conversation; the ticket returns to pending after the answer.',
     blocked: 'Resolve it, or change the ticket and rerun.',
     conflict: 'Resolve the merge conflict first, then requeue the integration (requeue_integration).',
+    'prerequisite-dropped': 'Its prerequisite was cancelled, so it can never run: redefine the ticket or cancel it too.',
     failed: 'Fix the failure, or change the ticket and rerun.',
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
@@ -324,6 +337,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
     blocked: '处置（resolve），或改票后重跑。',
     conflict: '先解合并冲突，再用 requeue_integration 把票推回待集成。',
+    'prerequisite-dropped': '前置票已取消，这张票永远无法开跑：请重新定义它，或一并取消。',
     failed: '修复失败原因，或改票后重跑。',
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
@@ -357,6 +371,7 @@ export function needYouTicketKind(
   if (task.waitsFor === 'review') return 'review'
   if (task.execution === 'failed') return 'failed'
   if (task.blockedCause === 'integration-conflict') return 'conflict'
+  if (task.blockedCause === 'prerequisite-dropped') return 'prerequisite-dropped'
   return 'blocked'
 }
 

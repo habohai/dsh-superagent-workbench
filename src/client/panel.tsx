@@ -205,6 +205,18 @@ function needYouRowAdditions(task: NeedYouTaskRow): Pick<NeedYouTaskRow, 'rowKin
   }
 }
 
+/**
+ * Localized label for one ticket execution state. `dropped` is a terminal human
+ * decision, not a failure, so the panel must not show it as a generic blocked
+ * row; an unknown state stays verbatim for forward compatibility.
+ * @param execution - the ticket's recorded execution state.
+ * @param t - panel translator.
+ * @returns the localized label.
+ */
+function ticketExecutionLabel(execution: string, t: Translator): string {
+  return execution === 'dropped' ? t('ticketExecution.dropped') : execution
+}
+
 /** Whether one row is derived run / orchestrator state or a ticket row. */
 function needYouRowKind(task: NeedYouTaskRow): 'derived' | 'ticket' {
   const explicit = needYouRowAdditions(task).rowKind
@@ -229,6 +241,9 @@ function needYouRowHint(
   if (explicit !== undefined) return { text: explicit, fromHost: true }
   if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
   if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
+  if (kind === 'prerequisite-dropped') {
+    return { text: t('needYou.hint.prerequisiteDropped'), fromHost: false }
+  }
   if (kind === 'failed') return { text: t('needYou.hint.failed'), fromHost: false }
   if (kind === 'review') return { text: t('needYou.hint.review'), fromHost: false }
   return { text: t('needYou.hint.blocked'), fromHost: false }
@@ -391,12 +406,17 @@ function TicketStagesSection({ rows, t }: {
 }): ReactNode {
   const working = rows.filter(row => row.task.stage === 'working')
   const waiting = rows.filter(row => row.task.stage === 'waiting')
-  if (working.length === 0 && waiting.length === 0) return null
+  // A dropped ticket is a terminal human decision: it is not a person row, but
+  // the board shows it under its own group so a cancelled ticket is visibly
+  // distinct from a blocked(prerequisite-dropped) person row in the todo.
+  const dropped = rows.filter(row => row.task.execution === 'dropped')
+  if (working.length === 0 && waiting.length === 0 && dropped.length === 0) return null
   // Only non-empty groups render: an empty waiting group under a populated
   // working group would claim "nothing is waiting", which is a different fact.
   const groups = [
-    { stage: 'working' as const, label: t('ticketStages.group.working'), rows: working },
-    { stage: 'waiting' as const, label: t('ticketStages.group.waiting'), rows: waiting },
+    { key: 'working', label: t('ticketStages.group.working'), rows: working },
+    { key: 'waiting', label: t('ticketStages.group.waiting'), rows: waiting },
+    { key: 'dropped', label: t('ticketStages.group.dropped'), rows: dropped },
   ].filter(group => group.rows.length > 0)
   return (
     <section
@@ -410,8 +430,8 @@ function TicketStagesSection({ rows, t }: {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {groups.map(group => (
           <div
-            key={group.stage}
-            data-ticket-stage-group={group.stage}
+            key={group.key}
+            data-ticket-stage-group={group.key}
             style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
           >
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
@@ -793,7 +813,7 @@ function RoleViewSection({
                 >
                   <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{ticket.id}</span>
                   <span style={{ fontWeight: 500 }}>{ticket.title}</span>
-                  <span style={featureStateBadge}>{ticket.execution}</span>
+                  <span style={featureStateBadge}>{ticketExecutionLabel(ticket.execution, t)}</span>
                 </div>
               ))}
             </div>
@@ -822,7 +842,7 @@ function RoleViewSection({
       <div data-role-view-ticket-status={ticket.execution} style={{ fontSize: 12, marginTop: 4 }}>
         <span style={{ color: labelSecondary }}>{t('panel.roleView.ticketStatus')}</span>
         {': '}
-        <span style={featureStateBadge}>{ticket.execution}</span>
+        <span style={featureStateBadge}>{ticketExecutionLabel(ticket.execution, t)}</span>
       </div>
     </section>
   )
@@ -2503,7 +2523,13 @@ export function WorkspacePanel({
                                   <span style={{ fontWeight: 500 }}>{task.title}</span>
                                 </div>
                                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
-                                  <span>{t(kind === 'needs-decision' ? 'needYou.kind.needsDecision' : `needYou.kind.${kind}`)}</span>
+                                  <span>
+                                    {kind === 'needs-decision'
+                                      ? t('needYou.kind.needsDecision')
+                                      : kind === 'prerequisite-dropped'
+                                        ? t('needYou.kind.prerequisiteDropped')
+                                        : t(`needYou.kind.${kind}`)}
+                                  </span>
                                   <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
                                 </div>
                                 {showHint

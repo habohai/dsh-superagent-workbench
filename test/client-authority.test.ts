@@ -1158,6 +1158,7 @@ test('the orchestrator workbench is a read-only view of its own run with its own
     tickets: [
       roleViewTicket('demo/01', 'done', 'ended'),
       roleViewTicket('demo/02', 'running', 'working'),
+      roleViewTicket('demo/04', 'dropped', 'ended'),
     ],
   }
   await withPanel(harness, { role: 'orchestrator', t: zh, view }, async ({ container, reads, requests }) => {
@@ -1172,8 +1173,11 @@ test('the orchestrator workbench is a read-only view of its own run with its own
     assert.equal(section.getAttribute('data-role-view-run-status'), 'running')
     assert.match(section.textContent ?? '', /demo\/01/u)
     assert.match(section.textContent ?? '', /demo\/02/u)
+    assert.match(section.textContent ?? '', /demo\/04/u)
+    assert.match(section.textContent ?? '', /已取消/u,
+      'a dropped ticket reads as a human cancellation, not as raw English state')
     assert.match(section.textContent ?? '', /Ticket progress: 1\/2|票进度：1\/2/u)
-    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 2)
+    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 3)
     assert.equal(
       container.querySelectorAll('button, input, select, textarea').length,
       0,

@@ -264,6 +264,8 @@ function pendingVerificationRun() {
     hardStop: new AbortController(),
     stopInterrupt: new AbortController(),
     runningWorkers: new Set<string>(),
+    taskStops: new Map<string, AbortController>(),
+    taskWorkers: new Map<string, string>(),
   }
   const progress = emptyRunProgress()
   progress.pending = [{ requestId: 'req-1', purpose: 'verify', taskId: task.id }]

@@ -67,6 +67,13 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
       'the notify source enum lets the Host refuse an agent subscription',
     )
 
+    const task = tools.find(tool => tool.name === 'superagent_task')
+    assert.equal(task.name, 'superagent_task')
+    assert.ok(task.parameters.properties.action.enum.includes('cancel'),
+      'the task action enum exposes the single-ticket cancel')
+    assert.equal(typeof task.parameters.properties.reason?.description, 'string')
+    assert.match(task.parameters.properties.reason.description, CJK)
+
     const repair = tools.find(tool => tool.name === 'superagent_repair')
     assert.equal(repair.name, 'superagent_repair')
     assert.equal(
@@ -100,6 +107,9 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
   try {
     const workspace = host.ctx.tools.get('superagent_workspace')
     assert.match(workspace.description, /^Recognize, create, import/)
+    const task = host.ctx.tools.get('superagent_task')
+    assert.ok(task.parameters.properties.action.enum.includes('cancel'))
+    assert.match(task.parameters.properties.reason.description, /drop the Task/u)
     const notify = host.ctx.tools.get('superagent_notify')
     assert.match(notify.description, /^Manage Superagent progress-notification subscriptions/)
     assert.equal(descriptions(notify.parameters).some(description => CJK.test(description)), false)

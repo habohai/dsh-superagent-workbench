@@ -9,6 +9,8 @@ import {
   executionStateForReportStatus,
   latestWorkerReportEntry,
   normalizeWaitingOn,
+  needYouRowHint,
+  needYouTicketKind,
   runDispatchFailedNeedYouRow,
   RUN_DISPATCH_FAILED_ROW_PREFIX,
 } from '../src/task-stage.js'
@@ -302,4 +304,29 @@ test('a run that stopped before dispatch derives a blocked need-you row carrying
   assert.match(row.message, /README\.md/)
   const fallback = runDispatchFailedNeedYouRow({ feature: 'demo', message: '  ' })
   assert.match(fallback.message, /stopped before dispatch/i)
+})
+
+test('a dropped ticket is terminal and never a person row or a self-healing wait', () => {
+  assert.deepEqual(deriveTaskStage({ execution: 'dropped' }), { stage: 'ended' })
+  assert.deepEqual(
+    deriveTaskStage({ execution: 'dropped', reportStatus: 'blocked', needs: ['blocked'] }),
+    { stage: 'ended' },
+    'a dropped ticket is a human decision, not a blocked report',
+  )
+  assert.equal(
+    deriveWaitingOn({
+      blockedBy: [{ raw: '03', resolved: true, taskId: 'demo/03', execution: 'dropped' }],
+    }),
+    undefined,
+    'a dropped prerequisite can never finish, so it is not a self-healing wait',
+  )
+})
+
+test('the prerequisite-dropped blocked cause has its own need-you guidance', () => {
+  assert.equal(
+    needYouTicketKind({ waitsFor: 'blocked', execution: 'blocked', blockedCause: 'prerequisite-dropped' }),
+    'prerequisite-dropped',
+  )
+  assert.match(needYouRowHint('prerequisite-dropped', 'zh'), /前置票已取消/u)
+  assert.match(needYouRowHint('prerequisite-dropped', 'en'), /prerequisite was cancelled/u)
 })

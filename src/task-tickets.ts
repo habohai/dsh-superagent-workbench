@@ -23,6 +23,7 @@ export const EXECUTION_STATES = [
   'blocked',
   'needs-decision',
   'failed',
+  'dropped',
 ] as const
 
 /** Persistent execution state stored in `**Execution:**`. */
@@ -1209,6 +1210,82 @@ export function appendExecutionResolution(
     summary: resolution,
     ...(values.disposition === 'done' ? { reference: `integration:${values.taskId}` } : {}),
     verification: [evidence],
+  }, values.time, { reuseIdentical: false })
+}
+
+/**
+ * Execution `Status` of the readable record `superagent_task cancel` appends to
+ * the ticket the human decided not to build. `dropped` is a terminal execution
+ * state: unlike a Worker `failed`/`blocked` Report it is a person's decision,
+ * not a fault, and nothing may schedule or reopen the ticket.
+ */
+export const DROPPED_EXECUTION_STATUS = 'dropped'
+
+/** Prefix of the Execution `Reference` a cancellation entry writes. */
+export const CANCEL_REFERENCE_PREFIX = 'cancel:'
+
+/**
+ * Prefix of the Execution `Reference` a cascade writes on a dependent ticket
+ * that can never run because a prerequisite was dropped. It is the machine
+ * marker `TaskView.blockedCause: 'prerequisite-dropped'` is derived from.
+ */
+export const PREREQUISITE_DROPPED_REFERENCE_PREFIX = 'prerequisite-dropped:'
+
+/**
+ * Append the human cancellation of one Task to `## Executions`.
+ *
+ * The entry names no Worker (`Worker: none`), records the human's reason as
+ * `Summary`, and carries `Reference: cancel:<taskId>`. The caller flips
+ * `**Execution:**` to `dropped`, which is terminal. A cancellation is a human
+ * event and is always appended, never deduplicated.
+ * @param content - current ticket markdown.
+ * @param values - the reason, the feature-qualified task id, and the timestamp.
+ * @returns updated content, the new entry, and the Reports summary.
+ */
+export function appendExecutionCancellation(
+  content: string,
+  values: { reason: string; taskId: string; time: string },
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
+  const reason = singleLine(values.reason)
+  if (reason === undefined) {
+    throw new TypeError('A cancellation must record a non-empty reason.')
+  }
+  return appendExecutionEntry(content, {
+    status: DROPPED_EXECUTION_STATUS,
+    worker: 'none',
+    summary: reason,
+    reference: `${CANCEL_REFERENCE_PREFIX}${values.taskId}`,
+  }, values.time, { reuseIdentical: false })
+}
+
+/**
+ * Append the cascade entry that blocks one dependent because a prerequisite was
+ * dropped. The ticket moves to `blocked` with
+ * `blockedCause: prerequisite-dropped`: its prerequisite can never finish, so
+ * it must be redefined or cancelled by the Domain Lead, never left waiting.
+ * @param content - current ticket markdown.
+ * @param values - the cancelled root prerequisite, the direct edge that carried
+ *   the invalidation, the cancellation reason, and the timestamp.
+ * @returns updated content, the new entry, and the Reports summary.
+ */
+export function appendExecutionPrerequisiteDropped(
+  content: string,
+  values: {
+    cancelledTaskId: string
+    viaTaskId: string
+    reason: string
+    time: string
+  },
+): { content: string; entry: ExecutionEntry; changed: boolean; reports: string } {
+  const reason = singleLine(values.reason) ?? 'the prerequisite ticket was cancelled'
+  const relation = values.viaTaskId === values.cancelledTaskId
+    ? `Prerequisite ${values.cancelledTaskId} was cancelled`
+    : `Prerequisite ${values.cancelledTaskId} was cancelled through ${values.viaTaskId}`
+  return appendExecutionEntry(content, {
+    status: 'blocked',
+    worker: 'none',
+    summary: `${relation} (dropped): ${reason}`,
+    reference: `${PREREQUISITE_DROPPED_REFERENCE_PREFIX}${values.cancelledTaskId}`,
   }, values.time, { reuseIdentical: false })
 }
 

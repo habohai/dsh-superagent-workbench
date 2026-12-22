@@ -442,6 +442,7 @@ test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting tic
         waitingOn: { kind: 'ticket', ref: 'demo/01' },
       },
       { id: 'demo/03', number: '03', title: 'Blocked ticket', execution: 'blocked', stage: 'person' },
+      { id: 'demo/04', number: '04', title: 'Cancelled ticket', execution: 'dropped', stage: 'ended' },
     ],
     schedulability: {
       feature: 'demo',
@@ -469,8 +470,16 @@ test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting tic
 
     const working = board!.querySelector<HTMLElement>('[data-ticket-stage-group="working"]')
     const waiting = board!.querySelector<HTMLElement>('[data-ticket-stage-group="waiting"]')
+    const dropped = board!.querySelector<HTMLElement>('[data-ticket-stage-group="dropped"]')
     assert.ok(working, 'the in-progress group renders')
     assert.ok(waiting, 'the waiting group renders')
+    assert.ok(dropped, 'the cancelled group renders separately from blocked person rows')
+    assert.match(dropped!.textContent ?? '', /已取消/u)
+    assert.equal(dropped!.querySelectorAll('[data-ticket-stage-row]').length, 1)
+    assert.equal(
+      dropped!.querySelector<HTMLElement>('[data-ticket-stage-row="demo/04"]')?.getAttribute('data-ticket-stage'),
+      'ended',
+    )
     assert.equal(working!.querySelectorAll('[data-ticket-stage-row]').length, 1)
     assert.equal(
       working!.querySelector<HTMLElement>('[data-ticket-stage-ticket]')?.textContent?.trim(),
@@ -507,6 +516,10 @@ test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting tic
     await rerender(en)
     assert.match(container.querySelector<HTMLElement>('[data-ticket-stages]')?.textContent ?? '', /In progress/u)
     assert.match(container.querySelector<HTMLElement>('[data-ticket-stages]')?.textContent ?? '', /Waiting/u)
+    assert.match(
+      container.querySelector<HTMLElement>('[data-ticket-stage-group="dropped"]')?.textContent ?? '',
+      /Cancelled/u,
+    )
     assert.equal(
       container.querySelector<HTMLElement>('[data-ticket-waiting-on]')?.textContent?.trim(),
       'waiting for ticket demo/01 to finish',

@@ -51,6 +51,7 @@ export type SchedulingChangeKind =
   | 'ticket-finalised'
   | 'ticket-draft'
   | 'ticket-state'
+  | 'ticket-cancelled'
   | 'ticket-blockers'
   | 'feature-dependencies'
 
@@ -449,9 +450,10 @@ export async function readSchedulingGraphSnapshot(input: {
 /**
  * Diff two derived-graph snapshots into readable wake reasons.
  *
- * Every ticket state change counts: a new ticket, a removed (cancelled)
- * ticket, a draft finalised to pending, a ticket returned to draft, any other
- * execution change, an edited `Blocked by`, and an edited spec `Depends on`.
+ * Every ticket state change counts: a new ticket, a removed ticket, a dropped
+ * (cancelled) ticket, a draft finalised to pending, a ticket returned to draft,
+ * any other execution change, an edited `Blocked by`, and an edited spec
+ * `Depends on`.
  * @param previous - the snapshot the live run last saw.
  * @param next - the freshly derived snapshot.
  * @returns the changes; empty means nothing moved and no wake is needed.
@@ -474,11 +476,13 @@ export function diffSchedulingSnapshots(
       continue
     }
     if (prior.execution !== ticket.execution) {
-      const kind: SchedulingChangeKind = ticket.execution === 'draft'
-        ? 'ticket-draft'
-        : prior.execution === 'draft' && ticket.execution === 'pending'
-          ? 'ticket-finalised'
-          : 'ticket-state'
+      const kind: SchedulingChangeKind = ticket.execution === 'dropped'
+        ? 'ticket-cancelled'
+        : ticket.execution === 'draft'
+          ? 'ticket-draft'
+          : prior.execution === 'draft' && ticket.execution === 'pending'
+            ? 'ticket-finalised'
+            : 'ticket-state'
       changes.push({
         kind,
         task: ticket.id,
