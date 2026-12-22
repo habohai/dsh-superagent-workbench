@@ -291,6 +291,12 @@ test('a Workspace verify-config.json timing each overrides the profile closeout 
     'both integrations were verified inline under the Workspace each timing')
   assert.deepEqual(await verificationRuns(workspace), [],
     'the profile closeout command never ran for the Workspace each timing')
+  const queueState = JSON.parse(await readFile(
+    join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json'), 'utf8'))
+  const closeoutRequests = (queueState.workspaces[workspace]?.requests ?? [])
+    .filter(request => request.kind === 'verify' && request.closeout === true)
+  assert.deepEqual(closeoutRequests, [],
+    'the run loop scheduled no closeout pass under the Workspace each timing')
 })
 
 test('a closeout verification failure blocks the last integrated ticket and the next authorization re-runs only verification', async () => {
