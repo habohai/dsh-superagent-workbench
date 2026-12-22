@@ -157,6 +157,16 @@ async function click(element: HTMLElement) {
   await settle()
 }
 
+async function typeInto(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLInputElement value setter exists')
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+    input.dispatchEvent(new globalThis.Event('change', { bubbles: true }))
+  })
+}
+
 const WORKSPACE_ONE: WorkspaceFixture = {
   root: '/w/one',
   title: 'One',
@@ -211,12 +221,26 @@ function createHarness(options: PanelOptions) {
         tasks: options.tasks,
       })
     }
+    if (request.action === 'answer-task') {
+      if (options.answerTask === undefined) {
+        return commandFailure(`Unsupported Workspace action ${request.action}`)
+      }
+      return await options.answerTask(request)
+    }
     return commandFailure(`Unsupported Workspace action ${request.action}`)
   }
   const parsedRequests = () => requests.map(
     request => JSON.parse(request.line.slice(COMMAND_PREFIX.length)),
   )
   return { execute, requests, parsedRequests }
+}
+
+interface AnswerTaskRequest {
+  action: 'answer-task'
+  feature: string
+  task: string
+  answer: string
+  workspace?: string
 }
 
 interface PanelOptions {
@@ -226,6 +250,10 @@ interface PanelOptions {
   navigation?: boolean
   needYouWorkspace?: string
   t?: Translator
+  /** Fake Host `answer-task` handler; a test mutates its own ticket list to model pending. */
+  answerTask?: (
+    request: AnswerTaskRequest,
+  ) => RemoteResult<CommandExecution> | Promise<RemoteResult<CommandExecution>>
 }
 
 async function withPanel(
@@ -563,10 +591,11 @@ test('the Domain Lead groups need-you rows by feature with a ticket number and t
       /Resolve it, or change the ticket and rerun/,
       'a blocked ticket explains how to handle it',
     )
-    assert.equal(
-      container.querySelector('[data-need-you] button'),
-      null,
-      'the Domain Lead view renders no Open Domain Lead button',
+    assert.deepEqual(
+      Array.from(container.querySelectorAll<HTMLButtonElement>('[data-need-you] button'))
+        .map(button => button.getAttribute('data-need-you-answer-open')),
+      ['alpha/02'],
+      'the only need-you button is the 回答 control of the needs-decision row',
     )
     assert.equal(container.querySelector('[data-need-you-open-domain-lead]'), null)
   })
@@ -869,8 +898,9 @@ test('the domain-lead section is read-only and human rows keep their action slot
     const humanRow = rowByTicket(container, 'alpha/01')!
     const leadRow = rowByTicket(container, 'alpha/02')!
 
-    assert.ok(humanRow.querySelector('[data-need-you-actions]'), 'the human row keeps an action slot for the later tickets')
-    assert.equal(humanRow.querySelectorAll('button').length, 0, 'ticket 01 adds no button itself')
+    assert.ok(humanRow.querySelector('[data-need-you-actions]'), 'the human row keeps an action slot')
+    assert.equal(humanRow.querySelectorAll('button').length, 1, 'the human needs-decision row carries only its 回答 control')
+    assert.ok(humanRow.querySelector('[data-need-you-answer-open="alpha/01"]'), 'the 回答 control is the action')
     assert.equal(leadRow.querySelector('[data-need-you-actions]'), null, 'the domain-lead row has no action slot')
     assert.equal(leadRow.querySelectorAll('button').length, 0, 'the domain-lead row has no action button')
 
@@ -979,5 +1009,276 @@ test('in the controller view the domain-lead section renders no button; the Work
       1,
       'a Workspace with rows in both sections gets exactly one jump control',
     )
+  })
+})
+
+test('only a human-owned needs-decision ticket row carries the 回答 control, with zh/en name and copy', async () => {
+  const mod = loadClient()
+  const zh = translator(mod.messages.zh)
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', { execution: 'needs-decision', waitsFor: 'answer', owner: 'human' }),
+    ticket('alpha', '02', { execution: 'needs-decision', waitsFor: 'answer', owner: 'domain-lead' }),
+    ticket('alpha', '03', { execution: 'blocked', waitsFor: 'blocked', owner: 'human' }),
+    {
+      ...ticket('alpha', '04', { execution: 'needs-decision', waitsFor: 'answer', owner: 'human' }),
+      id: 'run-needs-decision:alpha',
+      rowKind: 'derived',
+    },
+  ]
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [{ ...WORKSPACE_ONE, planningSessionId: 'session-1' }],
+    needYouWorkspace: WORKSPACE_ONE.root,
+    t: zh,
+    tasks,
+  }, async ({ container, rerender }) => {
+    const answerable = rowByTicket(container, 'alpha/01')!
+    const answerButton = answerable.querySelector<HTMLButtonElement>('[data-need-you-answer-open="alpha/01"]')
+    assert.ok(answerButton, 'the human needs-decision ticket row carries the 回答 control')
+    assert.equal(answerButton!.textContent?.trim(), '回答')
+    assert.equal(answerButton!.getAttribute('aria-label'), '回答票 alpha/01', 'the button has an accessible name')
+    assert.equal(answerable.querySelectorAll('button').length, 1, 'the answer control is the only button in the row')
+
+    for (const id of ['alpha/02', 'alpha/03', 'run-needs-decision:alpha']) {
+      const row = rowByTicket(container, id)
+      assert.ok(row, `${id} is rendered`)
+      assert.equal(row!.querySelector('[data-need-you-answer-open]'), null, `${id} has no 回答 control`)
+      assert.equal(row!.querySelectorAll('button').length, 0, `${id} renders no button`)
+    }
+    assert.equal(ownerSection(container, 'domain-lead')!.querySelectorAll('button').length, 0,
+      'the domain-lead section stays read-only')
+
+    await rerender(translator(mod.messages.en))
+    const englishButton = rowByTicket(container, 'alpha/01')!
+      .querySelector<HTMLButtonElement>('[data-need-you-answer-open="alpha/01"]')
+    assert.ok(englishButton, 'the answer button survives a locale change')
+    assert.equal(englishButton!.textContent?.trim(), 'Answer')
+    assert.equal(englishButton!.getAttribute('aria-label'), 'Answer ticket alpha/01')
+    assert.match(mod.messages.en['needYou.answer.empty'], /answer/i)
+    assert.match(mod.messages.zh['needYou.answer.empty'], /回答/)
+  })
+})
+
+test('回答 opens an inline input, submits the shared answer-task request, and the pending row disappears', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', {
+      execution: 'needs-decision',
+      waitsFor: 'answer',
+      owner: 'human',
+      workspace: WORKSPACE_ONE.root,
+    }),
+    ticket('alpha', '02', { owner: 'domain-lead', workspace: WORKSPACE_ONE.root }),
+  ]
+  let execution = 'needs-decision'
+  let writes = 0
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    tasks,
+    answerTask: async (request) => {
+      writes += 1
+      assert.equal(request.action, 'answer-task')
+      assert.equal(request.feature, 'alpha')
+      assert.equal(request.task, 'alpha/01')
+      assert.equal(request.answer, 'Use the blue widget')
+      assert.equal(request.workspace, WORKSPACE_ONE.root)
+      execution = 'pending'
+      const index = tasks.findIndex(task => task.id === 'alpha/01')
+      if (index >= 0) tasks.splice(index, 1)
+      return commandSuccess({
+        workspace: WORKSPACE_ONE.root,
+        feature: 'alpha',
+        task: { id: 'alpha/01', execution: 'pending' },
+        changed: true,
+        execution: 2,
+      })
+    },
+  }, async ({ container, parsedRequests }) => {
+    const row = rowByTicket(container, 'alpha/01')!
+    assert.equal(row.querySelector('[data-need-you-answer]'), null, 'the input is collapsed before the click')
+    const open = row.querySelector<HTMLButtonElement>('[data-need-you-answer-open="alpha/01"]')
+    assert.ok(open, 'the human needs-decision row carries an 回答 button')
+
+    await click(open!)
+    const openRow = rowByTicket(container, 'alpha/01')!
+    const input = openRow.querySelector<HTMLInputElement>('[data-need-you-answer-input="alpha/01"]')
+    assert.ok(input, 'clicking 回答 opens the inline input inside the row')
+    assert.equal(openRow.querySelector('[data-need-you-answer-open]'), null, 'the open button becomes the form')
+    await typeInto(input!, 'Use the blue widget')
+    const submit = openRow.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
+    assert.ok(submit, 'the open form has a submit button')
+    assert.equal(submit!.getAttribute('aria-label'), null)
+    assert.equal(submit!.textContent?.trim(), 'Submit answer')
+
+    await click(submit!)
+
+    assert.equal(writes, 1, 'one answer-task request carried the answer')
+    assert.equal(execution, 'pending', 'the Host recorded the answer and moved the ticket back to pending')
+    assert.equal(rowByTicket(container, 'alpha/01'), undefined, 'the refreshed need-you read no longer lists the row')
+    assert.ok(rowByTicket(container, 'alpha/02'), 'the other rows remain')
+    const answers = parsedRequests().filter(request => request.action === 'answer-task')
+    assert.equal(answers.length, 1)
+    assert.deepEqual(answers[0], {
+      action: 'answer-task',
+      feature: 'alpha',
+      task: 'alpha/01',
+      answer: 'Use the blue widget',
+      workspace: WORKSPACE_ONE.root,
+    })
+    assert.equal(
+      parsedRequests().filter(request => request.action === 'need-you').length,
+      2,
+      'the row disappears only after the fresh need-you read following the Host answer',
+    )
+  })
+})
+
+test('an empty answer is rejected inline and never reaches the Host; typing clears the error', async () => {
+  const mod = loadClient()
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', {
+      execution: 'needs-decision',
+      waitsFor: 'answer',
+      owner: 'human',
+      workspace: WORKSPACE_ONE.root,
+    }),
+  ]
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    t: translator(mod.messages.zh),
+    tasks,
+  }, async ({ container, parsedRequests }) => {
+    await click(container.querySelector<HTMLButtonElement>('[data-need-you-answer-open="alpha/01"]')!)
+    let submit = container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
+    assert.ok(submit)
+    assert.equal(submit!.textContent?.trim(), '提交回答')
+    await click(submit!)
+
+    const error = container.querySelector<HTMLElement>('[data-need-you-answer-error="alpha/01"]')
+    assert.ok(error, 'the empty answer is rejected inline in the row')
+    assert.equal(error!.getAttribute('role'), 'alert')
+    assert.equal(error!.textContent?.trim(), '请先填写回答再提交。')
+    assert.equal(parsedRequests().some(request => request.action === 'answer-task'), false,
+      'the empty answer sends no Host request')
+
+    const input = container.querySelector<HTMLInputElement>('[data-need-you-answer-input="alpha/01"]')!
+    await typeInto(input, '   ')
+    assert.equal(container.querySelector('[data-need-you-answer-error="alpha/01"]'), null,
+      'typing clears the old inline error')
+    submit = container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
+    await click(submit!)
+    assert.ok(container.querySelector('[data-need-you-answer-error="alpha/01"]'),
+      'a whitespace-only answer is rejected too')
+    assert.equal(parsedRequests().some(request => request.action === 'answer-task'), false,
+      'a whitespace-only answer sends no Host request')
+
+    await typeInto(input, '用蓝色的组件')
+    assert.equal(container.querySelector('[data-need-you-answer-error="alpha/01"]'), null)
+    assert.equal(container.querySelector<HTMLInputElement>('[data-need-you-answer-input="alpha/01"]')?.value, '用蓝色的组件')
+  })
+})
+
+test('a Host error is shown readably inside the row and the failed answer stays retryable', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', {
+      execution: 'needs-decision',
+      waitsFor: 'answer',
+      owner: 'human',
+      workspace: WORKSPACE_ONE.root,
+    }),
+  ]
+  const hostMessage = 'Task alpha/01 is pending, not needs-decision; only a needs-decision Task can record a human answer and return to pending.'
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    tasks,
+    answerTask: () => commandFailure(hostMessage),
+  }, async ({ container, parsedRequests }) => {
+    await click(container.querySelector<HTMLButtonElement>('[data-need-you-answer-open="alpha/01"]')!)
+    await typeInto(
+      container.querySelector<HTMLInputElement>('[data-need-you-answer-input="alpha/01"]')!,
+      'Use the blue widget',
+    )
+    await click(container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')!)
+
+    assert.ok(rowByTicket(container, 'alpha/01'), 'the failed row stays in 待你处理')
+    const error = container.querySelector<HTMLElement>('[data-need-you-answer-error="alpha/01"]')
+    assert.ok(error)
+    assert.equal(error!.getAttribute('role'), 'alert')
+    assert.equal(error!.textContent?.trim(), hostMessage, 'the Host message is surfaced verbatim in the row')
+    const submit = container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
+    assert.ok(submit)
+    assert.equal(submit!.disabled, false, 'the failed answer can be retried')
+    assert.equal(submit!.textContent?.trim(), 'Submit answer')
+    assert.equal(parsedRequests().filter(request => request.action === 'answer-task').length, 1)
+  })
+})
+
+test('while submitting, repeat clicks are disabled and one answer writes only once', async () => {
+  const tasks: NeedYouTask[] = [
+    ticket('alpha', '01', {
+      execution: 'needs-decision',
+      waitsFor: 'answer',
+      owner: 'human',
+      workspace: WORKSPACE_ONE.root,
+    }),
+  ]
+  let release!: (result: RemoteResult<CommandExecution>) => void
+  const gate = new Promise<RemoteResult<CommandExecution>>((resolve) => { release = resolve })
+  let answerCalls = 0
+  await withPanel({
+    role: 'controller',
+    workspaces: [WORKSPACE_ONE],
+    tasks,
+    answerTask: async () => {
+      answerCalls += 1
+      return await gate
+    },
+  }, async ({ container }) => {
+    await click(container.querySelector<HTMLButtonElement>('[data-need-you-answer-open="alpha/01"]')!)
+    await typeInto(
+      container.querySelector<HTMLInputElement>('[data-need-you-answer-input="alpha/01"]')!,
+      'Use the blue widget',
+    )
+    await click(container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')!)
+
+    assert.equal(answerCalls, 1, 'the first click starts one answer-task request')
+    let submit = container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
+    assert.ok(submit)
+    assert.equal(submit!.disabled, true, 'the submit button is disabled while the answer is in flight')
+    assert.equal(submit!.textContent?.trim(), 'Submitting…')
+    assert.equal(
+      container.querySelector<HTMLButtonElement>('[data-need-you-answer-cancel="alpha/01"]')?.disabled,
+      true,
+      'the cancel button is disabled while submitting',
+    )
+    assert.equal(
+      container.querySelector<HTMLInputElement>('[data-need-you-answer-input="alpha/01"]')?.disabled,
+      true,
+    )
+
+    await click(submit!)
+    await click(submit!)
+    assert.equal(answerCalls, 1, 'repeat clicks while submitting send no second answer-task request')
+
+    const index = tasks.findIndex(task => task.id === 'alpha/01')
+    if (index >= 0) tasks.splice(index, 1)
+    await act(async () => {
+      release(commandSuccess({
+        workspace: WORKSPACE_ONE.root,
+        feature: 'alpha',
+        task: { id: 'alpha/01', execution: 'pending' },
+        changed: true,
+        execution: 2,
+      }))
+    })
+    await settle()
+    await settle()
+
+    assert.equal(rowByTicket(container, 'alpha/01'), undefined, 'the successfully answered row is gone')
+    assert.equal(answerCalls, 1, 'one answer wrote exactly once')
+    submit = container.querySelector<HTMLButtonElement>('[data-need-you-answer-submit="alpha/01"]')
+    assert.equal(submit, null, 'the form is gone with its row')
   })
 })

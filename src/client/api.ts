@@ -574,6 +574,7 @@ export interface WorkspaceRequest {
     | 'run-requirement'
     | 'archive-feature'
     | 'unarchive-feature'
+    | 'answer-task'
   path?: string
   title?: string
   takeover?: boolean
@@ -594,8 +595,17 @@ export interface WorkspaceRequest {
   approvalToken?: string
   /** Answer to a `choice-required` Domain Lead resolution for create / import. */
   binding?: DomainLeadChoice
-  /** Feature directory name for run-requirement, archive-feature and unarchive-feature. */
+  /** Feature directory name for run-requirement, archive-feature, unarchive-feature and answer-task. */
   feature?: string
+  /** Ticket id (`<feature>/<NN>`) for the answer-task action. */
+  task?: string
+  /** The human answer text for the answer-task action. */
+  answer?: string
+  /**
+   * Explicit Workspace root for an answer-task sent by the controller, which
+   * is never bound to one Workspace. A Domain Lead omits it.
+   */
+  workspace?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */

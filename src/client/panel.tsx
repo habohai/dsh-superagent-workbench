@@ -8,7 +8,7 @@
  * reads the filesystem, asks Agent questions, or invents a default range.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
@@ -51,6 +51,12 @@ import type {
   WorkspaceSummary,
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
+import {
+  answerNeedYouTaskRequest,
+  needYouAnswerAvailable,
+  needYouAnswerKey,
+  needYouAnswerKeys,
+} from './need-you-actions.js'
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
 import type { WorkspaceOverviewStore } from './overview.js'
 import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
@@ -1007,6 +1013,113 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
   )
 }
 
+/** Local state of one inline 回答 form, keyed by `needYouAnswerKey`. */
+interface NeedYouAnswerUiState {
+  open: boolean
+  draft: string
+  submitting: boolean
+  error?: string
+}
+
+/**
+ * Render the 回答 control of one human needs-decision ticket row: a button
+ * that opens a text input inside the row, then submits the typed answer.
+ * The parent owns the request, the refresh, and the in-flight lock.
+ * @param props - the row, its local state, the translator, and the handlers.
+ * @returns the closed button or the open inline form.
+ */
+function NeedYouAnswerControl({
+  task,
+  state,
+  t,
+  onOpen,
+  onChange,
+  onCancel,
+  onSubmit,
+}: {
+  task: NeedYouTaskRow
+  state: NeedYouAnswerUiState | undefined
+  t: Translator
+  onOpen: () => void
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSubmit: () => void
+}): ReactNode {
+  if (state === undefined || !state.open) {
+    return (
+      <button
+        type="button"
+        data-need-you-answer-open={task.id}
+        aria-label={t('needYou.answer.openAria', { ticket: task.id })}
+        onClick={onOpen}
+        style={secondaryButton}
+      >
+        {t('needYou.answer.open')}
+      </button>
+    )
+  }
+  return (
+    <div
+      data-need-you-answer={task.id}
+      data-need-you-answer-submitting={state.submitting ? 'true' : undefined}
+      style={{ display: 'flex', flexDirection: 'column', gap: 4, width: '100%' }}
+    >
+      <label style={{ display: 'block' }}>
+        <span style={{ display: 'block', fontSize: 11.5, color: labelSecondary }}>
+          {t('needYou.answer.label')}
+        </span>
+        <input
+          type="text"
+          data-need-you-answer-input={task.id}
+          aria-label={t('needYou.answer.inputAria', { ticket: task.id })}
+          placeholder={t('needYou.answer.placeholder')}
+          value={state.draft}
+          disabled={state.submitting}
+          onChange={event => { onChange(event.target.value) }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !state.submitting) {
+              event.preventDefault()
+              onSubmit()
+            }
+          }}
+          style={inputStyle}
+        />
+      </label>
+      {state.error === undefined
+        ? null
+        : (
+          <div
+            role="alert"
+            data-need-you-answer-error={task.id}
+            style={{ color: danger, fontSize: 11.5, overflowWrap: 'anywhere' }}
+          >
+            {state.error}
+          </div>
+        )}
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          data-need-you-answer-submit={task.id}
+          disabled={state.submitting}
+          onClick={onSubmit}
+          style={secondaryButton}
+        >
+          {state.submitting ? t('needYou.answer.submitting') : t('needYou.answer.submit')}
+        </button>
+        <button
+          type="button"
+          data-need-you-answer-cancel={task.id}
+          disabled={state.submitting}
+          onClick={onCancel}
+          style={quietButton}
+        >
+          {t('needYou.answer.cancel')}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 /**
  * Render the Workspace entry and initialization panel.
  * @param props - session scope, command runner, and shared overview store.
@@ -1047,6 +1160,12 @@ export function WorkspacePanel({
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
   const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
   const [needYouError, setNeedYouError] = useState<PanelError | undefined>()
+  // Local state of the inline 回答 forms, keyed by `needYouAnswerKey`. The
+  // Set is the synchronous double-submit lock: React's disabled attribute
+  // only appears after the next render, so it cannot reject the second click
+  // of one in-flight answer on its own.
+  const [needYouAnswer, setNeedYouAnswer] = useState<Record<string, NeedYouAnswerUiState>>({})
+  const needYouAnswerInFlight = useRef<Set<string>>(new Set())
   const [formOpen, setFormOpen] = useState(false)
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
@@ -1089,6 +1208,7 @@ export function WorkspacePanel({
   useEffect(() => {
     setArchiveBusy(undefined)
     setArchiveError(undefined)
+    setNeedYouAnswer({})
     // Never show (or reuse) a previous Session's authority facts while the
     // new Session's overview and role-scoped read are still in flight.
     setSessionRole(undefined)
@@ -1145,7 +1265,15 @@ export function WorkspacePanel({
         setNeedYouError(undefined)
       } else {
         try {
-          setNeedYou(readNeedYou(await run(sessionId, { action: 'need-you' })))
+          const nextNeedYou = readNeedYou(await run(sessionId, { action: 'need-you' }))
+          setNeedYou(nextNeedYou)
+          // Drop the inline answer state of rows the Host no longer reports
+          // (for example a row answered elsewhere or fixed by a rerun).
+          const answerKeys = needYouAnswerKeys(nextNeedYou.tasks, nextNeedYou.workspace)
+          setNeedYouAnswer(current => {
+            const kept = Object.entries(current).filter(([key]) => answerKeys.has(key))
+            return kept.length === Object.keys(current).length ? current : Object.fromEntries(kept)
+          })
           setNeedYouError(undefined)
         } catch (caught) {
           setNeedYou(undefined)
@@ -1579,6 +1707,89 @@ export function WorkspacePanel({
       })
     } finally {
       setArchiveBusy(undefined)
+    }
+  }
+
+  const openNeedYouAnswer = (key: string): void => {
+    setNeedYouAnswer(current => ({
+      ...current,
+      [key]: { open: true, draft: '', submitting: false },
+    }))
+  }
+
+  const changeNeedYouAnswer = (key: string, value: string): void => {
+    setNeedYouAnswer(current => {
+      const state = current[key]
+      if (state === undefined) return current
+      return { ...current, [key]: { ...state, draft: value, error: undefined } }
+    })
+  }
+
+  const cancelNeedYouAnswer = (key: string): void => {
+    setNeedYouAnswer(current => {
+      const state = current[key]
+      if (state === undefined || state.submitting) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+  }
+
+  /**
+   * Submit one inline 回答 through the Host's `answer-task` Workspace command
+   * action, which calls the same `TaskOperations.answer` path as the
+   * `superagent_task` answer action. A blank answer is rejected in the row
+   * before any request; the synchronous in-flight Set refuses a repeat click
+   * of one answer even before React renders the disabled submit button. On
+   * success the row is dropped and the need-you read reconciles the list; a
+   * Host failure keeps the form open and shows the Host message in the row.
+   */
+  const submitNeedYouAnswer = async (
+    key: string,
+    task: NeedYouTaskRow,
+    workspace: string,
+    draft: string,
+  ): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') return
+    if (needYouAnswerInFlight.current.has(key)) return
+    if (draft.trim() === '') {
+      setNeedYouAnswer(current => current[key] === undefined
+        ? current
+        : { ...current, [key]: { ...current[key], error: t('needYou.answer.empty') } })
+      return
+    }
+    needYouAnswerInFlight.current.add(key)
+    setNeedYouAnswer(current => current[key] === undefined
+      ? current
+      : { ...current, [key]: { ...current[key], submitting: true, error: undefined } })
+    try {
+      await run(sessionId, answerNeedYouTaskRequest({ task, answer: draft, workspace }))
+      // The answer was recorded and the ticket is pending again, so its
+      // needs-decision row no longer belongs in this list. The Host's fresh
+      // need-you read below reconciles everything else.
+      setNeedYou(current => current === undefined
+        ? current
+        : {
+          ...current,
+          tasks: current.tasks.filter(row => needYouAnswerKey(row, current.workspace) !== key),
+        })
+      setNeedYouAnswer(current => {
+        if (current[key] === undefined) return current
+        const next = { ...current }
+        delete next[key]
+        return next
+      })
+      await refresh(true)
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setNeedYouAnswer(current => current[key] === undefined
+        ? current
+        : { ...current, [key]: { ...current[key], submitting: false, error: message } })
+    } finally {
+      needYouAnswerInFlight.current.delete(key)
+      setNeedYouAnswer(current => current[key] === undefined || !current[key].submitting
+        ? current
+        : { ...current, [key]: { ...current[key], submitting: false } })
     }
   }
 
@@ -2582,6 +2793,16 @@ export function WorkspacePanel({
                                   const showHint = needYouViewMode === 'feature'
                                     || rowKind === 'derived'
                                     || hint.fromHost
+                                  // Only a human-owned needs-decision ticket owns the
+                                  // 回答 control; every other row renders no such button.
+                                  const answerAvailable = needYouAnswerAvailable(task, section.owner, rowKind)
+                                  const answerKey = answerAvailable
+                                    ? needYouAnswerKey(task, needYou.workspace)
+                                    : ''
+                                  const answerState = answerAvailable ? needYouAnswer[answerKey] : undefined
+                                  const answerWorkspace = task.workspace === undefined || task.workspace === ''
+                                    ? needYou.workspace
+                                    : task.workspace
                                   return (
                                     <div
                                       key={`${section.owner}/${group.key}/${task.id}/${index}`}
@@ -2624,7 +2845,28 @@ export function WorkspacePanel({
                                           <div
                                             data-need-you-actions
                                             style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}
-                                          />
+                                          >
+                                            {answerAvailable
+                                              ? (
+                                                <NeedYouAnswerControl
+                                                  task={task}
+                                                  state={answerState}
+                                                  t={t}
+                                                  onOpen={() => { openNeedYouAnswer(answerKey) }}
+                                                  onChange={value => { changeNeedYouAnswer(answerKey, value) }}
+                                                  onCancel={() => { cancelNeedYouAnswer(answerKey) }}
+                                                  onSubmit={() => {
+                                                    void submitNeedYouAnswer(
+                                                      answerKey,
+                                                      task,
+                                                      answerWorkspace,
+                                                      answerState?.draft ?? '',
+                                                    )
+                                                  }}
+                                                />
+                                              )
+                                              : null}
+                                          </div>
                                         )
                                         : null}
                                     </div>
