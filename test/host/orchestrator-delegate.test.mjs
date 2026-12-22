@@ -621,3 +621,80 @@ test('a never-materialised fixed-orchestrator reservation is replaced by the mos
   assert.equal(report.archivedSessionIds.includes(oldOrchestrator), true)
   assert.equal(report.archivedSessionIds.includes(newOrchestrator), false)
 })
+
+test('a materialised fixed orchestrator is not replaced by a newer legacy grant', async () => {
+  const provider = nextProvider('legacy-orchestrator-materialised')
+  registerAdapter(provider, {
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield* emitText('legacy orchestrator answered')
+    },
+  })
+  const { workspace, base } = await createBoundWorkspaceWithRepos('legacy-materialised', ['repo-a'], provider)
+  const feature = 'materialised-feature'
+  const fixedOrchestrator = 'materialised-fixed-orchestrator'
+  const legacyOrchestrator = 'materialised-newer-legacy-orchestrator'
+  await newAgent(fixedOrchestrator, base, provider)
+  await newAgent(legacyOrchestrator, base, provider)
+
+  // The feature was finalised after the fixed-orchestrator change: its fixed
+  // Session exists and its record carries spawnedAt.
+  const fixedName = orchestratorModule.orchestratorSessionName(feature, 'materialised-fixed-grant')
+  const ensured = await orchestratorModule.ensureFixedOrchestratorSession({
+    workspace,
+    feature,
+    sessionId: fixedOrchestrator,
+    at: '2026-12-10T00:00:00.000Z',
+  })
+  assert.equal(ensured.created, true)
+  await orchestratorModule.pinFixedOrchestratorName({
+    workspace,
+    feature,
+    sessionId: fixedOrchestrator,
+    name: fixedName,
+  })
+  await orchestratorModule.markFixedOrchestratorSpawned({
+    workspace,
+    feature,
+    sessionId: fixedOrchestrator,
+    at: '2026-12-10T00:05:00.000Z',
+  })
+  const before = await orchestratorModule.readFixedOrchestrator(workspace, feature)
+  assert.equal(before?.sessionId, fixedOrchestrator)
+  assert.equal(before?.name, fixedName)
+  assert.equal(before?.spawnedAt, '2026-12-10T00:05:00.000Z')
+
+  // A later legacy grant names a different, newer orchestrator Session.
+  const grantStore = new grantModule.RunGrantStore()
+  await grantStore.run(async (state) => {
+    state.grants['materialised-later-grant'] = {
+      id: 'materialised-later-grant',
+      workspace,
+      feature,
+      authorizedBy: 'controller-session',
+      orchestrator: legacyOrchestrator,
+      issuedAt: '2026-12-19T00:00:00.000Z',
+      expiresAt: '2026-12-30T00:00:00.000Z',
+      status: 'revoked',
+      revokedAt: '2026-12-19T01:00:00.000Z',
+      revokedReason: 'run-complete',
+    }
+  })
+
+  const migrationModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href)
+  const report = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature })
+  assert.deepEqual(report.adoptedOrchestrators, [],
+    'a materialised fixed orchestrator is never adopted away by a later legacy grant')
+
+  const after = await orchestratorModule.readFixedOrchestrator(workspace, feature)
+  assert.deepEqual(after, before, 'the fixed record (sessionId, name, createdAt, spawnedAt) stays untouched')
+  assert.equal(after?.sessionId, fixedOrchestrator)
+
+  const archived = new Set(ctx.workspaceRegistry.archivedSessionIds.map(String))
+  assert.equal(archived.has(fixedOrchestrator), false, 'the materialised fixed orchestrator stays unarchived')
+  assert.equal(archived.has(legacyOrchestrator), true, 'the newer legacy orchestrator is an old orchestrator and is archived')
+  assert.equal(report.archivedSessionIds.includes(legacyOrchestrator), true)
+  assert.equal(report.archivedSessionIds.includes(fixedOrchestrator), false)
+})

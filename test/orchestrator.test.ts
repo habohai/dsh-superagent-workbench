@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   ORCHESTRATOR_REPORT_STATES,
   ORCHESTRATOR_TOOL_ALLOWLIST,
   assistantOutputText,
+  fixedOrchestratorKey,
+  mutateFixedOrchestratorState,
   orchestratorPrompt,
   orchestratorScopeFromGrant,
   orchestratorScopes,
@@ -12,6 +17,7 @@ import {
   orchestratorToolDenial,
   orchestratorWorkingDirectory,
   parseOrchestratorReport,
+  readFixedOrchestrator,
   renderOrchestratorReport,
   sameTaskPlan,
   withOrchestratorWorkspaceBinding,
@@ -442,4 +448,56 @@ test('the orchestrator scope layer delegates Host-internal minimal principals to
   await wrapped.requireBoundMain({ agent: { id: 'cold-auto-scheduler' } as unknown as Agent })
 
   assert.deepEqual(delegated, ['planning-wakeup-scan', 'cold-auto-scheduler'])
+})
+
+test('fixed-orchestrator mutations on the shared store serialize so concurrent writers never lose a record', async () => {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), 'fixed-orchestrator-mutate-'))
+  process.env.DSH_HOME = home
+  try {
+    let enteredFirst!: () => void
+    const firstEntered = new Promise<void>((resolve) => { enteredFirst = resolve })
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    let secondRan = false
+
+    const first = mutateFixedOrchestratorState(async (state) => {
+      state.orchestrators[fixedOrchestratorKey('/workspace-a', 'feature-a')] = {
+        workspace: '/workspace-a',
+        feature: 'feature-a',
+        sessionId: 'session-a',
+        createdAt: '2026-12-01T00:00:00.000Z',
+      }
+      enteredFirst()
+      await firstGate
+      state.orchestrators[fixedOrchestratorKey('/workspace-a', 'feature-a')].name = 'set-after-wait'
+    })
+    await firstEntered
+    const second = mutateFixedOrchestratorState(async (state) => {
+      secondRan = true
+      state.orchestrators[fixedOrchestratorKey('/workspace-b', 'feature-b')] = {
+        workspace: '/workspace-b',
+        feature: 'feature-b',
+        sessionId: 'session-b',
+        createdAt: '2026-12-02T00:00:00.000Z',
+      }
+    })
+    // Let the second mutation reach the shared queue while the first holds it.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(secondRan, false, 'the second mutation waits behind the first in the singleton queue')
+    assert.equal(await readFixedOrchestrator('/workspace-b', 'feature-b'), undefined,
+      'nothing is written before the queue reaches the second mutation')
+    releaseFirst()
+    await Promise.all([first, second])
+    assert.equal(secondRan, true)
+
+    const a = await readFixedOrchestrator('/workspace-a', 'feature-a')
+    const b = await readFixedOrchestrator('/workspace-b', 'feature-b')
+    assert.equal(a?.name, 'set-after-wait')
+    assert.equal(b?.sessionId, 'session-b', 'the second write survives the first write')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  }
 })

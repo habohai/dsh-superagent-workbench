@@ -1028,6 +1028,22 @@ export async function markFixedOrchestratorSpawned(input: {
   })
 }
 
+/**
+ * Run one guarded read-modify-write against the fixed-orchestrator records
+ * inside the module-level store's serialised queue.
+ *
+ * Use this when the decision depends on the record read inside the mutation
+ * (for example the legacy migration replacing only an unmaterialised
+ * placeholder). Constructing a separate `FixedOrchestratorStore` would have
+ * its own queue and could overwrite a concurrent write made through this
+ * singleton.
+ */
+export async function mutateFixedOrchestratorState<T>(
+  mutate: (state: FixedOrchestratorState) => Promise<T>,
+): Promise<T> {
+  return await fixedOrchestratorStore.run(mutate)
+}
+
 export interface MaterialiseFixedOrchestratorInput {
   /** Host context carrying the subagent runtime. */
   ctx: Context
