@@ -594,7 +594,7 @@ export function createIntegrationQueue(
    * Session message, event or prompt, so they cannot wake the model or enter
    * its context. The run record is the durable fallback for the orchestrator
    * Session event stream, which this plugin cannot safely append to without
-   * the Session-store plugin- record API.
+   * the Session-store plugin-record API.
    */
   const createQueueProgressRecorder = () => {
     const seen = new Map<string, { phase?: string; output?: string; position?: number }>()
