@@ -8,6 +8,7 @@
  * preserved in place.
  */
 
+import { Buffer } from 'node:buffer'
 import type { TrackerPlatform } from './issue-tracker.js'
 import { TRACKER_PLATFORMS } from './issue-tracker.js'
 
@@ -113,6 +114,45 @@ function parseReportNeedsText(value: string): ReportNeed[] {
   return needs
 }
 
+/**
+ * The ticket line budget: at most 60 lines.
+ *
+ * The comparison is strictly greater-than, so a ticket of exactly 60 lines is
+ * within budget. The size is measured from the content the ticket reader
+ * already has; it never triggers a second scan, a timer or a cache, and an
+ * over-budget ticket stays fully schedulable.
+ */
+export const TICKET_LINE_BUDGET = 60
+
+/** Measured size of one markdown text: line count and UTF-8 byte length. */
+export interface TextSize {
+  /**
+   * Physical lines. A final newline terminates the last line instead of
+   * adding an empty one, so a 60-line ticket with a trailing newline is 60.
+   */
+  lines: number
+  /** UTF-8 byte length, so Chinese / emoji count their real bytes. */
+  bytes: number
+}
+
+/**
+ * One ticket that exceeds the {@link TICKET_LINE_BUDGET} budget.
+ *
+ * It always names the ticket number and the measured line count, plus the
+ * excess, so a hygiene detail can name exactly which ticket grew and by how
+ * much instead of reporting only a total.
+ */
+export interface TicketBudgetOverrun {
+  /** Ticket number as written in the ticket file, such as `07`. */
+  number: string
+  /** Measured line count. */
+  lines: number
+  /** The line budget this ticket crossed. */
+  budgetLines: number
+  /** How many lines above the budget; always greater than zero. */
+  excessLines: number
+}
+
 export const EXECUTIONS_HEADING = '## Executions'
 export const EXECUTIONS_PLACEHOLDER = '<!-- Execution reports append below this line. -->'
 
@@ -162,6 +202,12 @@ export interface ParsedTicket {
   verify?: TicketVerifyDirective
   executionEntries: ExecutionEntry[]
   externals: TicketExternalReference[]
+  /**
+   * Measured size of the whole ticket content, taken from the text the parser
+   * already holds. The ticket budget reads `lines`; multibyte text makes
+   * `bytes` larger than the character count.
+   */
+  size: TextSize
 }
 
 /** Ticket kinds the plugin understands; an absent Kind is a normal Task. */
@@ -472,6 +518,47 @@ function joinDocument(document: DocumentLines): string {
   return `${document.lines.join(document.newline)}${document.trailingNewline ? document.newline : ''}`
 }
 
+function sizeOf(document: DocumentLines, content: string): TextSize {
+  return { lines: document.lines.length, bytes: Buffer.byteLength(content, 'utf8') }
+}
+
+/**
+ * Measure one markdown text for the documentation size budget.
+ *
+ * Lines follow the document's own split: a trailing newline terminates the
+ * last line instead of adding an empty one. Bytes are the UTF-8 byte length,
+ * so a Chinese or emoji character counts as several bytes, not one.
+ * @param content - the whole markdown text.
+ * @returns its line and byte counts.
+ */
+export function measureTextSize(content: string): TextSize {
+  return sizeOf(splitDocument(content), content)
+}
+
+/**
+ * Flag one ticket that exceeds the {@link TICKET_LINE_BUDGET} line budget.
+ *
+ * The boundary is strict: 60 lines is within budget and 61 is flagged. The
+ * measurement is pure and cheap (one pass over content the caller already
+ * read), and an over-budget ticket never changes scheduling.
+ * @param number - ticket number as written in the ticket file.
+ * @param content - whole ticket markdown.
+ * @returns the overrun facts, or undefined when the ticket is within budget.
+ */
+export function ticketBudgetOverrun(
+  number: string,
+  content: string,
+): TicketBudgetOverrun | undefined {
+  const { lines } = measureTextSize(content)
+  if (lines <= TICKET_LINE_BUDGET) return undefined
+  return {
+    number,
+    lines,
+    budgetLines: TICKET_LINE_BUDGET,
+    excessLines: lines - TICKET_LINE_BUDGET,
+  }
+}
+
 function normalizeNumberKey(number: string): string {
   return number.replace(/^0+(?=\d)/u, '')
 }
@@ -692,6 +779,7 @@ export function parseTicketContent(content: string, fileName?: string): ParsedTi
     ...(verify === undefined ? {} : { verify }),
     executionEntries: parseExecutions(document.lines),
     externals,
+    size: sizeOf(document, content),
   }
 }
 

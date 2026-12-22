@@ -30,8 +30,12 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { isFeatureArchived } from './feature-archive.js'
-import { readFeatureDependencyState, schedulabilityFromTasks } from './feature-schedulability-read.js'
-import type { FeatureDependencyReaders } from './feature-schedulability-read.js'
+import {
+  readFeatureDependencyState,
+  readFeatureSpecBudget,
+  schedulabilityFromTasks,
+} from './feature-schedulability-read.js'
+import type { FeatureDependencyReaders, SpecBudget } from './feature-schedulability-read.js'
 import type { FeatureDependencyStatus, FeatureSchedulability } from './feature-schedulability.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
@@ -121,6 +125,14 @@ export interface FeatureState {
    * fixture stay valid; this Host always fills it.
    */
   schedulability?: FeatureSchedulability
+  /**
+   * The spec size budget measured from the same `spec.md` the projection
+   * reads: line and byte counts, plus each dimension's excess when over the
+   * 200-line / 8 KiB budget. It is a hygiene flag only and never changes the
+   * stage, the flags or the schedulability verdict. Absent when the feature
+   * has no spec, and optional so an older Host response stays valid.
+   */
+  specBudget?: SpecBudget
 }
 
 /** The review facts read from the current overall-review record. */
@@ -155,6 +167,12 @@ export interface FeatureStateInput {
    * as before; the reader fills it from the same specs / tickets / reviews.
    */
   dependency?: FeatureDependencyStatus
+  /**
+   * The measured spec budget, when the caller already read the spec. It is
+   * copied into the projection as-is; deriveFeatureState never lets it change
+   * a stage, a flag or the schedulability verdict.
+   */
+  specBudget?: SpecBudget
 }
 
 function sameTaskIdSet(reviewed: readonly string[], taskIds: readonly string[]): boolean {
@@ -246,6 +264,7 @@ export function deriveFeatureState(input: FeatureStateInput): FeatureState {
       ...(task.waitingOn === undefined ? {} : { waitingOn: task.waitingOn }),
     })),
     schedulability,
+    ...(input.specBudget === undefined ? {} : { specBudget: input.specBudget }),
   }
 }
 
@@ -658,6 +677,10 @@ export function createFeatureStateOperations(
       ...(deps.dependencyReaders ?? {}),
       ...(signal === undefined ? {} : { signal }),
     })
+    // The spec budget uses the same spec reader as the dependency graph (a
+    // caller-injected reader feeds both), so the measurement never reads a
+    // different source. A missing spec means there is no budget to report.
+    const specBudget = await readFeatureSpecBudget(workspace, feature, deps.dependencyReaders?.readSpec)
     const state = deriveFeatureState({
       feature,
       hasSpec,
@@ -667,6 +690,7 @@ export function createFeatureStateOperations(
       repairRequests: repairRequestsFor(repairState, workspace, feature),
       archived,
       ...(dependency === undefined ? {} : { dependency }),
+      ...(specBudget === undefined ? {} : { specBudget }),
     })
     return { state, tasks, ...(run === undefined ? {} : { run }) }
   }
