@@ -260,13 +260,13 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
   node scripts/backfill-repair-cause.mjs --apply     # 真正写入后打印按 cause 的分布
   ```
 
-### 派发前的写范围交集检查（agent-robustness/43）
+### 写范围不再阻塞调度：依赖只看 DAG（write-scope-docs/01）
 
-- **每次现算**：`TaskOperations.readiness` / `list` 与 run 循环的派发前闸门都在读取时重新解析票面 `**写范围：**`（也认 `**Write scope:**`）一行中反引号里的路径，可用 `,` / `、` 分隔（同一反引号内也可以）。路径统一 `/`、去掉开头 `./` 后精确比较；以 `/` 结尾的目录写范围覆盖其下所有文件。缺字段、空字段、绝对路径、`..` 或通配符等无法精确比较的 token 让整次解析失败：该票**保守放行**（不阻断），并在 `TaskOperations.readiness` 的 `warnings` 与 `superagent_task` 的 readiness 输出里记 warning；run 循环也会把它并入 run 的 `warnings`。检查不写任何文件、不改任何票的 `Execution`。
-- **谁挡谁**：同一 Workspace 内（含不同 feature），ready 的 `pending` 票若与本 Workspace 任一 `running` / `review` 票的写范围相交，就不在 ready frontier 上：该票 `eligibility` 变成 `waiting`、`stage` 变成 `waiting`、`waitingOn = { kind: 'ticket', ref: <持有票号> }`，`reasons` 追加可读的 `等 <票号> 的 <文件> 落地`（同时给出冲突文件）。不相交的票照常并行，`maxConcurrent` 不变。
-- **同一轮的派发闸门**：run 循环在派发前还会把正在派发的票（`inFlight` 或仍有待完成的 worktree 队列请求）以及本轮更早的候选票的写范围当作占用；票的 `Execution` 要等 Worker 预留后才写成 `running`，仅靠 readiness 看不到这个窗口。被跳过的票本轮不派发，run 的 `warnings` 里记一条含「等 … 的 … 落地」的说明；下一轮 readiness 会把持有票视为 `running` / `review` 并给出同样的等待原因。
-- **无缓存恢复**：持有票 `done`（或 `dropped` / cancelled）后，下一次 `readiness` / `list` / 自动调度扫描就立即把后来的票放回 ready；不跨 Workspace（只扫描当前 Workspace 的 `.scratch/<feature>/issues`）。`featureNeedsRun` 与自动调度都读同一份 readiness，所以被挡住的 feature 不会成为候选；持有票落地后的下一次扫描自动恢复候选。
-- **测试**：`test/task-operations.test.ts` 覆盖解析、waiting 原因、disjoint 就绪、`done` / `dropped` 后下一次读取恢复、跨 Workspace 隔离与只读（票文件字节不变）；`test/workspace-run-lifecycle.test.ts` 覆盖 `no-progressable-work` 停止文案里的 `等 <票号> 的 <文件> 落地`；`test/portfolio-auto-schedule.test.ts` 覆盖被挡 feature 的跳过与下一次扫描恢复；`test/host/workspace-run.test.mjs` 用真实 Host 验证写范围相交的票不并发、不相交的票照常并行、持有票落地后同一 run 继续派发。
+- **写范围仍解析、仍保留**：票面 `**写范围：**` / `**Write scope:**` 字段继续由 `parseTicketWriteScope` 解析（反引号路径，`,` / `、` 分隔，`./` 归一，`/` 结尾的目录范围），用于说明与审查；它已不参与就绪和派发判定。缺字段、空字段或无法解析的路径也不再产生 readiness warning。
+- **依赖只看 DAG**：同 feature 内由票的 `Blocked by` 决定等待；跨 feature 由 spec 的 `**Depends on:**` 决定（`feature-schedulability.ts`，语义未改）。`waitingOn` 的 `ticket` / `feature` / `slot` 三种 kind 与原因文案保持原样。
+- **没有写范围阻塞**：`TaskOperations.readiness` / `list` 不再把与 `running` / `review` 票写范围相交的 ready 票移出 ready frontier（原先的 `eligibility: waiting`、`waitingOn: { kind: 'ticket' }`、`等 <票号> 的 <文件> 落地` 文案已删除）；run 循环同一轮的派发闸门也不再按写范围跳过候选，`writeScopeOverlapFile` 只作为工具函数保留。写范围重叠的票可以并行派发，`maxConcurrent` 不变。
+- **冲突在 merge 时解**：集成阶段的 `integration-blocked` → DL 解 → 重验流程不变；写范围仍是说明与审查的输入。
+- **测试**：`test/task-operations.test.ts` 覆盖写范围重叠的票保持 ready、`Blocked by` 仍等待、坏写范围不再阻塞也不再记 warning；`test/workspace-run-lifecycle.test.ts` 覆盖 `no-progressable-work` 的 `ticket` 等待文案；`test/portfolio-auto-schedule.test.ts` 覆盖跨 feature 写范围重叠的 ready 票仍是自动调度候选；`test/host/workspace-run.test.mjs` 用真实 Host 验证同轮重叠写范围的三张票并行派发。
 
 ### 验收标题写法（agent-robustness/58）
 

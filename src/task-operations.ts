@@ -35,12 +35,10 @@ import {
   upsertExternalReference,
   parseRegressionReference,
   parseTicketContent,
-  parseTicketWriteScope,
   renderBugTicket,
   ticketExternalKey,
   ticketSlug,
   writeExecutionState,
-  writeScopeOverlapFile,
 } from './task-tickets.js'
 import {
   conflictingReportNeeds,
@@ -353,9 +351,9 @@ export interface TaskReadinessResult extends TaskListResult {
   ready: string[]
   ineligible: string[]
   /**
-   * Non-blocking warnings from the write-scope overlap check. A ready ticket
-   * without a parseable `**写范围：**` field is passed conservatively and named
-   * here so the skip is never silent.
+   * Non-blocking warnings from the readiness derivation. Write scopes no
+   * longer gate scheduling, so a missing or unparseable `**写范围：**` field
+   * produces no warning; the field is kept for callers that read it.
    */
   warnings?: string[]
 }
@@ -2003,108 +2001,6 @@ export function createTaskOperations(
   }
 
   /**
-   * Hold ready pending tickets back while a running/review ticket of this
-   * Workspace (any feature) has an intersecting write scope.
-   *
-   * The check is derived from the current ticket files on every read: nothing
-   * is cached and no ticket or execution state is written. Intersecting tickets
-   * become `waiting` with a readable `等 <ticket> 的 <file> 落地` reason; a
-   * missing or unparseable `**写范围：**` field is a conservative pass and a
-   * recorded warning instead of a block.
-   * @param root - canonical Workspace root.
-   * @param feature - the feature whose views are being built.
-   * @param tickets - the feature's loaded tickets (same order as the views).
-   * @param views - the Task views to classify.
-   * @returns the rewritten views plus the check's non-blocking warnings.
-   */
-  async function applyWriteScopeWaits(
-    root: string,
-    feature: string,
-    tickets: readonly LoadedTicket[],
-    views: readonly TaskView[],
-  ): Promise<{ views: TaskView[]; warnings: string[] }> {
-    const warnings: string[] = []
-    const readyViews = views.filter(view => view.ready)
-    if (readyViews.length === 0) return { views: [...views], warnings }
-    const ticketByViewId = new Map<string, LoadedTicket>()
-    for (const ticket of tickets) ticketByViewId.set(`${feature}/${ticket.number}`, ticket)
-    const candidatePaths = new Map<string, string[]>()
-    for (const view of readyViews) {
-      const ticket = ticketByViewId.get(view.id)
-      if (ticket === undefined) continue
-      const scope = parseTicketWriteScope(ticket.content)
-      if (scope.warning !== undefined) {
-        warnings.push(`Task ${view.id} write-scope overlap was not checked (conservative pass): ${scope.warning}.`)
-        continue
-      }
-      candidatePaths.set(view.id, scope.paths)
-    }
-    if (candidatePaths.size === 0) return { views: [...views], warnings }
-
-    type ScopeHolder = { id: string; execution: string; paths: string[] }
-    const holders: ScopeHolder[] = []
-    const collectHolders = (name: string, list: readonly LoadedTicket[], reportWarnings: boolean): void => {
-      for (const ticket of list) {
-        const execution = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
-        if (execution !== 'running' && execution !== 'review') continue
-        const id = `${name}/${ticket.number}`
-        const scope = parseTicketWriteScope(ticket.content)
-        if (scope.warning !== undefined) {
-          if (reportWarnings) {
-            warnings.push(`Task ${id} (${execution}) write-scope overlap was not checked (conservative pass): ${scope.warning}.`)
-          }
-          continue
-        }
-        holders.push({ id, execution, paths: scope.paths })
-      }
-    }
-    collectHolders(feature, tickets, true)
-    let featureNames: string[] = []
-    try {
-      featureNames = await featureDirectories(root)
-    } catch (error) {
-      ctx.logger.warn('superagent: listing features for the write-scope overlap check failed: %o', error)
-    }
-    for (const name of featureNames) {
-      if (name === feature) continue
-      try {
-        collectHolders(name, await loadTickets(root, name), true)
-      } catch (error) {
-        if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
-        ctx.logger.warn('superagent: reading feature %s for the write-scope overlap check failed: %o', name, error)
-      }
-    }
-    holders.sort((left, right) => left.id.localeCompare(right.id))
-    if (holders.length === 0) return { views: [...views], warnings }
-
-    const waiting = new Map<string, TaskView>()
-    for (const view of readyViews) {
-      const paths = candidatePaths.get(view.id)
-      if (paths === undefined) continue
-      const conflicts: Array<{ holder: ScopeHolder; file: string }> = []
-      for (const holder of holders) {
-        const file = writeScopeOverlapFile(paths, holder.paths)
-        if (file !== undefined) conflicts.push({ holder, file })
-      }
-      if (conflicts.length === 0) continue
-      const first = conflicts[0]!
-      waiting.set(view.id, {
-        ...view,
-        eligibility: 'waiting',
-        ready: false,
-        reasons: [
-          ...view.reasons,
-          ...conflicts.map(({ holder, file }) => `等 ${holder.id} 的 ${file} 落地`),
-        ],
-        stage: 'waiting',
-        waitingOn: { kind: 'ticket', ref: first.holder.id },
-      })
-    }
-    if (waiting.size === 0) return { views: [...views], warnings }
-    return { views: views.map(view => waiting.get(view.id) ?? view), warnings }
-  }
-
-  /**
    * Whether the feature's live run has no free Worker slot for another ready
    * ticket, derived from the persisted run record's real capacity facts.
    *
@@ -2133,10 +2029,10 @@ export function createTaskOperations(
   }
 
   /**
-   * Build the Task views (including the write-scope hold and the live run's
-   * Worker-slot wait) and, when any ticket is blocked, append injection B to
-   * that ticket's existing reason text. The loader is opt-in so a caller that
-   * never reads blocked tickets pays no ledger read at all.
+   * Build the Task views, including the live run's Worker-slot wait, and,
+   * when any ticket is blocked, append injection B to that ticket's existing
+   * reason text. The loader is opt-in so a caller that never reads blocked
+   * tickets pays no ledger read at all.
    */
   async function viewsWithWarningsFor(
     root: string,
@@ -2150,11 +2046,10 @@ export function createTaskOperations(
       const records = await loadExperience()
       if (records.length > 0) views = views.map(task => withBlockedExperience(task, records, language))
     }
-    const scoped = await applyWriteScopeWaits(root, feature, tickets, views)
     const saturated = slotAvailable === false
-      || (slotAvailable === undefined && await liveRunSlotSaturation(root, feature, scoped.views))
-    const marked = saturated ? markSlotWaiting(scoped.views) : scoped.views
-    return { views: marked, warnings: scoped.warnings }
+      || (slotAvailable === undefined && await liveRunSlotSaturation(root, feature, views))
+    const marked = saturated ? markSlotWaiting(views) : views
+    return { views: marked, warnings: [] }
   }
 
   async function viewsFor(

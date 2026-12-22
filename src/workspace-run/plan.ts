@@ -200,11 +200,6 @@ function describeUnfinishedTask(task: TaskView, byId: ReadonlyMap<string, TaskVi
       : `${label} needs a person (blocked)`
   }
   if (task.stage === 'waiting' && task.waitingOn !== undefined) {
-    // A write-scope hold names the holder ticket and the conflicting file in
-    // the Task reasons ("等 <ticket> 的 <file> 落地"); surface that readable
-    // reason instead of the generic ticket wait.
-    const scopeWait = task.reasons.find(reason => reason.startsWith('等 '))
-    if (scopeWait !== undefined) return `${label} is waiting: ${scopeWait}`
     if (task.waitingOn.kind === 'ticket') {
       const blocker = byId.get(task.waitingOn.ref)
       return `${label} is waiting for ticket ${task.waitingOn.ref}`

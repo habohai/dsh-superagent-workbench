@@ -1691,7 +1691,7 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   assert.match(needYou.text, /notes\.txt/)
 })
 
-test('dispatch holds an overlapping ready ticket until the running holder lands, while a disjoint ticket runs in parallel', async () => {
+test('dispatch no longer holds an overlapping ready ticket: overlapping and disjoint tickets run in parallel', async () => {
   const provider = nextProvider('write-scope')
   const gates = Object.fromEntries(['01', '02', '03'].map(number => [
     `demo/${number}`,
@@ -1723,7 +1723,13 @@ test('dispatch holds an overlapping ready ticket until the running holder lands,
   await writeTicket(workspace, 'demo', '01-first.md', `${ticketBody('01', 'First')}\n**写范围：** \`src/task-01.ts\`\n`)
   await writeTicket(workspace, 'demo', '02-second.md', `${ticketBody('02', 'Second')}\n**写范围：** \`src/task-01.ts\`\n`)
   await writeTicket(workspace, 'demo', '03-third.md', `${ticketBody('03', 'Third')}\n**写范围：** \`src/task-03.ts\`\n`)
-  const readTicket = async name => await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
+
+  // Readiness is derived from the ticket files before dispatch: the two
+  // tickets sharing src/task-01.ts are both on the ready frontier.
+  const before = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
+  assert.equal(before.isError, false, before.text)
+  assert.deepEqual([...before.result.value.ready].sort(), ['demo/01', 'demo/02', 'demo/03'],
+    'overlapping write scopes do not remove a ticket from the ready frontier')
 
   agent.followup({
     id: 'write-scope-user',
@@ -1733,35 +1739,17 @@ test('dispatch holds an overlapping ready ticket until the running holder lands,
   })
   const idle = agent.whenIdle()
 
-  await waitFor(() => starts.length === 2, 'the two disjoint Workers')
-  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/03'],
-    'the earlier overlapping ticket and the disjoint one run; the later overlapping ticket does not')
-  assert.equal(maxActive, 2)
-  await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal(starts.length, 2, 'the later ticket with the same write scope is not dispatched concurrently')
-  assert.equal(starts.includes('demo/02'), false)
-
-  const readiness = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
-  assert.equal(readiness.isError, false, readiness.text)
-  assert.equal(readiness.result.value.ready.includes('demo/02'), false,
-    'the overlapping ticket is not on the ready frontier while demo/01 is running')
-  const waiting = readiness.result.value.tasks.find(task => task.id === 'demo/02')
-  assert.equal(waiting?.eligibility, 'waiting')
-  assert.equal(waiting?.execution, 'pending', 'the hold never changes the ticket execution')
-  assert.deepEqual(waiting?.waitingOn, { kind: 'ticket', ref: 'demo/01' })
-  assert.ok(waiting?.reasons.some(reason => reason.includes('等 demo/01 的 src/task-01.ts')),
-    JSON.stringify(waiting?.reasons))
-  assert.match(readiness.text, /等 demo\/01 的 src\/task-01\.ts/u)
+  await waitFor(() => starts.length === 3, 'all three Workers under the default concurrency')
+  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/02', 'demo/03'],
+    'the same-round gate no longer skips the overlapping ticket: all three dispatch')
+  assert.equal(maxActive, 3, 'write-scope overlap adds no scheduling block')
 
   gates['demo/01'].resolve()
-  await waitFor(() => starts.includes('demo/02'), 'the held ticket after the earlier one lands')
-  assert.ok(starts.indexOf('demo/01') < starts.indexOf('demo/02'),
-    'the later overlapping ticket starts only after the holder finished')
   gates['demo/02'].resolve()
   gates['demo/03'].resolve()
   await idle
-  assert.ok(maxActive <= 2, 'the hold adds no extra concurrency')
 
+  const readTicket = async name => await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
   for (const name of ['01-first.md', '02-second.md', '03-third.md']) {
     assert.match(await readTicket(name), /^\*\*Execution:\*\* done$/m, `${name} completed`)
   }
