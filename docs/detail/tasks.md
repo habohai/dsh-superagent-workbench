@@ -199,3 +199,10 @@
 4. **注入点 B（排障时，不新增消息）。** 读路径把 `renderExperienceSummary` 的一句统计拼进**已有文案**：blocked 票追加到最后一条 `reasons`（数组长度不变）并接到 `need_you` 的既有 hint 后面；run 停止的 `dispatch-failed` / `needs-decision` 行追加到既有 `title` / `reasons` 文本。行数、消息条数和发送调用都不增加。统计口径是「同一组规范化文件」的同类记录数，`其中 M 次是 X` 是其中与当前 `cause` 相同的条数。
 5. **`convertedTo` 是唯一凭据。** 「已由 X 修复」只取自 `RepairRequest.convertedTo`（结算时由领域主责填写，02 只读）：没有该字段就只写次数；读取端把多行/空白值归一为单行或 `undefined`，手改台账不会让读取失败。
 6. **测试。** `test/experience-injection.test.ts` 覆盖 ≤3 条上限与排序、无命中空串、两种语言的 hint 与 `convertedTo` 子句、同类统计与超时；`test/task-operations.test.ts` 覆盖 `report_bug` 的注入与静默、超时仍建票、blocked 票与 run 停止文案的「行数/消息数不变」；`test/feature-schedulability.test.ts` 覆盖摘要经既有「票的问题」文案在 zh/en 下原样呈现；`test/repair-requests.test.ts` 覆盖 `convertedTo` 的读取与保留。
+
+#### 决策记录：orchestrator-failure 派生行进「待你处理」（orchestrator-report/02）
+
+1. **只有真失败那一行换 owner。** `src/task-stage.ts` 新增 `derivedNeedYouRowOwner(id)`：`orchestrator-failure:<feature>` 行（`launch-failed` / `run-start-failed` / `model-error`）的 `owner = human`，因此出现在「待你处理」；这是唯一的行级例外，`NEED_YOU_OWNER_BY_KIND` 的 kind → owner 映射不变。
+2. **其它派生行不变。** `run-needs-decision:` / `run-dispatch-failed:` / `orchestrator-report-missing:` / `contract-tag-missing:` / `verify-lock-stalled:` 仍为 `domain-lead`；票行和其它 kind 的 owner 也不变。
+3. **检测与清理不变。** orchestrator-failure 的写入条件、`report-missing` / `contract-tag-missing` 的行种类、`completed` 的过期清理与下一次 run 开始的清除逻辑、`rowKind` / `hint` 均保持原样。
+4. **测试。** `test/task-stage.test.ts` 覆盖纯函数只把 `orchestrator-failure:` 判为 human（五种 failure kind 都经 `orchestratorFailureNeedYouRow` 派生）；`test/task-operations.test.ts` 用真实的 failure / run 派生状态断言只有该行 `owner = human`，`needYou({ owner: 'human' })` 只返回它，另外四种派生行仍为 `domain-lead`。

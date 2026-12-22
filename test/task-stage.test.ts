@@ -5,15 +5,21 @@ import {
   TASK_WAITING_ON_KINDS,
   authorizationNeedYouRow,
   conflictingReportNeeds,
+  CONTRACT_TAG_MISSING_ROW_PREFIX,
   deriveTaskStage,
   deriveWaitingOn,
+  derivedNeedYouRowOwner,
   executionStateForReportStatus,
   latestWorkerReportEntry,
   normalizeWaitingOn,
   needYouRowHint,
   needYouTicketKind,
+  ORCHESTRATOR_FAILURE_ROW_PREFIX,
+  ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX,
+  orchestratorFailureNeedYouRow,
   runDispatchFailedNeedYouRow,
   RUN_DISPATCH_FAILED_ROW_PREFIX,
+  runNeedsDecisionNeedYouRow,
 } from '../src/task-stage.js'
 import type { ExecutionEntry } from '../src/task-tickets.js'
 
@@ -305,6 +311,35 @@ test('a run that stopped before dispatch derives a blocked need-you row carrying
   assert.match(row.message, /README\.md/)
   const fallback = runDispatchFailedNeedYouRow({ feature: 'demo', message: '  ' })
   assert.match(fallback.message, /stopped before dispatch/i)
+})
+
+test('only the orchestrator-failure derived row is owned by a human; its sibling derived rows stay domain-lead', () => {
+  for (const kind of ['launch-failed', 'run-start-failed', 'model-error'] as const) {
+    const row = orchestratorFailureNeedYouRow({ feature: 'demo', kind, message: 'the orchestrator could not run' })
+    assert.equal(row.id, `${ORCHESTRATOR_FAILURE_ROW_PREFIX}demo`, `${kind}: the real failure row id`)
+    assert.equal(derivedNeedYouRowOwner(row.id), 'human', `${kind}: the real failure row goes to 待你处理`)
+  }
+  const reportMissing = orchestratorFailureNeedYouRow({
+    feature: 'demo',
+    kind: 'report-missing',
+    message: 'the orchestrator finished without a report',
+  })
+  assert.equal(reportMissing.id, `${ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX}demo`)
+  assert.equal(derivedNeedYouRowOwner(reportMissing.id), 'domain-lead')
+  const tagMissing = orchestratorFailureNeedYouRow({
+    feature: 'demo',
+    kind: 'contract-tag-missing',
+    message: 'the contract repository has no contract tag',
+  })
+  assert.equal(tagMissing.id, `${CONTRACT_TAG_MISSING_ROW_PREFIX}demo`)
+  assert.equal(derivedNeedYouRowOwner(tagMissing.id), 'domain-lead')
+
+  const runDecision = runNeedsDecisionNeedYouRow({ feature: 'demo', message: 'the overall review recorded findings' })
+  assert.equal(derivedNeedYouRowOwner(runDecision.id), 'domain-lead')
+  const dispatchFailed = runDispatchFailedNeedYouRow({ feature: 'demo', message: 'the worktree is not clean' })
+  assert.equal(dispatchFailed.id, `${RUN_DISPATCH_FAILED_ROW_PREFIX}demo`)
+  assert.equal(derivedNeedYouRowOwner(dispatchFailed.id), 'domain-lead')
+  assert.equal(derivedNeedYouRowOwner('verify-lock-stalled:request-1'), 'domain-lead')
 })
 
 test('a dropped ticket is terminal and never a person row or a self-healing wait', () => {
