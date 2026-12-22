@@ -205,15 +205,23 @@ export interface FeishuGatewayConfig {
 
 /** One loader entry as far as the gateway config lookup needs it. */
 interface FeishuGatewayLoaderEntry {
-  readonly options?: { readonly id?: unknown; readonly name?: unknown; readonly config?: unknown }
+  readonly options?: { readonly id?: unknown; readonly name?: unknown; readonly disabled?: unknown; readonly config?: unknown }
   readonly fiber?: { readonly state?: unknown; readonly effectiveConfig?: unknown }
+  /**
+   * The Cordis loader's computed `disabled` getter: true when this entry's own
+   * options or any owning group's options disable it.
+   */
+  readonly disabled?: unknown
 }
 
 /**
  * Read the Feishu gateway's configured bot and state directory from the
  * public Cordis loader. A missing loader, missing entry, disabled gateway or
  * invalid value all read as "not configured": the directory then stays
- * unbound instead of throwing.
+ * unbound instead of throwing. A disabled entry (including one disabled by an
+ * owning group) has no active fiber, so it is skipped even though its raw
+ * options still carry a stale `botOpenId` / `stateDir` pair. Only an ACTIVE
+ * fiber counts as configured.
  * @param ctx - Host context.
  * @returns the configured gateway fields that are present.
  */
@@ -227,7 +235,8 @@ export function configuredFeishuGateway(ctx: Context): FeishuGatewayConfig {
       const options = entry?.options
       if (options === undefined) continue
       if (options.id !== FEISHU_GATEWAY_PLUGIN && options.name !== FEISHU_GATEWAY_PLUGIN) continue
-      if (entry.fiber?.state !== undefined && entry.fiber.state !== FiberState.ACTIVE) continue
+      if (entry.disabled === true) continue
+      if (entry.fiber?.state !== FiberState.ACTIVE) continue
       const config = entry.fiber?.effectiveConfig ?? options.config
       if (config === null || typeof config !== 'object') continue
       const botOpenId = nonEmptyText((config as { botOpenId?: unknown }).botOpenId)
