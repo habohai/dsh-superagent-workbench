@@ -13,7 +13,11 @@ import type {
   IntegrationQueueRequest,
   IntegrationQueueStatus,
 } from '../src/integration-queue.js'
-import { emptyRunProgress } from '../src/workspace-run/plan.js'
+import {
+  RUN_PROGRESS_ACTIVITY_LIMIT,
+  appendRunProgressActivity,
+  emptyRunProgress,
+} from '../src/workspace-run/plan.js'
 import { createIntegrationQueue } from '../src/workspace-run/integration-queue.js'
 import { createRunStateHelpers } from '../src/workspace-run/run-state.js'
 import type { WorkspaceRunExecution } from '../src/workspace-run/run-state.js'
@@ -554,4 +558,28 @@ test('queue progress is recorded on the run record as detailed, non-context line
   queue.completePassingVerification('req-1')
   assert.equal(await waiting, 'continue')
   assert.equal(await queueOperations.applyPendingResults(), true)
+})
+
+test('the detailed run progress list is bounded and drops an immediate duplicate', () => {
+  const progress = emptyRunProgress()
+  for (let index = 0; index < RUN_PROGRESS_ACTIVITY_LIMIT + 15; index += 1) {
+    appendRunProgressActivity(progress, {
+      at: new Date(index * 1_000).toISOString(),
+      requestId: 'req-1',
+      phase: 'verifying',
+      text: `[queue] line ${index}`,
+    })
+  }
+  assert.equal(progress.activity?.length, RUN_PROGRESS_ACTIVITY_LIMIT, 'the list keeps only the newest entries')
+  assert.equal(progress.activity?.at(-1)?.text, `[queue] line ${RUN_PROGRESS_ACTIVITY_LIMIT + 14}`)
+
+  const before = progress.activity?.length
+  const appended = appendRunProgressActivity(progress, {
+    at: new Date().toISOString(),
+    requestId: 'req-1',
+    phase: 'verifying',
+    text: `[queue] line ${RUN_PROGRESS_ACTIVITY_LIMIT + 14}`,
+  })
+  assert.equal(appended, false, 'repeating the exact line is a no-op')
+  assert.equal(progress.activity?.length, before)
 })
