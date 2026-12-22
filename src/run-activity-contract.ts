@@ -20,6 +20,19 @@ export const RUN_ACTIVITY_ID = 'superagent.run'
 /** Section order: before the built-in subagents activity at 200. */
 export const RUN_ACTIVITY_ORDER = 190
 
+/**
+ * Id of the conversation dock entry that shows the owned active run's latest
+ * waiting progress just above the composer. The dock reuses the same
+ * `activity` read as the Session panel section — no new Host tool.
+ */
+export const RUN_WAIT_DOCK_ID = 'superagent.run.wait'
+
+/**
+ * Dock order: after the built-in todo (0), goal (10) and queue (20) entries so
+ * the run's own waiting line sits closest to the composer.
+ */
+export const RUN_WAIT_DOCK_ORDER = 30
+
 /** The seven activity states the DSH Session panel understands. */
 export const RUN_ACTIVITY_STATUSES = [
   'running',
