@@ -73,12 +73,22 @@ export interface RunActivityContentProps {
   readonly t?: Translator
 }
 
+/** Props the conversation `conversation.input.dock` slot hands to the wait dock entry. */
+export interface RunWaitDockProps {
+  /** Session the dock is shown for; the standard session slot prop. */
+  readonly sessionId?: string
+  /** Locale-bound translator for this plugin's namespace. */
+  readonly t?: Translator
+}
+
 /** The run activity section and expanded body, created for one Client activation. */
 export interface RunActivityRegistration {
   /** The `observe` callback registered with `sessionPanelActivities`. */
   readonly observe: (sessionId: string) => ClientObservableSnapshot<readonly ClientSessionPanelActivityItem[]>
   /** Expanded body component for `conversation.session.panel.activity.item.content`. */
   readonly Content: (props: RunActivityContentProps) => ReactNode
+  /** Conversation dock entry: latest wait activity of the owned active run. */
+  readonly WaitDock: (props: RunWaitDockProps) => ReactNode
   /** Stop timers and drop subscriptions. */
   readonly dispose: () => void
 }
@@ -89,6 +99,8 @@ interface SessionState {
   items: readonly ClientSessionPanelActivityItem[]
   signature: string
   revision: number
+  /** Monotonic publish counter; drives the dock's once-per-second elapsed label. */
+  tick: number
   readonly listeners: Set<() => void>
   timer: ReturnType<typeof setInterval> | undefined
   generation: number
@@ -114,6 +126,7 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
         items: EMPTY_ITEMS,
         signature: '',
         revision: 0,
+        tick: 0,
         listeners: new Set(),
         timer: undefined,
         generation: 0,
@@ -133,10 +146,17 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
   function publish(state: SessionState): void {
     const next = state.read === undefined ? EMPTY_ITEMS : buildItems(state, state.read, Date.now())
     const signature = itemsSignature(next)
-    if (signature === state.signature) return
-    state.signature = signature
-    state.items = next
-    state.revision += 1
+    if (signature !== state.signature) {
+      state.signature = signature
+      state.items = next
+      state.revision += 1
+    }
+    // The dock's elapsed label advances every second even when the activity
+    // item text did not (for example a running run with no Worker yet), so a
+    // publish always advances the shared tick and wakes at most one listener
+    // pass per second. React's item snapshot keeps its identity while the
+    // signature is unchanged, so plain item subscribers do not re-render.
+    state.tick += 1
     notify(state)
   }
 
@@ -275,11 +295,41 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
     )
   }
 
+  function WaitDock(props: RunWaitDockProps): ReactNode {
+    const sessionId = props.sessionId
+    const subscribeForDock = useCallback((listener: () => void) => (
+      sessionId === undefined || sessionId === '' ? () => {} : subscribe(sessionId, listener)
+    ), [sessionId])
+    const getTick = useCallback(() => (
+      sessionId === undefined || sessionId === '' ? 0 : stateOf(sessionId).tick
+    ), [sessionId])
+    useSyncExternalStore(subscribeForDock, getTick, getTick)
+
+    if (sessionId === undefined || sessionId === '') return null
+    const read = stateOf(sessionId).read
+    if (read === undefined) return null
+    const run = activeOwnedRunOf(read, sessionId)
+    if (run === undefined) return null
+    return (
+      <RunWaitDockView
+        run={run}
+        now={Date.now()}
+        t={props.t ?? deps.t ?? fallbackTranslator}
+      />
+    )
+  }
+
   return {
     observe,
     Content,
+    WaitDock,
     dispose() {
-      for (const state of sessions.values()) stop(state)
+      for (const state of sessions.values()) {
+        stop(state)
+        // The plugin is unloading; drop the subscriptions with the timer so
+        // no stale listener can keep the state alive.
+        state.listeners.clear()
+      }
       sessions.clear()
     },
   }
@@ -364,6 +414,141 @@ function runTimeOf(run: RunActivityRun): number | undefined {
     return isoMs(run.stoppedAt) ?? isoMs(run.updatedAt)
   }
   return isoMs(run.updatedAt) ?? isoMs(run.startedAt)
+}
+
+/** Run record statuses the conversation dock treats as an active run. */
+const WAIT_DOCK_ACTIVE_RUN_STATUSES = new Set(['running', 'waiting-integration'])
+
+/**
+ * Select the run the conversation dock answers for: a run the Session owns
+ * (`orchestrator` is that Session id) which is still running or waiting for
+ * integration. Another Session's run, an archived feature and every
+ * suspended-for-review or terminal status is deliberately excluded. When the
+ * Session owns several active runs the newest-updated one wins, matching the
+ * order the Host's `activity` read returns.
+ * @param read - the same `activity` read the Runs panel consumes.
+ * @param sessionId - the Session whose conversation renders the dock.
+ * @returns the run to show, or undefined when there is nothing active to show.
+ */
+function activeOwnedRunOf(
+  read: WorkspaceRunActivityRead,
+  sessionId: string,
+): RunActivityRun | undefined {
+  let selected: RunActivityRun | undefined
+  for (const run of read.runs) {
+    if (run.orchestrator !== sessionId) continue
+    if ((run.state?.flags ?? []).includes('archived')) continue
+    if (!WAIT_DOCK_ACTIVE_RUN_STATUSES.has(run.runStatus)) continue
+    if (selected === undefined || run.updatedAt > selected.updatedAt) selected = run
+  }
+  return selected
+}
+
+function waitDockStateLabel(runStatus: string, t: Translator): string {
+  return runStatus === 'running'
+    ? t('activity.dock.state.running')
+    : t('activity.dock.state.waiting-integration')
+}
+
+interface RunWaitDockViewProps {
+  readonly run: RunActivityRun
+  readonly now: number
+  readonly t: Translator
+}
+
+/**
+ * The dock entry above the composer: state, feature, elapsed wait and the
+ * newest `run.progress.activity` line (ellipsized; the full line stays in
+ * `title`). Earlier activity lines fold into a native details list so the
+ * dock stays one compact line when there is one entry. When the run has no
+ * recorded activity yet, the panel's own wait summary is the readable line.
+ */
+function RunWaitDockView({ run, now, t }: RunWaitDockViewProps): ReactNode {
+  const entries = run.activity ?? []
+  const latest = entries[entries.length - 1]
+  const anchor = runTimeOf(run)
+  const seconds = anchor === undefined ? 0 : Math.max(0, Math.floor((now - anchor) / 1000))
+  const latestText = latest === undefined ? undefined : singleLine(latest.text)
+  const activityText = latestText ?? runSummaryOf(run, now, t)
+  const earlier = entries.slice(0, -1).reverse()
+  return (
+    <section
+      data-run-wait-dock={run.id}
+      data-run-wait-dock-state={run.runStatus}
+      aria-label={t('activity.dock.aria', { feature: run.feature })}
+      style={{
+        minWidth: 0,
+        padding: '6px 10px',
+        marginBottom: 6,
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-base)',
+        fontSize: 12,
+        lineHeight: '18px',
+      }}
+    >
+      <div
+        data-run-wait-dock-headline=""
+        style={{ display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}
+      >
+        <span aria-hidden="true" style={{ flex: 'none' }}>⌛</span>
+        <span
+          style={{
+            flex: '1 1 auto',
+            minWidth: 0,
+            fontWeight: 600,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {t('activity.dock.headline', {
+            state: waitDockStateLabel(run.runStatus, t),
+            feature: run.feature,
+            elapsed: elapsedLabel(seconds, t),
+          })}
+        </span>
+      </div>
+      {activityText === undefined || activityText === ''
+        ? null
+        : (
+          <div
+            data-run-wait-dock-activity={latest?.phase ?? ''}
+            title={latest?.text}
+            style={{
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              opacity: 0.85,
+            }}
+          >
+            {activityText}
+          </div>
+        )}
+      {earlier.length === 0
+        ? null
+        : (
+          <details data-run-wait-dock-history="" style={{ marginTop: 2 }}>
+            <summary style={{ cursor: 'pointer', opacity: 0.75 }}>
+              {t('activity.dock.more', { count: earlier.length })}
+            </summary>
+            <ol style={{ listStyle: 'none', margin: 0, padding: '2px 0 0', minWidth: 0 }}>
+              {earlier.map((entry, index) => (
+                <li
+                  key={`${entry.requestId}:${entry.at}:${index}`}
+                  data-run-wait-dock-history-entry=""
+                  title={entry.text}
+                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', opacity: 0.75 }}
+                >
+                  {singleLine(entry.text)}
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
+    </section>
+  )
 }
 
 /**

@@ -27,7 +27,7 @@ import {
   ENVIRONMENT_REPOSITORIES_ROW_ID,
 } from './environment-rows.js'
 import { createRunActivityRegistration } from './run-activity.js'
-import { RUN_ACTIVITY_ID, RUN_ACTIVITY_ORDER } from '../run-activity-contract.js'
+import { RUN_ACTIVITY_ID, RUN_ACTIVITY_ORDER, RUN_WAIT_DOCK_ID, RUN_WAIT_DOCK_ORDER } from '../run-activity-contract.js'
 import { createBrowserWorkspaceReadTransport, readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
 import type { ClientContext, ClientWorkspaceNavigation, Translator } from './types.js'
@@ -246,16 +246,20 @@ function registerEnvironmentRows(
 }
 
 /**
- * Register the Session panel's run activity section and its expanded ticket
- * body. The `sessionPanelActivities` service is an optional Client capability
- * provided by the built-in Session panel plugin: wait for it through
- * `ctx.inject` when the Cordis client exposes that hook, and skip silently
- * when the host has no Session panel at all.
+ * Register the Session panel's run activity section, its expanded ticket
+ * body, and the conversation input dock that shows the owned active run's
+ * wait progress above the composer. Both entry points share one activity read
+ * and one subscription/timer state. The `sessionPanelActivities` service is
+ * an optional Client capability provided by the built-in Session panel
+ * plugin: wait for it through `ctx.inject` when the Cordis client exposes that
+ * hook, and skip silently when the host has no Session panel at all. The
+ * conversation dock registers with the same mount so both entry points share
+ * one lifecycle and one subscription state.
  * @param ctx - client plugin context.
  * @param transport - same-origin read transport for the `activity` action.
  * @param stopRun - `superagent-run` command bridge reused for the stop action.
  * @param t - locale-bound translator for this plugin's namespace.
- * @returns disposer that removes the activity registration and the slot entry.
+ * @returns disposer that removes the activity registration and the slot entries.
  */
 function registerRunActivitySection(
   ctx: ClientContext,
@@ -291,6 +295,18 @@ function registerRunActivitySection(
         }, registration.Content)))
     } catch (error) {
       console.warn('[dsh-superagent-workbench] 活动分栏展开内容槽位注册失败：', error)
+    }
+    try {
+      disposers.push(scope.slots.inject('conversation.input.dock', () =>
+        scope.slots.register({
+          name: 'conversation.input.dock',
+          id: RUN_WAIT_DOCK_ID,
+          order: RUN_WAIT_DOCK_ORDER,
+          label: () => t('activity.dock.label'),
+          locale: LOCALE_NAMESPACE,
+        }, registration.WaitDock)))
+    } catch (error) {
+      console.warn('[dsh-superagent-workbench] 对话输入 dock 槽位注册失败：', error)
     }
   }
   try {
