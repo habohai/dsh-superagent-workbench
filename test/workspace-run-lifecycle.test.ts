@@ -6,6 +6,7 @@ import {
   noProgressableWorkStop,
   personStageStopReason,
 } from '../src/workspace-run/plan.js'
+import { absorbTicketFrontier, planWaitingStop } from '../src/scheduling-wake.js'
 
 /** One TaskView with the fields the stop decision reads; everything else is inert. */
 function taskView(id: string, overrides: Partial<TaskView> = {}): TaskView {
@@ -204,4 +205,62 @@ test('personStageStopReason only maps the three person-stage Worker executions',
   for (const execution of ['pending', 'running', 'review', 'done', 'draft', undefined]) {
     assert.equal(personStageStopReason(execution), undefined)
   }
+})
+
+test('a ticket outside the delegated plan with a clean write scope is planned, not stopped as plan-required', () => {
+  const absorbed = absorbTicketFrontier({
+    feature: 'demo',
+    repoSlots: ['repo-a'],
+    tickets: [{
+      id: 'demo/06',
+      title: 'Task 06',
+      execution: 'pending',
+      planned: false,
+      content: `# 06: Mid-run ticket
+
+**What to build:** Absorb the ticket finalised while the run waits.
+
+**Blocked by:** None
+
+**写范围：** \`src/mid-run.ts\`
+
+## 验收
+
+- [ ] The ticket is dispatched by the live run
+
+## Executions
+`,
+    }],
+  })
+  assert.deepEqual(absorbed.planned.map(item => item.taskId), ['demo/06'])
+  assert.equal(absorbed.waiting.length, 0)
+  assert.equal(absorbed.planned[0]?.plan.repos[0]?.repo, 'repo-a')
+})
+
+test('an un-mappable write scope holds the ticket as waiting and never stops with plan-required', () => {
+  const waiting = new Map([['demo/06', 'the ticket has no **写范围：** / **Write scope:** path to map to a repository slot']])
+  const stop = planWaitingStop({
+    waiting,
+    unfinished: [taskView('demo/06', { execution: 'pending' })],
+  })
+
+  assert.ok(stop, 'the only remaining ticket is a plan wait, so no progressable work remains')
+  assert.equal(stop.reason, 'no-progressable-work')
+  assert.notEqual(stop.reason, 'plan-required')
+  assert.equal(stop.taskId, undefined, 'the aggregate stop names no single Task')
+  assert.match(stop.message, /demo\/06 \(pending\) waits for a new run with an explicit Task Packet plan/u)
+  assert.match(stop.message, /no \*\*写范围/u)
+  assert.match(stop.message, /the scene is preserved\./u)
+})
+
+test('a plan wait beside another unfinished ticket does not stop the run', () => {
+  const waiting = new Map([['demo/06', 'the ticket has no write scope']])
+  const stop = planWaitingStop({
+    waiting,
+    unfinished: [
+      taskView('demo/06', { execution: 'pending' }),
+      taskView('demo/07', { execution: 'running' }),
+    ],
+  })
+  assert.equal(stop, undefined, 'another ticket can still advance, so the run keeps going')
 })

@@ -10,6 +10,11 @@
 
 import { isIntegrationQueueTerminal } from '../integration-queue.js'
 import type { IntegrationQueueRequest } from '../integration-queue.js'
+import {
+  DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
+  createSchedulingWakeTicker,
+} from '../scheduling-wake.js'
+import type { SchedulingWakeClock } from '../scheduling-wake.js'
 import { integrationQueueFailure, isVerificationBlockedTask } from '../task-integration-operations.js'
 import type { TaskIntegrationResult, TaskVerificationResult } from '../task-integration-operations.js'
 import type { TaskView } from '../task-operations.js'
@@ -21,6 +26,19 @@ import type { createWorkerDispatch } from './worker-dispatch.js'
 
 /** Worker-dispatch helpers used by the queue consumer (worktree completion). */
 type WorkerDispatch = ReturnType<typeof createWorkerDispatch>
+
+/**
+ * Optional scheduling-wake seams of the blocked wait.
+ *
+ * `pollWake` re-reads the derived graph for a ticket finalised while the run
+ * waits on integration/verification and returns true when it absorbed work.
+ * `clock` drives the poll cadence (unit tests pass a fake clock); production
+ * uses the configured `run.heartbeatIntervalMs` and the real timer.
+ */
+export interface SchedulingWaitOptions {
+  pollWake?: () => Promise<boolean>
+  clock?: SchedulingWakeClock
+}
 
 /**
  * Build the integration-queue helpers for one run execution.
@@ -501,8 +519,17 @@ export function createIntegrationQueue(
    */
   const waitForPendingTerminal = async (
     watchStop: boolean,
-  ): Promise<'terminal' | 'stopped' | 'aborted'> => {
+    options?: SchedulingWaitOptions,
+  ): Promise<'terminal' | 'wake' | 'stopped' | 'aborted'> => {
     const interrupt = new AbortController()
+    // The queue wait observes `queueAbort`, which mirrors every interrupt and is
+    // also aborted when this wait ends for another reason (a wake tick). An
+    // aborted queue *wait* never touches the request itself; it only stops this
+    // loop's 250ms poller from dangling until the request settles.
+    const queueAbort = new AbortController()
+    const onQueueInterrupt = (): void => {
+      queueAbort.abort()
+    }
     const onAbort = (): void => {
       interrupt.abort()
     }
@@ -513,14 +540,37 @@ export function createIntegrationQueue(
     }
     if (input.signal?.aborted === true) interrupt.abort()
     else input.signal?.addEventListener('abort', onAbort, { once: true })
+    if (interrupt.signal.aborted) queueAbort.abort()
+    else interrupt.signal.addEventListener('abort', onQueueInterrupt, { once: true })
+    // While the run waits on the queue it keeps re-reading the derived graph:
+    // a ticket finalised mid-run is absorbed at the next tick without touching
+    // the pending integration/verification request. Only the wake ticker is
+    // stopped here; the queue request itself keeps running Host-side.
+    const ticker = options?.pollWake === undefined
+      ? undefined
+      : createSchedulingWakeTicker({
+          intervalMs: rt.heartbeatIntervalMs > 0
+            ? rt.heartbeatIntervalMs
+            : DEFAULT_SCHEDULING_WAKE_INTERVAL_MS,
+          poll: options.pollWake,
+          ...(options.clock === undefined ? {} : { clock: options.clock }),
+        })
     try {
-      await Promise.race(pendingOps.map(op => integration.waitQueueRequest(op.requestId, interrupt.signal)))
-      return 'terminal'
+      const queueDone = Promise.race(
+        pendingOps.map(op => integration.waitQueueRequest(op.requestId, queueAbort.signal)),
+      ).then((): 'terminal' => 'terminal')
+      const first = ticker === undefined
+        ? await queueDone
+        : await Promise.race([queueDone, ticker.wake])
+      return first === 'wake' ? 'wake' : 'terminal'
     } catch (error) {
       if (!interrupt.signal.aborted) throw error
       if (input.signal?.aborted === true) return 'aborted'
       return 'stopped'
     } finally {
+      ticker?.stop()
+      queueAbort.abort()
+      interrupt.signal.removeEventListener('abort', onQueueInterrupt)
       stopSignal.removeEventListener('abort', onAbort)
       input.signal?.removeEventListener('abort', onAbort)
     }
@@ -556,7 +606,9 @@ export function createIntegrationQueue(
    * recoverable suspended state (waiting-integration, grant still valid)
    * instead of failing it.
    */
-  const suspendOrWait = async (): Promise<'suspended' | 'continue' | 'stopped'> => {
+  const suspendOrWait = async (
+    options?: SchedulingWaitOptions,
+  ): Promise<'suspended' | 'continue' | 'stopped'> => {
     await persistProgress()
     // The marker is in place before the record is persisted as
     // waiting-integration: a terminal notification arriving between the two
@@ -583,9 +635,11 @@ export function createIntegrationQueue(
       // stop let a running Worker finish and its integration is still queued)
       // keeps waiting for the pending requests and applies their results, as
       // before, then finalizes stopped.
-      const outcome = await waitForPendingTerminal(run.stop === undefined)
+      const outcome = await waitForPendingTerminal(run.stop === undefined, options)
       if (outcome === 'aborted') return 'suspended'
       if (outcome === 'stopped' && run.stop === undefined) return 'stopped'
+      // `wake` means the poll absorbed a ticket finalised mid-run; the queued
+      // request is still pending and stays so. Continue the loop with it.
       await markRunning()
       return 'continue'
     } finally {

@@ -87,6 +87,14 @@
 - **去重不被削弱**：勿扰期间入队的条目仍走 01/03 的 `needsSend`；同一版本重复提交不会入队第二次，digest 真正送达后由 `sendMany` 逐条 `markSent`，之后再提交同一版本是 `suppressed`，不会「先攒着、以后再补发一遍」。
 - **Host 接线与测试**：`src/index.ts` 已把 `effective.notify`（含 `quietHours`）传给 policy，`tick` 仍挂在 `startPortfolioAutoScheduler` 的既有 interval 上，没有新增定时器。`test/notification-quiet-hours.test.ts` 覆盖跨零点、start 含 / end 不含、`allow: []` 与放行列表、`perChat` 只影响该群、`enabled: false`、10 条夜间事件只出 1 条且每 feature ≤ 2 行、08:00 前后边界、以及入队事件在 digest 后不重发；`test/host/progress-notify.test.mjs` 用真实 Host 验证夜间 `needs-human` 立即发、另外两类在 08:00 tick 合并成一条 digest；`test/config.test.ts` 覆盖新默认值与非法 `HH:MM` / allow / 时区拒绝。
 
+### 运行中吸收中途定稿的票（agent-robustness/34）
+
+- 在飞的 run 不再等当前集成 / 验证排空才看见中途定稿的票，计划外的新票也不再停掉整条 run。run 阻塞在 `waiting-integration` 时，循环把排队请求与调度唤醒 tick（`src/scheduling-wake.ts`）一起 race，并按配置的 `run.heartbeatIntervalMs` 节奏重读派生图（票图 + spec 的 `Depends on`）。排队中的验证既不取消也不重复提交：它照常完成，结果照常写回票。
+- 唤醒记录是持久的：票或 feature 图变动写一条以 `workspace + feature` 为 key 的记录（插件数据目录下的 `scheduling-wakes.json`，沿用串行读改写 + 临时文件 rename）。记录对同一 key 幂等（只有一条，`revision` 单调递增）并带 `consumedRevision`，所以模拟 Host 重启后文件仍在、未处理的唤醒仍能被读到。`superagent_task` 的写操作（`set_execution`（含 draft → pending 定稿与退回 draft）、`answer`、`resolve`、`requeue_integration`、验证状态、`append_report`、建 bug 票）会通知同一 key 的在飞 run；工具之外的手改（手改 `Blocked by`、spec 的 `Depends on`、删除（取消）票）由 run 自己的派生图快照 diff 发现并写同一条唤醒。没有在飞 run 时不写记录：下一次 start 会重新派生整张图。
+- 吸收不引入新的运行控制输入：唤醒只让循环重读派生图；Worker 在飞时的每一轮等待也按同一节奏重读。写范围映射干净的新票当场派发，不需要等新一轮；不在派发计划里的票从票面派生（goal = 标题 + `What to build`，acceptance = `## 验收` / `## Acceptance` 条目，writes = `**写范围：**` / `**Write scope:**` 反引号路径映射到 Workspace 仓库槽位；只有一个可写槽位时接受仓库相对路径，多个槽位时每条路径必须点名槽位）。`start` 也按同一规则派生，不再以 `plan-required` 拒绝。
+- 派生不干净时（缺验收段、缺写范围、多仓库 Workspace 里路径映射不到任何槽位），该票以 `plan-waiting` 等新一轮：不派发，也不停其它票。run 只在没有可推进的活时停止（33 的规则），该停止以 `no-progressable-work` 一次性点名每张等待票及映射原因，绝不再是 `plan-required`。
+- 测试：`test/scheduling-wake.test.ts` 覆盖唤醒记录的幂等与重启恢复、每一种变动（新增 / 删除取消 / 定稿 / 退回 draft / 执行态 / `Blocked by` / spec `Depends on`）、严格的写范围派生与假时钟 ticker；`test/integration-queue.test.ts` 覆盖排队验证不被吸收打断（结果随后写回）、没有新票时不空转、以及停止不影响在途验证；`test/workspace-run-lifecycle.test.ts` 覆盖计划外票的派生计划与映射不干净时的 `no-progressable-work` 等待。
+
 ### 停止：柔和停与硬停
 
 - 人可随时停：`superagent_run` 的 action `stop`（参数 `mode: "soft" | "hard"`，省略即默认 `soft`），或面板中的停止区（柔和/硬两种模式显式可选，默认柔和）。面板命令 `superagent-run`（`{ action: "stop", mode?, feature? }`）与工具 action 调用同一个 `operations.stop`、同一套拥有者/祖先校验。同一 Workspace 有多个 feature 的 run 同时活跃时，stop 必须给出 `feature`；省略会以 `feature-required` 拒绝并列出活跃 feature（只停指定 feature，不影响其它 feature 的 run）。
@@ -176,8 +184,9 @@
 - `run-control.ts`：停止检查点的判断，以及 run owner / 祖先链权限判断。
 - `run-state.ts`：单次 run 的可变状态，以及进度、Task 状态、结果与全局 Worker 容量 waitReason 的持久化辅助。
 - `worker-dispatch.ts`：Task Packet 校验、worktree 请求的发起/继续、Worker 派发、settled 结果处理与一次预授权 repair 重试。
-- `integration-queue.ts`：集成队列请求的提交/回收与结果应用（integrate / verify / closeout），以及 waiting-integration 的阻塞等待（`suspendOrWait` / `waitForPendingTerminal`）、中止返回的摘要与 stop 打断。队列本身（`../integration-queue.js`）按 `kind` 把请求分到 `integration`（worktree + integrate）与 `verify`（验证重跑 + closeout）两条串行 lane，两条 lane 并行消费。
-- `run-lifecycle.ts`：`runStart` 的启动校验、状态初始化、主循环、整体 review 门禁与 finalize。
+- `integration-queue.ts`：集成队列请求的提交/回收与结果应用（integrate / verify / closeout），以及 waiting-integration 的阻塞等待（`suspendOrWait` / `waitForPendingTerminal`）、中止返回的摘要与 stop 打断。该阻塞等待同时 race 调度唤醒 tick，因此中途定稿的票会被吸收而不会取消排队请求。队列本身（`../integration-queue.js`）按 `kind` 把请求分到 `integration`（worktree + integrate）与 `verify`（验证重跑 + closeout）两条串行 lane，两条 lane 并行消费。
+- `run-lifecycle.ts`：`runStart` 的启动校验、状态初始化、主循环（含计划外票的计划派生与映射不干净票的 waiting 处理）、整体 review 门禁与 finalize。
+- `../scheduling-wake.ts`：持久唤醒记录存储与票写通知、派生图快照 / diff、从票面派生计划（`absorbTicketFrontier`）、计划等待停止判定与可注入时钟的唤醒 ticker。
 - `orchestrator.ts`：grant 的 issue / status / stop / delegate、挂起 run 的唤醒消息（进程内阻塞等待时抑制；abort 后 / Host 重启后保留）、Host 重启的 `recoverWaitingIntegrationRuns` 扫描与编排者终态 report 处理。
 - `operations.ts`：解析 store 与心跳等默认配置、创建共享 runtime，并组装上述域。
 
