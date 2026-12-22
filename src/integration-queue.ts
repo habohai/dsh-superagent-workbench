@@ -17,7 +17,9 @@
  * - the `verify` lane serializes post-integration verification re-runs and
  *   closeout passes for the Workspace, but it does not share the integration
  *   lane. A running verification therefore never queues the next Task's
- *   worktree creation or another Task's merge behind it.
+ *   worktree creation or another Task's merge behind it. It claims a blocked
+ *   ticket's verification retry (P0) before a closeout pass (P1), aging
+ *   waiting requests from `createdAt`; the integration lane stays FIFO.
  *
  * Requests that were `running` when the Host stopped are re-queued (and the
  * attempt counted again) when the consumers start, and every lane with pending
@@ -51,6 +53,71 @@ export type IntegrationQueueLane = 'integration' | 'verify'
  */
 export function integrationQueueLane(kind: IntegrationQueueRequestKind): IntegrationQueueLane {
   return kind === 'verify' ? 'verify' : 'integration'
+}
+
+/**
+ * Priority of a verification retry: a Task blocked by a verification failure
+ * is waiting on the result, so its `verify` request is claimed first.
+ */
+export const VERIFY_RETRY_PRIORITY = 0
+
+/** Priority of a closeout verification pass; below a blocked-ticket retry. */
+export const VERIFY_CLOSEOUT_PRIORITY = 1
+
+/**
+ * Waiting time after which a queued verify request gains one priority level.
+ * Ten minutes: long enough that ordinary queue churn never reorders fresh
+ * requests, short enough that a closeout is not starved by new retries.
+ */
+export const VERIFY_AGING_INTERVAL_MS = 10 * 60 * 1000
+
+/**
+ * Base priority of one queued verify request. A `verify` without
+ * `closeout: true` is the retry of a verification-blocked Task (P0); a
+ * `closeout: true` request is the closeout pass (P1). Lower wins.
+ * @param request - the queued verify request.
+ * @returns 0 for a blocked-ticket retry, 1 for a closeout pass.
+ */
+export function verifyQueuePriority(request: Pick<IntegrationQueueRequest, 'closeout'>): number {
+  return request.closeout === true ? VERIFY_CLOSEOUT_PRIORITY : VERIFY_RETRY_PRIORITY
+}
+
+/**
+ * Effective priority of one queued verify request after waiting-time aging.
+ * Every full `VERIFY_AGING_INTERVAL_MS` of waiting since `createdAt` raises
+ * the priority by one level (lowers the number), floored at the retry level;
+ * the FIFO `createdAt` tie-break then lets an aged closeout overtake a fresh
+ * retry without touching same-level FIFO order.
+ * @param request - the queued verify request.
+ * @param nowMs - current wall clock in milliseconds.
+ * @returns the aged numeric priority; lower is claimed first.
+ */
+export function verifyQueueEffectivePriority(
+  request: Pick<IntegrationQueueRequest, 'closeout' | 'createdAt'>,
+  nowMs: number,
+): number {
+  const createdMs = Date.parse(request.createdAt)
+  const waitedMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0
+  const agedLevels = Math.floor(waitedMs / VERIFY_AGING_INTERVAL_MS)
+  return Math.max(VERIFY_RETRY_PRIORITY, verifyQueuePriority(request) - agedLevels)
+}
+
+/** Compare two queued verify requests: aged priority, then FIFO `createdAt`. */
+function compareVerifyQueueRequests(
+  left: Pick<IntegrationQueueRequest, 'closeout' | 'createdAt'>,
+  right: Pick<IntegrationQueueRequest, 'closeout' | 'createdAt'>,
+  nowMs: number,
+): number {
+  const byPriority = verifyQueueEffectivePriority(left, nowMs) - verifyQueueEffectivePriority(right, nowMs)
+  if (byPriority !== 0) return byPriority
+  const leftCreated = Date.parse(left.createdAt)
+  const rightCreated = Date.parse(right.createdAt)
+  if (Number.isFinite(leftCreated) && Number.isFinite(rightCreated) && leftCreated !== rightCreated) {
+    return leftCreated - rightCreated
+  }
+  // A missing / unreadable timestamp, or two timestamps in the same
+  // millisecond, keeps the store array order (`Array#sort` is stable).
+  return 0
 }
 
 /** In-memory key identifying one Workspace's lane consumer. */
@@ -396,7 +463,9 @@ function errorText(error: unknown): string {
  * pumped again. Within a lane the consumer processes one request at a time; a
  * request that throws is recorded as `failed` and never blocks later requests
  * of that lane. The integration and verify lanes of one Workspace run
- * independently.
+ * independently. The integration lane claims in submission order; the verify
+ * lane claims by aged priority (blocked-ticket retry before closeout, FIFO
+ * within one effective priority).
  */
 export class IntegrationQueue {
   readonly store: IntegrationQueueStore
@@ -412,6 +481,8 @@ export class IntegrationQueue {
   private readonly progressListeners = new Set<(request: IntegrationQueueRequest) => void>()
   /** Optional `(workspace, repo, HEAD)` resolver that lets verify requests share a run. */
   private readonly verifyKeyResolver: IntegrationQueueVerifyKeyResolver | undefined
+  /** Wall clock in milliseconds (injectable for waiting-time aging tests). */
+  private readonly now: () => number
   /**
    * Active shared verifications by `laneKey`-like `(workspace, key)` pair and
    * the id of the verify request whose runner is executing the command.
@@ -435,12 +506,23 @@ export class IntegrationQueue {
      */
     verifyKeyResolver?: IntegrationQueueVerifyKeyResolver
     log?: (message: string, error: unknown) => void
+    /**
+     * Wall clock in milliseconds; injectable so waiting-time aging is testable
+     * with a fake clock. Defaults to `Date.now`.
+     */
+    now?: () => number
   }) {
     this.store = options.store ?? new IntegrationQueueStore()
     this.runner = options.runner
     this.outputTailLines = Math.max(1, Math.floor(options.outputTailLines ?? DEFAULT_OUTPUT_TAIL_LINES))
     this.verifyKeyResolver = options.verifyKeyResolver
     this.log = options.log ?? (() => undefined)
+    this.now = options.now ?? Date.now
+  }
+
+  /** Current wall clock as the ISO string the store persists. */
+  private nowIso(): string {
+    return new Date(this.now()).toISOString()
   }
 
   /**
@@ -466,7 +548,7 @@ export class IntegrationQueue {
         for (const request of workspace.requests) {
           if (request.status === 'running') {
             request.status = 'queued'
-            request.updatedAt = new Date().toISOString()
+            request.updatedAt = this.nowIso()
             // A request requeued after a Host restart starts a fresh attempt;
             // the previous attempt's stage and tail must not look current.
             delete request.phase
@@ -570,7 +652,7 @@ export class IntegrationQueue {
           const target = workspace.requests.find(request => request.id === id)
           if (target === undefined) continue
           if (isIntegrationQueueTerminal(target.status)) return
-          const now = new Date().toISOString()
+          const now = this.nowIso()
           if (update.phase !== undefined) {
             target.phase = update.phase
             target.phaseAt = now
@@ -600,8 +682,10 @@ export class IntegrationQueue {
   }
 
   /**
-   * Read one queued request's position in its lane's non-terminal FIFO order.
-   * A running request has no queue position (`undefined`).
+   * Read one queued request's position in its lane's claim order. The
+   * integration lane is FIFO; the verify lane orders queued requests by aged
+   * priority (the same order `claimNext` uses). A running request has no queue
+   * position (`undefined`); running requests of the lane still count as ahead.
    * @param id - request id.
    * @returns the 1-based position and how many requests are ahead, or undefined.
    */
@@ -612,13 +696,16 @@ export class IntegrationQueue {
       if (target === undefined) continue
       if (target.status !== 'queued') return undefined
       const lane = integrationQueueLane(target.kind)
-      let position = 0
-      for (const request of workspace.requests) {
-        if (integrationQueueLane(request.kind) !== lane) continue
-        if (!isIntegrationQueueTerminal(request.status)) position += 1
-        if (request.id === id) break
-      }
-      return position === 0 ? undefined : { position, ahead: position - 1, lane }
+      const pending = workspace.requests.filter(request => (
+        integrationQueueLane(request.kind) === lane && !isIntegrationQueueTerminal(request.status)
+      ))
+      const running = pending.filter(request => request.status === 'running').length
+      const queued = pending.filter(request => request.status === 'queued')
+      if (lane === 'verify') queued.sort((left, right) => compareVerifyQueueRequests(left, right, this.now()))
+      const index = queued.findIndex(request => request.id === id)
+      if (index === -1) return undefined
+      const position = running + index + 1
+      return { position, ahead: position - 1, lane }
     }
     return undefined
   }
@@ -638,7 +725,7 @@ export class IntegrationQueue {
    * retry after a failure starts a fresh attempt.
    */
   async submit(input: IntegrationQueueSubmitInput): Promise<IntegrationQueueSubmitResult> {
-    const now = new Date().toISOString()
+    const now = this.nowIso()
     const key = queueRequestKey(input)
     let created = false
     // Resolve the shared verification key outside the queue write: reading the
@@ -813,7 +900,25 @@ export class IntegrationQueue {
     this.pumps.set(key, pump)
   }
 
-  /** Claim the first queued request of one Workspace lane, or `undefined` when it is empty. */
+  /**
+   * Pick the next queued request of one lane, or `undefined` when it is
+   * empty. The integration lane stays strict FIFO (submission order); the
+   * verify lane claims a blocked-ticket retry (P0) before a closeout pass
+   * (P1), with waiting-time aging and FIFO inside one effective priority.
+   */
+  private nextQueued(
+    workspace: IntegrationQueueWorkspace,
+    lane: IntegrationQueueLane,
+    nowMs: number,
+  ): IntegrationQueueRequest | undefined {
+    const queued = workspace.requests.filter(request => (
+      request.status === 'queued' && integrationQueueLane(request.kind) === lane
+    ))
+    if (lane === 'integration') return queued[0]
+    return queued.sort((left, right) => compareVerifyQueueRequests(left, right, nowMs))[0]
+  }
+
+  /** Claim the next queued request of one Workspace lane in its claim order, or `undefined` when it is empty. */
   private async claimNext(root: string, lane: IntegrationQueueLane): Promise<IntegrationQueueRequest | undefined> {
     const snapshot = await this.store.read()
     if (!(snapshot.workspaces[root]?.requests ?? []).some(request => request.status === 'queued'
@@ -821,8 +926,7 @@ export class IntegrationQueue {
     return await this.store.run(async (state) => {
       const workspace = state.workspaces[root]
       if (workspace === undefined) return undefined
-      const next = workspace.requests.find(request => request.status === 'queued'
-        && integrationQueueLane(request.kind) === lane)
+      const next = this.nextQueued(workspace, lane, this.now())
       if (next === undefined) return undefined
       return await this.startQueued(root, workspace, next)
     })
@@ -839,7 +943,7 @@ export class IntegrationQueue {
     workspace: IntegrationQueueWorkspace,
     next: IntegrationQueueRequest,
   ): Promise<IntegrationQueueRequest> {
-    const now = new Date().toISOString()
+    const now = this.nowIso()
     next.status = 'running'
     next.attempts += 1
     next.startedAt = now
@@ -911,7 +1015,7 @@ export class IntegrationQueue {
         const workspace = state.workspaces[root]
         const target = workspace?.requests.find(request => request.id === finished.id)
         if (target !== undefined && workspace !== undefined) {
-          const finishedAt = new Date().toISOString()
+          const finishedAt = this.nowIso()
           target.status = status
           target.result = outcome.result
           target.finishedAt = finishedAt
@@ -931,8 +1035,7 @@ export class IntegrationQueue {
             .filter(request => request.status === 'running' && request.verifyLeader === finished.id)
             .map(request => ({ ...request }))
         }
-        const next = workspace?.requests.find(request => request.status === 'queued'
-          && integrationQueueLane(request.kind) === lane)
+        const next = workspace === undefined ? undefined : this.nextQueued(workspace, lane, this.now())
         if (next === undefined) return undefined
         return await this.startQueued(root, workspace!, next)
       })
@@ -951,7 +1054,7 @@ export class IntegrationQueue {
         await this.store.run(async (state) => {
           const target = state.workspaces[root]?.requests.find(request => request.id === follower.id)
           if (target === undefined || isIntegrationQueueTerminal(target.status)) return
-          const finishedAt = new Date().toISOString()
+          const finishedAt = this.nowIso()
           target.status = followerOutcome.status
           target.result = followerOutcome.result
           target.finishedAt = finishedAt

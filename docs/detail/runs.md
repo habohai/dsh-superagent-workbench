@@ -226,6 +226,12 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 
 测试：`test/integration-queue.test.ts` 覆盖同键共享、在跑加入、排队加入、不同 HEAD、共享失败与重启；`test/host/task-verification-closeout.test.mjs` 用真实 Host 验证两张票共享一次命令、共享失败都 blocked 且各自可再 retry 到 done。
 
+### verify lane 优先级与等待老化（queue-priority/02）
+
+`verify` lane 不再按入队顺序取第一条 `queued`：`kind === 'verify'` 且未标 `closeout: true` 的请求（verification 失败被 blocked 的票的 retry）是 P0，`closeout: true` 的请求是 P1；同一优先级内按 `createdAt` FIFO（时间相同时按入队顺序）。等待时间从 `createdAt` 起算，每等满 `VERIFY_AGING_INTERVAL_MS`（10 分钟）有效优先级上升一级，直到与 P0 同级；同级再按 `createdAt` FIFO，所以等满 10 分钟的 closeout 会排在后来提交的 retry 前面，不会被不断到来的 retry 饿死，而未等满一个区间的 closeout 仍排在新的 P0 retry 后面。Aging 在每次认领下一条 queued 请求时按当前时间计算，不需要额外定时器。`integration` lane（worktree / integrate）仍是严格的提交顺序 FIFO，不受影响；`position()` 的 verify lane 位次也按同一优先级顺序计数（运行中的请求仍算在前面），integration lane 的位次不变。`IntegrationQueue` 构造器新增可注入的毫秒时钟 `now?: () => number`（默认 `Date.now`），`createdAt` 与优先级判定都读它，以便用假时钟测试 aging。
+
+测试：`test/integration-queue.test.ts` 覆盖 P0 retry 先于更早提交的 closeout、同级 FIFO、未到 aging 阈值不翻盘、假时钟等满一个区间后 closeout 先于新 retry，以及 integration lane 仍按提交顺序 FIFO；`test/host/integration-queue.test.mjs` 用构建产物的真实 Host 队列验证 P0 先于 P1 与假时钟 aging。
+
 ### 按域注册（`src/register/`）
 
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。
