@@ -267,18 +267,28 @@ function needYouTicketNumber(id: string): number | undefined {
   return Number.isFinite(value) ? value : undefined
 }
 
-/** Derived rows first, then tickets by their numeric ticket number. */
+/**
+ * Newest first: the higher numeric ticket number wins. Equal numbers (or ids
+ * without one) keep the ascending id order so ties stay deterministic. This
+ * is the one ticket order every workbench list uses (need-you ticket rows,
+ * the ticket progress board and the orchestrator's ticket progress).
+ */
+function compareTicketIdsNewestFirst(leftId: string, rightId: string): number {
+  const leftNumber = needYouTicketNumber(leftId)
+  const rightNumber = needYouTicketNumber(rightId)
+  if (leftNumber !== undefined && rightNumber !== undefined && leftNumber !== rightNumber) {
+    return rightNumber - leftNumber
+  }
+  return leftId.localeCompare(rightId)
+}
+
+/** Derived rows first, then tickets newest first (highest ticket number on top). */
 function compareNeedYouRows(left: NeedYouTaskRow, right: NeedYouTaskRow): number {
   const leftKind = needYouRowKind(left)
   const rightKind = needYouRowKind(right)
   if (leftKind !== rightKind) return leftKind === 'derived' ? -1 : 1
   if (leftKind === 'derived') return left.id.localeCompare(right.id)
-  const leftNumber = needYouTicketNumber(left.id)
-  const rightNumber = needYouTicketNumber(right.id)
-  if (leftNumber !== undefined && rightNumber !== undefined && leftNumber !== rightNumber) {
-    return leftNumber - rightNumber
-  }
-  return left.id.localeCompare(right.id)
+  return compareTicketIdsNewestFirst(left.id, right.id)
 }
 
 /** One rendered need-you group. */
@@ -292,8 +302,8 @@ interface NeedYouGroup {
 /**
  * Group the role-scoped need-you rows. The controller groups by each row's
  * Workspace root (its aggregate carries one root per row), while a Domain Lead
- * groups by feature. Groups sort by name; rows sort derived first, then by
- * ticket number. Only non-empty groups exist.
+ * groups by feature. Groups sort by name (unchanged); rows sort derived first,
+ * then by ticket number descending (newest first). Only non-empty groups exist.
  */
 function groupNeedYouTasks(
   tasks: readonly NeedYouTaskRow[],
@@ -354,7 +364,8 @@ interface TicketBoardRow {
  * and only splits the rows by the Host's `stage`. An old Host without `tasks`
  * yields no rows, so the board simply does not render.
  * @param workspaces - the role-scoped Workspace options from the authority read.
- * @returns every returned ticket row, sorted by Workspace then feature then ticket id.
+ * @returns every returned ticket row, ordered by Workspace then feature (both
+ * ascending, as returned), with the newest ticket first inside a feature.
  */
 function ticketBoardRows(
   workspaces: readonly PortfolioAuthorityWorkspaceOption[],
@@ -380,7 +391,7 @@ function ticketBoardRows(
   rows.sort((left, right) => (
     left.workspaceTitle.localeCompare(right.workspaceTitle)
     || left.feature.localeCompare(right.feature)
-    || left.task.id.localeCompare(right.task.id)
+    || compareTicketIdsNewestFirst(left.task.id, right.task.id)
   ))
   return rows
 }
@@ -773,6 +784,11 @@ function RoleViewSection({
     )
   }
   if (view.kind === 'orchestrator') {
+    // Newest first: the highest ticket number is the top row, without
+    // mutating the Host-provided view.
+    const tickets = [...view.tickets].sort(
+      (left, right) => compareTicketIdsNewestFirst(left.id, right.id),
+    )
     return (
       <section
         data-role-view="orchestrator"
@@ -807,7 +823,7 @@ function RoleViewSection({
         <div style={{ color: labelSecondary, fontSize: 12, marginTop: 8, marginBottom: 4 }}>
           {t('panel.roleView.tickets')}
         </div>
-        {view.tickets.length === 0
+        {tickets.length === 0
           ? (
             <div data-role-view-no-tickets style={{ color: labelSecondary, fontSize: 12 }}>
               {t('panel.roleView.noTickets')}
@@ -815,7 +831,7 @@ function RoleViewSection({
           )
           : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {view.tickets.map(ticket => (
+              {tickets.map(ticket => (
                 <div
                   key={ticket.id}
                   data-role-view-ticket={ticket.id}

@@ -214,6 +214,10 @@ test('the activity read projects this Session\'s runs with the shared state proj
     phase: 'reviewing',
     text: `[queue] review line ${index}`,
   }))
+  // Deliberately older than "reviewing": the run list is newest-updated first,
+  // not alphabetical by feature.
+  const demoUpdatedAt = new Date(Date.now() - 10_000).toISOString()
+
   const records = {
     // The bound Domain Lead's delegated run: owner is the orchestrator Session.
     [`${canonical}\u0000demo`]: {
@@ -224,7 +228,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
       grantId: 'grant-activity-1',
       status: 'waiting-integration',
       startedAt: new Date(Date.now() - 60_000).toISOString(),
-      updatedAt: now,
+      updatedAt: demoUpdatedAt,
       maxConcurrent: 1,
       tasks: {},
       progress: progress([
@@ -336,6 +340,11 @@ test('the activity read projects this Session\'s runs with the shared state proj
   assert.equal(route.value.workspace, canonical)
   assert.equal(route.value.sessionId, agent.id)
   assert.equal(route.value.runs.length, 2, 'only this Session\'s runs in the bound Workspace, one item per run')
+  assert.deepEqual(
+    route.value.runs.map(run => run.feature),
+    ['reviewing', 'demo'],
+    'the run list stays newest-updated first (reviewing is newer than demo)',
+  )
 
   const demo = route.value.runs.find(run => run.feature === 'demo')
   assert.ok(demo)
@@ -387,14 +396,6 @@ test('the activity read projects this Session\'s runs with the shared state proj
   assert.equal(demo.tickets.length, 2)
   assert.deepEqual(demo.tickets, [
     {
-      id: 'demo/01',
-      number: '01',
-      title: 'Ticket waiting on integration',
-      execution: 'review',
-      stage: 'working',
-      state: 'waiting',
-    },
-    {
       id: 'demo/02',
       number: '02',
       title: 'Ready pending ticket',
@@ -402,7 +403,15 @@ test('the activity read projects this Session\'s runs with the shared state proj
       stage: 'idle',
       state: 'inactive',
     },
-  ])
+    {
+      id: 'demo/01',
+      number: '01',
+      title: 'Ticket waiting on integration',
+      execution: 'review',
+      stage: 'working',
+      state: 'waiting',
+    },
+  ], 'the run ticket rows are newest first: the highest ticket number on top')
   assert.equal('worker' in demo.tickets[0], false, 'ticket rows never carry a Worker name')
 
   const reviewing = route.value.runs.find(run => run.feature === 'reviewing')

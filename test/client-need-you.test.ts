@@ -440,8 +440,8 @@ test('the controller groups need-you rows by Workspace and opens that Workspace 
     )
     assert.deepEqual(
       leadOneRows.map(row => row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim()),
-      ['run-needs-decision:customer', 'customer/01', 'customer/03'],
-      'ticket rows sort by ticket number',
+      ['run-needs-decision:customer', 'customer/03', 'customer/01'],
+      'the derived row stays first and ticket rows sort by ticket number descending (newest first)',
     )
     assert.equal(
       leadOneRows[0]!.getAttribute('data-need-you-derived'),
@@ -546,22 +546,22 @@ test('the Domain Lead groups need-you rows by feature with a ticket number and t
     )
     assert.deepEqual(
       alphaRows.map(row => row.querySelector<HTMLElement>('[data-need-you-ticket]')?.textContent?.trim()),
-      ['alpha/01', 'alpha/02'],
-      'ticket rows show the ticket number and sort by it',
+      ['alpha/02', 'alpha/01'],
+      'ticket rows sort by ticket number descending, the highest number on top',
     )
     assert.match(
       alphaRows[0]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
-      /Resolve it, or change the ticket and rerun/,
-      'a blocked ticket explains how to handle it',
-    )
-    assert.match(
-      alphaRows[1]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
       /Answer in this conversation/,
       'a needs-decision ticket explains the answer path',
     )
     assert.match(
-      alphaRows[1]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      alphaRows[0]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
       /returns to pending/,
+    )
+    assert.match(
+      alphaRows[1]!.querySelector<HTMLElement>('[data-need-you-hint]')?.textContent ?? '',
+      /Resolve it, or change the ticket and rerun/,
+      'a blocked ticket explains how to handle it',
     )
     assert.equal(
       container.querySelector('[data-need-you] button'),
@@ -591,11 +591,11 @@ test('derived rows say they come from the run record and sort before ticket rows
       [
         'orchestrator-failure:alpha',
         'run-dispatch-failed:alpha',
-        'alpha/01',
-        'alpha/02',
         'alpha/03',
+        'alpha/02',
+        'alpha/01',
       ],
-      'derived rows sort first, then ticket rows by ticket number',
+      'derived rows sort first, then ticket rows by ticket number descending',
     )
     for (const row of rendered.slice(0, 2)) {
       assert.equal(row.getAttribute('data-need-you-derived'), 'true')
@@ -823,12 +823,13 @@ test('need-you rows split into the human and domain-lead sections by owner; a mi
     assert.match(domainLead!.textContent ?? '', /Waiting on the Domain Lead/u)
     assert.deepEqual(
       ownerRowIds(container, 'human'),
-      ['alpha/01', 'alpha/04'],
+      // 42's ordering rule: in-flight first, then ticket number descending.
+      ['alpha/04', 'alpha/01'],
       'human-owned rows and the owner-less old-Host row are in 待你处理',
     )
     assert.deepEqual(
       ownerRowIds(container, 'domain-lead'),
-      ['alpha/02', 'alpha/03'],
+      ['alpha/03', 'alpha/02'],
       'domain-lead rows are in 等领域主责',
     )
     assert.equal(rowByTicket(container, 'alpha/01')?.getAttribute('data-need-you-owner'), 'human')

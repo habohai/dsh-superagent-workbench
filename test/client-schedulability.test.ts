@@ -526,3 +526,63 @@ test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting tic
     )
   })
 })
+
+test('the ticket progress board lists the newest ticket first inside each Workspace / feature, which keep their ascending order', async () => {
+  const task = (feature: string, number: string, stage: 'working' | 'waiting'): StageTask => ({
+    id: `${feature}/${number}`,
+    number,
+    title: `${feature} ticket ${number}`,
+    execution: stage === 'working' ? 'running' : 'pending',
+    stage,
+  })
+  const feature = (name: string, tasks: StageTask[]): FeatureOption => ({
+    name,
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: tasks.length, done: 0, blocked: 0, ready: 0 },
+    tasks,
+  })
+  await withPanel({
+    role: 'controller',
+    workspaces: [
+      // Listed first as a Workspace option, but its title sorts after "Ann".
+      workspaceOption('/w/zed', 'Zed', [
+        feature('alpha', [
+          task('alpha', '01', 'working'),
+          task('alpha', '02', 'waiting'),
+          task('alpha', '03', 'working'),
+          task('alpha', '04', 'waiting'),
+        ]),
+        feature('beta', [
+          task('beta', '01', 'working'),
+          task('beta', '02', 'working'),
+        ]),
+      ]),
+      // Title first; its feature names (zeta) sort after Zed's (alpha, beta).
+      workspaceOption('/w/ann', 'Ann', [
+        feature('zeta', [
+          task('zeta', '01', 'working'),
+          task('zeta', '03', 'working'),
+        ]),
+      ]),
+    ],
+  }, async ({ container }) => {
+    const idsIn = (group: string) => Array.from(
+      container.querySelectorAll<HTMLElement>(
+        `[data-ticket-stage-group="${group}"] [data-ticket-stage-row]`,
+      ),
+    ).map(row => row.getAttribute('data-ticket-stage-row'))
+
+    assert.deepEqual(
+      idsIn('working'),
+      ['zeta/03', 'zeta/01', 'alpha/03', 'alpha/01', 'beta/02', 'beta/01'],
+      'Workspace titles (Ann before Zed) and feature names (alpha before beta) stay ascending while each feature lists its newest working ticket first',
+    )
+    assert.deepEqual(
+      idsIn('waiting'),
+      ['alpha/04', 'alpha/02'],
+      'the waiting group is newest first too',
+    )
+  })
+})

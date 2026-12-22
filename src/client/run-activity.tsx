@@ -487,14 +487,23 @@ interface RunActivityBodyProps {
   readonly t: Translator
 }
 
+/** Newest ticket first: the highest ticket number is the top row (id breaks ties). */
+function ticketsNewestFirst(tickets: readonly RunActivityTicket[]): RunActivityTicket[] {
+  return [...tickets].sort((left, right) => (
+    right.number.localeCompare(left.number, undefined, { numeric: true })
+    || left.id.localeCompare(right.id)
+  ))
+}
+
 function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): ReactNode {
+  const tickets = ticketsNewestFirst(run.tickets)
   return (
     <div data-run-activity-content={run.id}>
-      {run.tickets.length === 0
+      {tickets.length === 0
         ? <div data-run-activity-tickets-empty="">{t('activity.tickets.empty')}</div>
         : (
           <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-            {run.tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
+            {tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
           </ul>
         )}
       {(run.activity?.length ?? 0) > 0

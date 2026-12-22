@@ -96,6 +96,8 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
       const queueRequests = indexQueueRequests(queueState)
       const queuePositionById = indexQueuePositions(queueState)
 
+      // The run list stays newest-updated first; the feature name only breaks
+      // a timestamp tie so the order is total and deterministic.
       const related = Object.values(runState.runs)
         .filter(run => run.workspace === root)
         .filter(run => run.planningSessionId === input.sessionId || run.owner === input.sessionId)
@@ -162,7 +164,8 @@ function progressActivityOf(run: WorkspaceRunRecord): RunActivityProgressEntry[]
  * @param tasks - shared Task listing.
  * @param input - acting Agent and read signal.
  * @param run - the run whose feature owns the tickets.
- * @returns the ticket rows, empty when the feature has no readable tickets.
+ * @returns the ticket rows with the newest (highest) ticket number first,
+ * empty when the feature has no readable tickets.
  */
 async function readTickets(
   tasks: WorkspaceRunActivitySources['tasks'],
@@ -175,14 +178,21 @@ async function readTickets(
       feature: run.feature,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
-    return listed.tasks.map(task => ({
-      id: task.id,
-      number: task.number,
-      title: task.title,
-      execution: task.execution,
-      stage: task.stage,
-      state: ticketActivityStatusOf(task.execution),
-    }))
+    return listed.tasks
+      .map(task => ({
+        id: task.id,
+        number: task.number,
+        title: task.title,
+        execution: task.execution,
+        stage: task.stage,
+        state: ticketActivityStatusOf(task.execution),
+      }))
+      // Newest first: the Task listing is ticket-number ascending, while a
+      // run's ticket progress reads top-down with the highest number on top.
+      .sort((left, right) => (
+        right.number.localeCompare(left.number, undefined, { numeric: true })
+        || left.id.localeCompare(right.id)
+      ))
   } catch (error) {
     if (input.signal?.aborted === true) throw error
     // A feature directory removed while its run record survives, or a ticket
