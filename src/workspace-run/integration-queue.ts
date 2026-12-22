@@ -606,7 +606,7 @@ export function createIntegrationQueue(
           if (op === undefined) return
           const state = seen.get(request.id) ?? {}
           const now = Date.now()
-          const started = Date.parse(request.heartbeatAt ?? request.startedAt ?? '')
+          const started = Date.parse(request.startedAt ?? '')
           const elapsed = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : undefined
           const elapsedText = elapsed === undefined ? '' : ` · ${elapsed}s elapsed`
           let changed = false
