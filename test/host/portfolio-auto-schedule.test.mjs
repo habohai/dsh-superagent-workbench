@@ -265,7 +265,14 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           // naming the grant this turn works under (never a stale earlier one).
           const promptText = messageText({ messages: [prompts.at(-1)] })
           const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
-          assert.ok(grantId, 'the orchestrator prompt names its grant')
+          if (grantId === undefined) {
+            // The first-finalisation hook creates the fixed orchestrator
+            // Session before any delegate exists: answer its standby prompt
+            // without calling a tool, then wait for the grant-bearing prompt.
+            assert.match(promptText, /draft to pending/u)
+            yield* emitText('standing by for a run grant')
+            return
+          }
           // The Host will not complete the delegated run until the overall
           // review is recorded; answer its prompt with one pass review.
           if (lastUserMessageText(options).includes('SUPERAGENT_REVIEW_REQUIRED')) {
