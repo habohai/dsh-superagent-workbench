@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -1399,4 +1400,226 @@ test('a workspace without verify-config.json falls back to the profile verify co
   assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
     'with no Workspace file the profile verify command still runs')
   assert.deepEqual(await workspaceVerificationRuns(workspace), [])
+})
+
+test('waits for another feature merge in the shared requirement worktree, then integrates after it clears', async () => {
+  const provider = nextProvider('shared-worktree-wait')
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-shared-worktree-wait', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  const requirementBranch = runGit(['branch', '--show-current'], requirement).trim()
+
+  // Two sides of another feature conflict on src/other-feature.ts (outside
+  // this Task's write scope), but the merge is only started while this Task's
+  // Worker is running: the task worktree was already created from the clean
+  // scene, as in the incident, and the shared worktree becomes dirty later.
+  await mkdir(join(requirement, 'src'), { recursive: true })
+  runGit(['checkout', '-q', '-b', 'other-feature-conflict'], requirement)
+  await writeFile(join(requirement, 'src', 'other-feature.ts'), 'other feature version\n', 'utf8')
+  runGit(['add', 'src/other-feature.ts'], requirement)
+  runGit(['commit', '-q', '-m', 'other feature side'], requirement)
+  runGit(['checkout', '-q', requirementBranch], requirement)
+  await mkdir(join(requirement, 'src'), { recursive: true })
+  await writeFile(join(requirement, 'src', 'other-feature.ts'), 'requirement version\n', 'utf8')
+  runGit(['add', 'src/other-feature.ts'], requirement)
+  runGit(['commit', '-q', '-m', 'requirement side of another feature'], requirement)
+  const conflictedHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  let conflictMergeStarted = false
+  const worker = scriptedWorker({
+    'demo/01': {
+      onStart() {
+        try {
+          runGit(['merge', '--no-edit', 'other-feature-conflict'], requirement)
+        } catch {
+          conflictMergeStarted = true
+        }
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const started = startRun(agent, grantId, [runPlan('demo', '01')])
+
+  const queueFile = join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json')
+  let waitingRequest
+  await waitForCondition(async () => {
+    try {
+      const state = JSON.parse(await readFile(queueFile, 'utf8'))
+      waitingRequest = Object.values(state.workspaces).flatMap(workspaceState => workspaceState.requests)
+        .find(request => request.kind === 'integrate' && request.task === 'demo/01' && request.phase === 'waiting')
+      return waitingRequest !== undefined
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+      if (error instanceof SyntaxError) return false
+      throw error
+    }
+  }, 'the integrate request to wait for the shared requirement worktree')
+  assert.equal(conflictMergeStarted, true, 'the other feature merge conflicts and stays in progress')
+  assert.equal(runGit(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], requirement).trim().length, 40)
+  assert.equal(waitingRequest.status, 'running')
+  assert.match(waitingRequest.detail ?? '', /waiting: shared requirement worktree dirty/)
+  assert.match(waitingRequest.detail ?? '', /another merge\/conflict resolution in progress/)
+  assert.match(waitingRequest.detail ?? '', /src\/other-feature\.ts/)
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), conflictedHead,
+    'the waiting integration never merges into the dirty requirement worktree')
+
+  // The other feature resolves and commits its conflict: the shared worktree
+  // becomes clean again and the waiting integration re-runs its preflight.
+  // While the resolution is only staged, MERGE_HEAD is still present and the
+  // worktree is still dirty, so the integration must keep waiting.
+  await writeFile(join(requirement, 'src', 'other-feature.ts'), 'resolved version\n', 'utf8')
+  runGit(['add', 'src/other-feature.ts'], requirement)
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const stagedState = JSON.parse(await readFile(queueFile, 'utf8'))
+  const stagedRequest = Object.values(stagedState.workspaces).flatMap(workspaceState => workspaceState.requests)
+    .find(request => request.id === waitingRequest.id)
+  assert.equal(stagedRequest?.status, 'running', 'MERGE_HEAD with a staged resolution keeps the request running')
+  assert.equal(stagedRequest?.phase, 'waiting')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), conflictedHead,
+    'a staged conflict resolution still prevents the integration merge')
+  runGit(['commit', '-q', '-m', 'resolve another feature conflict'], requirement)
+
+  const result = await started
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed', result.result.value.stopMessage ?? '')
+  assert.equal(result.result.value.stopReason, undefined)
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.equal(executionEntries(ticket).some(entry => entry.status === 'blocked'), false,
+    'the transient shared-worktree dirt did not block the Task')
+  assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'), 'task demo/01 repo-a\n')
+  assert.equal(await readFile(join(requirement, 'src', 'other-feature.ts'), 'utf8'), 'resolved version\n')
+  const parents = runGit(['rev-list', '--parents', '-n', '1', 'HEAD'], requirement).trim().split(' ')
+  assert.equal(parents.length, 3, 'the integration merged the Task with a two-parent merge commit')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false,
+    'the successful integration cleaned the task worktree')
+})
+
+test('a transient out-of-scope requirement dirt waits briefly, then the integration succeeds after it clears', async () => {
+  const provider = nextProvider('shared-worktree-grace')
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-shared-worktree-grace', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  const dirtyFile = join(requirement, 'src', 'other-feature.ts')
+  const worker = scriptedWorker({
+    'demo/01': {
+      onStart() {
+        mkdirSync(join(requirement, 'src'), { recursive: true })
+        writeFileSync(dirtyFile, 'in-flight other feature edit\n')
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const started = startRun(agent, grantId, [runPlan('demo', '01')])
+
+  const queueFile = join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json')
+  let waitingRequest
+  await waitForCondition(async () => {
+    try {
+      const state = JSON.parse(await readFile(queueFile, 'utf8'))
+      waitingRequest = Object.values(state.workspaces).flatMap(workspaceState => workspaceState.requests)
+        .find(request => request.kind === 'integrate' && request.task === 'demo/01' && request.phase === 'waiting')
+      return waitingRequest !== undefined
+    } catch (error) {
+      if (error instanceof SyntaxError) return false
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return false
+      throw error
+    }
+  }, 'the integrate request to wait for out-of-scope requirement dirt')
+  assert.match(waitingRequest.detail ?? '',
+    /waiting: shared requirement worktree dirty \(outside this Task's write scope; waiting for another operation to finish\)/)
+  assert.equal(runGit(['status', '--porcelain', '--untracked-files=all'], requirement).trim(), '?? src/other-feature.ts')
+
+  // The other operation clears its uncommitted file while the integration is
+  // waiting; the next preflight sees a clean worktree and merges normally.
+  await unlink(dirtyFile)
+  const result = await started
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed', result.result.value.stopMessage ?? '')
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  assert.equal(executionEntries(ticket).some(entry => entry.status === 'blocked'), false)
+  assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'), 'task demo/01 repo-a\n')
+  assert.equal(await pathExists(dirtyFile), false)
+})
+
+test('a dirty requirement worktree inside the Task write scope still blocks and names its attribution', async () => {
+  const provider = nextProvider('shared-worktree-own-dirty')
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-own-scope-dirty', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const worker = scriptedWorker({
+    'demo/01': {
+      onStart() {
+        mkdirSync(join(requirement, 'src'), { recursive: true })
+        writeFileSync(join(requirement, 'src', 'task-01.ts'), 'local requirement edit\n')
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'integration-blocked')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  const blocked = executionEntries(ticket).at(-1)
+  assert.equal(blocked?.status, 'blocked')
+  assert.match(blocked.summary, /dirty attribution: own-write-scope/)
+  assert.match(blocked.summary, /own write scope path\(s\): src\/task-01\.ts/)
+  assert.match(blocked.summary, /must be inspected, cleaned, or committed before retrying integration/)
+  assert.doesNotMatch(blocked.summary, /dirty attribution: .*other-operation/,
+    'a path inside this Task scope is not blamed on another operation')
+  assert.equal(await readFile(join(requirement, 'src', 'task-01.ts'), 'utf8'), 'local requirement edit\n',
+    'the genuine dirty file is never stashed, overwritten, or cleaned')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), headBefore,
+    'a genuinely dirty requirement worktree blocks before any merge')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), true,
+    'the task scene is preserved for the next retry')
+})
+
+test('dirty requirement paths outside the Task write scope are attributed to another operation and still block', async () => {
+  const provider = nextProvider('shared-worktree-other-dirty')
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-other-scope-dirty', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  const headBefore = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  const worker = scriptedWorker({
+    'demo/01': {
+      onStart() {
+        mkdirSync(join(requirement, 'src'), { recursive: true })
+        writeFileSync(join(requirement, 'src', 'other-feature.ts'), 'uncommitted other feature work\n')
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'integration-blocked')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  const blocked = executionEntries(ticket).at(-1)
+  assert.equal(blocked?.status, 'blocked')
+  assert.match(blocked.summary, /dirty attribution: other-operation/)
+  assert.match(blocked.summary, /shared requirement worktree path\(s\) dirtied by another operation/)
+  assert.match(blocked.summary, /outside this Task's assigned write scope.*src\/other-feature\.ts/)
+  assert.match(blocked.summary, /do not clean or stash them for this Task/)
+  assert.match(blocked.summary, /wait for the other operation to finish, then retry integration/)
+  assert.equal(await readFile(join(requirement, 'src', 'other-feature.ts'), 'utf8'),
+    'uncommitted other feature work\n', 'another operation\'s dirty file is never cleaned or stashed')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), headBefore,
+    'dirt without an in-progress git operation still blocks before any merge')
 })
