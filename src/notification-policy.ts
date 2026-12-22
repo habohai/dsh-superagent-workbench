@@ -1,7 +1,7 @@
 /**
  * The notification policy between event detection and sending.
  *
- * Ticket 02 detects four event kinds and can send one event per message.
+ * Ticket 02 detects five event kinds and can send one event per message.
  * Sending every detected event would be noise, so this layer owns the two
  * anti-noise rules from the spec:
  *
@@ -9,8 +9,8 @@
  *    one feature enter `pending` with `dueAt = now + windowMs` (ten minutes by
  *    default). When the window expires, or the buffer reaches its safety cap,
  *    the events are rendered as one message that still names every event.
- *    `run.needs-human` and `run.failed` bypass the window and are sent
- *    immediately: a person is waiting on them.
+ *    `run.needs-human`, `run.failed` and `run.orchestrator-failed` bypass the
+ *    window and are sent immediately: a person is waiting on them.
  * 2. **Per-chat token bucket** — one chat may send six messages per hour by
  *    default (capacity 6, one token refilled every ten minutes). A message
  *    that is due while the bucket is empty does not go out one by one; its
@@ -143,7 +143,11 @@ export interface NotificationPolicyDeps {
 }
 
 /** Event kinds that skip the coalescing window because a person is waiting. */
-const IMMEDIATE_KINDS: readonly NotifyEventKind[] = ['run.needs-human', 'run.failed']
+const IMMEDIATE_KINDS: readonly NotifyEventKind[] = [
+  'run.needs-human',
+  'run.failed',
+  'run.orchestrator-failed',
+]
 
 /**
  * Fill every omitted policy value from the spec defaults.
@@ -257,7 +261,8 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
    * Submit one event, splitting its target chats by their effective quiet
    * hours. A chat inside its quiet window buffers every event not named in its
    * `allow` list; the other chats keep the ticket-03 rules (immediate for
-   * `run.needs-human` / `run.failed`, a coalescing window otherwise).
+   * `run.needs-human` / `run.failed` / `run.orchestrator-failed`, a coalescing
+   * window otherwise).
    */
   async function submitOne(event: NotifyEvent, nowMs: number): Promise<NotificationPolicySubmitResult> {
     assertEvent(event)
@@ -334,9 +339,9 @@ export function createNotificationPolicy(deps: NotificationPolicyDeps): Notifica
   }
 
   /**
-   * Send a needs-human / failed event immediately, subject to the same per-chat
-   * bucket. An empty bucket does not drop the event: it folds into the next
-   * digest so the person still learns about it.
+   * Send a needs-human / failed / orchestrator-failed event immediately, subject
+   * to the same per-chat bucket. An empty bucket does not drop the event: it
+   * folds into the next digest so the person still learns about it.
    */
   async function deliverImmediate(
     event: NotifyEvent,

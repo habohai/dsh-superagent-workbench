@@ -25,7 +25,8 @@
  * `run.completed` / `batch.advanced` may also carry one model-written sentence
  * (`src/notification-summary.ts`): the injected summarizer only returns text,
  * this sender still owns the send right, and a missing or failed sentence
- * degrades to the plain template. The urgent kinds never call the summarizer.
+ * degrades to the plain template. The urgent kinds (including
+ * `run.orchestrator-failed`) never call the summarizer.
  */
 
 import type { HostLanguage } from './host-language.js'

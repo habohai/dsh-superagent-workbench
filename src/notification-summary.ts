@@ -4,7 +4,8 @@
  * `run.completed` and `batch.advanced` are the only events that get a sentence
  * written by a cheap subagent: the Host hands the helper a small facts JSON,
  * the helper returns one line, and the Host splices that line into the template
- * and keeps the send right. `run.needs-human` / `run.failed` are urgent and
+ * and keeps the send right. `run.needs-human` / `run.failed` /
+ * `run.orchestrator-failed` are urgent and
  * never wait for a model.
  *
  * The separation of duties is the point of this module:
