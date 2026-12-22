@@ -332,6 +332,14 @@ export interface ActiveRunControl {
   readonly stopInterrupt: AbortController
   /** Worker Session ids whose dispatch has not settled yet. */
   readonly runningWorkers: Set<string>
+  /**
+   * Per-Task hard-stop controllers, keyed by Task id. A single-ticket cancel
+   * aborts exactly one entry so its Worker stops without stopping the run;
+   * each Worker dispatch merges this signal with `hardStop`.
+   */
+  readonly taskStops: Map<string, AbortController>
+  /** Task id -> the Worker Session id currently dispatching it. */
+  readonly taskWorkers: Map<string, string>
 }
 
 export interface SettledDispatch {

@@ -264,3 +264,33 @@ test('a plan wait beside another unfinished ticket does not stop the run', () =>
   })
   assert.equal(stop, undefined, 'another ticket can still advance, so the run keeps going')
 })
+
+test('a dropped ticket is terminal and never a person-stage stop reason', () => {
+  assert.equal(personStageStopReason('dropped'), undefined)
+  const dropped = taskView('demo/03', {
+    execution: 'dropped',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'ended',
+  })
+  const blocked = taskView('demo/05', {
+    execution: 'blocked',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'person',
+    waitsFor: 'blocked',
+  })
+  const unrelated = taskView('demo/07')
+  assert.equal(
+    noProgressableWorkStop({ tasks: [dropped, blocked, unrelated], results: new Map() }),
+    undefined,
+    'the unrelated ready ticket keeps the run alive after a cancellation cascade',
+  )
+  // With only the dropped ticket and its person-stage dependent left, the
+  // aggregate helper does not fire because dropped is `ended`; the loop's
+  // explicit no-ready-tasks stop names the remaining work instead.
+  assert.equal(
+    noProgressableWorkStop({ tasks: [dropped, blocked], results: new Map() }),
+    undefined,
+  )
+})

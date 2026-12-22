@@ -71,7 +71,7 @@ import {
 } from './plan.js'
 import type { RunReviewGate } from './plan.js'
 import { acquireRunLease, resolveRunCapacity, startRunHeartbeat } from './lease-capacity.js'
-import { stopStateAtCheckpoint } from './run-control.js'
+import { registerLiveRunControl, stopStateAtCheckpoint, unregisterLiveRunControl } from './run-control.js'
 import { createRunStateHelpers } from './run-state.js'
 import type { WorkspaceRunExecution } from './run-state.js'
 import { createWorkerDispatch } from './worker-dispatch.js'
@@ -422,8 +422,11 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           hardStop: new AbortController(),
           stopInterrupt: new AbortController(),
           runningWorkers: new Set<string>(),
+          taskStops: new Map<string, AbortController>(),
+          taskWorkers: new Map<string, string>(),
         }
         activeRuns.set(key, runControl)
+        registerLiveRunControl(runControl)
         activeControl = runControl
         releaseWakeWaiter = registerSchedulingWakeWaiter({ workspace: root, feature })
 
@@ -1161,6 +1164,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         if (activeControl !== undefined && activeRuns.get(workspaceRunStateKey(root, feature)) === activeControl) {
           activeRuns.delete(workspaceRunStateKey(root, feature))
         }
+        if (activeControl !== undefined) unregisterLiveRunControl(activeControl)
         releaseWakeWaiter?.()
         if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
         try {

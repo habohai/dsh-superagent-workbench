@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { appendExecutionReport } from '../src/task-tickets.js'
-import { createTaskOperations } from '../src/task-operations.js'
+import { TaskOperationError, createTaskOperations } from '../src/task-operations.js'
 import type { TaskExperienceDeps, TaskOperations } from '../src/task-operations.js'
 import { featureDependencyGraph } from '../src/feature-schedulability.js'
 import {
@@ -16,6 +16,16 @@ import {
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
+import {
+  readSchedulingWake,
+  registerSchedulingWakeWaiter,
+  schedulingWakeKey,
+} from '../src/scheduling-wake.js'
+import {
+  registerLiveRunControl,
+  unregisterLiveRunControl,
+} from '../src/workspace-run/run-control.js'
+import type { ActiveRunControl } from '../src/workspace-run/contracts.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
 const TICKET_TEMPLATE = (number: string, execution: string, blockedBy: string) => `# ${number}: Task ${number}
@@ -41,6 +51,8 @@ interface TicketSpec {
   blockedBy?: string
   /** A blocked Worker Report left on the ticket while its execution stays pending. */
   blockedReport?: boolean
+  /** Record the integration merge marker (`integration:<task>`) on a done ticket. */
+  integrated?: boolean
 }
 
 async function writeFeature(
@@ -66,6 +78,15 @@ async function writeFeature(
         time: '2026-12-22T00:00:00.000Z',
       }).content
     }
+    if (ticket.integrated === true) {
+      content = appendExecutionReport(content, {
+        status: 'done',
+        worker: 'none',
+        reference: `integration:demo/${ticket.number}`,
+        summary: 'Merged into the requirement branch.',
+        time: '2026-12-22T00:00:00.000Z',
+      }).content
+    }
     await writeFile(join(directory, `${ticket.number}-task.md`), content, 'utf8')
   }
 }
@@ -73,6 +94,8 @@ async function writeFeature(
 interface HomeOptions {
   language?: 'en' | 'zh'
   experience?: TaskExperienceDeps
+  /** Extra Host services, for example a subagent interrupt spy. */
+  services?: Record<string, unknown>
 }
 
 async function withHome<T>(
@@ -99,6 +122,7 @@ async function withHome<T>(
         },
       },
       agents: { get: () => undefined },
+      ...(options.services ?? {}),
     } as unknown as Context
     const workspaceOperations = {
       async requireBoundMain() {
@@ -583,5 +607,212 @@ test('injection B expands an existing run stop message without adding a derived 
     assert.match(row.title, /README\.md is untracked\./u, 'the existing stop copy is preserved')
     assert.match(row.title, /Same-class history 2 times/u)
     assert.equal(row.reasons.length, 1, 'no extra message row is added')
+  })
+})
+
+/** Poll the durable wake sidecar until at least `minRevision`, then return it. */
+async function wakeAtLeast(key: string, minRevision: number) {
+  let record = await readSchedulingWake(key)
+  for (let attempt = 0; attempt < 50 && (record?.revision ?? 0) < minRevision; attempt += 1) {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    record = await readSchedulingWake(key)
+  }
+  return record
+}
+
+test('cancel drops a not-yet-started ticket and cascades direct and indirect dependents', async () => {
+  await withHome('task-cancel-cascade', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03' },
+      { number: '05', blockedBy: '03' },
+      { number: '06', blockedBy: '05' },
+      { number: '07' },
+    ])
+    const release = registerSchedulingWakeWaiter({ workspace: root, feature: 'demo' })
+    try {
+      const result = await tasks.cancel({
+        agent,
+        feature: 'demo',
+        task: '03',
+        reason: 'The requirement no longer needs this slice.',
+      })
+
+      assert.equal(result.task.id, 'demo/03')
+      assert.equal(result.task.execution, 'dropped', 'dropped is the new terminal state')
+      assert.equal(result.cancelledTask, 'demo/03')
+      assert.equal(result.changed, true)
+      assert.equal(result.execution, 1, 'the cancellation is recorded as Execution 1')
+      assert.deepEqual(result.cascade.map(row => row.taskId), ['demo/05', 'demo/06'],
+        'the cascade covers the direct and the indirect dependent')
+      assert.deepEqual(result.cascade.map(row => row.via), ['demo/03', 'demo/05'])
+      assert.equal(result.hardStopped.length, 0, 'nothing was running')
+
+      const listed = await tasks.list({ agent, feature: 'demo' })
+      const byId = new Map(listed.tasks.map(task => [task.id, task]))
+      assert.equal(byId.get('demo/03')?.execution, 'dropped')
+      assert.equal(byId.get('demo/03')?.stage, 'ended', 'a dropped ticket is terminal, never a person row')
+      for (const id of ['demo/05', 'demo/06']) {
+        const task = byId.get(id)
+        assert.ok(task)
+        assert.equal(task.execution, 'blocked')
+        assert.equal(task.blockedCause, 'prerequisite-dropped')
+        assert.equal(task.stage, 'person')
+        assert.equal(task.waitsFor, 'blocked')
+      }
+      assert.equal(byId.get('demo/07')?.ready, true, 'an unrelated ticket keeps running')
+      assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/07'])
+
+      const needYou = await tasks.needYou({ agent })
+      assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/05', 'demo/06'],
+        'the affected tickets enter need_you and the dropped ticket does not')
+
+      const targetFile = await readFile(join(root, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8')
+      assert.match(targetFile, /\*\*Execution:\*\* dropped/u)
+      assert.match(targetFile, /The requirement no longer needs this slice\./u)
+      assert.match(targetFile, /cancel:demo\/03/u)
+      const dependentFile = await readFile(join(root, '.scratch', 'demo', 'issues', '06-task.md'), 'utf8')
+      assert.match(dependentFile, /prerequisite-dropped:demo\/03/u)
+      assert.match(dependentFile, /through demo\/05/u)
+
+      // A hard-stopped Worker may append its own blocked Report after the
+      // cascade entry; the cause must stay prerequisite-dropped.
+      const fiveFile = join(root, '.scratch', 'demo', 'issues', '05-task.md')
+      await writeFile(fiveFile, appendExecutionReport(await readFile(fiveFile, 'utf8'), {
+        status: 'blocked',
+        worker: 'worker-5',
+        reference: 'worker-session:worker-5',
+        needs: ['blocked'],
+        summary: 'Hard stop cancelled the Worker.',
+        time: '2026-12-22T00:00:00.000Z',
+      }).content, 'utf8')
+      const afterHardStop = await tasks.list({ agent, feature: 'demo' })
+      assert.equal(
+        afterHardStop.tasks.find(task => task.id === 'demo/05')?.blockedCause,
+        'prerequisite-dropped',
+        'the cascade cause stays sticky across the hard stop Report',
+      )
+
+      // dropped is terminal: no generic transition or reopen path may touch it.
+      await assert.rejects(
+        tasks.setExecution({ agent, feature: 'demo', task: '03', state: 'pending' }),
+        /terminal/u,
+      )
+      await assert.rejects(
+        tasks.setExecution({ agent, feature: 'demo', task: '03', state: 'dropped' }),
+        /cancel/u,
+      )
+
+      // Cancel / revert / cascade all wrote the durable scheduling wake so an
+      // in-flight run re-reads its frontier instead of using an old snapshot.
+      const wake = await wakeAtLeast(schedulingWakeKey(root, 'demo'), 3)
+      assert.ok(wake)
+      assert.ok(wake.revision >= 3)
+      assert.ok(wake.changes.some(change => change.kind === 'ticket-cancelled' && change.task === 'demo/03'))
+      assert.equal(wake.changes.filter(change => change.kind === 'ticket-state').length, 2)
+    } finally {
+      release()
+    }
+  })
+})
+
+test('cancel hard-stops a running target and dependent, preserving the scene and the run', async () => {
+  const interrupted: Array<{ id: string; kind: string }> = []
+  await withHome('task-cancel-hard-stop', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03', execution: 'running' },
+      { number: '05', execution: 'running', blockedBy: '03' },
+      { number: '06', blockedBy: '05' },
+      { number: '07' },
+    ])
+    const targetScene = join(root, '.scratch', 'demo', 'worktrees', '03-task', 'repo-a')
+    const dependentScene = join(root, '.scratch', 'demo', 'worktrees', '05-task', 'repo-a')
+    await mkdir(targetScene, { recursive: true })
+    await mkdir(dependentScene, { recursive: true })
+    await writeFile(join(targetScene, 'scene.txt'), 'target work in progress', 'utf8')
+    await writeFile(join(dependentScene, 'scene.txt'), 'dependent work in progress', 'utf8')
+
+    const targetStop = new AbortController()
+    const dependentStop = new AbortController()
+    const control = {
+      workspace: root,
+      feature: 'demo',
+      ownerSessionId: 'orchestrator',
+      grantId: 'grant-1',
+      hardStop: new AbortController(),
+      stopInterrupt: new AbortController(),
+      runningWorkers: new Set(['worker-3', 'worker-5']),
+      taskStops: new Map([['demo/03', targetStop], ['demo/05', dependentStop]]),
+      taskWorkers: new Map([['demo/03', 'worker-3'], ['demo/05', 'worker-5']]),
+    } as ActiveRunControl
+    registerLiveRunControl(control)
+    try {
+      const result = await tasks.cancel({
+        agent,
+        feature: 'demo',
+        task: '03',
+        reason: 'Stop the running slice now.',
+      })
+
+      assert.equal(targetStop.signal.aborted, true, 'the running target Worker is hard-stopped')
+      assert.equal(dependentStop.signal.aborted, true, 'the running dependent Worker is hard-stopped')
+      assert.deepEqual(interrupted.map(row => row.id).sort(), ['worker-3', 'worker-5'])
+      assert.equal(interrupted.every(row => row.kind === 'ancestor'), true)
+      assert.deepEqual([...result.hardStopped].sort(), ['demo/03', 'demo/05'])
+      assert.deepEqual(result.warnings, [])
+
+      const byId = new Map((await tasks.list({ agent, feature: 'demo' })).tasks.map(task => [task.id, task]))
+      assert.equal(byId.get('demo/03')?.execution, 'dropped')
+      assert.equal(byId.get('demo/05')?.execution, 'blocked')
+      assert.equal(byId.get('demo/05')?.blockedCause, 'prerequisite-dropped')
+      assert.equal(byId.get('demo/06')?.blockedCause, 'prerequisite-dropped')
+      assert.equal(byId.get('demo/07')?.ready, true, 'the run continues with the unrelated ticket')
+
+      // The task worktree and branch are deliberately untouched: cancel never
+      // cleans them up, so the scene is still there for a later evaluation.
+      assert.equal(await readFile(join(targetScene, 'scene.txt'), 'utf8'), 'target work in progress')
+      assert.equal(await readFile(join(dependentScene, 'scene.txt'), 'utf8'), 'dependent work in progress')
+    } finally {
+      unregisterLiveRunControl(control)
+    }
+  }, {
+    services: {
+      agents: {
+        get: () => ({ id: 'orchestrator', session: { header: { id: 'orchestrator' } } }),
+      },
+      subagents: {
+        interrupt(id: unknown, options: { kind: string }) {
+          interrupted.push({ id: String(id), kind: options.kind })
+        },
+      },
+    },
+  })
+})
+
+test('cancel refuses a ticket whose result is already merged into the requirement branch', async () => {
+  await withHome('task-cancel-merged', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '04', execution: 'done', integrated: true },
+      { number: '05' },
+    ])
+
+    await assert.rejects(
+      tasks.cancel({ agent, feature: 'demo', task: '04', reason: 'Not needed after all.' }),
+      (error: unknown) => {
+        assert.ok(error instanceof TaskOperationError)
+        assert.equal(error.code, 'task-not-cancellable')
+        assert.match(error.message, /already merged into the requirement branch/u)
+        assert.match(error.message, /never rolled back/u)
+        assert.match(error.message, /corrective ticket/u)
+        return true
+      },
+    )
+
+    const ticket = await readFile(join(root, '.scratch', 'demo', 'issues', '04-task.md'), 'utf8')
+    assert.match(ticket, /\*\*Execution:\*\* done/u, 'the merged ticket is unchanged')
+    assert.doesNotMatch(ticket, /\*\*Execution:\*\* dropped/u)
+    assert.doesNotMatch(ticket, /cancel:demo\/04/u)
+    const listed = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(listed.tasks.find(task => task.id === 'demo/05')?.ready, true,
+      'the refusal does not touch the unrelated ticket')
   })
 })

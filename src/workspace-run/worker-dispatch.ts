@@ -52,14 +52,77 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
   } = run
   const { updateRunTask, recordTaskResult, syncCapacityWaitReason } = helpers
 
+  /**
+   * Why a Task must not be (or no longer be) dispatched: it was cancelled
+   * (`dropped`) or a cancellation cascade blocked it because its prerequisite
+   * was dropped. Both are terminal for this run's scheduling: the Ticket is
+   * never dispatched again and the run must keep dispatching other Tickets.
+   */
+  type DispatchInvalidation = 'dropped' | 'prerequisite-dropped'
+
+  /** Read the Ticket's current state; a read failure alone never invalidates. */
+  const readCurrentTask = async (taskId: string): Promise<TaskView | undefined> => {
+    try {
+      return (await tasks.read({
+        agent,
+        feature,
+        task: taskId,
+        ...signalOption(input.signal),
+      })).task
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The invalidation marker of one current Ticket view, when it has one. */
+  const invalidationOf = (task: TaskView | undefined): DispatchInvalidation | undefined => {
+    if (task === undefined) return undefined
+    if (task.execution === 'dropped') return 'dropped'
+    if (task.execution === 'blocked' && task.blockedCause === 'prerequisite-dropped') {
+      return 'prerequisite-dropped'
+    }
+    return undefined
+  }
+
+  /**
+   * Check one Task right before a dispatch and warn/skip when the Ticket was
+   * cancelled while its request was queued. The queued worktree/integration
+   * request is not cancelled (Host-side work), but no Worker is dispatched for
+   * a Ticket that can no longer run.
+   * @param taskId - the Task about to be dispatched.
+   * @returns true when the dispatch must be skipped.
+   */
+  const skipInvalidatedDispatch = async (taskId: string): Promise<boolean> => {
+    const current = await readCurrentTask(taskId)
+    const invalidation = invalidationOf(current)
+    if (current === undefined || invalidation === undefined) return false
+    const message = `Task ${taskId} was cancelled (${invalidation}) while its dispatch was queued; `
+      + 'no Worker is dispatched for it and its worktree and task branch are preserved.'
+    if (!warnings.includes(message)) warnings.push(message)
+    try {
+      await updateRunTask(taskId, { execution: current.execution, lastOutcome: 'cancelled' })
+    } catch (error) {
+      ctx.logger.warn('superagent: recording the cancelled dispatch of Task %s failed: %o', taskId, error)
+    }
+    return true
+  }
+
   /** The single Worker dispatch after its worktree exists and the packet validates. */
   const dispatchWorker = async (
     taskId: string,
     plan: WorkspaceRunTaskPlan,
     signal: AbortSignal | undefined,
   ): Promise<WorkerDispatchResult> => {
+    if (await skipInvalidatedDispatch(taskId)) {
+      throw new Error(`Task ${taskId} was cancelled before its Worker dispatch; no Worker was started.`)
+    }
     const packet = packetInput(agent, feature, taskId, plan, signal)
     let reservedWorker: string | undefined
+    // One abort controller per Task: a single-ticket cancel aborts exactly this
+    // dispatch without stopping the run's other Workers.
+    const taskStop = new AbortController()
+    runControl.taskStops?.set(taskId, taskStop)
+    const hardStop = AbortSignal.any([runControl.hardStop.signal, taskStop.signal])
     try {
       await taskPackets.validate(packet)
       // The caller abort signal is a soft run.stop: the loop above stops
@@ -68,7 +131,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       const { signal: _callerSignal, ...dispatchPacket } = packet
       return await workers.dispatch({
         ...dispatchPacket,
-        hardStop: runControl.hardStop.signal,
+        hardStop,
         onCapacityWait: (wait) => {
           const message = `Task ${taskId} is queued behind the global Worker cap: ${wait.reason}`
           if (!warnings.includes(message)) warnings.push(message)
@@ -80,6 +143,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
         onWorkerReserved: async (workerId) => {
           reservedWorker = workerId
           runControl.runningWorkers.add(workerId)
+          runControl.taskWorkers?.set(taskId, workerId)
           await updateRunTask(taskId, {
             attempts: attempts.get(taskId) ?? 1,
             lastWorker: workerId,
@@ -95,6 +159,8 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
         },
       })
     } finally {
+      runControl.taskStops?.delete(taskId)
+      runControl.taskWorkers?.delete(taskId)
       if (reservedWorker !== undefined) runControl.runningWorkers.delete(reservedWorker)
       if (capacityWaits.delete(taskId)) {
         try {
@@ -125,6 +191,29 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
       task: taskId,
       ...signalOption(input.signal),
     })
+    // A Ticket cancelled while its Worker was running (or a dependent whose
+    // prerequisite was dropped) must not be integrated or retried: the Worker
+    // was hard-stopped, the scene is preserved, and the rest of the run keeps
+    // going. The Ticket state, not the (possibly stale) dispatch result, wins.
+    const invalidation = invalidationOf(read.task)
+    if (invalidation !== undefined) {
+      const message = `Task ${taskId} was cancelled (${invalidation}) while its Worker was running; `
+        + 'the Worker was hard-stopped and the worktree, task branch and scene are preserved. '
+        + 'The run continues with the other Tickets.'
+      if (!warnings.includes(message)) warnings.push(message)
+      recordTaskResult({
+        taskId,
+        execution: read.task.execution,
+        outcome: 'cancelled',
+        attempts: attempt,
+        retried: attempt > 1,
+        worker: result.worker,
+        ...(result.reportStatus === undefined ? {} : { workerReportStatus: result.reportStatus }),
+        message,
+      })
+      await updateRunTask(taskId, { execution: read.task.execution, lastOutcome: 'cancelled' })
+      return
+    }
     if (result.outcome === 'done' || result.execution === 'review') {
       // The Ticket is in `review` now. The loop's integration scheduler
       // enqueues the request on the Workspace serial queue without
@@ -341,6 +430,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     op: WorkspaceRunPendingRequest,
   ): Promise<void> => {
     const taskId = op.taskId
+    if (request.status === 'done' && await skipInvalidatedDispatch(taskId)) return
     const basePlan = plans.get(taskId)
     if (request.status !== 'done') {
       const detail = request.status === 'failed'
@@ -392,6 +482,7 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
     retry: boolean,
     retryResult?: NonNullable<WorkspaceRunPendingRequest['retryResult']>,
   ): Promise<void> => {
+    if (await skipInvalidatedDispatch(taskId)) return
     attempts.set(taskId, (attempts.get(taskId) ?? 0) + 1)
     // A Task answered back to pending is dispatched again in the same run;
     // the run summary lists each dispatched Task once.
@@ -439,6 +530,28 @@ export function createWorkerDispatch(run: WorkspaceRunExecution, helpers: RunSta
 
   const handleSettled = async (item: SettledDispatch): Promise<void> => {
     const plan = item.plan ?? plans.get(item.taskId)
+    // A dispatch that failed *because* the Ticket was cancelled must not stop
+    // the run: the hard stop is the expected outcome, not a dispatch failure.
+    const current = await readCurrentTask(item.taskId)
+    const cancellation = invalidationOf(current)
+    if (current !== undefined && cancellation !== undefined) {
+      const message = `Task ${item.taskId} was cancelled (${cancellation}) while its dispatch was in flight; `
+        + 'its Worker was hard-stopped and the worktree, task branch and scene are preserved. '
+        + 'The run continues with the other Tickets.'
+      if (!warnings.includes(message)) warnings.push(message)
+      recordTaskResult({
+        taskId: item.taskId,
+        execution: current.execution,
+        outcome: 'cancelled',
+        attempts: attempts.get(item.taskId) ?? 1,
+        retried: (attempts.get(item.taskId) ?? 1) > 1,
+        ...(item.result?.worker === undefined ? {} : { worker: item.result.worker }),
+        ...(item.result?.reportStatus === undefined ? {} : { workerReportStatus: item.result.reportStatus }),
+        message,
+      })
+      await updateRunTask(item.taskId, { execution: current.execution, lastOutcome: 'cancelled' })
+      return
+    }
     if (item.error !== undefined || item.result === undefined) {
       if (item.retry === true) {
         await recordRepairDispatchFailure(

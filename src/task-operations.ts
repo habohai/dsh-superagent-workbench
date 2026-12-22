@@ -18,9 +18,12 @@ import type { SchedulingChangeKind } from './scheduling-wake.js'
 import {
   DEFAULT_EXECUTION_STATE,
   EXECUTION_STATES,
+  PREREQUISITE_DROPPED_REFERENCE_PREFIX,
   REPORT_STATUSES,
   RESOLUTION_DISPOSITIONS,
   appendExecutionAnswer,
+  appendExecutionCancellation,
+  appendExecutionPrerequisiteDropped,
   appendExecutionReport,
   appendExecutionResolution,
   bugTextSimilarity,
@@ -57,6 +60,7 @@ import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore } from './workspace-run.js'
+import { requestTaskHardStop } from './workspace-run/run-control.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
@@ -110,6 +114,7 @@ export type TaskOperationErrorCode =
   | 'invalid-bug-report'
   | 'invalid-regression-of'
   | 'invalid-external'
+  | 'task-not-cancellable'
   | 'workspace-changed'
 
 /** Typed Task operation failure. */
@@ -355,6 +360,23 @@ function latestExecutionEntry(entries: readonly ExecutionEntry[]): ExecutionEntr
 }
 
 /**
+ * Whether a Task's result is already part of the requirement branch.
+ *
+ * A `done` Task is terminal, and the integration marker
+ * (`Status: done`, `Reference: integration:<task>`) proves the merge landed.
+ * Either way the integration result is never rolled back, so cancel refuses
+ * it and points at a corrective ticket instead.
+ * @param task - one Task view.
+ * @returns true for a merged / already done Task.
+ */
+function isMergedTicket(task: Pick<TaskView, 'id' | 'execution' | 'executionEntries'>): boolean {
+  if (task.execution === 'done') return true
+  return task.executionEntries.some(entry => (
+    entry.status === 'done' && entry.reference === `integration:${task.id}`
+  ))
+}
+
+/**
  * Whether a Task is `blocked` by the post-integration verification gate: its
  * latest Execution entry is a blocked entry written by that gate. Such a Task
  * needs only a verification re-run, never a new Worker dispatch.
@@ -410,8 +432,27 @@ export function taskBlockedCause(
   entries: readonly ExecutionEntry[],
 ): TaskBlockedCause | undefined {
   if (execution !== 'blocked') return undefined
+  // The cancellation cascade's marker is sticky against the hard-stopped
+  // Worker's own follow-up blocked Report (the Worker may append a
+  // worker-session entry after the cascade entry): the ticket must keep naming
+  // why it can never run. A later non-Worker entry (a human answer, resolve,
+  // integration or verification marker) takes over: only a ticket that leaves
+  // `blocked` drops the cause entirely.
   const latest = latestExecutionEntry(entries)
   if (latest === undefined) return undefined
+  const dropEntry = entries
+    .filter(entry => (
+      typeof entry.reference === 'string'
+      && entry.reference.startsWith(PREREQUISITE_DROPPED_REFERENCE_PREFIX)
+    ))
+    .reduce<ExecutionEntry | undefined>(
+      (best, entry) => best === undefined || entry.execution > best.execution ? entry : best,
+      undefined,
+    )
+  if (dropEntry !== undefined) {
+    const later = entries.filter(entry => entry.execution > dropEntry.execution)
+    if (later.every(entry => isWorkerReportEntry(entry))) return 'prerequisite-dropped'
+  }
   const reference = typeof latest.reference === 'string' ? latest.reference : ''
   if (latest.status === 'blocked' && isVerificationReference(reference)) return 'verification-failed'
   if (latest.status === 'blocked' && reference.startsWith(INTEGRATION_CONFLICT_REFERENCE_PREFIX)) {
@@ -551,6 +592,51 @@ export interface TaskRequeueIntegrationInput extends TaskQueryInput {
   resolution: string
   /** New task/requirement head, merge commit, verification output, or other proof. */
   evidence: string
+}
+
+/**
+ * Input for the human / Domain Lead decision to drop one Task.
+ *
+ * `reason` is mandatory: it is appended to `## Executions` as the readable
+ * record of the decision. The cancellation cascades along the `Blocked by`
+ * edges: every direct and indirect dependent becomes
+ * `blocked` + `blockedCause: prerequisite-dropped` and enters `need_you`,
+ * a running dependent (or the running target itself) is hard-stopped with its
+ * task worktree and branch preserved, and a Task whose result is already
+ * merged is refused.
+ */
+export interface TaskCancelInput extends TaskQueryInput {
+  task: string
+  /** Why the human decided not to build this Task. Mandatory. */
+  reason: string
+}
+
+/** One dependent invalidated by a cancellation. */
+export interface TaskCancelCascadeRow {
+  /** Feature-qualified dependent Task id. */
+  taskId: string
+  /** The direct dependency whose `Blocked by` edge carried the invalidation. */
+  via: string
+  /** Execution state the dependent was left in. */
+  execution: string
+  /** Whether this call wrote the dependent's ticket. */
+  changed: boolean
+  /** Whether a running Worker of this dependent was hard-stopped. */
+  hardStopped: boolean
+}
+
+/** Result of one single-Ticket cancellation. */
+export interface TaskCancelResult extends TaskMutationResult {
+  /** The Task that was dropped. */
+  cancelledTask: string
+  /** Direct and indirect dependents turned `blocked(prerequisite-dropped)`. */
+  cascade: TaskCancelCascadeRow[]
+  /** Running Tasks whose Worker activation was hard-stopped. */
+  hardStopped: string[]
+  /** Merged dependents that were deliberately not rolled back. */
+  preserved: string[]
+  /** Readable warnings (for example an interrupt that could not be issued). */
+  warnings: string[]
 }
 
 /**
@@ -740,6 +826,12 @@ export interface TaskOperations {
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
   requeueIntegration(input: TaskRequeueIntegrationInput): Promise<TaskMutationResult>
+  /**
+   * Drop one Task (a human decision) and cascade its dependents to
+   * `blocked(prerequisite-dropped)`; a running target/dependent is hard-stopped
+   * without stopping the run, and an already merged Task is refused.
+   */
+  cancel(input: TaskCancelInput): Promise<TaskCancelResult>
   /** Apply the verification gate's verdict without a Worker transition. */
   setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
@@ -1428,7 +1520,10 @@ function resolveTicket(tickets: LoadedTicket[], feature: string, taskInput: stri
 
 function isLegalTransition(from: string, to: string): boolean {
   if (from === to) return true
-  if (from === 'done') return false
+  // A dropped ticket is a human decision and a terminal state: nothing
+  // reopens it, and no generic set_execution call may create one.
+  if (from === 'done' || from === 'dropped') return false
+  if (to === 'dropped') return false
   // A draft is not dispatchable yet: the Domain Lead finalises it by moving
   // it to pending; every other existing transition stays as it was.
   if (from === 'draft') return to === 'pending'
@@ -1444,7 +1539,7 @@ function isLegalTransition(from: string, to: string): boolean {
 }
 
 function allowedTargets(from: string): string[] {
-  if (from === 'done') return []
+  if (from === 'done' || from === 'dropped') return []
   if (from === 'draft') return ['pending']
   if (from === 'pending') return ['running']
   if (from === 'running') return ['review', 'blocked', 'needs-decision', 'failed']
@@ -1954,6 +2049,16 @@ export function createTaskOperations(
             `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before changing it.`,
           )
         }
+        if (state === 'dropped') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} cannot be set to dropped with set_execution: dropping is a human `
+              + 'cancellation decision, not an execution-state hop. Use the superagent_task "cancel" action with a '
+              + 'reason; it records the decision under ## Executions and cascades the dependents to '
+              + 'blocked(prerequisite-dropped).',
+            { from: current, to: state },
+          )
+        }
         if (current === 'needs-decision' && state === 'pending') {
           throw new TaskOperationError(
             'invalid-transition',
@@ -2276,6 +2381,180 @@ export function createTaskOperations(
           task: buildTaskView(updated, refreshed, feature),
           changed,
           execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async cancel(input) {
+      const feature = normalizeFeature(input.feature)
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+      if (reason === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty reason is required: it is appended under ## Executions as the human cancellation decision.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for cancel.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const target = resolveTicket(tickets, feature, input.task)
+        const views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+        const targetId = `${feature}/${target.number}`
+        const targetView = views.find(view => view.id === targetId)
+        if (targetView === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${targetId} was not found after reading the feature.`)
+        }
+        // Hard boundary: a merged (or already done) Task is never rolled back.
+        if (isMergedTicket(targetView)) {
+          throw new TaskOperationError(
+            'task-not-cancellable',
+            `Task ${targetId} cannot be cancelled: it is already merged into the requirement branch `
+              + `(Execution ${targetView.execution}). Integration results are never rolled back, so this cancellation `
+              + 'is refused. Open a new corrective ticket that supersedes the delivered behaviour instead.',
+            { task: targetId, execution: targetView.execution, merged: true },
+          )
+        }
+
+        /* Cascade along `Blocked by` edges: the transitive closure of the
+         * cancelled Task's dependents becomes blocked(prerequisite-dropped).
+         * A done / merged dependent is terminal: it stops the traversal because
+         * its own delivery already satisfied the edge, and its result is never
+         * rolled back. A dependent already `dropped` is skipped for the same
+         * reason. */
+        const cascadeTargets: Array<{ taskId: string; via: string; view: TaskView }> = []
+        const preserved: string[] = []
+        const visited = new Set<string>([targetId])
+        const queue: string[] = [targetId]
+        while (queue.length > 0) {
+          const current = queue.shift()!
+          for (const candidate of views) {
+            if (visited.has(candidate.id)) continue
+            if (!candidate.blockers.some(blocker => (
+              blocker.resolved === true && blocker.taskId === current
+            ))) continue
+            visited.add(candidate.id)
+            if (candidate.execution === 'dropped') continue
+            if (isMergedTicket(candidate)) {
+              preserved.push(candidate.id)
+              continue
+            }
+            cascadeTargets.push({ taskId: candidate.id, via: current, view: candidate })
+            queue.push(candidate.id)
+          }
+        }
+
+        /* Hard-stop the running target and any running dependent before the
+         * ticket states are written. The per-Task abort stops exactly that
+         * Worker activation; the run and its other Workers keep going and the
+         * task worktree / branch are deliberately untouched. */
+        const hardStopped: string[] = []
+        const warnings: string[] = []
+        const running = [targetView, ...cascadeTargets.map(row => row.view)]
+          .filter(view => view.execution === 'running')
+        for (const task of running) {
+          const outcome = requestTaskHardStop(ctx, {
+            workspace: root,
+            feature,
+            taskId: task.id,
+          })
+          if (outcome.hardStopped) hardStopped.push(task.id)
+          if (outcome.error !== undefined) {
+            warnings.push(`Task ${task.id} was running; interrupting its Worker failed: ${outcome.error}. `
+              + 'Its ticket is still cancelled and the worktree and branch are preserved.')
+          }
+          if (!outcome.activeRun) {
+            warnings.push(`Task ${task.id} was recorded as running but no live run was registered; `
+              + 'its ticket is cancelled and the scene is preserved.')
+          }
+        }
+
+        const time = new Date().toISOString()
+        let targetChanged = false
+        let targetExecutionNumber: number | undefined
+        if (targetView.execution !== 'dropped') {
+          const appended = appendExecutionCancellation(target.content, {
+            reason,
+            taskId: targetId,
+            time,
+          })
+          // The readable decision comes first, then the terminal `dropped`
+          // state: the ticket never sits in a vague state between the two.
+          const content = writeExecutionState(appended.content, {
+            execution: 'dropped',
+            worker: 'none',
+            reports: appended.reports,
+          })
+          targetChanged = content !== target.content
+          if (targetChanged) await writeAtomic(target.filePath, content)
+          targetExecutionNumber = appended.entry.execution
+        }
+
+        const ticketById = new Map(views.map((view, index) => [view.id, tickets[index]!]))
+        const cascade: TaskCancelCascadeRow[] = []
+        for (const row of cascadeTargets) {
+          const ticket = ticketById.get(row.taskId)
+          if (ticket === undefined) continue
+          const alreadyBlocked = row.view.execution === 'blocked'
+            && row.view.blockedCause === 'prerequisite-dropped'
+          let changed = false
+          if (!alreadyBlocked) {
+            const appended = appendExecutionPrerequisiteDropped(ticket.content, {
+              cancelledTaskId: targetId,
+              viaTaskId: row.via,
+              reason,
+              time,
+            })
+            const content = writeExecutionState(appended.content, {
+              execution: 'blocked',
+              worker: 'none',
+              reports: appended.reports,
+            })
+            changed = content !== ticket.content
+            if (changed) await writeAtomic(ticket.filePath, content)
+            if (changed) {
+              // A blocked dependent is a person row: wake the Domain Lead.
+              signalPersonState(root, feature, ticket.number, 'blocked')
+              signalSchedulingWake(root, feature, ticket.number, 'ticket-state')
+            }
+          }
+          cascade.push({
+            taskId: row.taskId,
+            via: row.via,
+            execution: 'blocked',
+            changed,
+            hardStopped: hardStopped.includes(row.taskId),
+          })
+        }
+        // `dropped` is terminal, so it never wakes the Domain Lead as a person
+        // row; the scheduling wake is still required so an in-flight run
+        // re-reads its frontier and stops dispatching the invalidated graph.
+        if (targetChanged) signalSchedulingWake(root, feature, target.number, 'ticket-cancelled')
+
+        const refreshed = await loadTickets(root, feature)
+        const updatedTarget = refreshed.find(candidate => candidate.filePath === target.filePath)
+        if (updatedTarget === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${targetId} disappeared after writing.`)
+        }
+        const refreshedViews = new Map(
+          refreshed.map(ticket => [`${feature}/${ticket.number}`, buildTaskView(ticket, refreshed, feature)]),
+        )
+        const updatedCascade = cascade.map(row => ({
+          ...row,
+          execution: refreshedViews.get(row.taskId)?.execution ?? row.execution,
+        }))
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updatedTarget, refreshed, feature),
+          changed: targetChanged,
+          ...(targetExecutionNumber === undefined ? {} : { execution: targetExecutionNumber }),
+          cancelledTask: targetId,
+          cascade: updatedCascade,
+          hardStopped,
+          preserved,
+          warnings,
         }
       })
     },
