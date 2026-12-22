@@ -504,18 +504,26 @@ export type NeedYouKind =
   | 'failed'
   | 'needs-decision'
   | 'repair-request'
+  | 'authorization'
+
+/** Id prefix of the Host's derived authorization-class row. */
+export const NEED_YOU_AUTHORIZATION_ROW_PREFIX = 'authorization:'
 
 /**
  * Classify one person-stage row. `waitsFor` alone merges blocked and failed;
  * the ticket execution state tells them apart. A major repair-request row is
  * its own kind so the panel can label it and mount its approve / reject
- * control.
+ * control. A derived authorization row is recognized by its id prefix: it has
+ * no ticket waitsFor of its own and is neither an answer nor a review.
  * @param task - person-stage row fields.
  * @returns the panel kind for that row.
  */
 export function needYouKind(
-  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause' | 'source' | 'risk'>,
+  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause' | 'source' | 'risk'> & { id?: string },
 ): NeedYouKind {
+  if (typeof task.id === 'string' && task.id.startsWith(NEED_YOU_AUTHORIZATION_ROW_PREFIX)) {
+    return 'authorization'
+  }
   if (task.source === 'repair-request' && task.risk === 'major') return 'repair-request'
   if (task.waitsFor === 'answer') return 'needs-decision'
   if (task.waitsFor === 'review') return 'review'

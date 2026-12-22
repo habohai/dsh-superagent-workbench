@@ -372,7 +372,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
     'repair-request': 'A major repair request needs your approval; approve or reject it in this conversation.',
-    authorization: 'An authorization decision needs you: grant or revoke the run permission in the controller conversation.',
+    authorization: 'A feature needs a run but no authorization covers it: grant or revoke the run authority here.',
   },
   zh: {
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
@@ -383,7 +383,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
     'repair-request': '一条 major 修复请求需要你审批；在对话里批准或拒绝即可。',
-    authorization: '一条授权待办需要你决定：在总控对话里授予或撤销 run 权限。',
+    authorization: '有 feature 需要 run 但还没有授权覆盖：在这里授予或撤销 run 权限。',
   },
 }
 
@@ -592,6 +592,75 @@ export function contractTagMissingNeedYouRow(
     message,
     rowKind: 'derived',
     hint: needYouRowHint('derived', input.language),
+  }
+}
+
+/**
+ * Id prefix of the derived `authorization` row in `need-you`: one feature
+ * whose next run is not authorized yet, so only a person can decide to grant
+ * or revoke its run authority.
+ */
+export const AUTHORIZATION_ROW_PREFIX = 'authorization:'
+
+/** Input for the pure authorization need-you row derivation. */
+export interface AuthorizationNeedYouInput {
+  /** Feature whose next run still needs a human authorization decision. */
+  feature: string
+  /** Ready Task ids that witness why the feature needs a run; may be empty. */
+  ready?: readonly string[]
+  /** Host language for the row hint and title; defaults to English. */
+  language?: HostLanguage
+}
+
+/** One derived `need-you` row for a feature whose next run is not authorized. */
+export interface AuthorizationNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+  /** This row is derived authorization state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance. */
+  hint: string
+}
+
+/**
+ * Derive the `authorization` row of `need-you`.
+ *
+ * The row is a derived authorization todo, never a ticket: it exists for one
+ * feature that needs a run (a ready pending Task, a reviewed Task awaiting
+ * integration, or a verification-failed blocked Task) while no effective
+ * authorization covers it. The caller proves "needs a run and has no active
+ * run authority / pending batch item / active run grant", and the row
+ * disappears by itself as soon as one of those sources covers the feature.
+ * The row title names the ready Tasks so a person sees why the decision is
+ * due; the hint carries the shared authorization copy.
+ * @param input - feature, ready Task ids and Host language.
+ * @returns the row text and the `blocked` wait reason.
+ */
+export function authorizationNeedYouRow(
+  input: AuthorizationNeedYouInput,
+): AuthorizationNeedYouRow {
+  const ready = (input.ready ?? []).filter(id => id.trim() !== '')
+  const reason = ready.length === 0
+    ? input.language === 'zh'
+      ? `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。`
+      : `Feature ${input.feature} needs a run, but no authorization covers it.`
+    : input.language === 'zh'
+      ? `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。就绪的 Task：${ready.join(', ')}。`
+      : `Feature ${input.feature} needs a run, but no authorization covers it. Ready Task(s): ${ready.join(', ')}.`
+  const message = input.language === 'zh'
+    ? `${reason} 请授予或撤销该 feature 的 run 权限；授权后这行会消失。`
+    : `${reason} Grant or revoke the run authority for this feature; the row disappears after authorizing.`
+  return {
+    id: `${AUTHORIZATION_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+    rowKind: 'derived',
+    hint: needYouRowHint('authorization', input.language),
   }
 }
 

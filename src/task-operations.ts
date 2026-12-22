@@ -10,7 +10,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { notifySchedulingWake } from './scheduling-wake.js'
@@ -42,6 +42,7 @@ import {
 } from './task-tickets.js'
 import {
   conflictingReportNeeds,
+  authorizationNeedYouRow,
   deriveTaskStage,
   deriveWaitingOn,
   isWorkerReportEntry,
@@ -103,6 +104,12 @@ import type {
 } from './experience-injection.js'
 import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequestState } from './repair-requests.js'
+import { BatchStore } from './batch-authorization.js'
+import type { BatchRecord } from './batch-authorization.js'
+import { RunGrantStore, activeRunGrant } from './run-grant.js'
+import type { RunGrantState } from './run-grant.js'
+import { PortfolioRunAuthorityStore, runAuthorityCovers } from './portfolio-run-authority.js'
+import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -1495,6 +1502,116 @@ function verifyLockStalledView(holder: VerifyLockHolder, language: HostLanguage)
   }
 }
 
+/**
+ * Whether one feature carries the `spec.md` the controller's run checks
+ * require. A feature without a spec cannot be delegated, so it is never an
+ * authorization todo.
+ */
+async function featureHasSpecFile(root: string, feature: string): Promise<boolean> {
+  try {
+    return (await stat(join(root, '.scratch', feature, 'spec.md'))).isFile()
+  } catch {
+    return false
+  }
+}
+
+/** Whether one recorded scope names this pair, whatever the record's status. */
+function authorityScopeNamesPair(
+  authority: PortfolioRunAuthorityRecord | undefined,
+  workspace: string,
+  feature: string,
+): boolean {
+  if (authority === undefined) return false
+  if (authority.scope.kind === 'all') return true
+  return authority.scope.items.some(item => item.workspace === workspace && item.feature === feature)
+}
+
+/**
+ * Whether an effective authorization already covers this pair: the active run
+ * authority scope, a pending / started batch item, or an issued / started run
+ * grant. Exactly the union the controller's `delegate` reads, so a feature is
+ * never reported as "awaiting authorization" while the controller may start it.
+ */
+function authorizationCoversPair(input: {
+  authority: PortfolioRunAuthorityRecord | undefined
+  batches: readonly BatchRecord[]
+  grants: RunGrantState
+  workspace: string
+  feature: string
+}): boolean {
+  if (runAuthorityCovers(input.authority, input.workspace, input.feature)) return true
+  if (input.batches.some(batch => batch.items.some(item => (
+    item.workspace === input.workspace
+    && item.feature === input.feature
+    && (item.status === 'pending' || item.status === 'started')
+  )))) return true
+  return activeRunGrant(input.grants, input.workspace, input.feature) !== undefined
+}
+
+/**
+ * Whether the human already made a no decision for this pair: the recorded
+ * authority was revoked for it, or a batch item for it was explicitly revoked.
+ * A revoked authorization never produces a row again.
+ */
+function authorizationWasRevoked(input: {
+  authority: PortfolioRunAuthorityRecord | undefined
+  batches: readonly BatchRecord[]
+  workspace: string
+  feature: string
+}): boolean {
+  if (input.authority?.status === 'revoked'
+    && authorityScopeNamesPair(input.authority, input.workspace, input.feature)) return true
+  return input.batches.some(batch => batch.items.some(item => (
+    item.workspace === input.workspace
+    && item.feature === input.feature
+    && item.status === 'revoked'
+  )))
+}
+
+/**
+ * Build the derived `authorization` need-you view for one feature that needs
+ * a run but has no effective authorization yet. It is synthetic state, never a
+ * ticket: the id comes from `authorization:<feature>` and no ticket file is
+ * written or changed. The row is `person` and its owner is derived from the
+ * `authorization` guidance kind through the one owner map (human).
+ */
+function authorizationView(input: {
+  feature: string
+  ready: string[]
+  language: HostLanguage
+}): NeedYouTaskRow {
+  const row = authorizationNeedYouRow({
+    feature: input.feature,
+    ready: input.ready,
+    language: input.language,
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'authorization',
+    title: row.title,
+    file: '',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['blocked'],
+    rowKind: row.rowKind,
+    hint: row.hint,
+    owner: needYouOwner('authorization'),
+  }
+}
+
 async function loadTickets(root: string, feature: string, archived = false): Promise<LoadedTicket[]> {
   const issuesDirectory = archived
     ? join(root, '.scratch', 'archive', feature, 'issues')
@@ -1924,6 +2041,8 @@ export function createTaskOperations(
         const completed = new Set<string>()
         /** Current ticket ids per feature, used to decide run-record convergence. */
         const featureTaskIds = new Map<string, string[]>()
+        /** Features that need a run and carry a spec, checked for authorization below. */
+        const authorizationCandidates: Array<{ feature: string; ready: string[] }> = []
         for (const name of await featureDirectories(root)) {
           let feature: string
           try {
@@ -1958,6 +2077,13 @@ export function createTaskOperations(
               hint: summary === '' ? hint : `${hint} ${summary}`,
               owner: needYouOwner(kind),
             })
+          }
+          // An authorization row is derived only for a feature that needs a
+          // run now (the same shared predicate the controller's delegate and
+          // the auto-scheduler use) and carries the spec.md those checks need.
+          const ready = views.filter(view => view.ready).map(view => view.id)
+          if (featureNeedsRun({ ready, tasks: views }) && await featureHasSpecFile(root, feature)) {
+            authorizationCandidates.push({ feature, ready })
           }
         }
         try {
@@ -2044,6 +2170,49 @@ export function createTaskOperations(
           }
         } catch (error) {
           ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
+        }
+        // Authorization-class todo: one derived row for each feature that
+        // needs a run but no effective authorization covers — no active run
+        // authority in scope, no pending / started batch item, no issued /
+        // started run grant. A record that was explicitly revoked (an
+        // authority scope or a revoked batch item) never produces a row
+        // again. All three stores are read-only here: need_you never writes
+        // an authorization, a batch or a grant.
+        if (authorizationCandidates.length > 0) {
+          let authorityRecord: PortfolioRunAuthorityRecord | undefined
+          let authorityLoaded = false
+          let batches: BatchRecord[] | undefined
+          let grants: RunGrantState | undefined
+          try {
+            authorityRecord = (await new PortfolioRunAuthorityStore().read()).authority
+            authorityLoaded = true
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the run authority for need_you failed: %o', error)
+          }
+          try {
+            batches = Object.values((await new BatchStore().read()).batches)
+          } catch (error) {
+            ctx.logger.warn('superagent: reading batch authorizations for need_you failed: %o', error)
+          }
+          try {
+            grants = await new RunGrantStore().read()
+          } catch (error) {
+            ctx.logger.warn('superagent: reading run grants for need_you failed: %o', error)
+          }
+          // Without the three authorization records the coverage question
+          // cannot be answered: do not invent either a row or a decision.
+          if (authorityLoaded && batches !== undefined && grants !== undefined) {
+            for (const candidate of authorizationCandidates) {
+              const facts = { authority: authorityRecord, batches, workspace: root, feature: candidate.feature }
+              if (authorizationWasRevoked(facts)) continue
+              if (authorizationCoversPair({ ...facts, grants })) continue
+              tasks.push(authorizationView({
+                feature: candidate.feature,
+                ready: candidate.ready,
+                language,
+              }))
+            }
+          }
         }
         // A verify/merge lock whose holder is still running its queue request
         // but whose heartbeat is past the timeout is stalled: the lock is not
