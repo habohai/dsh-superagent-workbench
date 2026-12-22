@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import {
   IntegrationQueue,
   IntegrationQueueStore,
+  VERIFY_AGING_INTERVAL_MS,
   integrationQueueOutputTail,
   isIntegrationQueueTerminal,
 } from '../src/integration-queue.js'
@@ -1105,5 +1106,201 @@ test('a stopped host requeues a verify follower without its stale leader link', 
     queue.stop()
     restarted.stop()
     assert.ok(seen.includes('demo/02:follower'))
+  })
+})
+
+test('the verify lane claims blocked-ticket retries before closeout and stays FIFO within one priority', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-priority'
+    let nowMs = Date.UTC(2026, 11, 22, 10, 0, 0)
+    const seen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        seen.push(request.task)
+        if (seen.length === 1) await gate
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-verify-priority',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+
+    // Submitted in this order (all while demo/00 runs): closeout, retry,
+    // closeout, retry. The retries (P0) must be claimed before the closeouts
+    // (P1) even though the first closeout is older, and each level is FIFO.
+    nowMs += 1_000
+    const closeoutOne = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 's-verify-priority', closeout: true,
+    })
+    nowMs += 1_000
+    const retryOne = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-priority',
+    })
+    nowMs += 1_000
+    const closeoutTwo = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/04', submitter: 's-verify-priority', closeout: true,
+    })
+    nowMs += 1_000
+    const retryTwo = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-verify-priority',
+    })
+    for (const submitted of [closeoutOne, retryOne, closeoutTwo, retryTwo]) {
+      assert.equal((await queue.get(submitted.request.id))?.status, 'queued', 'the blocker holds the verify lane')
+    }
+    assert.deepEqual(await queue.position(retryOne.request.id), { position: 2, ahead: 1, lane: 'verify' },
+      'the position follows the same aged-priority claim order')
+    assert.deepEqual(await queue.position(closeoutOne.request.id), { position: 4, ahead: 3, lane: 'verify' })
+
+    release()
+    for (const submitted of [blocker, closeoutOne, retryOne, closeoutTwo, retryTwo]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(seen, ['demo/00', 'demo/01', 'demo/02', 'demo/03', 'demo/04'],
+      'P0 retries are claimed before the earlier P1 closeouts; same-level requests stay FIFO')
+    queue.stop()
+  })
+})
+
+test('a closeout that has not waited a full aging interval stays behind a fresh retry', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-aging-boundary'
+    let nowMs = Date.UTC(2026, 11, 22, 10, 30, 0)
+    const seen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        seen.push(request.task)
+        if (seen.length === 1) await gate
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-verify-aging',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+
+    nowMs += 1_000
+    const closeout = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 's-verify-aging', closeout: true,
+    })
+    const closeoutCreatedAt = nowMs
+    // One millisecond short of a full aging interval: the closeout is still P1.
+    nowMs = closeoutCreatedAt + VERIFY_AGING_INTERVAL_MS - 1
+    const retry = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-aging',
+    })
+
+    release()
+    for (const submitted of [blocker, closeout, retry]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(seen, ['demo/00', 'demo/01', 'demo/03'],
+      'below the aging interval the closeout is still P1 and the fresh P0 retry is claimed first')
+    queue.stop()
+  })
+})
+
+test('waiting-time aging lets a long-waiting closeout rise above a fresh retry on a fake clock', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-aging'
+    let nowMs = Date.UTC(2026, 11, 22, 11, 0, 0)
+    const seen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        seen.push(request.task)
+        if (seen.length === 1) await gate
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-verify-aging',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+
+    nowMs += 1_000
+    const closeout = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 's-verify-aging', closeout: true,
+    })
+    const closeoutCreatedAt = nowMs
+    // Exactly one full aging interval later the closeout's effective priority
+    // reaches P0; the createdAt FIFO tie-break now puts it before the fresh retry.
+    nowMs = closeoutCreatedAt + VERIFY_AGING_INTERVAL_MS
+    const retry = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-aging',
+    })
+
+    release()
+    for (const submitted of [blocker, closeout, retry]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(seen, ['demo/00', 'demo/03', 'demo/01'],
+      'aging lets the long-waiting closeout rise above the fresh retry')
+    queue.stop()
+  })
+})
+
+test('the verify lane priority does not change the integration lane FIFO order', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-priority-integration'
+    let nowMs = Date.UTC(2026, 11, 22, 11, 30, 0)
+    const integrationSeen: string[] = []
+    const verifySeen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        if (request.kind === 'verify') verifySeen.push(request.task)
+        else {
+          integrationSeen.push(`${request.kind}:${request.task}`)
+          if (integrationSeen.length === 1) await gate
+        }
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'worktree', workspace, feature: 'demo', task: 'demo/01', submitter: 's-lane-order',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+
+    // Both verify priorities are submitted while the integration lane is busy.
+    await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/08', submitter: 's-lane-order', closeout: true,
+    })
+    await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/09', submitter: 's-lane-order',
+    })
+    nowMs += 1_000
+    const second = await queue.submit({
+      kind: 'integrate', workspace, feature: 'demo', task: 'demo/02', submitter: 's-lane-order',
+    })
+    const third = await queue.submit({
+      kind: 'worktree', workspace, feature: 'demo', task: 'demo/03', submitter: 's-lane-order',
+    })
+    const fourth = await queue.submit({
+      kind: 'integrate', workspace, feature: 'demo', task: 'demo/04', submitter: 's-lane-order',
+    })
+    release()
+    for (const submitted of [first, second, third, fourth]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(integrationSeen,
+      ['worktree:demo/01', 'integrate:demo/02', 'worktree:demo/03', 'integrate:demo/04'],
+      'the integration lane keeps its strict submission-order FIFO regardless of verify priorities')
+    assert.deepEqual([...verifySeen].sort(), ['demo/08', 'demo/09'], 'the verify lane still drains its own queued requests')
+    queue.stop()
   })
 })
