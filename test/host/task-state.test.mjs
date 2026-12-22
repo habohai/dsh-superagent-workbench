@@ -1514,6 +1514,162 @@ test('resolve refuses non-blocked Tasks and keeps the bug regression gate', asyn
   assert.equal(await readFile(bugPath, 'utf8'), bugBefore, 'the bug gate refuses before any ticket write')
 })
 
+const failedRetryTicket = `# 01: Failed worker startup
+
+**What to build:** Finish the widget after a Worker failed to start.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** failed
+**Worker:** none
+**Reports:** 1:failed
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+
+### Execution 1
+
+- **Status:** failed
+- **Worker:** worker-7
+- **Summary:** Worker failed to start: inactive context
+- **Reference:** worker-session:worker-7
+- **Cause:** environment
+- **Files:**
+  - src/widget.ts
+`
+
+test('a failed Task records a retry reason and evidence, returns to pending and is eligible for scheduling again', async () => {
+  const { workspace, agent } = await createBoundWorkspace('failed-retry')
+  const ticketPath = await writeTicket(workspace, 'demo', '01-failed.md', failedRetryTicket)
+  const before = await readFile(ticketPath, 'utf8')
+
+  const readinessBefore = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessBefore.isError, false, readinessBefore.text)
+  assert.deepEqual(readinessBefore.result.value.ready, [], 'a failed ticket is not on the ready frontier')
+  assert.equal(readinessBefore.result.value.tasks[0].execution, 'failed')
+  assert.equal(readinessBefore.result.value.tasks[0].stage, 'person')
+  assert.equal(readinessBefore.result.value.tasks[0].waitsFor, 'blocked')
+
+  const needYou = await callTask(agent, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.ok(needYou.result.value.tasks.some(task => task.id === 'demo/01'), 'the failed Task is a need_you row')
+
+  // The direct hop stays refused for failed -> pending, and the refusal names
+  // the supported, auditable exit.
+  const direct = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'pending',
+  })
+  assert.equal(direct.isError, true)
+  assert.match(direct.text, /is failed and cannot go straight to pending/u)
+  assert.match(direct.text, /"retry" action/u)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'the refused transition changes nothing')
+
+  // The reason and the evidence are mandatory: a failed Task cannot silently
+  // leave failed, and a refused retry writes nothing.
+  const noReason = await callTask(agent, {
+    action: 'retry',
+    feature: 'demo',
+    task: 'demo/01',
+    evidence: 'worker launch smoke: pass',
+  })
+  assert.equal(noReason.isError, true)
+  assert.match(noReason.text, /non-empty reason/u)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'a missing reason writes nothing')
+
+  const noEvidence = await callTask(agent, {
+    action: 'retry',
+    feature: 'demo',
+    task: 'demo/01',
+    reason: 'Environment recovered: the inactive context is fixed.',
+    evidence: '   ',
+  })
+  assert.equal(noEvidence.isError, true)
+  assert.match(noEvidence.text, /non-empty evidence reference/u)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'missing evidence writes nothing')
+
+  const reason = 'Environment recovered: the inactive context is fixed.'
+  const evidence = 'pnpm typecheck && pnpm build: pass; worker launch smoke: pass'
+  const retried = await callTask(agent, {
+    action: 'retry',
+    feature: 'demo',
+    task: 'demo/01',
+    reason,
+    evidence,
+  })
+  assert.equal(retried.isError, false, retried.text)
+  assert.equal(retried.result.value.changed, true)
+  assert.equal(retried.result.value.execution, 2)
+  const task = retried.result.value.task
+  assert.equal(task.execution, 'pending')
+  assert.equal(task.worker, 'none')
+  assert.equal(task.stage, 'idle')
+  assert.equal(task.eligibility, 'ready')
+  assert.equal(task.ready, true)
+  assert.equal(task.reportsSummary, '1:failed; 2:retried')
+  assert.equal(task.executionEntries.length, 2)
+  assert.deepEqual(
+    task.executionEntries.map(entry => entry.status),
+    ['failed', 'retried'],
+    'the earlier failed Report history stays, and the retry is only appended',
+  )
+  assert.deepEqual(
+    task.executionEntries.map(entry => entry.worker),
+    ['worker-7', 'none'],
+    'the retry records no invented Worker',
+  )
+  assert.equal(task.executionEntries[0].summary, 'Worker failed to start: inactive context')
+  assert.deepEqual(task.executionEntries[0].files, ['src/widget.ts'])
+  assert.equal(task.executionEntries[1].summary, reason)
+  assert.equal(task.executionEntries[1].reference, 'retry:demo/01#2')
+  assert.deepEqual(task.executionEntries[1].verification, [evidence])
+
+  const after = await readFile(ticketPath, 'utf8')
+  assert.match(after, /^\*\*Execution:\*\* pending$/m)
+  assert.match(after, /^\*\*Worker:\*\* none$/m)
+  assert.match(after, /^\*\*Reports:\*\* 1:failed; 2:retried$/m)
+  assert.match(after, /^### Execution 1$/m)
+  assert.match(after, /^### Execution 2$/m)
+  assert.match(after, /^- \*\*Status:\*\* retried$/m)
+  assert.match(after, /^- \*\*Worker:\*\* none$/m)
+  assert.match(after, /^- \*\*Reference:\*\* retry:demo\/01#2$/m)
+  assert.match(after, /^  - pnpm typecheck && pnpm build: pass; worker launch smoke: pass$/m)
+  assert.ok(!after.includes('**Execution:** running'), 'no fake running state is ever written')
+  assertLinesPreserved(before, after, 'retry append', /^\*\*(Execution|Worker|Reports):\*\*/)
+
+  const readinessAfter = await callTask(agent, { action: 'readiness', feature: 'demo' })
+  assert.equal(readinessAfter.isError, false, readinessAfter.text)
+  assert.deepEqual(readinessAfter.result.value.ready, ['demo/01'], 'the retried Task is schedulable again')
+  const needYouAfter = await callTask(agent, { action: 'need_you' })
+  assert.equal(needYouAfter.isError, false, needYouAfter.text)
+  assert.equal(needYouAfter.result.value.tasks.some(row => row.id === 'demo/01'), false)
+
+  // The exit is one-way: the Task is pending now, so a repeat call cannot
+  // append a duplicate retry record.
+  const again = await callTask(agent, {
+    action: 'retry',
+    feature: 'demo',
+    task: 'demo/01',
+    reason,
+    evidence,
+  })
+  assert.equal(again.isError, true)
+  assert.match(again.text, /is pending, not failed/u)
+  assert.equal(await readFile(ticketPath, 'utf8'), after, 'a repeat call changes nothing')
+
+  // The controller's next step reserves the reopened Task for a real Worker.
+  const running = await callTask(agent, {
+    action: 'set_execution', feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-8',
+  })
+  assert.equal(running.isError, false, running.text)
+  assert.equal(running.result.value.task.execution, 'running')
+  const afterRunning = await readFile(ticketPath, 'utf8')
+  assert.match(afterRunning, /^### Execution 2$/m, 'the recorded retry stays in history')
+  assert.match(afterRunning, /^- \*\*Status:\*\* retried$/m)
+})
+
 const doneIntegratedTicket = `# 01: Build widget
 
 **What to build:** Build the widget.
