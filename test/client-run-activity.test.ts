@@ -10,6 +10,7 @@ import type {
   RunActivityTicket,
   WorkspaceRunActivityRead,
 } from '../src/run-activity-contract.js'
+import { createWorkspaceRunActivityReader } from '../src/run-activity.js'
 
 const require = createRequire(import.meta.url)
 
@@ -320,10 +321,11 @@ function runFixture(overrides: Partial<RunActivityRun> = {}): RunActivityRun {
     startedAt: iso(1_800_000_000_000 - 5_000),
     updatedAt: iso(1_800_000_000_000 - 1_000),
     tickets: [
-      ticket('01', 'Ready ticket with a deliberately very long title that must be ellipsized in the row', 'running', 'running'),
+      ticket('01', 'Ready ticket with a deliberately very long title that must be ellipsized in the row', 'pending', 'inactive'),
       ticket('02', 'Blocked ticket', 'blocked', 'attention'),
       ticket('03', 'Review ticket', 'review', 'waiting'),
       ticket('04', 'Done ticket', 'done', 'done'),
+      ticket('05', 'Running ticket', 'running', 'running'),
     ],
     ...overrides,
   }
@@ -665,17 +667,22 @@ test('expands into ticket rows: number, ellipsized title, state icon, 28px heigh
 
   await renderContent(harness, { sessionId: 'session-1', itemId: item.id, t }, (container) => {
     const rows = Array.from(container.querySelectorAll('[data-run-activity-ticket]'))
-    assert.equal(rows.length, 4)
+    assert.equal(rows.length, 5)
     assert.deepEqual(
       rows.map(row => row.getAttribute('data-run-activity-ticket')),
-      ['demo/04', 'demo/03', 'demo/02', 'demo/01'],
-      'the expanded ticket list is newest first: the highest ticket number is on top',
+      ['demo/05', 'demo/03', 'demo/02', 'demo/01', 'demo/04'],
+      'the expanded ticket list puts non-terminal tickets first (number descending), then done/dropped (number descending)',
     )
     assert.deepEqual(rows.map(row => row.getAttribute('data-ticket-state')), [
-      'done', 'waiting', 'attention', 'running',
+      'running', 'waiting', 'attention', 'inactive', 'done',
     ])
+    assert.ok(
+      rows.findIndex(row => row.getAttribute('data-run-activity-ticket') === 'demo/01')
+        < rows.findIndex(row => row.getAttribute('data-run-activity-ticket') === 'demo/04'),
+      'a lower-numbered pending ticket still sorts above a done ticket',
+    )
     const longRow = rows.find(row => row.getAttribute('data-run-activity-ticket') === 'demo/01')
-    assert.ok(longRow, 'the lowest ticket number is the last row')
+    assert.ok(longRow, 'the pending long-title ticket row is rendered')
     assert.match(longRow!.textContent ?? '', /01/)
     assert.match(longRow!.textContent ?? '', /Ready ticket with a deliberately very long title/)
     for (const row of rows) {
@@ -815,4 +822,79 @@ test('the run activity list omits a run whose featureState is flagged archived',
   await settle()
   assert.equal(snapshot.getSnapshot().length, 0, 'an archived feature keeps no run activity item')
   unsubscribe()
+})
+
+test('readTickets orders non-terminal tickets first, then ticket number descending', async () => {
+  const workspace = '/w/run-activity-order'
+  const state = {
+    workspace,
+    features: [{
+      feature: 'demo',
+      hasSpec: true,
+      stage: 'running',
+      flags: [],
+      counts: { total: 8, done: 2, blocked: 1, ready: 1 },
+    }],
+    archived: [],
+  }
+  const run = {
+    workspace,
+    feature: 'demo',
+    planningSessionId: 'session-1',
+    owner: 'session-1',
+    status: 'running',
+    startedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:01:00.000Z',
+    maxConcurrent: 1,
+    tasks: {},
+  }
+  const task = (number: string, execution: string) => ({
+    id: `demo/${number}`,
+    number,
+    title: `${execution} ticket`,
+    execution,
+    stage: 'ended',
+  })
+  const reader = createWorkspaceRunActivityReader({
+    features: { read: async () => state } as never,
+    // The shared Task listing is ticket-number ascending; readTickets reorders.
+    tasks: {
+      list: async () => ({
+        workspace,
+        feature: 'demo',
+        tasks: [
+          task('01', 'pending'),
+          task('02', 'running'),
+          task('03', 'review'),
+          task('04', 'blocked'),
+          task('05', 'needs-decision'),
+          task('06', 'failed'),
+          task('07', 'done'),
+          task('08', 'dropped'),
+        ],
+      }),
+    } as never,
+    runs: {
+      read: async () => ({
+        version: 1,
+        sessions: {},
+        leases: {},
+        runs: { [`${workspace}\u0000demo`]: run },
+      }),
+    } as never,
+    queue: { read: async () => ({ version: 1, workspaces: {} }) } as never,
+  })
+
+  const result = await reader.read({ agent: {} as never, sessionId: 'session-1' })
+  const tickets = result.runs[0]?.tickets ?? []
+  assert.deepEqual(
+    tickets.map(ticket => ticket.id),
+    ['demo/06', 'demo/05', 'demo/04', 'demo/03', 'demo/02', 'demo/01', 'demo/08', 'demo/07'],
+    'pending/running/review/blocked/needs-decision/failed come first (number descending), then dropped/done (number descending)',
+  )
+  assert.ok(
+    tickets.findIndex(ticket => ticket.id === 'demo/01')
+      < tickets.findIndex(ticket => ticket.id === 'demo/07'),
+    'a lower-numbered pending ticket still sorts above a done ticket',
+  )
 })

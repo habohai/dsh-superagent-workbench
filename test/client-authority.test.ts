@@ -1313,9 +1313,10 @@ test('the orchestrator workbench is a read-only view of its own run with its own
     runStatus: 'running',
     progress: { done: 1, total: 2 },
     tickets: [
-      roleViewTicket('demo/01', 'done', 'ended'),
+      roleViewTicket('demo/01', 'pending', 'idle'),
       roleViewTicket('demo/02', 'running', 'working'),
-      roleViewTicket('demo/04', 'dropped', 'ended'),
+      roleViewTicket('demo/04', 'done', 'ended'),
+      roleViewTicket('demo/05', 'dropped', 'ended'),
     ],
   }
   await withPanel(harness, { role: 'orchestrator', t: zh, view }, async ({ container, reads, requests }) => {
@@ -1331,15 +1332,21 @@ test('the orchestrator workbench is a read-only view of its own run with its own
     assert.match(section.textContent ?? '', /demo\/01/u)
     assert.match(section.textContent ?? '', /demo\/02/u)
     assert.match(section.textContent ?? '', /demo\/04/u)
+    assert.match(section.textContent ?? '', /demo\/05/u)
     assert.match(section.textContent ?? '', /已取消/u,
       'a dropped ticket reads as a human cancellation, not as raw English state')
     assert.match(section.textContent ?? '', /Ticket progress: 1\/2|票进度：1\/2/u)
-    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 3)
+    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 4)
+    const orderedTickets = Array.from(container.querySelectorAll<HTMLElement>('[data-role-view-ticket]'))
+      .map(node => node.getAttribute('data-role-view-ticket'))
     assert.deepEqual(
-      Array.from(container.querySelectorAll<HTMLElement>('[data-role-view-ticket]'))
-        .map(node => node.getAttribute('data-role-view-ticket')),
-      ['demo/04', 'demo/02', 'demo/01'],
-      'Run detail ticket progress lists the highest ticket number first',
+      orderedTickets,
+      ['demo/02', 'demo/01', 'demo/05', 'demo/04'],
+      'Run detail ticket progress puts non-terminal tickets first (number descending), then done/dropped (number descending)',
+    )
+    assert.ok(
+      orderedTickets.indexOf('demo/01') < orderedTickets.indexOf('demo/04'),
+      'a lower-numbered pending ticket still sorts above a done ticket',
     )
     assert.equal(
       container.querySelectorAll('button, input, select, textarea').length,

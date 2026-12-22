@@ -491,12 +491,22 @@ interface RunActivityBodyProps {
   readonly t: Translator
 }
 
-/** Newest ticket first: the highest ticket number is the top row (id breaks ties). */
+/**
+ * Non-terminal tickets first, then newest ticket first inside each group: the
+ * highest ticket number is the top row (id breaks ties). `done` / `dropped`
+ * are the terminal executions; every other execution is still work.
+ */
 function ticketsNewestFirst(tickets: readonly RunActivityTicket[]): RunActivityTicket[] {
   return [...tickets].sort((left, right) => (
-    right.number.localeCompare(left.number, undefined, { numeric: true })
+    terminalTicketRank(left.execution) - terminalTicketRank(right.execution)
+    || right.number.localeCompare(left.number, undefined, { numeric: true })
     || left.id.localeCompare(right.id)
   ))
+}
+
+/** Terminal ticket executions sort after every non-terminal one. */
+function terminalTicketRank(execution: string): number {
+  return execution === 'done' || execution === 'dropped' ? 1 : 0
 }
 
 function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): ReactNode {

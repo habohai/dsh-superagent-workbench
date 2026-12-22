@@ -301,6 +301,11 @@ function compareTicketIdsNewestFirst(leftId: string, rightId: string): number {
   return leftId.localeCompare(rightId)
 }
 
+/** Terminal ticket executions sort after every non-terminal one. */
+function terminalTicketRank(execution: string): number {
+  return execution === 'done' || execution === 'dropped' ? 1 : 0
+}
+
 /** Derived rows first, then tickets newest first (highest ticket number on top). */
 function compareNeedYouRows(left: NeedYouTaskRow, right: NeedYouTaskRow): number {
   const leftKind = needYouRowKind(left)
@@ -842,10 +847,13 @@ function RoleViewSection({
     )
   }
   if (view.kind === 'orchestrator') {
-    // Newest first: the highest ticket number is the top row, without
-    // mutating the Host-provided view.
+    // Non-terminal tickets first, then newest first: the highest ticket number
+    // is the top row of each group, without mutating the Host-provided view.
     const tickets = [...view.tickets].sort(
-      (left, right) => compareTicketIdsNewestFirst(left.id, right.id),
+      (left, right) => (
+        terminalTicketRank(left.execution) - terminalTicketRank(right.execution)
+        || compareTicketIdsNewestFirst(left.id, right.id)
+      ),
     )
     return (
       <section
