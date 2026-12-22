@@ -239,7 +239,7 @@ export function createIntegrationQueue(
   }
 
   const integrateReviewed = async (): Promise<boolean> => {
-    const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+    const readiness = await tasks.readiness({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
     const reviewed = readiness.tasks.find(task => task.execution === 'review'
       && !inFlight.has(task.id)
       && !pendingOps.some(op => op.purpose === 'integrate' && op.taskId === task.id)
@@ -420,7 +420,7 @@ export function createIntegrationQueue(
    */
   const scheduleVerificationRetry = async (): Promise<boolean> => {
     if (run.stop !== undefined) return false
-    const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+    const readiness = await tasks.readiness({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
     const blocked = readiness.tasks.find(task => isVerificationBlockedTask(task)
       && !verificationTaskIds.includes(task.id)
       && !pendingOps.some(op => op.purpose === 'verify' && op.taskId === task.id))

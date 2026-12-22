@@ -199,7 +199,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
       const effectivePlan = resuming && requestedPlan.length === 0
         ? (priorRecord.plan ?? [])
         : requestedPlan
-      const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+      const listed = await tasks.list({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
       const runningTasks = listed.tasks.filter(task => task.execution === 'running')
       const planEntries = resolvePlanEntries(effectivePlan, feature, listed.tasks)
       // A fresh run can start without a pending ready Task: the shared entry
@@ -515,7 +515,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
          * @returns whether the run must re-read its frontier.
          */
         const observeSchedulingChanges = async (): Promise<boolean> => {
-          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          const readiness = await tasks.readiness({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
           let snapshot: SchedulingGraphSnapshot
           try {
             snapshot = await readSchedulingGraphSnapshot({ root, feature, tasks: readiness.tasks })
@@ -828,7 +828,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           let reviewPrompt: 'sent' | 'already-woken' | 'unavailable' = 'unavailable'
           if (finalStop === undefined && reviewGateApplies) {
             try {
-              const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+              const listed = await tasks.list({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
               const gate = await readReviewGate(listed.tasks)
               if (gate.kind === 'missing') {
                 status = 'waiting-review'
@@ -867,7 +867,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
             // when the review arrived in the meantime.
             let lateGate: RunReviewGate | undefined
             try {
-              const listed = await tasks.list({ agent, feature, ...signalOption(input.signal) })
+              const listed = await tasks.list({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
               lateGate = await readReviewGate(listed.tasks)
             } catch (error) {
               ctx.logger.warn('superagent: re-reading the overall review after suspending failed: %o', error)
@@ -928,7 +928,7 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
           // whether to continue or end (need-you-review-removed-20261217).
           if (stopState !== undefined) {
             try {
-              const listed = (await tasks.list({ agent, feature })).tasks
+              const listed = (await tasks.list({ agent, feature, slotAvailable: true })).tasks
               const stillReview = listed.filter(task => task.execution === 'review')
               for (const task of stillReview) {
                 await tasks.setExecution({ agent, feature, task: task.id, state: 'blocked' })
@@ -1040,9 +1040,20 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         }
 
         if (maxConcurrent === 0) {
-          const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+          // No Worker slot at all: every ready pending ticket is genuinely
+          // waiting on a slot. Surface that as the regular no-progressable-work
+          // report naming each ticket, instead of the old bare capacity stop.
+          const readiness = await tasks.readiness({
+            agent,
+            feature,
+            slotAvailable: false,
+            ...signalOption(input.signal),
+          })
           if (readiness.tasks.some(task => task.execution !== 'done' && task.execution !== 'dropped')) {
-            run.stop = {
+            run.stop = noProgressableWorkStop({
+              tasks: readiness.tasks,
+              results: taskResults,
+            }) ?? {
               reason: 'capacity-exhausted',
               message: 'No Worker slot is available under Config worker.maxConcurrent and the DSH subagent capacity; no Task was dispatched.',
             }
@@ -1080,7 +1091,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
               const pendingWorktreeCount = pendingOps.filter(op => op.purpose === 'worktree').length
               const slots = maxConcurrent - inFlight.size - pendingWorktreeCount
               if (slots > 0) {
-                const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+                const readiness = await tasks.readiness({
+                  agent,
+                  feature,
+                  slotAvailable: true,
+                  ...signalOption(input.signal),
+                })
                 for (const warning of readiness.warnings ?? []) {
                   if (!warnings.includes(warning)) warnings.push(warning)
                 }
@@ -1154,7 +1170,12 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 continue
               }
               if (run.stop !== undefined) break
-              const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+              const readiness = await tasks.readiness({
+                agent,
+                feature,
+                slotAvailable: true,
+                ...signalOption(input.signal),
+              })
               const stillReady = dispatchablePendingTasks(
                 readiness.tasks,
                 taskId => inFlight.has(taskId)

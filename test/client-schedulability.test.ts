@@ -724,3 +724,53 @@ test('the ticket progress board lists the newest ticket first inside each Worksp
     )
   })
 })
+
+test('a slot-waiting ticket renders on the waiting board with the readable slot copy', async () => {
+  const mod = loadClient()
+  const slotFeature: FeatureOption = {
+    name: 'demo',
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+    tasks: [{
+      id: 'demo/01',
+      number: '01',
+      title: 'Queued ticket',
+      execution: 'pending',
+      stage: 'waiting',
+      waitingOn: { kind: 'slot', ref: '' },
+    }],
+    schedulability: {
+      feature: 'demo',
+      schedulable: false,
+      reason: 'no-ready-ticket',
+      nextStep: 'advance-tickets',
+    },
+  }
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [workspaceOption(WORKSPACE.root, WORKSPACE.title, [slotFeature])],
+    needYouTasks: [],
+  }, async ({ container, rerender }) => {
+    const row = container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/01"]')
+    assert.ok(row, 'the slot-held ticket is a waiting-board row')
+    assert.equal(row!.getAttribute('data-ticket-stage'), 'waiting')
+    assert.equal(row!.getAttribute('data-waiting-on-kind'), 'slot')
+    assert.equal(
+      row!.querySelector<HTMLElement>('[data-ticket-waiting-on]')?.textContent?.trim(),
+      '等待空闲 Worker 名额',
+    )
+    assert.equal(
+      container.querySelector('[data-need-you] [data-ticket-stage-row="demo/01"]'),
+      null,
+      'a slot wait is board-only and never a human todo row',
+    )
+
+    await rerender(translator(mod.messages.en))
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/01"] [data-ticket-waiting-on]')?.textContent?.trim(),
+      'waiting for a free Worker slot',
+    )
+  })
+})

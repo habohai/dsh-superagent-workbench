@@ -57,17 +57,18 @@ import {
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
 import type { NeedYouOwner, NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
+import { markSlotWaiting, runSlotCapacityFacts, runSlotsSaturated } from './task-slot-waits.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
 import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
-import { WorkspaceRunStore } from './workspace-run.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { IntegrationQueueStore } from './integration-queue.js'
 import { stalledVerifyLockHolders, VerifyLockStore } from './verify-lock.js'
 import type { VerifyLockHolder } from './verify-lock.js'
-import { requestTaskHardStop } from './workspace-run/run-control.js'
+import { liveRunControl, requestTaskHardStop } from './workspace-run/run-control.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
@@ -305,6 +306,16 @@ export interface TaskQueryInput {
    * reports the real tickets; every model-facing operation leaves it unset.
    */
   archived?: boolean
+  /**
+   * Worker-slot availability for this read, when the caller already knows it.
+   *
+   * `false` marks every ready pending ticket as waiting on a slot
+   * (`waitingOn: { kind: 'slot', ref: '' }`); `true` keeps them ready. Omitted
+   * derives the fact from the feature's live run record: a saturated
+   * `maxConcurrent` marks the remaining ready pending tickets instead of
+   * leaving them `idle` (never a fake wait when a slot is free).
+   */
+  slotAvailable?: boolean
 }
 
 /** Result of listing a feature's Tasks. */
@@ -2052,16 +2063,45 @@ export function createTaskOperations(
   }
 
   /**
-   * Build the Task views (including the write-scope hold) and, when any ticket
-   * is blocked, append injection B to that ticket's existing reason text. The
-   * loader is opt-in so a caller that never reads blocked tickets pays no
-   * ledger read at all.
+   * Whether the feature's live run has no free Worker slot for another ready
+   * ticket, derived from the persisted run record's real capacity facts.
+   *
+   * A run record left over from a crashed process is not trusted: only a live
+   * run control of this process marks the slot wait, so a stale record can
+   * never make a ticket look held.
+   */
+  async function liveRunSlotSaturation(
+    root: string,
+    feature: string,
+    views: readonly TaskView[],
+  ): Promise<boolean> {
+    if (liveRunControl(root, feature) === undefined) return false
+    try {
+      const state = await new WorkspaceRunStore().read()
+      const record = state.runs[workspaceRunStateKey(root, feature)]
+        ?? Object.values(state.runs).find(candidate => (
+          candidate.workspace === root && candidate.feature === feature
+        ))
+      if (record === undefined) return false
+      return runSlotsSaturated(runSlotCapacityFacts(record, views))
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the live run capacity for the slot wait failed: %o', error)
+      return false
+    }
+  }
+
+  /**
+   * Build the Task views (including the write-scope hold and the live run's
+   * Worker-slot wait) and, when any ticket is blocked, append injection B to
+   * that ticket's existing reason text. The loader is opt-in so a caller that
+   * never reads blocked tickets pays no ledger read at all.
    */
   async function viewsWithWarningsFor(
     root: string,
     feature: string,
     tickets: LoadedTicket[],
     loadExperience?: () => Promise<ExperienceRecord[]>,
+    slotAvailable?: boolean,
   ): Promise<{ views: TaskView[]; warnings: string[] }> {
     let views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
     if (loadExperience !== undefined && views.some(task => task.execution === 'blocked')) {
@@ -2069,7 +2109,10 @@ export function createTaskOperations(
       if (records.length > 0) views = views.map(task => withBlockedExperience(task, records, language))
     }
     const scoped = await applyWriteScopeWaits(root, feature, tickets, views)
-    return { views: scoped.views, warnings: scoped.warnings }
+    const saturated = slotAvailable === false
+      || (slotAvailable === undefined && await liveRunSlotSaturation(root, feature, scoped.views))
+    const marked = saturated ? markSlotWaiting(scoped.views) : scoped.views
+    return { views: marked, warnings: scoped.warnings }
   }
 
   async function viewsFor(
@@ -2077,8 +2120,9 @@ export function createTaskOperations(
     feature: string,
     tickets: LoadedTicket[],
     loadExperience?: () => Promise<ExperienceRecord[]>,
+    slotAvailable?: boolean,
   ): Promise<TaskView[]> {
-    return (await viewsWithWarningsFor(root, feature, tickets, loadExperience)).views
+    return (await viewsWithWarningsFor(root, feature, tickets, loadExperience, slotAvailable)).views
   }
 
   /**
@@ -2129,7 +2173,7 @@ export function createTaskOperations(
         return {
           workspace: root,
           feature,
-          tasks: await viewsFor(root, feature, tickets, experienceLoader(root)),
+          tasks: await viewsFor(root, feature, tickets, experienceLoader(root), input.slotAvailable),
         }
       })
     },
@@ -2373,7 +2417,13 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
-        const { views: tasks, warnings } = await viewsWithWarningsFor(root, feature, tickets, experienceLoader(root))
+        const { views: tasks, warnings } = await viewsWithWarningsFor(
+          root,
+          feature,
+          tickets,
+          experienceLoader(root),
+          input.slotAvailable,
+        )
         return {
           workspace: root,
           feature,
