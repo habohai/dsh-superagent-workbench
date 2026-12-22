@@ -219,6 +219,22 @@
 - **人主动拉取有两个入口**：人直接说话（如「看看有什么要处理的」）时，领域主责用 `superagent_repair` 工具读同一份台账与清单；显式命令 `/workspace-repair`（human-only：`userInvocable: true` / `modelInvocable: false`，并加入 Worker 的插件 skill 禁用列表）打印三段——当前 `open` 请求（按 workspace / feature / 票分组，带风险档、现象、证据与建议）、待办清单摘要（blocked / needs-decision 票 + 带等人的 need_you 行）、最近已结算的 `accepted` / `rejected` / `stale` 各一条示例。`superagent_repair` 的读路径只读：不改票、不改请求、不改 run 状态（可能清理派生状态，如 need_you 读路径清掉过期的 orchestrator-failure 行）；它的 `settle` 动作会写台账，且只允许该 Workspace 的领域主责把 `open` 结算为 `accepted` / `rejected` / `stale`，带 `resolution` 与 `settledBy` / `settledAt`，终态不可重开；总控只能写 `open`，调用 settle 被拒。闭环是：总控提 `major` 请求 → 进 need_you 标「需审批」→ 人批准 → 领域主责 settle 结案。输出不含当前时间，重复执行结果一致。
 - **与总控调度、自动调度的边界**：修复请求是**建议**，不是派活指令、不是授权，也不消耗 run 权限或批次条目。总控仍只有 `read` / `glob` / `grep` / `superagent_portfolio`，不能改票、改文件或改代码；`requestRepair` 不签发 run grant、不写 run state。自动调度仍只按「run 权限范围 ∪ 批次授权条目」枚举 ready feature 并唤醒总控；唤醒领域主责与这条调度链彼此独立：唤醒只让领域主责处理定义类问题（改票、补验收、补文档），开工仍要经 run 权限 / 批次与编排者，Host 不因修复请求自动开工，也不绕过任何并发上限。
 
+### 调度语义与鲁棒性
+
+- **等待语义**：票等执行、feature 等依赖、run 等 verifier 各有独立状态；`waitingOn` 只对「人真的能推进」的对象生成，`waiting-for-human` 单独成状态，不混进「等我处理」。
+- **依赖图**：票图（`Blocked by`）与 feature 图（spec 的 `Depends on`）都是派生态，每次读取重建。成环、悬空、跨 Workspace 都会给出可读路径并拒绝起跑；全 `done` 的陈旧环只作提示，不算死锁。
+- **一张票卡住不停整条 run**：失败票进 `blocked` 并继续派其它就绪票；`dropped` 只由人给，级联停止依赖方并各立一张 `prerequisite-dropped` 的阻塞票。
+- **运行中吸收新票**：定稿的票进入当前 run 的下一轮派发，无需重启；唤醒记录持久化，Host 重启后按幂等规则恢复。
+- **验证期干扰判 superseded**：验证期间 HEAD 被推进或工作树变脏，这一轮验证不计失败，重排后重跑，不把并发噪声当代码缺陷。
+- **唤醒与队列可见**：唤醒前按真实状态剔除已终结条目；队列项记录阶段、心跳与输出尾部，面板一行摘要（在等什么、等了多久），细节进 Session 事件流而不进模型上下文。
+
+### 经验与卫生（process-hygiene）
+
+- **失败归因**：每次失败/返工可记 `cause`（`environment` / `definition` / `code` / `race` / `other`），空值即未分类，不推断。
+- **经验池**：建票时按写范围与标题检索同类历史（最多 3 条）；同一 `(cause, 文件)` 类累计 ≥3 次即升级为「检查候选」，并写明升级理由与失效条件。
+- **文档预算与归档**：`spec.md` ≤200 行或 8KB、票 ≤60 行；feature 归档时生成 `SUMMARY.md` 并冷存原文档，归档后仍可检索。
+- **卫生巡检**：只读状态算计数（超预算、悬空引用、可归档），只计数不推送，明细按需索取。
+
 ### 恢复与收尾
 
 - `superagent_recover`：Host 重启/插件重载后扫描 running Task，回收持有者已不在或心跳超时的陈旧租约（原因写进 warnings），读取 Worker Session 最终 Report；有效则记录并映射状态，无效/缺失记为 failed。幂等，只按已有 Worker Session 日志结算：不重建编排者会话、不重新派工、不合并、不回滚、不清理。

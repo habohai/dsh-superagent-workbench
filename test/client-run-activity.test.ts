@@ -464,6 +464,167 @@ test('elapsed time refreshes every second and is anchored to the queue request s
   unsubscribe()
 })
 
+test('the orchestrator row summarizes a verification as one line with its command and elapsed time', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'verify',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 80_000),
+        phase: 'verifying',
+        detail: 'pnpm check',
+        heartbeatAt: iso(clock.now() - 1_000),
+      }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  const item = snapshot.getSnapshot()[0]!
+  assert.match(item.text, /验证中 pnpm check · 1 分 20 秒/, 'the row says what it verifies and for how long')
+  assert.equal(item.text.includes('\n'), false, 'the row is exactly one line')
+  assert.equal(item.text.includes('tests passed'), false, 'the output tail never reaches the panel')
+  assert.equal((item.details?.description ?? []).join(' ').includes('tests passed'), false)
+  unsubscribe()
+})
+
+test('the orchestrator row summarizes merging with the ticket and elapsed time', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'integrate',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 7_000),
+        phase: 'merging',
+      }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  assert.match(snapshot.getSnapshot()[0]!.text, /合并中 02 · 7 秒/)
+  unsubscribe()
+})
+
+test('the orchestrator row summarizes a queued request by its queue position', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'integrate',
+        task: '02',
+        status: 'queued',
+        position: 3,
+      }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  assert.match(snapshot.getSnapshot()[0]!.text, /等队列 · 第 3 位/)
+  unsubscribe()
+})
+
+test('the orchestrator row counts in-flight Workers and shows idle without the word waiting', async () => {
+  const clock = createClock()
+  const busy = runFixture({
+    tickets: [
+      ticket('01', 'Running one', 'running', 'running'),
+      ticket('02', 'Running two', 'running', 'running'),
+    ],
+  })
+  const mod = loadClient(async () => jsonResponse(readFixture([busy])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  assert.match(snapshot.getSnapshot()[0]!.text, /等 Worker · 2 个在跑/)
+  unsubscribe()
+
+  const idle = runFixture({
+    tickets: [ticket('01', 'Done one', 'done', 'done')],
+  })
+  const idleMod = loadClient(async () => jsonResponse(readFixture([idle])), clock)
+  const idleHarness = createClientContext(idleMod, 'zh')
+  const idleSnapshot = idleHarness.activity.observe('session-1')
+  const idleUnsubscribe = idleSnapshot.subscribe(() => {})
+  await settle()
+  const text = idleSnapshot.getSnapshot()[0]!.text
+  assert.match(text, /空闲 · 即将结束/)
+  assert.equal(/等待|等队列|等 Worker|waiting/i.test(text), false, 'idle copy never says waiting')
+  idleUnsubscribe()
+})
+
+test('a stale verification summary disappears on the next read', async () => {
+  const clock = createClock()
+  let current = waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'verify',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 5_000),
+        phase: 'verifying',
+        detail: 'pnpm check',
+      }],
+    },
+  })
+  const mod = loadClient(async () => jsonResponse(readFixture([current])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  assert.match(snapshot.getSnapshot()[0]!.text, /验证中 pnpm check/)
+
+  // The queue settled and the run moved on: the next read must not keep the
+  // old "verifying" line (no cache, no sticky copy).
+  current = runFixture({ tickets: [ticket('01', 'Running one', 'running', 'running')] })
+  clock.advance(1_000)
+  await settle()
+  const text = snapshot.getSnapshot()[0]!.text
+  assert.equal(text.includes('验证中'), false)
+  assert.match(text, /等 Worker · 1 个在跑/)
+  unsubscribe()
+})
+
+test('missing queue/run fields degrade to a readable line without throwing', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{ requestId: 'queue-1', kind: 'integrate', task: '02' }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  const item = snapshot.getSnapshot()[0]!
+  assert.match(item.text, /等队列/, 'a request without a status still says what it waits for')
+  assert.equal(item.status, 'waiting')
+  assert.equal(harness.commandCalls.length, 0, 'the degraded read still sent no write command')
+  unsubscribe()
+})
+
 test('expands into ticket rows: number, ellipsized title, state icon, 28px height, no Worker name', async () => {
   const clock = createClock()
   const mod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)

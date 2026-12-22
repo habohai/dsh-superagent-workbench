@@ -25,7 +25,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { localizeHostText } from './host-i18n.js'
-import { isFeatureArchived } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import { classifyFeatureSchedulability } from './feature-schedulability.js'
 import type { FeatureSchedulability } from './feature-schedulability.js'
@@ -35,6 +35,7 @@ import type {
   FeatureState,
   FeatureStateCounts,
   FeatureStateOperations,
+  FeatureStateTask,
 } from './feature-state.js'
 import { createTaskOperations } from './task-operations.js'
 import type { TaskOperations } from './task-operations.js'
@@ -110,7 +111,7 @@ export interface PortfolioAuthorityStatusResult {
 /**
  * One feature option carrying the feature-state projection.
  *
- * The five projected fields are copied from `FeatureState` exactly as
+ * The projected fields are copied from `FeatureState` exactly as
  * `feature-state.ts` derives them; nothing is recomputed from tickets here.
  * Every known Workspace is projected through the same read-only derivation,
  * including Workspaces this Session is not bound to (`crossWorkspace`), so a
@@ -133,6 +134,12 @@ export interface PortfolioAuthorityFeatureOption {
   flags: FeatureFlag[]
   /** Ticket counts of the projection. */
   counts: FeatureStateCounts
+  /**
+   * The feature's tickets with their derived stages and wait conditions, from
+   * the same projection. Additive and absent on a degraded / older response;
+   * the panel's ticket board uses it and never re-derives a stage.
+   */
+  tasks?: FeatureStateTask[]
   /** Readable reason when the projection could not be computed; `stage` is then `empty`. */
   degraded?: string
   /**
@@ -333,7 +340,9 @@ async function listAuthorityFeatureDirectories(root: string): Promise<string[]> 
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .filter(entry => entry.isDirectory()
+      && !entry.name.startsWith('.')
+      && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }
@@ -416,7 +425,7 @@ async function projectAuthorityFeature(
       crossWorkspace: true,
       ...(signal === undefined ? {} : { signal }),
     })
-    // All five fields come from the projection; `name` is its `feature` field.
+    // Every field comes from the projection; `name` is its `feature` field.
     // No ticket, review, run or repair fact is recomputed in this module.
     return {
       name: state.feature,
@@ -424,6 +433,7 @@ async function projectAuthorityFeature(
       stage: state.stage,
       flags: state.flags,
       counts: state.counts,
+      ...(state.tasks === undefined ? {} : { tasks: state.tasks }),
       schedulability: state.schedulability,
     }
   } catch (error) {

@@ -321,12 +321,14 @@ test('the option query lists known feature directories and ignores hidden or non
 })
 
 /**
- * The projection fields without the schedulability verdict. The verdict is
- * asserted separately so these tests keep their focus on stage / flags /
- * counts while still proving the shared verdict rides along.
+ * The projection fields without the schedulability verdict and the additive
+ * ticket rows. Both are asserted separately so these tests keep their focus on
+ * stage / flags / counts while still proving the shared projection rides along.
  */
-function withoutSchedulability<T extends { schedulability?: unknown }>(state: T): Omit<T, 'schedulability'> {
-  const { schedulability: _verdict, ...rest } = state
+function withoutSchedulability<T extends { schedulability?: unknown; tasks?: unknown }>(
+  state: T,
+): Omit<T, 'schedulability' | 'tasks'> {
+  const { schedulability: _verdict, tasks: _tasks, ...rest } = state
   return rest
 }
 

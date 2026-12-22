@@ -7,6 +7,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import { createTaskOperations, featureRunIntent, featureNeedsRun } from '../src/task-operations.js'
+import {
+  moveFeatureContentToArchive,
+  writeFeatureArchiveMarker,
+} from '../src/feature-archive.js'
 import type { TaskView } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import {
@@ -27,6 +31,7 @@ import {
   revokePortfolioRunAuthority,
 } from '../src/portfolio-run-authority.js'
 import type { PortfolioRunAuthorityRecord } from '../src/portfolio-run-authority.js'
+import type { RepairRequestState } from '../src/repair-requests.js'
 import type { RunGrantState } from '../src/run-grant.js'
 import type { WorkspaceRunState } from '../src/workspace-run.js'
 
@@ -1150,6 +1155,7 @@ function ticket(options: {
   title: string
   docsDomain?: string
   execution?: string
+  blockedBy?: string
 }): string {
   return [
     `# ${options.number}: ${options.title}`,
@@ -1157,7 +1163,7 @@ function ticket(options: {
     `**What to build:** Build ${options.title}.`,
     '',
     ...(options.docsDomain === undefined ? [] : [`**Docs domain:** ${options.docsDomain}`, '']),
-    '**Blocked by:** None (can start immediately)',
+    `**Blocked by:** ${options.blockedBy ?? 'None (can start immediately)'}`,
     '',
     '**Status:** ready-for-agent',
     '',
@@ -1419,4 +1425,409 @@ test('the wake message names the unschedulable features without making them cand
   assert.deepEqual(JSON.parse(line!.slice(PORTFOLIO_AUTO_SCHEDULE_PAIRS_PREFIX.length)), [
     { workspace: '/ws/one', feature: 'alpha', ready: ['alpha/01'] },
   ])
+})
+
+async function dependencyFeature(
+  root: string,
+  name: string,
+  options: { dependsOn?: string; tickets?: Array<[string, string]> } = {},
+): Promise<void> {
+  const directory = join(root, '.scratch', name)
+  await mkdir(join(directory, 'issues'), { recursive: true })
+  await writeFile(join(directory, 'spec.md'), [
+    `# ${name} spec`,
+    '',
+    ...(options.dependsOn === undefined ? [] : [`**Depends on:** ${options.dependsOn}`]),
+    '',
+  ].join('\n'), 'utf8')
+  for (const [number, execution] of options.tickets ?? []) {
+    await writeFile(join(directory, 'issues', `${number}-task.md`), [
+      `# ${number}: task`,
+      '',
+      `**Execution:** ${execution}`,
+      '',
+    ].join('\n'), 'utf8')
+  }
+}
+
+function dependencyScan(
+  root: string,
+  ready: Record<string, string[]>,
+  readers: {
+    readReview?: (workspace: string, feature: string) => Promise<{ verdict: string; reviewedTaskIds: readonly string[] } | undefined>
+    isArchived?: (workspace: string, feature: string) => Promise<boolean>
+  } = {},
+) {
+  return {
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness(ready) },
+    runs: runStore(),
+    grants: grantStore(),
+    dependencyReaders: {
+      readReview: readers.readReview ?? (async () => undefined),
+      readRunStatus: async () => undefined,
+      ...(readers.isArchived === undefined ? {} : { isArchived: readers.isArchived }),
+    },
+  }
+}
+
+test('an unfinished provider keeps the dependent out of the sweep with dependency-waiting', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-waiting-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'done'], ['02', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+
+  assert.equal(scan.candidates.some(candidate => candidate.feature === 'demo'), false)
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-waiting')
+  assert.match(skipped?.detail ?? '', /alpha: 1\/2 tickets done, overall review not passed/u)
+  const row = scan.unschedulable.find(candidate => candidate.feature === 'demo')
+  assert.equal(row?.schedulability.reason, 'dependency-waiting')
+  assert.match(scan.message, /alpha: 1\/2 tickets done/u)
+})
+
+test('a done provider with a pass review makes the dependent schedulable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-satisfied-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'done']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(
+    root,
+    { demo: ['demo/01'] },
+    { readReview: async (_workspace, feature) => (feature === 'alpha'
+      ? { verdict: 'pass', reviewedTaskIds: ['alpha/01'] }
+      : undefined) },
+  ))
+  assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+  assert.equal(scan.skipped.some(row => row.reason.startsWith('dependency-')), false)
+})
+
+test('an archived provider satisfies the dependency', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-archived-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(
+    root,
+    { demo: ['demo/01'] },
+    { isArchived: async (_workspace, feature) => feature === 'alpha' },
+  ))
+  assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+})
+
+test('a compacted feature is skipped by both scopes and the archive root is never a feature', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-compacted-'))
+  await feature(root, 'alpha', { tickets: ['01'] })
+  await feature(root, 'beta', { tickets: ['01'] })
+  // Compact exactly like WorkspaceOperations.archiveFeature: the live
+  // directory keeps only the marker, the spec / issues move to .scratch/archive.
+  await moveFeatureContentToArchive(root, 'alpha')
+  await writeFeatureArchiveMarker(root, 'alpha', {
+    archivedAt: '2026-12-19T10:00:00.000Z',
+    archivedBy: 'planning-session',
+  })
+
+  const all = await scanPortfolioAutoSchedule({
+    authority: authority({ kind: 'all' }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({ alpha: ['alpha/01'], beta: ['beta/01'] }) },
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(all.candidates.map(candidate => candidate.feature), ['beta'])
+  assert.equal(
+    all.skipped.some(row => row.feature === 'alpha'),
+    false,
+    'the compacted feature has no live spec / issues, so the all scan never even enumerates it',
+  )
+  assert.equal(
+    all.skipped.some(row => row.feature === 'archive'),
+    false,
+    'the reserved archive root is not a feature',
+  )
+
+  // A selected scope that still names the compacted pair skips it by marker.
+  const selected = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+      ],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: { readiness: readiness({ alpha: ['alpha/01'], beta: ['beta/01'] }) },
+    runs: runStore(),
+    grants: grantStore(),
+  })
+  assert.deepEqual(selected.candidates.map(candidate => candidate.feature), ['beta'])
+  assert.deepEqual(selected.skipped.filter(skip => skip.reason === 'archived'), [
+    { workspace: root, feature: 'alpha', reason: 'archived' },
+  ])
+})
+
+test('the one-way lock keeps the dependent schedulable after the provider adds a ticket', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-lock-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'alpha', tickets: [['01', 'pending']] })
+  // 01 was done and reviewed; 02 is the later ticket that makes the provider
+  // unfinished again. The durable pass review on 01 is the one-way lock.
+  await dependencyFeature(root, 'alpha', { tickets: [['01', 'done'], ['02', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(
+    root,
+    { demo: ['demo/01'] },
+    { readReview: async (_workspace, feature) => (feature === 'alpha'
+      ? { verdict: 'pass', reviewedTaskIds: ['alpha/01'] }
+      : undefined) },
+  ))
+  assert.deepEqual(scan.candidates.map(candidate => candidate.feature), ['demo'])
+})
+
+test('a feature dependency cycle reports the full path and schedules neither feature', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-cycle-'))
+  await dependencyFeature(root, 'a', { dependsOn: 'b', tickets: [['01', 'pending']] })
+  await dependencyFeature(root, 'b', { dependsOn: 'a', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { a: ['a/01'], b: ['b/01'] }))
+
+  assert.deepEqual(scan.candidates, [])
+  const reasons = scan.skipped.filter(row => row.feature === 'a' || row.feature === 'b')
+  assert.equal(reasons.length, 2)
+  for (const row of reasons) {
+    assert.equal(row.reason, 'dependency-cycle')
+    assert.match(row.detail ?? '', /a -> b -> a/u)
+  }
+  for (const row of scan.unschedulable) {
+    assert.equal(row.schedulability.reason, 'dependency-cycle')
+    assert.deepEqual(row.schedulability.dependency?.path, ['a', 'b', 'a'])
+  }
+})
+
+test('a cross-Workspace Depends on is reported, never silently skipped', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-cross-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'other-workspace/alpha', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+  assert.deepEqual(scan.candidates, [])
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-cross-workspace')
+  assert.match(skipped?.detail ?? '', /other-workspace\/alpha/u)
+  assert.equal(scan.unschedulable.find(row => row.feature === 'demo')?.schedulability.reason, 'dependency-cross-workspace')
+})
+
+test('an unresolved Depends on is dependency-unresolved, not no-ready-ticket', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-dependency-missing-'))
+  await dependencyFeature(root, 'demo', { dependsOn: 'missing-feature', tickets: [['01', 'pending']] })
+  const scan = await scanPortfolioAutoSchedule(dependencyScan(root, { demo: ['demo/01'] }))
+  assert.deepEqual(scan.candidates, [])
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-unresolved')
+  assert.match(skipped?.detail ?? '', /missing-feature/u)
+})
+
+/** Write three pending tickets that form the cycle 01 → 02 → 03 → 01. */
+async function writeCycle(root: string): Promise<void> {
+  const issues = join(root, '.scratch', 'demo', 'issues')
+  await mkdir(issues, { recursive: true })
+  await writeFile(join(root, '.scratch', 'demo', 'spec.md'), '# demo spec\n', 'utf8')
+  await writeFile(
+    join(issues, '01-task.md'),
+    ticket({ number: '01', title: 'Cycle one', docsDomain: 'tasks', execution: 'pending', blockedBy: '02' }),
+    'utf8',
+  )
+  await writeFile(
+    join(issues, '02-task.md'),
+    ticket({ number: '02', title: 'Cycle two', docsDomain: 'tasks', execution: 'pending', blockedBy: '03' }),
+    'utf8',
+  )
+  await writeFile(
+    join(issues, '03-task.md'),
+    ticket({ number: '03', title: 'Cycle three', docsDomain: 'tasks', execution: 'pending', blockedBy: '01' }),
+    'utf8',
+  )
+}
+
+test('a dependency cycle is skipped with the same verdict and full path the panel shows', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-cycle-'))
+  await writeCycle(root)
+  const scan = await scanPortfolioAutoSchedule({
+    authority: authority({
+      kind: 'selected',
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  })
+
+  assert.deepEqual(scan.candidates, [], 'a cycle is never an auto-schedule candidate')
+  const skipped = scan.skipped.find(row => row.feature === 'demo')
+  assert.equal(skipped?.reason, 'dependency-cycle')
+  const verdict = scan.unschedulable[0]?.schedulability
+  assert.equal(verdict?.schedulable, false)
+  assert.equal(verdict?.reason, skipped?.reason, 'the skip reason and the panel verdict are one check')
+  assert.equal(verdict?.nextStep, 'fix-dependencies')
+  assert.equal(verdict?.problems?.[0]?.detail, '01 → 02 → 03 → 01')
+  assert.match(skipped?.detail ?? '', /01 → 02 → 03 → 01/u)
+  assert.match(scan.message, /dependency cycle/u)
+})
+
+test('breaking the cycle on the ticket restores schedulability on the next scan (no cache)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-cycle-recovery-'))
+  await writeCycle(root)
+  const deps = {
+    authority: authority({
+      kind: 'selected' as const,
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  }
+  const blocked = await scanPortfolioAutoSchedule(deps)
+  assert.equal(blocked.skipped[0]?.reason, 'dependency-cycle')
+
+  // The Domain Lead removes one declared edge; the graph is derived again.
+  await writeFile(
+    join(root, '.scratch', 'demo', 'issues', '03-task.md'),
+    ticket({ number: '03', title: 'Cycle three', docsDomain: 'tasks', execution: 'pending' }),
+    'utf8',
+  )
+  const recovered = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(recovered.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/03'] },
+  ])
+  assert.deepEqual(recovered.unschedulable, [])
+})
+
+test('a done ticket leaves the cycle graph and its dependent becomes schedulable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-cycle-done-'))
+  await writeCycle(root)
+  const deps = {
+    authority: authority({
+      kind: 'selected' as const,
+      items: [{ workspace: root, feature: 'demo' }],
+    }),
+    agent: AGENT,
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+  }
+  assert.equal((await scanPortfolioAutoSchedule(deps)).skipped[0]?.reason, 'dependency-cycle')
+
+  // 01 finishes: 03 (blocked by 01) is immediately ready, and 01 itself no
+  // longer takes part in the cycle.
+  await writeFile(
+    join(root, '.scratch', 'demo', 'issues', '01-task.md'),
+    ticket({ number: '01', title: 'Cycle one', docsDomain: 'tasks', execution: 'done', blockedBy: '02' }),
+    'utf8',
+  )
+  const recovered = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(recovered.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/03'] },
+  ])
+  const verdict = recovered.unschedulable[0]?.schedulability
+  assert.equal(verdict, undefined, 'the done ticket broke the live cycle')
+  const readiness = await realTasks(root).readiness({ agent: AGENT, feature: 'demo', workspace: root })
+  assert.equal(readiness.ready.includes('demo/03'), true)
+  assert.equal(readiness.tasks.find(task => task.id === 'demo/01')?.execution, 'done')
+})
+
+test('a dependency cycle leaves one structured repair request and recovers after the ticket edit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auto-schedule-cycle-repair-'))
+  await writeCycle(root)
+  const ledger: RepairRequestState = { version: 1, requests: {} }
+  let writes = 0
+  const store = {
+    read: async () => ({ version: 1 as const, requests: { ...ledger.requests } }),
+    run: async <T>(mutate: (state: RepairRequestState) => Promise<T>): Promise<T> => {
+      writes += 1
+      return await mutate(ledger)
+    },
+  }
+  const prompts: SessionPromptRequest[] = []
+  const warnings: unknown[] = []
+  let clock = NOW
+  const deps: PortfolioAutoSchedulerDeps = {
+    controller: {
+      read: async () => ({
+        version: 1,
+        controller: {
+          sessionId: 'portfolio-controller',
+          name: 'portfolio-controller',
+          createdAt: new Date(NOW).toISOString(),
+          updatedAt: new Date(NOW).toISOString(),
+        },
+      }),
+    },
+    authorities: {
+      read: async () => ({
+        version: 1,
+        authority: authority({
+          kind: 'selected',
+          items: [{ workspace: root, feature: 'demo' }],
+        }),
+      }),
+    },
+    workspace: { list: async () => workspaceList([root]) },
+    tasks: realTasks(root),
+    runs: runStore(),
+    grants: grantStore(),
+    repairRequests: store,
+    runtime: {
+      agent: () => undefined,
+      prompt: async (request) => { prompts.push(request); return {} },
+      warn: (...args) => { warnings.push(args) },
+    },
+  }
+  const scheduler = createPortfolioAutoScheduler(deps, { now: () => clock })
+  const first = await scheduler.tick()
+  assert.equal(first.status, 'no-candidates')
+  assert.equal(prompts.length, 0, 'a cycle is refused, not woken as a candidate')
+  assert.equal(
+    warnings.some(args => String((args as unknown[])[0] ?? '').includes('recording a dependency-graph repair request failed')),
+    false,
+    'the ledger write succeeded, so no ledger warning was logged',
+  )
+
+  const requests = Object.values(ledger.requests)
+  assert.equal(requests.length, 1, 'one structured repair request for the feature domain lead')
+  const request = requests[0]!
+  assert.equal(request.workspace, root)
+  assert.equal(request.feature, 'demo')
+  assert.equal(request.kind, 'ticket')
+  assert.equal(request.risk, 'routine')
+  assert.equal(request.status, 'open')
+  assert.equal(request.requestedBy, 'portfolio-controller')
+  assert.match(request.phenomenon, /01 → 02 → 03 → 01/u)
+  assert.match(request.phenomenon, /demo\/01/u)
+  assert.match(request.phenomenon, /demo\/02/u)
+  assert.match(request.phenomenon, /demo\/03/u)
+  assert.match(request.suggestion, /Blocked by/u)
+  assert.match(request.suggestion, /removing one redundant/u)
+
+  // An unchanged graph is not rewritten on the next sweep.
+  clock += 5000
+  await scheduler.tick()
+  assert.equal(writes, 1, 'the unchanged repair request is not refreshed over and over')
+
+  // The Domain Lead fixes the ticket: the very next judgement is schedulable.
+  await writeFile(
+    join(root, '.scratch', 'demo', 'issues', '03-task.md'),
+    ticket({ number: '03', title: 'Cycle three', docsDomain: 'tasks', execution: 'pending' }),
+    'utf8',
+  )
+  clock += 5000
+  const recovered = await scheduler.tick()
+  assert.equal(recovered.status, 'prompted')
+  assert.deepEqual(recovered.candidates, [
+    { workspace: root, feature: 'demo', ready: ['demo/03'] },
+  ])
+  assert.deepEqual(recovered.unschedulable, [])
+  assert.equal(prompts.length, 1, 'the recovered feature is woken exactly once')
+  scheduler.stop()
 })

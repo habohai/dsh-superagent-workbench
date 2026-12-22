@@ -13,12 +13,17 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
+import { notifySchedulingWake } from './scheduling-wake.js'
+import type { SchedulingChangeKind } from './scheduling-wake.js'
 import {
   DEFAULT_EXECUTION_STATE,
   EXECUTION_STATES,
+  PREREQUISITE_DROPPED_REFERENCE_PREFIX,
   REPORT_STATUSES,
   RESOLUTION_DISPOSITIONS,
   appendExecutionAnswer,
+  appendExecutionCancellation,
+  appendExecutionPrerequisiteDropped,
   appendExecutionReport,
   appendExecutionResolution,
   bugTextSimilarity,
@@ -38,6 +43,7 @@ import {
 import {
   conflictingReportNeeds,
   deriveTaskStage,
+  deriveWaitingOn,
   isWorkerReportEntry,
   latestWorkerReportEntry,
   needYouRowHint,
@@ -46,13 +52,15 @@ import {
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { NeedYouRowKind, TaskBlockedCause, TaskStage } from './task-stage.js'
+import type { NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
+import { isFeatureArchiveDirectoryName } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
 import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore } from './workspace-run.js'
+import { requestTaskHardStop } from './workspace-run/run-control.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
@@ -64,10 +72,33 @@ import type {
   ParsedTicket,
   ReportNeed,
   ReportStatus,
+  TextSize,
   TicketExternalReference,
   TicketVerifyDirective,
 } from './task-tickets.js'
 import { missingRegressionEvidence } from './task-packet-operations.js'
+import {
+  CauseAttributionError,
+  normalizeCause,
+  normalizeCauseFiles,
+} from './cause-attribution.js'
+import type { CauseValue } from './cause-attribution.js'
+import {
+  EXPERIENCE_TIMEOUT_MS,
+  experienceCauseForRunStop,
+  experienceRecordsFromRepairs,
+  rankExperienceRecords,
+  renderExperienceHint,
+  renderExperienceSummary,
+  summarizeExperience,
+  withExperienceTimeout,
+} from './experience-injection.js'
+import type {
+  ExperienceMatch,
+  ExperienceRecord,
+} from './experience-injection.js'
+import { RepairRequestStore } from './repair-requests.js'
+import type { RepairRequestState } from './repair-requests.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -84,6 +115,7 @@ export type TaskOperationErrorCode =
   | 'invalid-bug-report'
   | 'invalid-regression-of'
   | 'invalid-external'
+  | 'task-not-cancellable'
   | 'workspace-changed'
 
 /** Typed Task operation failure. */
@@ -153,14 +185,26 @@ export interface TaskView {
   verify?: TicketVerifyDirective
   executionEntries: ExecutionEntry[]
   externals: TicketExternalReference[]
+  /**
+   * Measured size of the whole ticket file, taken from the parser that already
+   * read it. The hygiene sweep reads only `lines` (the 60-line budget); an
+   * older Host may omit the field, so a consumer must treat it as optional.
+   */
+  size?: TextSize
   eligibility: TaskEligibility
   ready: boolean
   reasons: string[]
   errors: string[]
-  /** Pure `need-you` stage derived from execution, latest Report status, and needs. */
+  /** Pure derived stage; `waiting` is self-healing and never a person row. */
   stage: TaskStage
   /** What a person must still do; present only when stage is `person`. */
   waitsFor?: ReportNeed
+  /**
+   * The self-healing condition this ticket waits for; present exactly when
+   * `stage` is `waiting`. A waiting ticket is never a `need_you` row: the
+   * dependency graph / feature graph / Worker capacity will resolve it.
+   */
+  waitingOn?: TaskWaitingOn
   /**
    * Why a `blocked` ticket is blocked, when its latest Execution entry carries
    * the Host's marker: a failed post-integration verification (retry the
@@ -171,6 +215,43 @@ export interface TaskView {
   blockedCause?: TaskBlockedCause
   /** Structured needs declared by the latest Worker Report, when any. */
   needs?: ReportNeed[]
+}
+
+/**
+ * Whether a ticket is still a draft, i.e. not finalised.
+ *
+ * A draft is not part of the current Task set: it is excluded from the ready
+ * frontier (it is never `pending`/`ready`), from automatic scheduling, and from
+ * the overall-review gate. The Domain Lead finalises it with `set_execution`
+ * (`draft -> pending`), which puts it back onto the ready frontier and back
+ * into the review gate. Keeping this predicate here (rather than re-spelling
+ * `execution === 'draft'` in every gate) is what keeps those decisions aligned.
+ * @param task - any ticket-like shape carrying an execution state.
+ * @returns true only for a draft ticket.
+ */
+export function isDraftTask(task: Pick<TaskView, 'execution'>): boolean {
+  return task.execution === 'draft'
+}
+
+/**
+ * Split a ticket list into the finalised Task set and the excluded drafts.
+ *
+ * The finalised set is what the overall review, the run completion gate and
+ * the feature-state stage look at; drafts stay visible (and are listed in the
+ * closeout) but never block those decisions.
+ * @param tasks - the feature's ticket views.
+ * @returns the finalised tickets and the draft tickets, each in input order.
+ */
+export function partitionFinalisedTasks<T extends Pick<TaskView, 'execution'>>(
+  tasks: readonly T[],
+): { finalised: T[]; drafts: T[] } {
+  const finalised: T[] = []
+  const drafts: T[] = []
+  for (const task of tasks) {
+    if (isDraftTask(task)) drafts.push(task)
+    else finalised.push(task)
+  }
+  return { finalised, drafts }
 }
 
 /**
@@ -196,6 +277,13 @@ export interface TaskQueryInput {
    * Domain Lead omits it and keeps the cwd binding.
    */
   workspace?: string
+  /**
+   * Read the feature's cold-stored `issues/` under `.scratch/archive/<feature>/`
+   * instead of the live directory. The read-only feature-state projection sets
+   * it for an archived feature so its explicit single-feature read still
+   * reports the real tickets; every model-facing operation leaves it unset.
+   */
+  archived?: boolean
 }
 
 /** Result of listing a feature's Tasks. */
@@ -214,6 +302,8 @@ export interface TaskProjectionListInput {
   workspace: string
   feature: string
   signal?: AbortSignal
+  /** Read the cold-stored `.scratch/archive/<feature>/issues/` copy. */
+  archived?: boolean
 }
 
 /** Result of reading the ready frontier. */
@@ -277,6 +367,23 @@ function latestExecutionEntry(entries: readonly ExecutionEntry[]): ExecutionEntr
 }
 
 /**
+ * Whether a Task's result is already part of the requirement branch.
+ *
+ * A `done` Task is terminal, and the integration marker
+ * (`Status: done`, `Reference: integration:<task>`) proves the merge landed.
+ * Either way the integration result is never rolled back, so cancel refuses
+ * it and points at a corrective ticket instead.
+ * @param task - one Task view.
+ * @returns true for a merged / already done Task.
+ */
+function isMergedTicket(task: Pick<TaskView, 'id' | 'execution' | 'executionEntries'>): boolean {
+  if (task.execution === 'done') return true
+  return task.executionEntries.some(entry => (
+    entry.status === 'done' && entry.reference === `integration:${task.id}`
+  ))
+}
+
+/**
  * Whether a Task is `blocked` by the post-integration verification gate: its
  * latest Execution entry is a blocked entry written by that gate. Such a Task
  * needs only a verification re-run, never a new Worker dispatch.
@@ -332,8 +439,27 @@ export function taskBlockedCause(
   entries: readonly ExecutionEntry[],
 ): TaskBlockedCause | undefined {
   if (execution !== 'blocked') return undefined
+  // The cancellation cascade's marker is sticky against the hard-stopped
+  // Worker's own follow-up blocked Report (the Worker may append a
+  // worker-session entry after the cascade entry): the ticket must keep naming
+  // why it can never run. A later non-Worker entry (a human answer, resolve,
+  // integration or verification marker) takes over: only a ticket that leaves
+  // `blocked` drops the cause entirely.
   const latest = latestExecutionEntry(entries)
   if (latest === undefined) return undefined
+  const dropEntry = entries
+    .filter(entry => (
+      typeof entry.reference === 'string'
+      && entry.reference.startsWith(PREREQUISITE_DROPPED_REFERENCE_PREFIX)
+    ))
+    .reduce<ExecutionEntry | undefined>(
+      (best, entry) => best === undefined || entry.execution > best.execution ? entry : best,
+      undefined,
+    )
+  if (dropEntry !== undefined) {
+    const later = entries.filter(entry => entry.execution > dropEntry.execution)
+    if (later.every(entry => isWorkerReportEntry(entry))) return 'prerequisite-dropped'
+  }
   const reference = typeof latest.reference === 'string' ? latest.reference : ''
   if (latest.status === 'blocked' && isVerificationReference(reference)) return 'verification-failed'
   if (latest.status === 'blocked' && reference.startsWith(INTEGRATION_CONFLICT_REFERENCE_PREFIX)) {
@@ -476,6 +602,51 @@ export interface TaskRequeueIntegrationInput extends TaskQueryInput {
 }
 
 /**
+ * Input for the human / Domain Lead decision to drop one Task.
+ *
+ * `reason` is mandatory: it is appended to `## Executions` as the readable
+ * record of the decision. The cancellation cascades along the `Blocked by`
+ * edges: every direct and indirect dependent becomes
+ * `blocked` + `blockedCause: prerequisite-dropped` and enters `need_you`,
+ * a running dependent (or the running target itself) is hard-stopped with its
+ * task worktree and branch preserved, and a Task whose result is already
+ * merged is refused.
+ */
+export interface TaskCancelInput extends TaskQueryInput {
+  task: string
+  /** Why the human decided not to build this Task. Mandatory. */
+  reason: string
+}
+
+/** One dependent invalidated by a cancellation. */
+export interface TaskCancelCascadeRow {
+  /** Feature-qualified dependent Task id. */
+  taskId: string
+  /** The direct dependency whose `Blocked by` edge carried the invalidation. */
+  via: string
+  /** Execution state the dependent was left in. */
+  execution: string
+  /** Whether this call wrote the dependent's ticket. */
+  changed: boolean
+  /** Whether a running Worker of this dependent was hard-stopped. */
+  hardStopped: boolean
+}
+
+/** Result of one single-Ticket cancellation. */
+export interface TaskCancelResult extends TaskMutationResult {
+  /** The Task that was dropped. */
+  cancelledTask: string
+  /** Direct and indirect dependents turned `blocked(prerequisite-dropped)`. */
+  cascade: TaskCancelCascadeRow[]
+  /** Running Tasks whose Worker activation was hard-stopped. */
+  hardStopped: string[]
+  /** Merged dependents that were deliberately not rolled back. */
+  preserved: string[]
+  /** Readable warnings (for example an interrupt that could not be issued). */
+  warnings: string[]
+}
+
+/**
  * Input for applying the post-integration verification gate's verdict. This is
  * plugin-internal: it is the only path that may move a `blocked` Task back to
  * `done` after a passing verification re-run, or move a `done` Task to
@@ -498,6 +669,14 @@ export interface TaskAppendReportInput extends TaskQueryInput {
   unresolved?: string[]
   continuation?: string
   needs?: ReportNeed[]
+  /**
+   * Optional attribution category for a failed or rework Report:
+   * environment, definition, code, race, other, or empty for unclassified.
+   * Unknown values are rejected with the legal set.
+   */
+  cause?: string
+  /** Files or modules involved; an explicit empty list is legal. */
+  files?: string[]
 }
 
 /** Result of one Task mutation. */
@@ -560,11 +739,32 @@ export interface TaskBugMatch {
   reasons: string[]
 }
 
+/**
+ * Injection A fields shared by the bug pre-check and the bug write.
+ *
+ * Both are always present: `experience` is `[]` and `experienceHint` is `''`
+ * when nothing matched, so a caller can test the hint and print absolutely
+ * nothing on a miss. The lookup is best effort: a read failure or a timeout
+ * becomes a warning and these empty values, never a failed ticket creation.
+ */
+export interface TaskExperienceFields {
+  /** At most three related history entries, ordered by relevance. */
+  experience: ExperienceMatch[]
+  /** Rendered hint block, or `''` when nothing matched. */
+  experienceHint: string
+}
+
 /** Input for listing near-duplicate tickets for a reported bug. */
 export interface TaskBugMatchInput extends TaskQueryInput {
   title: string
   phenomenon?: string
   regressionOf?: string
+  /**
+   * Write-scope files of the ticket being written, used as injection A's
+   * primary retrieval key. An explicit empty list is legal and falls back to
+   * the title keywords.
+   */
+  files?: string[]
 }
 
 /** Input for creating one local bug Task ticket. */
@@ -580,14 +780,14 @@ export interface TaskBugReportInput extends TaskBugMatchInput {
 }
 
 /** Result of listing near-duplicate tickets. */
-export interface TaskBugMatchResult {
+export interface TaskBugMatchResult extends TaskExperienceFields {
   workspace: string
   feature: string
   matches: TaskBugMatch[]
 }
 
 /** Result of creating one bug ticket. */
-export interface TaskBugReportResult extends TaskMutationResult {
+export interface TaskBugReportResult extends TaskMutationResult, TaskExperienceFields {
   file: string
   matches: TaskBugMatch[]
 }
@@ -633,6 +833,12 @@ export interface TaskOperations {
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
   requeueIntegration(input: TaskRequeueIntegrationInput): Promise<TaskMutationResult>
+  /**
+   * Drop one Task (a human decision) and cascade its dependents to
+   * `blocked(prerequisite-dropped)`; a running target/dependent is hard-stopped
+   * without stopping the run, and an already merged Task is refused.
+   */
+  cancel(input: TaskCancelInput): Promise<TaskCancelResult>
   /** Apply the verification gate's verdict without a Worker transition. */
   setVerificationState(input: TaskVerificationStateInput): Promise<TaskMutationResult>
   appendReport(input: TaskAppendReportInput): Promise<TaskMutationResult>
@@ -726,6 +932,25 @@ function requiredBugText(value: unknown, label: string): string {
 
 function optionalBugText(value: unknown): string {
   return typeof value === 'string' ? value.trim().replace(/\s*\r?\n\s*/gu, ' ') : ''
+}
+
+/**
+ * Validate one injection A write-scope list. An absent list means "title only";
+ * an explicit empty list is legal; an entry that is not a non-empty single-line
+ * path is rejected before any ticket write.
+ * @param value - raw files from a tool call.
+ * @returns the de-duplicated path list, never undefined.
+ */
+function normalizeBugFiles(value: unknown): string[] {
+  if (value === undefined) return []
+  try {
+    return normalizeCauseFiles(value)
+  } catch (error) {
+    if (error instanceof CauseAttributionError) {
+      throw new TaskOperationError('invalid-bug-report', error.message, error.details)
+    }
+    throw error
+  }
 }
 
 function normalizeImportedVerdict(
@@ -959,19 +1184,27 @@ function buildTaskView(
   const latestReport = execution === 'draft'
     ? undefined
     : latestWorkerReportEntry(ticket.parsed.executionEntries)
-  const stage = deriveTaskStage({
-    execution,
-    ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
-    ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
-  })
-  const blockedCause = taskBlockedCause(execution, ticket.parsed.executionEntries)
-  const worker = ticket.parsed.worker ?? 'none'
-  const reportsSummary = ticket.parsed.reports ?? 'none'
   const blockers = resolveBlockedBy(
     ticket.parsed.blockedBy,
     feature,
     blockerCandidates(allTickets, feature),
   )
+  // A pending ticket whose `Blocked by` names an unfinished ticket of the same
+  // feature is waiting on a condition that arrives on its own. The condition is
+  // derived here from the current ticket files (never cached), so the next read
+  // after the blocker finishes shows the ticket as schedulable again.
+  const waitingOn = execution === 'pending' && executionValid
+    ? deriveWaitingOn({ blockedBy: blockers })
+    : undefined
+  const stage = deriveTaskStage({
+    execution,
+    ...(latestReport === undefined ? {} : { reportStatus: latestReport.status }),
+    ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
+    ...(waitingOn === undefined ? {} : { waitingOn }),
+  })
+  const blockedCause = taskBlockedCause(execution, ticket.parsed.executionEntries)
+  const worker = ticket.parsed.worker ?? 'none'
+  const reportsSummary = ticket.parsed.reports ?? 'none'
   const unresolvedBlockers = blockers
     .filter(blocker => !blocker.resolved)
     .map(blocker => ({ raw: blocker.raw, reason: blocker.reason ?? 'unresolved blocker' }))
@@ -1063,12 +1296,14 @@ function buildTaskView(
     ...(ticket.parsed.verify === undefined ? {} : { verify: ticket.parsed.verify }),
     executionEntries: ticket.parsed.executionEntries,
     externals: ticket.parsed.externals,
+    size: { lines: ticket.parsed.size.lines, bytes: ticket.parsed.size.bytes },
     eligibility,
     ready,
     reasons,
     errors,
     stage: stage.stage,
     ...(stage.waitsFor === undefined ? {} : { waitsFor: stage.waitsFor }),
+    ...(stage.waitingOn === undefined ? {} : { waitingOn: stage.waitingOn }),
     ...(blockedCause === undefined ? {} : { blockedCause }),
     ...(latestReport?.needs === undefined ? {} : { needs: latestReport.needs }),
   }
@@ -1194,8 +1429,10 @@ function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage
   }
 }
 
-async function loadTickets(root: string, feature: string): Promise<LoadedTicket[]> {
-  const issuesDirectory = join(root, '.scratch', feature, 'issues')
+async function loadTickets(root: string, feature: string, archived = false): Promise<LoadedTicket[]> {
+  const issuesDirectory = archived
+    ? join(root, '.scratch', 'archive', feature, 'issues')
+    : join(root, '.scratch', feature, 'issues')
   let entries
   try {
     entries = await readdir(issuesDirectory, { withFileTypes: true })
@@ -1247,7 +1484,7 @@ async function featureDirectories(root: string): Promise<string[]> {
     throw error
   }
   return entries
-    .filter(entry => entry.isDirectory())
+    .filter(entry => entry.isDirectory() && !isFeatureArchiveDirectoryName(entry.name))
     .map(entry => entry.name)
     .sort((left, right) => left.localeCompare(right))
 }
@@ -1291,7 +1528,10 @@ function resolveTicket(tickets: LoadedTicket[], feature: string, taskInput: stri
 
 function isLegalTransition(from: string, to: string): boolean {
   if (from === to) return true
-  if (from === 'done') return false
+  // A dropped ticket is a human decision and a terminal state: nothing
+  // reopens it, and no generic set_execution call may create one.
+  if (from === 'done' || from === 'dropped') return false
+  if (to === 'dropped') return false
   // A draft is not dispatchable yet: the Domain Lead finalises it by moving
   // it to pending; every other existing transition stays as it was.
   if (from === 'draft') return to === 'pending'
@@ -1307,7 +1547,7 @@ function isLegalTransition(from: string, to: string): boolean {
 }
 
 function allowedTargets(from: string): string[] {
-  if (from === 'done') return []
+  if (from === 'done' || from === 'dropped') return []
   if (from === 'draft') return ['pending']
   if (from === 'pending') return ['running']
   if (from === 'running') return ['review', 'blocked', 'needs-decision', 'failed']
@@ -1350,19 +1590,144 @@ async function writeAtomic(path: string, content: string): Promise<void> {
 }
 
 /**
+ * Optional seams for the experience pool. Omitted values use the real
+ * repair-request store, the default timeout and the Host logger, so existing
+ * callers keep working unchanged.
+ */
+export interface TaskExperienceDeps {
+  /** Repair-request ledger read seam; defaults to the real store. */
+  repairs?: { read(): Promise<RepairRequestState> }
+  /** Budget for one best-effort ledger read; defaults to {@link EXPERIENCE_TIMEOUT_MS}. */
+  timeoutMs?: number
+  /** Readable warning sink for a failed lookup; defaults to the Host logger. */
+  warn?: (message: string, detail?: unknown) => void
+}
+
+/** Resolve injection B's cause and files for one blocked ticket. */
+function blockedExperienceKey(task: TaskView): { cause: CauseValue; files: string[] } {
+  const latest = latestExecutionEntry(task.executionEntries)
+  const cause: CauseValue = latest?.cause === undefined || latest.cause === ''
+    ? task.blockedCause === 'integration-conflict'
+      ? 'race'
+      : task.blockedCause === 'verification-failed'
+        ? 'code'
+        : ''
+    : latest.cause
+  return { cause, files: readCauseFilesForExperience(latest?.files) }
+}
+
+function readCauseFilesForExperience(files: readonly string[] | undefined): string[] {
+  if (files === undefined) return []
+  return files.filter(file => typeof file === 'string' && file.trim() !== '')
+}
+
+/** One blocked ticket's injection B sentence, or `''` when there is no history. */
+function blockedExperienceSummary(
+  task: TaskView,
+  records: readonly ExperienceRecord[],
+  language: HostLanguage,
+): string {
+  if (task.execution !== 'blocked') return ''
+  const key = blockedExperienceKey(task)
+  return renderExperienceSummary(summarizeExperience(records, key), language)
+}
+
+/**
+ * Append injection B to the blocked ticket's existing reason text. The reasons
+ * array keeps its length: the sentence is appended to the last existing reason
+ * instead of becoming a new row, so every current message/row count is
+ * unchanged.
+ */
+function withBlockedExperience(
+  task: TaskView,
+  records: readonly ExperienceRecord[],
+  language: HostLanguage,
+): TaskView {
+  const summary = blockedExperienceSummary(task, records, language)
+  // A blocked Task always carries at least one reason (`execution is blocked`).
+  // Never create the first one here: injection B only expands existing copy.
+  if (summary === '' || task.reasons.length === 0) return task
+  const reasons = [...task.reasons.slice(0, -1), `${task.reasons.at(-1)}; ${summary}`]
+  return { ...task, reasons }
+}
+
+/**
+ * Append injection B to one derived run row's existing message. The row count
+ * and the message count stay exactly as they were; only the copy grows.
+ */
+function withRunExperience(
+  row: NeedYouTaskRow,
+  record: WorkspaceRunRecord,
+  cause: CauseValue,
+  viewById: ReadonlyMap<string, TaskView>,
+  records: readonly ExperienceRecord[],
+  language: HostLanguage,
+): NeedYouTaskRow {
+  if (cause === '') return row
+  const stopTaskId = record.stopTaskId ?? ''
+  const stopTask = stopTaskId === '' ? undefined : viewById.get(stopTaskId)
+  const latest = stopTask === undefined ? undefined : latestExecutionEntry(stopTask.executionEntries)
+  const summary = renderExperienceSummary(
+    summarizeExperience(records, { cause, files: readCauseFilesForExperience(latest?.files) }),
+    language,
+  )
+  if (summary === '') return row
+  return {
+    ...row,
+    title: `${row.title}\n${summary}`,
+    reasons: [`${row.reasons[0] ?? row.title}\n${summary}`],
+  }
+}
+
+/**
  * Create the plugin's Task operation surface.
  * @param ctx - real Host context.
  * @param workspaceOperations - T02's shared Workspace operations and binding store.
  * @param planningSignal - optional signal fired after a write moved a ticket to
  *   a person state; the Host wires this to the Domain Lead wake-up.
+ * @param experience - optional experience-pool seams (ledger read, timeout, warning).
  * @returns serialized Task operations for the bound Domain Lead.
  */
 export function createTaskOperations(
   ctx: Context,
   workspaceOperations: WorkspaceOperations,
   planningSignal?: TaskPlanningSignal,
+  experience: TaskExperienceDeps = {},
 ): TaskOperations {
   const queues = new Map<string, Promise<void>>()
+  const language = hostLanguage(ctx)
+  const repairs = experience.repairs ?? new RepairRequestStore()
+  const experienceTimeoutMs = experience.timeoutMs ?? EXPERIENCE_TIMEOUT_MS
+  const warnExperience = experience.warn ?? ((message: string, detail?: unknown) => {
+    ctx.logger.warn(message, detail)
+  })
+
+  /**
+   * Read the experience pool for one Workspace. Failure and timeout are
+   * deliberately non-fatal: the caller warns and continues with no history, so
+   * a ticket write or a status read is never blocked by this lookup.
+   */
+  async function readExperience(root: string): Promise<ExperienceRecord[]> {
+    try {
+      const state = await withExperienceTimeout(() => repairs.read(), experienceTimeoutMs)
+      return experienceRecordsFromRepairs(Object.values(state.requests), root)
+    } catch (error) {
+      warnExperience(
+        'superagent: reading the experience pool failed; continuing without it',
+        error,
+      )
+      return []
+    }
+  }
+
+  /**
+   * One lazy read per operation call: an operation that inspects several
+   * features or a blocked ticket plus a run row reads the ledger once.
+   */
+  function experienceLoader(root: string): () => Promise<ExperienceRecord[]> {
+    let pending: Promise<ExperienceRecord[]> | undefined
+    return () => (pending ??= readExperience(root))
+  }
 
   function runExclusive<T>(root: string, task: () => Promise<T>): Promise<T> {
     const previous = queues.get(root) ?? Promise.resolve()
@@ -1393,8 +1758,22 @@ export function createTaskOperations(
     })
   }
 
-  async function viewsFor(root: string, feature: string, tickets: LoadedTicket[]) {
-    return tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+  /**
+   * Build the Task views and, when any ticket is blocked, append injection B
+   * to that ticket's existing reason text. The loader is opt-in so a caller
+   * that never reads blocked tickets pays no ledger read at all.
+   */
+  async function viewsFor(
+    root: string,
+    feature: string,
+    tickets: LoadedTicket[],
+    loadExperience?: () => Promise<ExperienceRecord[]>,
+  ): Promise<TaskView[]> {
+    const views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+    if (loadExperience === undefined || !views.some(task => task.execution === 'blocked')) return views
+    const records = await loadExperience()
+    if (records.length === 0) return views
+    return views.map(task => withBlockedExperience(task, records, language))
   }
 
   /**
@@ -1421,12 +1800,32 @@ export function createTaskOperations(
     }
   }
 
+  /**
+   * Tell a live run of the same Workspace feature that a ticket write moved
+   * the derived scheduling graph. An in-flight run re-reads its frontier from
+   * this durable hint; with no registered run the call is a no-op (the graph is
+   * re-derived on the next start anyway). A failing write never fails the
+   * ticket mutation.
+   */
+  function signalSchedulingWake(
+    root: string,
+    feature: string,
+    number: string,
+    change: SchedulingChangeKind,
+  ): void {
+    notifySchedulingWake({ workspace: root, feature, task: `${feature}/${number}`, change })
+  }
+
   return {
     async list(input) {
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
-        const tickets = await loadTickets(root, feature)
-        return { workspace: root, feature, tasks: await viewsFor(root, feature, tickets) }
+        const tickets = await loadTickets(root, feature, input.archived === true)
+        return {
+          workspace: root,
+          feature,
+          tasks: await viewsFor(root, feature, tickets, experienceLoader(root)),
+        }
       })
     },
 
@@ -1440,15 +1839,21 @@ export function createTaskOperations(
           'listForProjection requires an explicit Workspace root.',
         )
       }
-      const tickets = await loadTickets(workspace, feature)
+      const tickets = await loadTickets(workspace, feature, input.archived === true)
       input.signal?.throwIfAborted()
-      return { workspace, feature, tasks: await viewsFor(workspace, feature, tickets) }
+      return {
+        workspace,
+        feature,
+        tasks: await viewsFor(workspace, feature, tickets, experienceLoader(workspace)),
+      }
     },
 
     async needYou(input) {
-      const language = hostLanguage(ctx)
       return await locked(input, async (root) => {
         const tasks: NeedYouTaskRow[] = []
+        const loadExperience = experienceLoader(root)
+        /** Current Task views by id, used by injection B's run rows. */
+        const viewById = new Map<string, TaskView>()
         /** Features whose every ticket already reached `done`. */
         const completed = new Set<string>()
         /** Current ticket ids per feature, used to decide run-record convergence. */
@@ -1467,15 +1872,23 @@ export function createTaskOperations(
             if (error instanceof TaskOperationError && error.code === 'feature-not-found') continue
             throw error
           }
-          const views = await viewsFor(root, feature, tickets)
+          const views = await viewsFor(root, feature, tickets, loadExperience)
           featureTaskIds.set(feature, views.map(view => view.id))
           if (views.length > 0 && views.every(task => task.execution === 'done')) completed.add(feature)
           for (const task of views) {
+            viewById.set(task.id, task)
             if (task.stage !== 'person') continue
+            const hint = needYouRowHint(needYouTicketKind(task), language)
+            // Injection B: the summary is appended to the existing hint, never
+            // a new row. A ticket without matching history keeps the hint
+            // byte-identical.
+            const summary = task.execution === 'blocked'
+              ? blockedExperienceSummary(task, await loadExperience(), language)
+              : ''
             tasks.push({
               ...task,
               rowKind: 'ticket',
-              hint: needYouRowHint(needYouTicketKind(task), language),
+              hint: summary === '' ? hint : `${hint} ${summary}`,
             })
           }
         }
@@ -1547,10 +1960,18 @@ export function createTaskOperations(
           }
           for (const record of Object.values(runState.runs)) {
             if (record.workspace !== root) continue
+            const cause = experienceCauseForRunStop(record.stopReason)
+              || (record.status === 'needs-decision' ? 'code' : '')
             if (record.status === 'needs-decision') {
-              tasks.push(runNeedsDecisionView(record, language))
+              const row = runNeedsDecisionView(record, language)
+              tasks.push(cause === ''
+                ? row
+                : withRunExperience(row, record, cause, viewById, await loadExperience(), language))
             } else if (record.status === 'stopped' && record.stopReason === 'dispatch-failed') {
-              tasks.push(runDispatchFailedView(record, language))
+              const row = runDispatchFailedView(record, language)
+              tasks.push(cause === ''
+                ? row
+                : withRunExperience(row, record, cause, viewById, await loadExperience(), language))
             }
           }
         } catch (error) {
@@ -1564,7 +1985,7 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
-        const tasks = await viewsFor(root, feature, tickets)
+        const tasks = await viewsFor(root, feature, tickets, experienceLoader(root))
         return {
           workspace: root,
           feature,
@@ -1580,10 +2001,15 @@ export function createTaskOperations(
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
         const ticket = resolveTicket(tickets, feature, input.task)
+        const view = buildTaskView(ticket, tickets, feature)
+        if (view.execution !== 'blocked') {
+          return { workspace: root, feature, task: view }
+        }
+        const records = await experienceLoader(root)()
         return {
           workspace: root,
           feature,
-          task: buildTaskView(ticket, tickets, feature),
+          task: records.length === 0 ? view : withBlockedExperience(view, records, language),
         }
       })
     },
@@ -1629,6 +2055,16 @@ export function createTaskOperations(
           throw new TaskOperationError(
             'invalid-execution-state',
             `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before changing it.`,
+          )
+        }
+        if (state === 'dropped') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} cannot be set to dropped with set_execution: dropping is a human `
+              + 'cancellation decision, not an execution-state hop. Use the superagent_task "cancel" action with a '
+              + 'reason; it records the decision under ## Executions and cascades the dependents to '
+              + 'blocked(prerequisite-dropped).',
+            { from: current, to: state },
           )
         }
         if (current === 'needs-decision' && state === 'pending') {
@@ -1708,6 +2144,13 @@ export function createTaskOperations(
           && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
           signalPersonState(root, feature, updated.number, nextExecution)
         }
+        if (changed && nextExecution !== current) {
+          signalSchedulingWake(root, feature, updated.number, nextExecution === 'draft'
+            ? 'ticket-draft'
+            : current === 'draft' && nextExecution === 'pending'
+              ? 'ticket-finalised'
+              : 'ticket-state')
+        }
         return {
           workspace: root,
           feature,
@@ -1764,6 +2207,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -1849,6 +2293,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -1937,12 +2382,187 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
           task: buildTaskView(updated, refreshed, feature),
           changed,
           execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async cancel(input) {
+      const feature = normalizeFeature(input.feature)
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+      if (reason === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty reason is required: it is appended under ## Executions as the human cancellation decision.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for cancel.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const target = resolveTicket(tickets, feature, input.task)
+        const views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+        const targetId = `${feature}/${target.number}`
+        const targetView = views.find(view => view.id === targetId)
+        if (targetView === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${targetId} was not found after reading the feature.`)
+        }
+        // Hard boundary: a merged (or already done) Task is never rolled back.
+        if (isMergedTicket(targetView)) {
+          throw new TaskOperationError(
+            'task-not-cancellable',
+            `Task ${targetId} cannot be cancelled: it is already merged into the requirement branch `
+              + `(Execution ${targetView.execution}). Integration results are never rolled back, so this cancellation `
+              + 'is refused. Open a new corrective ticket that supersedes the delivered behaviour instead.',
+            { task: targetId, execution: targetView.execution, merged: true },
+          )
+        }
+
+        /* Cascade along `Blocked by` edges: the transitive closure of the
+         * cancelled Task's dependents becomes blocked(prerequisite-dropped).
+         * A done / merged dependent is terminal: it stops the traversal because
+         * its own delivery already satisfied the edge, and its result is never
+         * rolled back. A dependent already `dropped` is skipped for the same
+         * reason. */
+        const cascadeTargets: Array<{ taskId: string; via: string; view: TaskView }> = []
+        const preserved: string[] = []
+        const visited = new Set<string>([targetId])
+        const queue: string[] = [targetId]
+        while (queue.length > 0) {
+          const current = queue.shift()!
+          for (const candidate of views) {
+            if (visited.has(candidate.id)) continue
+            if (!candidate.blockers.some(blocker => (
+              blocker.resolved === true && blocker.taskId === current
+            ))) continue
+            visited.add(candidate.id)
+            if (candidate.execution === 'dropped') continue
+            if (isMergedTicket(candidate)) {
+              preserved.push(candidate.id)
+              continue
+            }
+            cascadeTargets.push({ taskId: candidate.id, via: current, view: candidate })
+            queue.push(candidate.id)
+          }
+        }
+
+        /* Hard-stop the running target and any running dependent before the
+         * ticket states are written. The per-Task abort stops exactly that
+         * Worker activation; the run and its other Workers keep going and the
+         * task worktree / branch are deliberately untouched. */
+        const hardStopped: string[] = []
+        const warnings: string[] = []
+        const running = [targetView, ...cascadeTargets.map(row => row.view)]
+          .filter(view => view.execution === 'running')
+        for (const task of running) {
+          const outcome = requestTaskHardStop(ctx, {
+            workspace: root,
+            feature,
+            taskId: task.id,
+          })
+          if (outcome.hardStopped) hardStopped.push(task.id)
+          if (outcome.error !== undefined) {
+            warnings.push(`Task ${task.id} was running; interrupting its Worker failed: ${outcome.error}. `
+              + 'Its ticket is still cancelled and the worktree and branch are preserved.')
+          }
+          if (!outcome.activeRun) {
+            warnings.push(`Task ${task.id} was recorded as running but no live run was registered; `
+              + 'its ticket is cancelled and the scene is preserved.')
+          }
+        }
+
+        const time = new Date().toISOString()
+        let targetChanged = false
+        let targetExecutionNumber: number | undefined
+        if (targetView.execution !== 'dropped') {
+          const appended = appendExecutionCancellation(target.content, {
+            reason,
+            taskId: targetId,
+            time,
+          })
+          // The readable decision comes first, then the terminal `dropped`
+          // state: the ticket never sits in a vague state between the two.
+          const content = writeExecutionState(appended.content, {
+            execution: 'dropped',
+            worker: 'none',
+            reports: appended.reports,
+          })
+          targetChanged = content !== target.content
+          if (targetChanged) await writeAtomic(target.filePath, content)
+          targetExecutionNumber = appended.entry.execution
+        }
+
+        const ticketById = new Map(views.map((view, index) => [view.id, tickets[index]!]))
+        const cascade: TaskCancelCascadeRow[] = []
+        for (const row of cascadeTargets) {
+          const ticket = ticketById.get(row.taskId)
+          if (ticket === undefined) continue
+          const alreadyBlocked = row.view.execution === 'blocked'
+            && row.view.blockedCause === 'prerequisite-dropped'
+          let changed = false
+          if (!alreadyBlocked) {
+            const appended = appendExecutionPrerequisiteDropped(ticket.content, {
+              cancelledTaskId: targetId,
+              viaTaskId: row.via,
+              reason,
+              time,
+            })
+            const content = writeExecutionState(appended.content, {
+              execution: 'blocked',
+              worker: 'none',
+              reports: appended.reports,
+            })
+            changed = content !== ticket.content
+            if (changed) await writeAtomic(ticket.filePath, content)
+            if (changed) {
+              // A blocked dependent is a person row: wake the Domain Lead.
+              signalPersonState(root, feature, ticket.number, 'blocked')
+              signalSchedulingWake(root, feature, ticket.number, 'ticket-state')
+            }
+          }
+          cascade.push({
+            taskId: row.taskId,
+            via: row.via,
+            execution: 'blocked',
+            changed,
+            hardStopped: hardStopped.includes(row.taskId),
+          })
+        }
+        // `dropped` is terminal, so it never wakes the Domain Lead as a person
+        // row; the scheduling wake is still required so an in-flight run
+        // re-reads its frontier and stops dispatching the invalidated graph.
+        if (targetChanged) signalSchedulingWake(root, feature, target.number, 'ticket-cancelled')
+
+        const refreshed = await loadTickets(root, feature)
+        const updatedTarget = refreshed.find(candidate => candidate.filePath === target.filePath)
+        if (updatedTarget === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${targetId} disappeared after writing.`)
+        }
+        const refreshedViews = new Map(
+          refreshed.map(ticket => [`${feature}/${ticket.number}`, buildTaskView(ticket, refreshed, feature)]),
+        )
+        const updatedCascade = cascade.map(row => ({
+          ...row,
+          execution: refreshedViews.get(row.taskId)?.execution ?? row.execution,
+        }))
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updatedTarget, refreshed, feature),
+          changed: targetChanged,
+          ...(targetExecutionNumber === undefined ? {} : { execution: targetExecutionNumber }),
+          cancelledTask: targetId,
+          cascade: updatedCascade,
+          hardStopped,
+          preserved,
+          warnings,
         }
       })
     },
@@ -2004,6 +2624,7 @@ export function createTaskOperations(
         if (updated === undefined) {
           throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
         }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -2028,6 +2649,28 @@ export function createTaskOperations(
       const reference = typeof input.reference === 'string' ? input.reference.trim() : ''
       if (summary === '' && reference === '') {
         throw new TaskOperationError('invalid-report', 'A Report needs a non-empty summary or reference.')
+      }
+      let cause: CauseValue = ''
+      if (input.cause !== undefined) {
+        try {
+          cause = normalizeCause(input.cause)
+        } catch (error) {
+          if (error instanceof CauseAttributionError) {
+            throw new TaskOperationError('invalid-report', error.message, error.details)
+          }
+          throw error
+        }
+      }
+      let files: string[] = []
+      if (input.files !== undefined) {
+        try {
+          files = normalizeCauseFiles(input.files)
+        } catch (error) {
+          if (error instanceof CauseAttributionError) {
+            throw new TaskOperationError('invalid-report', error.message, error.details)
+          }
+          throw error
+        }
       }
       let needs: ReportNeed[] = []
       if (input.needs !== undefined) {
@@ -2080,6 +2723,8 @@ export function createTaskOperations(
           ...(input.unresolved === undefined ? {} : { unresolved: input.unresolved }),
           ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
           ...(needs.length === 0 ? {} : { needs }),
+          ...(cause === '' ? {} : { cause }),
+          ...(files.length === 0 ? {} : { files }),
           time: new Date().toISOString(),
         })
         if (appended.changed) await writeAtomic(ticket.filePath, appended.content)
@@ -2095,6 +2740,7 @@ export function createTaskOperations(
         if (appended.changed && (input.status === 'blocked' || input.status === 'needs-decision')) {
           signalPersonState(root, feature, updated.number, input.status)
         }
+        if (appended.changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
         return {
           workspace: root,
           feature,
@@ -2186,8 +2832,11 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       const title = requiredBugText(input.title, 'Bug title')
       const phenomenon = optionalBugText(input.phenomenon)
+      const files = normalizeBugFiles(input.files)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
+        const records = await experienceLoader(root)()
+        const experience = rankExperienceRecords(records, { files, title })
         return {
           workspace: root,
           feature,
@@ -2196,6 +2845,8 @@ export function createTaskOperations(
             ...(phenomenon === '' ? {} : { phenomenon }),
             ...(input.regressionOf === undefined ? {} : { regressionOf: input.regressionOf }),
           }),
+          experience,
+          experienceHint: renderExperienceHint(experience, language),
         }
       })
     },
@@ -2203,6 +2854,7 @@ export function createTaskOperations(
     async reportBug(input) {
       const feature = normalizeFeature(input.feature)
       const title = requiredBugText(input.title, 'Bug title')
+      const files = normalizeBugFiles(input.files)
       const phenomenon = requiredBugText(input.phenomenon, 'Phenomenon')
       const reproduction = requiredBugText(input.reproduction, 'Reproduction steps')
       const expected = requiredBugText(input.expected, 'Expected behavior')
@@ -2352,6 +3004,12 @@ export function createTaskOperations(
             `Bug ticket ${feature}/${fileName} disappeared after writing.`,
           )
         }
+        signalSchedulingWake(root, feature, created.number, 'ticket-added')
+        // Injection A runs strictly after the ticket exists. The ledger read is
+        // bounded and its failure is a warning plus an empty hint, so a broken
+        // or slow experience pool can never block or undo ticket creation.
+        const records = await experienceLoader(root)()
+        const experience = rankExperienceRecords(records, { files, title })
         return {
           workspace: root,
           feature,
@@ -2359,6 +3017,8 @@ export function createTaskOperations(
           changed: true,
           file: `.scratch/${feature}/issues/${fileName}`,
           matches,
+          experience,
+          experienceHint: renderExperienceHint(experience, language),
         }
       })
     },

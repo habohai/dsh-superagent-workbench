@@ -10,31 +10,90 @@
  * Rule order (fixed):
  *   ended   -> execution === done (a terminal ticket is never reopened)
  *   idle    -> execution === draft (not finalised yet; never a person)
- *   idle    -> execution === pending (waiting for dependencies; never a person)
  *   working -> execution === running (a live Worker owns it; never a person)
+ *   waiting -> a self-healing waiting condition is known (never a person)
+ *   idle    -> execution === pending without a waiting condition
  *   person / answer  -> needs answer, status needs-decision, or state needs-decision
  *   person / blocked -> needs blocked, status blocked/failed, or state blocked/failed
  *   working -> execution === review (waiting for Host auto-integration; never a person)
  *   idle    -> any other (invalid or legacy) execution state
  *
- * `draft`, `pending`, and `running` are checked before any Report-driven rule
- * so they are never classified as `person`; a draft also ignores any legacy
- * Report status or needs left on it. `review` is the intermediate state after a
- * Worker's done Report, while the Host still has to integrate it: the confirmed
- * decision need-you-review-removed-20261217 keeps it out of `need_you`, so a
- * `review` state, a done Report status, or a `needs: review` declaration never
- * produces a `person` row.
+ * `waiting` means the ticket waits for a condition that arrives on its own: a
+ * ticket of the same feature finishing, a dependent feature finishing, or a
+ * free Worker slot. It is checked **before** every Report-driven person rule,
+ * so a ticket that also carries blocked traces is still `waiting` while its
+ * condition is self-resolving. `waiting` is never a human todo: `need_you`
+ * only collects `person` rows.
+ *
+ * `draft`, `pending`, and `running` without waiting evidence are checked before
+ * any Report-driven rule so they are never classified as `person`; a draft also
+ * ignores any legacy Report status or needs left on it. `review` is the
+ * intermediate state after a Worker's done Report, while the Host still has to
+ * integrate it: the confirmed decision need-you-review-removed-20261217 keeps
+ * it out of `need_you`, so a `review` state, a done Report status, or a
+ * `needs: review` declaration never produces a `person` row.
  */
 
 import { EXECUTION_STATES, REPORT_NEEDS } from './task-tickets.js'
 import type { ExecutionEntry, ExecutionState, ReportNeed, ReportStatus } from './task-tickets.js'
 import type { HostLanguage } from './host-language.js'
 
-/** The four derived Task stages. */
-export const TASK_STAGES = ['person', 'working', 'idle', 'ended'] as const
+/** The five derived Task stages. */
+export const TASK_STAGES = ['person', 'working', 'waiting', 'idle', 'ended'] as const
 
 /** One derived Task stage. */
 export type TaskStage = (typeof TASK_STAGES)[number]
+
+/** Every self-healing condition a `waiting` task can name. */
+export const TASK_WAITING_ON_KINDS = ['ticket', 'feature', 'slot'] as const
+
+/** One kind of self-healing wait condition. */
+export type TaskWaitingOnKind = (typeof TASK_WAITING_ON_KINDS)[number]
+
+/**
+ * Why a Task is `waiting`, as structured data rather than prose.
+ *
+ * `ticket` waits for one ticket of the same feature (usually an unfinished
+ * `Blocked by` entry), `feature` waits for another feature to finish, and
+ * `slot` means the ticket could run but no Worker slot is free. The `ref` is
+ * the ticket id / feature name; a `slot` wait has an empty ref because the
+ * condition is the shared Worker capacity, not a named record.
+ */
+export interface TaskWaitingOn {
+  kind: TaskWaitingOnKind
+  ref: string
+}
+
+/** One blocker-like fact the pure waiting derivation reads. */
+export interface TaskWaitingBlocker {
+  /** Raw `Blocked by` text, used when the blocker did not resolve to a ticket. */
+  raw: string
+  /** Whether the blocker resolved to a ticket of the same feature. */
+  resolved?: boolean
+  /** Feature-qualified ticket id of the resolved blocker. */
+  taskId?: string
+  /** Execution state of the resolved blocker; `done` satisfies the wait. */
+  execution?: string
+}
+
+/**
+ * Facts that can make a ticket `waiting`.
+ *
+ * The ticket graph, the feature graph and Worker capacity are all derived
+ * elsewhere; this is only the shape the Task stage turns into `waitingOn`.
+ * Passing a fact does not decide readiness — it only names the self-healing
+ * condition when one is already known.
+ */
+export interface TaskWaitingFacts {
+  /** Resolved `Blocked by` entries; the first unfinished ticket wins. */
+  blockedBy?: readonly TaskWaitingBlocker[]
+  /** Feature this ticket waits for, when the caller already knows it. */
+  feature?: string
+  /** Whether this ticket is on the ready frontier right now. */
+  ready?: boolean
+  /** Whether a free Worker slot exists; `false` only with `ready: true` waits. */
+  slotAvailable?: boolean
+}
 
 /** Mapping from a valid Worker Report status to the execution state it moves to. */
 export const REPORT_STATUS_EXECUTION_STATE: Readonly<Record<ReportStatus, ExecutionState>> = {
@@ -101,6 +160,11 @@ export interface TaskStageInput {
   reportStatus?: string
   /** Structured needs declared by that Report. */
   needs?: readonly string[]
+  /**
+   * Self-healing condition this ticket waits for, when one is already known.
+   * Present means the ticket is `waiting`, never `person`.
+   */
+  waitingOn?: TaskWaitingOn
 }
 
 /** Result of the pure stage derivation. */
@@ -108,6 +172,58 @@ export interface TaskStageResult {
   stage: TaskStage
   /** What a person still has to do; present exactly when stage is `person`. */
   waitsFor?: ReportNeed
+  /** What the ticket waits for; present exactly when stage is `waiting`. */
+  waitingOn?: TaskWaitingOn
+}
+
+/**
+ * Validate a caller-supplied waiting condition. A malformed value never turns
+ * a ticket into `waiting`: an unknown kind or a missing ticket/feature ref is
+ * dropped so the existing person rules still apply.
+ * @param value - candidate waiting condition.
+ * @returns the normalized condition, or undefined when unusable.
+ */
+export function normalizeWaitingOn(value: unknown): TaskWaitingOn | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const record = value as { kind?: unknown; ref?: unknown }
+  if (typeof record.kind !== 'string'
+    || !(TASK_WAITING_ON_KINDS as readonly string[]).includes(record.kind)) {
+    return undefined
+  }
+  const kind = record.kind as TaskWaitingOnKind
+  const ref = typeof record.ref === 'string' ? record.ref.trim() : ''
+  // A slot wait is the shared Worker capacity: it has no named record.
+  if (kind !== 'slot' && ref === '') return undefined
+  return { kind, ref }
+}
+
+/**
+ * Derive the one self-healing condition a ticket waits for, if any.
+ *
+ * Order: an unfinished ticket of the same feature first (the ticket graph),
+ * then a dependent feature, then the shared Worker capacity. Only `done`
+ * satisfies a ticket wait; an unresolved blocker is a compliance defect, not a
+ * wait, so it is skipped. This function never decides whether a run may start:
+ * it only names the condition the caller already knows about.
+ * @param facts - resolved blockers plus the optional feature / capacity facts.
+ * @returns the structured waiting condition, or undefined when nothing waits.
+ */
+export function deriveWaitingOn(facts: TaskWaitingFacts): TaskWaitingOn | undefined {
+  for (const blocker of facts.blockedBy ?? []) {
+    if (blocker.resolved === false) continue
+    if (blocker.execution === undefined || blocker.execution === 'done') continue
+    // A dropped prerequisite is terminal but never satisfied: it is not a
+    // self-healing wait. Cancelling a ticket cascades its dependents to
+    // `blocked(prerequisite-dropped)`, which is what surfaces them to a person.
+    if (blocker.execution === 'dropped') continue
+    const ref = `${blocker.taskId ?? blocker.raw ?? ''}`.trim()
+    if (ref !== '') return { kind: 'ticket', ref }
+  }
+  const feature = typeof facts.feature === 'string' ? facts.feature.trim() : ''
+  if (feature !== '') return { kind: 'feature', ref: feature }
+  // "Has work but no slot" is waiting too, never a separate `queued` stage.
+  if (facts.ready === true && facts.slotAvailable === false) return { kind: 'slot', ref: '' }
+  return undefined
 }
 
 function allowedNeed(value: unknown): value is ReportNeed {
@@ -123,23 +239,30 @@ function declaredNeeds(needs: readonly string[] | undefined): Set<ReportNeed> {
 }
 
 /**
- * Derive one Task stage from its execution state, latest Report status, and
- * structured needs.
+ * Derive one Task stage from its execution state, latest Report status,
+ * structured needs, and any known self-healing wait condition.
  *
- * `draft` (not finalised yet), `pending` (waiting on dependencies), and
- * `running` are never `person`. A `done` ticket is always `ended`. A Report
+ * `draft` (not finalised yet), `pending` without waiting evidence, and
+ * `running` are never `person`. A `done` ticket is always `ended`. A known
+ * `waitingOn` is `waiting` before every Report-driven person rule. A Report
  * without structured `needs` falls back to the execution state / Report status
  * so old tickets need no backfill.
- * @param input - the three derivation inputs.
- * @returns the stage and, for `person`, the human action it waits for.
+ * @param input - execution, Report facts, and the optional waiting condition.
+ * @returns the stage plus the wait reason (`waitsFor` for person, `waitingOn` for waiting).
  */
 export function deriveTaskStage(input: TaskStageInput): TaskStageResult {
   const execution = typeof input.execution === 'string' ? input.execution : ''
-  if (execution === 'done') return { stage: 'ended' }
+  // A dropped ticket is the human decision not to build it: a terminal state
+  // like done, never a person row and never dispatchable.
+  if (execution === 'done' || execution === 'dropped') return { stage: 'ended' }
   // A draft is not finalised yet: legacy Report status/needs cannot make it person.
   if (execution === 'draft') return { stage: 'idle' }
-  if (execution === 'pending') return { stage: 'idle' }
   if (execution === 'running') return { stage: 'working' }
+  // A self-healing wait is checked before every person rule: a ticket that also
+  // carries blocked traces must not be reported as waiting for a person.
+  const waitingOn = normalizeWaitingOn(input.waitingOn)
+  if (waitingOn !== undefined) return { stage: 'waiting', waitingOn }
+  if (execution === 'pending') return { stage: 'idle' }
   // An invalid/unknown execution state is not a trustworthy person signal.
   if (!(EXECUTION_STATES as readonly string[]).includes(execution)) return { stage: 'idle' }
 
@@ -171,10 +294,15 @@ export type NeedYouRowKind = 'derived' | 'ticket'
  * never dispatched again. `integration-conflict` means a merge conflict
  * stopped integration: the merge was aborted, the Task's own commits are
  * preserved, and a person must resolve the conflict before the integration can
- * be requeued. A `blocked` Task without either marker (for example a Worker's
- * own blocked Report) has no cause here.
+ * be requeued. `prerequisite-dropped` means a prerequisite was cancelled: the
+ * condition can never become true, so the Task must be redefined or cancelled
+ * by the Domain Lead instead of waiting. A `blocked` Task without any marker
+ * (for example a Worker's own blocked Report) has no cause here.
  */
-export type TaskBlockedCause = 'verification-failed' | 'integration-conflict'
+export type TaskBlockedCause =
+  | 'verification-failed'
+  | 'integration-conflict'
+  | 'prerequisite-dropped'
 
 /**
  * Guidance category of one `need-you` row. The ticket categories match the
@@ -187,6 +315,7 @@ export type NeedYouHintKind =
   | 'needs-decision'
   | 'blocked'
   | 'conflict'
+  | 'prerequisite-dropped'
   | 'failed'
   | 'review'
   | 'derived'
@@ -198,6 +327,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     'needs-decision': 'Answer in this conversation; the ticket returns to pending after the answer.',
     blocked: 'Resolve it, or change the ticket and rerun.',
     conflict: 'Resolve the merge conflict first, then requeue the integration (requeue_integration).',
+    'prerequisite-dropped': 'Its prerequisite was cancelled, so it can never run: redefine the ticket or cancel it too.',
     failed: 'Fix the failure, or change the ticket and rerun.',
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
@@ -207,6 +337,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
     blocked: '处置（resolve），或改票后重跑。',
     conflict: '先解合并冲突，再用 requeue_integration 把票推回待集成。',
+    'prerequisite-dropped': '前置票已取消，这张票永远无法开跑：请重新定义它，或一并取消。',
     failed: '修复失败原因，或改票后重跑。',
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
@@ -240,6 +371,7 @@ export function needYouTicketKind(
   if (task.waitsFor === 'review') return 'review'
   if (task.execution === 'failed') return 'failed'
   if (task.blockedCause === 'integration-conflict') return 'conflict'
+  if (task.blockedCause === 'prerequisite-dropped') return 'prerequisite-dropped'
   return 'blocked'
 }
 

@@ -6,8 +6,11 @@ import { test } from 'node:test'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  CHECK_CANDIDATE_THRESHOLD,
+  REPAIR_CAUSES,
   REPAIR_REQUEST_KINDS,
   RepairRequestStore,
+  convertRepairRequest,
   openMajorRepairRequests,
   repairRequestKey,
   repairRequestStatePath,
@@ -15,6 +18,7 @@ import {
   settleRepairRequest,
 } from '../src/repair-requests.js'
 import type {
+  RepairRequest,
   RepairRequestActor,
   RepairRequestState,
 } from '../src/repair-requests.js'
@@ -516,5 +520,518 @@ test('requestRepair refuses unknown input with a readable reason', async () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+})
+
+test('repair requests carry cause and files: empty is accepted but never counted, five causes aggregate, path lookup works', async () => {
+  await withHome('repair-cause', async (home) => {
+    const store = new RepairRequestStore()
+    const causes = [...REPAIR_CAUSES]
+    for (const [index, cause] of causes.entries()) {
+      await store.run(async (state) => requestRepair(state, {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        task: `alpha/0${index + 1}`,
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: `Observed ${cause} failure.`,
+        evidence: 'evidence',
+        suggestion: 'suggestion',
+        cause,
+        files: [`src/module-${index + 1}.ts`, 'shared/common.ts'],
+        actor: controller,
+        now: NOW + index * 1000,
+      }))
+    }
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/09',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'The cause was not determined.',
+      actor: controller,
+      now: NOW + 9000,
+    }))
+
+    const state = await store.read()
+    const unclassified = Object.values(state.requests).find(request => request.task === 'alpha/09')
+    assert.ok(unclassified)
+    assert.equal(unclassified.cause, '', 'a request without a cause is accepted as unclassified')
+    assert.deepEqual(unclassified.files, [], 'files is readable as an empty array')
+
+    const aggregation = await store.aggregate()
+    assert.equal(aggregation.total, 5)
+    assert.deepEqual(aggregation.counts, {
+      environment: 1,
+      definition: 1,
+      code: 1,
+      race: 1,
+      other: 1,
+    }, 'each of the five legal causes gets its own count; the empty cause appears nowhere')
+
+    const byFile = await store.byFile('./src/module-3.ts')
+    assert.deepEqual(byFile.map(request => request.task), ['alpha/03'])
+    assert.equal(byFile[0]?.cause, 'code')
+    assert.equal((await store.byFile('shared/common.ts')).length, 5)
+    assert.deepEqual(await store.byFile('src/unknown.ts'), [])
+
+    assert.deepEqual(await store.aggregate({ files: ['src/module-3.ts'] }), {
+      total: 1,
+      counts: { code: 1 },
+    })
+    assert.equal((await store.aggregate({ files: [] })).total, 5, 'an empty files filter is not a filter')
+
+    await assert.rejects(
+      store.run(async (state) => requestRepair(state, {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        task: 'alpha/10',
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: 'Unknown cause attempt.',
+        cause: 'hardware',
+        actor: controller,
+      })),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /Unknown cause "hardware"/u)
+        for (const cause of REPAIR_CAUSES) assert.match(error.message, new RegExp(cause, 'u'))
+        assert.match(error.message, /empty \(unclassified\)/u)
+        assert.equal((error as { code?: string }).code, 'invalid-request')
+        return true
+      },
+    )
+    const afterReject = await store.read()
+    assert.equal(
+      Object.values(afterReject.requests).some(request => request.task === 'alpha/10'),
+      false,
+      'the rejected write added no record',
+    )
+    assert.equal(Object.keys(afterReject.requests).length, 6, 'the rejected write changed nothing')
+
+    // A refresh without attribution keeps the stored classification; an explicit
+    // value replaces it. Refreshing must never silently erase a person's cause.
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Refreshed observation.',
+      actor: controller,
+      now: NOW + 20000,
+    }))
+    const preserved = Object.values((await store.read()).requests).find(request => request.task === 'alpha/01')
+    assert.equal(preserved?.cause, 'environment')
+    assert.deepEqual(preserved?.files, ['src/module-1.ts', 'shared/common.ts'])
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Refreshed with a new cause.',
+      cause: 'race',
+      files: ['src/module-1.ts'],
+      actor: controller,
+      now: NOW + 30000,
+    }))
+    const replaced = Object.values((await store.read()).requests).find(request => request.task === 'alpha/01')
+    assert.equal(replaced?.cause, 'race')
+    assert.deepEqual(replaced?.files, ['src/module-1.ts'])
+  })
+})
+
+test('an illegal stored cause degrades to unclassified on read and never breaks aggregation or path lookup', async () => {
+  await withHome('repair-cause-degrade', async () => {
+    const store = new RepairRequestStore()
+    const created = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Observed code failure.',
+      cause: 'code',
+      files: ['src/degraded.ts'],
+      actor: controller,
+      now: NOW,
+    }))
+    const target = repairRequestStatePath()
+    const parsed = JSON.parse(await readFile(target, 'utf8')) as RepairRequestState
+    parsed.requests[created.request.id]!.cause = 'hardware' as never
+    await writeFile(target, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
+
+    const reread = await new RepairRequestStore().read()
+    assert.equal(reread.requests[created.request.id]?.cause, '', 'an unknown stored value reads as unclassified')
+    assert.deepEqual(await new RepairRequestStore().aggregate(), {
+      total: 0,
+      counts: {},
+    })
+    assert.deepEqual(
+      (await new RepairRequestStore().byFile('src/degraded.ts')).map(request => request.id),
+      [created.request.id],
+      'files remain readable even when the cause degraded',
+    )
+  })
+})
+
+/**
+ * Create one repair request in the check-candidate fixture shape. Different
+ * `task`s keep the ledger de-duplication key distinct while cause + files stay
+ * shared, which is exactly one recurring class.
+ */
+async function seedCandidate(
+  store: RepairRequestStore,
+  options: {
+    workspace?: string
+    feature?: string
+    task: string
+    cause?: string
+    files?: string[]
+    at?: number
+  },
+): Promise<RepairRequest> {
+  const created = await store.run(async (state) => requestRepair(state, {
+    workspace: options.workspace ?? '/ws/one',
+    feature: options.feature ?? 'alpha',
+    task: options.task,
+    kind: 'ticket',
+    risk: 'routine',
+    phenomenon: `Recurring failure on ${options.task}.`,
+    cause: options.cause ?? 'code',
+    files: options.files ?? ['src/a.ts'],
+    actor: controller,
+    now: options.at ?? NOW,
+  }))
+  return created.request
+}
+
+test('three same-cause same-file requests become one check candidate; two do not', async () => {
+  await withHome('check-candidate-threshold', async () => {
+    const store = new RepairRequestStore()
+    const first = await seedCandidate(store, {
+      task: 'alpha/01',
+      files: ['src/b.ts', 'src/a.ts', './src/a.ts'],
+      at: NOW,
+    })
+    const second = await seedCandidate(store, {
+      task: 'alpha/02',
+      files: ['src/a.ts', 'src/b.ts'],
+      at: NOW + 1000,
+    })
+    assert.deepEqual(await store.checkCandidates(), [], 'two occurrences stay below the threshold')
+
+    const third = await seedCandidate(store, {
+      task: 'alpha/03',
+      files: ['src/b.ts', 'src/a.ts', 'src/b.ts'],
+      at: NOW + 2000,
+    })
+
+    const rows = await store.checkCandidates()
+    assert.equal(rows.length, 1)
+    const row = rows[0]!
+    assert.equal(row.workspace, '/ws/one')
+    assert.equal(row.cause, 'code')
+    assert.deepEqual(
+      row.files,
+      ['src/a.ts', 'src/b.ts'],
+      'file order, duplicates and a leading ./ never split a class',
+    )
+    assert.equal(row.count, CHECK_CANDIDATE_THRESHOLD)
+    assert.deepEqual(
+      row.sources.map(source => source.requestId),
+      [third.id, second.id, first.id],
+      'every occurrence is a source, newest first',
+    )
+    assert.deepEqual(row.sources.map(source => source.ticket), ['alpha/03', 'alpha/02', 'alpha/01'])
+    assert.deepEqual(row.sources.map(source => source.feature), ['alpha', 'alpha', 'alpha'])
+    assert.equal(row.latestAt, new Date(NOW + 2000).toISOString(), 'the row carries the latest occurrence time')
+    assert.deepEqual(await store.checkCandidates({ workspace: '/ws/one' }), rows)
+    assert.deepEqual(await store.checkCandidates({ workspace: '/ws/other' }), [])
+
+    // Unclassified requests never form a class, even at the threshold.
+    for (let index = 0; index < 3; index += 1) {
+      await store.run(async (state) => requestRepair(state, {
+        workspace: '/ws/one',
+        feature: 'alpha',
+        task: `alpha/1${index}`,
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: 'The cause is unknown.',
+        files: ['src/unknown.ts'],
+        actor: controller,
+        now: NOW + 3000 + index,
+      }))
+    }
+    assert.equal(
+      (await store.checkCandidates()).length,
+      1,
+      'unclassified records never enter the list',
+    )
+  })
+})
+
+test('the same cause with different files stays a different class', async () => {
+  await withHome('check-candidate-files', async () => {
+    const store = new RepairRequestStore()
+    await seedCandidate(store, { task: 'alpha/01', files: ['src/a.ts'], at: NOW })
+    await seedCandidate(store, { task: 'alpha/02', files: ['src/a.ts'], at: NOW + 1000 })
+    await seedCandidate(store, { task: 'alpha/03', files: ['src/b.ts'], at: NOW + 2000 })
+    await seedCandidate(store, { task: 'alpha/04', files: ['src/b.ts'], at: NOW + 3000 })
+    assert.deepEqual(await store.checkCandidates(), [], 'two classes of two are below the threshold')
+
+    await seedCandidate(store, { task: 'alpha/05', files: ['src/b.ts'], at: NOW + 4000 })
+    const rows = await store.checkCandidates()
+    assert.equal(rows.length, 1)
+    assert.deepEqual(rows[0]!.files, ['src/b.ts'])
+    assert.equal(rows[0]!.count, CHECK_CANDIDATE_THRESHOLD)
+  })
+})
+
+test('filling convertedTo on one member retires the class; clearing it brings the class back', async () => {
+  await withHome('check-candidate-convert', async () => {
+    const store = new RepairRequestStore()
+    const target = await seedCandidate(store, { task: 'alpha/01', files: ['src/a.ts'], at: NOW })
+    await seedCandidate(store, { task: 'alpha/02', files: ['src/a.ts'], at: NOW + 1000 })
+    await seedCandidate(store, { task: 'alpha/03', files: ['src/a.ts'], at: NOW + 2000 })
+    assert.equal((await store.checkCandidates()).length, 1)
+
+    // The controller and a foreign Domain Lead may not record the exit.
+    await assert.rejects(
+      store.run(async (state) => convertRepairRequest(state, {
+        id: target.id,
+        convertedTo: 'check/code-a',
+        actor: controller,
+        workspaceMainSessionId: 'planning-session',
+      })),
+      /Only the owning Workspace Domain Lead may settle/u,
+    )
+    await assert.rejects(
+      store.run(async (state) => convertRepairRequest(state, {
+        id: target.id,
+        convertedTo: 'check/code-a',
+        actor: otherPlanner,
+        workspaceMainSessionId: 'planning-session',
+      })),
+      /not other-planning/u,
+    )
+    await assert.rejects(
+      store.run(async (state) => convertRepairRequest(state, {
+        id: 'missing-request',
+        convertedTo: 'check/code-a',
+        actor: planner,
+        workspaceMainSessionId: 'planning-session',
+      })),
+      /No repair request "missing-request" is recorded/u,
+    )
+    await assert.rejects(
+      store.run(async (state) => convertRepairRequest(state, {
+        id: target.id,
+        convertedTo: 'check/two\nlines',
+        actor: planner,
+        workspaceMainSessionId: 'planning-session',
+      })),
+      /single-line/u,
+    )
+    assert.equal((await store.checkCandidates()).length, 1, 'a refused conversion changes nothing')
+
+    await store.run(async (state) => convertRepairRequest(state, {
+      id: target.id,
+      convertedTo: 'check/code-a',
+      actor: planner,
+      workspaceMainSessionId: 'planning-session',
+    }))
+    assert.deepEqual(
+      await store.checkCandidates(),
+      [],
+      'one filled pointer retires the whole (cause, files) class',
+    )
+    const stored = (await store.read()).requests[target.id]
+    assert.equal(stored?.convertedTo, 'check/code-a')
+    assert.equal(stored?.status, 'open', 'recording the exit never settles or reopens the request')
+
+    // The pointer is the only credential: clearing it puts the class back.
+    await store.run(async (state) => convertRepairRequest(state, {
+      id: target.id,
+      convertedTo: '',
+      actor: planner,
+      workspaceMainSessionId: 'planning-session',
+    }))
+    assert.equal((await store.checkCandidates()).length, 1)
+    assert.equal((await store.read()).requests[target.id]?.convertedTo, undefined)
+  })
+})
+
+test('settling with convertedTo retires only that class', async () => {
+  await withHome('check-candidate-settle-convert', async () => {
+    const store = new RepairRequestStore()
+    const target = await seedCandidate(store, { task: 'alpha/01', files: ['src/a.ts'], at: NOW })
+    await seedCandidate(store, { task: 'alpha/02', files: ['src/a.ts'], at: NOW + 1000 })
+    await seedCandidate(store, { task: 'alpha/03', files: ['src/a.ts'], at: NOW + 2000 })
+    await seedCandidate(store, { task: 'alpha/04', cause: 'race', files: ['src/b.ts'], at: NOW + 3000 })
+    await seedCandidate(store, { task: 'alpha/05', cause: 'race', files: ['src/b.ts'], at: NOW + 4000 })
+    await seedCandidate(store, { task: 'alpha/06', cause: 'race', files: ['src/b.ts'], at: NOW + 5000 })
+    assert.equal((await store.checkCandidates()).length, 2)
+
+    let rejectedState: RepairRequestState | undefined
+    await assert.rejects(store.run(async (state) => {
+      rejectedState = state
+      return settleRepairRequest(state, {
+        id: target.id,
+        status: 'accepted',
+        actor: planner,
+        workspaceMainSessionId: 'planning-session',
+        resolution: 'Added the missing check.',
+        convertedTo: 'check/two\nlines',
+        now: NOW + 6000,
+      })
+    }), /single-line/u)
+    assert.equal(
+      rejectedState?.requests[target.id]?.status,
+      'open',
+      'a refused conversion leaves the request untouched',
+    )
+
+    await store.run(async (state) => settleRepairRequest(state, {
+      id: target.id,
+      status: 'accepted',
+      actor: planner,
+      workspaceMainSessionId: 'planning-session',
+      resolution: 'Added the missing check.',
+      convertedTo: 'check/code-a',
+      now: NOW + 6000,
+    }))
+    const rows = await store.checkCandidates()
+    assert.deepEqual(rows.map(row => row.cause), ['race'])
+    const stored = (await store.read()).requests[target.id]
+    assert.equal(stored?.convertedTo, 'check/code-a')
+    assert.equal(stored?.status, 'accepted')
+  })
+})
+
+test('check candidates are aggregated per Workspace and never mixed', async () => {
+  await withHome('check-candidate-workspace', async () => {
+    const store = new RepairRequestStore()
+    for (let index = 0; index < 3; index += 1) {
+      await seedCandidate(store, {
+        workspace: '/ws/one',
+        task: `alpha/0${index + 1}`,
+        files: ['src/shared.ts'],
+        at: NOW + index * 1000,
+      })
+      await seedCandidate(store, {
+        workspace: '/ws/two',
+        feature: 'beta',
+        task: `beta/0${index + 1}`,
+        files: ['src/shared.ts'],
+        at: NOW + 10_000 + index * 1000,
+      })
+    }
+    const rows = await store.checkCandidates()
+    assert.deepEqual(
+      rows.map(row => [row.workspace, row.count]),
+      [['/ws/two', 3], ['/ws/one', 3]],
+      'identical cause + files in another Workspace is its own class, not merged',
+    )
+    const one = await store.checkCandidates({ workspace: '/ws/one' })
+    assert.equal(one.length, 1)
+    assert.equal(one[0]!.workspace, '/ws/one')
+    assert.deepEqual(
+      one[0]!.sources.map(source => source.ticket),
+      ['alpha/03', 'alpha/02', 'alpha/01'],
+      'a filtered read only carries that Workspace sources',
+    )
+    assert.deepEqual(await store.checkCandidates({ workspace: '/ws/three' }), [])
+  })
+})
+
+test('reading the check-candidate list never creates or rewrites the ledger', async () => {
+  await withHome('check-candidate-readonly', async (home) => {
+    const target = repairRequestStatePath()
+    const store = new RepairRequestStore()
+    assert.deepEqual(await store.checkCandidates(), [], 'a missing ledger reads as an empty list')
+    await assert.rejects(readFile(target, 'utf8'), /ENOENT/u)
+
+    await seedCandidate(store, { task: 'alpha/01', at: NOW })
+    await seedCandidate(store, { task: 'alpha/02', at: NOW + 1000 })
+    await seedCandidate(store, { task: 'alpha/03', at: NOW + 2000 })
+    const before = await readFile(target, 'utf8')
+    const first = await store.checkCandidates()
+    assert.equal(first.length, 1)
+    assert.deepEqual(
+      await new RepairRequestStore().checkCandidates(),
+      first,
+      'a fresh store reads the same list',
+    )
+    assert.equal(
+      await readFile(target, 'utf8'),
+      before,
+      'reading the list leaves the ledger byte-identical',
+    )
+    assert.deepEqual(
+      (await readdir(join(home, 'data', 'dsh-superagent-workbench'))).sort(),
+      ['repair-requests.json'],
+      'reading creates no side files',
+    )
+  })
+})
+
+test('a stored convertedTo survives a fresh read, degrades to one line, and a blank value means not governed', async () => {
+  await withHome('repair-converted-to', async () => {
+    const store = new RepairRequestStore()
+    const governed = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'A merge conflict was caused by a concurrent head move.',
+      cause: 'race',
+      files: ['src/race.ts'],
+      actor: controller,
+      now: NOW,
+    }))
+    const blank = await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/02',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Still open.',
+      actor: controller,
+      now: NOW + 1000,
+    }))
+    await store.run(async (state) => {
+      state.requests[governed.request.id]!.convertedTo = '「验证期 HEAD 移动」修复\nsecond line'
+      state.requests[blank.request.id]!.convertedTo = '   '
+    })
+
+    const reread = await new RepairRequestStore().read()
+    assert.equal(
+      reread.requests[governed.request.id]?.convertedTo,
+      '「验证期 HEAD 移动」修复 second line',
+      'a multi-line stored value degrades to one readable line',
+    )
+    assert.equal(
+      reread.requests[blank.request.id]?.convertedTo,
+      undefined,
+      'a blank convertedTo means the class is not governed',
+    )
+
+    // A refresh without a conversion keeps the person-supplied value.
+    await store.run(async (state) => requestRepair(state, {
+      workspace: '/ws/one',
+      feature: 'alpha',
+      task: 'alpha/01',
+      kind: 'ticket',
+      risk: 'routine',
+      phenomenon: 'Refreshed observation.',
+      actor: controller,
+      now: NOW + 2000,
+    }))
+    const refreshed = (await store.read()).requests[governed.request.id]
+    assert.equal(refreshed?.convertedTo, '「验证期 HEAD 移动」修复 second line')
   })
 })

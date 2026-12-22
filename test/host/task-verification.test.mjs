@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { after, before, test } from 'node:test'
@@ -86,6 +86,13 @@ if (mode === 'fail') {
   process.stdout.write('  ✖ adds numbers (0.2ms)\\n')
   process.stdout.write('ℹ fail 1\\n')
   process.stdout.write('\\n✖ failing tests:\\n\\ntest at test/host/demo.test.mjs:12:1\\n✖ adds numbers (0.2ms)\\n  AssertionError [ERR_ASSERTION]: expected 2 to equal 3\\n')
+  process.stderr.write('verification failed intentionally for ' + slot + '\\n')
+  process.exit(1)
+}
+if (mode === 'fail-dirty') {
+  // A genuine code failure that also leaves the worktree dirty: the non-zero
+  // exit keeps deciding the verdict.
+  writeFileSync(join(cwd, 'verify-dirty.txt'), 'left behind by verification\\n')
   process.stderr.write('verification failed intentionally for ' + slot + '\\n')
   process.exit(1)
 }
@@ -300,6 +307,71 @@ test('runs the configured verification after each integration and continues the 
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false)
 })
 
+test('a running verification exposes its phase, heartbeat and output tail on the queue request', async () => {
+  const provider = nextProvider('activity')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-activity', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { default: 'gate-once' })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const started = startRun(agent, grantId, [runPlan('demo', '01')])
+
+  const queueFile = join(host.home, 'data', 'dsh-superagent-workbench', 'integration-queue.json')
+  const readQueue = async () => {
+    try {
+      return JSON.parse(await readFile(queueFile, 'utf8'))
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return { version: 1, workspaces: {} }
+      }
+      throw error
+    }
+  }
+  let verifyingRequest
+  await waitForCondition(async () => {
+    const state = await readQueue()
+    const requests = Object.values(state.workspaces).flatMap(workspaceState => workspaceState.requests)
+    verifyingRequest = requests.find(request => request.kind === 'integrate' && request.phase === 'verifying')
+    return verifyingRequest !== undefined
+  }, 'the queue request to report its verifying phase')
+
+  assert.equal(verifyingRequest.status, 'running')
+  assert.match(verifyingRequest.detail ?? '', /verify/u,
+    'the stage detail names the verification command being run')
+  assert.ok(verifyingRequest.heartbeatAt !== undefined, 'the verifying stage refreshes the heartbeat')
+
+  // Detailed progress lands on the run record as a non-context line.
+  const runsFile = join(host.home, 'data', 'dsh-superagent-workbench', 'runs.json')
+  const runState = JSON.parse(await readFile(runsFile, 'utf8'))
+  const record = Object.values(runState.runs).find(candidate => candidate.feature === 'demo')
+  assert.ok(record)
+  const lines = (record.progress.activity ?? []).map(entry => entry.text)
+  assert.ok(lines.some(line => /\[queue\] integrate demo\/01 → verifying/.test(line)),
+    `the run records the stage transition: ${lines.join(' | ')}`)
+  const userTexts = agent.session.snapshotEvents()
+    .filter(event => event.type === 'user/message')
+    .map(event => event.data.content.map(block => block.text ?? '').join(''))
+  assert.equal(userTexts.some(text => text.includes('[queue]')), false,
+    'the progress lines never become a model-visible message')
+
+  await writeFile(join(workspace, '.verify-gate'), '1\n', 'utf8')
+  const result = await started
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'completed')
+
+  const finishedState = await readQueue()
+  const finished = Object.values(finishedState.workspaces)
+    .flatMap(workspaceState => workspaceState.requests)
+    .find(request => request.kind === 'integrate' && request.task === 'demo/01')
+  assert.equal(finished?.phase, 'done', 'a settled request carries the terminal stage')
+  assert.match(finished?.outputTail ?? '', /verify repo-a mode=/u,
+    'the tail keeps the verification output after the request settles')
+  assert.equal((finished?.outputTail ?? '').split('\n').length <= 20, true,
+    'the tail is bounded by the configured line count')
+})
+
 test('a verification failure blocks the ticket, stops the run, and preserves the merged commit and scene', async () => {
   const provider = nextProvider('fail')
   registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
@@ -367,7 +439,7 @@ test('an unconfigured repository does not run verification and integrates as bef
   assert.match(ticket, /^\*\*Execution:\*\* done$/m)
 })
 
-test('verification that leaves the requirement worktree dirty is reported and does not pass', async () => {
+test('a passing verification that leaves the requirement worktree dirty is superseded, not failed', async () => {
   const provider = nextProvider('dirty')
   registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
   const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-dirty', ['repo-a'], provider)
@@ -379,14 +451,146 @@ test('verification that leaves the requirement worktree dirty is reported and do
   const result = await startRun(agent, grantId, [runPlan('demo', '01')])
   assert.equal(result.isError, false, result.text)
   assert.equal(result.result.value.status, 'stopped')
-  assert.equal(result.result.value.stopReason, 'verification-failed')
+  assert.equal(result.result.value.stopReason, 'verification-superseded',
+    'a worktree dirtied by a concurrent change is never verification-failed')
+  assert.match(result.result.value.stopMessage, /not a code failure/)
+  assert.match(result.result.value.stopMessage, /exitCode: 0/)
+  assert.match(result.result.value.stopMessage, /verify-dirty\.txt/)
 
   const ticket = await readFile(ticketPath, 'utf8')
   assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
-  assert.match(ticket, /not clean after verification/)
-  assert.match(ticket, /verify-dirty\.txt/)
+  assert.match(ticket, /Post-integration verification superseded/)
+  assert.doesNotMatch(ticket, /Post-integration verification failed/)
+  const verification = executionEntries(ticket).find(entry => entry.reference === 'verification:demo/01')
+  assert.ok(verification, 'the ticket carries the verification Execution record')
+  assert.equal(verification.status, 'blocked')
+  assert.match(verification.summary, /exitCode: 0/, 'the record names the passing exit code')
+  assert.match(verification.summary, /changed files: .*verify-dirty\.txt/, 'the record names the changed file')
+  assert.match(verification.summary, /not a code failure/, 'the record says this is not a code failure')
   assert.equal(await pathExists(join(workspace, 'repo-a', 'verify-dirty.txt')), true,
     'the dirty scene is reported and preserved, not cleaned or counted as passed')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), true,
+    'the merged scene and the task worktree are preserved, not rolled back')
+})
+
+test('a superseded dirty-worktree verification re-runs once and reaches done with verification and integration evidence', async () => {
+  const provider = nextProvider('dirty-rerun')
+  const workerStarts = []
+  const worker = scriptedWorker({
+    'demo/01': { onStart(info) { workerStarts.push(info.taskId) } },
+  })
+  registerAdapter(provider, scriptedMain({ worker }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-dirty-rerun', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'dirty' })
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.status, 'stopped')
+  assert.equal(first.result.value.stopReason, 'verification-superseded')
+  assert.equal(workerStarts.length, 1)
+  const mergeHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a'],
+    'the first dirty verdict did not re-run the command inside the same pass')
+
+  // The concurrent change is reverted, so the worktree is clean again: the
+  // next authorization spends the one verification-only re-run.
+  await unlink(join(requirement, 'verify-dirty.txt'))
+  await setVerifyControl(workspace, { default: 'pass' })
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'completed', second.result.value.stopMessage ?? '')
+  assert.equal(workerStarts.length, 1, 'the verification-only re-run dispatches no Worker')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), mergeHead, 'nothing is merged again')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the Host re-ran the verification exactly once')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* done$/m)
+  const entries = executionEntries(ticket)
+  assert.equal(entries.filter(entry => entry.status === 'done'
+    && entry.reference === 'verification:demo/01').length, 1,
+  'the passing re-run records the verification evidence')
+  assert.equal(entries.filter(entry => entry.status === 'done'
+    && entry.reference === 'integration:demo/01').length, 1,
+  'the passing re-run also records the integration evidence the first run could not write')
+  assert.equal(runGit(['status', '--porcelain'], requirement).trim(), '')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), false,
+    'the task worktree is cleaned up once the re-run passes')
+})
+
+test('two consecutive dirty-worktree verdicts fall back to failed and preserve the scene', async () => {
+  const provider = nextProvider('dirty-twice')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-dirty-twice', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  const requirement = join(workspace, 'repo-a')
+  await setVerifyControl(workspace, { default: 'dirty' })
+
+  await followupUser(agent, 'run this feature')
+  const firstGrant = await issueGrant(agent, 'demo')
+  const first = await startRun(agent, firstGrant, [runPlan('demo', '01')])
+  assert.equal(first.isError, false, first.text)
+  assert.equal(first.result.value.stopReason, 'verification-superseded')
+  const mergeHead = runGit(['rev-parse', 'HEAD'], requirement).trim()
+
+  // The one automatic re-run starts from a clean worktree and is dirtied again:
+  // the bounded fallback must report a failure, not another supersede.
+  await unlink(join(requirement, 'verify-dirty.txt'))
+  await followupUser(agent, 'run this feature')
+  const secondGrant = await issueGrant(agent, 'demo')
+  const second = await startRun(agent, secondGrant, [])
+  assert.equal(second.isError, false, second.text)
+  assert.equal(second.result.value.status, 'stopped')
+  assert.equal(second.result.value.stopReason, 'verification-failed',
+    'the second consecutive dirty-worktree verdict is the bounded failure fallback')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  const verifications = executionEntries(ticket).filter(entry => entry.reference === 'verification:demo/01')
+  assert.equal(verifications.length, 2, 'the dirty verdict and its one re-run are both recorded')
+  const fallback = verifications[1]
+  assert.equal(fallback.status, 'blocked')
+  assert.match(fallback.summary, /Post-integration verification failed for Task demo\/01/)
+  assert.match(fallback.summary, /exitCode: 0/, 'the fallback still carries the passing exit code')
+  assert.match(fallback.summary, /changed files: .*verify-dirty\.txt/, 'the fallback still names the changed file')
+  assert.match(fallback.summary, /automatic re-run also found the worktree dirty/)
+  assert.doesNotMatch(fallback.summary, /superseded/, 'the fallback is a failure, not another rerun state')
+  assert.equal(await pathExists(join(requirement, 'verify-dirty.txt')), true,
+    'the dirty scene is preserved for the person who must clean it')
+  assert.equal(runGit(['rev-parse', 'HEAD'], requirement).trim(), mergeHead, 'the merged commit is preserved')
+  assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees', '01-build-widget')), true,
+    'the task worktree is preserved')
+  assert.deepEqual(await verificationRuns(workspace), ['repo-a', 'repo-a'],
+    'the Host re-ran verification only once before falling back to failed')
+})
+
+test('a non-zero exit still judges failed even when the worktree is dirty', async () => {
+  const provider = nextProvider('fail-dirty')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('verify-fail-dirty', ['repo-a'], provider)
+  const ticketPath = await writeTicket(workspace, 'demo', '01-build-widget.md', ticketBody('01', 'Build widget'))
+  await setVerifyControl(workspace, { default: 'fail-dirty' })
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await startRun(agent, grantId, [runPlan('demo', '01')])
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'verification-failed',
+    'a genuine non-zero exit is never re-labelled as superseded')
+
+  const ticket = await readFile(ticketPath, 'utf8')
+  assert.match(ticket, /^\*\*Execution:\*\* blocked$/m)
+  assert.match(ticket, /Post-integration verification failed/)
+  assert.match(ticket, /verification failed intentionally/)
+  assert.match(ticket, /not clean after verification/, 'the dirty detail is still reported')
+  assert.doesNotMatch(ticket, /superseded/)
 })
 
 test('a verification timeout blocks the ticket with a readable reason', async () => {

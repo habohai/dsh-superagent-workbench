@@ -1,0 +1,587 @@
+import assert from 'node:assert/strict'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import {
+  IntegrationQueue,
+  integrationQueueOutputTail,
+  isIntegrationQueueTerminal,
+} from '../src/integration-queue.js'
+import type {
+  IntegrationQueueProgressReporter,
+  IntegrationQueueRequest,
+  IntegrationQueueStatus,
+} from '../src/integration-queue.js'
+import {
+  RUN_PROGRESS_ACTIVITY_LIMIT,
+  appendRunProgressActivity,
+  emptyRunProgress,
+} from '../src/workspace-run/plan.js'
+import { createIntegrationQueue } from '../src/workspace-run/integration-queue.js'
+import { createRunStateHelpers } from '../src/workspace-run/run-state.js'
+import type { WorkspaceRunExecution } from '../src/workspace-run/run-state.js'
+import type {
+  ActiveRunControl,
+  SettledDispatch,
+  WorkspaceRunTaskPlan,
+  WorkspaceRunTaskResult,
+} from '../src/workspace-run/contracts.js'
+import type { SchedulingWakeClock } from '../src/scheduling-wake.js'
+import type { TaskView } from '../src/task-operations.js'
+
+/** A manual clock: timers fire only when the test advances time. */
+class FakeClock implements SchedulingWakeClock {
+  private time = 0
+  private nextId = 1
+  private readonly timers = new Map<number, { at: number; handler: () => void }>()
+
+  setTimeout(handler: () => void, ms: number): unknown {
+    const id = this.nextId++
+    this.timers.set(id, { at: this.time + ms, handler })
+    return id
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.timers.delete(handle as number)
+  }
+
+  async advance(ms: number): Promise<void> {
+    this.time += ms
+    let fired = true
+    while (fired) {
+      fired = false
+      for (const [id, timer] of [...this.timers.entries()].sort((left, right) => left[1].at - right[1].at)) {
+        if (timer.at > this.time) continue
+        this.timers.delete(id)
+        timer.handler()
+        fired = true
+      }
+      await settle()
+    }
+  }
+}
+
+/** Let pending promise callbacks run without advancing fake time. */
+async function settle(): Promise<void> {
+  for (let index = 0; index < 5; index += 1) {
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
+
+/** Wait for a persisted request status, since the pump's store writes are async. */
+async function waitForStatus(
+  queue: IntegrationQueue,
+  id: string,
+  status: IntegrationQueueStatus,
+): Promise<IntegrationQueueRequest> {
+  const deadline = Date.now() + 2_000
+  while (Date.now() < deadline) {
+    const request = await queue.get(id)
+    if (request?.status === status) return request
+    await new Promise<void>(resolve => setTimeout(resolve, 5))
+  }
+  const request = await queue.get(id)
+  assert.equal(request?.status, status, `request ${id} reaches ${status}`)
+  return request!
+}
+
+/** A verification-blocked ticket the queue consumer records results for. */
+function blockedTask(execution = 'blocked'): TaskView {
+  return {
+    id: 'demo/01',
+    feature: 'demo',
+    number: '01',
+    title: 'Task 01',
+    file: '.scratch/demo/issues/01-task.md',
+    execution,
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [],
+    errors: [],
+    stage: 'person',
+    waitsFor: 'blocked',
+  }
+}
+
+interface RequestWaiter {
+  resolve: (request: IntegrationQueueRequest) => void
+  reject: (error: unknown) => void
+  signal?: AbortSignal
+}
+
+/** A fake serial queue: requests stay `running` until the test completes them. */
+class FakeQueue {
+  readonly requests = new Map<string, IntegrationQueueRequest>()
+  readonly waiters = new Map<string, RequestWaiter[]>()
+  /** Every queue submission by kind; absorption must not add any. */
+  readonly enqueued: string[] = []
+  waitCalls = 0
+  /** Process-local progress listeners registered by the run loop. */
+  readonly progressListeners = new Set<(request: IntegrationQueueRequest) => void>()
+  /** Queue position reported for the pending request, when it is queued. */
+  position: { position: number; ahead: number } | undefined
+
+  constructor(taskId: string) {
+    this.requests.set('req-1', {
+      id: 'req-1',
+      kind: 'verify',
+      workspace: '/ws',
+      feature: 'demo',
+      task: taskId,
+      submitter: 's1',
+      status: 'running',
+      attempts: 1,
+      result: null,
+      createdAt: '2026-12-22T10:00:00.000Z',
+      updatedAt: '2026-12-22T10:00:00.000Z',
+    })
+  }
+
+  async enqueueVerify(): Promise<IntegrationQueueRequest> {
+    this.enqueued.push('verify')
+    throw new Error('absorption must not submit a verification request')
+  }
+
+  async enqueueCreateWorktree(): Promise<IntegrationQueueRequest> {
+    this.enqueued.push('worktree')
+    throw new Error('absorption must not submit a worktree request')
+  }
+
+  async enqueueIntegrate(): Promise<IntegrationQueueRequest> {
+    this.enqueued.push('integrate')
+    throw new Error('absorption must not submit an integration request')
+  }
+
+  async queueRequest(id: string): Promise<IntegrationQueueRequest | undefined> {
+    return this.requests.get(id)
+  }
+
+  onQueueProgress(listener: (request: IntegrationQueueRequest) => void): () => void {
+    this.progressListeners.add(listener)
+    return () => this.progressListeners.delete(listener)
+  }
+
+  async queuePosition(): Promise<{ position: number; ahead: number } | undefined> {
+    return this.position
+  }
+
+  /** Persist a stage/output update and notify the run loop like the real queue. */
+  emitProgress(patch: Partial<IntegrationQueueRequest>): void {
+    const current = this.requests.get('req-1')
+    assert.ok(current)
+    const next = { ...current, ...patch }
+    this.requests.set('req-1', next)
+    for (const listener of [...this.progressListeners]) listener(next)
+  }
+
+  async waitQueueRequest(id: string, signal?: AbortSignal): Promise<IntegrationQueueRequest> {
+    this.waitCalls += 1
+    const current = this.requests.get(id)
+    if (current !== undefined && isIntegrationQueueTerminal(current.status)) return current
+    return await new Promise<IntegrationQueueRequest>((resolve, reject) => {
+      const list = this.waiters.get(id) ?? []
+      list.push({ resolve, reject, ...(signal === undefined ? {} : { signal }) })
+      this.waiters.set(id, list)
+      signal?.addEventListener('abort', () => {
+        reject(new Error('the queue wait was aborted'))
+      }, { once: true })
+    })
+  }
+
+  complete(id: string, status: IntegrationQueueStatus, payload?: unknown): void {
+    const current = this.requests.get(id)
+    assert.ok(current)
+    const request: IntegrationQueueRequest = {
+      ...current,
+      status,
+      ...(payload === undefined ? {} : { result: { outcome: 'passed', message: 'verification passed', payload } }),
+    }
+    this.requests.set(id, request)
+    for (const waiter of this.waiters.get(id) ?? []) waiter.resolve(request)
+    this.waiters.delete(id)
+  }
+
+  /** A terminal verification result written back to the ticket. */
+  completePassingVerification(id: string): void {
+    const task = blockedTask('done')
+    this.complete(id, 'done', {
+      workspace: '/ws',
+      feature: 'demo',
+      taskId: task.id,
+      outcome: 'passed',
+      repos: [],
+      verification: ['pnpm test'],
+      unresolved: [],
+      message: 'Post-integration verification passed.',
+      task,
+    })
+  }
+}
+
+/** In-memory run store with one record; `run()` persists mutations in place. */
+function fakeStore(key: string, grantId: string) {
+  const record: Record<string, unknown> = {
+    workspace: '/ws',
+    feature: 'demo',
+    grantId,
+    owner: 's1',
+    status: 'running',
+    tasks: {},
+  }
+  const state = (): { runs: Record<string, Record<string, unknown>>; leases: Record<string, never> } => ({
+    runs: { [key]: record },
+    leases: {},
+  })
+  return {
+    async read() {
+      return state()
+    },
+    async run<T>(mutate: (current: ReturnType<typeof state>) => Promise<T> | T): Promise<T> {
+      return await mutate(state())
+    },
+  }
+}
+
+/** Build one run execution whose only pending work is a verification request. */
+function pendingVerificationRun() {
+  const key = 'ws\u0000demo'
+  const grantId = 'grant-1'
+  const task = blockedTask()
+  const queue = new FakeQueue(task.id)
+  const runControl: ActiveRunControl = {
+    workspace: '/ws',
+    feature: 'demo',
+    ownerSessionId: 's1',
+    grantId,
+    hardStop: new AbortController(),
+    stopInterrupt: new AbortController(),
+    runningWorkers: new Set<string>(),
+    taskStops: new Map<string, AbortController>(),
+    taskWorkers: new Map<string, string>(),
+  }
+  const progress = emptyRunProgress()
+  progress.pending = [{ requestId: 'req-1', purpose: 'verify', taskId: task.id }]
+  const run = {
+    rt: {
+      ctx: { logger: { warn: () => undefined } },
+      tasks: {
+        async readiness() {
+          return { workspace: '/ws', feature: 'demo', tasks: [task], ready: [], ineligible: [] }
+        },
+        async read() {
+          return { workspace: '/ws', feature: 'demo', task }
+        },
+      },
+      store: fakeStore(key, grantId),
+      integration: queue,
+      context: { async append() { return { id: 'ctx-1' } } },
+      verifyTiming: 'each',
+      heartbeatIntervalMs: 1_000,
+      blockedIntegrationWaits: new Set<string>(),
+    },
+    input: { agent: { id: 's1' }, plan: [] },
+    agent: { id: 's1' },
+    sessionId: 's1',
+    root: '/ws',
+    feature: 'demo',
+    key,
+    runGrantId: grantId,
+    invocationSeq: 0,
+    maxConcurrent: 3,
+    orchestratorScope: undefined,
+    lease: { release: async () => undefined },
+    runControl,
+    progress,
+    taskResults: new Map<string, WorkspaceRunTaskResult>(),
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    attempts: new Map<string, number>([[task.id, 1]]),
+    launched: new Set<string>(),
+    inFlight: new Map<string, Promise<void>>(),
+    settled: [] as SettledDispatch[],
+    plans: new Map<string, WorkspaceRunTaskPlan>(),
+    closeoutRepos: new Map<string, { repo: string; requirementPath: string; taskId: string }>(),
+    pendingOps: progress.pending,
+    integrationDue: new Set<string>(),
+    warnings: [] as string[],
+    verificationTaskIds: [task.id],
+    closeoutVerifiedRepos: [] as string[],
+    capacityWaits: new Map<string, string>(),
+    stop: undefined,
+  }
+  const helpers = createRunStateHelpers(run as unknown as WorkspaceRunExecution)
+  const queueOperations = createIntegrationQueue(
+    run as unknown as WorkspaceRunExecution,
+    helpers,
+    { applyWorktreeRequest: async () => undefined } as never,
+  )
+  return { run, queue, queueOperations }
+}
+
+test('a ticket absorbed while waiting on verification is dispatched without touching the queue request', async () => {
+  const { run, queue, queueOperations } = pendingVerificationRun()
+  const clock = new FakeClock()
+  let dispatched = 0
+  const waiting = queueOperations.suspendOrWait({
+    clock,
+    async pollWake() {
+      dispatched += 1
+      return true
+    },
+  })
+  await settle()
+  await clock.advance(1_000)
+  assert.equal(await waiting, 'continue', 'the wake continues the same run instead of suspending it')
+  assert.equal(dispatched, 1, 'the newly finalised ticket was absorbed within the configured interval')
+  assert.equal(queue.requests.get('req-1')?.status, 'running',
+    'the queued verification was not interrupted or cancelled')
+  assert.deepEqual(queue.enqueued, [], 'absorption submitted no duplicate queue request')
+
+  // The verification finishes afterwards and its result is written back.
+  queue.completePassingVerification('req-1')
+  assert.equal(await queueOperations.applyPendingResults(), true)
+  assert.equal(run.pendingOps.length, 0)
+  assert.equal(run.taskResults.get('demo/01')?.outcome, 'integrated')
+  assert.equal(run.taskResults.get('demo/01')?.execution, 'done',
+    'the queued verification reached its own result; the ticket was not marked failed')
+  assert.equal(run.taskResults.get('demo/01')?.message, 'Post-integration verification passed.')
+  assert.deepEqual(run.completedTaskIds, ['demo/01'])
+  assert.deepEqual(run.stoppedTaskIds, [], 'absorption recorded no failed/stopped ticket')
+  assert.equal(run.stop, undefined, 'the verification result did not fail or stop the run')
+})
+
+test('no new ticket means no extra dispatch, no extra queue submission and no busy re-submission', async () => {
+  const { run, queue, queueOperations } = pendingVerificationRun()
+  const clock = new FakeClock()
+  let polls = 0
+  const waiting = queueOperations.suspendOrWait({
+    clock,
+    async pollWake() {
+      polls += 1
+      return false
+    },
+  })
+  await settle()
+  await clock.advance(1_000)
+  await clock.advance(1_000)
+  await clock.advance(1_000)
+  assert.equal(polls, 3, 'the run re-reads the graph on its configured interval')
+  assert.deepEqual(queue.enqueued, [], 'no dispatch means no queue submission')
+  assert.equal(queue.waitCalls, 1, 'the run does not submit the pending request again')
+
+  queue.completePassingVerification('req-1')
+  assert.equal(await waiting, 'continue')
+  assert.equal(await queueOperations.applyPendingResults(), true)
+  assert.deepEqual(run.completedTaskIds, ['demo/01'])
+  assert.equal(run.stop, undefined)
+})
+
+test('a stop interrupts the wait but leaves the in-flight verification running to its result', async () => {
+  const { run, queue, queueOperations } = pendingVerificationRun()
+  const clock = new FakeClock()
+  const waiting = queueOperations.suspendOrWait({
+    clock,
+    async pollWake() {
+      return false
+    },
+  })
+  await settle()
+  await clock.advance(1_000)
+  run.runControl.stopInterrupt.abort()
+  assert.equal(await waiting, 'stopped', 'a soft stop interrupts the blocked wait')
+  assert.equal(queue.requests.get('req-1')?.status, 'running',
+    'the in-flight verification is unaffected by the stop')
+
+  // Its result still lands on the ticket when it finishes.
+  queue.completePassingVerification('req-1')
+  await settle()
+  assert.equal(await queueOperations.applyPendingResults(), true)
+  assert.equal(run.taskResults.get('demo/01')?.outcome, 'integrated')
+  assert.deepEqual(run.completedTaskIds, ['demo/01'])
+})
+
+/** Run a queue test inside an isolated DSH data directory. */
+async function withQueueHome<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), 'superagent-queue-'))
+  process.env.DSH_HOME = home
+  try {
+    return await run()
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
+}
+
+test('a running queue item records its phase, refreshes the heartbeat on output and keeps a bounded tail', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/queue-phase'
+    let releaseGate!: () => void
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+    let reporter: IntegrationQueueProgressReporter | undefined
+    const seen: string[] = []
+    const queue = new IntegrationQueue({
+      outputTailLines: 5,
+      runner: async (request, progress) => {
+        reporter = progress
+        seen.push(`${request.task}:${request.phase ?? 'none'}`)
+        await gate
+        return { status: 'done', result: { outcome: 'passed', message: 'done' } }
+      },
+    })
+    queue.onProgress(request => seen.push(`progress:${request.phase ?? 'none'}`))
+    const { request } = await queue.submit({
+      kind: 'integrate',
+      workspace,
+      feature: 'demo',
+      task: 'demo/01',
+      submitter: 'orchestrator-1',
+    })
+    let current = await waitForStatus(queue, request.id, 'running')
+    assert.equal(current?.phase, 'preparing', 'a claimed request starts in preparing')
+    assert.ok(current?.heartbeatAt !== undefined)
+    assert.ok(current?.phaseAt !== undefined)
+    assert.ok(reporter, 'the runner receives a progress reporter')
+
+    const before = current?.heartbeatAt
+    await reporter!({ phase: 'merging', detail: 'demo/01' })
+    current = (await queue.get(request.id))!
+    assert.equal(current?.phase, 'merging')
+    assert.equal(current?.detail, 'demo/01')
+    assert.notEqual(current?.heartbeatAt, before, 'a phase change refreshes the heartbeat')
+
+    const lines = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`)
+    await reporter!({ output: lines.join('\n') })
+    current = (await queue.get(request.id))!
+    assert.equal(current?.phase, 'merging', 'output alone does not change the stage')
+    assert.equal(current?.outputTail, 'line 8\nline 9\nline 10\nline 11\nline 12',
+      'only the configured number of trailing lines is kept')
+    assert.equal(current?.outputTail?.split('\n').length, 5)
+    assert.ok(seen.some(entry => entry === 'progress:merging'), 'the progress listener sees persisted stages')
+
+    releaseGate()
+    current = await waitForStatus(queue, request.id, 'done')
+    assert.equal(current?.phase, 'done', 'a settled request keeps the terminal marker')
+    assert.equal(isIntegrationQueueTerminal(current!.status), true)
+    queue.stop()
+  })
+})
+
+test('a queued request reports its 1-based position in the lane and no position while running', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/queue-position'
+    let releaseFirst!: () => void
+    let releaseSecond!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve })
+    let active = 0
+    const queue = new IntegrationQueue({
+      runner: async (request) => {
+        active += 1
+        if (request.task === 'demo/01') await firstGate
+        if (request.task === 'demo/02') await secondGate
+        active -= 1
+        return { status: 'done', result: { outcome: 'passed', message: 'done' } }
+      },
+    })
+    const first = await queue.submit({ kind: 'worktree', workspace, feature: 'demo', task: 'demo/01', submitter: 's1' })
+    const second = await queue.submit({ kind: 'integrate', workspace, feature: 'demo', task: 'demo/02', submitter: 's1' })
+    const third = await queue.submit({ kind: 'integrate', workspace, feature: 'demo', task: 'demo/03', submitter: 's1' })
+    await waitForStatus(queue, first.request.id, 'running')
+    assert.equal(active, 1, 'one lane consumer runs one request at a time')
+    assert.equal(await queue.position(first.request.id), undefined, 'a running request has no queue position')
+    assert.deepEqual(await queue.position(third.request.id), { position: 3, ahead: 2, lane: 'integration' })
+
+    releaseFirst()
+    await waitForStatus(queue, second.request.id, 'running')
+    assert.deepEqual(await queue.position(third.request.id), { position: 2, ahead: 1, lane: 'integration' },
+      'the position advances when the request ahead settles')
+    releaseSecond()
+    await waitForStatus(queue, third.request.id, 'done')
+    queue.stop()
+  })
+})
+
+test('the output tail helper bounds lines, drops blank tails and survives no output', () => {
+  assert.equal(integrationQueueOutputTail('a\nb\nc\n', 2), 'b\nc')
+  assert.equal(integrationQueueOutputTail('', 20), undefined)
+  assert.equal(integrationQueueOutputTail('\n\n', 20), undefined)
+  const long = `${'x'.repeat(900)}\nshort`
+  assert.equal(integrationQueueOutputTail(long, 20), `${'x'.repeat(500)}\nshort`,
+    'one pathological line cannot grow the queue file without limit')
+})
+
+test('queue progress is recorded on the run record as detailed, non-context lines', async () => {
+  const { run, queue, queueOperations } = pendingVerificationRun()
+  const clock = new FakeClock()
+  const sessionAppends: string[] = []
+  const sessionMessages: string[] = []
+  // Any attempt to put progress into the Session is a contract violation.
+  ;(run.agent as unknown as Record<string, unknown>).session = {
+    append(type: string) { sessionAppends.push(type) },
+  }
+  ;(run.rt.ctx as unknown as Record<string, unknown>).subagents = {
+    sendMessage() { sessionMessages.push('message') },
+  }
+  const waiting = queueOperations.suspendOrWait({ clock, async pollWake() { return false } })
+  await settle()
+
+  queue.emitProgress({ phase: 'verifying', detail: 'pnpm check', heartbeatAt: new Date().toISOString() })
+  await settle()
+  queue.emitProgress({ outputTail: '✓ 512 tests passed' })
+  await settle()
+  queue.position = { position: 2, ahead: 1 }
+  await clock.advance(1_000)
+  await settle()
+
+  const activity = run.progress.activity ?? []
+  const lines = activity.map(entry => entry.text)
+  assert.ok(lines.some(line => /\[queue\] verify demo\/01 → verifying \(pnpm check\)/.test(line)),
+    'the stage transition becomes one detailed entry')
+  assert.ok(lines.some(line => /\[queue\] demo\/01 output: ✓ 512 tests passed/.test(line)),
+    'the recent output line becomes one detailed entry')
+  assert.ok(lines.some(line => /\[queue\] demo\/01 is at queue position 2/.test(line)),
+    'the queue position becomes one detailed entry')
+  assert.equal(activity.length <= 40, true, 'the detailed list is bounded')
+  assert.deepEqual(sessionAppends, [], 'detailed progress never appends a Session event')
+  assert.deepEqual(sessionMessages, [], 'detailed progress never sends a message')
+  assert.deepEqual(queue.enqueued, [], 'recording progress submits no queue request')
+
+  queue.completePassingVerification('req-1')
+  assert.equal(await waiting, 'continue')
+  assert.equal(await queueOperations.applyPendingResults(), true)
+})
+
+test('the detailed run progress list is bounded and drops an immediate duplicate', () => {
+  const progress = emptyRunProgress()
+  for (let index = 0; index < RUN_PROGRESS_ACTIVITY_LIMIT + 15; index += 1) {
+    appendRunProgressActivity(progress, {
+      at: new Date(index * 1_000).toISOString(),
+      requestId: 'req-1',
+      phase: 'verifying',
+      text: `[queue] line ${index}`,
+    })
+  }
+  assert.equal(progress.activity?.length, RUN_PROGRESS_ACTIVITY_LIMIT, 'the list keeps only the newest entries')
+  assert.equal(progress.activity?.at(-1)?.text, `[queue] line ${RUN_PROGRESS_ACTIVITY_LIMIT + 14}`)
+
+  const before = progress.activity?.length
+  const appended = appendRunProgressActivity(progress, {
+    at: new Date().toISOString(),
+    requestId: 'req-1',
+    phase: 'verifying',
+    text: `[queue] line ${RUN_PROGRESS_ACTIVITY_LIMIT + 14}`,
+  })
+  assert.equal(appended, false, 'repeating the exact line is a no-op')
+  assert.equal(progress.activity?.length, before)
+})

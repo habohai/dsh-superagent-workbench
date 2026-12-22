@@ -117,3 +117,56 @@ test('the activity read validator accepts the contract shape and rejects half-un
   assert.equal(isWorkspaceRunActivityRead({ ...validRead, runs: [{ ...validRead.runs[0], state: { stage: 'waiting' } }] }), false)
   assert.equal(isWorkspaceRunActivityRead(null), false)
 })
+
+test('the activity contract carries the queue phase and position, and rejects a half-understood request', () => {
+  const withProgress = {
+    ...validRead,
+    runs: [{
+      ...validRead.runs[0],
+      waiting: {
+        reason: 'waiting-integration',
+        requests: [{
+          requestId: 'queue-1',
+          kind: 'integrate',
+          task: '02',
+          status: 'running',
+          startedAt: '2026-01-01T00:00:01.000Z',
+          phase: 'verifying',
+          detail: 'pnpm check',
+          heartbeatAt: '2026-01-01T00:00:02.000Z',
+        }],
+      },
+    }],
+  }
+  assert.equal(isWorkspaceRunActivityRead(withProgress), true)
+
+  const queued = {
+    ...validRead,
+    runs: [{
+      ...validRead.runs[0],
+      waiting: {
+        reason: 'waiting-integration',
+        requests: [{ requestId: 'queue-1', kind: 'integrate', task: '02', status: 'queued', position: 3 }],
+      },
+    }],
+  }
+  assert.equal(isWorkspaceRunActivityRead(queued), true, 'a queued request carries its numeric position')
+
+  const badPhase = {
+    ...withProgress,
+    runs: [{
+      ...withProgress.runs[0],
+      waiting: { reason: 'waiting-integration', requests: [{ ...withProgress.runs[0].waiting.requests[0], phase: 3 }] },
+    }],
+  }
+  assert.equal(isWorkspaceRunActivityRead(badPhase), false)
+
+  const badPosition = {
+    ...queued,
+    runs: [{
+      ...queued.runs[0],
+      waiting: { reason: 'waiting-integration', requests: [{ ...queued.runs[0].waiting.requests[0], position: 'third' }] },
+    }],
+  }
+  assert.equal(isWorkspaceRunActivityRead(badPosition), false)
+})

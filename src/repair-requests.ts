@@ -25,6 +25,24 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
+import {
+  CauseAttributionError,
+  REPAIR_CAUSES,
+  UNCLASSIFIED_CAUSE,
+  aggregateCauseCounts,
+  normalizeCause,
+  normalizeCauseFiles,
+  normalizeCausePath,
+  readCause,
+  readCauseFiles,
+  recordsByFile,
+} from './cause-attribution.js'
+import type {
+  CauseAggregation,
+  CauseAggregationOptions,
+  CauseValue,
+  RepairCause,
+} from './cause-attribution.js'
 
 /** Risk tier of one repair request. */
 export const REPAIR_REQUEST_RISKS = ['routine', 'major'] as const
@@ -108,6 +126,23 @@ export interface RepairRequest {
   resolution?: string
   /** Optional evidence reference (path, commit or link) recorded with the settlement. */
   reference?: string
+  /**
+   * Attribution category. Absent or `''` means unclassified: never inferred and
+   * never counted by an aggregation read.
+   */
+  cause?: CauseValue
+  /**
+   * Files or modules this request touches, used to find earlier records by
+   * write scope. Absent means unknown and is read as an empty list.
+   */
+  files?: string[]
+  /**
+   * Ticket id or check name this class of problem was converted into, filled by
+   * the Domain Lead when settling. Absent means "not yet governed": any
+   * non-empty value retires the whole class from the check-candidate list, it
+   * is the `已由 X 修复` clause injection B reads, and it is never inferred.
+   */
+  convertedTo?: string
 }
 
 /** Entire plugin-owned repair-request ledger. */
@@ -207,6 +242,45 @@ export function normalizeRepairRequestRisk(value: unknown): RepairRequestRisk {
   return risk as RepairRequestRisk
 }
 
+/** Legal cause values re-exported for callers that render the legal set. */
+export { REPAIR_CAUSES }
+export type { CauseAggregation, CauseAggregationOptions, CauseValue, RepairCause }
+
+/**
+ * Validate a repair-request cause, mapping the shared attribution error onto the
+ * repair-request error code. Missing / empty values stay unclassified.
+ * @param value - raw cause from a model call.
+ * @returns the canonical cause or `''`.
+ */
+function normalizeRepairCauseInput(value: unknown): CauseValue {
+  try {
+    return normalizeCause(value)
+  } catch (error) {
+    if (error instanceof CauseAttributionError) {
+      throw new RepairRequestError('invalid-request', error.message, error.details)
+    }
+    throw error
+  }
+}
+
+/**
+ * Validate a repair-request files list, mapping the shared attribution error
+ * onto the repair-request error code.
+ * @param value - raw files list from a model call.
+ * @returns a de-duplicated path list, never undefined.
+ */
+function normalizeRepairFilesInput(value: unknown): string[] {
+  if (value === undefined) return []
+  try {
+    return normalizeCauseFiles(value)
+  } catch (error) {
+    if (error instanceof CauseAttributionError) {
+      throw new RepairRequestError('invalid-request', error.message, error.details)
+    }
+    throw error
+  }
+}
+
 function normalizeSettledStatus(value: unknown): RepairRequestSettledStatus {
   const status = requireText(value, 'status')
   if (!(REPAIR_REQUEST_SETTLED_STATUSES as readonly string[]).includes(status)) {
@@ -230,6 +304,13 @@ export interface CreateRepairRequestInput {
   phenomenon: string
   evidence?: string
   suggestion?: string
+  /**
+   * Optional attribution category: environment, definition, code, race, other,
+   * or empty for unclassified. Unknown values are rejected.
+   */
+  cause?: string
+  /** Files or modules involved; an explicit empty list is legal. */
+  files?: string[]
   actor: RepairRequestActor
   now?: number
 }
@@ -273,6 +354,8 @@ export function requestRepair(
   const phenomenon = requireText(input.phenomenon, 'phenomenon')
   const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
   const suggestion = typeof input.suggestion === 'string' ? input.suggestion.trim() : ''
+  const cause = normalizeRepairCauseInput(input.cause)
+  const files = normalizeRepairFilesInput(input.files)
   const at = new Date(input.now ?? Date.now()).toISOString()
   const key = repairRequestKey(workspace, feature, task, kind)
   const existing = Object.values(state.requests).find(request => (
@@ -288,6 +371,11 @@ export function requestRepair(
     existing.evidence = evidence
     existing.suggestion = suggestion
     existing.createdAt = at
+    // Attribution follows the newest observation when it is given. An omitted
+    // cause or files list leaves the stored value untouched, so refreshing a
+    // request never silently erases a classification a person supplied.
+    if (input.cause !== undefined) existing.cause = cause
+    if (input.files !== undefined) existing.files = files
     // Risk is not part of the dedupe key. Never let a major request be hidden
     // behind an earlier routine row: escalation is safe, downgrade is not.
     if (risk === 'major' && existing.risk === 'routine') existing.risk = 'major'
@@ -306,6 +394,8 @@ export function requestRepair(
     suggestion,
     createdAt: at,
     requestedBy: input.actor.sessionId,
+    cause,
+    files,
   }
   state.requests[request.id] = request
   return { request, created: true }
@@ -325,7 +415,84 @@ export interface SettleRepairRequestInput {
   resolution?: string
   /** Optional evidence reference (path, commit or link) recorded with the settlement. */
   reference?: string
+  /**
+   * Optional conversion pointer filled at settlement: the ticket number or
+   * check name this class is governed by. An empty string clears it.
+   */
+  convertedTo?: string
   now?: number
+}
+
+/**
+ * Validate a conversion pointer. An absent or empty value means "not
+ * converted"; anything else must be one single-line ticket reference or check
+ * name, so the pointer can never smuggle a second line into a ledger row.
+ * @param value - raw `convertedTo` supplied by a caller.
+ * @returns the trimmed pointer, or `''` for "not converted".
+ */
+function normalizeConvertedTo(value: unknown): string {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') {
+    throw new RepairRequestError(
+      'invalid-request',
+      `convertedTo must be a single-line ticket reference or check name; got ${JSON.stringify(value)}.`,
+    )
+  }
+  const convertedTo = value.trim()
+  if (/[\r\n]/u.test(convertedTo)) {
+    throw new RepairRequestError(
+      'invalid-request',
+      `convertedTo must be a single-line ticket reference or check name; got ${JSON.stringify(value)}.`,
+    )
+  }
+  return convertedTo
+}
+
+/**
+ * Write or clear the conversion pointer on one stored request.
+ * @param request - request mutated in place.
+ * @param value - raw pointer; empty clears the field.
+ */
+function applyConvertedTo(request: RepairRequest, value: unknown): void {
+  const convertedTo = normalizeConvertedTo(value)
+  if (convertedTo === '') delete request.convertedTo
+  else request.convertedTo = convertedTo
+}
+
+/**
+ * Require the acting Session to be the Workspace's recorded Domain Lead. The
+ * same authority guards settling a request and recording that its class was
+ * converted to a check.
+ * @param request - the request being changed, for the readable refusal.
+ * @param actor - the acting role and Session id.
+ * @param workspaceMainSessionId - the owning Workspace record's plan Session.
+ * @returns the acting Session id.
+ */
+function assertOwningDomainLead(
+  request: RepairRequest,
+  actor: RepairRequestActor,
+  workspaceMainSessionId: string | undefined,
+): string {
+  if (actor.role !== REPAIR_REQUEST_SETTLE_ROLE) {
+    throw new RepairRequestError(
+      'not-planning-session',
+      'Only the owning Workspace Domain Lead may settle a repair request. '
+        + 'The Portfolio Controller creates open requests only.',
+    )
+  }
+  const sessionId = requireText(actor.sessionId, 'settledBy')
+  const planningSessionId = typeof workspaceMainSessionId === 'string'
+    ? workspaceMainSessionId.trim()
+    : ''
+  if (planningSessionId === '' || planningSessionId !== sessionId) {
+    throw new RepairRequestError(
+      'wrong-workspace-planning-session',
+      `Workspace ${request.workspace} is planned by Session ${planningSessionId === '' ? 'none' : planningSessionId}, `
+        + `not ${sessionId}; only the owning Workspace Domain Lead may settle its repair requests.`,
+      { workspace: request.workspace, planningSessionId },
+    )
+  }
+  return sessionId
 }
 
 /**
@@ -345,26 +512,11 @@ export function settleRepairRequest(
   if (request === undefined) {
     throw new RepairRequestError('request-not-found', `No repair request ${JSON.stringify(input.id)} is recorded.`)
   }
-  if (input.actor.role !== REPAIR_REQUEST_SETTLE_ROLE) {
-    throw new RepairRequestError(
-      'not-planning-session',
-      'Only the owning Workspace Domain Lead may settle a repair request. '
-        + 'The Portfolio Controller creates open requests only.',
-    )
-  }
-  const sessionId = requireText(input.actor.sessionId, 'settledBy')
-  const planningSessionId = typeof input.workspaceMainSessionId === 'string'
-    ? input.workspaceMainSessionId.trim()
-    : ''
-  if (planningSessionId === '' || planningSessionId !== sessionId) {
-    throw new RepairRequestError(
-      'wrong-workspace-planning-session',
-      `Workspace ${request.workspace} is planned by Session ${planningSessionId === '' ? 'none' : planningSessionId}, `
-        + `not ${sessionId}; only the owning Workspace Domain Lead may settle its repair requests.`,
-      { workspace: request.workspace, planningSessionId },
-    )
-  }
+  const sessionId = assertOwningDomainLead(request, input.actor, input.workspaceMainSessionId)
   const status = normalizeSettledStatus(input.status)
+  // Validate the pointer before mutating anything, so a refused settle leaves
+  // the in-memory request exactly as it was.
+  const convertedTo = input.convertedTo === undefined ? undefined : normalizeConvertedTo(input.convertedTo)
   if (request.status !== 'open') {
     throw new RepairRequestError(
       'illegal-transition',
@@ -382,7 +534,24 @@ export function settleRepairRequest(
   if (typeof input.reference === 'string' && input.reference.trim() !== '') {
     request.reference = input.reference.trim()
   }
+  if (convertedTo !== undefined) {
+    if (convertedTo === '') delete request.convertedTo
+    else request.convertedTo = convertedTo
+  }
   return request
+}
+
+/**
+ * Read one stored `convertedTo` value without ever throwing. A missing,
+ * blank or non-string value means "not governed"; a multi-line value degrades
+ * to one readable line instead of making the ledger unreadable.
+ * @param value - stored value.
+ * @returns the one-line ticket id or check name, or undefined.
+ */
+export function readConvertedTo(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.replace(/\s+/gu, ' ').trim()
+  return text === '' ? undefined : text
 }
 
 /**
@@ -402,6 +571,202 @@ export function openMajorRepairRequests(
     && request.risk === 'major'
     && (workspace === undefined || request.workspace === workspace)
   ))
+}
+
+/**
+ * Every request touching one exact file or module path, newest first.
+ *
+ * This is the read side of "has this write scope been repaired before?"; the
+ * lookup is exact after separator normalisation and never guesses.
+ * @param requests - ledger records.
+ * @param file - file or module path.
+ * @returns matching records, newest first.
+ */
+export function repairRequestsByFile(
+  requests: readonly RepairRequest[],
+  file: string,
+): RepairRequest[] {
+  return recordsByFile(requests, file)
+    .slice()
+    .sort((left, right) => (
+      right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id)
+    ))
+}
+
+/** The same `cause` + identical files must occur this many times to become a check candidate. */
+export const CHECK_CANDIDATE_THRESHOLD = 3
+
+/** One repair request that contributed to a check-candidate class. */
+export interface CheckCandidateSource {
+  /** Id of the contributing repair request. */
+  requestId: string
+  /** Ticket the request names. */
+  ticket: string
+  /** Feature directory the request belongs to. */
+  feature: string
+  /** When that request was first created or last refreshed. */
+  at: string
+}
+
+/**
+ * One read-only "this keeps happening, turn it into a check" row.
+ *
+ * A row is a class, not a record: it groups every repair request of one
+ * Workspace that carries the same `cause` and the same set of files. A class
+ * enters the list on its third occurrence and leaves it as soon as any member
+ * carries a non-empty `convertedTo`.
+ */
+export interface CheckCandidate {
+  /** Canonical Workspace root; classes never mix across Workspaces. */
+  workspace: string
+  /** The shared attribution category. */
+  cause: RepairCause
+  /** The shared files, canonicalised, de-duplicated and sorted. */
+  files: string[]
+  /** How many requests belong to the class. */
+  count: number
+  /** The contributing requests, newest first. */
+  sources: CheckCandidateSource[]
+  /** Newest `createdAt` in the class. */
+  latestAt: string
+}
+
+/** Optional filters for one check-candidate read. */
+export interface CheckCandidateOptions {
+  /** Only return rows of this Workspace root. */
+  workspace?: string
+}
+
+/** Canonical class identity for the files list: normalised, de-duplicated, sorted. */
+function canonicalClassFiles(files: readonly string[] | undefined): string[] {
+  const canonical = new Set<string>()
+  for (const file of readCauseFiles(files)) {
+    const path = normalizeCausePath(file)
+    if (path !== '') canonical.add(path)
+  }
+  return [...canonical].sort()
+}
+
+interface CheckCandidateGroup {
+  workspace: string
+  cause: RepairCause
+  files: string[]
+  count: number
+  sources: CheckCandidateSource[]
+  latestAt: string
+  converted: boolean
+}
+
+/**
+ * Aggregate repair requests into check candidates.
+ *
+ * The grouping key is `(workspace, cause, canonical files)`: file order and
+ * duplicates do not matter, while a different file set stays a different class
+ * even under the same cause. Unclassified requests (empty `cause`) never form a
+ * class. A class is returned only when it has at least
+ * {@link CHECK_CANDIDATE_THRESHOLD} members and no member carries a non-empty
+ * `convertedTo`; filling the conversion pointer on one member therefore retires
+ * the whole class.
+ *
+ * This is a pure read: it neither mutates the records nor writes anything.
+ * @param requests - repair requests, typically `Object.values(state.requests)`.
+ * @param options - optional Workspace filter.
+ * @returns check-candidate rows, largest and newest first.
+ */
+export function checkCandidates(
+  requests: Iterable<RepairRequest>,
+  options: CheckCandidateOptions = {},
+): CheckCandidate[] {
+  const workspaceFilter = typeof options.workspace === 'string' ? options.workspace.trim() : ''
+  const groups = new Map<string, CheckCandidateGroup>()
+  for (const request of requests) {
+    const workspace = typeof request.workspace === 'string' ? request.workspace.trim() : ''
+    if (workspace === '') continue
+    if (workspaceFilter !== '' && workspace !== workspaceFilter) continue
+    const cause = readCause(request.cause)
+    if (cause === UNCLASSIFIED_CAUSE) continue
+    const files = canonicalClassFiles(request.files)
+    const key = JSON.stringify([workspace, cause, files])
+    let group = groups.get(key)
+    if (group === undefined) {
+      group = { workspace, cause, files, count: 0, sources: [], latestAt: '', converted: false }
+      groups.set(key, group)
+    }
+    group.count += 1
+    if (readConvertedTo(request.convertedTo) !== undefined) group.converted = true
+    const at = typeof request.createdAt === 'string' ? request.createdAt : ''
+    group.sources.push({
+      requestId: request.id,
+      ticket: request.task,
+      feature: request.feature,
+      at,
+    })
+    if (at !== '' && (group.latestAt === '' || at > group.latestAt)) group.latestAt = at
+  }
+  const rows: CheckCandidate[] = []
+  for (const group of groups.values()) {
+    if (group.converted) continue
+    if (group.count < CHECK_CANDIDATE_THRESHOLD) continue
+    group.sources.sort((left, right) => (
+      right.at.localeCompare(left.at) || left.requestId.localeCompare(right.requestId)
+    ))
+    rows.push({
+      workspace: group.workspace,
+      cause: group.cause,
+      files: group.files,
+      count: group.count,
+      sources: group.sources,
+      latestAt: group.latestAt,
+    })
+  }
+  rows.sort((left, right) => (
+    right.count - left.count
+    || right.latestAt.localeCompare(left.latestAt)
+    || left.cause.localeCompare(right.cause)
+    || left.files.join('\u0000').localeCompare(right.files.join('\u0000'))
+    || left.workspace.localeCompare(right.workspace)
+  ))
+  return rows
+}
+
+/** Input for recording that a class of cause has been converted to a check or ticket. */
+export interface ConvertRepairRequestInput {
+  /** Id of any request in the class. */
+  id: string
+  /**
+   * Ticket number or check name this class is now governed by; an empty string
+   * clears the pointer. Must be a single-line value.
+   */
+  convertedTo: string
+  /** The acting Workspace Domain Lead. */
+  actor: RepairRequestActor
+  /** The owning Workspace record's `planningSessionId`, read by the caller. */
+  workspaceMainSessionId: string | undefined
+}
+
+/**
+ * Record (or clear) the conversion pointer of one repair request.
+ *
+ * `convertedTo` is the only credential that a recurring `(cause, files)` class
+ * has been governed: once any member carries a non-empty value the class leaves
+ * the check-candidate list. The pointer may be written on an open or settled
+ * request, but only by the owning Workspace Domain Lead, and it never changes
+ * the request's status.
+ * @param state - ledger state mutated in place.
+ * @param input - the request id, the pointer and the acting Domain Lead.
+ * @returns the updated request.
+ */
+export function convertRepairRequest(
+  state: RepairRequestState,
+  input: ConvertRepairRequestInput,
+): RepairRequest {
+  const request = state.requests[input.id]
+  if (request === undefined) {
+    throw new RepairRequestError('request-not-found', `No repair request ${JSON.stringify(input.id)} is recorded.`)
+  }
+  assertOwningDomainLead(request, input.actor, input.workspaceMainSessionId)
+  applyConvertedTo(request, input.convertedTo)
+  return request
 }
 
 function emptyState(): RepairRequestState {
@@ -466,13 +831,59 @@ export class RepairRequestStore {
       || !isRecord(parsed.requests)) {
       throw unsupported(target)
     }
+    const requests: Record<string, RepairRequest> = {}
     for (const [id, record] of Object.entries(parsed.requests)) {
       assertStoredRecord(id, record, target)
+      // Reading is forgiving on attribution only: a hand-edited or newer
+      // ledger may carry an unknown cause, and degrading that one record to
+      // unclassified must not make the whole ledger unreadable.
+      const stored = record as unknown as Record<string, unknown>
+      const request: RepairRequest = {
+        ...(record as unknown as RepairRequest),
+        cause: readCause(stored.cause),
+        files: readCauseFiles(stored.files),
+      }
+      // Never leave an explicit `undefined` key: the model-facing tool output
+      // must stay lossless JSON, the same way an absent field always has.
+      const convertedTo = readConvertedTo(stored.convertedTo)
+      if (convertedTo === undefined) delete request.convertedTo
+      else request.convertedTo = convertedTo
+      requests[id] = request
     }
-    return {
-      version: 1,
-      requests: { ...parsed.requests } as Record<string, RepairRequest>,
-    }
+    return { version: 1, requests }
+  }
+
+  /**
+   * Read the ledger and aggregate classified records by cause.
+   * @param options - optional workspace and files filters.
+   * @returns the classified total and non-zero per-cause counts.
+   */
+  async aggregate(options: CauseAggregationOptions = {}): Promise<CauseAggregation> {
+    const state = await this.read()
+    return aggregateCauseCounts(Object.values(state.requests), options)
+  }
+
+  /**
+   * Read the ledger and return every request touching one exact path, newest
+   * first.
+   * @param file - file or module path.
+   * @returns matching records.
+   */
+  async byFile(file: string): Promise<RepairRequest[]> {
+    const state = await this.read()
+    return repairRequestsByFile(Object.values(state.requests), file)
+  }
+
+  /**
+   * Read the ledger and return the check candidates: classes of one Workspace
+   * whose `cause` + files recur at least three times and have not been
+   * converted. Read-only: it never creates or rewrites the ledger.
+   * @param options - optional Workspace filter.
+   * @returns check-candidate rows.
+   */
+  async checkCandidates(options: CheckCandidateOptions = {}): Promise<CheckCandidate[]> {
+    const state = await this.read()
+    return checkCandidates(Object.values(state.requests), options)
   }
 
   /**

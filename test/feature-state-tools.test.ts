@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -9,9 +10,11 @@ import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
   FEATURE_STATE_TOOL_NAME,
+  HYGIENE_TOOL_NAME,
   createFeatureStateReader,
   registerFeatureStateTools,
 } from '../src/feature-state-tools.js'
+import type { HygieneSweepResult } from '../src/hygiene-sweep.js'
 import type { FeatureStateReader } from '../src/feature-state-tools.js'
 import { finalReviewStateKey, finalReviewStatePath } from '../src/final-review.js'
 import { parseWorkspaceCommandInput } from '../src/command.js'
@@ -109,6 +112,7 @@ interface Fixture {
   ctx: Context
   agent: Agent
   definition: ToolDefinition
+  hygieneDefinition: ToolDefinition
   reader: FeatureStateReader
   canonical: string
   workspaceOperations: ReturnType<typeof createWorkspaceOperations>
@@ -167,7 +171,9 @@ async function fixture(root: string): Promise<Fixture> {
   registerFeatureStateTools(ctx, reader)
   const definition = definitions.get(FEATURE_STATE_TOOL_NAME)
   assert.ok(definition !== undefined, 'superagent_status was registered')
-  return { ctx, agent, definition, reader, canonical, workspaceOperations }
+  const hygieneDefinition = definitions.get(HYGIENE_TOOL_NAME)
+  assert.ok(hygieneDefinition !== undefined, 'superagent_hygiene was registered')
+  return { ctx, agent, definition, hygieneDefinition, reader, canonical, workspaceOperations }
 }
 
 function execFor(agent: Agent): ToolRunContext {
@@ -205,7 +211,8 @@ test('the tool returns the whole Workspace projection by default and one feature
     const states = createFeatureStateOperations(ctx, { tasks })
 
     const whole = await definition.execute({}, exec) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'sessions', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'workspace'])
+    assert.deepEqual(whole.hygiene, { count: 0 }, 'the status read carries only the hygiene count')
     assert.deepEqual(whole.archived, [])
     assert.equal(whole.workspace, canonical)
     assert.deepEqual(whole.features.map(feature => feature.feature), ['alpha', 'zeta'])
@@ -224,7 +231,7 @@ test('the tool returns the whole Workspace projection by default and one feature
     const one = await definition.execute({ feature: 'zeta' }, exec) as FeatureState
     assert.deepEqual(
       Object.keys(one).sort(),
-      ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+      ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'specBudget', 'stage', 'tasks'],
     )
     assert.equal(one.feature, 'zeta')
     assert.equal(one.hasSpec, true)
@@ -277,7 +284,7 @@ async function writePassReview(root: string, feature: string, taskId: string): P
   await writeFile(finalReviewStatePath(), `${JSON.stringify(state)}\n`, 'utf8')
 }
 
-test('archive-feature writes the marker only for a bound Domain Lead and only for a done feature', async () => {
+test('archive-feature compacts a done feature into cold storage for a bound Domain Lead only', async () => {
   await withHome('feature-state-tool-archive', async (root) => {
     await writeFeature(root, 'done-feature', [{ number: '01', execution: 'done' }])
     await writeFeature(root, 'ready-feature', [{ number: '01', execution: 'pending' }])
@@ -336,13 +343,34 @@ test('archive-feature writes the marker only for a bound Domain Lead and only fo
     const afterArchive = await snapshotTree(root)
     assert.deepEqual(
       Object.keys(afterArchive).filter(key => afterArchive[key] !== before[key]).sort(),
-      ['.scratch/done-feature/.archive.json'],
-      'archiving adds only the marker file; the feature directory keeps every existing file',
+      [
+        '.scratch/archive/done-feature/SUMMARY.md',
+        '.scratch/archive/done-feature/issues/01-task.md',
+        '.scratch/archive/done-feature/spec.md',
+        '.scratch/done-feature/.archive.json',
+      ],
+      'archiving compacts the spec / issues into the archive and writes the marker',
     )
-    assert.deepEqual(
-      afterArchive['.scratch/done-feature/issues/01-task.md'],
+    assert.equal(
+      afterArchive['.scratch/archive/done-feature/issues/01-task.md'],
       before['.scratch/done-feature/issues/01-task.md'],
+      'the cold-stored ticket keeps its exact bytes',
     )
+    assert.equal(
+      afterArchive['.scratch/archive/done-feature/spec.md'],
+      before['.scratch/done-feature/spec.md'],
+      'the cold-stored spec keeps its exact bytes',
+    )
+    assert.equal(afterArchive['.scratch/done-feature/issues/01-task.md'], undefined,
+      'the live feature directory keeps no ticket file')
+    assert.equal(afterArchive['.scratch/done-feature/spec.md'], undefined,
+      'the live spec moved into cold storage')
+    const summary = afterArchive['.scratch/archive/done-feature/SUMMARY.md'] ?? ''
+    const summaryText = Buffer.from(summary, 'hex').toString('utf8')
+    for (const heading of ['## 目标', '## 最终决策', '## 关键产出', '## 遗留', '## 统计']) {
+      assert.match(summaryText, new RegExp(heading, 'u'))
+    }
+    assert.match(summaryText, /done-feature/u, 'SUMMARY.md stays searchable by feature name')
 
     // Projection: the explicit single-feature read still returns it with the
     // archived flag; the Workspace list and its archived section are split.
@@ -350,7 +378,7 @@ test('archive-feature writes the marker only for a bound Domain Lead and only fo
     assert.equal(one.stage, 'done')
     assert.deepEqual(one.flags, ['archived'])
     const whole = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'sessions', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'workspace'])
     assert.deepEqual(whole.features.map(feature => feature.feature), ['ready-feature'])
     assert.deepEqual(whole.archived.map(feature => feature.feature), ['done-feature'])
     assert.equal(whole.archived[0]?.stage, 'done')
@@ -367,6 +395,8 @@ test('archive-feature writes the marker only for a bound Domain Lead and only fo
     assert.equal(again.archived, true)
     assert.match(again.message, /already archived/u)
     assert.equal((await readFile(markerPath, 'utf8')), `${JSON.stringify(marker, null, 2)}\n`)
+    assert.deepEqual(await snapshotTree(root), afterArchive,
+      're-archiving is idempotent: no second summary and no move')
 
     const restored = await workspaceOperations.unarchiveFeature({ agent, feature: 'done-feature' })
     assert.equal(restored.archived, false)
@@ -509,5 +539,96 @@ test('the output schema accepts unknown stage and flag values and additional fie
       futureField: 1,
     }
     assert.deepEqual(validateJsonSchemaValue(definition.output.schema, degradedWhole), [])
+  })
+})
+
+test('superagent_hygiene is the on-demand detail of the same count and writes nothing', async () => {
+  await withHome('feature-state-hygiene-tool', async (root) => {
+    await writeFeature(root, 'alpha', [
+      { number: '01', blockedBy: '09' },
+      { number: '02', execution: 'done' },
+    ])
+    await writeFile(
+      join(root, '.scratch', 'alpha', 'spec.md'),
+      `# alpha\n\nSee \`src/gone.ts\`.\n`,
+      'utf8',
+    )
+    const { definition: status, hygieneDefinition: detail, agent } = await fixture(root)
+    const exec = execFor(agent)
+
+    // Registration: optional workspace + positive-integer threshold, read-only.
+    const parameters = detail.parameters as {
+      properties?: Record<string, { type?: string }>
+      required?: string[]
+    }
+    assert.equal(detail.name, HYGIENE_TOOL_NAME)
+    assert.deepEqual(Object.keys(parameters.properties ?? {}).sort(), ['workspace', 'zombieDays'])
+    assert.equal(parameters.properties?.zombieDays?.type, 'integer')
+    assert.deepEqual(parameters.required ?? [], [], 'both inputs are optional')
+    assert.equal(detail.isConcurrencySafe?.({}), true)
+    assert.match(detail.description, /without writing a file or sending a message/i)
+
+    const before = await snapshotTree(root)
+    const whole = await status.execute({}, exec) as WorkspaceFeatureState
+    const value = await detail.execute({}, exec) as HygieneSweepResult
+
+    // The status read keeps only the count; the detail is the same derivation.
+    assert.deepEqual(whole.hygiene, { count: 2 })
+    assert.equal(value.count, whole.hygiene.count)
+    assert.equal(value.zombieDays, 90)
+    assert.deepEqual(Object.keys(value.groups).sort(), [
+      'danglingReferences',
+      'shouldArchive',
+      'specOverBudget',
+      'ticketOverBudget',
+      'unconvertedCandidates',
+      'zombieTickets',
+    ])
+    assert.deepEqual(
+      value.groups.danglingReferences.map(row => row.kind).sort(),
+      ['missing-path', 'missing-ticket'],
+      'a missing ticket number and a deleted spec path are both named',
+    )
+    assert.ok(value.groups.danglingReferences.every(row => row.feature === 'alpha'))
+    assert.deepEqual(value.groups.specOverBudget, [])
+
+    // Every row names a feature/ticket, never just a number.
+    for (const group of Object.values(value.groups)) {
+      for (const row of group) {
+        const record = row as unknown as Record<string, unknown>
+        assert.ok(
+          typeof record.feature === 'string' || typeof record.ticket === 'string'
+            || typeof record.target === 'string' || Array.isArray(record.files),
+          `row names something: ${JSON.stringify(row)}`,
+        )
+      }
+    }
+
+    // The declared output schema accepts the real value and stays open.
+    assert.deepEqual(validateJsonSchemaValue(detail.output.schema, value), [])
+    assert.deepEqual(
+      validateJsonSchemaValue(detail.output.schema, {
+        ...value,
+        futureField: true,
+        groups: { ...value.groups, aFutureGroup: [] },
+      }),
+      [],
+    )
+
+    // A non-positive threshold is refused with a readable reason.
+    await assert.rejects(
+      () => detail.execute({ zombieDays: 0 }, exec),
+      /zombieDays must be a positive integer/,
+    )
+    assert.equal(
+      (await detail.execute({ zombieDays: 30 }, exec) as HygieneSweepResult).zombieDays,
+      30,
+      'the threshold is configurable on the detail read',
+    )
+
+    // Both reads are stable and write no file.
+    assert.deepEqual(await detail.execute({}, exec), value)
+    assert.deepEqual(await status.execute({}, exec), whole)
+    assert.deepEqual(await snapshotTree(root), before, 'neither entry wrote a file')
   })
 })

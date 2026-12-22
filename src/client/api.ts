@@ -12,7 +12,7 @@ import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
-import type { FeatureFlag, FeatureStage, FeatureStateCounts } from '../feature-state.js'
+import type { FeatureFlag, FeatureStage, FeatureStateCounts, FeatureStateTask } from '../feature-state.js'
 import type {
   InitClaimResult,
   InitRange,
@@ -99,6 +99,13 @@ export interface PortfolioAuthorityFeatureOption {
   flags: FeatureFlag[]
   /** Ticket counts of the projection. */
   counts: FeatureStateCounts
+  /**
+   * The feature's tickets with their derived stages and wait conditions, read
+   * verbatim from the Host projection. Additive and absent on a degraded or
+   * older response; the panel's ticket board then renders no rows instead of
+   * guessing a stage or a wait.
+   */
+  tasks?: FeatureStateTask[]
   /** Readable reason when the projection could not be computed. */
   degraded?: string
   /**
@@ -127,6 +134,13 @@ export interface PortfolioAuthorityArchivedFeature {
   flags: FeatureFlag[]
   /** Ticket counts of the projection. */
   counts: FeatureStateCounts
+  /**
+   * The feature's tickets with their derived stages and wait conditions, read
+   * verbatim from the Host projection. Additive and absent on a degraded or
+   * older response; the panel's ticket board then renders no rows instead of
+   * guessing a stage or a wait.
+   */
+  tasks?: FeatureStateTask[]
   /** Readable reason when the projection could not be computed. */
   degraded?: string
   /** The one shared schedulability verdict, when the projection computed one. */
@@ -373,6 +387,12 @@ export interface NeedYouTaskRow {
   title: string
   waitsFor: NeedYouWaitingFor
   execution: string
+  /**
+   * Why a blocked ticket is blocked, when the Host records it. The panel uses
+   * it to distinguish `prerequisite-dropped` (a cancelled prerequisite, so the
+   * ticket can never run) from every other blocked row. Older Hosts omit it.
+   */
+  blockedCause?: 'verification-failed' | 'integration-conflict' | 'prerequisite-dropped'
   /** Workspace root of a controller's cross-Workspace row. Absent for the Domain Lead read. */
   workspace?: string
   /**
@@ -429,8 +449,13 @@ export interface PlanningRequirementRunResult {
   message: string
 }
 
-/** The four person-stage row kinds the panel distinguishes. */
-export type NeedYouKind = 'review' | 'blocked' | 'failed' | 'needs-decision'
+/** The five person-stage row kinds the panel distinguishes. */
+export type NeedYouKind =
+  | 'review'
+  | 'blocked'
+  | 'prerequisite-dropped'
+  | 'failed'
+  | 'needs-decision'
 
 /**
  * Classify one person-stage row. `waitsFor` alone merges blocked and failed;
@@ -438,9 +463,14 @@ export type NeedYouKind = 'review' | 'blocked' | 'failed' | 'needs-decision'
  * @param task - person-stage row fields.
  * @returns the panel kind for that row.
  */
-export function needYouKind(task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution'>): NeedYouKind {
+export function needYouKind(
+  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause'>,
+): NeedYouKind {
   if (task.waitsFor === 'answer') return 'needs-decision'
   if (task.waitsFor === 'review') return 'review'
+  if (task.execution === 'blocked' && task.blockedCause === 'prerequisite-dropped') {
+    return 'prerequisite-dropped'
+  }
   return task.execution === 'failed' ? 'failed' : 'blocked'
 }
 

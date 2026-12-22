@@ -36,7 +36,7 @@ import { classifyFeatureSchedulability, renderSchedulabilityLine } from './featu
 import { schedulabilityTickets } from './feature-schedulability-read.js'
 import type { FeatureSchedulability } from './feature-schedulability.js'
 import type { HostLanguage } from './host-language.js'
-import { isFeatureArchived } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import type { WorkspaceOperations, WorkspaceSummary } from './workspace-operations.js'
@@ -900,6 +900,8 @@ export interface PortfolioControllerOperations {
     phenomenon: string
     evidence?: string
     suggestion?: string
+    cause?: string
+    files?: string[]
     signal?: AbortSignal
   }): Promise<PortfolioControllerRequestRepairResult>
   /** Read the durable run authority this controller starts runs from (read-only). */
@@ -1003,6 +1005,8 @@ async function listFeatureDirectories(root: string): Promise<string[]> {
   const features: string[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    // `.scratch/archive/` holds cold copies, not dispatchable features.
+    if (isFeatureArchiveDirectoryName(entry.name)) continue
     try {
       const info = await stat(join(root, '.scratch', entry.name, 'issues'))
       if (info.isDirectory()) features.push(entry.name)
@@ -2224,6 +2228,8 @@ export function createPortfolioControllerOperations(
         phenomenon,
         ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
         ...(input.suggestion === undefined ? {} : { suggestion: input.suggestion }),
+        ...(input.cause === undefined ? {} : { cause: input.cause }),
+        ...(input.files === undefined ? {} : { files: input.files }),
         actor: { role: 'portfolio-controller', sessionId: String(input.agent.id) },
       }))
       const approvalRequired = outcome.request.risk === 'major' && outcome.request.status === 'open'

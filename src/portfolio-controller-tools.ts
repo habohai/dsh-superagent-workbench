@@ -169,6 +169,8 @@ const PORTFOLIO_REPAIR_REQUEST_SCHEMA = {
     suggestion: { type: 'string', required: true },
     createdAt: { type: 'string', required: true },
     requestedBy: { type: 'string', required: true },
+    cause: { type: 'string' },
+    files: { type: 'array', items: { type: 'string' } },
     settledAt: { type: 'string' },
     settledBy: { type: 'string' },
     resolution: { type: 'string' },
@@ -512,6 +514,21 @@ export function registerPortfolioControllerTools(
           '总控观察到的现象。requestRepair 必填且不能为空。',
         ),
       },
+      cause: {
+        type: 'string',
+        description: localizeHostText(ctx,
+          'Optional attribution for requestRepair: environment, definition, code, race, other. Omit it for unclassified; an empty cause is legal, is never inferred and is never counted. Any other value is rejected with the legal set.',
+          'requestRepair 的可选归因：environment、definition、code、race、other。未分类时省略；空 cause 合法、绝不推断也不计入统计。其他值会被拒绝并列出合法集合。',
+        ),
+      },
+      files: {
+        type: 'array',
+        items: { type: 'string' },
+        description: localizeHostText(ctx,
+          'Optional files or modules involved in the repair request, used to find earlier records by write scope. May be empty; entries must be non-empty single-line paths.',
+          '修复请求涉及的文件或模块，用于按写范围检索同类历史。允许为空；每个条目必须是非空单行路径。',
+        ),
+      },
       evidence: {
         type: 'string',
         description: localizeHostText(ctx,
@@ -683,6 +700,8 @@ export function registerPortfolioControllerTools(
           phenomenon: args.phenomenon ?? '',
           evidence: args.evidence ?? '',
           suggestion: args.suggestion ?? '',
+          ...(args.cause === undefined ? {} : { cause: args.cause }),
+          ...(args.files === undefined ? {} : { files: args.files }),
           signal: exec.signal,
         })
         // The ledger was written above. Tell the Host to wake the owning

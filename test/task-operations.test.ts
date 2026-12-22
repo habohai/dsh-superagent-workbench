@@ -1,0 +1,834 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { appendExecutionReport } from '../src/task-tickets.js'
+import { TaskOperationError, createTaskOperations } from '../src/task-operations.js'
+import type { TaskExperienceDeps, TaskOperations } from '../src/task-operations.js'
+import { featureDependencyGraph } from '../src/feature-schedulability.js'
+import {
+  schedulabilityFromTasks,
+  schedulabilityTickets,
+} from '../src/feature-schedulability-read.js'
+import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
+import type { RepairRequestState } from '../src/repair-requests.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
+import {
+  readSchedulingWake,
+  registerSchedulingWakeWaiter,
+  schedulingWakeKey,
+} from '../src/scheduling-wake.js'
+import {
+  registerLiveRunControl,
+  unregisterLiveRunControl,
+} from '../src/workspace-run/run-control.js'
+import type { ActiveRunControl } from '../src/workspace-run/contracts.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
+
+const TICKET_TEMPLATE = (number: string, execution: string, blockedBy: string) => `# ${number}: Task ${number}
+
+**What to build:** Do the task.
+
+**Blocked by:** ${blockedBy}
+
+**Status:** ready-for-agent
+
+**Execution:** ${execution}
+**Worker:** none
+**Reports:** none
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
+interface TicketSpec {
+  number: string
+  execution?: string
+  blockedBy?: string
+  /** A blocked Worker Report left on the ticket while its execution stays pending. */
+  blockedReport?: boolean
+  /** Record the integration merge marker (`integration:<task>`) on a done ticket. */
+  integrated?: boolean
+}
+
+async function writeFeature(
+  root: string,
+  feature: string,
+  tickets: readonly TicketSpec[],
+): Promise<void> {
+  const directory = join(root, '.scratch', feature, 'issues')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(root, '.scratch', feature, 'spec.md'), `# ${feature}\n`, 'utf8')
+  for (const ticket of tickets) {
+    let content = TICKET_TEMPLATE(
+      ticket.number,
+      ticket.execution ?? 'pending',
+      ticket.blockedBy ?? 'None (can start immediately)',
+    )
+    if (ticket.blockedReport === true) {
+      content = appendExecutionReport(content, {
+        status: 'blocked',
+        worker: 'worker-1',
+        needs: ['blocked'],
+        summary: 'A previous attempt could not finish.',
+        time: '2026-12-22T00:00:00.000Z',
+      }).content
+    }
+    if (ticket.integrated === true) {
+      content = appendExecutionReport(content, {
+        status: 'done',
+        worker: 'none',
+        reference: `integration:demo/${ticket.number}`,
+        summary: 'Merged into the requirement branch.',
+        time: '2026-12-22T00:00:00.000Z',
+      }).content
+    }
+    await writeFile(join(directory, `${ticket.number}-task.md`), content, 'utf8')
+  }
+}
+
+interface HomeOptions {
+  language?: 'en' | 'zh'
+  experience?: TaskExperienceDeps
+  /** Extra Host services, for example a subagent interrupt spy. */
+  services?: Record<string, unknown>
+}
+
+async function withHome<T>(
+  label: string,
+  run: (root: string, tasks: TaskOperations, agent: Agent) => Promise<T>,
+  options: HomeOptions = {},
+): Promise<T> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), `${label}-`))
+  const root = join(home, 'workspace')
+  await mkdir(root, { recursive: true })
+  process.env.DSH_HOME = home
+  try {
+    const ctx = {
+      logger: { warn() {} },
+      reflect: {
+        get(name: string) {
+          if (name !== 'settings') return undefined
+          return {
+            describe: () => [
+              { ns: 'locale', value: { preference: (options.language ?? 'en') === 'zh' ? 'zh-CN' : 'en-US' } },
+            ],
+          }
+        },
+      },
+      agents: { get: () => undefined },
+      ...(options.services ?? {}),
+    } as unknown as Context
+    const workspaceOperations = {
+      async requireBoundMain() {
+        return { workspace: { root } }
+      },
+    } as unknown as WorkspaceOperations
+    const tasks = createTaskOperations(
+      ctx,
+      workspaceOperations,
+      undefined,
+      options.experience ?? {},
+    )
+    const agent = {
+      id: 'planning-session',
+      session: { header: { id: 'planning-session', origin: 'normal' } },
+    } as unknown as Agent
+    return await run(root, tasks, agent)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+test('a pending ticket blocked by an unfinished ticket is waiting with a ticket ref and is not in need_you', async () => {
+  await withHome('task-waiting-stage', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01' },
+      { number: '02', blockedBy: '01' },
+      { number: '03', execution: 'blocked' },
+    ])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const waiting = listing.tasks.find(task => task.id === 'demo/02')
+    assert.ok(waiting)
+    assert.equal(waiting.stage, 'waiting')
+    assert.deepEqual(waiting.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+    assert.equal(waiting.eligibility, 'waiting')
+    assert.equal(waiting.ready, false)
+
+    // need_you only ever collects person rows: the waiting ticket is absent,
+    // while the explicitly blocked ticket is present.
+    const needYou = await tasks.needYou({ agent })
+    assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/03'])
+    assert.equal(needYou.tasks.every(task => task.stage === 'person'), true)
+
+    // The panel reads the same TaskView stage through the feature projection.
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual(readiness.ready, ['demo/01'])
+  })
+})
+
+test('a waiting ticket carrying blocked traces is never classified as person', async () => {
+  await withHome('task-waiting-blocked-traces', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01' },
+      { number: '02', blockedBy: '01', blockedReport: true },
+    ])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const waiting = listing.tasks.find(task => task.id === 'demo/02')
+    assert.ok(waiting)
+    // The blocked Report is visible on the view, but the self-healing wait wins.
+    assert.deepEqual(waiting.needs, ['blocked'])
+    assert.equal(waiting.stage, 'waiting')
+    assert.deepEqual(waiting.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+
+    const needYou = await tasks.needYou({ agent })
+    assert.deepEqual(needYou.tasks, [], 'the blocked traces must not make the waiting ticket a person row')
+  })
+})
+
+test('a cleared wait condition shows up on the very next read (no caching)', async () => {
+  await withHome('task-waiting-clears', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01' },
+      { number: '02', blockedBy: '01' },
+    ])
+    const before = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(before.tasks.find(task => task.id === 'demo/02')?.stage, 'waiting')
+
+    // The blocker finishes: the next read derives the new frontier from the
+    // current ticket files, with no cached waiting row.
+    const blocker = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    await writeFile(
+      blocker,
+      TICKET_TEMPLATE('01', 'done', 'None (can start immediately)'),
+      'utf8',
+    )
+    const after = await tasks.list({ agent, feature: 'demo' })
+    const ready = after.tasks.find(task => task.id === 'demo/02')
+    assert.ok(ready)
+    assert.equal(ready.stage, 'idle')
+    assert.equal(ready.waitingOn, undefined)
+    assert.equal(ready.ready, true)
+    assert.equal(ready.eligibility, 'ready')
+    assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/02'])
+
+    // Still nothing for a person: a cleared wait is schedulable, not a todo.
+    assert.deepEqual((await tasks.needYou({ agent })).tasks, [])
+  })
+})
+
+test('the schedulability projection derives the live graph and keeps every raw blocker readable', async () => {
+  await withHome('task-dependency-graph-projection', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', blockedBy: '03' },
+      { number: '02', blockedBy: '01' },
+      { number: '03', blockedBy: '02' },
+      { number: '04', blockedBy: '99' },
+      // A done self-reference is terminal: it must not count as a live cycle.
+      { number: '05', execution: 'done', blockedBy: '05' },
+    ])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const projected = schedulabilityTickets(listing.tasks)
+    const graph = featureDependencyGraph(projected)
+
+    assert.deepEqual(graph.cycles, [['demo/01', 'demo/03', 'demo/02', 'demo/01']])
+    assert.equal(
+      graph.unresolved.some(row => row.ticket === 'demo/04' && row.raw === '99'),
+      true,
+      'the raw dangling reference survives the projection',
+    )
+    assert.deepEqual(
+      projected.find(ticket => ticket.id === 'demo/05')?.blockedBy,
+      ['demo/05'],
+      'the declared edge is kept, while the live graph below prunes the done ticket',
+    )
+    assert.deepEqual(
+      graph.staleCycles,
+      [['demo/05', 'demo/05']],
+      'the done self-reference is only a stale declaration',
+    )
+
+    const verdict = schedulabilityFromTasks({
+      feature: 'demo',
+      hasSpec: true,
+      tasks: listing.tasks,
+    })
+    assert.equal(verdict.schedulable, false)
+    assert.equal(verdict.reason, 'dependency-cycle')
+    assert.deepEqual(verdict.problems?.map(problem => problem.code), [
+      'dependency-cycle',
+      'dependency-unresolved',
+      'stale-dependency-cycle',
+    ])
+
+    // Breaking one declared edge restores schedulability on the next read: no
+    // cached graph and no ticket write beyond the one the person made.
+    await writeFeature(root, 'demo', [
+      { number: '01', blockedBy: '03' },
+      { number: '02', blockedBy: '01' },
+      { number: '03' },
+      { number: '04', blockedBy: '99' },
+      { number: '05', execution: 'done', blockedBy: '05' },
+    ])
+    const broken = await tasks.list({ agent, feature: 'demo' })
+    const recovered = schedulabilityFromTasks({
+      feature: 'demo',
+      hasSpec: true,
+      tasks: broken.tasks,
+    })
+    assert.equal(recovered.reason, 'dependency-unresolved', 'the cycle is gone, the dangling reference remains')
+  })
+})
+
+test('a failed Report records cause and files, and an illegal cause is rejected before any ticket write', async () => {
+  await withHome('task-report-cause', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'running' },
+      { number: '02' },
+    ])
+
+    const recorded = await tasks.appendReport({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      status: 'blocked',
+      worker: 'worker-1',
+      summary: 'The run hit an untracked file in the requirement worktree.',
+      cause: 'environment',
+      files: ['src/loop-ledger.ts', 'scripts/backfill-repair-cause.mjs'],
+    })
+    const entry = recorded.task.executionEntries.at(-1)
+    assert.equal(entry?.status, 'blocked')
+    assert.equal(entry?.cause, 'environment')
+    assert.deepEqual(entry?.files, ['src/loop-ledger.ts', 'scripts/backfill-repair-cause.mjs'])
+
+    const reread = await tasks.list({ agent, feature: 'demo' })
+    const rereadEntry = reread.tasks.find(task => task.id === 'demo/01')?.executionEntries.at(-1)
+    assert.equal(rereadEntry?.cause, 'environment', 'cause survives a fresh parse of ## Executions')
+    assert.deepEqual(rereadEntry?.files, ['src/loop-ledger.ts', 'scripts/backfill-repair-cause.mjs'])
+
+    // An omitted cause is legal: the entry is recorded as unclassified, not guessed.
+    const plain = await tasks.appendReport({
+      agent,
+      feature: 'demo',
+      task: 'demo/02',
+      status: 'failed',
+      summary: 'The cause was not determined.',
+    })
+    assert.equal(plain.task.executionEntries.at(-1)?.cause, undefined)
+    assert.equal(plain.task.executionEntries.at(-1)?.files, undefined)
+
+    // An illegal cause is rejected with the legal set and writes no entry.
+    await assert.rejects(
+      tasks.appendReport({
+        agent,
+        feature: 'demo',
+        task: 'demo/01',
+        status: 'blocked',
+        summary: 'A second attempt.',
+        cause: 'hardware',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /Unknown cause "hardware"/u)
+        assert.match(error.message, /environment, definition, code, race, other, or empty \(unclassified\)/u)
+        assert.equal((error as { code?: string }).code, 'invalid-report')
+        return true
+      },
+    )
+    const afterReject = await tasks.list({ agent, feature: 'demo' })
+    const task = afterReject.tasks.find(candidate => candidate.id === 'demo/01')
+    assert.equal(task?.executionEntries.length, 1, 'the rejected Report appended nothing')
+    assert.equal(task?.executionEntries.at(-1)?.cause, 'environment')
+  })
+})
+
+interface ExperienceSeed {
+  task: string
+  conclusion: string
+  cause?: string
+  files?: string[]
+  convertedTo?: string
+  createdAt?: string
+}
+
+/** Seed the plugin-owned repair-request ledger at the fixture's DSH home. */
+async function seedExperience(root: string, seeds: readonly ExperienceSeed[]): Promise<void> {
+  const store = new RepairRequestStore()
+  await store.run(async (state) => {
+    for (const [index, seed] of seeds.entries()) {
+      const created = requestRepair(state, {
+        workspace: root,
+        feature: 'demo',
+        task: seed.task,
+        kind: 'ticket',
+        risk: 'routine',
+        phenomenon: seed.conclusion,
+        suggestion: seed.conclusion,
+        ...(seed.cause === undefined ? {} : { cause: seed.cause }),
+        ...(seed.files === undefined ? {} : { files: seed.files }),
+        actor: { role: 'portfolio-controller', sessionId: 'controller-session' },
+        now: Date.parse(seed.createdAt ?? `2026-01-0${index + 1}T00:00:00.000Z`),
+      })
+      if (seed.convertedTo !== undefined) created.request.convertedTo = seed.convertedTo
+    }
+  })
+}
+
+const BUG_BASE = {
+  feature: 'demo',
+  title: 'Host fixture fails',
+  phenomenon: 'The existing host fixture stops matching.',
+  reproduction: '1) run the host test 2) observe the mismatch',
+  expected: 'The fixture keeps matching.',
+  actual: 'The fixture fails.',
+  regressionOf: '无',
+  discoverySource: 'a user report on 2026-12-22',
+} as const
+
+test('injection A returns at most three ranked history entries and silently creates the ticket on a miss', async () => {
+  await withHome('task-experience-injection-a', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await seedExperience(root, [
+      {
+        task: 'demo/08',
+        conclusion: 'The host fixture failed.',
+        cause: 'definition',
+        files: ['test/fixtures/x.ts'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        task: 'demo/09',
+        conclusion: 'The host fixture failed.',
+        cause: 'definition',
+        files: ['test/fixtures/x.ts'],
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+      {
+        task: 'demo/10',
+        conclusion: 'The host fixture failed.',
+        cause: 'code',
+        files: ['test/fixtures/x.ts'],
+        createdAt: '2026-01-03T00:00:00.000Z',
+      },
+      {
+        task: 'demo/11',
+        conclusion: 'The host fixture failed.',
+        cause: 'code',
+        files: ['test/fixtures/x.ts'],
+        convertedTo: '写范围补全',
+        createdAt: '2026-01-04T00:00:00.000Z',
+      },
+    ])
+
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      title: 'Host fixture fails after the fixture change',
+      files: ['test/fixtures/x.ts'],
+    })
+    assert.equal(created.changed, true)
+    assert.equal(created.experience.length, 3, 'injection A never returns more than three entries')
+    assert.deepEqual(
+      created.experience.map(match => match.task),
+      ['demo/11', 'demo/10', 'demo/09'],
+      'equal relevance falls back to newest first',
+    )
+    for (const match of created.experience) {
+      assert.ok(match.task.startsWith('demo/'), 'each entry carries its ticket/request id')
+      assert.ok(match.conclusion.length > 0, 'each entry carries a one-line conclusion')
+    }
+    assert.ok(created.experienceHint.includes('这张票改的文件以前踩过（3 条）：') === false,
+      'the default Host language is English')
+    assert.ok(created.experienceHint.includes("This ticket's files were touched before (3 entries):"),
+      created.experienceHint)
+    assert.ok(created.experienceHint.includes('demo/08') === false, 'the capped fourth entry is absent')
+    assert.ok(created.experienceHint.includes('fixed by "写范围补全"'), created.experienceHint)
+    assert.ok(created.experienceHint.includes('已由') === false, 'the English hint uses the English clause')
+    const ticket = await readFile(join(root, created.file), 'utf8')
+    assert.match(ticket, /^\*\*Kind:\*\* bug$/m, 'the ticket was created despite the lookup')
+
+    const misses = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      title: 'Completely unrelated behaviour',
+      files: ['src/unrelated.ts'],
+    })
+    assert.deepEqual(misses.experience, [], 'no match returns an empty list')
+    assert.equal(misses.experienceHint, '', 'no match produces no output at all')
+    const missTicket = await readFile(join(root, misses.file), 'utf8')
+    assert.match(missTicket, /^\*\*Kind:\*\* bug$/m, 'a miss still creates the ticket')
+  })
+})
+
+test('injection A renders the convertedTo clause in Chinese without blocking creation', async () => {
+  await withHome('task-experience-injection-a-zh', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await seedExperience(root, [
+      {
+        task: 'demo/08',
+        conclusion: 'test/fixtures 改动曾导致既有 host 夹具失效。',
+        cause: 'definition',
+        files: ['test/fixtures/x.ts'],
+        convertedTo: '写范围补全',
+      },
+    ])
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      title: 'host 夹具失效',
+      files: ['test/fixtures/x.ts'],
+    })
+    assert.equal(created.experience.length, 1)
+    assert.ok(created.experienceHint.includes('这张票改的文件以前踩过（1 条）：'), created.experienceHint)
+    assert.ok(created.experienceHint.includes('已由「写范围补全」处理'), created.experienceHint)
+    assert.ok(created.experienceHint.includes('demo/08'), created.experienceHint)
+  }, { language: 'zh' })
+})
+
+test('a failed or timed-out experience lookup only warns and still creates the ticket', async () => {
+  const warned: string[] = []
+  const hanging: { read(): Promise<RepairRequestState> } = {
+    read() {
+      return new Promise<RepairRequestState>(() => undefined)
+    },
+  }
+  await withHome('task-experience-injection-timeout', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const created = await tasks.reportBug({
+      agent,
+      ...BUG_BASE,
+      files: ['test/fixtures/x.ts'],
+    })
+    assert.equal(created.changed, true, 'the ticket is created even when the lookup hangs')
+    assert.deepEqual(created.experience, [])
+    assert.equal(created.experienceHint, '')
+    const ticket = await readFile(join(root, created.file), 'utf8')
+    assert.match(ticket, /^\*\*Kind:\*\* bug$/m)
+    assert.equal(warned.length, 1, 'the timeout is logged exactly once')
+    assert.match(warned[0] ?? '', /reading the experience pool failed/u)
+  }, { experience: { repairs: hanging, timeoutMs: 5, warn: message => warned.push(message) } })
+})
+
+test('injection B appends the same-class summary to existing blocked copy and never adds a row', async () => {
+  await withHome('task-experience-injection-b', async (root, tasks, agent) => {
+    await seedExperience(root, [
+      {
+        task: 'demo/01',
+        conclusion: 'Concurrent head move caused the merge conflict.',
+        cause: 'race',
+        files: ['src/race.ts'],
+        convertedTo: '验证期 HEAD 移动',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        task: 'demo/02',
+        conclusion: 'A second concurrent merge conflict.',
+        cause: 'race',
+        files: ['src/race.ts'],
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+      {
+        task: 'demo/03',
+        conclusion: 'A code bug in the same files.',
+        cause: 'code',
+        files: ['src/race.ts'],
+        createdAt: '2026-01-03T00:00:00.000Z',
+      },
+    ])
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'running' }])
+    await tasks.appendReport({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      status: 'blocked',
+      worker: 'worker-1',
+      summary: 'Integration stopped on a merge conflict.',
+      cause: 'race',
+      files: ['src/race.ts'],
+    })
+    await tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'blocked' })
+
+    const before = await tasks.needYou({ agent })
+    assert.equal(before.tasks.length, 1, 'one blocked ticket stays exactly one row')
+    const row = before.tasks[0]!
+    assert.equal(row.reasons.length, 1, 'the summary is appended to the existing reason, not a new one')
+    assert.match(row.reasons[0] ?? '', /execution is blocked/u, 'the existing copy is preserved')
+    assert.match(row.reasons[0] ?? '', /同类历史 3 次，其中 2 次是竞态（已由「验证期 HEAD 移动」修复）/u)
+    assert.match(row.hint, /^处置（resolve），或改票后重跑。 同类历史 3 次/u)
+    assert.equal(before.tasks.length, 1, 'the message/row count is unchanged')
+  }, { language: 'zh' })
+})
+
+test('injection B expands an existing run stop message without adding a derived row', async () => {
+  await withHome('task-experience-run-b', async (root, tasks, agent) => {
+    await seedExperience(root, [
+      {
+        task: 'demo/01',
+        conclusion: 'An untracked file blocked dispatch.',
+        cause: 'environment',
+        files: ['README.md'],
+      },
+      {
+        task: 'demo/02',
+        conclusion: 'A dirty worktree blocked dispatch again.',
+        cause: 'environment',
+        files: ['README.md'],
+      },
+    ])
+    await mkdir(join(root, '.scratch', 'alpha'), { recursive: true })
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'alpha')] = {
+        workspace: root,
+        feature: 'alpha',
+        planningSessionId: 'planning-session',
+        status: 'stopped',
+        stopReason: 'dispatch-failed',
+        stopMessage: 'Task alpha/01 could not be prepared: README.md is untracked.',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        updatedAt: '2026-12-21T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const result = await tasks.needYou({ agent })
+    assert.equal(result.tasks.length, 1, 'the run stop still produces exactly one derived row')
+    const row = result.tasks[0]!
+    assert.equal(row.id, 'run-dispatch-failed:alpha')
+    assert.match(row.title, /README\.md is untracked\./u, 'the existing stop copy is preserved')
+    assert.match(row.title, /Same-class history 2 times/u)
+    assert.equal(row.reasons.length, 1, 'no extra message row is added')
+  })
+})
+
+test('every Task view carries the measured ticket size so the hygiene read never reopens the file', async () => {
+  await withHome('task-view-size', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const task = listing.tasks[0]
+    assert.ok(task)
+    assert.ok(task.size, 'the additive size field is present')
+
+    const content = await readFile(join(root, '.scratch', 'demo', 'issues', '01-task.md'), 'utf8')
+    const lines = content.split('\n')
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+    assert.equal(task.size?.lines, lines.length)
+    assert.equal(task.size?.bytes, Buffer.byteLength(content, 'utf8'))
+  })
+})
+
+/** Poll the durable wake sidecar until at least `minRevision`, then return it. */
+async function wakeAtLeast(key: string, minRevision: number) {
+  let record = await readSchedulingWake(key)
+  for (let attempt = 0; attempt < 50 && (record?.revision ?? 0) < minRevision; attempt += 1) {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    record = await readSchedulingWake(key)
+  }
+  return record
+}
+
+test('cancel drops a not-yet-started ticket and cascades direct and indirect dependents', async () => {
+  await withHome('task-cancel-cascade', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03' },
+      { number: '05', blockedBy: '03' },
+      { number: '06', blockedBy: '05' },
+      { number: '07' },
+    ])
+    const release = registerSchedulingWakeWaiter({ workspace: root, feature: 'demo' })
+    try {
+      const result = await tasks.cancel({
+        agent,
+        feature: 'demo',
+        task: '03',
+        reason: 'The requirement no longer needs this slice.',
+      })
+
+      assert.equal(result.task.id, 'demo/03')
+      assert.equal(result.task.execution, 'dropped', 'dropped is the new terminal state')
+      assert.equal(result.cancelledTask, 'demo/03')
+      assert.equal(result.changed, true)
+      assert.equal(result.execution, 1, 'the cancellation is recorded as Execution 1')
+      assert.deepEqual(result.cascade.map(row => row.taskId), ['demo/05', 'demo/06'],
+        'the cascade covers the direct and the indirect dependent')
+      assert.deepEqual(result.cascade.map(row => row.via), ['demo/03', 'demo/05'])
+      assert.equal(result.hardStopped.length, 0, 'nothing was running')
+
+      const listed = await tasks.list({ agent, feature: 'demo' })
+      const byId = new Map(listed.tasks.map(task => [task.id, task]))
+      assert.equal(byId.get('demo/03')?.execution, 'dropped')
+      assert.equal(byId.get('demo/03')?.stage, 'ended', 'a dropped ticket is terminal, never a person row')
+      for (const id of ['demo/05', 'demo/06']) {
+        const task = byId.get(id)
+        assert.ok(task)
+        assert.equal(task.execution, 'blocked')
+        assert.equal(task.blockedCause, 'prerequisite-dropped')
+        assert.equal(task.stage, 'person')
+        assert.equal(task.waitsFor, 'blocked')
+      }
+      assert.equal(byId.get('demo/07')?.ready, true, 'an unrelated ticket keeps running')
+      assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/07'])
+
+      const needYou = await tasks.needYou({ agent })
+      assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/05', 'demo/06'],
+        'the affected tickets enter need_you and the dropped ticket does not')
+
+      const targetFile = await readFile(join(root, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8')
+      assert.match(targetFile, /\*\*Execution:\*\* dropped/u)
+      assert.match(targetFile, /The requirement no longer needs this slice\./u)
+      assert.match(targetFile, /cancel:demo\/03/u)
+      const dependentFile = await readFile(join(root, '.scratch', 'demo', 'issues', '06-task.md'), 'utf8')
+      assert.match(dependentFile, /prerequisite-dropped:demo\/03/u)
+      assert.match(dependentFile, /through demo\/05/u)
+
+      // A hard-stopped Worker may append its own blocked Report after the
+      // cascade entry; the cause must stay prerequisite-dropped.
+      const fiveFile = join(root, '.scratch', 'demo', 'issues', '05-task.md')
+      await writeFile(fiveFile, appendExecutionReport(await readFile(fiveFile, 'utf8'), {
+        status: 'blocked',
+        worker: 'worker-5',
+        reference: 'worker-session:worker-5',
+        needs: ['blocked'],
+        summary: 'Hard stop cancelled the Worker.',
+        time: '2026-12-22T00:00:00.000Z',
+      }).content, 'utf8')
+      const afterHardStop = await tasks.list({ agent, feature: 'demo' })
+      assert.equal(
+        afterHardStop.tasks.find(task => task.id === 'demo/05')?.blockedCause,
+        'prerequisite-dropped',
+        'the cascade cause stays sticky across the hard stop Report',
+      )
+
+      // dropped is terminal: no generic transition or reopen path may touch it.
+      await assert.rejects(
+        tasks.setExecution({ agent, feature: 'demo', task: '03', state: 'pending' }),
+        /terminal/u,
+      )
+      await assert.rejects(
+        tasks.setExecution({ agent, feature: 'demo', task: '03', state: 'dropped' }),
+        /cancel/u,
+      )
+
+      // Cancel / revert / cascade all wrote the durable scheduling wake so an
+      // in-flight run re-reads its frontier instead of using an old snapshot.
+      const wake = await wakeAtLeast(schedulingWakeKey(root, 'demo'), 3)
+      assert.ok(wake)
+      assert.ok(wake.revision >= 3)
+      assert.ok(wake.changes.some(change => change.kind === 'ticket-cancelled' && change.task === 'demo/03'))
+      assert.equal(wake.changes.filter(change => change.kind === 'ticket-state').length, 2)
+    } finally {
+      release()
+    }
+  })
+})
+
+test('cancel hard-stops a running target and dependent, preserving the scene and the run', async () => {
+  const interrupted: Array<{ id: string; kind: string }> = []
+  await withHome('task-cancel-hard-stop', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '03', execution: 'running' },
+      { number: '05', execution: 'running', blockedBy: '03' },
+      { number: '06', blockedBy: '05' },
+      { number: '07' },
+    ])
+    const targetScene = join(root, '.scratch', 'demo', 'worktrees', '03-task', 'repo-a')
+    const dependentScene = join(root, '.scratch', 'demo', 'worktrees', '05-task', 'repo-a')
+    await mkdir(targetScene, { recursive: true })
+    await mkdir(dependentScene, { recursive: true })
+    await writeFile(join(targetScene, 'scene.txt'), 'target work in progress', 'utf8')
+    await writeFile(join(dependentScene, 'scene.txt'), 'dependent work in progress', 'utf8')
+
+    const targetStop = new AbortController()
+    const dependentStop = new AbortController()
+    const control = {
+      workspace: root,
+      feature: 'demo',
+      ownerSessionId: 'orchestrator',
+      grantId: 'grant-1',
+      hardStop: new AbortController(),
+      stopInterrupt: new AbortController(),
+      runningWorkers: new Set(['worker-3', 'worker-5']),
+      taskStops: new Map([['demo/03', targetStop], ['demo/05', dependentStop]]),
+      taskWorkers: new Map([['demo/03', 'worker-3'], ['demo/05', 'worker-5']]),
+    } as ActiveRunControl
+    registerLiveRunControl(control)
+    try {
+      const result = await tasks.cancel({
+        agent,
+        feature: 'demo',
+        task: '03',
+        reason: 'Stop the running slice now.',
+      })
+
+      assert.equal(targetStop.signal.aborted, true, 'the running target Worker is hard-stopped')
+      assert.equal(dependentStop.signal.aborted, true, 'the running dependent Worker is hard-stopped')
+      assert.deepEqual(interrupted.map(row => row.id).sort(), ['worker-3', 'worker-5'])
+      assert.equal(interrupted.every(row => row.kind === 'ancestor'), true)
+      assert.deepEqual([...result.hardStopped].sort(), ['demo/03', 'demo/05'])
+      assert.deepEqual(result.warnings, [])
+
+      const byId = new Map((await tasks.list({ agent, feature: 'demo' })).tasks.map(task => [task.id, task]))
+      assert.equal(byId.get('demo/03')?.execution, 'dropped')
+      assert.equal(byId.get('demo/05')?.execution, 'blocked')
+      assert.equal(byId.get('demo/05')?.blockedCause, 'prerequisite-dropped')
+      assert.equal(byId.get('demo/06')?.blockedCause, 'prerequisite-dropped')
+      assert.equal(byId.get('demo/07')?.ready, true, 'the run continues with the unrelated ticket')
+
+      // The task worktree and branch are deliberately untouched: cancel never
+      // cleans them up, so the scene is still there for a later evaluation.
+      assert.equal(await readFile(join(targetScene, 'scene.txt'), 'utf8'), 'target work in progress')
+      assert.equal(await readFile(join(dependentScene, 'scene.txt'), 'utf8'), 'dependent work in progress')
+    } finally {
+      unregisterLiveRunControl(control)
+    }
+  }, {
+    services: {
+      agents: {
+        get: () => ({ id: 'orchestrator', session: { header: { id: 'orchestrator' } } }),
+      },
+      subagents: {
+        interrupt(id: unknown, options: { kind: string }) {
+          interrupted.push({ id: String(id), kind: options.kind })
+        },
+      },
+    },
+  })
+})
+
+test('cancel refuses a ticket whose result is already merged into the requirement branch', async () => {
+  await withHome('task-cancel-merged', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '04', execution: 'done', integrated: true },
+      { number: '05' },
+    ])
+
+    await assert.rejects(
+      tasks.cancel({ agent, feature: 'demo', task: '04', reason: 'Not needed after all.' }),
+      (error: unknown) => {
+        assert.ok(error instanceof TaskOperationError)
+        assert.equal(error.code, 'task-not-cancellable')
+        assert.match(error.message, /already merged into the requirement branch/u)
+        assert.match(error.message, /never rolled back/u)
+        assert.match(error.message, /corrective ticket/u)
+        return true
+      },
+    )
+
+    const ticket = await readFile(join(root, '.scratch', 'demo', 'issues', '04-task.md'), 'utf8')
+    assert.match(ticket, /\*\*Execution:\*\* done/u, 'the merged ticket is unchanged')
+    assert.doesNotMatch(ticket, /\*\*Execution:\*\* dropped/u)
+    assert.doesNotMatch(ticket, /cancel:demo\/04/u)
+    const listed = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(listed.tasks.find(task => task.id === 'demo/05')?.ready, true,
+      'the refusal does not touch the unrelated ticket')
+  })
+})

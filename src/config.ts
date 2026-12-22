@@ -25,6 +25,9 @@ export interface VerificationConfig {
 /** Default per-command verification timeout in milliseconds. */
 export const DEFAULT_VERIFY_TIMEOUT_MS = 600_000
 
+/** Default number of trailing verification-output lines kept on a queue request. */
+export const DEFAULT_OUTPUT_TAIL_LINES = 20
+
 /** Default coalescing window: one feature's events inside ten minutes become one message. */
 export const DEFAULT_NOTIFY_COALESCE_WINDOW_MS = 600_000
 
@@ -193,6 +196,12 @@ export interface Config {
     heartbeatIntervalMs: number
     /** Milliseconds without a heartbeat after which a lease is stale and reclaimable. */
     heartbeatTimeoutMs: number
+    /**
+     * Trailing verification-output lines kept on a running integration queue
+     * request (`outputTail`). The tail is bounded so the queue file never grows
+     * with the command's whole output.
+     */
+    outputTailLines: number
   }
   /** Post-integration full verification from plugin Config, per repository slot. */
   verify: VerificationConfig
@@ -255,7 +264,12 @@ export const Config: z<Config> = z.object({
   run: z.object({
     heartbeatIntervalMs: z.natural().min(100).default(10_000),
     heartbeatTimeoutMs: z.natural().min(200).default(30_000),
-  }).default({ heartbeatIntervalMs: 10_000, heartbeatTimeoutMs: 30_000 }),
+    outputTailLines: z.natural().min(1).max(200).default(DEFAULT_OUTPUT_TAIL_LINES),
+  }).default({
+    heartbeatIntervalMs: 10_000,
+    heartbeatTimeoutMs: 30_000,
+    outputTailLines: DEFAULT_OUTPUT_TAIL_LINES,
+  }),
   verify: z.object({
     timing: z.union([...VERIFY_TIMINGS]).default('each'),
     repos: z.dict(z.object({

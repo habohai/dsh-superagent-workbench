@@ -1871,3 +1871,57 @@ test('a conflict-blocked Task is distinguishable in need_you and needs an explic
   assert.match(again.text, /is review, not blocked/u)
   assert.equal(await readFile(conflictPath, 'utf8'), after, 'a repeat call changes nothing')
 })
+
+test('append_report records cause and files on a failed execution record and rejects an illegal cause', async () => {
+  const { workspace, agent } = await createBoundWorkspace('report-cause')
+  const ticketPath = await writeTicket(
+    workspace,
+    'demo',
+    '01-cause.md',
+    stateTicket('01', 'Record a cause', 'running', 'worker-1'),
+  )
+
+  const recorded = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'blocked',
+    summary: 'The run hit an untracked file in the requirement worktree.',
+    cause: 'environment',
+    files: ['src/task-operations.ts', 'test/task-operations.test.ts'],
+  })
+  assert.equal(recorded.isError, false, recorded.text)
+  const entry = recorded.result.value.task.executionEntries.at(-1)
+  assert.equal(entry.status, 'blocked')
+  assert.equal(entry.cause, 'environment')
+  assert.deepEqual(entry.files, ['src/task-operations.ts', 'test/task-operations.test.ts'])
+  const content = await readFile(ticketPath, 'utf8')
+  assert.match(content, /- \*\*Cause:\*\* environment/u)
+  assert.match(content, /- \*\*Files:\*\*/u)
+  assert.match(content, /  - src\/task-operations\.ts/u)
+
+  const before = await readFile(ticketPath, 'utf8')
+  const refused = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'blocked',
+    summary: 'A second attempt.',
+    cause: 'hardware',
+  })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /Unknown cause "hardware"/u)
+  assert.match(refused.text, /environment, definition, code, race, other, or empty \(unclassified\)/u)
+  assert.equal(await readFile(ticketPath, 'utf8'), before, 'a rejected cause writes nothing')
+
+  // An omitted cause is legal and stays unclassified; the entry is not guessed.
+  const unclassified = await callTask(agent, {
+    action: 'append_report',
+    feature: 'demo',
+    task: 'demo/01',
+    reportStatus: 'failed',
+    summary: 'The cause was not determined.',
+  })
+  assert.equal(unclassified.isError, false, unclassified.text)
+  assert.equal(unclassified.result.value.task.executionEntries.at(-1).cause, undefined)
+})

@@ -59,13 +59,18 @@ import type {
 } from './task-integration.js'
 import type { GitRunner } from './git-runner.js'
 import { IntegrationQueue } from './integration-queue.js'
-import type { IntegrationQueueRequest, IntegrationQueueRequestKind } from './integration-queue.js'
+import type {
+  IntegrationQueueProgressReporter,
+  IntegrationQueueRequest,
+  IntegrationQueueRequestKind,
+} from './integration-queue.js'
 import { orchestratorScopes } from './orchestrator.js'
 import type { VerificationConfig } from './config.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { inspectWorkspaceLayout } from './workspace-layout.js'
 import type { ParsedTaskPacket } from './task-packet-operations.js'
 import {
+  previousDirtyWorktreeVerdict,
   recordVerificationFailureLog,
   verificationGateResult,
   verifyRequirementWorktree,
@@ -217,8 +222,9 @@ export interface TaskVerificationResult {
   feature: string
   taskId: string
   /**
-   * `superseded` is not a failure: another feature advanced the requirement
-   * HEAD while the command ran, so the verdict is invalid and a re-run is
+   * `superseded` is not a failure: the verdict was invalidated while the
+   * command ran (another feature advanced the requirement HEAD, or a concurrent
+   * change dirtied the worktree after a passing command), so a re-run is
    * needed. The Task stays blocked for the verification-only retry path.
    */
   outcome: 'passed' | 'failed' | 'skipped' | 'not-configured' | 'superseded'
@@ -264,10 +270,21 @@ export interface TaskIntegrationOperations {
   /** Wait until one queue request reaches a terminal status (the Host consumer keeps draining). */
   waitQueueRequest(id: string, signal?: AbortSignal): Promise<IntegrationQueueRequest>
   /**
+   * One queued request's position in its lane's non-terminal FIFO order, or
+   * undefined when it is running / unknown. Read-only: the panel and the run
+   * record use it to say "第 N 位".
+   */
+  queuePosition(id: string): Promise<{ position: number; ahead: number } | undefined>
+  /**
    * Observe requests reaching a terminal status. The run Host wake-up uses
    * this to send a message to the Session that submitted the request.
    */
   onQueueTerminal(listener: (request: IntegrationQueueRequest) => void): () => void
+  /**
+   * Observe a running request's persisted progress (phase, detail, heartbeat,
+   * output tail). Used to record detailed, non-context progress on the run.
+   */
+  onQueueProgress(listener: (request: IntegrationQueueRequest) => void): () => void
 }
 
 /**
@@ -364,6 +381,8 @@ export function createTaskIntegrationOperations(
     git: GitRunner
     /** Validated plugin Config `verify` section; omitted means unconfigured. */
     verify?: VerificationConfig
+    /** Trailing verification-output lines kept on each queue request; defaults to 20. */
+    outputTailLines?: number
   },
 ): TaskIntegrationOperations {
   const { tasks, worktrees, git } = deps
@@ -496,6 +515,8 @@ export function createTaskIntegrationOperations(
     repos?: string[] | undefined
     closeout?: boolean | undefined
     signal?: AbortSignal | undefined
+    /** Reports phase/detail/output while the verification command runs. */
+    onProgress?: IntegrationQueueProgressReporter | undefined
   }): Promise<TaskVerificationResult> {
     const { root, agent, feature, task } = input
     const signal = input.signal
@@ -528,17 +549,35 @@ export function createTaskIntegrationOperations(
     } else {
       const results: VerificationRepoResult[] = []
       const outputs = new Map<string, VerificationOutput>()
+      // The one dirty-worktree re-run budget is per Task and lives in the
+      // ticket's own Execution entries, so a retry never has to keep a second
+      // counter: a previous dirty-worktree verdict spends it.
+      const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
       for (const resource of resources) {
+        const repoConfig = verifyConfig.repos[resource.repo]
+        await input.onProgress?.({
+          phase: 'verifying',
+          detail: repoConfig?.command ?? resource.repo,
+        })
         results.push(await verifyRequirementWorktree({
           repo: resource.repo,
           requirementPath: resource.requirementWorktree,
-          config: verifyConfig.repos[resource.repo],
+          config: repoConfig,
           git,
           ...(signal === undefined ? {} : { signal }),
+          ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
           onOutput: output => {
             outputs.set(resource.repo, output)
           },
         }))
+        // The command's captured output is the only live progress a
+        // verification produces; recording it here refreshes the heartbeat and
+        // the bounded output tail for the panel and the run record.
+        await input.onProgress?.({
+          output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+            .filter(part => part !== '')
+            .join('\n'),
+        })
       }
       // A failed run keeps its full output under .scratch/<feature>/verifications;
       // each failed repository result then carries that path into the record.
@@ -587,9 +626,15 @@ export function createTaskIntegrationOperations(
       )
     }
     const failed = gate.outcome === 'failed'
-    // A moved requirement HEAD is a concurrent merge, not a code failure: the
-    // verdict is invalid, the Task stays rerunnable, and the record says so.
+    // A moved requirement HEAD or a worktree dirtied by a concurrent change is
+    // not a code failure: the verdict is invalid, the Task stays rerunnable,
+    // and the record says why.
     const superseded = gate.outcome === 'superseded'
+    const supersededByDirtyWorktree = gate.repos.some(repo => repo.supersedeReason === 'dirty-worktree')
+    // The one automatic dirty-worktree re-run already found the worktree dirty
+    // again: this is the bounded failure fallback, not another rerun.
+    const dirtyWorktreeFallback = gate.repos.some(repo => repo.status === 'failed'
+      && repo.dirtyPaths !== undefined)
     const appended = await tasks.appendReport({
       agent,
       feature,
@@ -607,10 +652,18 @@ export function createTaskIntegrationOperations(
       verification: gate.verification,
       ...(gate.unresolved.length === 0 ? {} : { unresolved: gate.unresolved }),
       continuation: failed
-        ? 'Merged commits and the requirement worktree are preserved; after the next authorization the Host re-runs verification without re-dispatching the Worker.'
+        ? (dirtyWorktreeFallback
+          ? 'The command exited 0 but the requirement worktree stayed dirty through the one automatic re-run: this is an '
+            + 'environment problem, not a code failure. Merged commits and the scene are preserved; clean the named paths, '
+            + 'then the next authorization re-runs verification without re-dispatching the Worker.'
+          : 'Merged commits and the requirement worktree are preserved; after the next authorization the Host re-runs verification without re-dispatching the Worker.')
         : superseded
-          ? 'The result is not a code failure: another feature advanced the requirement HEAD while verification ran. '
-            + 'Nothing was rolled back; after the next authorization the Host re-runs verification without re-dispatching the Worker.'
+          ? (supersededByDirtyWorktree
+            ? 'The result is not a code failure: the command exited 0 but the requirement worktree was dirty afterwards '
+              + '(a concurrent change). Nothing was rolled back; after the next authorization the Host re-runs verification '
+              + 'once without re-dispatching the Worker, and a second consecutive dirty verdict is reported as a failure.'
+            : 'The result is not a code failure: another feature advanced the requirement HEAD while verification ran. '
+              + 'Nothing was rolled back; after the next authorization the Host re-runs verification without re-dispatching the Worker.')
           : task.execution === 'blocked'
             ? 'Post-integration verification passed on re-run; the Task is done.'
             : 'Post-integration closeout verification passed.',
@@ -702,11 +755,17 @@ export function createTaskIntegrationOperations(
       ...(recordExecution === undefined ? {} : { recordExecution }),
       message: failed
         ? `Post-integration verification failed for Task ${task.id}: ${gate.message}. `
-          + 'The Task is blocked; merged commits and the requirement worktree are preserved and nothing was rolled back.'
+          + (dirtyWorktreeFallback
+            ? 'The command exited 0 but the requirement worktree stayed dirty through the one automatic re-run, so the '
+              + 'merged scene is preserved and a person must clean the named paths before the next verification.'
+            : 'The Task is blocked; merged commits and the requirement worktree are preserved and nothing was rolled back.')
         : superseded
           ? `Post-integration verification superseded for Task ${task.id}: ${gate.message}. `
-            + 'This is a concurrent-merge race, not a code failure: nothing was rolled back and the Task is blocked '
-            + 'only for a verification-only re-run after the next authorization.'
+            + (supersededByDirtyWorktree
+              ? 'This is not a code failure: the command exited 0 but the requirement worktree was dirty afterwards. '
+                + 'Nothing was rolled back and the Task is blocked only for a verification-only re-run after the next authorization.'
+              : 'This is a concurrent-merge race, not a code failure: nothing was rolled back and the Task is blocked '
+                + 'only for a verification-only re-run after the next authorization.')
           : `Post-integration verification ${gate.outcome} for Task ${task.id}: ${gate.message}`,
       task: updatedTask,
       ...(cleanup === undefined ? {} : { cleanup }),
@@ -719,6 +778,8 @@ export function createTaskIntegrationOperations(
     feature: string
     task: string
     signal?: AbortSignal
+    /** Reports phase/detail/output while the merge and verification run. */
+    progress?: IntegrationQueueProgressReporter | undefined
   }): Promise<TaskIntegrationResult> {
     const root = input.root
     const read = await tasks.read({
@@ -746,6 +807,7 @@ export function createTaskIntegrationOperations(
           feature,
           task,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.progress === undefined ? {} : { onProgress: input.progress }),
         })
         const retriedRepos: TaskIntegrationRepoResult[] = verified.repos.map(repo => ({
           repo: repo.repo,
@@ -951,6 +1013,7 @@ export function createTaskIntegrationOperations(
       // Do not clean up or write done when the review was withdrawn: the
       // reopened Task is dispatched again and still needs its worktree.
       if (recorded.superseded === true) return superseded(recorded.task)
+      await input.progress?.({ phase: 'cleanup', detail: `clean up ${task.id}` })
       let cleanup: TaskIntegrationCleanupResult
       try {
         const cleaned = await worktrees.cleanup({
@@ -1263,6 +1326,7 @@ export function createTaskIntegrationOperations(
       )
     }
 
+    await input.progress?.({ phase: 'merging', detail: task.id })
     let stopReason: string | undefined
     /** The stop was an aborted merge conflict, not any other merge failure. */
     let mergeConflict = false
@@ -1367,16 +1431,25 @@ export function createTaskIntegrationOperations(
       } else if (verifyConfig.timing === 'each') {
         const results: VerificationRepoResult[] = []
         const outputs = new Map<string, VerificationOutput>()
+        const dirtyWorktreeRerun = previousDirtyWorktreeVerdict(task.id, task.executionEntries)
         for (const resource of packet.resources.repos) {
+          const repoConfig = verifyConfig.repos[resource.repo]
+          await input.progress?.({ phase: 'verifying', detail: repoConfig?.command ?? resource.repo })
           const result = await verifyRequirementWorktree({
             repo: resource.repo,
             requirementPath: resource.requirementWorktree,
-            config: verifyConfig.repos[resource.repo],
+            config: repoConfig,
             git,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
+            ...(dirtyWorktreeRerun ? { dirtyWorktreeRerun: true } : {}),
             onOutput: output => {
               outputs.set(resource.repo, output)
             },
+          })
+          await input.progress?.({
+            output: [outputs.get(resource.repo)?.stdout ?? '', outputs.get(resource.repo)?.stderr ?? '']
+              .filter(part => part !== '')
+              .join('\n'),
           })
           results.push(result)
           const repoResult = repoResults.find(candidate => candidate.repo === resource.repo)
@@ -1408,12 +1481,19 @@ export function createTaskIntegrationOperations(
           repoResult.reason = `post-integration verification failed: ${failedRepo.summary}`
         }
       }
+      const dirtyWorktreeFallback = gate.repos.some(repo => repo.status === 'failed'
+        && repo.dirtyPaths !== undefined)
       return await blocked(gate.message, gate.unresolved, {
         verification: gate.verification,
         reference: `${VERIFICATION_REFERENCE_PREFIX}${task.id}`,
-        continuation: 'Task blocked after post-integration verification. Merged commits and the requirement '
-          + 'worktree are preserved (no rollback); after the next authorization the Host can re-run verification '
-          + 'without re-dispatching the Worker.',
+        continuation: dirtyWorktreeFallback
+          ? 'Task blocked after post-integration verification: the command exited 0 but the requirement worktree '
+            + 'stayed dirty through the one automatic re-run, so this is an environment problem, not a code '
+            + 'failure. Merged commits and the worktree are preserved (no rollback); clean the named paths, then '
+            + 'the next authorization re-runs verification without re-dispatching the Worker.'
+          : 'Task blocked after post-integration verification. Merged commits and the requirement '
+            + 'worktree are preserved (no rollback); after the next authorization the Host can re-run verification '
+            + 'without re-dispatching the Worker.',
         gate,
       })
     }
@@ -1430,12 +1510,18 @@ export function createTaskIntegrationOperations(
           repoResult.reason = `post-integration verification superseded: ${supersededRepo.summary}`
         }
       }
+      const supersededByDirtyWorktree = gate.repos.some(repo => repo.supersedeReason === 'dirty-worktree')
       return await blocked(gate.message, [], {
         verification: gate.verification,
         reference: `${VERIFICATION_REFERENCE_PREFIX}${task.id}`,
-        continuation: 'Task blocked after a superseded post-integration verification: another feature advanced '
-          + 'the requirement HEAD while the command ran, so the result is not a code failure. Nothing was '
-          + 'rolled back; after the next authorization the Host re-runs verification without re-dispatching the Worker.',
+        continuation: supersededByDirtyWorktree
+          ? 'Task blocked after a superseded post-integration verification: the command exited 0 but the '
+            + 'requirement worktree was dirty afterwards (a concurrent change), so the result is not a code '
+            + 'failure. Nothing was rolled back; after the next authorization the Host re-runs verification once '
+            + 'without re-dispatching the Worker, and a second consecutive dirty verdict is reported as a failure.'
+          : 'Task blocked after a superseded post-integration verification: another feature advanced '
+            + 'the requirement HEAD while the command ran, so the result is not a code failure. Nothing was '
+            + 'rolled back; after the next authorization the Host re-runs verification without re-dispatching the Worker.',
         gate,
       })
     }
@@ -1493,9 +1579,11 @@ export function createTaskIntegrationOperations(
   }
 
   const queue = new IntegrationQueue({
-    runner: async (request) => {
+    ...(deps.outputTailLines === undefined ? {} : { outputTailLines: deps.outputTailLines }),
+    runner: async (request, progress) => {
       const agent = queuePrincipal(request.workspace)
       if (request.kind === 'worktree') {
+        await progress({ phase: 'preparing', detail: 'create task worktree' })
         const result = await worktrees.create({
           agent,
           feature: request.feature,
@@ -1518,6 +1606,7 @@ export function createTaskIntegrationOperations(
           agent,
           feature: request.feature,
           task: request.task,
+          progress,
         })
         return {
           status: result.outcome === 'integrated' ? 'done' as const : 'blocked' as const,
@@ -1543,6 +1632,7 @@ export function createTaskIntegrationOperations(
         task: read.task,
         ...(request.repos === undefined ? {} : { repos: request.repos }),
         ...(request.closeout === undefined ? {} : { closeout: request.closeout }),
+        onProgress: progress,
       })
       return {
         status: verified.outcome === 'failed' ? 'blocked' as const : 'done' as const,
@@ -1678,8 +1768,15 @@ export function createTaskIntegrationOperations(
     async waitQueueRequest(id, signal) {
       return await queue.wait(id, signal === undefined ? {} : { signal })
     },
+    async queuePosition(id) {
+      const position = await queue.position(id)
+      return position === undefined ? undefined : { position: position.position, ahead: position.ahead }
+    },
     onQueueTerminal(listener) {
       return queue.onTerminal(listener)
+    },
+    onQueueProgress(listener) {
+      return queue.onProgress(listener)
     },
   }
 }

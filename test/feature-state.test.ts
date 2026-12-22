@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,10 +20,24 @@ import type {
   WorkspaceSessionsInput,
 } from '../src/feature-state.js'
 import { finalReviewStateKey, finalReviewStatePath } from '../src/final-review.js'
+import {
+  featureArchivedIssuesPath,
+  featureArchivedSpecPath,
+  moveFeatureContentToArchive,
+  writeFeatureArchiveMarker,
+} from '../src/feature-archive.js'
 import { portfolioControllerStatePath } from '../src/portfolio-controller.js'
 import { repairRequestStatePath } from '../src/repair-requests.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskOperations, TaskView } from '../src/task-operations.js'
+import type { FeatureDependencyStatus } from '../src/feature-schedulability.js'
+import {
+  SPEC_BYTE_BUDGET,
+  SPEC_LINE_BUDGET,
+  measureSpecBudget,
+  readFeatureSchedulability,
+  readFeatureSpecBudget,
+} from '../src/feature-schedulability-read.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 import { workspaceStatePath } from '../src/workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey, workspaceRunStatePath } from '../src/workspace-run.js'
@@ -278,6 +293,41 @@ test('counts are ticket counts; done, blocked and ready use their exact predicat
   assert.deepEqual(state.counts, { total: 5, done: 1, blocked: 1, ready: 1 })
   assert.equal(state.stage, 'ready')
   assert.deepEqual(state.flags, ['blocked', 'awaiting-human'])
+})
+
+function waitingDependency(): FeatureDependencyStatus {
+  return {
+    state: 'waiting',
+    providers: [{ feature: 'provider', done: 1, total: 3 }],
+    waitingOn: { kind: 'feature', ref: 'provider' },
+  }
+}
+
+test('an unmet feature dependency makes the feature waiting, never a person row', () => {
+  const state = deriveFeatureState(input({ dependency: waitingDependency() }))
+  assert.equal(state.stage, 'waiting')
+  assert.equal(state.schedulability?.reason, 'dependency-waiting')
+  assert.deepEqual(state.flags, [], 'a dependency wait is self-healing, not a person flag')
+  assert.deepEqual(state.tasks?.map(task => task.stage), ['idle'])
+  assert.equal(state.tasks?.some(task => task.stage === 'person'), false, 'never in need_you')
+})
+
+test('a satisfied feature dependency leaves the stage ready', () => {
+  const state = deriveFeatureState(input({
+    dependency: { state: 'satisfied', providers: [{ feature: 'provider', done: 3, total: 3, reviewed: true }] },
+  }))
+  assert.equal(state.stage, 'ready')
+  assert.equal(state.schedulability?.reason, 'runnable')
+  assert.match(state.schedulability?.dependency?.state ?? '', /^satisfied$/u)
+})
+
+test('an already running feature is not pulled back to waiting by its dependency', () => {
+  const state = deriveFeatureState(input({
+    tasks: [taskView({ execution: 'running', worker: 'worker-1', ready: false, stage: 'working' })],
+    run: { status: 'running' },
+    dependency: waitingDependency(),
+  }))
+  assert.equal(state.stage, 'running')
 })
 
 function sessionsInput(overrides: Partial<WorkspaceSessionsInput> = {}): WorkspaceSessionsInput {
@@ -668,6 +718,62 @@ test('an archived done feature is skipped by the Workspace full read yet still r
   })
 })
 
+test('a compacted archived feature still projects done and its cold tickets stay readable', async () => {
+  await withHome('feature-state-compacted', async (root, home) => {
+    await writeFeature(root, 'alpha', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'beta', [{ number: '01', execution: 'pending' }])
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    await writeFile(finalReviewStatePath(), `${JSON.stringify({
+      version: 1,
+      reviews: {
+        [finalReviewStateKey(root, 'alpha')]: {
+          workspace: root,
+          feature: 'alpha',
+          reviewer: 'main-controller',
+          reviewerKind: 'main-controller',
+          verdict: 'pass',
+          summary: 'Looks good.',
+          findings: [],
+          findingTaskIds: [],
+          reviewedTaskIds: ['alpha/01'],
+          cycle: 2,
+          recordedAt: '2026-12-18T00:00:00.000Z',
+          file: '.scratch/alpha/reviews/main-controller.md',
+          referenceTaskId: 'alpha/01',
+          requestFingerprint: 'fp',
+        },
+      },
+    })}\n`, 'utf8')
+
+    // Compact exactly like WorkspaceOperations.archiveFeature: move the spec
+    // and issues into .scratch/archive/alpha, then write the marker last.
+    const moved = await moveFeatureContentToArchive(root, 'alpha')
+    assert.deepEqual(moved, { spec: true, issues: true })
+    await writeFeatureArchiveMarker(root, 'alpha', {
+      archivedAt: '2026-12-19T10:00:00.000Z',
+      archivedBy: 'planning-session',
+    })
+
+    const { agent, reader } = makeFixture(root)
+    const whole = await readWorkspace(reader, agent, root)
+    assert.deepEqual(whole.features.map(feature => feature.feature), ['beta'])
+    assert.deepEqual(whole.archived.map(feature => feature.feature), ['alpha'])
+    assert.equal(whole.archived[0]?.stage, 'done')
+    assert.deepEqual(whole.archived[0]?.flags, ['archived'])
+    assert.deepEqual(whole.archived[0]?.counts, { total: 1, done: 1, blocked: 0, ready: 0 },
+      'the cold-stored ticket is still read')
+
+    const one = await reader.feature({ agent, workspace: root, feature: 'alpha' })
+    assert.equal(one.stage, 'done')
+    assert.deepEqual(one.flags, ['archived'])
+    assert.deepEqual(one.counts, { total: 1, done: 1, blocked: 0, ready: 0 })
+    assert.equal((await stat(featureArchivedSpecPath(root, 'alpha'))).isFile(), true)
+    assert.equal((await stat(join(featureArchivedIssuesPath(root, 'alpha'), '01-task.md'))).isFile(), true)
+    await assert.rejects(() => stat(join(root, '.scratch', 'alpha', 'spec.md')))
+  })
+})
+
 test('feature() reads the real ticket views and derives the blocked + awaiting-human flags', async () => {
   await withHome('feature-state-feature', async (root) => {
     await writeFeature(root, 'demo', [
@@ -716,7 +822,9 @@ test('stage=ready implies readiness().ready non-empty; with no run the converse 
     assert.equal(readyState.stage, 'ready')
     const waitingState = await reader.feature({ agent, workspace: root, feature: 'waiting-feature' })
     assert.notEqual(waitingState.stage, 'ready')
-    assert.equal(waitingState.stage, 'stalled')
+    // Ticket 02 waits on ticket 01, which is still blocked: the feature is
+    // waiting on a condition inside its own ticket graph, not silently stalled.
+    assert.equal(waitingState.stage, 'waiting')
     const doneState = await reader.feature({ agent, workspace: root, feature: 'done-feature' })
     assert.equal(doneState.stage, 'unreviewed')
   })
@@ -964,14 +1072,44 @@ test('all files under the data directory exist before and after the aggregate ca
   })
 })
 
-test('a feature state has the stable { feature, hasSpec, stage, flags, counts, schedulability } shape', () => {
+test('a feature state has the stable projection shape plus its ticket rows', () => {
   const state: FeatureState = deriveFeatureState(input())
   assert.deepEqual(
     Object.keys(state).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage', 'tasks'],
   )
   assert.equal(typeof state.feature, 'string')
   assert.equal(typeof state.hasSpec, 'boolean')
+  assert.deepEqual(state.tasks, [{
+    id: 'demo/01',
+    number: '01',
+    title: 'Task 01',
+    execution: 'pending',
+    stage: 'idle',
+  }])
+})
+
+test('the projection carries ticket stages and waitingOn, and re-derives after the wait clears', async () => {
+  await withHome('feature-state-waiting-tickets', async (root) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'blocked' },
+      { number: '02', blockedBy: '01' },
+    ])
+    const { agent, reader } = makeFixture(root)
+    const before = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(before.stage, 'waiting')
+    const waiting = before.tasks?.find(task => task.id === 'demo/02')
+    assert.equal(waiting?.stage, 'waiting')
+    assert.deepEqual(waiting?.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+
+    // The next read reflects the cleared condition: no cached waiting row.
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'done' }])
+    const after = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(after.stage, 'ready')
+    const ready = after.tasks?.find(task => task.id === 'demo/02')
+    assert.equal(ready?.stage, 'idle')
+    assert.equal(ready?.waitingOn, undefined)
+  })
 })
 
 test('a draft ticket is not a ready pending ticket until set_execution pending', async () => {
@@ -1013,4 +1151,231 @@ test('counts.ready excludes a draft even when a TaskView fixture says ready', ()
   assert.equal(state.counts.total, 1)
   assert.equal(state.counts.ready, 0, 'draft is never counted as a ready pending ticket')
   assert.notEqual(state.stage, 'ready')
+})
+
+test('stage: done with a current pass over the finalised Task set while a draft remains', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'draft', ready: false, eligibility: 'not-pending', stage: 'idle' }),
+    ],
+    review: { verdict: 'pass', reviewedTaskIds: ['demo/01'] },
+  }))
+  assert.equal(state.stage, 'done', 'a draft is not part of the current Task set and does not keep the feature unreviewed')
+  assert.deepEqual(state.counts, { total: 2, done: 1, blocked: 0, ready: 0 })
+})
+
+test('stage: finalising a draft rejoins the current Task set and makes the old pass stale', () => {
+  const finalisedDraft = taskView({
+    number: '02',
+    execution: 'pending',
+    eligibility: 'ready',
+    ready: true,
+    stage: 'idle',
+  })
+  const review = { verdict: 'pass', reviewedTaskIds: ['demo/01'] }
+  assert.equal(stageOf({
+    tasks: [taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }), finalisedDraft],
+    review,
+  }), 'ready', 'draft -> pending puts the ticket back on the ready frontier at once')
+
+  assert.equal(stageOf({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'done', ready: false, stage: 'ended' }),
+    ],
+    review,
+  }), 'unreviewed', 'the old pass covered only the formerly finalised set')
+})
+
+const specLines = (count: number): string => Array.from(
+  { length: count },
+  (_, index) => `- spec line ${index + 1}`,
+).join('\n')
+
+test('the spec budget uses the strict 200-line and 8 KiB boundaries and reports each excess', () => {
+  assert.equal(SPEC_LINE_BUDGET, 200)
+  assert.equal(SPEC_BYTE_BUDGET, 8 * 1024)
+
+  const exactlyLines = measureSpecBudget('demo', `${specLines(200)}\n`)
+  assert.equal(exactlyLines.lines, 200, 'a trailing newline does not add a line')
+  assert.equal(exactlyLines.bytes, Buffer.byteLength(`${specLines(200)}\n`))
+  assert.equal(exactlyLines.overLineBudget, false, 'exactly 200 lines is fine')
+  assert.equal(exactlyLines.lineExcess, 0)
+  assert.equal(exactlyLines.overBudget, false)
+
+  const overLines = measureSpecBudget('demo', specLines(220))
+  assert.equal(overLines.lines, 220)
+  assert.equal(overLines.overLineBudget, true)
+  assert.equal(overLines.lineExcess, 20, 'the line excess is exact')
+  assert.equal(overLines.overByteBudget, false)
+  assert.equal(overLines.byteExcess, 0)
+  assert.equal(overLines.overBudget, true)
+
+  const exactlyBytes = measureSpecBudget('demo', 'x'.repeat(SPEC_BYTE_BUDGET))
+  assert.equal(exactlyBytes.bytes, SPEC_BYTE_BUDGET)
+  assert.equal(exactlyBytes.overByteBudget, false, 'exactly 8 KiB is fine')
+  assert.equal(exactlyBytes.byteExcess, 0)
+  assert.equal(exactlyBytes.overBudget, false)
+
+  const overBytes = measureSpecBudget('demo', 'x'.repeat(SPEC_BYTE_BUDGET + 1))
+  assert.equal(overBytes.overByteBudget, true)
+  assert.equal(overBytes.byteExcess, 1, 'the byte excess is exact')
+  assert.equal(overBytes.overLineBudget, false)
+  assert.equal(overBytes.overBudget, true)
+})
+
+test('a spec over both budgets reports both dimensions', () => {
+  const budget = measureSpecBudget('demo', `${specLines(220)}${'x'.repeat(SPEC_BYTE_BUDGET)}`)
+  assert.equal(budget.lines, 220)
+  assert.equal(budget.overLineBudget, true)
+  assert.equal(budget.lineExcess, 20)
+  assert.equal(budget.overByteBudget, true)
+  assert.ok(budget.byteExcess > 0, 'the byte dimension reports its own excess')
+})
+
+test('a Chinese spec is measured in UTF-8 bytes, not characters', () => {
+  const chineseLine = '这是中文规格说明的正文内容。'
+  const content = Array.from({ length: 200 }, () => chineseLine).join('\n')
+  const budget = measureSpecBudget('cn', content)
+  assert.equal(budget.lines, 200)
+  assert.equal(budget.bytes, Buffer.byteLength(content, 'utf8'))
+  assert.ok(content.length < SPEC_BYTE_BUDGET, 'the character count alone stays under 8 KiB')
+  assert.ok(budget.bytes > SPEC_BYTE_BUDGET, 'the UTF-8 byte count is over 8 KiB')
+  assert.equal(budget.overLineBudget, false)
+  assert.equal(budget.overByteBudget, true)
+  assert.equal(budget.lineExcess, 0)
+  assert.equal(budget.byteExcess, budget.bytes - SPEC_BYTE_BUDGET)
+})
+
+test('reading a spec returns line and byte counts without writing a cache and never blocks scheduling', async () => {
+  await withHome('feature-state-spec-budget', async (root, home) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'pending' }])
+    const specPath = join(root, '.scratch', 'demo', 'spec.md')
+    const overBudgetSpec = `${specLines(220)}\n`
+    await writeFile(specPath, overBudgetSpec, 'utf8')
+    const { agent, reader, tasks } = makeFixture(root)
+
+    const before = await snapshotTree(root)
+    const homeBefore = await snapshotTree(home)
+    const state = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    const budget = await readFeatureSpecBudget(root, 'demo')
+    assert.deepEqual(await snapshotTree(root), before, 'the budget read writes no cache file')
+    assert.deepEqual(await snapshotTree(home), homeBefore, 'the budget read writes nothing under DSH_HOME either')
+
+    assert.deepEqual(budget, {
+      feature: 'demo',
+      lines: 220,
+      bytes: Buffer.byteLength(overBudgetSpec, 'utf8'),
+      overBudget: true,
+      overLineBudget: true,
+      overByteBudget: false,
+      lineExcess: 20,
+      byteExcess: 0,
+    })
+    assert.deepEqual(state.specBudget, budget)
+
+    assert.equal(state.stage, 'ready')
+    assert.equal(state.schedulability?.schedulable, true)
+    assert.equal(state.schedulability?.reason, 'runnable')
+
+    // The scheduler's own read path ignores the budget too: the same
+    // over-budget spec is still runnable for the controller.
+    const listing = await tasks.list({ agent, feature: 'demo', workspace: root })
+    const verdict = await readFeatureSchedulability({
+      workspace: root,
+      feature: 'demo',
+      tasks: listing.tasks,
+    })
+    assert.equal(verdict.schedulable, true)
+    assert.equal(verdict.reason, 'runnable')
+
+    // Compressing the spec into budget changes only the budget facts; the
+    // scheduling verdict must stay field-for-field identical.
+    await writeFile(specPath, `${specLines(150)}\n`, 'utf8')
+    const compressed = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(compressed.specBudget?.lines, 150)
+    assert.equal(compressed.specBudget?.overBudget, false)
+    assert.equal(compressed.stage, state.stage)
+    assert.deepEqual(
+      compressed.schedulability,
+      state.schedulability,
+      'an over-budget spec never changes scheduling',
+    )
+  })
+})
+
+test('a feature without spec.md reports no spec budget', async () => {
+  await withHome('feature-state-spec-budget-missing', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }], { spec: false })
+    const { agent, reader } = makeFixture(root)
+    const state = await reader.feature({ agent, workspace: root, feature: 'demo' })
+    assert.equal(state.hasSpec, false)
+    assert.equal(state.specBudget, undefined)
+    assert.equal(await readFeatureSpecBudget(root, 'demo'), undefined)
+  })
+})
+
+test('the Workspace projection carries the hygiene count and the detail is the same derivation', async () => {
+  await withHome('feature-state-hygiene-count', async (root, home) => {
+    // alpha: over-budget spec. beta: finished with a current pass review.
+    // archived-done: finished, reviewed and archived, and deliberately over
+    // budget — cold storage must stay outside the sweep.
+    await writeFeature(root, 'alpha', [{ number: '01' }])
+    await writeFile(join(root, '.scratch', 'alpha', 'spec.md'), `${specLines(220)}\n`, 'utf8')
+    await writeFeature(root, 'beta', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'archived-done', [{ number: '01', execution: 'done' }])
+    await writeFile(
+      join(root, '.scratch', 'archived-done', 'spec.md'),
+      `${specLines(220)}\n`,
+      'utf8',
+    )
+    await writeFeatureArchiveMarker(root, 'archived-done', { archivedBy: 'planning-session' })
+
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    const review = (feature: string): Record<string, unknown> => ({
+      workspace: root,
+      feature,
+      reviewer: 'main-controller',
+      reviewerKind: 'main-controller',
+      verdict: 'pass',
+      summary: 'Looks good.',
+      findings: [],
+      findingTaskIds: [],
+      reviewedTaskIds: [`${feature}/01`],
+      cycle: 1,
+      recordedAt: '2026-12-20T00:00:00.000Z',
+      file: `.scratch/${feature}/reviews/main-controller.md`,
+      referenceTaskId: `${feature}/01`,
+      requestFingerprint: 'fp',
+    })
+    await writeFile(
+      join(data, 'reviews.json'),
+      `${JSON.stringify({
+        version: 1,
+        reviews: {
+          [finalReviewStateKey(root, 'beta')]: review('beta'),
+          [finalReviewStateKey(root, 'archived-done')]: review('archived-done'),
+        },
+      })}\n`,
+      'utf8',
+    )
+
+    const { agent, reader } = makeFixture(root)
+    const before = await snapshotTree(root)
+    const state = await readWorkspace(reader, agent, root)
+    const detail = await reader.hygiene({ agent, workspace: root })
+
+    assert.deepEqual(state.archived.map(feature => feature.feature), ['archived-done'])
+    assert.deepEqual(state.features.map(feature => feature.feature), ['alpha', 'beta'])
+    assert.equal(state.hygiene.count, 2, 'the count is the one integer added to the status read')
+    assert.equal(detail.count, state.hygiene.count, 'the detail total is the same derivation')
+    assert.deepEqual(detail.groups.specOverBudget.map(row => row.feature), ['alpha'])
+    assert.deepEqual(detail.groups.shouldArchive.map(row => row.feature), ['beta'])
+    assert.deepEqual(detail.groups.zombieTickets, [])
+    assert.equal(detail.zombieDays, 90)
+    assert.deepEqual(await snapshotTree(root), before,
+      'the status read and the detail write no file')
+  })
 })

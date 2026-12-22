@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -1062,13 +1063,69 @@ test('stops when no ready Task remains although unfinished Tasks exist', async (
   })
   assert.equal(result.isError, false, result.text)
   assert.equal(result.result.value.status, 'stopped')
-  assert.equal(result.result.value.stopReason, 'no-ready-tasks')
-  assert.match(result.result.value.stopMessage, /demo\/01|demo\/02/)
+  assert.equal(result.result.value.stopReason, 'no-progressable-work')
+  assert.match(result.result.value.stopMessage, /No progressable work remains/u)
+  assert.match(result.result.value.stopMessage, /demo\/01 \(pending\) is waiting for ticket demo\/02 \(blocked\)/u)
+  assert.match(result.result.value.stopMessage, /demo\/02 \(blocked\) needs a person \(blocked\)/u)
   assert.deepEqual(result.result.value.dispatchedTaskIds, [])
   assert.equal(result.result.value.contextRecordIds.length, 0)
   assert.equal(await pathExists(join(workspace, '.scratch', 'demo', 'worktrees')), false)
   const listed = await callTool(ctx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
   assert.ok(listed.result.value.tasks.some(task => task.id === 'demo/02' && task.execution === 'blocked'))
+})
+
+test('a run stopped by a draft-only feature names the draft count and the finalise next step', async () => {
+  const provider = nextProvider('no-ready-draft')
+  registerAdapter(provider, scriptedMain({ worker: scriptedWorker({}) }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-no-ready-draft', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-draft.md', `# 01: Draft widget
+
+**What to build:** Build the widget only after the human approves it.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+- [ ] Do it after approval
+`)
+
+  await followupUser(agent, 'run this feature')
+  const grantId = await issueGrant(agent, 'demo')
+  const result = await callTool(ctx, agent, RUN_TOOL, {
+    action: 'start',
+    feature: 'demo',
+    grantId,
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(result.isError, false, result.text)
+  assert.equal(result.result.value.status, 'stopped')
+  assert.equal(result.result.value.stopReason, 'no-ready-tasks')
+  assert.match(
+    result.result.value.stopMessage,
+    /There is 1 draft \(unfinalised\) Task\(s\): demo\/01 \(draft\)\./,
+    'the stop message names the draft count and ticket',
+  )
+  assert.match(
+    result.result.value.stopMessage,
+    /superagent_task action set_execution and state pending/,
+    'the stop message names the next step that finalises the draft',
+  )
+  assert.doesNotMatch(result.result.value.stopMessage, /unfinished Tasks exist/,
+    'a draft is not reported as an unfinished Task')
+  assert.deepEqual(result.result.value.dispatchedTaskIds, [])
+
+  const status = await callTool(ctx, agent, RUN_TOOL, { action: 'status', feature: 'demo' })
+  assert.equal(status.isError, false, status.text)
+  assert.match(
+    status.result.value.message,
+    /0 unfinished Task\(s\)\./,
+    'the draft never counts as an unfinished Task',
+  )
+  assert.match(
+    status.result.value.message,
+    /1 draft \(unfinalised\) Task\(s\): demo\/01; a draft is outside the current Task set/,
+    'the run status reports the draft separately',
+  )
 })
 
 test('a bounded repair adds the missing confirmed fact to the retried Task Packet without widening scope', async () => {
@@ -1207,6 +1264,205 @@ test('stops without an automatic retry when no bounded repair is pre-authorized'
   const ledger = await readFile(join(workspace, 'docs', 'notes', 'context.md'), 'utf8')
   assert.match(ledger, /Task demo\/01: stopped at execution blocked/)
   assert.match(ledger, /no pre-authorized bounded repair/)
+})
+
+test('a blocked Ticket no longer stops the run: independent work keeps dispatching and dependents wait', async () => {
+  const provider = nextProvider('blocked-continues')
+  const gates = Object.fromEntries(['01', '02', '03', '04'].map(number => [
+    `demo/${number}`,
+    deferred(),
+  ]))
+  const starts = []
+  let ticket01Path
+  let ticket01When04Started
+  const worker = scriptedWorker(Object.fromEntries(['01', '02', '03', '04'].map(number => {
+    const taskId = `demo/${number}`
+    return [taskId, {
+      gates: [gates[taskId].promise],
+      onStart() {
+        starts.push(taskId)
+        if (taskId === 'demo/04' && ticket01Path !== undefined) {
+          // The dispatch of the independent Task must happen after the blocked
+          // Ticket's state is already persisted, not only after it settles.
+          ticket01When04Started = readFileSync(ticket01Path, 'utf8')
+        }
+      },
+      ...(number === '01'
+        ? {
+            reports: [report({
+              status: 'blocked',
+              artifacts: [],
+              verification: [],
+              unresolved: ['The header API is missing.'],
+              continuation: 'Stop this Ticket; a person must add the API before it can continue.',
+            })],
+          }
+        : {}),
+    }]
+  })))
+  registerAdapter(provider, scriptedMain({
+    mainRunArgs: { action: 'start', plan: ['01', '02', '03', '04', '05'].map(number => runPlan('demo', number)) },
+    worker,
+  }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-blocked-continues', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-blocked.md', ticketBody('01', 'Blocked'))
+  await writeTicket(workspace, 'demo', '02-independent.md', ticketBody('02', 'Independent'))
+  await writeTicket(workspace, 'demo', '03-third.md', ticketBody('03', 'Third'))
+  await writeTicket(workspace, 'demo', '04-fourth.md', ticketBody('04', 'Fourth'))
+  await writeTicket(workspace, 'demo', '05-dependent.md', ticketBody('05', 'Dependent', '01'))
+  ticket01Path = join(workspace, '.scratch', 'demo', 'issues', '01-blocked.md')
+
+  agent.followup({
+    id: 'blocked-continues-user',
+    role: 'user',
+    content: [{ type: 'text', text: 'run this feature' }],
+    source: { kind: 'user' },
+  })
+  const idle = agent.whenIdle()
+
+  await waitFor(() => starts.length === 3, 'the first three Worker dispatches')
+  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/02', 'demo/03'],
+    'the first three ready Tasks were dispatched under the default concurrency')
+  gates['demo/01'].resolve()
+  await waitFor(() => starts.includes('demo/04'), 'the independent Task after the blocked Ticket settled')
+  assert.match(ticket01When04Started ?? '', /^\*\*Execution:\*\* blocked$/m,
+    'the blocked Ticket was already persisted when the independent Task was dispatched')
+  gates['demo/02'].resolve()
+  gates['demo/03'].resolve()
+  gates['demo/04'].resolve()
+  await idle
+
+  assert.equal(new Set(starts).size, 4, 'the blocked Ticket did not cancel the run for the others')
+  assert.equal(starts.includes('demo/05'), false, 'a Ticket depending on the blocked one is never dispatched')
+  const readTicket = async name => await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
+  assert.match(await readTicket('01-blocked.md'), /^\*\*Execution:\*\* blocked$/m)
+  for (const name of ['02-independent.md', '03-third.md', '04-fourth.md']) {
+    assert.match(await readTicket(name), /^\*\*Execution:\*\* done$/m, `${name} was integrated`)
+  }
+  assert.match(await readTicket('05-dependent.md'), /^\*\*Execution:\*\* pending$/m)
+
+  const listed = await callTool(ctx, agent, TASK_TOOL, { action: 'list', feature: 'demo' })
+  const dependent = listed.result.value.tasks.find(task => task.id === 'demo/05')
+  assert.equal(dependent?.stage, 'waiting', 'the dependent Ticket is waiting, never a person row')
+  assert.deepEqual(dependent?.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+  assert.equal(dependent?.eligibility, 'waiting')
+  assert.equal(dependent?.ready, false)
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.isError, false, needYou.text)
+  assert.equal(needYou.result.value.tasks.find(row => row.id === 'demo/01')?.waitsFor, 'blocked',
+    'the blocked Ticket enters need_you')
+  assert.equal(needYou.result.value.tasks.some(row => row.id === 'demo/05'), false,
+    'a waiting Ticket never enters need_you')
+
+  const status = await callTool(ctx, agent, RUN_TOOL, { action: 'status' })
+  assert.equal(status.isError, false, status.text)
+  assert.equal(status.result.value.run?.status, 'stopped')
+  assert.equal(status.result.value.run?.stopReason, 'no-progressable-work')
+  assert.match(status.result.value.run?.stopMessage ?? '', /No progressable work remains/u)
+  assert.match(status.result.value.run?.stopMessage ?? '', /demo\/01 \(blocked\) needs a person \(blocked\)/u)
+  assert.match(
+    status.result.value.run?.stopMessage ?? '',
+    /demo\/05 \(pending\) is waiting for ticket demo\/01 \(blocked\)/u,
+    'the stop reports every unfinished Ticket and its own reason at once',
+  )
+})
+
+test('needs-decision and failed Tickets follow the same continued-dispatch rule', async () => {
+  const provider = nextProvider('blocked-continues-person')
+  const gates = Object.fromEntries(['03', '05'].map(number => [`demo/${number}`, deferred()]))
+  const starts = []
+  let personStateWhen05Started
+  const worker = scriptedWorker({
+    'demo/01': {
+      onStart() {
+        starts.push('demo/01')
+      },
+      reports: [report({
+        status: 'needs-decision',
+        artifacts: [],
+        verification: [],
+        unresolved: ['A human must choose the header color.'],
+        continuation: 'Stop this Ticket; the person decides before it continues.',
+      })],
+    },
+    'demo/02': {
+      onStart() {
+        starts.push('demo/02')
+      },
+      reports: [report({
+        status: 'failed',
+        artifacts: [],
+        verification: [],
+        unresolved: ['The header test cannot pass with the current API.'],
+        continuation: 'Stop this Ticket; a person must fix the failure.',
+      })],
+    },
+    'demo/03': {
+      gates: [gates['demo/03'].promise],
+      onStart() {
+        starts.push('demo/03')
+      },
+    },
+    'demo/05': {
+      gates: [gates['demo/05'].promise],
+      onStart() {
+        starts.push('demo/05')
+        personStateWhen05Started = {
+          one: readFileSync(join(workspace, '.scratch', 'demo', 'issues', '01-decision.md'), 'utf8'),
+          two: readFileSync(join(workspace, '.scratch', 'demo', 'issues', '02-failed.md'), 'utf8'),
+        }
+      },
+    },
+  })
+  registerAdapter(provider, scriptedMain({
+    mainRunArgs: { action: 'start', plan: ['01', '02', '03', '04', '05'].map(number => runPlan('demo', number)) },
+    worker,
+  }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-person-continues', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-decision.md', ticketBody('01', 'Decision'))
+  await writeTicket(workspace, 'demo', '02-failed.md', ticketBody('02', 'Failed'))
+  await writeTicket(workspace, 'demo', '03-third.md', ticketBody('03', 'Third'))
+  await writeTicket(workspace, 'demo', '04-dependent.md', ticketBody('04', 'Dependent', '01'))
+  await writeTicket(workspace, 'demo', '05-fifth.md', ticketBody('05', 'Fifth'))
+
+  agent.followup({
+    id: 'person-continues-user',
+    role: 'user',
+    content: [{ type: 'text', text: 'run this feature' }],
+    source: { kind: 'user' },
+  })
+  const idle = agent.whenIdle()
+
+  await waitFor(() => starts.includes('demo/05'), 'the independent Task after the person Tickets settled')
+  assert.match(personStateWhen05Started?.one ?? '', /^\*\*Execution:\*\* needs-decision$/m)
+  assert.match(personStateWhen05Started?.two ?? '', /^\*\*Execution:\*\* failed$/m)
+  gates['demo/03'].resolve()
+  gates['demo/05'].resolve()
+  await idle
+
+  assert.equal(new Set(starts).size, 4, 'both person Tickets left the independent work running')
+  assert.equal(starts.includes('demo/04'), false, 'the dependent Ticket is not dispatched')
+  const readTicket = async name => await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
+  assert.match(await readTicket('01-decision.md'), /^\*\*Execution:\*\* needs-decision$/m)
+  assert.match(await readTicket('02-failed.md'), /^\*\*Execution:\*\* failed$/m)
+  for (const name of ['03-third.md', '05-fifth.md']) {
+    assert.match(await readTicket(name), /^\*\*Execution:\*\* done$/m, `${name} was integrated`)
+  }
+  assert.match(await readTicket('04-dependent.md'), /^\*\*Execution:\*\* pending$/m)
+
+  const needYou = await callTool(ctx, agent, TASK_TOOL, { action: 'need_you' })
+  assert.equal(needYou.result.value.tasks.find(row => row.id === 'demo/01')?.waitsFor, 'answer')
+  assert.equal(needYou.result.value.tasks.find(row => row.id === 'demo/02')?.waitsFor, 'blocked')
+  assert.equal(needYou.result.value.tasks.some(row => row.id === 'demo/04'), false)
+
+  const status = await callTool(ctx, agent, RUN_TOOL, { action: 'status' })
+  assert.equal(status.result.value.run?.status, 'stopped')
+  assert.equal(status.result.value.run?.stopReason, 'no-progressable-work')
+  const stopMessage = status.result.value.run?.stopMessage ?? ''
+  assert.match(stopMessage, /demo\/01 \(needs-decision\) needs a person to answer/u)
+  assert.match(stopMessage, /demo\/02 \(failed\) needs a person \(blocked\)/u)
+  assert.match(stopMessage, /demo\/04 \(pending\) is waiting for ticket demo\/01 \(needs-decision\)/u)
 })
 
 test('rejects repair inputs that would widen scope, acceptance, permissions, or write boundaries', async () => {

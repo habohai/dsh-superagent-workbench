@@ -171,6 +171,13 @@ test('superagent_status and the read route state action return the same projecti
     { number: '01', title: 'Ready task', execution: 'pending' },
     { number: '02', title: 'Blocked task', execution: 'blocked' },
   ])
+  // Give demo an over-budget spec: the size flag is reported, while the
+  // feature must stay exactly as runnable as the same tickets under budget.
+  await writeFile(
+    join(root, '.scratch', 'demo', 'spec.md'),
+    `${Array.from({ length: 220 }, (_, index) => `- spec line ${index + 1}`).join('\n')}\n`,
+    'utf8',
+  )
   await mkdir(join(root, '.scratch', 'empty-feature'), { recursive: true })
   await writeFile(join(root, '.scratch', 'empty-feature', 'spec.md'), '# empty-feature\n', 'utf8')
   await writeFeature(root, 'unreviewed-feature', [
@@ -184,7 +191,15 @@ test('superagent_status and the read route state action return the same projecti
   const viaTool = await callTool(ctx, agent, STATUS_TOOL, {})
   assert.equal(viaTool.isError, false, viaTool.text)
   const projected = viaTool.result.value
-  assert.deepEqual(Object.keys(projected).sort(), ['archived', 'features', 'sessions', 'workspace'])
+  assert.deepEqual(
+    Object.keys(projected).sort(),
+    ['archived', 'features', 'hygiene', 'sessions', 'workspace'],
+  )
+  assert.deepEqual(
+    projected.hygiene,
+    { count: 1 },
+    'the status read carries the hygiene count of the over-budget demo spec',
+  )
   assert.deepEqual(projected.archived, [])
   assert.equal(projected.workspace, canonical)
   assert.deepEqual(
@@ -206,6 +221,14 @@ test('superagent_status and the read route state action return the same projecti
     flags: ['blocked', 'awaiting-human'],
     counts: { total: 2, done: 0, blocked: 1, ready: 1 },
   })
+  assert.equal(projected.features[0].specBudget.lines, 220)
+  assert.equal(projected.features[0].specBudget.lineExcess, 20)
+  assert.equal(projected.features[0].specBudget.overBudget, true)
+  assert.equal(
+    projected.features[0].stage,
+    'ready',
+    'an over-budget spec never blocks scheduling',
+  )
   assert.deepEqual(projectionFields(projected.features[1]), {
     feature: 'empty-feature',
     hasSpec: true,
@@ -249,7 +272,7 @@ test('superagent_status and the read route state action return the same projecti
   assert.deepEqual(oneFeature.result.value, projected.features[0])
   assert.deepEqual(
     Object.keys(oneFeature.result.value).sort(),
-    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'stage'],
+    ['counts', 'feature', 'flags', 'hasSpec', 'schedulability', 'specBudget', 'stage', 'tasks'],
   )
 
   // Explicitly naming the same bound Workspace returns the same values.
@@ -340,6 +363,99 @@ test('the state read keeps the shared read-route admission and reports readable 
   assert.match(unknownWorkspace.text, /does not exist|not a Superagent Workspace/i)
 })
 
+
+test('a same-Workspace Depends on makes the dependent waiting until the provider finishes', async () => {
+  const base = await freshDir('feature-state-dependency')
+  const root = join(base, 'feat-dependency')
+  const agent = await createBoundLead(
+    base,
+    'feature-state-dependency-agent',
+    root,
+    'Feature Dependency Workspace',
+  )
+  const canonical = await realpath(root)
+  await writeFeature(root, 'provider', [
+    { number: '01', title: 'Provider task', execution: 'pending' },
+  ])
+  await writeFeature(root, 'dependent', [
+    { number: '01', title: 'Dependent task', execution: 'pending' },
+  ])
+  await writeFile(
+    join(root, '.scratch', 'dependent', 'spec.md'),
+    '# dependent\n\n**Depends on:** provider\n',
+    'utf8',
+  )
+
+  // An unfinished provider keeps the dependent waiting with the provider name
+  // and its progress; the provider itself is still runnable.
+  const waiting = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(waiting.isError, false, waiting.text)
+  const waitingDependent = waiting.result.value.features.find(feature => feature.feature === 'dependent')
+  assert.equal(waitingDependent.stage, 'waiting')
+  assert.equal(waitingDependent.schedulability.reason, 'dependency-waiting')
+  assert.deepEqual(waitingDependent.schedulability.dependency.providers, [
+    { feature: 'provider', done: 0, total: 1 },
+  ])
+  const waitingProvider = waiting.result.value.features.find(feature => feature.feature === 'provider')
+  assert.equal(waitingProvider.schedulability.reason, 'runnable')
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(route.value, waiting.result.value, 'the route carries the same dependency verdict')
+
+  // Finish the provider: its only ticket is done and a current pass review
+  // covers it. The next projection reads the same files again, no cache.
+  await writeFeature(root, 'provider', [
+    { number: '01', title: 'Provider task', execution: 'done' },
+  ])
+  const reviewsPath = join(host.home, 'data', STATE_DIR, 'reviews.json')
+  await mkdir(dirname(reviewsPath), { recursive: true })
+  let reviews = { version: 1, reviews: {} }
+  try {
+    reviews = JSON.parse(await readFile(reviewsPath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  reviews.reviews[`${canonical}\u0000provider`] = {
+    workspace: canonical,
+    feature: 'provider',
+    reviewer: 'main-controller',
+    reviewerKind: 'main-controller',
+    verdict: 'pass',
+    summary: 'Looks good.',
+    findings: [],
+    findingTaskIds: [],
+    reviewedTaskIds: ['provider/01'],
+    cycle: 1,
+    recordedAt: '2026-12-18T00:00:00.000Z',
+    file: '.scratch/provider/reviews/main-controller.md',
+    referenceTaskId: 'provider/01',
+    requestFingerprint: 'fp',
+  }
+  await writeFile(reviewsPath, `${JSON.stringify(reviews)}\n`, 'utf8')
+
+  const satisfied = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(satisfied.isError, false, satisfied.text)
+  const satisfiedDependent = satisfied.result.value.features.find(feature => feature.feature === 'dependent')
+  assert.equal(satisfiedDependent.stage, 'ready')
+  assert.equal(satisfiedDependent.schedulability.reason, 'runnable')
+  assert.equal(satisfiedDependent.schedulability.dependency.state, 'satisfied')
+
+  // A feature-level cycle surfaces its full path and is unschedulable, and the
+  // read still writes nothing.
+  await writeFeature(root, 'cycle-a', [{ number: '01', title: 'A task', execution: 'pending' }])
+  await writeFeature(root, 'cycle-b', [{ number: '01', title: 'B task', execution: 'pending' }])
+  await writeFile(join(root, '.scratch', 'cycle-a', 'spec.md'), '# cycle-a\n\n**Depends on:** cycle-b\n', 'utf8')
+  await writeFile(join(root, '.scratch', 'cycle-b', 'spec.md'), '# cycle-b\n\n**Depends on:** cycle-a\n', 'utf8')
+  const beforeCycle = await snapshotDirectory(root)
+  const cycled = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(cycled.isError, false, cycled.text)
+  const cycleA = cycled.result.value.features.find(feature => feature.feature === 'cycle-a')
+  assert.equal(cycleA.stage, 'waiting')
+  assert.equal(cycleA.schedulability.schedulable, false)
+  assert.equal(cycleA.schedulability.reason, 'dependency-cycle')
+  assert.deepEqual(cycleA.schedulability.dependency.path, ['cycle-a', 'cycle-b', 'cycle-a'])
+  assert.deepEqual(await snapshotDirectory(root), beforeCycle, 'the dependency read writes no file')
+})
 
 test('superagent_workspace archive-feature / unarchive-feature write and remove the marker', async () => {
   const base = await freshDir('feature-state-archive')
@@ -435,4 +551,186 @@ test('superagent_workspace archive-feature / unarchive-feature write and remove 
   assert.equal(restoredState.isError, false, restoredState.text)
   assert.equal(restoredState.result.value.stage, 'done')
   assert.deepEqual(restoredState.result.value.flags, [])
+})
+
+test('the read route reports a dependency cycle with the full path, not "no ready ticket"', async () => {
+  const base = await freshDir('feature-state-cycle')
+  const root = join(base, 'cycle-ws')
+  const agent = await createBoundLead(base, 'feature-state-cycle-agent', root, 'Cycle Workspace')
+  await writeFeature(root, 'cyclic', [
+    { number: '01', title: 'First', execution: 'pending', blockedBy: '02' },
+    { number: '02', title: 'Second', execution: 'pending', blockedBy: '03' },
+    { number: '03', title: 'Third', execution: 'pending', blockedBy: '01' },
+    { number: '04', title: 'Dangling', execution: 'pending', blockedBy: '99' },
+  ])
+
+  const state = await callTool(ctx, agent, STATUS_TOOL, { feature: 'cyclic' })
+  assert.equal(state.isError, false, state.text)
+  const verdict = state.result.value.schedulability
+  assert.equal(verdict.feature, 'cyclic')
+  assert.equal(verdict.schedulable, false)
+  assert.equal(verdict.reason, 'dependency-cycle')
+  assert.equal(verdict.nextStep, 'fix-dependencies')
+  assert.equal(verdict.problems[0].code, 'dependency-cycle')
+  assert.equal(verdict.problems[0].detail, '01 → 02 → 03 → 01')
+  assert.equal(
+    verdict.problems.some(problem => problem.code === 'dependency-unresolved'
+      && /unresolved blocker "99"/u.test(problem.detail)),
+    true,
+    'the dangling reference stays readable beside the cycle',
+  )
+
+  // The panel's role-scoped read carries exactly the same projection: one
+  // verdict, one set of copy, no second wording of "nothing to run".
+  const route = await readRoute({ sessionId: agent.id, action: 'state' })
+  assert.equal(route.status, 200, route.text)
+  assert.deepEqual(route.value.features[0].schedulability, verdict)
+
+  // A `done` ticket prunes itself from the live graph, so the very next read
+  // recovers without clearing anything.
+  await writeFeature(root, 'cyclic', [
+    { number: '01', title: 'First', execution: 'done', blockedBy: '02' },
+    { number: '02', title: 'Second', execution: 'pending', blockedBy: '03' },
+    { number: '03', title: 'Third', execution: 'pending', blockedBy: '01' },
+    { number: '04', title: 'Dangling', execution: 'pending', blockedBy: '99' },
+  ])
+  const afterDone = await callTool(ctx, agent, STATUS_TOOL, { feature: 'cyclic' })
+  assert.equal(afterDone.isError, false, afterDone.text)
+  assert.notEqual(afterDone.result.value.schedulability.reason, 'dependency-cycle')
+  assert.equal(afterDone.result.value.schedulability.reason, 'dependency-unresolved')
+})
+
+/** A ticket whose measured line count reaches `lines`. */
+function longTicket(number, title, execution, lines) {
+  let text = stateTicket(number, title, execution)
+  while (text.split('\n').length - 1 < lines) {
+    text += `- filler ${text.split('\n').length}\n`
+  }
+  return text
+}
+
+async function readFileOrNull(path) {
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+test('the hygiene count rides on the status read and the detail entry names the groups without sending', async () => {
+  const base = await freshDir('hygiene-route')
+  const root = join(base, 'feat-hygiene')
+  const agent = await createBoundLead(base, 'hygiene-route-agent', root, 'Hygiene Workspace')
+  const canonical = await realpath(root)
+
+  // One anomaly per aimed group: an over-budget spec that also references a
+  // deleted path, an over-budget ticket and a ticket blocked by a missing
+  // ticket number.
+  await writeFeature(root, 'alpha', [
+    { number: '01', title: 'Stale reference', execution: 'pending', blockedBy: '09' },
+    { number: '02', title: 'Long ticket', execution: 'pending' },
+  ])
+  await writeFile(
+    join(root, '.scratch', 'alpha', 'spec.md'),
+    `# alpha\n\nSee \`src/gone.ts\`.\n${Array.from({ length: 220 }, (_, index) => `- spec line ${index + 1}`).join('\n')}\n`,
+    'utf8',
+  )
+  await writeFile(
+    join(root, '.scratch', 'alpha', 'issues', '02-task.md'),
+    longTicket('02', 'Long ticket', 'pending', 61),
+    'utf8',
+  )
+
+  // A counting fake gateway: the sweep must never invoke it.
+  const sends = []
+  const { defineTool } = await import('@deepseek-ai/dsh-tools')
+  const disposeGateway = ctx.tools.register(defineTool({
+    name: 'feishu_send_to_chat',
+    description: 'Fake Feishu gateway used by the hygiene sweep host test.',
+    parameters: {
+      chat: { type: 'string', required: true },
+      text: { type: 'string', required: true },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          chat: { type: 'string' },
+          messageId: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `sent to ${String(value.chat)}` }],
+    },
+    async execute(args) {
+      sends.push(args)
+      return { ok: true, chat: args.chat, messageId: 'om_fake_message' }
+    },
+  }))
+
+  try {
+    const dataDirectory = join(host.home, 'data', 'dsh-superagent-workbench')
+    const notificationsPath = join(dataDirectory, 'notifications.json')
+    const workspaceBefore = await snapshotDirectory(root)
+    const notificationsBefore = await readFileOrNull(notificationsPath)
+    const sendCountBefore = sends.length
+
+    // The status read carries only the count and pushes nothing.
+    const status = await callTool(ctx, agent, STATUS_TOOL, {})
+    assert.equal(status.isError, false, status.text)
+    assert.equal(status.result.value.workspace, canonical)
+    assert.deepEqual(status.result.value.hygiene, { count: 4 })
+
+    // The on-demand detail names every anomaly and keeps the same count.
+    const detail = await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})
+    assert.equal(detail.isError, false, detail.text)
+    const sweep = detail.result.value
+    assert.equal(sweep.workspace, canonical)
+    assert.equal(sweep.count, status.result.value.hygiene.count)
+    assert.equal(sweep.zombieDays, 90)
+    assert.deepEqual(sweep.groups.specOverBudget.map(row => row.feature), ['alpha'])
+    assert.ok(sweep.groups.specOverBudget[0].lineExcess > 0, 'the excess is named, not only the size')
+    assert.deepEqual(sweep.groups.ticketOverBudget.map(row => row.ticket), ['02'])
+    assert.deepEqual(
+      sweep.groups.danglingReferences.map(row => row.kind).sort(),
+      ['missing-path', 'missing-ticket'],
+    )
+    assert.ok(
+      sweep.groups.danglingReferences.every(row => row.feature === 'alpha'),
+      'every dangling row names the feature',
+    )
+    assert.deepEqual(sweep.groups.zombieTickets, [])
+    assert.deepEqual(sweep.groups.shouldArchive, [])
+    assert.deepEqual(sweep.groups.unconvertedCandidates, [])
+
+    // Repeated reads are stable, and neither entry sent a message or wrote.
+    assert.deepEqual((await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})).result.value, sweep)
+    assert.equal(sends.length, sendCountBefore, 'the sweep never called the notification gateway')
+    assert.equal(await readFileOrNull(notificationsPath), notificationsBefore,
+      'no notification state was written')
+    assert.deepEqual(await snapshotDirectory(root), workspaceBefore,
+      'the sweep wrote no ticket, spec or .scratch file')
+
+    // Fix every anomaly: the count and the detail decrease together.
+    await writeFeature(root, 'alpha', [
+      { number: '01', title: 'Stale reference', execution: 'pending' },
+      { number: '02', title: 'Long ticket', execution: 'pending' },
+    ])
+    await writeFile(join(root, '.scratch', 'alpha', 'spec.md'), '# alpha\n', 'utf8')
+
+    const fixed = await callTool(ctx, agent, STATUS_TOOL, {})
+    assert.equal(fixed.isError, false, fixed.text)
+    assert.deepEqual(fixed.result.value.hygiene, { count: 0 })
+    const fixedDetail = await callTool(ctx, agent, pluginModule.HYGIENE_TOOL_NAME, {})
+    assert.equal(fixedDetail.isError, false, fixedDetail.text)
+    assert.equal(fixedDetail.result.value.count, 0)
+    for (const group of Object.values(fixedDetail.result.value.groups)) {
+      assert.deepEqual(group, [], 'every group is empty after the fix')
+    }
+    assert.equal(sends.length, sendCountBefore, 'fixing the anomalies sends nothing either')
+  } finally {
+    disposeGateway()
+  }
 })

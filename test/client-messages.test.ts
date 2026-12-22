@@ -162,3 +162,35 @@ test('the role-graded need-you copy is localized in zh and en', () => {
   assert.equal('needYou.action.open' in en, false, 'the old per-row Open Domain Lead copy is gone')
   assert.equal('needYou.action.open' in zh, false)
 })
+
+test('the orchestrator activity summaries exist in zh and en and never mention the output tail', () => {
+  const keys = [
+    'activity.summary.verifying',
+    'activity.summary.merging',
+    'activity.summary.preparing',
+    'activity.summary.cleanup',
+    'activity.summary.queue',
+    'activity.summary.queueUnknown',
+    'activity.summary.workers',
+    'activity.summary.idle',
+    'activity.summary.running',
+    'activity.elapsed.seconds',
+    'activity.elapsed.minutes',
+    'activity.elapsed.hours',
+  ] as const
+  for (const key of keys) {
+    assert.ok(key in en, `en has ${key}`)
+    assert.ok(key in zh, `zh has ${key}`)
+    assert.notEqual(en[key], '', `en ${key} is not empty`)
+    assert.notEqual(zh[key], '', `zh ${key} is not empty`)
+    assert.equal(/output tail|stdout|输出尾部/i.test(`${en[key]} ${zh[key]}`), false, `${key} never names the output tail`)
+  }
+  assert.match(zh['activity.summary.queue'], /第 \{position\} 位/)
+  assert.match(zh['activity.summary.workers'], /\{count\} 个在跑/)
+  assert.match(zh['activity.summary.idle'], /空闲/)
+  assert.equal(/等待|等队列|等 Worker/.test(zh['activity.summary.idle']), false, 'idle copy has no waiting wording')
+  assert.match(zh['activity.summary.verifying'], /验证中/)
+  assert.match(zh['activity.summary.merging'], /合并中/)
+  assert.match(zh['activity.elapsed.minutes'], /分/)
+  assert.match(en['activity.summary.merging'], /Merging/i)
+})

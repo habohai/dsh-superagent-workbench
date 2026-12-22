@@ -70,12 +70,14 @@ function taskParameters(definition: ToolDefinition): TaskParameters {
   return definition.parameters as TaskParameters
 }
 
-test('the set_execution state schema includes draft and matches the execution states', () => {
+test('the set_execution state schema includes draft and excludes the cancel-only dropped state', () => {
   const definition = registeredTaskTool('en')
   const state = taskParameters(definition).properties?.state
   assert.ok(state !== undefined, 'set_execution has a state parameter')
   assert.equal(state.type, 'string')
-  assert.deepEqual(state.enum, [...EXECUTION_STATES])
+  assert.deepEqual(state.enum, [...EXECUTION_STATES].filter(value => value !== 'dropped'))
+  assert.equal((state.enum as readonly string[] | undefined)?.includes('dropped'), false,
+    'dropped is created only by the human cancel action, never by set_execution')
   assert.equal(state.enum?.[0], 'draft', 'draft is the first public execution state')
   assert.match(state.description ?? '', /draft/i)
   assert.match(state.description ?? '', /pending/i)
