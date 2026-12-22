@@ -16,7 +16,6 @@ import { join } from 'node:path'
 import { finalReviewStateKey } from '../final-review.js'
 import { featureRunIntent, partitionFinalisedTasks } from '../task-operations.js'
 import type { TaskView } from '../task-operations.js'
-import { parseTicketWriteScope, writeScopeOverlapFile } from '../task-tickets.js'
 import type { WorkspaceRunActivityLease } from '../workspace-run-activity.js'
 import { checkContractTags } from '../contract-tags.js'
 import {
@@ -592,38 +591,6 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
         }
 
         /**
-         * Read one ticket's write scope fresh from its ticket file for the
-         * dispatch gate. Strictly read-only: a missing or unparseable field is
-         * a conservative pass (never a block) with a recorded warning.
-         * @param taskId - the feature-qualified Task id to read.
-         * @returns the parsed scope, or undefined when it cannot be trusted.
-         */
-        const ticketWriteScopeFor = async (
-          taskId: string,
-        ): Promise<{ id: string; paths: string[] } | undefined> => {
-          try {
-            const current = await tasks.read({
-              agent,
-              feature,
-              task: taskId,
-              ...signalOption(input.signal),
-            })
-            const content = await readFile(join(root, current.task.file), 'utf8')
-            const scope = parseTicketWriteScope(content)
-            if (scope.warning !== undefined) {
-              const message = `Task ${taskId} write-scope overlap was not checked (conservative pass): ${scope.warning}.`
-              if (!warnings.includes(message)) warnings.push(message)
-              return undefined
-            }
-            return { id: taskId, paths: scope.paths }
-          } catch (error) {
-            const message = `Task ${taskId} write scope could not be read for the dispatch overlap check: ${errorText(error)}`
-            if (!warnings.includes(message)) warnings.push(message)
-            return undefined
-          }
-        }
-
-        /**
          * Wait for any in-flight dispatch or queue request, and for the next
          * scheduling change of the derived graph. A Worker can run for minutes;
          * a ticket finalised meanwhile is absorbed at the configured cadence
@@ -1100,13 +1067,6 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 for (const warning of readiness.warnings ?? []) {
                   if (!warnings.includes(warning)) warnings.push(warning)
                 }
-                for (const task of readiness.tasks) {
-                  for (const reason of task.reasons) {
-                    if (!reason.startsWith('等 ')) continue
-                    const message = `Task ${task.id} is waiting: ${reason}.`
-                    if (!warnings.includes(message)) warnings.push(message)
-                  }
-                }
                 // `launched` is not a permanent blocker: `answer` returns a
                 // Task to pending so the same run can dispatch it again. Only a
                 // Task with a dispatch/queue request still outstanding, or one
@@ -1120,34 +1080,10 @@ export function createRunLifecycle(rt: WorkspaceRunRuntime, authority: GrantAuth
                 // when the write scope maps cleanly, otherwise it waits.
                 await deriveMissingPlans(candidates)
                 const ready = candidates.filter(task => plans.has(task.id)).slice(0, slots)
-                // A ticket whose write scope intersects one already being
-                // dispatched in this run is not dispatched concurrently. The
-                // ticket file is still `pending` while its worktree request is
-                // queued, so readiness alone cannot see this holder yet: the
-                // in-flight dispatch and the earlier candidates of this batch
-                // contribute their write scopes here. Read fresh every round.
-                const heldScopes: Array<{ id: string; paths: string[] }> = []
-                const heldTaskIds = new Set<string>([
-                  ...inFlight.keys(),
-                  ...pendingOps.map(op => op.taskId),
-                ])
-                for (const taskId of heldTaskIds) {
-                  const scope = await ticketWriteScopeFor(taskId)
-                  if (scope !== undefined) heldScopes.push(scope)
-                }
+                // Dependencies are DAG-only (Blocked by / Depends on); an
+                // overlapping write scope never holds a ready ticket back.
+                // Conflicts are resolved at merge time.
                 for (const task of ready) {
-                  const scope = await ticketWriteScopeFor(task.id)
-                  if (scope !== undefined) {
-                    const conflict = heldScopes
-                      .map(holder => ({ holder, file: writeScopeOverlapFile(scope.paths, holder.paths) }))
-                      .find(item => item.file !== undefined)
-                    if (conflict !== undefined) {
-                      const message = `Task ${task.id} is not dispatched this round: 等 ${conflict.holder.id} 的 ${conflict.file} 落地 (write-scope overlap).`
-                      if (!warnings.includes(message)) warnings.push(message)
-                      continue
-                    }
-                    heldScopes.push(scope)
-                  }
                   const plan = plans.get(task.id)!
                   launched.add(task.id)
                   await beginDispatch(task.id, plan, false)

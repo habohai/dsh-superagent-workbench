@@ -1294,8 +1294,9 @@ export interface TicketWriteScopeParse {
   /** Normalized repo-relative paths in file order; empty when the parse failed. */
   paths: string[]
   /**
-   * Why the field could not be parsed cleanly. A caller must then pass the
-   * ticket conservatively (do not block it) and record this warning.
+   * Why the field could not be parsed cleanly. The write scope no longer
+   * participates in scheduling; description and review consumers may surface
+   * the warning, but it never blocks a ticket.
    */
   warning?: string
 }
@@ -1305,7 +1306,7 @@ export interface TicketWriteScopeParse {
  *
  * Backslashes become slashes and a leading `./` is dropped. Absolute, parent
  * traversing, whitespace-carrying and glob-shaped tokens are rejected: the
- * overlap check must never guess a path it cannot compare exactly.
+ * comparison must never guess a path it cannot compare exactly.
  * @param raw - one backticked token (or comma-separated piece).
  * @returns the normalized repo-relative path, or undefined.
  */
@@ -1327,8 +1328,8 @@ function normalizeWriteScopePath(raw: string): string | undefined {
  * one code span). The one-line field is read as the ticket states it; every
  * token must be a clean repo-relative path, otherwise the whole parse fails.
  * A missing field, an empty field and a malformed token all yield no paths and
- * a warning: the caller must then conservatively pass the ticket instead of
- * blocking it on an incomplete scope.
+ * a warning. Scheduling no longer reads this field, so the warning never
+ * blocks a ticket; the parsed paths remain available for description/review.
  * @param content - the whole ticket file text.
  * @returns the parsed paths, or the warning describing why parsing failed.
  */
@@ -1381,7 +1382,7 @@ function writeScopePathCovers(scope: string, path: string): boolean {
  *
  * Comparison is exact after normalization; a scope ending in `/` is a
  * directory and covers every file below it. The returned path is the more
- * specific of the two so a waiting reason can name the actual file.
+ * specific of the two so a review can name the actual file.
  * @param left - one parsed write scope.
  * @param right - the other parsed write scope.
  * @returns the conflicting file, or undefined when the scopes are disjoint.

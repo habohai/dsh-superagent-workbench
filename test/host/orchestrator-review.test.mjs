@@ -635,7 +635,7 @@ test('a waiting report records the report without a need_you row or a notificati
         waitingReportSent = true
         yield* emitText([
           'SUPERAGENT_REPORT waiting',
-          'Stop reason: no-progressable-work. demo/02 waits for another feature to land src/shared.ts;',
+          'Stop reason: no-progressable-work. demo/02 waits for its Blocked by prerequisite demo/03;',
           'this is a self-healing wait and no human action is required.',
         ].join('\n'))
         return
@@ -649,23 +649,25 @@ test('a waiting report records the report without a need_you row or a notificati
     workspace,
     'demo',
     '01-build-widget.md',
-    `${ticketBody('01', 'Build widget')}\n**写范围：** \`src/task-01.ts\`\n`,
+    ticketBody('01', 'Build widget'),
   )
   await writeTicket(
     workspace,
     'demo',
     '02-waiting.md',
-    `${ticketBody('02', 'Waiting for another feature')}\n**写范围：** \`src/shared.ts\`\n`,
+    ticketBody('02', 'Waiting for a blocked prerequisite', '03'),
   )
-  await writeTestSpec(workspace, 'demo')
-  // Another feature's running Task holds the shared path. The demo ticket is a
-  // self-healing write-scope wait, never a person-stage need_you row.
   await writeTicket(
     workspace,
-    'other',
-    '01-hold.md',
-    `${ticketBody('01', 'Hold the shared file').replace('**Execution:** pending', '**Execution:** running')}\n**写范围：** \`src/shared.ts\`\n`,
+    'demo',
+    '03-draft.md',
+    ticketBody('03', 'Unfinalised prerequisite').replace('**Execution:** pending', '**Execution:** draft'),
   )
+  await writeTestSpec(workspace, 'demo')
+  // demo/02 stays waiting on the Blocked by edge to the unfinalised demo/03;
+  // it is a self-healing DAG wait, never a person-stage need_you row. A
+  // write-scope overlap no longer produces this wait (write-scope-docs/01).
+
   await followupUser(agent, 'run this feature')
   const controller = await ensureTestController(ctx, host, provider)
 

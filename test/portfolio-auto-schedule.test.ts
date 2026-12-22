@@ -1946,7 +1946,7 @@ test('a dependency cycle leaves one structured repair request and recovers after
   scheduler.stop()
 })
 
-test('a feature whose only ready ticket overlaps another feature\'s running write scope is skipped until the holder lands', async () => {
+test('a feature whose only ready ticket overlaps another feature\'s running write scope is still a candidate', async () => {
   const root = await mkdtemp(join(tmpdir(), 'auto-schedule-write-scope-'))
   for (const feature of ['alpha', 'beta']) {
     await mkdir(join(root, '.scratch', feature, 'issues'), { recursive: true })
@@ -2013,18 +2013,20 @@ test('a feature whose only ready ticket overlaps another feature\'s running writ
     grants: grantStore(),
   }
 
-  const held = await scanPortfolioAutoSchedule(deps)
-  assert.deepEqual(held.candidates, [],
-    'the only ready ticket of beta overlaps alpha/01 running on the same file')
+  const scheduled = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(scheduled.candidates, [
+    { workspace: root, feature: 'beta', ready: ['beta/01'] },
+  ], 'an overlapping write scope no longer holds the ready ticket of beta back')
   assert.equal(
-    held.skipped.find(row => row.workspace === root && row.feature === 'beta')?.reason,
-    'no-ready-task',
+    scheduled.skipped.some(row => row.workspace === root && row.feature === 'beta'),
+    false,
+    'beta is not skipped as no-ready-task while alpha/01 runs on the same file',
   )
 
   // alpha/01 lands: the next sweep re-derives readiness with no cache.
   await writeFile(alphaPath, alphaTicket('done', 'none'), 'utf8')
-  const released = await scanPortfolioAutoSchedule(deps)
-  assert.deepEqual(released.candidates, [
+  const after = await scanPortfolioAutoSchedule(deps)
+  assert.deepEqual(after.candidates, [
     { workspace: root, feature: 'beta', ready: ['beta/01'] },
   ])
 })
