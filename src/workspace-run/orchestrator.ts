@@ -860,6 +860,9 @@ export function createOrchestratorOperations(
   async function handleOrchestratorEnd(info: SubagentRunEndInfo): Promise<void> {
     const scope = orchestratorScopes.get(String(info.id))
     if (scope === undefined) return
+    // The first-finalisation standby activation ends before any run grant
+    // exists: its placeholder scope has an empty grantId and no run to report.
+    if (scope.grantId === '') return
     const text = assistantOutputText(info.lastAssistantMessage)
     const report = parseOrchestratorReport(text)
     if (report !== undefined) {
@@ -1033,10 +1036,10 @@ export function createOrchestratorOperations(
       ctx.logger.warn('superagent: migrating legacy orchestrator sessions for %s failed: %o', feature, error)
     }
 
-    // One fixed orchestrator Session per feature: the id was reserved when the
-    // feature's first ticket was finalised (or by an earlier delegate), so
-    // reuse it; only a feature without any record gets one on demand here.
-    // Every delegate still issues its own fresh grant for that same Session.
+    // One fixed orchestrator Session per feature. Its first finalisation
+    // already spawned and named it as a child of the Portfolio Controller;
+    // a feature with no such hook materialises it on demand here. Either way
+    // every delegate issues its own fresh grant for that same Session.
     const fixed = await ensureFixedOrchestratorSession({
       workspace: root,
       feature,
@@ -1048,8 +1051,30 @@ export function createOrchestratorOperations(
       workspace: root,
       feature,
       sessionId: orchestratorId,
-      name: fixed.record.name ?? orchestratorSessionName(feature, issued.grantId),
+      name: fixed.record.name ?? orchestratorSessionName(feature, orchestratorId),
     })
+    // The fixed Session is created at first finalisation in the normal flow.
+    // A record without spawnedAt is the legacy on-demand fallback. Guard that
+    // fallback against a Session that already exists anyway (a previous
+    // spawn whose bookkeeping write failed, or a legacy record raced by the
+    // finalisation hook): reuse its catalog entry instead of spawning a
+    // duplicate child with the same childId.
+    let materialised = fixed.record.spawnedAt !== undefined
+    if (!materialised) {
+      try {
+        const rows = await ctx.subagents.listDescendants(agent.id)
+        materialised = rows.some(row => row.kind === 'child' && String(row.id) === orchestratorId)
+      } catch (error) {
+        ctx.logger.warn('superagent: checking the controller catalog for fixed orchestrator %s failed: %o', orchestratorId, error)
+      }
+      if (materialised) {
+        try {
+          await markFixedOrchestratorSpawned({ workspace: root, feature, sessionId: orchestratorId })
+        } catch (error) {
+          ctx.logger.warn('superagent: recording an existing fixed orchestrator Session as spawned failed: %o', error)
+        }
+      }
+    }
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
     // The Host delivers the orchestrator's final-answer report to the Session
     // recorded as the grant's authorizer (the Portfolio Controller for a batch
@@ -1112,9 +1137,10 @@ export function createOrchestratorOperations(
       })
     }
 
-    if (fixed.record.spawnedAt === undefined) {
-      // First materialisation of this feature's fixed orchestrator: spawn the
-      // Session with the reserved id, as the Portfolio Controller's child.
+    if (!materialised) {
+      // First materialisation of this feature's fixed orchestrator (the
+      // on-demand fallback: no first-finalisation hook ran for this feature):
+      // spawn the Session with the reserved id, as the controller's child.
       let activation
       try {
         activation = await ctx.subagents.startActivation({

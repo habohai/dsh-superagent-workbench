@@ -9,7 +9,6 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -64,7 +63,14 @@ import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
 import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
-import { clearOrchestratorFailures, ensureFixedOrchestratorSession, readOrchestratorFailures } from './orchestrator.js'
+import {
+  clearOrchestratorFailures,
+  materialiseFixedOrchestratorAtFinalisation,
+  readFixedOrchestrator,
+  readOrchestratorFailures,
+} from './orchestrator.js'
+import { PortfolioControllerStore } from './portfolio-controller.js'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import { IntegrationQueueStore } from './integration-queue.js'
@@ -2648,18 +2654,48 @@ export function createTaskOperations(
           signalPersonState(root, feature, updated.number, nextExecution)
         }
         if (changed && current === 'draft' && nextExecution === 'pending') {
-          // The feature's first finalisation pins its fixed Run Orchestrator
-          // Session: one Session per feature, reused by every later run. A
-          // failure to record it must not undo the finalised ticket; delegate
-          // also records one on demand.
+          // The feature's first finalisation actually creates its fixed Run
+          // Orchestrator Session: a named child of the live Portfolio
+          // Controller, observable before any delegate. One Session per
+          // feature, reused by every later run. A failure here must not undo
+          // the finalised ticket; the first delegate then materialises the
+          // reserved Session on demand (the fallback path).
           try {
-            await ensureFixedOrchestratorSession({
-              workspace: root,
-              feature,
-              sessionId: randomUUID(),
-            })
+            const existing = await readFixedOrchestrator(root, feature)
+            if (existing?.spawnedAt === undefined) {
+              const controller = (await new PortfolioControllerStore().read()).controller
+              let parent: Agent | undefined
+              if (controller === undefined) {
+                ctx.logger.warn(
+                  'superagent: no Portfolio Controller Session exists yet; the fixed orchestrator for %s stays reserved and named for the first delegate',
+                  feature,
+                )
+              } else {
+                parent = ctx.agents.get(SessionId(controller.sessionId))
+                if (parent === undefined) {
+                  const resolved = await ctx.sessionController.resolveAgent(SessionId(controller.sessionId))
+                  if ('error' in resolved) {
+                    ctx.logger.warn(
+                      'superagent: resuming the Portfolio Controller Session to create the fixed orchestrator of %s failed: %o',
+                      feature,
+                      resolved.error,
+                    )
+                  } else {
+                    parent = resolved.agent
+                  }
+                }
+              }
+              // Even without a controller, record the fixed id and its name;
+              // the first delegate then materialises the Session on demand.
+              await materialiseFixedOrchestratorAtFinalisation({
+                ctx,
+                workspace: root,
+                feature,
+                ...(parent === undefined ? {} : { parent }),
+              })
+            }
           } catch (error) {
-            ctx.logger.warn('superagent: recording the fixed orchestrator session at first finalisation failed: %o', error)
+            ctx.logger.warn('superagent: creating the fixed orchestrator session at first finalisation failed: %o', error)
           }
         }
         if (changed && nextExecution !== current) {

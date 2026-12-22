@@ -20,7 +20,7 @@ import {
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
-import { recordOrchestratorFailure } from '../src/orchestrator.js'
+import { orchestratorSessionName, readFixedOrchestrator, recordOrchestratorFailure } from '../src/orchestrator.js'
 import {
   readSchedulingWake,
   registerSchedulingWakeWaiter,
@@ -1308,5 +1308,25 @@ test('the orchestrator-failure derived row is owned by a human; every other deri
         'run-needs-decision:decision',
       ],
     )
+  })
+})
+
+
+test('the first finalisation names the fixed orchestrator and keeps it for the delegate fallback when no controller exists yet', async () => {
+  await withHome('task-draft-fixed-orchestrator', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'draft' }])
+    const finalised = await tasks.setExecution({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      state: 'pending',
+    })
+    assert.equal(finalised.changed, true)
+    const record = await readFixedOrchestrator(root, 'demo')
+    assert.ok(record, 'the first finalisation records the fixed orchestrator')
+    assert.equal(record.name, orchestratorSessionName('demo', record.sessionId),
+      'the fixed name is derived from its own Session id before any grant exists')
+    assert.equal(record.spawnedAt, undefined,
+      'with no Portfolio Controller yet, the first delegate materialises the reserved Session')
   })
 })

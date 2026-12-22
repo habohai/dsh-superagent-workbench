@@ -118,7 +118,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(value.authorizedBy, String(controller.id))
   assert.ok(value.orchestrator, 'the delegate result names the orchestrator Session')
   assert.notEqual(value.orchestrator, String(controller.id), 'the orchestrator is a separate Session')
-  assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.grantId))
+  assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.orchestrator))
   assert.ok(value.grantId, 'the delegate result names the grant')
   assert.ok(delegateElapsed < 3000, `delegate returns before the run finishes (${delegateElapsed}ms)`)
 
@@ -128,6 +128,7 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
   assert.ok(fixed, 'delegate records a fixed orchestrator for a feature that has none yet')
   assert.equal(fixed.sessionId, value.orchestrator, 'the recorded Session is the delegated orchestrator')
+  assert.equal(fixed.name, value.orchestratorName, 'the on-demand fallback pins the name the first delegate uses')
   assert.ok(fixed.spawnedAt, 'the on-demand record notes the first spawn')
 
   const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
@@ -224,11 +225,14 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   )
 })
 
-test('the first finalised draft pins the fixed orchestrator Session and a later delegate reuses it under a fresh grant', async () => {
+test('the first finalised draft creates the named fixed orchestrator Session and a later delegate reuses it under a fresh grant', async () => {
   const provider = nextProvider('fixed-orchestrator-reuse')
   let activeGrantId = ''
   const startedGrants = new Set()
   const reviewedGrants = new Set()
+  // The first-finalisation standby turn is held here so the test can observe
+  // the live, named orchestrator Session before any delegate exists.
+  const standbyGate = deferred()
   const director = {
     worker: scriptedWorker(),
     main: async function* () {
@@ -241,6 +245,13 @@ test('the first finalised draft pins the fixed orchestrator Session and a later 
         && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
       const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
       const promptGrantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (promptGrantId === undefined && promptText.includes('draft to pending')) {
+        // The Session was created at the feature's first finalisation, before
+        // any run grant existed; it must stand by without calling a tool.
+        await standbyGate.promise
+        yield* emitText('standing by for a run grant')
+        return
+      }
       if (promptGrantId !== undefined && !startedGrants.has(promptGrantId)) {
         startedGrants.add(promptGrantId)
         activeGrantId = promptGrantId
@@ -270,8 +281,8 @@ test('the first finalised draft pins the fixed orchestrator Session and a later 
   await followupUser(agent, 'run this feature')
   const controller = await ensureTestController(ctx, host, provider)
 
-  // PRE-FIX: nothing was recorded before the first delegate. Finalising the
-  // feature's first draft ticket (draft -> pending) pins the fixed orchestrator.
+  // Finalising the feature's first draft ticket (draft -> pending) creates
+  // the fixed orchestrator Session itself, before any delegate exists.
   const finalised = await callTool(ctx, agent, TASK_TOOL, {
     action: 'set_execution',
     feature: 'demo',
@@ -282,10 +293,31 @@ test('the first finalised draft pins the fixed orchestrator Session and a later 
   const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
   assert.ok(fixed, 'the first finalisation records the feature fixed orchestrator')
   assert.ok(fixed.sessionId, 'the recorded fixed orchestrator carries a Session id')
+  assert.equal(fixed.name, orchestratorModule.orchestratorSessionName('demo', fixed.sessionId),
+    'the finalisation names the Session from its own fixed id, before any grant exists')
+  assert.ok(fixed.spawnedAt, 'the first finalisation records the Session as actually materialised')
   assert.equal(
     (await orchestratorModule.readFixedOrchestrators()).some(row => row.workspace === workspace && row.sessionId === fixed.sessionId),
     true,
   )
+
+  // The Session is live and named as a child of the Portfolio Controller
+  // after finalisation, ahead of any delegate or run grant.
+  const standbyAgent = ctx.agents.get(fixed.sessionId)
+  assert.ok(standbyAgent, 'the first finalisation actually spawns the fixed orchestrator Session')
+  assert.equal(ctx.subagents.namesOf(standbyAgent).self, fixed.name,
+    'the live finalisation-created Session carries the fixed catalog name')
+  const rowsAfterFinalisation = (await ctx.subagents.listDescendants(controller.id))
+    .filter(row => row.kind === 'child' && row.depth === 1)
+  assert.equal(rowsAfterFinalisation.length, 1, 'the controller catalog has the single finalisation-created orchestrator')
+  assert.equal(rowsAfterFinalisation[0].id, fixed.sessionId)
+  assert.equal(rowsAfterFinalisation[0].name, fixed.name)
+  const grantsAfterFinalisation = Object.values((await new grantModule.RunGrantStore().read()).grants)
+  assert.equal(grantsAfterFinalisation.filter(grant => grant.orchestrator === fixed.sessionId).length, 0,
+    'creating the Session at finalisation issued no run grant')
+
+  standbyGate.resolve()
+  await waitUntil(() => ctx.agents.get(fixed.sessionId) === undefined, 'the finalisation standby turn to settle')
 
   const first = await callTool(ctx, controller, 'superagent_portfolio', {
     action: 'delegate',
@@ -295,10 +327,12 @@ test('the first finalised draft pins the fixed orchestrator Session and a later 
   })
   assert.equal(first.isError, false, first.text)
   const firstValue = first.result.value
-  assert.equal(firstValue.orchestrator, fixed.sessionId, 'delegate takes the Session id pinned at finalisation, not a fresh one')
-  assert.equal(firstValue.orchestratorName, orchestratorModule.orchestratorSessionName('demo', firstValue.grantId))
+  assert.equal(firstValue.orchestrator, fixed.sessionId, 'delegate takes the Session created at finalisation, not a fresh one')
+  assert.equal(firstValue.orchestratorName, fixed.name, 'delegate reuses the name the first finalisation pinned')
   const firstGrant = (await new grantModule.RunGrantStore().read()).grants[firstValue.grantId]
   assert.equal(firstGrant?.orchestrator, fixed.sessionId, 'the grant points at the fixed orchestrator')
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo')).spawnedAt, fixed.spawnedAt,
+    'the delegate reuses the Session instead of spawning another and does not rewrite its spawn time')
 
   await waitUntil(async () => {
     const record = (await new runModule.WorkspaceRunStore().read())

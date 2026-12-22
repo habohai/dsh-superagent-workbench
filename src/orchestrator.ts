@@ -22,14 +22,17 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceResult } from './workspace-operations.js'
 import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { orchestratorActivationLabel } from './subagent-labels.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
 import { WorkspaceRunStore } from './workspace-run.js'
@@ -534,6 +537,33 @@ export function orchestratorPrompt(input: {
   ].join('\n')
 }
 
+/**
+ * The initial prompt of the fixed orchestrator Session when it is created at
+ * the feature's first finalisation, before any run has been delegated.
+ *
+ * The Session exists and has a catalog name from this point on, but no run
+ * grant has been issued: the prompt therefore tells it not to call a tool or
+ * start a run. The first delegate subsequently sends the grant-bearing
+ * `orchestratorPrompt` to this same Session.
+ * @param input - feature and Workspace identity.
+ * @returns the standby prompt with the orchestrator role marker.
+ */
+export function fixedOrchestratorStandbyPrompt(input: {
+  workspace: string
+  feature: string
+}): string {
+  return [
+    `# ${ORCHESTRATOR_PROMPT_MARKER}`,
+    '',
+    `You are the fixed run orchestrator for Superagent feature ${JSON.stringify(input.feature)} in the Workspace at ${input.workspace}.`,
+    'The feature was just finalised for the first time: its first Task moved from draft to pending.',
+    'The Host created this Session now so it is observable before any run is delegated.',
+    'No run grant has been issued yet: do not call any tool, do not start a run, do not modify tickets,',
+    'and do not review anything. Reply with one short acknowledgement and wait for the Portfolio Controller',
+    'to delegate a run under a run grant.',
+  ].join('\n')
+}
+
 function canonical(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
   if (Array.isArray(value)) return `[${value.map(item => canonical(item)).join(',')}]`
@@ -811,23 +841,25 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
 /**
  * One feature's fixed Run Orchestrator Session.
  *
- * The Session id is reserved when the feature's first ticket is finalised
- * (`draft -> pending`), before any run is delegated. The first `delegate` /
- * `batch_open` materialises that Session as a child of the Portfolio
- * Controller and pins its subagent name; every later delegate reuses the
- * same Session under a fresh run grant (one run, one grant). The record is
- * keyed by the canonical Workspace root plus the feature directory name, the
- * same tuple the run record uses.
+ * The Session itself is created, named and made observable as a child of the
+ * Portfolio Controller when the feature's first ticket is finalised
+ * (`draft -> pending`), before any run is delegated. Every later `delegate` /
+ * `batch_open` reuses that same Session under a fresh run grant (one run, one
+ * grant). A feature whose first ticket was already pending before this hook
+ * existed has no Session yet: its first delegate materialises it on demand
+ * with the same Session id it records here. The record is keyed by the
+ * canonical Workspace root plus the feature directory name, the same tuple the
+ * run record uses.
  */
 export interface FixedOrchestratorRecord {
   workspace: string
   feature: string
-  /** Durable Session id reserved for this feature's orchestrator. */
+  /** Durable Session id of this feature's fixed orchestrator. */
   sessionId: string
   /** Subagent catalog name, pinned when the Session is first spawned. */
   name?: string
   createdAt: string
-  /** Set once the Session has been materialised by a delegate. */
+  /** Set once the Session has been materialised (at first finalisation or by the delegate fallback). */
   spawnedAt?: string
 }
 
@@ -929,9 +961,9 @@ export async function readFixedOrchestrators(): Promise<FixedOrchestratorRecord[
  * Ensure the feature has a fixed orchestrator Session id, recording the
  * supplied candidate only when none is recorded yet (first writer wins).
  *
- * This is the first-finalisation hook: finalising the feature's first ticket
- * reserves the id, so every later delegate uses the same Session. Delegates
- * call it too, which is the on-demand fallback for a feature whose first
+ * The first-finalisation hook records the id and then actually materialises
+ * the Session (see `materialiseFixedOrchestratorAtFinalisation`). Delegates
+ * call this too, which is the on-demand fallback for a feature whose first
  * ticket was already pending before this record existed.
  * @param input - feature identity and the candidate Session id.
  * @returns the recorded record and whether this call created it.
@@ -981,7 +1013,7 @@ export async function pinFixedOrchestratorName(input: {
   })
 }
 
-/** Mark the fixed orchestrator Session as materialised by its first delegate. */
+/** Mark the fixed orchestrator Session as materialised (first finalisation or delegate fallback). */
 export async function markFixedOrchestratorSpawned(input: {
   workspace: string
   feature: string
@@ -994,6 +1026,148 @@ export async function markFixedOrchestratorSpawned(input: {
     if (record === undefined || record.sessionId !== input.sessionId) return
     if (record.spawnedAt === undefined) record.spawnedAt = input.at ?? new Date().toISOString()
   })
+}
+
+export interface MaterialiseFixedOrchestratorInput {
+  /** Host context carrying the subagent runtime. */
+  ctx: Context
+  workspace: string
+  feature: string
+  /**
+   * The live Portfolio Controller Agent that becomes the child's direct parent.
+   * Absent when no Portfolio Controller exists yet: the record is still
+   * reserved and named, and the first delegate materialises it later.
+   */
+  parent?: Agent
+  signal?: AbortSignal
+}
+
+/**
+ * Actually create the feature's fixed orchestrator Session at its first
+ * finalisation (`draft -> pending`), before any run is delegated.
+ *
+ * The Session is spawned through the official `spawn` subagent provider as a
+ * named child of the Portfolio Controller, with the feature directory as its
+ * cwd. It is therefore observable in the controller catalog from now on.
+ * No run grant exists at this point: the prompt asks the new Session to wait,
+ * and a pre-grant orchestrator scope keeps its role/tool whitelist until the
+ * first delegate replaces that scope with the grant-bearing one and sends the
+ * normal `orchestratorPrompt` through `ctx.subagents.sendMessage`.
+ *
+ * The call is idempotent: once `spawnedAt` is recorded, or a live scope
+ * already exists for the Session, it does nothing. When the Session has never
+ * been created (a legacy feature whose first ticket was already pending),
+ * `delegate` performs the on-demand spawn with this same Session id.
+ * @param input - Host context, feature identity and the live controller parent when one exists.
+ * @returns the fixed-orchestrator record and whether this call spawned it.
+ */
+export async function materialiseFixedOrchestratorAtFinalisation(
+  input: MaterialiseFixedOrchestratorInput,
+): Promise<{ record: FixedOrchestratorRecord; spawned: boolean }> {
+  const { ctx, workspace, feature } = input
+  const parent = input.parent
+  input.signal?.throwIfAborted()
+  const ensured = await ensureFixedOrchestratorSession({
+    workspace,
+    feature,
+    sessionId: randomUUID(),
+  })
+  let record = ensured.record
+  if (record.spawnedAt !== undefined) return { record, spawned: false }
+
+  // The Session is named from its own fixed id, not from a grant: the name is
+  // therefore available at first finalisation, before any grant exists, and
+  // every later delegate pins and reuses exactly this name.
+  const name = await pinFixedOrchestratorName({
+    workspace,
+    feature,
+    sessionId: record.sessionId,
+    name: record.name ?? orchestratorSessionName(feature, record.sessionId),
+  })
+  record = { ...record, name }
+  // Without a Portfolio Controller there is no parent to create the Session
+  // under yet: the reserved record and its name are kept, and the first
+  // delegate (which is called by the controller) materialises it.
+  if (parent === undefined) return { record, spawned: false }
+  // A scope can only already exist when another path (or a restore from a
+  // durable grant) already materialised this Session. Never spawn a duplicate.
+  if (orchestratorScopes.has(record.sessionId)) return { record, spawned: false }
+
+  const maxDepth = ctx.subagents.resolveMaxDepth()
+  if (typeof maxDepth === 'number' && maxDepth < ORCHESTRATOR_MIN_SUBAGENT_DEPTH) {
+    ctx.logger.warn(
+      'superagent: the fixed orchestrator Session for %s was not created at first finalisation: '
+        + 'Host setting subagent.maxDepth is %s, but an orchestrator needs %s',
+      feature,
+      String(maxDepth),
+      String(ORCHESTRATOR_MIN_SUBAGENT_DEPTH),
+    )
+    return { record, spawned: false }
+  }
+
+  // The orchestrator role (tool whitelist) is decided at agent/created from
+  // the scope registry. At finalisation no grant exists yet, so the scope is a
+  // pre-grant placeholder: its empty grantId cannot start a run, and the
+  // standby prompt tells the Session not to call any tool. The first delegate
+  // registers the real grant-bearing scope for the same Session before it
+  // sends the grant prompt by sendMessage.
+  orchestratorScopes.register({
+    sessionId: record.sessionId,
+    workspace,
+    feature,
+    grantId: '',
+    authorizedBy: String(parent.id),
+    name,
+    plan: [],
+    startedAt: new Date().toISOString(),
+    started: false,
+  })
+  let activation
+  try {
+    activation = await ctx.subagents.startActivation({
+      provider: 'spawn',
+      label: orchestratorActivationLabel(ctx, feature),
+      name,
+      childId: SessionId(record.sessionId),
+      parent,
+      signal: input.signal ?? new AbortController().signal,
+      cwd: orchestratorWorkingDirectory(workspace, feature),
+      prompt: [{ type: 'text', text: fixedOrchestratorStandbyPrompt({ workspace, feature }) }],
+      delivery: 'caller',
+      ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
+    })
+  } catch (error) {
+    orchestratorScopes.release(record.sessionId)
+    throw error
+  }
+  const spawnedAt = new Date().toISOString()
+  try {
+    await markFixedOrchestratorSpawned({ workspace, feature, sessionId: record.sessionId, at: spawnedAt })
+    record = { ...record, spawnedAt }
+  } catch (error) {
+    ctx.logger.warn(
+      'superagent: recording that the fixed orchestrator Session was spawned at first finalisation failed: %o',
+      error,
+    )
+  }
+  // Nobody waits for this standby turn. Keep its outcome observable in the log
+  // but do not report a run failure: no run has been authorised yet.
+  void activation.result.then((result) => {
+    if (result.stopReason !== 'completed') {
+      ctx.logger.warn(
+        'superagent: the fixed orchestrator Session %s created at first finalisation ended with %s before any run was delegated',
+        record.sessionId,
+        String(result.stopReason),
+      )
+    }
+  }, (error: unknown) => {
+    ctx.logger.warn(
+      'superagent: the fixed orchestrator Session %s created at first finalisation failed before any run was delegated: %o',
+      record.sessionId,
+      error,
+    )
+  })
+  return { record, spawned: true }
 }
 
 /**
