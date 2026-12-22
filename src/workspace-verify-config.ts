@@ -21,8 +21,8 @@
  * read path and any future writer so both sides reject the same shapes.
  */
 
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import {
   DEFAULT_VERIFY_TIMEOUT_MS,
   VERIFY_TIMINGS,
@@ -194,4 +194,323 @@ export async function resolveWorkspaceVerifyConfig(input: {
     return { source: 'invalid', path: read.path, error: read.error, message: read.message }
   }
   return { source: 'workspace', path: read.path, config: read.config }
+}
+
+
+/** Workspace-relative path of the append-only verification-config audit trail. */
+export const WORKSPACE_VERIFY_CONFIG_AUDIT_RELATIVE_PATH = '.scratch/verify-config-audit.jsonl'
+
+/**
+ * Absolute path of one Workspace's verification-config audit trail.
+ * @param workspace - Workspace root.
+ * @returns `<workspace>/.scratch/verify-config-audit.jsonl`.
+ */
+export function workspaceVerifyConfigAuditPath(workspace: string): string {
+  return join(workspace, '.scratch', 'verify-config-audit.jsonl')
+}
+
+/** One per-slot verification command update passed to the Host write action. */
+export interface WorkspaceVerifyConfigRepoUpdate {
+  /** Repository slot named by the Workspace `WORKSPACE.md` repository table. */
+  slot: string
+  /** Full command to run in that repository's requirement worktree. */
+  command: string
+  /** Hard timeout in milliseconds; omitted keeps the read-path default. */
+  timeoutMs?: number
+}
+
+/** A partial verification-config update: timing, slots, or both. */
+export interface WorkspaceVerifyConfigUpdate {
+  timing?: VerificationTiming
+  repos?: readonly WorkspaceVerifyConfigRepoUpdate[]
+}
+
+/** One append-only record of a verification-config write. */
+export interface WorkspaceVerifyConfigAuditEntry {
+  /** ISO 8601 time the write completed. */
+  at: string
+  /** Session id of the bound Domain Lead that made the write. */
+  by: string
+  /** The human-confirmed reason supplied with the write. */
+  reason: string
+  /** Effective config before the write; `null` when no file existed yet. */
+  before: VerificationConfig | null
+  /** Effective config after the write (normalized, every timeout filled in). */
+  after: VerificationConfig
+}
+
+/** What reading one Workspace's verification-config audit trail found. */
+export type WorkspaceVerifyConfigAuditRead =
+  | { status: 'absent'; path: string; entries: WorkspaceVerifyConfigAuditEntry[] }
+  | { status: 'valid'; path: string; entries: WorkspaceVerifyConfigAuditEntry[] }
+  | { status: 'invalid'; path: string; error: string; entries: WorkspaceVerifyConfigAuditEntry[] }
+
+function normalizeAuditEntry(value: unknown): { ok: true; entry: WorkspaceVerifyConfigAuditEntry } | { ok: false; error: string } {
+  if (!isPlainObject(value)) return { ok: false, error: 'the audit record is not a JSON object' }
+  if (typeof value.at !== 'string' || value.at.trim() === '') {
+    return { ok: false, error: 'the audit record has no "at" timestamp' }
+  }
+  if (typeof value.by !== 'string' || value.by.trim() === '') {
+    return { ok: false, error: 'the audit record has no "by" writer' }
+  }
+  if (typeof value.reason !== 'string' || value.reason.trim() === '') {
+    return { ok: false, error: 'the audit record has no "reason"' }
+  }
+  const after = parseWorkspaceVerifyConfig(JSON.stringify(value.after))
+  if (!after.ok) return { ok: false, error: `the audit record's "after" is invalid: ${after.error}` }
+  let before: VerificationConfig | null = null
+  if (value.before !== null) {
+    const parsed = parseWorkspaceVerifyConfig(JSON.stringify(value.before))
+    if (!parsed.ok) return { ok: false, error: `the audit record's "before" is invalid: ${parsed.error}` }
+    before = parsed.config
+  }
+  return {
+    ok: true,
+    entry: { at: value.at, by: value.by, reason: value.reason, before, after: after.config },
+  }
+}
+
+/**
+ * Read the append-only verification-config audit trail.
+ *
+ * A missing file is `absent` with no entries. Each non-empty line is one JSON
+ * audit record; a malformed line or record makes the whole read `invalid` with
+ * a readable error naming the line, never a silent partial history.
+ * @param workspace - Workspace root.
+ * @returns every audit record in write order, or the readable problem.
+ */
+export async function readWorkspaceVerifyConfigAudit(workspace: string): Promise<WorkspaceVerifyConfigAuditRead> {
+  const path = workspaceVerifyConfigAuditPath(workspace)
+  let text: string
+  try {
+    text = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'absent', path, entries: [] }
+    const reason = error instanceof Error ? error.message : String(error)
+    return { status: 'invalid', path, entries: [], error: reason }
+  }
+  const entries: WorkspaceVerifyConfigAuditEntry[] = []
+  const lines = text.split(/\r?\n/u)
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    if (line.trim() === '') continue
+    let raw: unknown
+    try {
+      raw = JSON.parse(line)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      return {
+        status: 'invalid',
+        path,
+        entries,
+        error: `line ${index + 1} is not valid JSON (${reason})`,
+      }
+    }
+    const entry = normalizeAuditEntry(raw)
+    if (!entry.ok) return { status: 'invalid', path, entries, error: `line ${index + 1} ${entry.error}` }
+    entries.push(entry.entry)
+  }
+  return { status: 'valid', path, entries }
+}
+
+async function writeTextAtomically(path: string, text: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  try {
+    await writeFile(temporary, text, 'utf8')
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+const verifyConfigWriteTails = new Map<string, Promise<unknown>>()
+
+/** Serialize in-process writes per Workspace so updates and audit lines never interleave. */
+function serializedVerifyConfigWrite<T>(workspace: string, task: () => Promise<T>): Promise<T> {
+  const previous = verifyConfigWriteTails.get(workspace) ?? Promise.resolve()
+  const next = previous.then(task, task)
+  verifyConfigWriteTails.set(workspace, next)
+  return next.finally(() => {
+    if (verifyConfigWriteTails.get(workspace) === next) verifyConfigWriteTails.delete(workspace)
+  })
+}
+
+/** Input for applying one Host verification-config update. */
+export interface WorkspaceVerifyConfigUpdateInput extends WorkspaceVerifyConfigUpdate {
+  /** Workspace root. */
+  workspace: string
+  /** Repository slots listed by the Workspace `WORKSPACE.md` repository table. */
+  allowedSlots: readonly string[]
+  /** The human-confirmed reason recorded in the audit trail. */
+  reason: string
+  /** Session id of the bound Domain Lead making the write. */
+  by: string
+  /** Override the clock; tests pin it, production leaves it undefined. */
+  at?: string
+}
+
+/** Result of applying one Host verification-config update. */
+export type WorkspaceVerifyConfigUpdateResult =
+  | {
+    ok: true
+    before: VerificationConfig | null
+    after: VerificationConfig
+    entry: WorkspaceVerifyConfigAuditEntry
+    configPath: string
+    auditPath: string
+  }
+  | { ok: false; error: string }
+
+/**
+ * Validate and apply one partial verification-config update.
+ *
+ * This is the shared write body used by the Host action. The candidate config
+ * is validated with `parseWorkspaceVerifyConfig` (the same parser the read path
+ * uses); slots must be listed in `allowedSlots` (from `WORKSPACE.md`). Only the
+ * supplied `timing` and supplied slots change; every other slot and the
+ * previous timing stay as they are. The existing file is read first, so an
+ * invalid existing file is never silently overwritten. The config is written
+ * atomically, then one audit record with before / after / reason / by / at is
+ * appended to the audit trail. If appending the audit record fails, the
+ * previous config text is restored.
+ * @param input - Workspace, allowed slots, partial update, and audit fields.
+ * @returns the normalized before / after configs and the audit entry.
+ */
+export function applyWorkspaceVerifyConfigUpdate(
+  input: WorkspaceVerifyConfigUpdateInput,
+): Promise<WorkspaceVerifyConfigUpdateResult> {
+  return serializedVerifyConfigWrite(input.workspace, async () => {
+    if (typeof input.reason !== 'string' || input.reason.trim() === '') {
+      return {
+        ok: false,
+        error: '"reason" is required: state why the human confirmed this verification-config change. '
+          + 'The Host records it with who and when in the audit trail.',
+      }
+    }
+    if (typeof input.by !== 'string' || input.by.trim() === '') {
+      return { ok: false, error: 'a non-empty writer session id is required for the audit trail' }
+    }
+    if (!Array.isArray(input.allowedSlots)) {
+      return { ok: false, error: 'the Workspace repository slot list is unavailable' }
+    }
+    const rows = input.repos === undefined ? [] : input.repos
+    if (!Array.isArray(rows)) {
+      return { ok: false, error: '"repos" must be an array of { slot, command, timeoutMs } rows' }
+    }
+    if (input.timing === undefined && rows.length === 0) {
+      return {
+        ok: false,
+        error: 'nothing to change: pass "timing", at least one "repos" row, or both',
+      }
+    }
+    if (input.timing !== undefined && !(VERIFY_TIMINGS as readonly string[]).includes(input.timing)) {
+      return {
+        ok: false,
+        error: `"timing" must be one of ${VERIFY_TIMINGS.map(value => JSON.stringify(value)).join(' | ')}, `
+          + `got ${JSON.stringify(input.timing)}`,
+      }
+    }
+    const allowed = new Set(input.allowedSlots)
+    const seen = new Set<string>()
+    const updates: Array<{ slot: string; command: unknown; timeoutMs: unknown }> = []
+    for (let index = 0; index < rows.length; index += 1) {
+      const row: unknown = rows[index]
+      if (!isPlainObject(row)) {
+        return { ok: false, error: `"repos"[${index}] must be an object with slot, command and timeoutMs` }
+      }
+      if (typeof row.slot !== 'string' || row.slot.trim() === '') {
+        return { ok: false, error: `"repos"[${index}] needs a non-empty string slot` }
+      }
+      const slot = row.slot.trim()
+      if (!allowed.has(slot)) {
+        const listed = [...allowed].sort().map(value => JSON.stringify(value)).join(', ') || '(none)'
+        return {
+          ok: false,
+          error: `unknown repository slot ${JSON.stringify(slot)}: a verify-config slot must be a repository slot `
+            + `listed in this Workspace's WORKSPACE.md repository table. Listed slots: ${listed}.`,
+        }
+      }
+      if (seen.has(slot)) {
+        return { ok: false, error: `duplicate repository slot ${JSON.stringify(slot)} in the verify-config update` }
+      }
+      seen.add(slot)
+      updates.push({ slot, command: row.command, timeoutMs: row.timeoutMs })
+    }
+
+    const previous = await readWorkspaceVerifyConfig(input.workspace)
+    if (previous.status === 'invalid') {
+      return {
+        ok: false,
+        error: `cannot write the Workspace verification config because the existing file at ${previous.path} is `
+          + `invalid: ${previous.error}. Fix or remove the invalid file before using the Host write action.`,
+      }
+    }
+    const base: VerificationConfig = previous.status === 'valid'
+      ? previous.config
+      : { timing: 'each', repos: {} }
+    const candidateRepos: Record<string, unknown> = { ...base.repos }
+    for (const update of updates) {
+      const entry: Record<string, unknown> = { command: update.command }
+      if (update.timeoutMs !== undefined) entry.timeoutMs = update.timeoutMs
+      candidateRepos[update.slot] = entry
+    }
+    const candidate = {
+      timing: input.timing ?? base.timing,
+      repos: candidateRepos,
+    }
+    const parsed = parseWorkspaceVerifyConfig(JSON.stringify(candidate))
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+
+    const configPath = workspaceVerifyConfigPath(input.workspace)
+    const auditPath = workspaceVerifyConfigAuditPath(input.workspace)
+    let previousText: string | undefined
+    try {
+      previousText = await readFile(configPath, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return {
+          ok: false,
+          error: `cannot read the existing Workspace verification config at ${configPath}: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+    const at = input.at ?? new Date().toISOString()
+    const entry: WorkspaceVerifyConfigAuditEntry = {
+      at,
+      by: input.by.trim(),
+      reason: input.reason.trim(),
+      before: previous.status === 'valid' ? previous.config : null,
+      after: parsed.config,
+    }
+    try {
+      await writeTextAtomically(configPath, `${JSON.stringify(parsed.config, null, 2)}\n`)
+      await mkdir(dirname(auditPath), { recursive: true })
+      await appendFile(auditPath, `${JSON.stringify(entry)}\n`, 'utf8')
+    } catch (error) {
+      // The config write succeeded but the audit append failed: restore the
+      // previous configuration so a change never exists without its record.
+      try {
+        if (previousText === undefined) await rm(configPath, { force: true })
+        else await writeTextAtomically(configPath, previousText)
+      } catch {
+        // Keep the original failure readable; the caller still sees an error.
+      }
+      return {
+        ok: false,
+        error: `failed to write the Workspace verification config or its audit trail at ${configPath}: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    return {
+      ok: true,
+      before: entry.before,
+      after: parsed.config,
+      entry,
+      configPath,
+      auditPath,
+    }
+  })
 }

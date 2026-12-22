@@ -15,7 +15,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js'
+import { inspectWorkspaceLayout, parseWorkspaceIndex, scaffoldWorkspace } from './workspace-layout.js'
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
 import {
   FEATURE_ARCHIVE_MARKER_NAME,
@@ -54,6 +54,18 @@ import {
   renderWorkspaceEntryDetection,
 } from './repository-migration.js'
 import type { WorkspaceEntryDetection, WorkspaceMigrationPreview } from './repository-migration.js'
+import {
+  applyWorkspaceVerifyConfigUpdate,
+  readWorkspaceVerifyConfig,
+  readWorkspaceVerifyConfigAudit,
+  workspaceVerifyConfigAuditPath,
+  workspaceVerifyConfigPath,
+} from './workspace-verify-config.js'
+import type {
+  WorkspaceVerifyConfigAuditEntry,
+  WorkspaceVerifyConfigRepoUpdate,
+} from './workspace-verify-config.js'
+import type { VerificationConfig, VerificationTiming } from './config.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -254,6 +266,68 @@ export interface MigrateApplyResult {
   binding: DomainLeadBinding
 }
 
+/** Input for reading one Workspace's verification config and audit trail. */
+export interface WorkspaceVerifyConfigReadInput {
+  agent: Agent
+  /** Optional explicit Workspace root; must equal the Session's bound root. */
+  path?: string
+  signal?: AbortSignal
+}
+
+/** What the bound Domain Lead can read back about the Workspace verify config. */
+export interface WorkspaceVerifyConfigReadResult {
+  workspace: WorkspaceSummary
+  status: 'absent' | 'valid' | 'invalid'
+  /** The normalized effective config; present only for a valid file. */
+  config?: VerificationConfig
+  /** The read-path validation problem; present only for an invalid file. */
+  error?: string
+  /** Human-readable summary plus the full audit trail. */
+  message: string
+  /** Absolute path of the config file. */
+  configPath: string
+  /** Absolute path of the append-only audit trail file. */
+  auditPath: string
+  /** Audit records in write order (oldest first). */
+  audit: WorkspaceVerifyConfigAuditEntry[]
+  /** Readable problem with the audit trail, when it could not be parsed. */
+  auditError?: string
+}
+
+/** Input for one Domain Lead write of the Workspace verification config. */
+export interface SetWorkspaceVerifyConfigInput {
+  agent: Agent
+  /** Optional explicit Workspace root; must equal the Session's bound root. */
+  path?: string
+  /** New verification timing; omitted keeps the current value. */
+  timing?: VerificationTiming
+  /** Per-slot command rows; omitted keeps every existing slot entry. */
+  repos?: readonly WorkspaceVerifyConfigRepoUpdate[]
+  /** The human-confirmed reason recorded with who and when in the audit trail. */
+  reason: string
+  signal?: AbortSignal
+}
+
+/** Result of one verification-config write. */
+export interface SetWorkspaceVerifyConfigResult {
+  workspace: WorkspaceSummary
+  /** The normalized config now on disk and immediately visible to the read path. */
+  config: VerificationConfig
+  /** The normalized config before the write; `null` when no file existed yet. */
+  before: VerificationConfig | null
+  /** The trimmed human-confirmed reason recorded in the audit trail. */
+  reason: string
+  /** Session id of the bound Domain Lead that wrote. */
+  by: string
+  /** ISO 8601 time the write completed. */
+  at: string
+  /** Absolute path of the config file written. */
+  configPath: string
+  /** Absolute path of the audit trail the new record was appended to. */
+  auditPath: string
+  message: string
+}
+
 /** Operations exposed to both callers. */
 export interface WorkspaceOperations {
   list(): Promise<WorkspaceListResult>
@@ -327,6 +401,22 @@ export interface WorkspaceOperations {
    * Domain Lead may call it. The feature directory is untouched.
    */
   unarchiveFeature(input: FeatureArchiveInput): Promise<FeatureArchiveResult>
+  /**
+   * Read the bound Workspace's `.scratch/verify-config.json` through the same
+   * read path the verification gate uses, together with the append-only audit
+   * trail (old -> new, reason, who, when). Only the bound Domain Lead may call.
+   */
+  readVerifyConfig(input: WorkspaceVerifyConfigReadInput): Promise<WorkspaceVerifyConfigReadResult>
+  /**
+   * Write or partially update the bound Workspace's `.scratch/verify-config.json`
+   * after the human confirmed the candidate. Validated with the same parser and
+   * timing values as the read path; every slot must be in the Workspace's
+   * `WORKSPACE.md` repository table. Each change is appended to the audit trail
+   * with before / after, the human-confirmed reason, the writer Session id and
+   * the ISO time. Only the bound Domain Lead may call; every other Session is
+   * refused without writing anything.
+   */
+  setVerifyConfig(input: SetWorkspaceVerifyConfigInput): Promise<SetWorkspaceVerifyConfigResult>
   /**
    * Observe successful Workspace binding changes (create and enter) after the
    * binding is durable. The returned function removes the listener.
@@ -444,6 +534,14 @@ function describeRestored(restored: { spec: boolean; issues: boolean }): string 
     ...(restored.issues ? ['issues/'] : []),
   ]
   return parts.length === 0 ? 'no cold-stored file' : parts.join(' and ')
+}
+
+/** Render one verification config as a short readable summary. */
+function describeVerifyConfig(config: VerificationConfig): string {
+  const slots = Object.entries(config.repos)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([slot, entry]) => `${slot} = ${JSON.stringify(entry.command)} (timeoutMs ${entry.timeoutMs})`)
+  return `timing ${config.timing}; ${slots.length === 0 ? 'no slot commands' : slots.join('; ')}`
 }
 
 /**
@@ -1413,6 +1511,107 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         message: `Unarchived feature ${JSON.stringify(feature)}: removed its archive marker`
           + `${restored.spec || restored.issues ? ` and restored ${describeRestored(restored)}` : ''}`
           + `${restored.summary ? `; ${FEATURE_ARCHIVE_SUMMARY_NAME} was removed with the archive directory` : ''}.`,
+      }
+    },
+
+    async readVerifyConfig(input) {
+      const binding = await requireBoundMainImpl({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.path === undefined ? {} : { workspace: input.path }),
+      })
+      const root = binding.workspace.root
+      input.signal?.throwIfAborted()
+      const read = await readWorkspaceVerifyConfig(root)
+      const auditRead = await readWorkspaceVerifyConfigAudit(root)
+      const auditPath = workspaceVerifyConfigAuditPath(root)
+      const configPath = workspaceVerifyConfigPath(root)
+      const lines: string[] = []
+      if (read.status === 'absent') {
+        lines.push(`Workspace verification config is not set at ${read.path}; the profile verify table is the fallback.`)
+      } else if (read.status === 'invalid') {
+        lines.push(read.message)
+      } else {
+        lines.push(`Workspace verification config at ${read.path}: ${describeVerifyConfig(read.config)}.`)
+      }
+      if (auditRead.status === 'invalid') {
+        lines.push(`Verification-config audit trail at ${auditRead.path} is invalid: ${auditRead.error}.`)
+      } else if (auditRead.entries.length === 0) {
+        lines.push(`No verification-config audit record exists yet at ${auditPath}.`)
+      } else {
+        lines.push(`Verification-config audit trail (${auditPath}), oldest first:`)
+        for (const entry of auditRead.entries) {
+          lines.push(
+            `- ${entry.at} by ${entry.by}: ${entry.reason}. `
+              + `Before: ${entry.before === null ? '(no file)' : JSON.stringify(entry.before)} `
+              + `-> After: ${JSON.stringify(entry.after)}`,
+          )
+        }
+      }
+      return {
+        workspace: binding.workspace,
+        status: read.status,
+        ...(read.status === 'valid' ? { config: read.config } : {}),
+        ...(read.status === 'invalid' ? { error: read.error } : {}),
+        message: lines.join('\n'),
+        configPath,
+        auditPath,
+        audit: auditRead.entries,
+        ...(auditRead.status === 'invalid' ? { auditError: auditRead.error } : {}),
+      }
+    },
+
+    async setVerifyConfig(input) {
+      const binding = await requireBoundMainImpl({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.path === undefined ? {} : { workspace: input.path }),
+      })
+      const root = binding.workspace.root
+      input.signal?.throwIfAborted()
+      let allowedSlots: string[]
+      try {
+        const index = parseWorkspaceIndex(await readFile(join(root, 'WORKSPACE.md'), 'utf8'))
+        if (!index.tablePresent) {
+          throw new WorkspaceOperationError(
+            'invalid-request',
+            `Cannot set the Workspace verification config: ${join(root, 'WORKSPACE.md')} has no repository table.`,
+          )
+        }
+        allowedSlots = index.repos.map(row => row.slot)
+      } catch (error) {
+        if (error instanceof WorkspaceOperationError) throw error
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Cannot set the Workspace verification config: the repository slots could not be read from `
+            + `${join(root, 'WORKSPACE.md')} (${failureMessage(error)}).`,
+        )
+      }
+      const by = String(input.agent.session.header.id)
+      const updated = await applyWorkspaceVerifyConfigUpdate({
+        workspace: root,
+        allowedSlots,
+        ...(input.timing === undefined ? {} : { timing: input.timing }),
+        ...(input.repos === undefined ? {} : { repos: input.repos }),
+        reason: input.reason,
+        by,
+      })
+      if (!updated.ok) throw new WorkspaceOperationError('invalid-request', updated.error)
+      const { entry } = updated
+      return {
+        workspace: binding.workspace,
+        config: updated.after,
+        before: updated.before,
+        reason: entry.reason,
+        by: entry.by,
+        at: entry.at,
+        configPath: updated.configPath,
+        auditPath: updated.auditPath,
+        message: `Updated Workspace verification config at ${updated.configPath} (${describeVerifyConfig(updated.after)}). `
+          + `reason: ${entry.reason}; by Domain Lead ${entry.by}; at ${entry.at}. `
+          + `Before: ${entry.before === null ? '(no file)' : JSON.stringify(entry.before)}. `
+          + `After: ${JSON.stringify(entry.after)}. `
+          + `Audit trail: ${updated.auditPath}. The verification read path sees this config immediately.`,
       }
     },
 
