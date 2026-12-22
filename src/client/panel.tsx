@@ -76,6 +76,7 @@ import {
 } from '../feature-schedulability.js'
 import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { FeatureStateTask } from '../feature-state.js'
+import { portfolioShortId, portfolioShortIdWorkspaceTitle } from '../portfolio-short-id.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -346,7 +347,9 @@ function groupNeedYouTasks(
     if (existing === undefined) {
       groups.set(root, {
         key: root,
-        title: workspace?.title ?? root,
+        // The same title / root fallback as every short id: a missing or
+        // duplicated Workspace title falls back to the canonical root.
+        title: portfolioShortIdWorkspaceTitle(root, workspaces) ?? root,
         ...(workspace?.planningSessionId === undefined
           ? {}
           : { planningSessionId: workspace.planningSessionId }),
@@ -370,6 +373,8 @@ interface TicketBoardRow {
   workspace: string
   /** Workspace title, when the Host returned one. */
   workspaceTitle: string
+  /** Workspace display label: the unique title, else the canonical root. */
+  workspaceLabel: string
   feature: string
   task: FeatureStateTask
 }
@@ -390,6 +395,7 @@ function ticketBoardRows(
 ): TicketBoardRow[] {
   const rows: TicketBoardRow[] = []
   for (const workspace of workspaces) {
+    const workspaceLabel = portfolioShortIdWorkspaceTitle(workspace.root, workspaces) ?? workspace.root
     for (const option of workspace.featureStates ?? []) {
       // An archived feature is not an active requirement: the Host full read
       // already leaves it out of `featureStates` (it only has the separate
@@ -405,6 +411,7 @@ function ticketBoardRows(
           key: `${workspace.root}\u0000${option.name}\u0000${task.id}`,
           workspace: workspace.root,
           workspaceTitle: workspace.title,
+          workspaceLabel,
           feature: option.name,
           task,
         })
@@ -412,7 +419,7 @@ function ticketBoardRows(
     }
   }
   rows.sort((left, right) => (
-    left.workspaceTitle.localeCompare(right.workspaceTitle)
+    left.workspaceLabel.localeCompare(right.workspaceLabel)
     || left.feature.localeCompare(right.feature)
     || compareTicketIdsNewestFirst(left.task.id, right.task.id)
   ))
@@ -509,7 +516,7 @@ function TicketStagesSection({ rows, t }: {
                   </span>
                   <span style={{ fontWeight: 500 }}>{row.task.title}</span>
                   <span style={{ color: labelSecondary, fontSize: 11.5 }}>
-                    {t('ticketStages.workspace', { workspace: row.workspaceTitle })}
+                    {t('ticketStages.workspace', { workspace: row.workspaceLabel })}
                   </span>
                 </div>
                 {row.task.stage === 'waiting'
@@ -2233,7 +2240,11 @@ export function WorkspacePanel({
   const roleTitle = activeRole === 'controller'
     ? t('panel.title.controller')
     : activeRole === 'domain-lead'
-      ? t('panel.title.domainLead', { workspace: boundWorkspace?.title ?? '' })
+      ? t('panel.title.domainLead', {
+        workspace: boundWorkspace === undefined
+          ? ''
+          : portfolioShortIdWorkspaceTitle(boundWorkspace.root, workspaces) ?? boundWorkspace.root,
+      })
       : activeRole === 'orchestrator'
         ? t('panel.title.orchestrator', {
           feature: activeView?.kind === 'orchestrator' ? activeView.feature : '',
@@ -2277,7 +2288,7 @@ export function WorkspacePanel({
     if (scope.kind === 'all') return t('authority.scopeAll')
     if (scope.items.length === 0) return t('authority.scopeEmpty')
     return scope.items
-      .map(item => t('authority.scopePair', { workspace: item.workspace, feature: item.feature }))
+      .map(item => t('authority.scopePair', { shortId: portfolioShortId(item, authorityOptions) }))
       .join(' · ')
   }
 
@@ -2696,7 +2707,7 @@ export function WorkspacePanel({
                                   data-authority-dispatch-reason={row.reason}
                                 >
                                   <span data-authority-dispatch-pair>
-                                    {row.workspaceTitle ?? row.workspace} · {row.feature}
+                                    {portfolioShortId(row, authorityOptions)}
                                   </span>
                                   {': '}
                                   <span data-authority-dispatch-feedback>

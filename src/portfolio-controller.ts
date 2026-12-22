@@ -2351,6 +2351,9 @@ export function createPortfolioControllerOperations(
         }
       }
       const revoked = authority.status === 'revoked'
+      // The same short ids the console shows: a missing / duplicate title
+      // falls back to the canonical root inside the shared formatter.
+      const listing = await workspace.list()
       return {
         authority,
         openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
@@ -2358,7 +2361,7 @@ export function createPortfolioControllerOperations(
         message: `Portfolio Controller run authority ${authority.id} is ${authority.status}`
           + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
           + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
-          + `${describePortfolioRunAuthorityScope(authority.scope)}; it never expires.`
+          + `${describePortfolioRunAuthorityScope(authority.scope, listing.workspaces)}; it never expires.`
           + (revoked
             ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
             : ' Inside this scope the controller may start a run without a per-run human command, according to the '

@@ -32,6 +32,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import { portfolioShortId } from './portfolio-short-id.js'
+import type { PortfolioShortIdWorkspace } from './portfolio-short-id.js'
 
 /** One `(workspace, feature)` pair named by a selected run authority scope. */
 export interface PortfolioRunAuthorityItem {
@@ -242,13 +244,27 @@ export function runAuthorityCovers(
 
 /**
  * Readable description of one scope, used in tool output and refusals.
+ *
+ * With the known Workspaces supplied, every pair uses the same
+ * `{workspaceTitle}.{feature}` short id `/workspace-dispatch` accepts (see
+ * `portfolio-short-id.ts` for the missing / duplicate title root fallback).
+ * A caller that has no title listing keeps the `{root} {feature}` form so the
+ * exact root stays addressable.
  * @param scope - authority scope.
+ * @param workspaces - every known Workspace the caller has read, when available.
  * @returns a short human-readable line.
  */
-export function describePortfolioRunAuthorityScope(scope: PortfolioRunAuthorityScope): string {
+export function describePortfolioRunAuthorityScope(
+  scope: PortfolioRunAuthorityScope,
+  workspaces?: readonly PortfolioShortIdWorkspace[],
+): string {
   if (scope.kind === 'all') return 'all features of every known Workspace'
   if (scope.items.length === 0) return 'no feature'
-  return scope.items.map(item => `${item.workspace} ${item.feature}`).join(', ')
+  return scope.items
+    .map(item => workspaces === undefined
+      ? `${item.workspace} ${item.feature}`
+      : portfolioShortId(item, workspaces))
+    .join(', ')
 }
 
 /** Which authorization source allowed one controller run start. */

@@ -54,6 +54,7 @@ import type {
 } from './portfolio-run-authority.js'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
+import type { PortfolioShortIdWorkspace } from './portfolio-short-id.js'
 
 /**
  * Provisional human-only command name. The spec's command-name question is
@@ -105,6 +106,12 @@ export interface PortfolioAuthorityStatusResult {
   openDecisions: string[]
   /** The Host auto-scheduler's readable wake state, when a scheduler is wired. */
   autoSchedule?: PortfolioAutoScheduleState
+  /**
+   * The known Workspaces (root + display title). The console uses these to
+   * render the same `{workspaceTitle}.{feature}` short id `/workspace-dispatch`
+   * names. Additive; an older Host omits it and the console falls back to roots.
+   */
+  workspaces?: PortfolioShortIdWorkspace[]
   message: string
 }
 
@@ -183,6 +190,8 @@ export interface PortfolioAuthorityOptionsResult {
 export interface PortfolioAuthorityGrantResult {
   status: 'granted'
   authority: PortfolioRunAuthorityRecord
+  /** The known Workspaces (root + display title), same shape as status. */
+  workspaces?: PortfolioShortIdWorkspace[]
   message: string
 }
 
@@ -547,7 +556,22 @@ async function canonicalizeSelectedScopeRoots(
   return { kind: 'selected', items }
 }
 
-function statusMessage(authority: PortfolioRunAuthorityRecord | undefined): string {
+/**
+ * The minimal Workspace list the short-id formatter needs: every known root
+ * and its display title. One place so status / grant results and their
+ * readable messages cannot disagree.
+ */
+async function knownShortIdWorkspaces(
+  workspace: Pick<WorkspaceOperations, 'list'>,
+): Promise<PortfolioShortIdWorkspace[]> {
+  const listing = await workspace.list()
+  return listing.workspaces.map(summary => ({ root: summary.root, title: summary.title }))
+}
+
+function statusMessage(
+  authority: PortfolioRunAuthorityRecord | undefined,
+  workspaces: readonly PortfolioShortIdWorkspace[] | undefined,
+): string {
   if (authority === undefined) {
     return 'No Portfolio Controller run authority is recorded. A human can grant it through the '
       + `/${PORTFOLIO_AUTHORITY_COMMAND_NAME} command or the panel; the controller itself can only read it.`
@@ -556,7 +580,7 @@ function statusMessage(authority: PortfolioRunAuthorityRecord | undefined): stri
   return `Portfolio Controller run authority ${authority.id} is ${authority.status}`
     + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
     + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
-    + `${describePortfolioRunAuthorityScope(authority.scope)}; it never expires.`
+    + `${describePortfolioRunAuthorityScope(authority.scope, workspaces)}; it never expires.`
     + (revoked
       ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
       : ' Inside this scope the controller may start a run without a per-run human command, according to the '
@@ -613,12 +637,15 @@ export function createPortfolioRunAuthorityOperations(
     async status(input = {}) {
       input.signal?.throwIfAborted()
       const state = await store.read()
+      const workspaces = await knownShortIdWorkspaces(workspace)
+      input.signal?.throwIfAborted()
       const autoSchedule = deps.autoSchedule?.()
       return {
         ...(state.authority === undefined ? {} : { authority: state.authority }),
         openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
         ...(autoSchedule === undefined ? {} : { autoSchedule }),
-        message: statusMessage(state.authority)
+        workspaces,
+        message: statusMessage(state.authority, workspaces)
           + (autoSchedule?.awaitingStart === true ? ` Automatic scheduling: ${autoSchedule.message}` : ''),
       }
     },
@@ -714,11 +741,13 @@ export function createPortfolioRunAuthorityOperations(
         scope: canonicalScope,
         grantedBy: PORTFOLIO_AUTHORITY_HUMAN_GRANTER,
       }))
+      const workspaces = await knownShortIdWorkspaces(workspace)
       return {
         status: 'granted',
         authority: record,
+        workspaces,
         message: `Granted Portfolio Controller run authority ${record.id} covering `
-          + `${describePortfolioRunAuthorityScope(record.scope)}. It never expires; a human can revoke it, `
+          + `${describePortfolioRunAuthorityScope(record.scope, workspaces)}. It never expires; a human can revoke it, `
           + 'and revoking only stops new starts. While the controller is idle the Host sweeps this scope for ready '
           + 'features with no active run and wakes it to schedule them automatically.',
       }
