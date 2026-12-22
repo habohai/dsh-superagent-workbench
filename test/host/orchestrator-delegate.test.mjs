@@ -10,6 +10,7 @@ import {
   emitToolCall,
   runPlan,
   scriptedWorker,
+  ticketBody,
 } from './helpers/workspace-run-script.mjs'
 import {
   BRIEF_TOOL,
@@ -119,6 +120,14 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.ok(value.grantId, 'the delegate result names the grant')
   assert.ok(delegateElapsed < 3000, `delegate returns before the run finishes (${delegateElapsed}ms)`)
 
+  // This ticket was already pending (no draft -> pending finalisation ran), so
+  // there was no fixed orchestrator before the delegate: the on-demand
+  // fallback records one and uses it.
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed, 'delegate records a fixed orchestrator for a feature that has none yet')
+  assert.equal(fixed.sessionId, value.orchestrator, 'the recorded Session is the delegated orchestrator')
+  assert.ok(fixed.spawnedAt, 'the on-demand record notes the first spawn')
+
   const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
   assert.equal(grant?.orchestrator, value.orchestrator, 'the grant is bound to the orchestrator Session')
   assert.equal(grant?.authorizedBy, String(controller.id))
@@ -211,4 +220,139 @@ test('delegate returns immediately with the orchestrator and grant identity; the
     false,
     'a healthy completed run leaves no orchestrator-failure row',
   )
+})
+
+test('the first finalised draft pins the fixed orchestrator Session and a later delegate reuses it under a fresh grant', async () => {
+  const provider = nextProvider('fixed-orchestrator-reuse')
+  let activeGrantId = ''
+  const startedGrants = new Set()
+  const reviewedGrants = new Set()
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      // The restored fixed Session keeps its whole history, so a later delegate
+      // appends its prompt: the LAST orchestrator prompt names the new grant.
+      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
+      const promptGrantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (promptGrantId !== undefined && !startedGrants.has(promptGrantId)) {
+        startedGrants.add(promptGrantId)
+        activeGrantId = promptGrantId
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: promptGrantId })
+        return
+      }
+      if (!reviewedGrants.has(activeGrantId) && lastToolMessageText(options).includes('waiting-review')) {
+        reviewedGrants.add(activeGrantId)
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The fixed orchestrator reviewed the completed Task set.',
+        })
+        return
+      }
+      yield* emitText(`SUPERAGENT_REPORT completed\nRun completed under grant ${activeGrantId}.`)
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-fixed-reuse', ['repo-a'], provider)
+  const draft = (number, title) => ticketBody(number, title).replace('**Execution:** pending', '**Execution:** draft')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', draft('01', 'Build widget'))
+  await writeTicket(workspace, 'demo', '02-build-second.md', draft('02', 'Build second'))
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  // PRE-FIX: nothing was recorded before the first delegate. Finalising the
+  // feature's first draft ticket (draft -> pending) pins the fixed orchestrator.
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed, 'the first finalisation records the feature fixed orchestrator')
+  assert.ok(fixed.sessionId, 'the recorded fixed orchestrator carries a Session id')
+  assert.equal(
+    (await orchestratorModule.readFixedOrchestrators()).some(row => row.workspace === workspace && row.sessionId === fixed.sessionId),
+    true,
+  )
+
+  const first = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(first.isError, false, first.text)
+  const firstValue = first.result.value
+  assert.equal(firstValue.orchestrator, fixed.sessionId, 'delegate takes the Session id pinned at finalisation, not a fresh one')
+  assert.equal(firstValue.orchestratorName, orchestratorModule.orchestratorSessionName('demo', firstValue.grantId))
+  const firstGrant = (await new grantModule.RunGrantStore().read()).grants[firstValue.grantId]
+  assert.equal(firstGrant?.orchestrator, fixed.sessionId, 'the grant points at the fixed orchestrator')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the first delegated run to complete')
+  await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[firstValue.grantId]?.status === 'revoked',
+    'the first grant to be revoked at the terminal run')
+  await waitUntil(() => ctx.agents.get(firstValue.orchestrator) === undefined, 'the fixed orchestrator to settle')
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo')).sessionId, fixed.sessionId)
+
+  // Finalising a later draft keeps the same fixed orchestrator Session.
+  const secondFinalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/02',
+    state: 'pending',
+  })
+  assert.equal(secondFinalised.isError, false, secondFinalised.text)
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo')).sessionId, fixed.sessionId)
+
+  const second = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '02')],
+  })
+  assert.equal(second.isError, false, second.text)
+  const secondValue = second.result.value
+  assert.equal(secondValue.orchestrator, firstValue.orchestrator, 'the second delegate reuses the same orchestrator Session id')
+  assert.equal(secondValue.orchestratorName, firstValue.orchestratorName, 'the Session name is stable across runs')
+  assert.notEqual(secondValue.grantId, firstValue.grantId, 'the second delegate still issues a fresh grant')
+  const secondGrant = (await new grantModule.RunGrantStore().read()).grants[secondValue.grantId]
+  assert.equal(secondGrant?.orchestrator, fixed.sessionId, 'the new grant points at the same fixed orchestrator')
+  assert.notEqual(secondGrant?.status, 'revoked', 'the fresh grant is usable after the old one was revoked')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed' && record?.grantId === secondValue.grantId
+  }, 'the second delegated run to complete under the fresh grant')
+  await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[secondValue.grantId]?.status === 'revoked',
+    'the second grant to be revoked at its terminal run')
+  assert.match(
+    await readFile(join(workspace, '.scratch', 'demo', 'issues', '02-build-second.md'), 'utf8'),
+    /^\*\*Execution:\*\* done$/m,
+    'the resumed orchestrator Session ran and integrated the second Ticket',
+  )
+
+  // Only one orchestrator Session exists in the controller catalog: the
+  // second delegate continued the first Session instead of spawning another.
+  const rows = (await ctx.subagents.listDescendants(controller.id))
+    .filter(entry => entry.kind === 'child')
+  const orchestrators = rows.filter(entry => entry.depth === 1)
+  assert.equal(orchestrators.length, 1, `one orchestrator Session for the feature: ${orchestrators.map(row => row.name).join(', ')}`)
+  assert.equal(orchestrators[0].id, firstValue.orchestrator)
+  assert.equal(orchestrators[0].name, firstValue.orchestratorName)
+  await waitUntil(() => ctx.agents.get(secondValue.orchestrator) === undefined, 'the reused orchestrator to settle')
 })

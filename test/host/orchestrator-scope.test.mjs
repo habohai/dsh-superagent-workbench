@@ -80,6 +80,49 @@ test('an orchestrator scope dropped from memory is lazily restored from its dura
   assert.equal(orchestratorModule.orchestratorScopes.get(orchestratorId).grantId, issued.id)
 })
 
+test('a fixed orchestrator named by several grants is restored from its active (then latest) grant, not an older one', async (t) => {
+  const workspace = await freshDir('orch-fixed-restore')
+  const orchestratorId = `orchestrator-fixed-restore-${Date.now()}`
+  const store = new grantModule.RunGrantStore()
+  const at = Date.now() + 1000
+  const issue = (feature, now) => store.run(async (state) => {
+    const outcome = grantModule.issueRunGrant(state, {
+      workspace,
+      feature,
+      authorizedBy: 'controller-session',
+      orchestrator: orchestratorId,
+      now,
+    })
+    assert.equal(outcome.ok, true)
+    return outcome.grant
+  })
+  const older = await issue('feature-a', at)
+  await store.run(async (state) => {
+    grantModule.revokeRunGrant(state, older.id, { at: new Date(at + 1).toISOString(), reason: 'run-complete' })
+  })
+  const active = await issue('feature-a', at + 1000)
+  await store.run(async (state) => {
+    state.grants[active.id].status = 'started'
+    state.grants[active.id].startedAt = new Date(at + 2000).toISOString()
+    state.grants[active.id].startedBy = orchestratorId
+  })
+  t.after(() => orchestratorModule.orchestratorScopes.release(orchestratorId))
+
+  // PRE-FIX: the first grant naming this Session (the older, revoked one) won.
+  let restored = await orchestratorModule.restoreOrchestratorScope(orchestratorId)
+  assert.equal(restored?.grantId, active.id, 'the active (started) grant wins over the older revoked grant')
+  assert.equal(restored?.workspace, workspace)
+  orchestratorModule.orchestratorScopes.release(orchestratorId)
+
+  await store.run(async (state) => {
+    grantModule.revokeRunGrant(state, active.id, { at: new Date(at + 3000).toISOString(), reason: 'run-complete' })
+  })
+  const latest = await issue('feature-a', at + 4000)
+  restored = await orchestratorModule.restoreOrchestratorScope(orchestratorId)
+  assert.equal(restored?.grantId, latest.id, 'with every grant terminal the latest issued grant restores the role')
+  assert.notEqual(restored?.grantId, older.id)
+})
+
 test('an orchestrator-depth subagent without any run grant gets orchestrator-scope-missing, not worker-not-eligible', async () => {
   const baseCalls = []
   const wrapped = orchestratorModule.withOrchestratorWorkspaceBinding(refusingBase(baseCalls))
