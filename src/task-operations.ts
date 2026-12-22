@@ -68,6 +68,7 @@ import type {
   ParsedTicket,
   ReportNeed,
   ReportStatus,
+  TextSize,
   TicketExternalReference,
   TicketVerifyDirective,
 } from './task-tickets.js'
@@ -179,6 +180,12 @@ export interface TaskView {
   verify?: TicketVerifyDirective
   executionEntries: ExecutionEntry[]
   externals: TicketExternalReference[]
+  /**
+   * Measured size of the whole ticket file, taken from the parser that already
+   * read it. The hygiene sweep reads only `lines` (the 60-line budget); an
+   * older Host may omit the field, so a consumer must treat it as optional.
+   */
+  size?: TextSize
   eligibility: TaskEligibility
   ready: boolean
   reasons: string[]
@@ -1197,6 +1204,7 @@ function buildTaskView(
     ...(ticket.parsed.verify === undefined ? {} : { verify: ticket.parsed.verify }),
     executionEntries: ticket.parsed.executionEntries,
     externals: ticket.parsed.externals,
+    size: { lines: ticket.parsed.size.lines, bytes: ticket.parsed.size.bytes },
     eligibility,
     ready,
     reasons,

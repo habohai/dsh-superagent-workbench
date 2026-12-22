@@ -174,6 +174,15 @@
 4. **不影响调度。** `FeatureState.specBudget` 只是投影里的卫生标记：`stage`、`flags`、`schedulability` 的判定完全不读它，`classifyFeatureSchedulability` 的准入规则也不变。测试钉住「同一个 feature 用 220 行 spec 与 150 行 spec 得到逐字段相同的 `schedulability`」，以及 Host 只读 route 上超预算的 feature 仍然 `stage=ready`、`reason=runnable`。
 5. **测试。** `test/task-tickets.test.ts` 覆盖票的 60 行边界、超出量与多字节字节计数；`test/feature-state.test.ts` 覆盖 spec 的 200 行 / 8KB 两维边界、严格 `>`、中文按字节、读取不写任何文件（含 DSH_HOME 与 Workspace 快照）以及调度结果不变；`test/host/feature-state-route.test.mjs` 覆盖 `specBudget` 同时出现在 `superagent_status` 与只读 route 的同一份投影上。
 
+#### 决策记录：卫生巡检只算计数、明细按需（process-hygiene/06）
+
+1. **一份推导，两个入口。** `src/hygiene-sweep.ts` 的纯函数 `computeHygieneSweep(facts)` 从已读事实算出六组与 `count`；`src/feature-state.ts` 的 Workspace 投影在一次遍历里收集这些事实（spec 内容与体积预算、`TaskView.size` 的票行数、pending 票文件的 `stat` mtime、`Depends on:` 状态、spec 内路径的 `stat`、以及修复请求台账的 `checkCandidates`），状态输出只多一个 `hygiene: { count }`，不新增消息、推送或定时器。明细入口 `superagent_hygiene` 调用同一个 `deriveWorkspace` 并返回 `{ workspace, count, zombieDays, groups }`，因此计数与明细不会分叉：修复一条异常后，下一次读取两者同步变化（测试覆盖一增一减）。
+2. **六组口径，每行点名。** `specOverBudget`（>200 行或 >8KB，给出两个维度的超出量）、`ticketOverBudget`（>60 行，给票号与超出量）、`danglingReferences`（不存在的票号、不存在的 feature、spec 里已删除的路径）、`zombieTickets`（pending 且超过阈值未变）、`shouldArchive`（`stage === 'done'`：最终票全 done 且整体评审是当前 pass，但未归档）、`unconvertedCandidates`（同类 `cause` + 文件 ≥3 次且无 `convertedTo`，来自 03）。每行都带 feature、票号、路径或文件，不出现「只有数字」的行；六组始终存在，可能为空。
+3. **90 天阈值可配且边界严格。** 默认 `HYGIENE_ZOMBIE_DAYS = 90`，明细工具接受正整数 `zombieDays` 覆盖（非法值以可读错误拒绝）。判定用严格大于：正好 90 天未变按「未超」处理；只看 `Execution: pending` 的票，按票文件 mtime 计时，done / blocked 的老票不算僵尸。
+4. **已归档 feature 退出巡检。** 归档后的 spec 与票是冷存、已出调度视野，不再被超预算 / 悬空 / 僵尸 / 该归档任何一组重复标记；巡检只在 `features`（未归档）上跑。
+5. **只读且不打扰。** 巡检不写任何文件或台账、不发消息、不加定时器；`superagent_status` 只多一个整数，需要明细时人/领域主责主动调 `superagent_hygiene`。真实 Host 用例注册一个计数的假 `feishu_send_to_chat`，断言调用数不变、`notifications.json` 未变、Workspace 快照逐字节一致。
+6. **测试。** `test/hygiene-sweep.test.ts` 覆盖六组形状与空组、超预算 spec / 票的点名与超出量、三类悬空引用、90 天边界与可配阈值、该归档、未转化候选（填 `convertedTo` 后移出）、计数与明细同步一增一减、只读（Workspace 与 DSH_HOME 快照）；`test/feature-state.test.ts` 覆盖投影里的 `hygiene.count` 与明细同源、归档 feature 不计入；`test/feature-state-tools.test.ts` 覆盖 `superagent_hygiene` 的注册、输出 schema 与非法阈值拒绝；`test/task-operations.test.ts` 覆盖 `TaskView.size`；`test/host/feature-state-route.test.mjs` 覆盖状态计数、明细六组、修复后同步归零且发送调用数不变；`test/host/host-i18n.test.mjs` 覆盖新工具的中英文文案。
+
 #### 决策记录：经验池的两个注入点（process-hygiene/02）
 
 1. **注入点 A（建票时，只读）。** `src/experience-injection.ts` 的 `rankExperienceRecords` 以票的写范围文件路径为主键、标题关键词为次键检索经验池：文件精确命中每命中一条记 2 分，标题相似度（ASCII 词 + 中文二元组 Jaccard）达到 `0.2` 才允许纯标题命中；结果按分数、文件命中数、`createdAt` 倒序、记录 id 稳定排序，上限 `EXPERIENCE_MATCH_LIMIT = 3`。每条含票号/请求号（`task`）与一句话结论（`resolution` → `suggestion` → `phenomenon`，压成单行并截断）。`superagent_task` 的 `bug_matches` 与 `report_bug` 接受可选 `files`（票的写范围），在结果的 `experience` / `experienceHint` 字段带出。

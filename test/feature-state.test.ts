@@ -1315,3 +1315,67 @@ test('a feature without spec.md reports no spec budget', async () => {
     assert.equal(await readFeatureSpecBudget(root, 'demo'), undefined)
   })
 })
+
+test('the Workspace projection carries the hygiene count and the detail is the same derivation', async () => {
+  await withHome('feature-state-hygiene-count', async (root, home) => {
+    // alpha: over-budget spec. beta: finished with a current pass review.
+    // archived-done: finished, reviewed and archived, and deliberately over
+    // budget — cold storage must stay outside the sweep.
+    await writeFeature(root, 'alpha', [{ number: '01' }])
+    await writeFile(join(root, '.scratch', 'alpha', 'spec.md'), `${specLines(220)}\n`, 'utf8')
+    await writeFeature(root, 'beta', [{ number: '01', execution: 'done' }])
+    await writeFeature(root, 'archived-done', [{ number: '01', execution: 'done' }])
+    await writeFile(
+      join(root, '.scratch', 'archived-done', 'spec.md'),
+      `${specLines(220)}\n`,
+      'utf8',
+    )
+    await writeFeatureArchiveMarker(root, 'archived-done', { archivedBy: 'planning-session' })
+
+    const data = join(home, 'data', 'dsh-superagent-workbench')
+    await mkdir(data, { recursive: true })
+    const review = (feature: string): Record<string, unknown> => ({
+      workspace: root,
+      feature,
+      reviewer: 'main-controller',
+      reviewerKind: 'main-controller',
+      verdict: 'pass',
+      summary: 'Looks good.',
+      findings: [],
+      findingTaskIds: [],
+      reviewedTaskIds: [`${feature}/01`],
+      cycle: 1,
+      recordedAt: '2026-12-20T00:00:00.000Z',
+      file: `.scratch/${feature}/reviews/main-controller.md`,
+      referenceTaskId: `${feature}/01`,
+      requestFingerprint: 'fp',
+    })
+    await writeFile(
+      join(data, 'reviews.json'),
+      `${JSON.stringify({
+        version: 1,
+        reviews: {
+          [finalReviewStateKey(root, 'beta')]: review('beta'),
+          [finalReviewStateKey(root, 'archived-done')]: review('archived-done'),
+        },
+      })}\n`,
+      'utf8',
+    )
+
+    const { agent, reader } = makeFixture(root)
+    const before = await snapshotTree(root)
+    const state = await readWorkspace(reader, agent, root)
+    const detail = await reader.hygiene({ agent, workspace: root })
+
+    assert.deepEqual(state.archived.map(feature => feature.feature), ['archived-done'])
+    assert.deepEqual(state.features.map(feature => feature.feature), ['alpha', 'beta'])
+    assert.equal(state.hygiene.count, 2, 'the count is the one integer added to the status read')
+    assert.equal(detail.count, state.hygiene.count, 'the detail total is the same derivation')
+    assert.deepEqual(detail.groups.specOverBudget.map(row => row.feature), ['alpha'])
+    assert.deepEqual(detail.groups.shouldArchive.map(row => row.feature), ['beta'])
+    assert.deepEqual(detail.groups.zombieTickets, [])
+    assert.equal(detail.zombieDays, 90)
+    assert.deepEqual(await snapshotTree(root), before,
+      'the status read and the detail write no file')
+  })
+})

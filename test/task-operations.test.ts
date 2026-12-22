@@ -585,3 +585,19 @@ test('injection B expands an existing run stop message without adding a derived 
     assert.equal(row.reasons.length, 1, 'no extra message row is added')
   })
 })
+
+test('every Task view carries the measured ticket size so the hygiene read never reopens the file', async () => {
+  await withHome('task-view-size', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const listing = await tasks.list({ agent, feature: 'demo' })
+    const task = listing.tasks[0]
+    assert.ok(task)
+    assert.ok(task.size, 'the additive size field is present')
+
+    const content = await readFile(join(root, '.scratch', 'demo', 'issues', '01-task.md'), 'utf8')
+    const lines = content.split('\n')
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+    assert.equal(task.size?.lines, lines.length)
+    assert.equal(task.size?.bytes, Buffer.byteLength(content, 'utf8'))
+  })
+})
