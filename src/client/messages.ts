@@ -548,6 +548,10 @@ export const en = {
   // A closed (`done`) feature is left out of the schedulability list; an
   // `unreviewed` one shows only this quiet hint instead of ticket advice.
   'schedulability.unreviewed.hint': 'All tickets are done; the overall review is not recorded yet. Record the overall review to close this feature — no ticket work is left.',
+  // Cross-Workspace visibility of a missing post-integration verification
+  // config (verify-config/04). Informational only: a run is never blocked.
+  'verify.unconfigured.title': 'Verification is not configured for this Workspace',
+  'verify.unconfigured.reminder': 'Domain Lead: probe verification-command candidates from the repository files (package.json scripts, Makefile, CI, README) and have the human confirm one before writing .scratch/verify-config.json (for example through /workspace-init or superagent_workspace set-verify-config). Runs still continue and are never blocked.',
   // The schedulability verdict copy is owned by the shared check module, so
   // the Host messages and this panel dictionary cannot drift apart.
   ...FEATURE_SCHEDULABILITY_COPY_EN,
@@ -1086,6 +1090,9 @@ export const zh: Record<MessageKey, string> = {
   'featureArchive.archiveFailed': '无法归档 {feature}：{message}',
   'featureArchive.restoreFailed': '无法恢复 {feature}：{message}',
   'schedulability.unreviewed.hint': '票都 done 了，还没记录整体评审；去记评审即可收口，不用再改票。',
+  // 本 Workspace 没有验证配置时的可见提示（verify-config/04）；只读提示，不阻断 run。
+  'verify.unconfigured.title': '本 Workspace 未配置验证',
+  'verify.unconfigured.reminder': '领域主责：探测仓库里的验证命令候选（package.json scripts、Makefile、CI、README），经人确认后写入 .scratch/verify-config.json（可用 /workspace-init 或 superagent_workspace set-verify-config）。run 照常继续，绝不会被阻断。',
   ...FEATURE_SCHEDULABILITY_COPY_ZH,
 }
 

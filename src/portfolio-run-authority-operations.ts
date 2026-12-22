@@ -55,6 +55,7 @@ import type {
 import type { WorkspaceOperations } from './workspace-operations.js'
 import type { PortfolioAutoScheduleState } from './portfolio-auto-schedule.js'
 import type { PortfolioShortIdWorkspace } from './portfolio-short-id.js'
+import type { WorkspaceVerifyVisibility } from './workspace-verify-config.js'
 
 /**
  * Provisional human-only command name. The spec's command-name question is
@@ -178,6 +179,13 @@ export interface PortfolioAuthorityWorkspaceOption {
    * This is the Domain Lead panel's data source for its archived group.
    */
   archived: FeatureState[]
+  /**
+   * Whether this Workspace has any verification configured (Workspace file or
+   * profile fallback), with the Domain Lead reminder when it has none. Same
+   * read as the Workspace feature-state projection exposes; additive, absent
+   * on an older Host response.
+   */
+  verify?: WorkspaceVerifyVisibility
 }
 
 /** Read-only scope options the panel renders as checkboxes. */
@@ -707,6 +715,7 @@ export function createPortfolioRunAuthorityOperations(
           features,
           featureStates,
           archived,
+          verify: await featureStateOperations().verify({ workspace: summary.root }),
         })
       }
       return {

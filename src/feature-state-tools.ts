@@ -38,7 +38,7 @@ export const FEATURE_STATE_TOOL_NAME = 'superagent_status'
 export const HYGIENE_TOOL_NAME = 'superagent_hygiene'
 
 /** Chinese text for the `superagent_status` tool description. */
-export const FEATURE_STATE_TOOL_DESCRIPTION_ZH = "读取派生的 feature 状态投影，不写入任何状态。给出 feature 时返回该 feature 的 `{ feature, hasSpec, stage, flags, counts }`；省略时返回整个 Workspace 的 `{ workspace, features, archived, sessions, hygiene }`（已归档的 feature 从 `features` 与 `sessions` 跳过，只列在只读的 `archived` 段；`hygiene.count` 是顺带算出的卫生异常计数，不推送任何消息）。`workspace` 省略时使用当前绑定 Workspace。投影每次调用都从现有票、run 记录、整体 review、修复请求与 live Session 现算；绝不创建或修改票、run、grant、修复请求或 Session。`stage` 与 `flags` 是开放字符串：无法识别的值按未知处理，不要因此失败。只有已绑定的领域主责可以调用本工具；Worker/subagent Session 永远不会获得它。"
+export const FEATURE_STATE_TOOL_DESCRIPTION_ZH = "读取派生的 feature 状态投影，不写入任何状态。给出 feature 时返回该 feature 的 `{ feature, hasSpec, stage, flags, counts }`；省略时返回整个 Workspace 的 `{ workspace, features, archived, sessions, verify, hygiene }`（已归档的 feature 从 `features` 与 `sessions` 跳过，只列在只读的 `archived` 段；`hygiene.count` 是顺带算出的卫生异常计数，不推送任何消息；`verify` 说出本 Workspace 是否已配置验证，未配置时 `verify.status` 是 `unconfigured` 并带提醒领域主责探测候选 + 经人确认的 `reminder`，它不阻断 run）。`workspace` 省略时使用当前绑定 Workspace。投影每次调用都从现有票、run 记录、整体 review、修复请求与 live Session 现算；绝不创建或修改票、run、grant、修复请求或 Session。`stage` 与 `flags` 是开放字符串：无法识别的值按未知处理，不要因此失败。只有已绑定的领域主责可以调用本工具；Worker/subagent Session 永远不会获得它。"
 
 const FEATURE_SESSION_SCHEMA = {
   type: 'object',
@@ -158,6 +158,21 @@ const WORKSPACE_FEATURE_STATE_SCHEMA = {
       description: 'The hygiene anomaly count of this read: { count }. It is a count only; the detail entry is superagent_hygiene.',
       properties: {
         count: { type: 'integer', required: true },
+      },
+    },
+    verify: {
+      type: 'object',
+      additionalProperties: true,
+      description: 'Whether this Workspace has any verification configured: { status, source?, path, unconfigured, reminder?, nextStep?, error?, message? }. status is configured, unconfigured or invalid; when unconfigured is true the status is unconfigured and reminder names the Domain Lead probe + human-confirmation path (it never blocks a run). Unknown values are degraded, not rejected.',
+      properties: {
+        status: { type: 'string', required: true },
+        source: { type: 'string' },
+        path: { type: 'string', required: true },
+        unconfigured: { type: 'boolean', required: true },
+        reminder: { type: 'string' },
+        nextStep: { type: 'string' },
+        error: { type: 'string' },
+        message: { type: 'string' },
       },
     },
   },
@@ -420,7 +435,7 @@ export function registerFeatureStateTools(ctx: Context, reader: FeatureStateRead
     name: FEATURE_STATE_TOOL_NAME,
     description: localizeHostText(
       ctx,
-      'Read the derived feature-state projection without writing anything. With feature, return that feature\'s { feature, hasSpec, stage, flags, counts }; without it, return the whole Workspace\'s { workspace, features, archived, sessions, hygiene } (archived features are skipped from features and sessions and listed only in the read-only archived section; hygiene.count is the hygiene anomaly count computed on the same read, with no message pushed). workspace defaults to the Workspace this Session is bound to. The projection is computed fresh on every call from existing tickets, the run record, the overall review, repair requests and live Session state; it never creates or changes tickets, runs, grants, repair requests or Sessions. stage and flags are open strings: treat a value you do not recognize as unknown instead of failing. Only the bound Domain Lead may call this tool; Worker/subagent Sessions never receive it.',
+      'Read the derived feature-state projection without writing anything. With feature, return that feature\'s { feature, hasSpec, stage, flags, counts }; without it, return the whole Workspace\'s { workspace, features, archived, sessions, verify, hygiene } (archived features are skipped from features and sessions and listed only in the read-only archived section; hygiene.count is the hygiene anomaly count computed on the same read, with no message pushed; verify says whether this Workspace has any verification configured — when it is unconfigured its status is unconfigured and it carries a Domain Lead reminder to probe candidates and have the human confirm, and it never blocks a run). workspace defaults to the Workspace this Session is bound to. The projection is computed fresh on every call from existing tickets, the run record, the overall review, repair requests and live Session state; it never creates or changes tickets, runs, grants, repair requests or Sessions. stage and flags are open strings: treat a value you do not recognize as unknown instead of failing. Only the bound Domain Lead may call this tool; Worker/subagent Sessions never receive it.',
       FEATURE_STATE_TOOL_DESCRIPTION_ZH,
     ),
     isConcurrencySafe: () => true,

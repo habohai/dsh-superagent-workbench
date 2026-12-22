@@ -211,7 +211,7 @@ test('the tool returns the whole Workspace projection by default and one feature
     const states = createFeatureStateOperations(ctx, { tasks })
 
     const whole = await definition.execute({}, exec) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'])
     assert.deepEqual(whole.hygiene, { count: 0 }, 'the status read carries only the hygiene count')
     assert.deepEqual(whole.archived, [])
     assert.equal(whole.workspace, canonical)
@@ -378,7 +378,7 @@ test('archive-feature compacts a done feature into cold storage for a bound Doma
     assert.equal(one.stage, 'done')
     assert.deepEqual(one.flags, ['archived'])
     const whole = await definition.execute({}, execFor(agent)) as WorkspaceFeatureState
-    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'workspace'])
+    assert.deepEqual(Object.keys(whole).sort(), ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'])
     assert.deepEqual(whole.features.map(feature => feature.feature), ['ready-feature'])
     assert.deepEqual(whole.archived.map(feature => feature.feature), ['done-feature'])
     assert.equal(whole.archived[0]?.stage, 'done')

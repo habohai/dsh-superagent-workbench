@@ -60,6 +60,9 @@ import type { TaskStage, TaskWaitingOn } from './task-stage.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
+import { profileVerifyConfigOf, readWorkspaceVerifyVisibility } from './workspace-verify-config.js'
+import type { WorkspaceVerifyVisibility } from './workspace-verify-config.js'
+import type { VerificationConfig } from './config.js'
 
 /** The eight derived feature stages, written in their fixed decision order. */
 export const FEATURE_STAGES = [
@@ -471,6 +474,15 @@ export interface WorkspaceFeatureState {
   /** The Workspace-level Session section (not repeated per feature). */
   sessions: WorkspaceSessionsView
   /**
+   * Whether this Workspace has any post-integration verification configured:
+   * a valid `.scratch/verify-config.json` or a non-empty profile fallback.
+   * When neither exists the status is `unconfigured` with a Domain Lead
+   * reminder (probe candidates -> human confirmation -> write the config).
+   * It is purely informational: it never changes scheduling and never blocks a
+   * run. Optional so an older Host response stays valid.
+   */
+  verify?: WorkspaceVerifyVisibility
+  /**
    * The hygiene count: how many anomalies the read-only sweep found right now.
    * It is a count only — nothing is pushed, scheduled or written — and it is
    * the same derivation the on-demand detail entry (`hygiene()`) lists. The
@@ -547,6 +559,16 @@ export interface FeatureStateDependencies {
     /** Zombie threshold in days; defaults to 90. */
     zombieDays?: number
   }
+  /**
+   * Verification-config basis for the Workspace-level `verify` visibility.
+   * `profile` defaults to this plugin's own effective profile `verify` config
+   * (read from the Host context). Tests pass it explicitly instead of building
+   * a Cordis fiber; an explicit `verify: {}` means an empty profile table.
+   */
+  verify?: {
+    /** Plugin profile verify fallback; absent means no profile fallback. */
+    profile?: VerificationConfig
+  }
 }
 
 /** The projection entry points used by tools and the panel read route. */
@@ -561,6 +583,11 @@ export interface FeatureStateOperations {
    * derivation, so fixing one anomaly moves both together.
    */
   hygiene(input: HygieneSweepQuery): Promise<HygieneSweepResult>
+  /**
+   * Whether this Workspace has any verification configured (Workspace file or
+   * profile fallback), from the same read the Workspace state exposes.
+   */
+  verify(input: { workspace: string }): Promise<WorkspaceVerifyVisibility>
 }
 
 /** Query for the on-demand hygiene detail. */
@@ -676,6 +703,15 @@ export function createFeatureStateOperations(
   const repairs = deps.repairs ?? new RepairRequestStore()
   const controller = deps.controller ?? new PortfolioControllerStore()
   const workspaces = deps.workspaces ?? new WorkspaceStore()
+  // The profile verify fallback: an injected one wins (tests), otherwise the
+  // plugin's own effective Config.verify on the active Host context.
+  const profileVerify = deps.verify !== undefined ? deps.verify.profile : profileVerifyConfigOf(ctx)
+  function verifyVisibility(workspace: string): Promise<WorkspaceVerifyVisibility> {
+    return readWorkspaceVerifyVisibility({
+      workspace,
+      ...(profileVerify === undefined ? {} : { profile: profileVerify }),
+    })
+  }
 
   async function readTickets(
     agent: Agent,
@@ -881,12 +917,13 @@ export function createFeatureStateOperations(
     input: WorkspaceFeatureStateQuery,
     zombieDaysOverride?: number,
   ): Promise<WorkspaceDerivation> {
-    const [runState, reviewState, repairState, controllerState, workspaceState] = await Promise.all([
+    const [runState, reviewState, repairState, controllerState, workspaceState, verify] = await Promise.all([
       runs.read(),
       reviews.read(),
       repairs.read(),
       controller.read(),
       workspaces.read(),
+      verifyVisibility(input.workspace),
     ])
     const zombieDays = resolveZombieDays(zombieDaysOverride)
     const names = await listFeatureNames(input.workspace)
@@ -944,7 +981,7 @@ export function createFeatureStateOperations(
       zombieDays,
     })
     return {
-      state: { workspace: input.workspace, features, archived, sessions, hygiene: { count: sweep.count } },
+      state: { workspace: input.workspace, features, archived, sessions, verify, hygiene: { count: sweep.count } },
       sweep,
     }
   }
@@ -976,6 +1013,10 @@ export function createFeatureStateOperations(
 
     async hygiene(input) {
       return (await deriveWorkspace(input, input.zombieDays)).sweep
+    },
+
+    async verify(input) {
+      return await verifyVisibility(input.workspace)
     },
   }
 }
