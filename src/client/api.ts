@@ -380,6 +380,9 @@ export interface WorkspaceMigrationApplyResult {
 /** What one person-stage ticket still waits for. */
 export type NeedYouWaitingFor = 'answer' | 'review' | 'blocked'
 
+/** Who should act on one need-you row: a person, or the Domain Lead. */
+export type NeedYouOwner = 'human' | 'domain-lead'
+
 /** One person-stage ticket or derived row returned by the need-you read. */
 export interface NeedYouTaskRow {
   id: string
@@ -407,6 +410,13 @@ export interface NeedYouTaskRow {
    * its own localized copy.
    */
   hint?: string
+  /**
+   * Who should act on the row, derived by the Host from the row's kind:
+   * `human` rows go to "Needs you", `domain-lead` rows to the read-only
+   * "Waiting on the Domain Lead" section. An older Host omits it, so the
+   * Client reads the row as `human` (the same place it appeared before).
+   */
+  owner?: NeedYouOwner
 }
 
 /** Result of the read-only need-you action. */

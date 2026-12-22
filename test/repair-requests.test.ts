@@ -425,6 +425,7 @@ test('a major request produces a need_you approval row without entering any exec
         assert.equal(major.needYou?.risk, 'major')
         assert.equal(major.needYou?.approvalRequired, true)
         assert.equal(major.needYou?.source, 'repair-request')
+        assert.equal(major.needYou?.owner, 'human', 'a major repair request is a human-owned row')
 
         const ledger = await store.read()
         assert.equal(ledger.requests[major.request.id]?.status, 'open')
@@ -436,6 +437,7 @@ test('a major request produces a need_you approval row without entering any exec
         assert.equal(repairRows.length, 1)
         assert.equal(repairRows[0]?.id, major.request.id)
         assert.equal(repairRows[0]?.execution, 'needs-approval')
+        assert.equal(repairRows[0]?.owner, 'human', 'the controller need_you read keeps the human owner')
         assert.match(needYou.message, /need human approval/u)
         assert.match(needYou.message, /not in any execution queue/u)
 

@@ -8,7 +8,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskOperations } from '../src/task-operations.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
-import { needYouRowHint, needYouTicketKind } from '../src/task-stage.js'
+import {
+  NEED_YOU_HINT_KINDS,
+  NEED_YOU_OWNER_BY_KIND,
+  needYouOwner,
+  needYouRowHint,
+  needYouTicketKind,
+} from '../src/task-stage.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
 import {
   createPortfolioControllerOperations,
@@ -214,12 +220,158 @@ test('the controller cross-Workspace aggregate passes rowKind and hint through',
 })
 
 test('the hint table covers every guidance category in both Host languages', () => {
-  for (const kind of ['needs-decision', 'blocked', 'failed', 'review', 'derived', 'repair-request'] as const) {
-    assert.notEqual(needYouRowHint(kind, 'en').trim(), '')
-    assert.notEqual(needYouRowHint(kind, 'zh').trim(), '')
-    assert.notEqual(needYouRowHint(kind, 'en'), needYouRowHint(kind, 'zh'))
+  for (const kind of NEED_YOU_HINT_KINDS) {
+    assert.notEqual(needYouRowHint(kind, 'en').trim(), '', `${kind}: en hint is readable`)
+    assert.notEqual(needYouRowHint(kind, 'zh').trim(), '', `${kind}: zh hint is readable`)
+    assert.notEqual(needYouRowHint(kind, 'en'), needYouRowHint(kind, 'zh'), `${kind}: en and zh differ`)
   }
   assert.equal(needYouTicketKind({ waitsFor: 'answer', execution: 'needs-decision' }), 'needs-decision')
   assert.equal(needYouTicketKind({ waitsFor: 'blocked', execution: 'failed' }), 'failed')
   assert.equal(needYouTicketKind({ waitsFor: 'blocked', execution: 'blocked' }), 'blocked')
+})
+
+test('the one kind-to-owner map covers every NeedYouHintKind: three human kinds, the rest domain-lead', () => {
+  const human = new Set(['needs-decision', 'repair-request', 'authorization'])
+  assert.deepEqual(
+    [...Object.keys(NEED_YOU_OWNER_BY_KIND)].sort(),
+    [...NEED_YOU_HINT_KINDS].sort(),
+    'the map has exactly one entry for every kind and no orphan kind',
+  )
+  for (const kind of NEED_YOU_HINT_KINDS) {
+    assert.equal(
+      needYouOwner(kind),
+      human.has(kind) ? 'human' : 'domain-lead',
+      `${kind}: owner follows the confirmed kind-to-owner decision`,
+    )
+    assert.equal(
+      NEED_YOU_OWNER_BY_KIND[kind],
+      needYouOwner(kind),
+      `${kind}: the map is the single source the function reads`,
+    )
+  }
+  assert.deepEqual(
+    NEED_YOU_HINT_KINDS.filter(kind => needYouOwner(kind) === 'human').sort(),
+    [...human].sort(),
+    'exactly the three human-only decisions are owned by a person',
+  )
+})
+
+test('need-you rows carry the owner derived from their kind (tickets and derived rows)', async () => {
+  const f = await fixture('need-you-row-owner')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Blocked ticket', 'blocked')
+    await writeTicket(f.root, 'demo', '02', 'Decision ticket', 'needs-decision')
+    await writeTicket(f.root, 'demo', '03', 'Failed ticket', 'failed')
+    // A merge-conflict blocked ticket: the reference marker drives the
+    // Host-only `conflict` kind, which is domain-lead too.
+    await writeFile(
+      join(f.root, '.scratch', 'demo', 'issues', '04-conflict-ticket.md'),
+      '# 04: Conflict ticket\n\n**What to build:** Exercise the conflict owner.\n\n'
+        + '**Blocked by:** None (can start immediately)\n\n**Status:** ready-for-agent\n\n'
+        + '**Execution:** blocked\n\n## Executions\n\n### Execution 1\n\n'
+        + '- **Status:** blocked\n- **Worker:** none\n- **Summary:** merge conflict.\n'
+        + '- **Reference:** integration-conflict:demo/04\n',
+      'utf8',
+    )
+    // A synthetic run row: derived state is domain-lead as well.
+    await mkdir(join(f.root, '.scratch', 'beta'), { recursive: true })
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(f.root, 'beta')] = {
+        workspace: f.root,
+        feature: 'beta',
+        planningSessionId: 'planning-session',
+        status: 'needs-decision',
+        stopMessage: 'The overall review recorded findings.',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        updatedAt: '2026-12-21T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const result = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    const rows = new Map(result.tasks.map(row => [row.id, row]))
+    assert.equal(rows.get('demo/01')?.owner, 'domain-lead', 'blocked is domain-lead')
+    assert.equal(rows.get('demo/01')?.owner, needYouOwner('blocked'))
+    assert.equal(rows.get('demo/02')?.owner, 'human', 'needs-decision is human')
+    assert.equal(rows.get('demo/02')?.owner, needYouOwner('needs-decision'))
+    assert.equal(rows.get('demo/03')?.owner, 'domain-lead', 'failed is domain-lead')
+    assert.equal(rows.get('demo/04')?.owner, 'domain-lead', 'conflict is domain-lead')
+    assert.equal(rows.get('demo/04')?.owner, needYouOwner('conflict'))
+    assert.equal(rows.get('run-needs-decision:beta')?.owner, 'domain-lead', 'derived run rows are domain-lead')
+    assert.equal(rows.get('run-needs-decision:beta')?.owner, needYouOwner('derived'))
+    for (const row of result.tasks) {
+      assert.ok(row.owner === 'human' || row.owner === 'domain-lead', `${row.id}: owner is one of the two values`)
+    }
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('TaskOperations.needYou accepts the optional owner filter and keeps the unfiltered result unchanged', async () => {
+  const f = await fixture('need-you-row-owner-filter')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Blocked ticket', 'blocked')
+    await writeTicket(f.root, 'demo', '02', 'Decision ticket', 'needs-decision')
+    await writeTicket(f.root, 'demo', '03', 'Failed ticket', 'failed')
+
+    const all = await f.operations.needYou({ agent: f.agent, workspace: f.root })
+    assert.deepEqual(all.tasks.map(row => row.id).sort(), ['demo/01', 'demo/02', 'demo/03'])
+    assert.deepEqual(
+      await f.operations.needYou({ agent: f.agent, workspace: f.root, owner: undefined }),
+      all,
+      'an explicit undefined owner filter is byte-identical to omitting it',
+    )
+
+    const human = await f.operations.needYou({ agent: f.agent, workspace: f.root, owner: 'human' })
+    assert.deepEqual(human.tasks.map(row => row.id), ['demo/02'])
+    assert.equal(human.tasks.every(row => row.owner === 'human'), true)
+    assert.deepEqual(human.tasks, all.tasks.filter(row => row.owner === 'human'))
+
+    const domainLead = await f.operations.needYou({ agent: f.agent, workspace: f.root, owner: 'domain-lead' })
+    assert.deepEqual(domainLead.tasks.map(row => row.id), ['demo/01', 'demo/03'])
+    assert.equal(domainLead.tasks.every(row => row.owner === 'domain-lead'), true)
+    assert.deepEqual(domainLead.tasks, all.tasks.filter(row => row.owner === 'domain-lead'))
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the controller aggregate passes owner through and filters by owner without changing the default', async () => {
+  const f = await fixture('need-you-row-owner-controller-filter')
+  try {
+    await writeTicket(f.root, 'demo', '01', 'Blocked ticket', 'blocked')
+    await writeTicket(f.root, 'demo', '02', 'Decision ticket', 'needs-decision')
+    const root = await realpath(f.root)
+    const operations = createPortfolioControllerOperations(f.ctx, {
+      workspace: {
+        async list() {
+          return { workspaces: [{ root, title: 'Controller fixture', initEligible: false, origin: 'imported', registered: true }] }
+        },
+      } as never,
+      tasks: f.operations,
+      runs: {} as never,
+    })
+    portfolioControllerScopes.set(f.controllerAgent.id)
+
+    const all = await operations.needYou({ agent: f.controllerAgent, workspace: f.root })
+    const byId = new Map(all.tasks.map(row => [row.id, row]))
+    assert.equal(byId.get('demo/01')?.owner, 'domain-lead')
+    assert.equal(byId.get('demo/02')?.owner, 'human')
+    assert.deepEqual(
+      await operations.needYou({ agent: f.controllerAgent, workspace: f.root, owner: undefined }),
+      all,
+      'an explicit undefined owner filter is byte-identical to omitting it',
+    )
+
+    const human = await operations.needYou({ agent: f.controllerAgent, workspace: f.root, owner: 'human' })
+    assert.deepEqual(human.tasks.map(row => row.id), ['demo/02'])
+    assert.equal(human.tasks[0]?.owner, 'human')
+    const domainLead = await operations.needYou({ agent: f.controllerAgent, workspace: f.root, owner: 'domain-lead' })
+    assert.deepEqual(domainLead.tasks.map(row => row.id), ['demo/01'])
+    assert.equal(domainLead.tasks[0]?.owner, 'domain-lead')
+  } finally {
+    await f.cleanup()
+  }
 })

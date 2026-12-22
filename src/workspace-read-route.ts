@@ -268,6 +268,7 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
   workspace: string
   rowKind: PortfolioControllerNeedYouRow['rowKind']
   hint: string
+  owner: PortfolioControllerNeedYouRow['owner']
 } {
   const waitsFor = row.waitsFor === 'answer' || row.waitsFor === 'review' || row.waitsFor === 'blocked'
     ? row.waitsFor
@@ -281,6 +282,7 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
     workspace: row.workspace,
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: row.owner,
   }
 }
 

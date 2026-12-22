@@ -25,6 +25,7 @@ import type {
 } from '../src/planning-wakeup.js'
 import { createTaskOperations } from '../src/task-operations.js'
 import type { TaskPlanningSignal } from '../src/task-operations.js'
+import type { NeedYouOwner } from '../src/task-stage.js'
 import type { RepairRequest } from '../src/repair-requests.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
 
@@ -103,6 +104,8 @@ interface HarnessOptions {
   busy?: boolean
   cold?: boolean
   debounceMs?: number
+  /** Optional owner filter handed to createPlanningWakeup. */
+  owner?: NeedYouOwner
 }
 
 interface Harness {
@@ -115,6 +118,8 @@ interface Harness {
   liveTicketReads: { workspace: string; feature: string; task: string }[]
   /** Every feature whose run record the wake re-read. */
   liveRunReads: { workspace: string; feature: string }[]
+  /** The owner filter passed to every tasks.needYou scan. */
+  needYouOwners: (NeedYouOwner | undefined)[]
 }
 
 function harness(options: HarnessOptions = {}): Harness {
@@ -124,6 +129,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const requests = options.requests ?? []
   const liveTicketReads: Harness['liveTicketReads'] = []
   const liveRunReads: Harness['liveRunReads'] = []
+  const needYouOwners: Harness['needYouOwners'] = []
   const records = options.records ?? [{ root: WORKSPACE, planningSessionId: SESSION }]
   const agent = { id: SESSION, status: options.busy === true ? 'running' : 'idle' } as unknown as Agent
   const deps: PlanningWakeupDeps = {
@@ -137,6 +143,7 @@ function harness(options: HarnessOptions = {}): Harness {
         // The scan Agent must always name the Workspace's own Domain Lead.
         assert.equal(String(input.agent.id), records[0]?.planningSessionId)
         assert.equal(input.workspace, records[0]?.root)
+        needYouOwners.push(input.owner)
         return { tasks: rows }
       },
     },
@@ -180,8 +187,18 @@ function harness(options: HarnessOptions = {}): Harness {
       },
     },
     debounceMs: options.debounceMs ?? 20,
+    ...(options.owner === undefined ? {} : { owner: options.owner }),
   }
-  return { wakeup: createPlanningWakeup(deps), prompts, warnings, rows, requests, liveTicketReads, liveRunReads }
+  return {
+    wakeup: createPlanningWakeup(deps),
+    prompts,
+    warnings,
+    rows,
+    requests,
+    liveTicketReads,
+    liveRunReads,
+    needYouOwners,
+  }
 }
 
 async function waitFor(predicate: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
@@ -761,4 +778,56 @@ test('the scan binding accepts only the wake-up scan Agent for the matching Doma
     }),
     /the real binding was reached/u,
   )
+})
+
+test('an optional owner filter narrows the wake and leaves the unfiltered message shape unchanged', async () => {
+  const makeRows = (): PlanningWakeupTaskRow[] => [
+    ticketRow('demo/01', 'blocked', { owner: 'domain-lead' }),
+    ticketRow('demo/02', 'needs-decision', { owner: 'human' }),
+  ]
+
+  // No filter: every row still wakes, and the item JSON carries no owner field
+  // (the delivered message is byte-for-byte the pre-filter shape).
+  const unfiltered = harness({ rows: makeRows(), debounceMs: 10_000 })
+  unfiltered.wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  const all = await unfiltered.wakeup.flush()
+  assert.equal(all.delivered.length, 1)
+  const allItems = promptItems(unfiltered.prompts[0]!)
+  assert.deepEqual(
+    allItems.map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
+    ['demo/01', 'demo/02'],
+  )
+  assert.equal(allItems.every(item => !('owner' in item)), true, 'the owner filter adds no field to the message')
+  assert.equal(unfiltered.needYouOwners[0], undefined, 'no filter is passed to the scan when none is configured')
+
+  // `domain-lead`: only the blocked (domain-lead) row is delivered.
+  const domainLead = harness({ rows: makeRows(), owner: 'domain-lead', debounceMs: 10_000 })
+  domainLead.wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/01', execution: 'blocked' })
+  const onlyLead = await domainLead.wakeup.flush()
+  assert.equal(onlyLead.delivered.length, 1)
+  assert.equal(domainLead.needYouOwners[0], 'domain-lead', 'the filter is forwarded to TaskOperations.needYou')
+  assert.deepEqual(
+    promptItems(domainLead.prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
+    ['demo/01'],
+  )
+
+  // `human`: only the needs-decision (human) row is delivered.
+  const human = harness({ rows: makeRows(), owner: 'human', debounceMs: 10_000 })
+  human.wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'needs-decision' })
+  const onlyHuman = await human.wakeup.flush()
+  assert.equal(onlyHuman.delivered.length, 1)
+  assert.equal(human.needYouOwners[0], 'human')
+  assert.deepEqual(
+    promptItems(human.prompts[0]!).map(item => (item.kind === 'ticket' ? item.task : item.requestId)),
+    ['demo/02'],
+  )
+
+  // A filter that matches nothing sends no wake at all (no empty message).
+  const none = harness({ rows: makeRows(), owner: 'domain-lead', debounceMs: 10_000 })
+  none.wakeup.taskStateChanged({ workspace: WORKSPACE, feature: 'demo', task: 'demo/02', execution: 'needs-decision' })
+  // Make the only matching row stale so the filtered scan is empty.
+  none.rows.length = 0
+  const empty = await none.wakeup.flush()
+  assert.deepEqual(empty.delivered, [])
+  assert.deepEqual(none.prompts, [])
 })
