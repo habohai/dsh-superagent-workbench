@@ -151,6 +151,7 @@
 - 工具与 skill 的英文描述和它的中文文案写在同一个定义文件里：每个工具文件（如 `src/task-tools.ts`）导出自己的 `*_DESCRIPTION_ZH`，参数的中文文案通过 `localizeHostText(ctx, english, chinese)` 就近写在参数 schema 旁；skill 文案同样在 `src/skills.ts` / `src/repair-command.ts` 的 skill 定义处成对出现。仓库不再有集中的英文→中文映射表。
 - `localizeHostText` 只在 Host 激活语言为 `zh` 且传入了中文文案时返回中文；英文环境或缺少中文文案时一律回退英文原文。工具名、参数名、枚举值与执行逻辑不随语言改变。
 - 新增一个工具（或给新工具加中文文案）只改该工具自己的定义文件；新增中文文案不需要、也不应该改其它文件。
+- 验证分层规则写在 `superagent_task` 的共享文案里（agent-robustness/48）：`evidence` 参数说明（zh/en）与 `TASK_TOOL_DESCRIPTION_ZH` / 英文工具描述都声明——解完 merge 冲突后跑该仓库自己的 `build` + 与改动相关的测试（命令来自该仓库的 `testEnvironment` / `verify` 配置，不写死 `pnpm check`；命令与结果写进 evidence），不重复跑该仓库的全量验证；Worker 只跑相关测试 + build/typecheck，Host 按 `verify` 配置在集成后跑全量（`verify.timing` 为 `closeout` 时在全部集成后、整体评审前跑一次全量）。因此每个 Workspace 的领域主责都能在工具上下文里看到规则，不依赖本 Workspace 的 `AGENTS.md`。`test/task-tools.test.ts` 与 `test/host/host-i18n.test.mjs` 断言中英文两套文案。
 
 #### 决策记录：解析票的 `**Docs domain:**`，但不用它改准入（workspace-lifecycle/08）
 
