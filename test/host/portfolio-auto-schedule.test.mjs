@@ -69,6 +69,16 @@ function wakeMessagesOf(options) {
     && messageText({ messages: [message] }).includes('integration queue request'))
 }
 
+function orchestratorPromptsOf(options) {
+  return (options.messages ?? []).filter(message => message.role === 'user'
+    && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+}
+
+function lastUserMessageText(options) {
+  const userMessages = (options.messages ?? []).filter(message => message.role === 'user')
+  return userMessages.length === 0 ? '' : messageText({ messages: [userMessages.at(-1)] })
+}
+
 async function waitIdle(agent, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs
   while (agent.status !== 'idle' && Date.now() < deadline) {
@@ -115,6 +125,18 @@ async function createBoundWorkspace(label) {
   assert.equal(entered.isError, false, entered.text)
   const { realpath } = await import('node:fs/promises')
   return { base, workspace: await realpath(workspace), agent }
+}
+
+async function seedFeatureDependency(workspace, feature, dependsOn) {
+  await seedReadyFeature(workspace, feature)
+  const spec = join(workspace, '.scratch', feature, 'spec.md')
+  const current = await readFile(spec, 'utf8')
+  await writeFile(spec, `${current}\n**Depends on:** ${dependsOn}\n`, 'utf8')
+}
+
+async function repairRequestsFor(workspace) {
+  const state = await readJson('repair-requests.json', { version: 1, requests: {} })
+  return Object.values(state.requests ?? {}).filter(request => request.workspace === workspace)
 }
 
 async function seedReadyFeature(workspace, feature, number = '01') {
@@ -236,16 +258,27 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* worker(options)
           return
         }
-        const text = messageText(options)
-        if (text.includes('Superagent Run Orchestrator')) {
-          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(text)?.[1]
-          assert.ok(grantId, 'the orchestrator prompt names its grant')
+        const prompts = orchestratorPromptsOf(options)
+        if (prompts.length > 0) {
+          // A fixed orchestrator Session keeps its whole history across runs
+          // and Host restarts, so the LAST orchestrator prompt is the one
+          // naming the grant this turn works under (never a stale earlier one).
+          const promptText = messageText({ messages: [prompts.at(-1)] })
+          const grantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+          if (grantId === undefined) {
+            // The first-finalisation hook creates the fixed orchestrator
+            // Session before any delegate exists: answer its standby prompt
+            // without calling a tool, then wait for the grant-bearing prompt.
+            assert.match(promptText, /draft to pending/u)
+            yield* emitText('standing by for a run grant')
+            return
+          }
           // The Host will not complete the delegated run until the overall
           // review is recorded; answer its prompt with one pass review.
-          if (text.includes('SUPERAGENT_REVIEW_REQUIRED')) {
+          if (lastUserMessageText(options).includes('SUPERAGENT_REVIEW_REQUIRED')) {
             if (!reviewedGrants.has(grantId)) {
               reviewedGrants.add(grantId)
-              const feature = /Superagent feature "([^"]+)"/u.exec(text)?.[1]
+              const feature = /Superagent feature "([^"]+)"/u.exec(promptText)?.[1]
               assert.ok(feature, 'the orchestrator prompt names the feature')
               yield* emitToolCall(REVIEW_TOOL, {
                 action: 'record',
@@ -259,7 +292,11 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
             yield* emitText('orchestrator recorded the overall review')
             return
           }
-          const wakes = wakeMessagesOf(options)
+          // Wakes from an earlier run stay in the kept history: only the ones
+          // naming this turn's grant count for the continued orchestrator.
+          const wakes = wakeMessagesOf(options).filter(message => (
+            messageText({ messages: [message] }).includes(`"grantId": "${grantId}"`)
+          ))
           const handled = state.handledWakes.get(grantId) ?? 0
           if (wakes.length > handled) {
             state.handledWakes.set(grantId, wakes.length)
@@ -277,6 +314,7 @@ function installScriptedAdapter(targetCtx, targetHost, state, behaviors) {
           yield* emitText('orchestrator finished')
           return
         }
+        const text = messageText(options)
         const pairs = text.includes('SUPERAGENT_AUTO_SCHEDULE') ? autoPairsFrom(text) : undefined
         if (pairs !== undefined) {
           state.prompts += 1
@@ -780,6 +818,8 @@ test('the authority and automatic scheduling resume after a Host restart without
   let firstSessionId
   let workspace
   let firstGrantId
+  let firstOrchestrator
+  let fixedSpawnedAt
   try {
     const firstCtx = firstHost.ctx
     await mountPlugin(firstCtx, firstHost)
@@ -849,6 +889,15 @@ test('the authority and automatic scheduling resume after a Host restart without
             return firstRun?.status === 'completed'
           }, 'the first auto run to complete before the restart')
           firstGrantId = firstRun.grantId
+          firstOrchestrator = firstRun.owner
+          const firstFixed = JSON.parse(await readFile(
+            join(firstHost.home, 'data', STATE_DIR, 'fixed-orchestrators.json'),
+            'utf8',
+          )).orchestrators[`${workspace}\u0000resume-auto`]
+          assert.equal(firstFixed.sessionId, firstOrchestrator,
+            'the first run is owned by the feature fixed orchestrator Session')
+          fixedSpawnedAt = firstFixed.spawnedAt
+          assert.ok(fixedSpawnedAt, 'the first delegate materialised the fixed orchestrator')
           await firstCtx.sessionPersistence.flush()
         } finally {
           await mainHandle.dispose()
@@ -917,13 +966,34 @@ test('the authority and automatic scheduling resume after a Host restart without
       // A newly ready Task in the same feature makes scheduling resume.
       const directory = join(workspace, '.scratch', 'resume-auto', 'issues')
       await writeFile(join(directory, '02-build-widget.md'), ticketBody('02', 'Build widget again'), 'utf8')
+      let secondRun
       await waitUntil(async () => {
         const state = JSON.parse(
           await readFile(join(secondHost.home, 'data', STATE_DIR, 'runs.json'), 'utf8'),
         )
         const record = state.runs[`${workspace}\u0000resume-auto`]
+        secondRun = record
         return record?.status === 'completed' && record.grantId !== firstGrantId
       }, 'the resumed scheduling to start and finish the newly ready Task')
+      assert.ok(secondRun?.grantId)
+      assert.equal(secondRun.owner, firstOrchestrator,
+        'the restarted Host reuses the same fixed orchestrator Session for the new run')
+      assert.match(
+        await readFile(join(workspace, '.scratch', 'resume-auto', 'issues', '02-build-widget.md'), 'utf8'),
+        /^\*\*Execution:\*\* done$/m,
+        'the resumed run integrated the newly ready Task',
+      )
+
+      let secondGrant
+      await waitUntil(async () => {
+        const state = JSON.parse(
+          await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
+        )
+        secondGrant = state.grants[secondRun.grantId]
+        return secondGrant?.status === 'revoked'
+      }, 'the resumed run grant to be revoked at its terminal run')
+      assert.equal(secondGrant.orchestrator, firstOrchestrator,
+        'the new grant points at the same fixed orchestrator Session')
 
       const grantsState = JSON.parse(
         await readFile(join(secondHost.home, 'data', STATE_DIR, 'run-grants.json'), 'utf8'),
@@ -931,7 +1001,25 @@ test('the authority and automatic scheduling resume after a Host restart without
       const grants = Object.values(grantsState.grants)
         .filter(grant => grant.workspace === workspace && grant.feature === 'resume-auto')
       assert.equal(grants.length, 2, 'exactly one new run started after the restart')
+      assert.equal(new Set(grants.map(grant => grant.id)).size, 2,
+        'one run, one grant: the restart issued no duplicate grant')
       assert.equal(grants.filter(grant => grant.id === firstGrantId).length, 1)
+      assert.equal(grants.filter(grant => grant.orchestrator === firstOrchestrator).length, 2,
+        'both runs are bound to the one fixed orchestrator Session')
+
+      const fixedAfter = JSON.parse(await readFile(
+        join(secondHost.home, 'data', STATE_DIR, 'fixed-orchestrators.json'),
+        'utf8',
+      )).orchestrators[`${workspace}\u0000resume-auto`]
+      assert.equal(fixedAfter.sessionId, firstOrchestrator,
+        'the restarted Host kept the feature fixed orchestrator Session id')
+      assert.equal(fixedAfter.spawnedAt, fixedSpawnedAt,
+        'the restarted Host continued the fixed Session instead of spawning a second orchestrator')
+      const orchestrators = (await secondCtx.subagents.listDescendants(firstSessionId))
+        .filter(row => row.kind === 'child' && row.depth === 1)
+      assert.equal(orchestrators.length, 1,
+        `the controller catalog has one orchestrator Session: ${orchestrators.map(row => row.name).join(', ')}`)
+      assert.equal(orchestrators[0].id, firstOrchestrator)
     } finally {
       await anchor.dispose()
     }
@@ -1048,4 +1136,129 @@ Build the widget.
     'the finalised draft feature to auto-start and complete',
   )
   assert.ok(completed.grantId, 'the finalized ticket is auto-scheduled after set_execution pending')
+})
+
+test('a feature dependency cycle leaves one spec repair request and recovers after the spec edit', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-feature-cycle')
+  const a = 'cycle-a'
+  const b = 'cycle-b'
+  await seedFeatureDependency(target.workspace, a, b)
+  await seedFeatureDependency(target.workspace, b, a)
+  const keys = [`${target.workspace}\u0000${a}`, `${target.workspace}\u0000${b}`]
+  for (const key of keys) autoState.suppressAutoDelegation.add(key)
+  const wakeBaseline = autoState.wakeStates.length
+  try {
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: {
+        kind: 'selected',
+        items: [
+          { workspace: target.workspace, feature: a },
+          { workspace: target.workspace, feature: b },
+        ],
+      },
+    })
+    assert.equal(granted.ok, true, granted.text)
+
+    let request
+    await waitUntil(async () => {
+      const rows = (await repairRequestsFor(target.workspace)).filter(row => row.kind === 'spec')
+      request = rows[0]
+      return rows.length === 1
+    }, 'the feature-cycle repair request in the real Host ledger')
+    assert.ok(request)
+    assert.equal(request.feature, a, 'one cycle request is anchored on its first member')
+    assert.equal(request.task, a)
+    assert.equal(request.kind, 'spec')
+    assert.equal(request.risk, 'routine')
+    assert.equal(request.status, 'open')
+    assert.equal(request.requestedBy, controllerSessionId)
+    assert.match(request.phenomenon, /cycle-a -> cycle-b -> cycle-a/u)
+    assert.match(request.phenomenon, /Features involved: cycle-a, cycle-b\./u)
+    assert.match(request.evidence, /\.scratch\/cycle-a\/spec\.md/u)
+    assert.match(request.evidence, /\.scratch\/cycle-b\/spec\.md/u)
+    assert.match(request.evidence, /Depends on/u)
+    assert.match(request.suggestion, /Depends on/u)
+    assert.doesNotMatch(request.suggestion, /Blocked by/u)
+
+    // Neither member of the cycle was granted a run while the cycle held.
+    assert.equal(await runRecord(target.workspace, a), undefined)
+    assert.equal(await runRecord(target.workspace, b), undefined)
+    assert.deepEqual(await grantRecords(target.workspace, a), [])
+    assert.deepEqual(await grantRecords(target.workspace, b), [])
+
+    // The Domain Lead removes the cycle from both specs: the next sweep recovers.
+    await writeFile(join(target.workspace, '.scratch', a, 'spec.md'), `# ${a} spec\n\n**Depends on:** None\n`, 'utf8')
+    await writeFile(join(target.workspace, '.scratch', b, 'spec.md'), `# ${b} spec\n\n**Depends on:** None\n`, 'utf8')
+    await waitUntil(
+      () => autoState.wakeStates.slice(wakeBaseline).some(entry => entry.pairs.some(
+        pair => pair.workspace === target.workspace && (pair.feature === a || pair.feature === b),
+      )),
+      'the auto-schedule wake after the cycle specs were fixed',
+      45000,
+    )
+  } finally {
+    for (const key of keys) autoState.suppressAutoDelegation.delete(key)
+    await callAuthority(target.agent, { action: 'revoke' })
+  }
+})
+
+test('an unresolved feature dependency leaves one spec repair request naming the missing feature and recovers after the spec edit', async () => {
+  await ensureController()
+  const target = await createBoundWorkspace('auto-feature-missing')
+  const feature = 'depends-missing'
+  const missing = 'no-such-feature'
+  await seedFeatureDependency(target.workspace, feature, missing)
+  const key = `${target.workspace}\u0000${feature}`
+  autoState.suppressAutoDelegation.add(key)
+  const wakeBaseline = autoState.wakeStates.length
+  try {
+    const granted = await callAuthority(target.agent, {
+      action: 'grant',
+      scope: { kind: 'selected', items: [{ workspace: target.workspace, feature }] },
+    })
+    assert.equal(granted.ok, true, granted.text)
+
+    let request
+    await waitUntil(async () => {
+      const rows = (await repairRequestsFor(target.workspace)).filter(row => row.kind === 'spec')
+      request = rows[0]
+      return rows.length === 1
+    }, 'the unresolved-dependency repair request in the real Host ledger')
+    assert.ok(request)
+    assert.equal(request.feature, feature)
+    assert.equal(request.task, feature)
+    assert.equal(request.kind, 'spec')
+    assert.equal(request.risk, 'routine')
+    assert.equal(request.status, 'open')
+    assert.equal(request.requestedBy, controllerSessionId)
+    assert.match(request.phenomenon, /Missing feature: no-such-feature\./u)
+    assert.match(request.phenomenon, /Features involved: depends-missing, no-such-feature\./u)
+    assert.match(request.evidence, /\.scratch\/depends-missing\/spec\.md/u)
+    assert.match(request.evidence, /\.scratch\/no-such-feature/u)
+    assert.match(request.evidence, /Depends on/u)
+    assert.match(request.suggestion, /Depends on/u)
+    assert.doesNotMatch(request.suggestion, /Blocked by/u)
+
+    assert.equal(await runRecord(target.workspace, feature), undefined)
+    assert.deepEqual(await grantRecords(target.workspace, feature), [])
+
+    // The Domain Lead removes the missing declaration: the next sweep recovers.
+    await writeFile(
+      join(target.workspace, '.scratch', feature, 'spec.md'),
+      `# ${feature} spec\n\n**Depends on:** None\n`,
+      'utf8',
+    )
+    await waitUntil(
+      () => autoState.wakeStates.slice(wakeBaseline).some(entry => entry.pairs.some(
+        pair => pair.workspace === target.workspace && pair.feature === feature,
+      )),
+      'the auto-schedule wake after the unresolved spec was fixed',
+      45000,
+    )
+  } finally {
+    autoState.suppressAutoDelegation.delete(key)
+    await callAuthority(target.agent, { action: 'revoke' })
+  }
 })

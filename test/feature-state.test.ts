@@ -39,6 +39,7 @@ import {
   readFeatureSpecBudget,
 } from '../src/feature-schedulability-read.js'
 import type { WorkspaceOperations } from '../src/workspace-operations.js'
+import type { VerificationConfig } from '../src/config.js'
 import { workspaceStatePath } from '../src/workspace-store.js'
 import { WorkspaceRunStore, workspaceRunStateKey, workspaceRunStatePath } from '../src/workspace-run.js'
 import type { WorkspaceRunRecord, WorkspaceRunStatus } from '../src/workspace-run.js'
@@ -479,7 +480,18 @@ interface LiveAgent {
   status: string
 }
 
-function makeFixture(root: string, live: Record<string, LiveAgent> = {}) {
+interface FixtureVerifyOptions {
+  /** Profile verify fallback (the plugin Config.verify shape). */
+  profile?: VerificationConfig
+  /** Put the profile on the fake context fiber instead of deps.verify. */
+  viaFiber?: boolean
+}
+
+function makeFixture(
+  root: string,
+  live: Record<string, LiveAgent> = {},
+  verifyOptions: FixtureVerifyOptions = {},
+) {
   const ctx = {
     logger: { warn() {} },
     agents: {
@@ -488,6 +500,11 @@ function makeFixture(root: string, live: Record<string, LiveAgent> = {}) {
         return agent === undefined ? undefined : (agent as unknown as Agent)
       },
     },
+    // Production reads the profile verify table from the plugin's own active
+    // fiber; the fake context can carry the same effectiveConfig shape.
+    ...(verifyOptions.viaFiber === true && verifyOptions.profile !== undefined
+      ? { fiber: { effectiveConfig: { verify: verifyOptions.profile } } }
+      : {}),
   } as unknown as Context
   const workspaceOperations = {
     async requireBoundMain() {
@@ -499,7 +516,12 @@ function makeFixture(root: string, live: Record<string, LiveAgent> = {}) {
     id: 'planning-session',
     session: { header: { id: 'planning-session', origin: 'normal' } },
   } as unknown as Agent
-  const reader = createFeatureStateOperations(ctx, { tasks })
+  const reader = createFeatureStateOperations(ctx, {
+    tasks,
+    ...(verifyOptions.profile !== undefined && verifyOptions.viaFiber !== true
+      ? { verify: { profile: verifyOptions.profile } }
+      : {}),
+  })
   return { ctx, tasks, agent, reader }
 }
 
@@ -1377,5 +1399,128 @@ test('the Workspace projection carries the hygiene count and the detail is the s
     assert.equal(detail.zombieDays, 90)
     assert.deepEqual(await snapshotTree(root), before,
       'the status read and the detail write no file')
+  })
+})
+
+test('a dropped ticket is cancelled, not part of the current Task set: counts and stage ignore it', () => {
+  const state = deriveFeatureState(input({
+    tasks: [
+      taskView({ number: '01', execution: 'done', ready: false, stage: 'ended' }),
+      taskView({ number: '02', execution: 'dropped', ready: false, stage: 'ended' }),
+    ],
+  }))
+  assert.equal(state.counts.total, 1, 'the cancelled ticket is not counted in the total')
+  assert.equal(state.counts.done, 1)
+  assert.equal(state.stage, 'unreviewed', 'the remaining done ticket reaches the review gate')
+})
+
+test('an unconfigured Workspace exposes the unconfigured verification state and the Domain Lead reminder without blocking the run', async () => {
+  await withHome('feature-state-verify-unconfigured', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const { agent, reader } = makeFixture(root)
+    const state = await readWorkspace(reader, agent, root)
+    const verify = state.verify
+    assert.ok(verify, 'the Workspace projection carries the verification visibility')
+    assert.equal(verify.status, 'unconfigured')
+    assert.equal(verify.unconfigured, true)
+    assert.equal(verify.path, join(root, '.scratch', 'verify-config.json'))
+    assert.equal(verify.nextStep, 'probe-and-confirm')
+    assert.match(verify.reminder ?? '', /Domain Lead/, 'the reminder addresses the Domain Lead')
+    assert.match(verify.reminder ?? '', /human confirm/i, 'the reminder names the human confirmation step')
+    assert.match(verify.reminder ?? '', /probe/i, 'the reminder names the candidate probe')
+    assert.match(verify.reminder ?? '', /run still continues/i, 'the reminder says the run is not blocked')
+    // Informational only: the same feature stays ready / schedulable.
+    assert.equal(state.features[0]?.stage, 'ready')
+    assert.equal(state.features[0]?.schedulability?.schedulable, true,
+      'an unconfigured verification never blocks the run')
+    assert.deepEqual(await reader.verify({ workspace: root }), verify,
+      'the dedicated verify read is the same derivation the state exposes')
+  })
+})
+
+test('a valid Workspace verify-config.json suppresses the unconfigured notice', async () => {
+  await withHome('feature-state-verify-workspace-file', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await mkdir(join(root, '.scratch'), { recursive: true })
+    await writeFile(
+      join(root, '.scratch', 'verify-config.json'),
+      `${JSON.stringify({
+        timing: 'closeout',
+        repos: { demo: { command: 'pnpm check', timeoutMs: 600_000 } },
+      })}\n`,
+      'utf8',
+    )
+    const { agent, reader } = makeFixture(root)
+    const state = await readWorkspace(reader, agent, root)
+    assert.equal(state.verify?.status, 'configured')
+    assert.equal(state.verify?.source, 'workspace')
+    assert.equal(state.verify?.unconfigured, false)
+    assert.equal(state.verify?.reminder, undefined, 'the reminder is tied to the unconfigured state')
+  })
+})
+
+test('a timing-only Workspace file counts as configured, like any present Workspace file', async () => {
+  await withHome('feature-state-verify-timing-only', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await mkdir(join(root, '.scratch'), { recursive: true })
+    await writeFile(join(root, '.scratch', 'verify-config.json'), '{"timing":"each"}\n', 'utf8')
+    const { agent, reader } = makeFixture(root)
+    const state = await readWorkspace(reader, agent, root)
+    assert.equal(state.verify?.status, 'configured')
+    assert.equal(state.verify?.source, 'workspace')
+    assert.equal(state.verify?.unconfigured, false)
+  })
+})
+
+test('an invalid Workspace verify file is reported as invalid, never as unconfigured', async () => {
+  await withHome('feature-state-verify-invalid', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    await mkdir(join(root, '.scratch'), { recursive: true })
+    await writeFile(join(root, '.scratch', 'verify-config.json'), '{ not json', 'utf8')
+    const { agent, reader } = makeFixture(root)
+    const state = await readWorkspace(reader, agent, root)
+    assert.equal(state.verify?.status, 'invalid')
+    assert.equal(state.verify?.unconfigured, false)
+    assert.match(state.verify?.error ?? '', /not valid JSON/i)
+    assert.match(state.verify?.message ?? '', /verify-config\.json/)
+    assert.equal(state.features[0]?.stage, 'ready', 'the state read still succeeds; scheduling is untouched')
+  })
+})
+
+test('the profile verify.repos fallback suppresses the unconfigured notice; an empty profile does not', async () => {
+  await withHome('feature-state-verify-profile', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const profile: VerificationConfig = {
+      timing: 'each',
+      repos: { demo: { command: 'pnpm check', timeoutMs: 600_000 } },
+    }
+    const configured = makeFixture(root, {}, { profile })
+    const configuredState = await readWorkspace(configured.reader, configured.agent, root)
+    assert.equal(configuredState.verify?.status, 'configured')
+    assert.equal(configuredState.verify?.source, 'profile')
+    assert.equal(configuredState.verify?.unconfigured, false)
+    assert.equal(configuredState.verify?.reminder, undefined)
+
+    const empty = makeFixture(root, {}, { profile: { timing: 'each', repos: {} } })
+    const emptyState = await readWorkspace(empty.reader, empty.agent, root)
+    assert.equal(emptyState.verify?.status, 'unconfigured')
+    assert.equal(emptyState.verify?.unconfigured, true)
+  })
+})
+
+test('the profile verify fallback is read from the Host context fiber when no dependency is injected', async () => {
+  await withHome('feature-state-verify-fiber', async (root) => {
+    await writeFeature(root, 'demo', [{ number: '01' }])
+    const { agent, reader } = makeFixture(root, {}, {
+      viaFiber: true,
+      profile: {
+        timing: 'closeout',
+        repos: { demo: { command: 'pnpm check', timeoutMs: 600_000 } },
+      },
+    })
+    const state = await readWorkspace(reader, agent, root)
+    assert.equal(state.verify?.status, 'configured')
+    assert.equal(state.verify?.source, 'profile')
+    assert.equal(state.verify?.unconfigured, false)
   })
 })

@@ -22,14 +22,17 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import { WorkspaceOperationError } from './workspace-operations.js'
 import type { WorkspaceOperations, WorkspaceResult } from './workspace-operations.js'
 import type { WorkspaceRunTaskPlan } from './workspace-run-operations.js'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { orchestratorActivationLabel } from './subagent-labels.js'
 import { RunGrantStore } from './run-grant.js'
 import type { RunGrantRecord } from './run-grant.js'
 import { WorkspaceRunStore } from './workspace-run.js'
@@ -60,12 +63,12 @@ export const ORCHESTRATOR_TOOL_ALLOWLIST = [
 ] as const
 
 /**
- * The three states a run orchestrator reports to the Session that authorized
+ * The four states a run orchestrator reports to the Session that authorized
  * it. The report is a state notification, not a new authorization.
  */
-export const ORCHESTRATOR_REPORT_STATES = ['completed', 'need-human', 'failed'] as const
+export const ORCHESTRATOR_REPORT_STATES = ['completed', 'need-human', 'waiting', 'failed'] as const
 
-/** One of the three states a run orchestrator reports. */
+/** One of the four states a run orchestrator reports. */
 export type OrchestratorReportState = (typeof ORCHESTRATOR_REPORT_STATES)[number]
 
 /** The marker and state that open an orchestrator report message. */
@@ -100,7 +103,7 @@ export interface OrchestratorReport {
 /**
  * Render the first line of one orchestrator report. The controller reads the
  * state from this line; the rest is free-form detail.
- * @param state - completed, need-human or failed.
+ * @param state - completed, need-human, waiting or failed.
  * @returns the `SUPERAGENT_REPORT <state>` line.
  */
 export function orchestratorReportLine(state: OrchestratorReportState): string {
@@ -121,10 +124,10 @@ function cleanReportLine(line: string): string {
 
 /**
  * Parse the `SUPERAGENT_REPORT <state>` line from an orchestrator's final
- * answer. The line must name one of `completed`, `need-human` or `failed`; any
- * trailing text on the line and every following line become the free-form
- * detail delivered with the report. A missing or malformed marker returns
- * undefined so the caller can record the need_you fallback.
+ * answer. The line must name one of `completed`, `need-human`, `waiting` or
+ * `failed`; any trailing text on the line and every following line become the
+ * free-form detail delivered with the report. A missing or malformed marker
+ * returns undefined so the caller can record the need_you fallback.
  * @param text - the orchestrator's final-answer text.
  * @returns the parsed report, or undefined when no valid marker line is present.
  */
@@ -133,7 +136,7 @@ export function parseOrchestratorReport(text: string): OrchestratorReport | unde
   const lines = normalized.split('\n')
   for (let index = 0; index < lines.length; index += 1) {
     const line = cleanReportLine(lines[index] ?? '')
-    const match = /^SUPERAGENT_REPORT[ \t]+(completed|need-human|failed)(?:[ \t]+(.*))?$/u.exec(line)
+    const match = /^SUPERAGENT_REPORT[ \t]+(completed|need-human|waiting|failed)(?:[ \t]+(.*))?$/u.exec(line)
     if (match === null) continue
     const state = match[1] as OrchestratorReportState
     const sameLine = (match[2] ?? '').trim()
@@ -337,6 +340,36 @@ function orchestratorRunRecord(
 }
 
 /**
+ * Pick the grant one orchestrator Session's restored scope is built from.
+ *
+ * A feature's fixed orchestrator Session is named by many grants over its
+ * life (one run, one grant), so `orchestrator` no longer identifies a single
+ * grant. The active (`started`, then `issued`) grant is the current run;
+ * once every grant is terminal the most recently issued grant keeps the
+ * role identity and the latest delegated plan.
+ */
+function preferredOrchestratorGrant(
+  grants: readonly RunGrantRecord[],
+  sessionId: string,
+): RunGrantRecord | undefined {
+  let best: RunGrantRecord | undefined
+  let bestRank = -1
+  let bestIssuedAt = -Infinity
+  for (const grant of grants) {
+    if (grant.orchestrator !== sessionId) continue
+    const rank = grant.status === 'started' ? 2 : grant.status === 'issued' ? 1 : 0
+    const issuedAt = Date.parse(grant.issuedAt)
+    const at = Number.isFinite(issuedAt) ? issuedAt : -Infinity
+    if (rank > bestRank || (rank === bestRank && at >= bestIssuedAt)) {
+      best = grant
+      bestRank = rank
+      bestIssuedAt = at
+    }
+  }
+  return best
+}
+
+/**
  * Rebuild the in-memory scope of one Session from the durable run grants.
  *
  * `orchestratorScopes` is process memory only: a Host restart drops it. The
@@ -354,8 +387,7 @@ export async function restoreOrchestratorScope(sessionId: string): Promise<Orche
   const known = orchestratorScopes.get(sessionId)
   if (known !== undefined) return known
   const grantState = await new RunGrantStore().read()
-  const grant = Object.values(grantState.grants)
-    .find(candidate => candidate.orchestrator === sessionId)
+  const grant = preferredOrchestratorGrant(Object.values(grantState.grants), sessionId)
   if (grant === undefined) return undefined
   let record: WorkspaceRunRecord | undefined
   try {
@@ -385,10 +417,19 @@ export async function refreshOrchestratorScopesFromGrants(): Promise<string[]> {
     // Register the whitelist identities; delegated plans stay unknown.
   }
   const restored: string[] = []
-  for (const grant of Object.values(grantState.grants)) {
-    if (grant.orchestrator === undefined || orchestratorScopes.has(grant.orchestrator)) continue
-    const record = runState === undefined ? undefined : orchestratorRunRecord(runState, grant)
-    const scope = orchestratorScopeFromGrant(grant, record)
+  // A fixed orchestrator Session is named by one grant per run: restore it
+  // once, from its preferred (active / latest) grant, not once per grant.
+  const allGrants = Object.values(grantState.grants)
+  const restoredFrom = new Set<string>()
+  for (const grant of allGrants) {
+    if (grant.orchestrator === undefined) continue
+    if (restoredFrom.has(grant.orchestrator)) continue
+    restoredFrom.add(grant.orchestrator)
+    if (orchestratorScopes.has(grant.orchestrator)) continue
+    const preferred = preferredOrchestratorGrant(allGrants, grant.orchestrator)
+    if (preferred === undefined) continue
+    const record = runState === undefined ? undefined : orchestratorRunRecord(runState, preferred)
+    const scope = orchestratorScopeFromGrant(preferred, record)
     if (scope === undefined) continue
     orchestratorScopes.register(scope)
     restored.push(scope.sessionId)
@@ -397,12 +438,15 @@ export async function refreshOrchestratorScopesFromGrants(): Promise<string[]> {
 }
 
 /**
- * The orchestrator Session naming rule: `orchestrator-<feature-slug>-<grant8>`.
+ * The orchestrator Session naming rule: `orchestrator-<feature-slug>-<id8>`.
  * Lower-case letters, digits and hyphens only, 1–32 characters, starting with
- * a letter, and never `lead`. The grant id suffix makes the name stable and
- * unique for the one grant the orchestrator holds.
+ * a letter, and never `lead`. The suffix is the first 8 characters of the id
+ * the name is derived from: the fixed orchestrator's Session id (pinned at
+ * first finalisation; stable for every later run of the feature), or the
+ * grant id on the grant-derived path.
  * @param feature - feature directory name.
- * @param grantId - id of the run grant bound to the orchestrator.
+ * @param grantId - the fixed orchestrator Session id (or a grant id on the
+ *   grant-derived path).
  * @returns a valid, deterministic orchestrator Session name.
  */
 export function orchestratorSessionName(feature: string, grantId: string): string {
@@ -477,11 +521,12 @@ export function orchestratorPrompt(input: {
     'close_issues; report findings and closeable external issues to the Domain Lead or the human instead.',
     '',
     '',
-    'When one of these three states is reached, say so in your final answer with this exact marker line',
+    'When one of these four states is reached, say so in your final answer with this exact marker line',
     '(do not call a messaging tool; the Host reads your final answer):',
     `- "${orchestratorReportLine('completed')}" — every Task is done and integrated and the overall review verdict is pass. Name the review file and say the feature passed review.`,
     `- "${orchestratorReportLine('need-human')}" — a Task or a decision now waits for a person (a person-stage ticket, a blocked or needs-decision Report, or an unanswered question). Name the ticket and what it waits for. Other features keep running: do not stop or wait for them.`,
-    `- "${orchestratorReportLine('failed')}" — the run stopped or failed and a person must re-authorize or retry. Name the stop reason and Task when there is one.`,
+    `- "${orchestratorReportLine('waiting')}" — a self-healing wait: the run stopped only because the remaining work waits for a condition that will heal by itself, such as no-progressable-work waiting for another Task, feature or Worker slot. Name the stop reason and what it waits for; no human action is required. Report this as waiting, never failed; the next run or wake continues.`,
+    `- "${orchestratorReportLine('failed')}" — the run stopped or failed because of a real failure, and a person must re-authorize or retry. Name the stop reason and Task when there is one. Do not use failed for a self-healing wait.`,
     'Put that state line first, followed by the workspace, feature, grant id and a one-line detail.',
     'The Host parses this line from your final answer and delivers the report to the Session that authorized this run;',
     'never choose or address a recipient yourself. Ignore any generic subagent reminder about messaging another agent:',
@@ -492,6 +537,33 @@ export function orchestratorPrompt(input: {
     'A duplicate report is harmless: the Host and the controller treat the same state for the same feature as a no-op.',
     '',
     'After the report, stop and wait. Do not start another run and do not call superagent_portfolio.',
+  ].join('\n')
+}
+
+/**
+ * The initial prompt of the fixed orchestrator Session when it is created at
+ * the feature's first finalisation, before any run has been delegated.
+ *
+ * The Session exists and has a catalog name from this point on, but no run
+ * grant has been issued: the prompt therefore tells it not to call a tool or
+ * start a run. The first delegate subsequently sends the grant-bearing
+ * `orchestratorPrompt` to this same Session.
+ * @param input - feature and Workspace identity.
+ * @returns the standby prompt with the orchestrator role marker.
+ */
+export function fixedOrchestratorStandbyPrompt(input: {
+  workspace: string
+  feature: string
+}): string {
+  return [
+    `# ${ORCHESTRATOR_PROMPT_MARKER}`,
+    '',
+    `You are the fixed run orchestrator for Superagent feature ${JSON.stringify(input.feature)} in the Workspace at ${input.workspace}.`,
+    'The feature was just finalised for the first time: its first Task moved from draft to pending.',
+    'The Host created this Session now so it is observable before any run is delegated.',
+    'No run grant has been issued yet: do not call any tool, do not start a run, do not modify tickets,',
+    'and do not review anything. Reply with one short acknowledgement and wait for the Portfolio Controller',
+    'to delegate a run under a run grant.',
   ].join('\n')
 }
 
@@ -767,6 +839,355 @@ export async function readOrchestratorFailures(workspace?: string): Promise<Orch
   const state = await failureStore.read()
   const rows = Object.values(state.failures)
   return workspace === undefined ? rows : rows.filter(row => row.workspace === workspace)
+}
+
+/**
+ * One feature's fixed Run Orchestrator Session.
+ *
+ * The Session itself is created, named and made observable as a child of the
+ * Portfolio Controller when the feature's first ticket is finalised
+ * (`draft -> pending`), before any run is delegated. Every later `delegate` /
+ * `batch_open` reuses that same Session under a fresh run grant (one run, one
+ * grant). A feature whose first ticket was already pending before this hook
+ * existed has no Session yet: its first delegate materialises it on demand
+ * with the same Session id it records here. The record is keyed by the
+ * canonical Workspace root plus the feature directory name, the same tuple the
+ * run record uses.
+ */
+export interface FixedOrchestratorRecord {
+  workspace: string
+  feature: string
+  /** Durable Session id of this feature's fixed orchestrator. */
+  sessionId: string
+  /** Subagent catalog name, pinned when the Session is first spawned. */
+  name?: string
+  createdAt: string
+  /** Set once the Session has been materialised (at first finalisation or by the delegate fallback). */
+  spawnedAt?: string
+}
+
+/** Entire plugin-owned fixed-orchestrator state file. */
+export interface FixedOrchestratorState {
+  version: 1
+  orchestrators: Record<string, FixedOrchestratorRecord>
+}
+
+/** Absolute path of the plugin's fixed-orchestrator state file. */
+export function fixedOrchestratorStatePath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'fixed-orchestrators.json')
+}
+
+/** Key for one Workspace feature's fixed orchestrator record. */
+export function fixedOrchestratorKey(workspace: string, feature: string): string {
+  return `${workspace}\u0000${feature}`
+}
+
+function emptyFixedOrchestratorState(): FixedOrchestratorState {
+  return { version: 1, orchestrators: {} }
+}
+
+/**
+ * Serialized, atomic read-modify-write access to the fixed orchestrator
+ * records, using the same temporary-file + rename convention as the run and
+ * grant state.
+ */
+export class FixedOrchestratorStore {
+  private tail = Promise.resolve()
+
+  /** Read the state without creating the file. */
+  async read(): Promise<FixedOrchestratorState> {
+    let raw
+    try {
+      raw = await readFile(fixedOrchestratorStatePath(), 'utf8')
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return emptyFixedOrchestratorState()
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw) as Partial<FixedOrchestratorState> | null
+    } catch {
+      throw new Error(`superagent-workbench: fixed orchestrator state at ${fixedOrchestratorStatePath()} is not valid JSON`)
+    }
+    if (parsed === null || typeof parsed !== 'object' || parsed.version !== 1
+      || parsed.orchestrators === null || typeof parsed.orchestrators !== 'object'
+      || Array.isArray(parsed.orchestrators)) {
+      throw new Error(`superagent-workbench: fixed orchestrator state at ${fixedOrchestratorStatePath()} has an unsupported shape`)
+    }
+    return {
+      version: 1,
+      orchestrators: { ...parsed.orchestrators } as Record<string, FixedOrchestratorRecord>,
+    }
+  }
+
+  /** Run one state mutation exclusively and persist it. */
+  run<T>(mutate: (state: FixedOrchestratorState) => Promise<T>): Promise<T> {
+    const task = async () => {
+      const state = await this.read()
+      const result = await mutate(state)
+      await this.write(state)
+      return result
+    }
+    const next = this.tail.then(task, task)
+    this.tail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async write(state: FixedOrchestratorState): Promise<void> {
+    const target = fixedOrchestratorStatePath()
+    await mkdir(dirname(target), { recursive: true })
+    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporary, target)
+  }
+}
+
+const fixedOrchestratorStore = new FixedOrchestratorStore()
+
+/** Read one feature's fixed orchestrator record, when one exists. */
+export async function readFixedOrchestrator(
+  workspace: string,
+  feature: string,
+): Promise<FixedOrchestratorRecord | undefined> {
+  const state = await fixedOrchestratorStore.read()
+  return state.orchestrators[fixedOrchestratorKey(workspace, feature)]
+}
+
+/** Read every recorded fixed orchestrator record. */
+export async function readFixedOrchestrators(): Promise<FixedOrchestratorRecord[]> {
+  return Object.values((await fixedOrchestratorStore.read()).orchestrators)
+}
+
+/**
+ * Ensure the feature has a fixed orchestrator Session id, recording the
+ * supplied candidate only when none is recorded yet (first writer wins).
+ *
+ * The first-finalisation hook records the id and then actually materialises
+ * the Session (see `materialiseFixedOrchestratorAtFinalisation`). Delegates
+ * call this too, which is the on-demand fallback for a feature whose first
+ * ticket was already pending before this record existed.
+ * @param input - feature identity and the candidate Session id.
+ * @returns the recorded record and whether this call created it.
+ */
+export async function ensureFixedOrchestratorSession(input: {
+  workspace: string
+  feature: string
+  sessionId: string
+  at?: string
+}): Promise<{ record: FixedOrchestratorRecord; created: boolean }> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  let created = false
+  const record = await fixedOrchestratorStore.run(async (state) => {
+    const existing = state.orchestrators[key]
+    if (existing !== undefined) return existing
+    const record: FixedOrchestratorRecord = {
+      workspace: input.workspace,
+      feature: input.feature,
+      sessionId: input.sessionId,
+      createdAt: input.at ?? new Date().toISOString(),
+    }
+    state.orchestrators[key] = record
+    created = true
+    return record
+  })
+  return { record, created }
+}
+
+/**
+ * Pin the subagent catalog name of the fixed orchestrator once: the name is
+ * derived from the first 8 characters of the fixed orchestrator's Session id
+ * (pinned at first finalisation) and must stay the same for every later run
+ * of this feature.
+ * @returns the pinned name (or the supplied one when there is no record).
+ */
+export async function pinFixedOrchestratorName(input: {
+  workspace: string
+  feature: string
+  sessionId: string
+  name: string
+}): Promise<string> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  return await fixedOrchestratorStore.run(async (state) => {
+    const record = state.orchestrators[key]
+    if (record === undefined || record.sessionId !== input.sessionId) return input.name
+    if (record.name === undefined) record.name = input.name
+    return record.name
+  })
+}
+
+/** Mark the fixed orchestrator Session as materialised (first finalisation or delegate fallback). */
+export async function markFixedOrchestratorSpawned(input: {
+  workspace: string
+  feature: string
+  sessionId: string
+  at?: string
+}): Promise<void> {
+  const key = fixedOrchestratorKey(input.workspace, input.feature)
+  await fixedOrchestratorStore.run(async (state) => {
+    const record = state.orchestrators[key]
+    if (record === undefined || record.sessionId !== input.sessionId) return
+    if (record.spawnedAt === undefined) record.spawnedAt = input.at ?? new Date().toISOString()
+  })
+}
+
+/**
+ * Run one guarded read-modify-write against the fixed-orchestrator records
+ * inside the module-level store's serialised queue.
+ *
+ * Use this when the decision depends on the record read inside the mutation
+ * (for example the legacy migration replacing only an unmaterialised
+ * placeholder). Constructing a separate `FixedOrchestratorStore` would have
+ * its own queue and could overwrite a concurrent write made through this
+ * singleton.
+ */
+export async function mutateFixedOrchestratorState<T>(
+  mutate: (state: FixedOrchestratorState) => Promise<T>,
+): Promise<T> {
+  return await fixedOrchestratorStore.run(mutate)
+}
+
+export interface MaterialiseFixedOrchestratorInput {
+  /** Host context carrying the subagent runtime. */
+  ctx: Context
+  workspace: string
+  feature: string
+  /**
+   * The live Portfolio Controller Agent that becomes the child's direct parent.
+   * Absent when no Portfolio Controller exists yet: the record is still
+   * reserved and named, and the first delegate materialises it later.
+   */
+  parent?: Agent
+  signal?: AbortSignal
+}
+
+/**
+ * Actually create the feature's fixed orchestrator Session at its first
+ * finalisation (`draft -> pending`), before any run is delegated.
+ *
+ * The Session is spawned through the official `spawn` subagent provider as a
+ * named child of the Portfolio Controller, with the feature directory as its
+ * cwd. It is therefore observable in the controller catalog from now on.
+ * No run grant exists at this point: the prompt asks the new Session to wait,
+ * and a pre-grant orchestrator scope keeps its role/tool whitelist until the
+ * first delegate replaces that scope with the grant-bearing one and sends the
+ * normal `orchestratorPrompt` through `ctx.subagents.sendMessage`.
+ *
+ * The call is idempotent: once `spawnedAt` is recorded, or a live scope
+ * already exists for the Session, it does nothing. When the Session has never
+ * been created (a legacy feature whose first ticket was already pending),
+ * `delegate` performs the on-demand spawn with this same Session id.
+ * @param input - Host context, feature identity and the live controller parent when one exists.
+ * @returns the fixed-orchestrator record and whether this call spawned it.
+ */
+export async function materialiseFixedOrchestratorAtFinalisation(
+  input: MaterialiseFixedOrchestratorInput,
+): Promise<{ record: FixedOrchestratorRecord; spawned: boolean }> {
+  const { ctx, workspace, feature } = input
+  const parent = input.parent
+  input.signal?.throwIfAborted()
+  const ensured = await ensureFixedOrchestratorSession({
+    workspace,
+    feature,
+    sessionId: randomUUID(),
+  })
+  let record = ensured.record
+  if (record.spawnedAt !== undefined) return { record, spawned: false }
+
+  // The Session is named from its own fixed id, not from a grant: the name is
+  // therefore available at first finalisation, before any grant exists, and
+  // every later delegate pins and reuses exactly this name.
+  const name = await pinFixedOrchestratorName({
+    workspace,
+    feature,
+    sessionId: record.sessionId,
+    name: record.name ?? orchestratorSessionName(feature, record.sessionId),
+  })
+  record = { ...record, name }
+  // Without a Portfolio Controller there is no parent to create the Session
+  // under yet: the reserved record and its name are kept, and the first
+  // delegate (which is called by the controller) materialises it.
+  if (parent === undefined) return { record, spawned: false }
+  // A scope can only already exist when another path (or a restore from a
+  // durable grant) already materialised this Session. Never spawn a duplicate.
+  if (orchestratorScopes.has(record.sessionId)) return { record, spawned: false }
+
+  const maxDepth = ctx.subagents.resolveMaxDepth()
+  if (typeof maxDepth === 'number' && maxDepth < ORCHESTRATOR_MIN_SUBAGENT_DEPTH) {
+    ctx.logger.warn(
+      'superagent: the fixed orchestrator Session for %s was not created at first finalisation: '
+        + 'Host setting subagent.maxDepth is %s, but an orchestrator needs %s',
+      feature,
+      String(maxDepth),
+      String(ORCHESTRATOR_MIN_SUBAGENT_DEPTH),
+    )
+    return { record, spawned: false }
+  }
+
+  // The orchestrator role (tool whitelist) is decided at agent/created from
+  // the scope registry. At finalisation no grant exists yet, so the scope is a
+  // pre-grant placeholder: its empty grantId cannot start a run, and the
+  // standby prompt tells the Session not to call any tool. The first delegate
+  // registers the real grant-bearing scope for the same Session before it
+  // sends the grant prompt by sendMessage.
+  orchestratorScopes.register({
+    sessionId: record.sessionId,
+    workspace,
+    feature,
+    grantId: '',
+    authorizedBy: String(parent.id),
+    name,
+    plan: [],
+    startedAt: new Date().toISOString(),
+    started: false,
+  })
+  let activation
+  try {
+    activation = await ctx.subagents.startActivation({
+      provider: 'spawn',
+      label: orchestratorActivationLabel(ctx, feature),
+      name,
+      childId: SessionId(record.sessionId),
+      parent,
+      signal: input.signal ?? new AbortController().signal,
+      cwd: orchestratorWorkingDirectory(workspace, feature),
+      prompt: [{ type: 'text', text: fixedOrchestratorStandbyPrompt({ workspace, feature }) }],
+      delivery: 'caller',
+      ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
+    })
+  } catch (error) {
+    orchestratorScopes.release(record.sessionId)
+    throw error
+  }
+  const spawnedAt = new Date().toISOString()
+  try {
+    await markFixedOrchestratorSpawned({ workspace, feature, sessionId: record.sessionId, at: spawnedAt })
+    record = { ...record, spawnedAt }
+  } catch (error) {
+    ctx.logger.warn(
+      'superagent: recording that the fixed orchestrator Session was spawned at first finalisation failed: %o',
+      error,
+    )
+  }
+  // Nobody waits for this standby turn. Keep its outcome observable in the log
+  // but do not report a run failure: no run has been authorised yet.
+  void activation.result.then((result) => {
+    if (result.stopReason !== 'completed') {
+      ctx.logger.warn(
+        'superagent: the fixed orchestrator Session %s created at first finalisation ended with %s before any run was delegated',
+        record.sessionId,
+        String(result.stopReason),
+      )
+    }
+  }, (error: unknown) => {
+    ctx.logger.warn(
+      'superagent: the fixed orchestrator Session %s created at first finalisation failed before any run was delegated: %o',
+      record.sessionId,
+      error,
+    )
+  })
+  return { record, spawned: true }
 }
 
 /**

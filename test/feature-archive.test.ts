@@ -10,14 +10,19 @@ import {
   FEATURE_SUMMARY_SECTIONS,
   buildFeatureSummary,
   featureArchiveDirectoryPath,
+  featureArchiveSessionIds,
   featureArchiveSummaryPath,
   featureArchivedIssuesPath,
   featureArchivedSpecPath,
   hasArchivedFeatureContent,
   isFeatureArchiveDirectoryName,
   isFeatureArchived,
+  latestLegacyOrchestrator,
+  legacyOrchestratorHistory,
   moveFeatureContentToArchive,
+  readFeatureArchiveMarker,
   restoreFeatureContentFromArchive,
+  sessionDescendantIds,
   writeFeatureArchiveMarker,
 } from '../src/feature-archive.js'
 import type { FeatureSummaryTaskFact } from '../src/feature-archive.js'
@@ -181,4 +186,106 @@ test('a legacy marker without a cold copy still reports archived', async () => {
   const entries = await readdir(join(root, '.scratch'))
   assert.deepEqual(entries, ['legacy'])
   assert.equal(Buffer.from(await readFile(join(root, '.scratch', 'legacy', '.archive.json'))).length > 0, true)
+})
+
+test('featureArchiveSessionIds keeps the orchestrator first and de-duplicates Worker references', () => {
+  assert.deepEqual(
+    featureArchiveSessionIds({
+      orchestratorId: ' orch-1 ',
+      workerIds: ['worker-1', 'none', '', 'orch-1', 'worker-2', undefined],
+      descendantIds: ['worker-2', 'worker-3'],
+    }),
+    ['orch-1', 'worker-1', 'worker-2', 'worker-3'],
+  )
+  assert.deepEqual(
+    featureArchiveSessionIds({ workerIds: ['none', ' NONE ', undefined, '  '] }),
+    [],
+    'the none placeholder never becomes a Session id',
+  )
+  assert.deepEqual(featureArchiveSessionIds({}), [])
+})
+
+test('the archive marker round-trips the recorded Session ids and ignores non-strings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'feature-archive-session-marker-'))
+  await mkdir(join(root, '.scratch', 'demo'), { recursive: true })
+  await writeFeatureArchiveMarker(root, 'demo', {
+    archivedBy: 'planning-session',
+    sessionIds: ['orch-1', 'worker-1'],
+  })
+  const read = await readFeatureArchiveMarker(root, 'demo')
+  assert.deepEqual(read?.sessionIds, ['orch-1', 'worker-1'])
+
+  const markerPath = join(root, '.scratch', 'demo', '.archive.json')
+  const raw = JSON.parse(await readFile(markerPath, 'utf8')) as Record<string, unknown>
+  raw.sessionIds = ['orch-1', '', 7, null, 'worker-1']
+  await writeFile(markerPath, JSON.stringify(raw), 'utf8')
+  assert.deepEqual((await readFeatureArchiveMarker(root, 'demo'))?.sessionIds, ['orch-1', 'worker-1'],
+    'blank and non-string entries are dropped from a hand-written marker')
+})
+
+
+test('the legacy orchestrator history picks the most recently used orchestrator Session', () => {
+  const facts = [
+    { id: 'grant-old', orchestrator: 'orch-old', issuedAt: '2026-12-17T00:00:00.000Z' },
+    { id: 'grant-new-first', orchestrator: 'orch-new', issuedAt: '2026-12-18T00:00:00.000Z' },
+    { id: 'grant-new-last', orchestrator: 'orch-new', issuedAt: '2026-12-20T00:00:00.000Z' },
+    { id: 'grant-no-orchestrator', issuedAt: '2026-12-21T00:00:00.000Z' },
+    { id: 'grant-blank-orchestrator', orchestrator: '  ', issuedAt: '2026-12-22T00:00:00.000Z' },
+    { id: 'grant-placeholder', orchestrator: 'none', issuedAt: '2026-12-22T00:00:00.000Z' },
+  ]
+  const history = legacyOrchestratorHistory(facts)
+  assert.deepEqual(history.map(entry => entry.sessionId), ['orch-new', 'orch-old'],
+    'one entry per distinct orchestrator Session, most recently used first')
+  assert.equal(history[0].lastGrantId, 'grant-new-last')
+  assert.equal(history[0].firstGrantId, 'grant-new-first')
+  assert.equal(history[0].firstIssuedAt, '2026-12-18T00:00:00.000Z')
+  assert.equal(history[0].lastIssuedAt, '2026-12-20T00:00:00.000Z')
+  assert.equal(latestLegacyOrchestrator(facts)?.sessionId, 'orch-new')
+  assert.equal(latestLegacyOrchestrator([]), undefined)
+  assert.equal(latestLegacyOrchestrator([{ orchestrator: 'none' }, {}]), undefined)
+  assert.deepEqual(
+    legacyOrchestratorHistory([{ orchestrator: 'orch-no-time' }]).map(entry => entry.sessionId),
+    ['orch-no-time'],
+    'a grant without an issue time still names an orchestrator',
+  )
+})
+
+test('legacy orchestrator history breaks a same-time tie deterministically', () => {
+  const facts = [
+    { id: 'b', orchestrator: 'orch-b', issuedAt: '2026-12-18T00:00:00.000Z' },
+    { id: 'a', orchestrator: 'orch-a', issuedAt: '2026-12-18T00:00:00.000Z' },
+  ]
+  assert.deepEqual(legacyOrchestratorHistory(facts).map(entry => entry.sessionId), ['orch-a', 'orch-b'])
+  assert.deepEqual(
+    legacyOrchestratorHistory(facts).map(entry => entry.sessionId),
+    legacyOrchestratorHistory([...facts].reverse()).map(entry => entry.sessionId),
+    'fact order never changes the choice',
+  )
+})
+
+test('sessionDescendantIds walks the parent chain transitively and excludes roots and unrelated Sessions', () => {
+  const links = [
+    { sessionId: 'controller' },
+    { sessionId: 'orch-old', parentSessionId: 'controller' },
+    { sessionId: 'worker-1', parentSessionId: 'orch-old' },
+    { sessionId: 'worker-1-child', parentSessionId: 'worker-1' },
+    { sessionId: 'worker-2', parentSessionId: 'orch-old' },
+    { sessionId: 'orch-new', parentSessionId: 'controller' },
+    { sessionId: 'worker-new', parentSessionId: 'orch-new' },
+    { sessionId: 'other', parentSessionId: 'other-orch' },
+  ]
+  assert.deepEqual(sessionDescendantIds(links, ['orch-old']), ['worker-1', 'worker-2', 'worker-1-child'])
+  assert.deepEqual(sessionDescendantIds(links, ['orch-old', 'orch-new']), ['worker-1', 'worker-2', 'worker-new', 'worker-1-child'])
+  assert.deepEqual(sessionDescendantIds(links, []), [])
+  assert.deepEqual(sessionDescendantIds([], ['orch-old']), [])
+  assert.equal(sessionDescendantIds(links, ['orch-old']).includes('other'), false,
+    'an unrelated feature Session is never a descendant')
+})
+
+test('sessionDescendantIds cannot loop on a cyclic parent chain', () => {
+  const links = [
+    { sessionId: 'a', parentSessionId: 'b' },
+    { sessionId: 'b', parentSessionId: 'a' },
+  ]
+  assert.deepEqual(sessionDescendantIds(links, ['a']), ['b'])
 })

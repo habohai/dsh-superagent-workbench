@@ -26,6 +26,9 @@
  * would add two command records to the Session timeline.
  */
 
+import type { FeatureFlag, FeatureStage, FeatureStateCounts } from './feature-state.js'
+import type { FeatureSchedulability } from './feature-schedulability.js'
+
 /**
  * Role of a Session for the panel's workbench view, run-authority read and
  * requirement reads. Every role comes from the Host's durable records:
@@ -115,6 +118,207 @@ export interface WorkspacePanelAuthoritySummary {
   grantedBy?: string
   /** When the active authority was granted. Absent when `inScope` is false. */
   grantedAt?: string
+}
+
+/** The existing feature-state fields the post-grant dispatch readout reads. */
+export interface WorkspacePanelAuthorityDispatchFeature {
+  /** Feature directory name under `.scratch/`. */
+  readonly name: string
+  /** Whether `.scratch/<feature>/spec.md` exists, from the projection. */
+  readonly hasSpec: boolean
+  /** Derived feature stage of the existing feature-state projection. */
+  readonly stage: FeatureStage
+  /** Independent flags of the same projection. */
+  readonly flags: readonly FeatureFlag[]
+  /** Ticket counts of the same projection. */
+  readonly counts: FeatureStateCounts
+  /** The feature's tickets, when the Host sent them; only `execution` is read. */
+  readonly tasks?: readonly { readonly execution?: string }[]
+  /** Readable reason when the projection could not be computed. */
+  readonly degraded?: string
+  /** The one shared schedulability verdict of the same projection. */
+  readonly schedulability?: FeatureSchedulability
+}
+
+/** One known Workspace and its feature-state projections, as the authority read returns them. */
+export interface WorkspacePanelAuthorityDispatchWorkspace {
+  readonly root: string
+  readonly title?: string
+  readonly features: readonly string[]
+  readonly featureStates?: readonly WorkspacePanelAuthorityDispatchFeature[]
+}
+
+/**
+ * Why a scope pair will or will not be dispatched next.
+ *
+ * `ready` is the only value that means the automatic scheduler will wake the
+ * controller for this pair. The `no-ready` reasons `draft`, `blocked`,
+ * `all-done` and `spec-missing` come straight from the existing feature-state
+ * projection (`tasks[].execution`, the `blocked` flag, `stage`
+ * `done`/`unreviewed`, `hasSpec`); the remaining values reuse the reason names
+ * of the shared schedulability verdict. `unknown` means the Host sent no
+ * usable feature-state projection for the pair.
+ */
+export const WORKSPACE_PANEL_AUTHORITY_DISPATCH_REASONS = [
+  'ready',
+  'draft',
+  'blocked',
+  'all-done',
+  'spec-missing',
+  'no-tickets',
+  'run-active',
+  'waiting',
+  'tickets-non-compliant',
+  'dependency-waiting',
+  'dependency-cycle',
+  'dependency-unresolved',
+  'dependency-cross-workspace',
+  'archived',
+  'awaiting-human',
+  'repair-request',
+  'no-ready-ticket',
+  'unknown',
+] as const
+
+/** One dispatch readout reason; the Client translates `authority.dispatch.reason.<reason>`. */
+export type WorkspacePanelAuthorityDispatchReason = (typeof WORKSPACE_PANEL_AUTHORITY_DISPATCH_REASONS)[number]
+
+/** One read-only feedback line: a scope pair plus what the existing state says about it. */
+export interface WorkspacePanelAuthorityDispatchRow {
+  /** Canonical Workspace root of the pair. */
+  readonly workspace: string
+  /** Workspace title, when the read carried one. */
+  readonly workspaceTitle?: string
+  /** Feature directory name under `.scratch/`. */
+  readonly feature: string
+  /** `ready` → will be scheduled; `no-ready` → a readable reason; `unknown` → state unavailable. */
+  readonly state: 'ready' | 'no-ready' | 'unknown'
+  /** The one reason token; the panel only translates it. */
+  readonly reason: WorkspacePanelAuthorityDispatchReason
+  /** Ticket counts copied from the same projection, when there was one. */
+  readonly counts?: FeatureStateCounts
+  /** How many tickets of the projection are still `execution === 'draft'`. */
+  readonly draftCount?: number
+  /** The projection's own readable degradation reason, when it degraded. */
+  readonly detail?: string
+}
+
+/** Scope shape the post-grant dispatch readout covers. */
+export type WorkspacePanelAuthorityDispatchScope =
+  | { readonly kind: 'all' }
+  | {
+    readonly kind: 'selected'
+    readonly items: readonly { readonly workspace: string; readonly feature: string }[]
+  }
+
+/**
+ * Classify one pair's dispatch outcome from the existing feature-state facts.
+ *
+ * Pure: reads only the projection already returned by the authority read and
+ * never counts a ticket itself. A schedulable verdict (`ready`, which also
+ * covers a reviewed ticket awaiting integration or a verification-failed
+ * blocked ticket) wins first; otherwise the fixed feature-state facts name
+ * the four causes the grant readout must distinguish (`spec-missing`,
+ * `all-done`, `blocked`, `draft`), then the shared schedulability reason,
+ * then the remaining self-healing states.
+ * @param state - the feature-state projection of the pair, when the Host sent one.
+ * @returns the single reason token for the pair.
+ */
+export function classifyWorkspacePanelAuthorityDispatch(
+  state: WorkspacePanelAuthorityDispatchFeature | undefined,
+): WorkspacePanelAuthorityDispatchReason {
+  if (state === undefined || state.degraded !== undefined) return 'unknown'
+  const schedulability = state.schedulability
+  const schedulable = schedulability === undefined
+    ? state.stage === 'ready' || state.counts.ready > 0
+    : schedulability.schedulable
+  if (schedulable) return 'ready'
+  if (!state.hasSpec) return 'spec-missing'
+  if (state.stage === 'done' || state.stage === 'unreviewed'
+    || (state.counts.total > 0 && state.counts.done === state.counts.total)) {
+    return 'all-done'
+  }
+  const featureFlag = (flag: string): boolean => (state.flags as readonly string[]).includes(flag)
+  if (featureFlag('archived')) return 'archived'
+  const schedReason = schedulability?.reason
+  if (schedReason === 'dependency-waiting' || schedReason === 'dependency-cycle'
+    || schedReason === 'dependency-unresolved' || schedReason === 'dependency-cross-workspace') {
+    return schedReason
+  }
+  if (state.stage === 'running' || schedReason === 'run-active') return 'run-active'
+  if (featureFlag('blocked') || state.counts.blocked > 0) return 'blocked'
+  if (state.tasks?.some(task => task.execution === 'draft') === true) return 'draft'
+  if (featureFlag('awaiting-human')) return 'awaiting-human'
+  if (state.stage === 'waiting') return 'waiting'
+  if (featureFlag('repair-request')) return 'repair-request'
+  if (state.counts.total === 0 || schedReason === 'no-tickets') return 'no-tickets'
+  if (schedReason === 'tickets-non-compliant') return 'tickets-non-compliant'
+  return 'no-ready-ticket'
+}
+
+function dispatchFeatureStateOf(
+  workspace: WorkspacePanelAuthorityDispatchWorkspace,
+  feature: string,
+): WorkspacePanelAuthorityDispatchFeature | undefined {
+  const index = workspace.features.indexOf(feature)
+  if (index === -1) return undefined
+  const state = workspace.featureStates?.[index]
+  return state !== undefined && state.name === feature ? state : undefined
+}
+
+function dispatchRowOf(
+  workspace: string,
+  workspaceTitle: string | undefined,
+  feature: string,
+  state: WorkspacePanelAuthorityDispatchFeature | undefined,
+): WorkspacePanelAuthorityDispatchRow {
+  const reason = classifyWorkspacePanelAuthorityDispatch(state)
+  const draftCount = state?.tasks?.filter(task => task.execution === 'draft').length ?? 0
+  return {
+    workspace,
+    ...(workspaceTitle === undefined || workspaceTitle === '' ? {} : { workspaceTitle }),
+    feature,
+    state: reason === 'ready' ? 'ready' : reason === 'unknown' ? 'unknown' : 'no-ready',
+    reason,
+    ...(state === undefined ? {} : { counts: { ...state.counts } }),
+    ...(draftCount === 0 ? {} : { draftCount }),
+    ...(state?.degraded === undefined ? {} : { detail: state.degraded }),
+  }
+}
+
+/**
+ * Expand one granted scope into one feedback row per `(workspace, feature)`.
+ *
+ * `all` enumerates the known features of every Workspace option; `selected`
+ * keeps the recorded pair order and also emits a row for a pair whose
+ * Workspace / feature is no longer in the options (that pair reads `unknown`,
+ * it is never silently dropped). Duplicate selected pairs are reported once.
+ * @param scope - the granted scope from the authority record.
+ * @param workspaces - the Workspace options already returned by the authority read.
+ * @returns one read-only row per pair of the scope.
+ */
+export function workspacePanelAuthorityDispatchRows(
+  scope: WorkspacePanelAuthorityDispatchScope,
+  workspaces: readonly WorkspacePanelAuthorityDispatchWorkspace[],
+): WorkspacePanelAuthorityDispatchRow[] {
+  const rows: WorkspacePanelAuthorityDispatchRow[] = []
+  const seen = new Set<string>()
+  const add = (root: string, feature: string): void => {
+    const key = `${root}\u0000${feature}`
+    if (seen.has(key)) return
+    seen.add(key)
+    const workspace = workspaces.find(candidate => candidate.root === root)
+    const state = workspace === undefined ? undefined : dispatchFeatureStateOf(workspace, feature)
+    rows.push(dispatchRowOf(root, workspace?.title, feature, state))
+  }
+  if (scope.kind === 'all') {
+    for (const workspace of workspaces) {
+      for (const feature of workspace.features) add(workspace.root, feature)
+    }
+    return rows
+  }
+  for (const item of scope.items) add(item.workspace, item.feature)
+  return rows
 }
 
 /** Prefix route the Host registers on the optional WebServer service. */

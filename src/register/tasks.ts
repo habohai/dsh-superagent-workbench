@@ -15,7 +15,13 @@ import { TaskOperationError, createTaskOperations } from '../task-operations.js'
 import type { TaskOperations } from '../task-operations.js'
 import { createPlanningWakeup } from '../planning-wakeup.js'
 import type { PlanningWakeup } from '../planning-wakeup.js'
-import { registerWorkspaceRepairSkill, registerWorkspaceRepairTools } from '../repair-command.js'
+import {
+  registerWorkspaceRepairSkill,
+  registerWorkspaceRepairTools,
+  settleRepairRequestFromPanel,
+} from '../repair-command.js'
+import type { SettleRepairRequestFromPanelInput } from '../repair-command.js'
+import type { RepairRequest } from '../repair-requests.js'
 import { createTaskWorktreeOperations } from '../task-worktree-operations.js'
 import type { TaskWorktreeOperations } from '../task-worktree-operations.js'
 import { createRepositoryRemovalOperations } from '../repository-removal.js'
@@ -339,6 +345,7 @@ export {
   registerWorkspaceRepairSkill,
   registerWorkspaceRepairTools,
   renderRepairReport,
+  settleRepairRequestFromPanel,
   settleWorkspaceRepairRequest,
 } from '../repair-command.js'
 export type {
@@ -350,6 +357,7 @@ export type {
   RepairReportPendingInput,
   RepairReportPendingRow,
   RepairReportSettledExample,
+  SettleRepairRequestFromPanelInput,
   SettleWorkspaceRepairRequestInput,
   WorkspaceRepairAction,
   WorkspaceRepairDeps,
@@ -387,6 +395,12 @@ export interface TasksRegistration {
   readonly workerOperations: WorkerOperations
   readonly workerPolicies: WorkerPolicyRegistry
   readonly repositoryRemovalOperations: RepositoryRemovalOperations
+  /**
+   * The panel's approve / reject command: the same settle write (and reverse
+   * notification) as the `superagent_repair` `settle` action, acting as the
+   * request's owning Workspace Domain Lead.
+   */
+  readonly settleRepairRequestFromPanel: (input: SettleRepairRequestFromPanelInput) => Promise<RepairRequest>
 }
 
 /**
@@ -473,7 +487,7 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
   // in prose reads the same ledger and pending list as the human-only
   // /workspace-repair command, through one shared read function. The same tool
   // exposes the only settle write path, bound to the Workspace Domain Lead.
-  registerWorkspaceRepairTools(ctx, {
+  const repairToolDeps = registerWorkspaceRepairTools(ctx, {
     tasks: taskOperations,
     repairRequests: repairRequestStore,
     workspace: workspaceOperations,
@@ -510,6 +524,8 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     git,
     verify: shared.config.verify,
     outputTailLines: shared.config.run.outputTailLines,
+    heartbeatIntervalMs: shared.config.run.heartbeatIntervalMs,
+    heartbeatTimeoutMs: shared.config.run.heartbeatTimeoutMs,
   })
   const externalIssueOperations = createExternalIssueOperations(ctx, {
     workspace: workspaceOperations,
@@ -563,5 +579,8 @@ export function registerTasks(ctx: Context, shared: RegisterShared): void {
     workerOperations,
     workerPolicies,
     repositoryRemovalOperations,
+    // The panel's approve / reject reuses the settle deps with the shared
+    // reverse notifier already wired, so both settle entries behave the same.
+    settleRepairRequestFromPanel: input => settleRepairRequestFromPanel(repairToolDeps, input),
   }
 }

@@ -38,7 +38,7 @@ import type {
 } from './external-issue-operations.js'
 import type { GitRunner } from './git-runner.js'
 import type { TrackerPlatform } from './issue-tracker.js'
-import { isBugKind } from './task-tickets.js'
+import { TICKET_DOCS_DOMAINS, isBugKind } from './task-tickets.js'
 import { clearOrchestratorFailures } from './orchestrator.js'
 import { partitionFinalisedTasks } from './task-operations.js'
 import type { TaskOperations, TaskView } from './task-operations.js'
@@ -84,10 +84,22 @@ export class FinalReviewError extends Error {
   }
 }
 
-/** One finding-derived Task draft supplied with a review result. */
+/**
+ * One finding-derived Task draft supplied with a review result.
+ *
+ * A review-generated ticket is a normal Task ticket, so it must carry the
+ * same mandatory fields as any other: `docsDomain` (one or more of the six
+ * documentation domains), `writeScope` (the repository-relative paths the
+ * Task may write, which become the Task Packet's writablePaths) and
+ * `acceptance` (the `## 验收` checklist). Missing or malformed values are
+ * rejected before anything is written; they are never guessed.
+ */
 export interface FinalReviewFindingTaskInput {
   title: string
   whatToBuild?: string
+  docsDomain: string[]
+  writeScope: string[]
+  acceptance: string[]
 }
 
 /** Input for recording a review performed by the Domain Lead or the run orchestrator. */
@@ -292,11 +304,26 @@ export const AUXILIARY_REVIEW_JSON_SCHEMA: ObjectJsonSchema = {
         properties: {
           title: { type: 'string' },
           whatToBuild: { type: 'string' },
+          docsDomain: {
+            type: 'array',
+            items: { type: 'string', enum: [...TICKET_DOCS_DOMAINS] },
+            description: 'Required: one or more of runs, tasks, portfolio, verify, repos, client. Written as the ticket **Docs domain:** line.',
+          },
+          writeScope: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Required: repository-relative paths (for example src/client/run-activity.tsx) the Task may write. Written as the ticket **写范围：** line; these become the Task Packet writablePaths.',
+          },
+          acceptance: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Required: the acceptance checklist written as the ticket ## 验收 section.',
+          },
         },
-        required: ['title'],
+        required: ['title', 'docsDomain', 'writeScope', 'acceptance'],
         additionalProperties: false,
       },
-      description: 'Optional new Task drafts that turn findings into follow-up Tasks.',
+      description: 'Optional new Task drafts that turn findings into follow-up Tasks. Each draft must carry docsDomain, writeScope and acceptance; a draft missing them is refused instead of creating an incomplete ticket.',
     },
   },
   required: ['verdict', 'summary', 'findings'],
@@ -306,6 +333,9 @@ export const AUXILIARY_REVIEW_JSON_SCHEMA: ObjectJsonSchema = {
 interface NormalizedFindingTask {
   title: string
   whatToBuild: string
+  docsDomain: string[]
+  writeScope: string[]
+  acceptance: string[]
 }
 
 interface NormalizedReview {
@@ -376,6 +406,134 @@ function normalizeFindings(value: unknown): string[] {
   })
 }
 
+function normalizeFindingDocsDomains(value: unknown, index: number): string[] {
+  if (value === undefined) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].docsDomain is required: list at least one Docs domain (${TICKET_DOCS_DOMAINS.join(', ')}).`,
+    )
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].docsDomain must be a non-empty array naming one or more of ${TICKET_DOCS_DOMAINS.join(', ')}.`,
+    )
+  }
+  const domains: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw new FinalReviewError(
+        'invalid-finding-task',
+        `findingTasks[${index}].docsDomain entries must be non-empty strings.`,
+      )
+    }
+    for (const token of entry.split(/[,，;；、/\s]+/u)) {
+      const normalized = token.trim().toLowerCase()
+      if (normalized === '') continue
+      if (!(TICKET_DOCS_DOMAINS as readonly string[]).includes(normalized)) {
+        throw new FinalReviewError(
+          'invalid-finding-task',
+          `findingTasks[${index}].docsDomain names unknown domain ${JSON.stringify(token)}; use one of ${TICKET_DOCS_DOMAINS.join(', ')}.`,
+        )
+      }
+      if (!domains.includes(normalized)) domains.push(normalized)
+    }
+  }
+  if (domains.length === 0) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].docsDomain must name one or more of ${TICKET_DOCS_DOMAINS.join(', ')}.`,
+    )
+  }
+  return domains
+}
+
+/**
+ * Normalize one finding-task write-scope path. The value must be a clean
+ * repository-relative path the ticket parser will keep: a leading `./` is
+ * dropped, but absolute, parent-traversing, whitespace, hidden, glob-shaped
+ * and slash-less tokens are rejected so the derived Task Packet never ignores
+ * a path silently.
+ */
+function normalizeFindingWriteScopePath(raw: string): string | undefined {
+  let value = raw.trim().replace(/\\/gu, '/')
+  while (value.startsWith('./')) value = value.slice(2)
+  value = value.replace(/\/{2,}/gu, '/')
+  if (value === '' || value === '.' || /\s|\0/u.test(value)) return undefined
+  if (value.startsWith('/') || value.startsWith('~') || value.startsWith('.')) return undefined
+  if (/^[A-Za-z]:\//u.test(value)) return undefined
+  if (value.includes('://') || /[*?[\]{}]/u.test(value)) return undefined
+  if (!value.includes('/')) return undefined
+  if (value.split('/').includes('..')) return undefined
+  return value
+}
+
+function normalizeFindingWriteScope(value: unknown, index: number): string[] {
+  if (value === undefined) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].writeScope is required: list at least one repository-relative path so the Task Packet covers the files the ticket mentions.`,
+    )
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].writeScope must be a non-empty array of repository-relative paths (for example "src/client/run-activity.tsx").`,
+    )
+  }
+  const paths: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') {
+      throw new FinalReviewError(
+        'invalid-finding-task',
+        `findingTasks[${index}].writeScope entries must be strings.`,
+      )
+    }
+    const path = normalizeFindingWriteScopePath(entry)
+    if (path === undefined) {
+      throw new FinalReviewError(
+        'invalid-finding-task',
+        `findingTasks[${index}].writeScope path ${JSON.stringify(entry)} is not a clean repository-relative path (for example "src/client/run-activity.tsx").`,
+      )
+    }
+    if (!paths.includes(path)) paths.push(path)
+  }
+  return paths
+}
+
+function normalizeFindingAcceptance(value: unknown, index: number): string[] {
+  if (value === undefined) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].acceptance is required: list at least one criterion for the ticket's ## 验收 section.`,
+    )
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new FinalReviewError(
+      'invalid-finding-task',
+      `findingTasks[${index}].acceptance must be a non-empty array of acceptance criteria.`,
+    )
+  }
+  const items: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') {
+      throw new FinalReviewError(
+        'invalid-finding-task',
+        `findingTasks[${index}].acceptance entries must be strings.`,
+      )
+    }
+    const text = oneLine(entry)
+    if (text === '') {
+      throw new FinalReviewError(
+        'invalid-finding-task',
+        `findingTasks[${index}].acceptance entries must be non-empty strings.`,
+      )
+    }
+    if (!items.includes(text)) items.push(text)
+  }
+  return items
+}
+
 function normalizeFindingTasks(value: unknown): NormalizedFindingTask[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) {
@@ -385,7 +543,13 @@ function normalizeFindingTasks(value: unknown): NormalizedFindingTask[] {
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new FinalReviewError('invalid-finding-task', `findingTasks[${index}] must be an object.`)
     }
-    const raw = entry as { title?: unknown; whatToBuild?: unknown }
+    const raw = entry as {
+      title?: unknown
+      whatToBuild?: unknown
+      docsDomain?: unknown
+      writeScope?: unknown
+      acceptance?: unknown
+    }
     const title = typeof raw.title === 'string' ? oneLine(raw.title) : ''
     if (title === '') {
       throw new FinalReviewError('invalid-finding-task', `findingTasks[${index}].title must be a non-empty string.`)
@@ -396,7 +560,10 @@ function normalizeFindingTasks(value: unknown): NormalizedFindingTask[] {
     const whatToBuild = typeof raw.whatToBuild === 'string' && raw.whatToBuild.trim() !== ''
       ? raw.whatToBuild.trim()
       : title
-    return { title, whatToBuild }
+    const docsDomain = normalizeFindingDocsDomains(raw.docsDomain, index)
+    const writeScope = normalizeFindingWriteScope(raw.writeScope, index)
+    const acceptance = normalizeFindingAcceptance(raw.acceptance, index)
+    return { title, whatToBuild, docsDomain, writeScope, acceptance }
   })
 }
 
@@ -456,7 +623,13 @@ function requestFingerprint(review: NormalizedReview): string {
     verdict: review.verdict,
     summary: review.summary,
     findings: review.findings,
-    findingTasks: review.findingTasks.map(task => ({ title: task.title, whatToBuild: task.whatToBuild })),
+    findingTasks: review.findingTasks.map(task => ({
+      title: task.title,
+      whatToBuild: task.whatToBuild,
+      docsDomain: task.docsDomain,
+      writeScope: task.writeScope,
+      acceptance: task.acceptance,
+    })),
     pr: review.pr ?? null,
   })
 }
@@ -481,7 +654,11 @@ function taskReadiness(tasks: readonly TaskView[]): TaskReadiness {
   // The overall-review gate agrees with the ready frontier: a draft is not
   // part of the current Task set, so it cannot make the gate "not ready". It
   // stays in `drafts` so the closeout can list it explicitly.
-  const { finalised, drafts } = partitionFinalisedTasks(tasks)
+  const { finalised: finalisedAll, drafts } = partitionFinalisedTasks(tasks)
+  // A dropped ticket is a human decision to cancel it, not unfinished work:
+  // it is no longer part of the current Task set and takes no part in the
+  // overall review, exactly like a draft.
+  const finalised = finalisedAll.filter(task => task.execution !== 'dropped')
   const nonDone = finalised.filter(task => task.execution !== 'done')
   const notIntegrated = finalised.filter(task => task.execution === 'done' && !isIntegrated(task))
   return {
@@ -714,16 +891,28 @@ async function createFindingTasks(
       number += 1
     }
     next = number + 1
-    const content = `# ${String(number).padStart(2, '0')}: ${draft.title}
-
-**What to build:** ${draft.whatToBuild}
-
-**Blocked by:** None (can start immediately)
-
-**Status:** ready-for-agent
-
-Created from the overall code review (cycle ${cycle}) for feature ${feature}.
-`
+    const label = String(number).padStart(2, '0')
+    const writeScope = draft.writeScope.map(path => `\`${path}\``).join('、')
+    const content = [
+      `# ${label}: ${draft.title}`,
+      '',
+      `**What to build:** ${draft.whatToBuild}`,
+      '',
+      `**Docs domain:** ${draft.docsDomain.join(', ')}`,
+      '',
+      `**写范围：** ${writeScope}`,
+      '',
+      '**Blocked by:** None (can start immediately)',
+      '',
+      '**Status:** ready-for-agent',
+      '',
+      '## 验收',
+      '',
+      ...draft.acceptance.map(item => `- [ ] ${item}`),
+      '',
+      `Created from the overall code review (cycle ${cycle}) for feature ${feature}.`,
+      '',
+    ].join('\n')
     const path = join(directory, fileName)
     await mkdir(directory, { recursive: true })
     await writeFile(path, content, { encoding: 'utf8', flag: 'wx' })
@@ -1402,6 +1591,7 @@ export function createFinalReviewOperations(
       '',
       focus === undefined || focus.trim() === '' ? '' : `Reviewer focus: ${focus.trim()}`,
       'Return only the structured result with verdict (pass or findings), a non-empty summary, findings (empty only for pass), and optional findingTasks that turn findings into follow-up Task drafts.',
+      'Every findingTasks entry must carry docsDomain (one or more of runs, tasks, portfolio, verify, repos, client), writeScope (every repository-relative path the ticket mentions, for example src/client/run-activity.tsx) and acceptance (the checklist items): they become the ticket **Docs domain:** line, **写范围：** line and ## 验收 section. An entry missing any of these is rejected; omit findingTasks instead of guessing.',
       'If anything is wrong, report verdict "findings"; never claim a pass with findings. Do not edit files to fix anything.',
     ]
     return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')

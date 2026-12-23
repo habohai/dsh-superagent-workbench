@@ -29,8 +29,8 @@ import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import type { TaskOperations } from './task-operations.js'
 import { featureRunIntent, normalizeTaskFeature } from './task-operations.js'
 import type { FeatureRunTrigger } from './task-operations.js'
-import { needYouRowHint } from './task-stage.js'
-import type { NeedYouRowKind } from './task-stage.js'
+import { needYouOwner, needYouRowHint } from './task-stage.js'
+import type { NeedYouOwner, NeedYouRowKind } from './task-stage.js'
 import { hostLanguage } from './host-language.js'
 import { classifyFeatureSchedulability, renderSchedulabilityLine } from './feature-schedulability.js'
 import { schedulabilityTickets } from './feature-schedulability-read.js'
@@ -164,6 +164,7 @@ export function portfolioControllerPrompt(): string {
     'Run Orchestrators report through their final answer; the Host parses the report and delivers it to you as a Host message that wakes this Session. The first line of the message is "SUPERAGENT_REPORT <state>":',
     '- "completed": the feature finished and its overall review verdict is pass. Confirm with batch_status / batch_advance, report the pass to the human, then continue the batch with the next pending ready item (batch_open with its Task Packet plan). If no next item remains, report that the batch ended and stop.',
     '- "need-human": a feature waits for a person. Keep every other item running — do not stop, revoke or wait for them. Read the ticket with need_you (aggregated across Workspaces; pass workspace to narrow) and surface that need_you item to the human, naming the Workspace, feature, ticket and what it waits for.',
+    '- "waiting": a self-healing wait, such as no-progressable-work while a Task waits for another Task, feature or Worker slot. Record the report only: do not notify the human, do not read need_you for it, do not call batch_advance and do not urge anyone. The condition will heal and the next run or wake continues.',
     '- "failed": a run stopped or failed. Report the failure and its stop reason to the human; the other items keep running.',
     '',
     'Repeated reports and repeated advances are idempotent: call batch_status (or batch_advance) before acting, never report the same pass twice, and never open an item that is not pending. batch_open skips non-pending items and the Host refuses an item outside the batch.',
@@ -568,6 +569,8 @@ export interface PortfolioControllerNeedYouRow {
   rowKind: NeedYouRowKind
   /** One-sentence Host guidance, generated in the Host language. */
   hint: string
+  /** Who should act on the row, derived from its kind by the one owner map. */
+  owner: NeedYouOwner
 }
 
 /** The fields the plan-frontier check reads from a Task view or run-status summary. */
@@ -872,10 +875,15 @@ export interface PortfolioControllerOperations {
     feature: string
     signal?: AbortSignal
   }): Promise<PlanningRequirementRunResult>
-  /** Aggregate person-stage tickets across Workspaces (read-only). */
+  /**
+   * Aggregate person-stage tickets across Workspaces (read-only). The optional
+   * `owner` filter narrows the aggregate to `human` or `domain-lead` rows;
+   * without it every row is returned exactly as before.
+   */
   needYou(input: {
     agent: Agent
     workspace?: string
+    owner?: NeedYouOwner
     signal?: AbortSignal
   }): Promise<PortfolioControllerNeedYouResult>
   /** Read run status across Workspaces (read-only). */
@@ -1109,6 +1117,7 @@ function repairRequestNeedYouRow(
     approvalRequired: true,
     rowKind: 'derived',
     hint: needYouRowHint('repair-request', language),
+    owner: needYouOwner('repair-request'),
   }
 }
 
@@ -2115,6 +2124,7 @@ export function createPortfolioControllerOperations(
           const result = await tasks.needYou({
             agent: input.agent,
             workspace: target.root,
+            ...(input.owner === undefined ? {} : { owner: input.owner }),
             ...signalOption(input.signal),
           })
           for (const task of result.tasks) {
@@ -2127,6 +2137,7 @@ export function createPortfolioControllerOperations(
               ...(task.waitsFor === undefined ? {} : { waitsFor: task.waitsFor }),
               rowKind: task.rowKind,
               hint: task.hint,
+              owner: task.owner,
             })
           }
         } catch (error) {
@@ -2142,7 +2153,9 @@ export function createPortfolioControllerOperations(
         for (const target of listing) {
           input.signal?.throwIfAborted()
           for (const request of openMajorRepairRequests(ledger, target.root)) {
-            rows.push(repairRequestNeedYouRow(request, language))
+            const row = repairRequestNeedYouRow(request, language)
+            if (input.owner !== undefined && row.owner !== input.owner) continue
+            rows.push(row)
             repairRows += 1
           }
         }
@@ -2339,6 +2352,9 @@ export function createPortfolioControllerOperations(
         }
       }
       const revoked = authority.status === 'revoked'
+      // The same short ids the console shows: a missing / duplicate title
+      // falls back to the canonical root inside the shared formatter.
+      const listing = await workspace.list()
       return {
         authority,
         openDecisions: [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS],
@@ -2346,7 +2362,7 @@ export function createPortfolioControllerOperations(
         message: `Portfolio Controller run authority ${authority.id} is ${authority.status}`
           + `${revoked && authority.revokedAt !== undefined ? ` at ${authority.revokedAt}` : ''}, `
           + `granted by ${authority.grantedBy} at ${authority.grantedAt}, covering `
-          + `${describePortfolioRunAuthorityScope(authority.scope)}; it never expires.`
+          + `${describePortfolioRunAuthorityScope(authority.scope, listing.workspaces)}; it never expires.`
           + (revoked
             ? ' Revoking it only stops new runs; runs that already started keep running to completion.'
             : ' Inside this scope the controller may start a run without a per-run human command, according to the '

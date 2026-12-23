@@ -644,3 +644,75 @@ test('a terminal listener observes each finished request once, with its persiste
     dispose()
   }
 })
+
+test('verify lane claims a blocked-ticket retry before an earlier closeout, and aging with a fake clock', async () => {
+  const workspace = uniqueWorkspace('verify-priority')
+  let nowMs = Date.UTC(2026, 11, 22, 10, 0, 0)
+  const seen = []
+  const gate = deferred()
+  const queue = new queueModule.IntegrationQueue({
+    now: () => nowMs,
+    runner: async (request) => {
+      seen.push(request.task)
+      if (seen.length === 1) await gate.promise
+      return { status: 'done', result: { outcome: 'passed', message: `finished ${request.task}` } }
+    },
+  })
+  await queue.start()
+  const blocker = await queue.submit({
+    kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 'session-verify-priority',
+  })
+  await waitFor(() => seen.length === 1, 'the blocking verification to start')
+  nowMs += 1000
+  const closeout = await queue.submit({
+    kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 'session-verify-priority', closeout: true,
+  })
+  nowMs += 1000
+  const retry = await queue.submit({
+    kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 'session-verify-priority',
+  })
+  gate.resolve()
+  for (const submitted of [blocker, closeout, retry]) await waitForRequest(queue, submitted.request.id)
+  assert.deepEqual(seen, ['demo/00', 'demo/01', 'demo/03'],
+    'the blocked-ticket retry (P0) is claimed before the earlier closeout (P1)')
+
+  // Aging: with a fake clock, a closeout that has waited a full interval rises
+  // above a retry submitted after it.
+  const agingWorkspace = uniqueWorkspace('verify-priority-aging')
+  let agingMs = Date.UTC(2026, 11, 22, 11, 0, 0)
+  const agingSeen = []
+  const agingGate = deferred()
+  const agingQueue = new queueModule.IntegrationQueue({
+    now: () => agingMs,
+    runner: async (request) => {
+      agingSeen.push(request.task)
+      if (agingSeen.length === 1) await agingGate.promise
+      return { status: 'done', result: { outcome: 'passed', message: `finished ${request.task}` } }
+    },
+  })
+  await agingQueue.start()
+  const agingBlocker = await agingQueue.submit({
+    kind: 'verify', workspace: agingWorkspace, feature: 'demo', task: 'demo/20', submitter: 'session-verify-priority',
+  })
+  await waitFor(() => agingSeen.length === 1, 'the aging blocker to start')
+  agingMs += 1000
+  const agedCloseout = await agingQueue.submit({
+    kind: 'verify',
+    workspace: agingWorkspace,
+    feature: 'demo',
+    task: 'demo/23',
+    submitter: 'session-verify-priority',
+    closeout: true,
+  })
+  const agedCloseoutCreatedAt = agingMs
+  agingMs = agedCloseoutCreatedAt + queueModule.VERIFY_AGING_INTERVAL_MS
+  const freshRetry = await agingQueue.submit({
+    kind: 'verify', workspace: agingWorkspace, feature: 'demo', task: 'demo/21', submitter: 'session-verify-priority',
+  })
+  agingGate.resolve()
+  for (const submitted of [agingBlocker, agedCloseout, freshRetry]) {
+    await waitForRequest(agingQueue, submitted.request.id)
+  }
+  assert.deepEqual(agingSeen, ['demo/20', 'demo/23', 'demo/21'],
+    'a closeout that waited the full aging interval is claimed before a fresh retry')
+})

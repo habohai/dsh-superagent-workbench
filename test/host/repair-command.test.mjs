@@ -341,3 +341,128 @@ test('the bound Domain Lead settles a request and reads it back; the controller 
   assert.match(refused.text, /not in the Portfolio Controller whitelist/u)
   assert.equal(await readFile(ledgerFile, 'utf8'), ledgerAfterRepeat, 'the controller write attempt leaves the ledger byte-identical')
 })
+
+test('the panel approve / reject command settles a major request through the shared write and its need-you row disappears', async () => {
+  const { workspace, agent } = await createBoundWorkspace('repair-panel')
+  const ledgerFile = await writeRepairLedger({
+    'panel-major-accept': repairRequest({
+      id: 'panel-major-accept',
+      workspace,
+      task: 'demo/01',
+      kind: 'authorization',
+      risk: 'major',
+      phenomenon: 'The change moves an authorization boundary.',
+    }),
+    'panel-major-reject': repairRequest({
+      id: 'panel-major-reject',
+      workspace,
+      task: 'demo/02',
+      kind: 'spec',
+      risk: 'major',
+      phenomenon: 'The spec contradicts itself.',
+    }),
+    'panel-routine': repairRequest({
+      id: 'panel-routine',
+      workspace,
+      task: 'demo/03',
+      kind: 'docs',
+      risk: 'routine',
+      phenomenon: 'A routine docs improvement.',
+    }),
+  })
+
+  // Before settling: the Domain Lead's need-you read carries the two open
+  // major requests as human approval rows, never the routine request.
+  const before = await callPanel(ctx, agent, { action: 'need-you' })
+  assert.equal(before.ok, true, before.text)
+  const repairRows = before.value.tasks.filter(row => row.source === 'repair-request')
+  assert.deepEqual(
+    repairRows.map(row => row.id).sort(),
+    ['panel-major-accept', 'panel-major-reject'],
+    'only the two major repair requests are need-you rows',
+  )
+  for (const row of repairRows) {
+    assert.equal(row.risk, 'major')
+    assert.equal(row.owner, 'human')
+    assert.equal(row.execution, 'needs-approval')
+    assert.equal(row.approvalRequired, true)
+    assert.equal(row.rowKind, 'derived')
+    assert.equal(typeof row.hint, 'string')
+    assert.ok(row.hint.trim() !== '')
+  }
+  assert.equal(repairRows.some(row => row.id === 'panel-routine'), false)
+
+  const accepted = await callPanel(ctx, agent, {
+    action: 'settle-repair-request',
+    requestId: 'panel-major-accept',
+    status: 'accepted',
+    resolution: 'Approved after reading the evidence.',
+  })
+  assert.equal(accepted.ok, true, accepted.text)
+  assert.equal(accepted.value.status, 'accepted')
+  assert.equal(accepted.value.resolution, 'Approved after reading the evidence.')
+  assert.equal(accepted.value.settledBy, 'repair-panel-main', 'the owning Domain Lead is the recorded actor')
+
+  let ledger = JSON.parse(await readFile(ledgerFile, 'utf8'))
+  assert.equal(ledger.requests['panel-major-accept'].status, 'accepted')
+  assert.equal(ledger.requests['panel-major-accept'].settledBy, 'repair-panel-main')
+  assert.equal(ledger.requests['panel-major-accept'].resolution, 'Approved after reading the evidence.')
+  assert.match(ledger.requests['panel-major-accept'].settledAt, /^\d{4}-\d{2}-\d{2}T/u)
+  assert.equal(ledger.requests['panel-major-reject'].status, 'open', 'the other request is untouched')
+
+  // The accepted request left the need-you read: its row is gone, the other
+  // major request is still waiting for a human.
+  const after = await callPanel(ctx, agent, { action: 'need-you' })
+  assert.equal(after.ok, true, after.text)
+  assert.deepEqual(
+    after.value.tasks.filter(row => row.source === 'repair-request').map(row => row.id),
+    ['panel-major-reject'],
+    'the settled row disappeared while the open major row stays',
+  )
+
+  // An empty resolution is refused readably and writes nothing.
+  const ledgerBefore = await readFile(ledgerFile, 'utf8')
+  const empty = await callPanel(ctx, agent, {
+    action: 'settle-repair-request',
+    requestId: 'panel-major-reject',
+    status: 'rejected',
+    resolution: '   ',
+  })
+  assert.equal(empty.ok, false)
+  assert.match(empty.text, /resolution must be a non-empty settle note/u)
+  assert.equal(await readFile(ledgerFile, 'utf8'), ledgerBefore, 'the empty-resolution refusal writes nothing')
+
+  // The same panel command also works from the Portfolio Controller Session
+  // (the cross-Workspace "Needs you" view): the recorded actor is still the
+  // request's owning Domain Lead, never the controller.
+  const controller = await ensureController()
+  const rejected = await callPanel(ctx, controller, {
+    action: 'settle-repair-request',
+    requestId: 'panel-major-reject',
+    status: 'rejected',
+    resolution: 'The spec already decides this; no change is needed.',
+  })
+  assert.equal(rejected.ok, true, rejected.text)
+  assert.equal(rejected.value.status, 'rejected')
+  ledger = JSON.parse(await readFile(ledgerFile, 'utf8'))
+  assert.equal(ledger.requests['panel-major-reject'].status, 'rejected')
+  assert.equal(ledger.requests['panel-major-reject'].settledBy, 'repair-panel-main')
+  assert.equal(
+    ledger.requests['panel-major-reject'].resolution,
+    'The spec already decides this; no change is needed.',
+  )
+
+  // A terminal request cannot be settled twice; the second command is refused.
+  const repeated = await callPanel(ctx, agent, {
+    action: 'settle-repair-request',
+    requestId: 'panel-major-reject',
+    status: 'rejected',
+    resolution: 'Try again.',
+  })
+  assert.equal(repeated.ok, false, repeated.text)
+  assert.match(repeated.text, /already rejected/u)
+
+  const nothing = await callPanel(ctx, agent, { action: 'need-you' })
+  assert.equal(nothing.ok, true, nothing.text)
+  assert.deepEqual(nothing.value.tasks.filter(row => row.source === 'repair-request'), [])
+})

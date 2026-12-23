@@ -10,13 +10,14 @@ import type {
   RunActivityTicket,
   WorkspaceRunActivityRead,
 } from '../src/run-activity-contract.js'
+import { createWorkspaceRunActivityReader } from '../src/run-activity.js'
 
 const require = createRequire(import.meta.url)
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 
 interface SlotRegistration {
-  spec: { name: string; key?: string; id?: string; order?: number; locale?: string }
+  spec: { name: string; key?: string; id?: string; order?: number; locale?: string; label?: () => string }
   component: React.ComponentType<Record<string, unknown>>
 }
 
@@ -163,13 +164,16 @@ interface Harness {
   registrations: SlotRegistration[]
   commandCalls: CommandCall[]
   content: SlotRegistration
+  dock: SlotRegistration
   activity: ClientActivity
+  dispose: () => void
 }
 
 function createClientContext(mod: ClientModule, language: 'en' | 'zh' = 'en'): Harness {
   const registrations: SlotRegistration[] = []
   const activities: ClientActivity[] = []
   const commandCalls: CommandCall[] = []
+  const disposers: Array<() => void> = []
   const t = translator(mod.messages[language])
   const ctx: Record<string, unknown> = {
     slots: {
@@ -212,7 +216,9 @@ function createClientContext(mod: ClientModule, language: 'en' | 'zh' = 'en'): H
       },
     },
     effect(callback: () => (() => void) | void) {
-      return callback()
+      const dispose = callback()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
     },
     inject(names: readonly string[], callback: (scope: unknown) => void) {
       if (names.includes('sessionPanelActivities') && ctx.sessionPanelActivities !== undefined) callback(ctx)
@@ -232,7 +238,19 @@ function createClientContext(mod: ClientModule, language: 'en' | 'zh' = 'en'): H
       && registration.spec.key === 'superagent.run',
   )
   assert.ok(content, 'the expanded ticket body slot is registered')
-  return { activities, registrations, commandCalls, content, activity }
+  const dock = registrations.find(registration => registration.spec.name === 'conversation.input.dock')
+  assert.ok(dock, 'the conversation input dock entry is registered')
+  return {
+    activities,
+    registrations,
+    commandCalls,
+    content,
+    dock,
+    activity,
+    dispose() {
+      for (const dispose of [...disposers].reverse()) dispose()
+    },
+  }
 }
 
 function installDom() {
@@ -267,28 +285,62 @@ async function settle(): Promise<void> {
   })
 }
 
-async function renderContent(
-  harness: Harness,
+interface MountedComponent {
+  container: HTMLElement
+  unmount: () => Promise<void>
+}
+
+async function mountComponent(
+  component: React.ComponentType<Record<string, unknown>>,
   props: Record<string, unknown>,
-  run: (container: HTMLElement) => void | Promise<void>,
-): Promise<void> {
+): Promise<MountedComponent> {
   const { restore } = installDom()
   const { createRoot } = await import('react-dom/client')
   const container = globalThis.document.createElement('div')
   globalThis.document.body.appendChild(container)
   const root = createRoot(container)
+  await act(async () => {
+    root.render(React.createElement(component, props))
+  })
+  await settle()
+  let unmounted = false
+  return {
+    container,
+    async unmount() {
+      if (unmounted) return
+      unmounted = true
+      await act(async () => {
+        root.unmount()
+      })
+      container.remove()
+      restore()
+    },
+  }
+}
+
+async function renderContent(
+  harness: Harness,
+  props: Record<string, unknown>,
+  run: (container: HTMLElement) => void | Promise<void>,
+): Promise<void> {
+  const mounted = await mountComponent(harness.content.component, props)
   try {
-    await act(async () => {
-      root.render(React.createElement(harness.content.component, props))
-    })
-    await settle()
-    await run(container)
+    await run(mounted.container)
   } finally {
-    await act(async () => {
-      root.unmount()
-    })
-    container.remove()
-    restore()
+    await mounted.unmount()
+  }
+}
+
+async function renderDock(
+  harness: Harness,
+  props: Record<string, unknown>,
+  run: (container: HTMLElement) => void | Promise<void>,
+): Promise<void> {
+  const mounted = await mountComponent(harness.dock.component, props)
+  try {
+    await run(mounted.container)
+  } finally {
+    await mounted.unmount()
   }
 }
 
@@ -298,7 +350,13 @@ function ticket(number: string, title: string, execution: string, state: RunActi
     number,
     title,
     execution,
-    stage: execution === 'done' ? 'ended' : execution === 'pending' ? 'idle' : execution === 'blocked' ? 'person' : 'working',
+    stage: execution === 'done' || execution === 'dropped'
+      ? 'ended'
+      : execution === 'pending' || execution === 'draft'
+        ? 'idle'
+        : execution === 'blocked'
+          ? 'person'
+          : 'working',
     state,
   }
 }
@@ -320,10 +378,11 @@ function runFixture(overrides: Partial<RunActivityRun> = {}): RunActivityRun {
     startedAt: iso(1_800_000_000_000 - 5_000),
     updatedAt: iso(1_800_000_000_000 - 1_000),
     tickets: [
-      ticket('01', 'Ready ticket with a deliberately very long title that must be ellipsized in the row', 'running', 'running'),
+      ticket('01', 'Ready ticket with a deliberately very long title that must be ellipsized in the row', 'pending', 'inactive'),
       ticket('02', 'Blocked ticket', 'blocked', 'attention'),
       ticket('03', 'Review ticket', 'review', 'waiting'),
       ticket('04', 'Done ticket', 'done', 'done'),
+      ticket('05', 'Running ticket', 'running', 'running'),
     ],
     ...overrides,
   }
@@ -518,6 +577,34 @@ test('the orchestrator row summarizes merging with the ticket and elapsed time',
   unsubscribe()
 })
 
+test('the orchestrator row shows the readable merge wait reason while verification holds the lock', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
+    waiting: {
+      reason: 'waiting-integration',
+      requests: [{
+        requestId: 'queue-1',
+        kind: 'integrate',
+        task: '02',
+        status: 'running',
+        startedAt: iso(clock.now() - 7_000),
+        phase: 'waiting',
+        detail: 'waiting: verify-in-progress',
+      }],
+    },
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+
+  const text = snapshot.getSnapshot()[0]!.text
+  assert.match(text, /waiting: verify-in-progress · 7 秒/,
+    'the activity summary names the real wait reason instead of a bare merging row')
+  assert.equal(text.includes('\n'), false, 'the wait reason stays on the one summary line')
+  unsubscribe()
+})
+
 test('the orchestrator row summarizes a queued request by its queue position', async () => {
   const clock = createClock()
   const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({
@@ -637,15 +724,24 @@ test('expands into ticket rows: number, ellipsized title, state icon, 28px heigh
 
   await renderContent(harness, { sessionId: 'session-1', itemId: item.id, t }, (container) => {
     const rows = Array.from(container.querySelectorAll('[data-run-activity-ticket]'))
-    assert.equal(rows.length, 4)
-    assert.deepEqual(rows.map(row => row.getAttribute('data-run-activity-ticket')), [
-      'demo/01', 'demo/02', 'demo/03', 'demo/04',
-    ])
+    assert.equal(rows.length, 5)
+    assert.deepEqual(
+      rows.map(row => row.getAttribute('data-run-activity-ticket')),
+      ['demo/05', 'demo/03', 'demo/02', 'demo/01', 'demo/04'],
+      'the expanded ticket list puts non-terminal tickets first (number descending), then done/dropped (number descending)',
+    )
     assert.deepEqual(rows.map(row => row.getAttribute('data-ticket-state')), [
-      'running', 'attention', 'waiting', 'done',
+      'running', 'waiting', 'attention', 'inactive', 'done',
     ])
-    assert.match(rows[0]!.textContent ?? '', /01/)
-    assert.match(rows[0]!.textContent ?? '', /Ready ticket with a deliberately very long title/)
+    assert.ok(
+      rows.findIndex(row => row.getAttribute('data-run-activity-ticket') === 'demo/01')
+        < rows.findIndex(row => row.getAttribute('data-run-activity-ticket') === 'demo/04'),
+      'a lower-numbered pending ticket still sorts above a done ticket',
+    )
+    const longRow = rows.find(row => row.getAttribute('data-run-activity-ticket') === 'demo/01')
+    assert.ok(longRow, 'the pending long-title ticket row is rendered')
+    assert.match(longRow!.textContent ?? '', /01/)
+    assert.match(longRow!.textContent ?? '', /Ready ticket with a deliberately very long title/)
     for (const row of rows) {
       assert.equal((row as HTMLElement).style.height, '28px', 'every ticket row keeps the 28px height')
       assert.ok(row.querySelector('[data-run-activity-ticket-number]'))
@@ -663,6 +759,199 @@ test('expands into ticket rows: number, ellipsized title, state icon, 28px heigh
     assert.equal(/worker/i.test(text), false, 'no Worker name is rendered in the ticket rows')
     assert.equal(text.includes('orchestrator-session-1'), false)
   })
+  unsubscribe()
+})
+
+test('draft tickets get their own 草稿 · 等你决定 group after the finalised tickets, with the count and the three next steps', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Pending ticket', 'pending', 'inactive'),
+      ticket('02', 'Done ticket', 'done', 'done'),
+      ticket('03', 'Running ticket', 'running', 'running'),
+      ticket('04', 'Dropped ticket', 'dropped', 'canceled'),
+      ticket('05', 'Review ticket', 'review', 'waiting'),
+      ticket('07', 'Draft seven', 'draft', 'inactive'),
+      ticket('06', 'Draft six', 'draft', 'inactive'),
+    ],
+  })])), clock)
+  const harness = createClientContext(mod, 'zh')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  for (const language of ['zh', 'en'] as const) {
+    const dictionary = mod.messages[language]
+    await renderContent(harness, {
+      sessionId: 'session-1',
+      itemId: item.id,
+      t: translator(dictionary),
+    }, (container) => {
+      const groups = Array.from(container.querySelectorAll<HTMLElement>('[data-run-activity-ticket-group]'))
+      assert.deepEqual(
+        groups.map(group => group.getAttribute('data-run-activity-ticket-group')),
+        ['finalised', 'draft'],
+        'the draft group sits after the finalised ticket list',
+      )
+      const finalised = groups[0]!
+      const draft = groups[1]!
+      assert.equal(finalised.hasAttribute('data-run-activity-draft-group'), false)
+      assert.ok(draft.hasAttribute('data-run-activity-draft-group'))
+      assert.deepEqual(
+        Array.from(finalised.querySelectorAll('[data-run-activity-ticket]'))
+          .map(row => row.getAttribute('data-run-activity-ticket')),
+        ['demo/05', 'demo/03', 'demo/01', 'demo/04', 'demo/02'],
+        'the finalised ordering is unchanged: non-terminal first, then descending',
+      )
+      assert.deepEqual(
+        Array.from(draft.querySelectorAll('[data-run-activity-ticket]'))
+          .map(row => row.getAttribute('data-run-activity-ticket')),
+        ['demo/07', 'demo/06'],
+        'the draft tickets are only in the draft group, newest first',
+      )
+      assert.equal(container.querySelectorAll('[data-run-activity-ticket]').length, 7)
+
+      const title = draft.querySelector('[data-run-activity-draft-title]')?.textContent?.trim() ?? ''
+      const nextStep = draft.querySelector('[data-run-activity-draft-next-step]')?.textContent?.trim() ?? ''
+      assert.equal(
+        title,
+        dictionary['activity.tickets.draft.title']!.replace('{count}', '2'),
+        'the draft group title carries the count',
+      )
+      assert.equal(nextStep, dictionary['activity.tickets.draft.nextStep'])
+      assert.equal(draft.getAttribute('aria-label'), title)
+      if (language === 'zh') {
+        assert.match(title, /草稿 · 等你决定（2）/u)
+        assert.match(nextStep, /定稿/u)
+        assert.match(nextStep, /调整/u)
+        assert.match(nextStep, /不做/u)
+      } else {
+        assert.match(title, /Drafts · Awaiting your decision \(2\)/u)
+        assert.match(nextStep, /Finalise/u)
+        assert.match(nextStep, /Adjust/u)
+        assert.match(nextStep, /Don’t do it/u)
+        assert.match(nextStep, /cancel/u)
+      }
+    })
+  }
+  unsubscribe()
+})
+
+test('no draft tickets means no empty draft group; a draft-only run lists the draft group without an empty finalised list', async () => {
+  const clock = createClock()
+
+  const noDraftsMod = loadClient(async () => jsonResponse(readFixture([runFixture()])), clock)
+  const noDraftsHarness = createClientContext(noDraftsMod, 'zh')
+  const noDraftsSnapshot = noDraftsHarness.activity.observe('session-1')
+  const noDraftsUnsubscribe = noDraftsSnapshot.subscribe(() => {})
+  await settle()
+  const noDraftsItem = noDraftsSnapshot.getSnapshot()[0]!
+  await renderContent(noDraftsHarness, {
+    sessionId: 'session-1',
+    itemId: noDraftsItem.id,
+    t: translator(noDraftsMod.messages.zh),
+  }, (container) => {
+    assert.equal(container.querySelector('[data-run-activity-draft-group]'), null, 'no draft means no empty draft group')
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-run-activity-ticket-group]'))
+        .map(group => group.getAttribute('data-run-activity-ticket-group')),
+      ['finalised'],
+    )
+    assert.equal((container.textContent ?? '').includes('等你决定'), false)
+  })
+  noDraftsUnsubscribe()
+
+  const draftOnlyMod = loadClient(async () => jsonResponse(readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Draft one', 'draft', 'inactive'),
+      ticket('02', 'Draft two', 'draft', 'inactive'),
+    ],
+  })])), clock)
+  const draftOnlyHarness = createClientContext(draftOnlyMod, 'en')
+  const draftOnlySnapshot = draftOnlyHarness.activity.observe('session-1')
+  const draftOnlyUnsubscribe = draftOnlySnapshot.subscribe(() => {})
+  await settle()
+  const draftOnlyItem = draftOnlySnapshot.getSnapshot()[0]!
+  await renderContent(draftOnlyHarness, {
+    sessionId: 'session-1',
+    itemId: draftOnlyItem.id,
+    t: translator(draftOnlyMod.messages.en),
+  }, (container) => {
+    assert.equal(container.querySelector('[data-run-activity-ticket-group="finalised"]'), null)
+    assert.equal(container.querySelector('[data-run-activity-tickets-empty]'), null, 'a draft is still a ticket')
+    const draft = container.querySelector<HTMLElement>('[data-run-activity-draft-group]')
+    assert.ok(draft)
+    assert.deepEqual(
+      Array.from(draft.querySelectorAll('[data-run-activity-ticket]'))
+        .map(row => row.getAttribute('data-run-activity-ticket')),
+      ['demo/02', 'demo/01'],
+    )
+    assert.match(draft.querySelector('[data-run-activity-draft-title]')?.textContent ?? '', /Drafts · Awaiting your decision \(2\)/u)
+  })
+  draftOnlyUnsubscribe()
+
+  const emptyMod = loadClient(async () => jsonResponse(readFixture([runFixture({ tickets: [] })])), clock)
+  const emptyHarness = createClientContext(emptyMod, 'en')
+  const emptySnapshot = emptyHarness.activity.observe('session-1')
+  const emptyUnsubscribe = emptySnapshot.subscribe(() => {})
+  await settle()
+  const emptyItem = emptySnapshot.getSnapshot()[0]!
+  await renderContent(emptyHarness, {
+    sessionId: 'session-1',
+    itemId: emptyItem.id,
+    t: translator(emptyMod.messages.en),
+  }, (container) => {
+    assert.equal(container.querySelector('[data-run-activity-tickets-empty]')?.textContent?.trim(), 'No tickets')
+    assert.equal(container.querySelector('[data-run-activity-ticket-group]'), null)
+    assert.equal(container.querySelector('[data-run-activity-draft-group]'), null)
+  })
+  emptyUnsubscribe()
+})
+
+test('the expanded Runs body renders the progress.activity fallback entries with zh and en copy', async () => {
+  const clock = createClock()
+  const activity: NonNullable<RunActivityRun['activity']> = [
+    {
+      at: iso(clock.now() - 4_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      text: '[queue] integrate 02 → verifying (pnpm check) · 4s elapsed',
+    },
+    {
+      at: iso(clock.now() - 3_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      text: '[queue] 02 output: ✓ 512 tests passed · 5s elapsed',
+    },
+  ]
+  const mod = loadClient(async () => jsonResponse(readFixture([waitingRun({ activity })])), clock)
+  const harness = createClientContext(mod, 'en')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+  assert.equal(item.text.includes('✓ 512 tests passed'), false, 'the one-line summary still never names the output tail')
+
+  for (const [language, title, fallbackPattern] of [
+    ['en', 'Waiting progress (fallback)', /not written to the Session event stream/i],
+    ['zh', '等待进度（fallback）', /未写入 Session 事件流/],
+  ] as const) {
+    await renderContent(
+      harness,
+      { sessionId: 'session-1', itemId: item.id, t: translator(mod.messages[language]) },
+      (container) => {
+        assert.ok(container.querySelector('[data-run-activity-progress]'), 'the expanded body shows the fallback log')
+        assert.equal(container.querySelector('[data-run-activity-progress-title]')?.textContent, title)
+        assert.match(container.querySelector('[data-run-activity-progress-fallback]')?.textContent ?? '', fallbackPattern)
+        const entries = Array.from(container.querySelectorAll('[data-run-activity-progress-entry]'))
+        assert.equal(entries.length, 2, 'every recorded progress.activity entry is rendered')
+        assert.deepEqual(entries.map(entry => entry.getAttribute('data-progress-phase')), ['verifying', 'verifying'])
+        assert.match(entries[0]!.textContent ?? '', /integrate 02 → verifying \(pnpm check\) · 4s elapsed/)
+        assert.match(entries[1]!.textContent ?? '', /✓ 512 tests passed/)
+      },
+    )
+  }
   unsubscribe()
 })
 
@@ -725,4 +1014,287 @@ test('expanded stop control confirms twice, then sends the chosen soft or hard s
     assert.deepEqual(request, { action: 'stop', feature: 'demo', mode: 'hard' })
   })
   unsubscribe()
+})
+
+test('the run activity list omits a run whose featureState is flagged archived', async () => {
+  const clock = createClock()
+  const archived = runFixture({ state: { ...runFixture().state!, stage: 'done', flags: ['archived'] } })
+  const mod = loadClient(async () => jsonResponse(readFixture([archived])), clock)
+  const harness = createClientContext(mod)
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  assert.equal(snapshot.getSnapshot().length, 0, 'an archived feature keeps no run activity item')
+  unsubscribe()
+})
+
+test('readTickets orders non-terminal tickets first, then ticket number descending', async () => {
+  const workspace = '/w/run-activity-order'
+  const state = {
+    workspace,
+    features: [{
+      feature: 'demo',
+      hasSpec: true,
+      stage: 'running',
+      flags: [],
+      counts: { total: 8, done: 2, blocked: 1, ready: 1 },
+    }],
+    archived: [],
+  }
+  const run = {
+    workspace,
+    feature: 'demo',
+    planningSessionId: 'session-1',
+    owner: 'session-1',
+    status: 'running',
+    startedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:01:00.000Z',
+    maxConcurrent: 1,
+    tasks: {},
+  }
+  const task = (number: string, execution: string) => ({
+    id: `demo/${number}`,
+    number,
+    title: `${execution} ticket`,
+    execution,
+    stage: 'ended',
+  })
+  const reader = createWorkspaceRunActivityReader({
+    features: { read: async () => state } as never,
+    // The shared Task listing is ticket-number ascending; readTickets reorders.
+    tasks: {
+      list: async () => ({
+        workspace,
+        feature: 'demo',
+        tasks: [
+          task('01', 'pending'),
+          task('02', 'running'),
+          task('03', 'review'),
+          task('04', 'blocked'),
+          task('05', 'needs-decision'),
+          task('06', 'failed'),
+          task('07', 'done'),
+          task('08', 'dropped'),
+        ],
+      }),
+    } as never,
+    runs: {
+      read: async () => ({
+        version: 1,
+        sessions: {},
+        leases: {},
+        runs: { [`${workspace}\u0000demo`]: run },
+      }),
+    } as never,
+    queue: { read: async () => ({ version: 1, workspaces: {} }) } as never,
+  })
+
+  const result = await reader.read({ agent: {} as never, sessionId: 'session-1' })
+  const tickets = result.runs[0]?.tickets ?? []
+  assert.deepEqual(
+    tickets.map(ticket => ticket.id),
+    ['demo/06', 'demo/05', 'demo/04', 'demo/03', 'demo/02', 'demo/01', 'demo/08', 'demo/07'],
+    'pending/running/review/blocked/needs-decision/failed come first (number descending), then dropped/done (number descending)',
+  )
+  assert.ok(
+    tickets.findIndex(ticket => ticket.id === 'demo/01')
+      < tickets.findIndex(ticket => ticket.id === 'demo/07'),
+    'a lower-numbered pending ticket still sorts above a done ticket',
+  )
+})
+
+test('the conversation dock shows the owned active run’s latest wait activity, state, and elapsed time', async () => {
+  const clock = createClock()
+  const activity: NonNullable<RunActivityRun['activity']> = [
+    {
+      at: iso(clock.now() - 5_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      text: '[queue] integrate 45 → verifying (pnpm check) · 5s elapsed',
+    },
+    {
+      at: iso(clock.now() - 3_000),
+      requestId: 'queue-1',
+      phase: 'cleanup',
+      text: '[queue] integrate 45 → cleanup · 3s elapsed — a very long detail that must be truncated with an ellipsis in the dock',
+    },
+  ]
+  const run = waitingRun({ orchestrator: 'session-1', activity })
+  const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  const harness = createClientContext(mod, 'en')
+
+  assert.equal(harness.dock.spec.name, 'conversation.input.dock')
+  assert.equal(harness.dock.spec.id, 'superagent.run.wait')
+  assert.equal(harness.dock.spec.order, 30, 'the dock sits after todo / goal / queue')
+  assert.equal(harness.dock.spec.locale, 'superagent-workbench')
+  assert.equal(harness.dock.spec.label?.(), 'Run wait progress')
+  assert.ok(mod.messages.en['activity.dock.state.waiting-integration'])
+  assert.ok(mod.messages.zh['activity.dock.state.waiting-integration'])
+
+  for (const [language, stateCopy, elapsedCopy] of [
+    ['zh', '等待集成', '7 秒'],
+    ['en', 'Waiting for integration', '7s'],
+  ] as const) {
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages[language]) }, (container) => {
+      const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
+      assert.ok(section, `the dock renders (${language})`)
+      assert.equal(section.getAttribute('data-run-wait-dock'), 'run:demo')
+      assert.equal(section.getAttribute('data-run-wait-dock-state'), 'waiting-integration')
+      const headline = section.querySelector('[data-run-wait-dock-headline]')?.textContent ?? ''
+      assert.match(headline, new RegExp(stateCopy))
+      assert.match(headline, /demo/)
+      assert.match(headline, new RegExp(elapsedCopy))
+      const latest = section.querySelector<HTMLElement>('[data-run-wait-dock-activity]')
+      assert.ok(latest, 'the latest progress.activity line is rendered')
+      assert.match(latest.textContent ?? '', /integrate 45 → cleanup/)
+      assert.equal(latest.getAttribute('title'), activity[1]!.text)
+      assert.equal(latest.style.whiteSpace, 'nowrap')
+      assert.equal(latest.style.overflow, 'hidden')
+      assert.equal(latest.style.textOverflow, 'ellipsis')
+      const history = section.querySelectorAll('[data-run-wait-dock-history-entry]')
+      assert.equal(history.length, 1, 'earlier activity lines fold into the details list')
+      assert.match(history[0]!.textContent ?? '', /verifying \(pnpm check\)/)
+    })
+  }
+  assert.equal(harness.commandCalls.length, 0, 'the dock never sends a Host command')
+})
+
+test('the conversation dock renders nothing without an owned active run', async () => {
+  const clock = createClock()
+  const archived = runFixture({
+    orchestrator: 'session-1',
+    state: { ...runFixture().state!, flags: ['archived'] },
+  })
+  const cases: Array<[string, readonly RunActivityRun[]]> = [
+    ['no run', []],
+    ['another Session owns the run', [runFixture({ orchestrator: 'someone-else' })]],
+    ['waiting for review', [waitingRun({
+      orchestrator: 'session-1',
+      status: 'waiting',
+      runStatus: 'waiting-review',
+      waiting: { reason: 'waiting-review', requests: [] },
+    })]],
+    ['a completed run', [runFixture({ orchestrator: 'session-1', status: 'done', runStatus: 'completed' })]],
+    ['a stopped run', [runFixture({
+      orchestrator: 'session-1',
+      status: 'canceled',
+      runStatus: 'stopped',
+      stopReason: 'soft-stop',
+    })]],
+    ['a needs-decision run', [runFixture({
+      orchestrator: 'session-1',
+      status: 'attention',
+      runStatus: 'needs-decision',
+    })]],
+    ['an archived active run', [archived]],
+  ]
+  for (const [name, runs] of cases) {
+    const mod = loadClient(async () => jsonResponse(readFixture(runs, 'session-1')), clock)
+    const harness = createClientContext(mod)
+    await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.en) }, (container) => {
+      assert.equal(container.querySelector('[data-run-wait-dock]'), null, name)
+    })
+  }
+})
+
+test('the conversation dock shows a running owned run and falls back to the wait summary before any activity is recorded', async () => {
+  const clock = createClock()
+  const run = runFixture({
+    orchestrator: 'session-1',
+    startedAt: iso(clock.now() - 12_000),
+    updatedAt: iso(clock.now() - 1_000),
+  })
+  const mod = loadClient(async () => jsonResponse(readFixture([run], 'session-1')), clock)
+  const harness = createClientContext(mod, 'zh')
+
+  await renderDock(harness, { sessionId: 'session-1', t: translator(mod.messages.zh) }, (container) => {
+    const section = container.querySelector<HTMLElement>('[data-run-wait-dock]')
+    assert.ok(section)
+    assert.equal(section.getAttribute('data-run-wait-dock-state'), 'running')
+    const headline = section.querySelector('[data-run-wait-dock-headline]')?.textContent ?? ''
+    assert.match(headline, /运行中/)
+    assert.match(headline, /12 秒/, 'a running run anchors elapsed at its startedAt')
+    assert.match(
+      section.querySelector('[data-run-wait-dock-activity]')?.textContent ?? '',
+      /等 Worker · 1 个在跑/,
+      'with no recorded activity the panel wait summary is the readable line',
+    )
+    assert.equal(section.querySelector('[data-run-wait-dock-history]'), null)
+  })
+})
+
+test('the dock reads the shared activity route lazily and its registration disposer clears the timer', async () => {
+  const clock = createClock()
+  const calls: FetchCall[] = []
+  const activity: NonNullable<RunActivityRun['activity']> = [
+    {
+      at: iso(clock.now() - 2_000),
+      requestId: 'queue-1',
+      phase: 'verifying',
+      text: '[queue] integrate 45 → verifying',
+    },
+  ]
+  const run = waitingRun({ orchestrator: 'session-1', activity })
+  const mod = loadClient(async (input, init) => {
+    calls.push({ url: input, ...(init === undefined ? {} : { init }) })
+    return jsonResponse(readFixture([run], 'session-1'))
+  }, clock)
+  const harness = createClientContext(mod)
+  assert.equal(calls.length, 0, 'applying the plugin reads nothing by itself')
+  assert.equal(clock.pending(), 0, 'applying the plugin starts no timer')
+
+  const mounted = await mountComponent(harness.dock.component, {
+    sessionId: 'session-1',
+    t: translator(mod.messages.en),
+  })
+  try {
+    assert.equal(calls.length, 1, 'mounting the dock subscribes and reads once')
+    const url = new URL(calls[0]!.url)
+    assert.equal(url.pathname, '/superagent-workbench/api/read')
+    assert.equal(url.searchParams.get('action'), 'activity')
+    assert.equal(url.searchParams.get('sessionId'), 'session-1')
+    assert.equal(calls[0]!.init?.method, 'GET')
+    assert.equal(clock.pending(), 1, 'one shared refresh timer while mounted')
+    assert.match(
+      mounted.container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
+      /7s/,
+    )
+
+    await act(async () => {
+      clock.advance(1_000)
+    })
+    await settle()
+    assert.match(
+      mounted.container.querySelector('[data-run-wait-dock-headline]')?.textContent ?? '',
+      /8s/,
+      'the shared tick refreshes the elapsed label',
+    )
+  } finally {
+    await mounted.unmount()
+  }
+  assert.equal(clock.pending(), 0, 'unmount clears the refresh timer')
+  const afterUnmount = calls.length
+  await act(async () => {
+    clock.advance(1_000)
+  })
+  await settle()
+  assert.equal(calls.length, afterUnmount, 'the unmounted dock starts no more reads')
+
+  const mountedAgain = await mountComponent(harness.dock.component, {
+    sessionId: 'session-1',
+    t: translator(mod.messages.en),
+  })
+  try {
+    assert.equal(clock.pending(), 1)
+    harness.dispose()
+    assert.equal(clock.pending(), 0, 'the registration disposer stops the mounted dock timer')
+    const beforeDispose = calls.length
+    await act(async () => {
+      clock.advance(1_000)
+    })
+    await settle()
+    assert.equal(calls.length, beforeDispose, 'no read survives the registration disposer')
+  } finally {
+    await mountedAgain.unmount()
+  }
 })

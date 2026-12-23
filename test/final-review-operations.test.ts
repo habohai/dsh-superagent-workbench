@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -9,6 +9,8 @@ import {
   FinalReviewError,
   createFinalReviewOperations,
 } from '../src/final-review-operations.js'
+import type { FinalReviewFindingTaskInput } from '../src/final-review-operations.js'
+import { deriveTaskPlanFromTicket } from '../src/scheduling-wake.js'
 import type { FinalReviewRecord, FinalReviewState, FinalReviewStore } from '../src/final-review.js'
 import { finalReviewStateKey } from '../src/final-review.js'
 import type { ExternalIssueCloseOperations } from '../src/external-issue-operations.js'
@@ -28,6 +30,20 @@ import { workspaceRunStateKey } from '../src/workspace-run.js'
 import { noReadyTasksStopMessage } from '../src/workspace-run/plan.js'
 
 const PASS_SUMMARY = 'The completed Tasks match the spec and the repository standards; no findings.'
+
+/** A complete finding-task draft: a review ticket missing any field is refused. */
+function findingTask(
+  title: string,
+  overrides: Partial<FinalReviewFindingTaskInput> = {},
+): FinalReviewFindingTaskInput {
+  return {
+    title,
+    docsDomain: ['runs'],
+    writeScope: ['src/example.ts'],
+    acceptance: ['The finding is resolved and covered by a test.'],
+    ...overrides,
+  }
+}
 
 function task(overrides: Partial<TaskView> = {}): TaskView {
   const number = overrides.number ?? '01'
@@ -425,7 +441,7 @@ test('a findings review on a needs-decision run keeps needs-decision and its old
       verdict: 'findings',
       summary: 'A later review still finds a problem.',
       findings: ['Another concrete finding.'],
-      findingTasks: [{ title: 'Resolve the next finding' }],
+      findingTasks: [findingTask('Resolve the next finding')],
     })
     assert.equal(result.review?.verdict, 'findings')
     assert.equal(result.review?.cycle, 2)
@@ -472,7 +488,7 @@ test('the waiting-review path is unchanged: findings marks needs-decision and re
       verdict: 'findings',
       summary: 'The overall review recorded findings.',
       findings: ['The header test is missing.'],
-      findingTasks: [{ title: 'Add the header test' }],
+      findingTasks: [findingTask('Add the header test')],
     })
     assert.equal(result.review?.verdict, 'findings')
     const run = runOf(h)
@@ -597,7 +613,7 @@ test('a findings review never converges a stopped verification-failed run', asyn
       verdict: 'findings',
       summary: 'The review still finds a gap.',
       findings: ['The header test is missing.'],
-      findingTasks: [{ title: 'Add the header test' }],
+      findingTasks: [findingTask('Add the header test')],
     })
     assert.equal(result.review?.verdict, 'findings')
     const run = runOf(h)
@@ -824,6 +840,31 @@ test('status separates unfinished finalised Tasks from unfinalised drafts', asyn
   }
 })
 
+test('a dropped ticket is a human cancellation and does not block the overall review', async () => {
+  const h = await harness({
+    tasks: [
+      doneTask('01'),
+      task({ number: '02', execution: 'dropped', eligibility: 'not-pending', ready: false }),
+    ],
+  })
+  try {
+    const status = await h.operations.status({ agent: agent(), feature: 'demo' })
+    assert.equal(status.reviewable, true, 'a dropped ticket does not keep the review gate closed')
+    assert.deepEqual([...status.unfinishedTaskIds], [], 'a dropped ticket is not unfinished work')
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'pass',
+      summary: PASS_SUMMARY,
+      findings: [],
+    })
+    assert.equal(result.review?.verdict, 'pass')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
 test('draft -> pending immediately rejoins the review gate and the next pass covers it', async () => {
   const h = await harness({ tasks: [doneTask('01'), draftTask('02')] })
   try {
@@ -881,6 +922,149 @@ test('draft -> pending immediately rejoins the review gate and the next pass cov
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }
+})
+
+test('a review-generated finding ticket carries Docs domain, write scope and acceptance, and its Task Packet covers the files', async () => {
+  const h = await harness({ tasks: [doneTask('01')] })
+  try {
+    const writeScope = ['src/run-activity.ts', 'src/client/run-activity.tsx', 'test/client-run-activity.test.ts']
+    const acceptance = [
+      'Non-terminal tickets sort before done or dropped tickets.',
+      'The client list uses the same ordering.',
+    ]
+    const result = await h.operations.record({
+      agent: agent(),
+      feature: 'demo',
+      reviewer: 'code-review',
+      verdict: 'findings',
+      summary: 'The ordering fix is incomplete.',
+      findings: ['The run activity ordering is wrong in the client component.'],
+      findingTasks: [{
+        title: 'Fix the run activity ordering',
+        whatToBuild: 'Sort tickets in both the reader and the client component.',
+        docsDomain: ['client', 'runs'],
+        writeScope,
+        acceptance,
+      }],
+    })
+    assert.deepEqual(result.createdTaskIds, ['demo/01'])
+    const ticketPath = join(h.root, '.scratch', 'demo', 'issues', '01-fix-the-run-activity-ordering.md')
+    const content = await readFile(ticketPath, 'utf8')
+    assert.match(content, /^\*\*Docs domain:\*\* client, runs$/m)
+    assert.match(
+      content,
+      /^\*\*写范围：\*\* `src\/run-activity\.ts`、`src\/client\/run-activity\.tsx`、`test\/client-run-activity\.test\.ts`$/m,
+    )
+    assert.match(content, /^## 验收$/m)
+    for (const criterion of acceptance) assert.ok(content.includes(`- [ ] ${criterion}`))
+
+    const derived = deriveTaskPlanFromTicket({
+      feature: 'demo',
+      taskId: 'demo/01',
+      title: 'Fix the run activity ordering',
+      content,
+      repoSlots: ['dsh-superagent-workbench'],
+    })
+    assert.equal(derived.kind, 'plan', 'the review-generated ticket derives a complete Task Packet')
+    if (derived.kind !== 'plan') return
+    assert.deepEqual(derived.plan.acceptance, acceptance)
+    assert.deepEqual(derived.plan.repos[0]?.writablePaths, [...writeScope].sort())
+    assert.ok(
+      derived.plan.repos[0]?.writablePaths.includes('src/client/run-activity.tsx'),
+      'the derived writablePaths cover every file the ticket mentions',
+    )
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('a findingTask missing Docs domain, write scope or acceptance is refused before any ticket is written', async () => {
+  const complete = {
+    title: 'Complete the finding',
+    whatToBuild: 'Fix the finding.',
+    docsDomain: ['runs'],
+    writeScope: ['src/widget.ts'],
+    acceptance: ['The finding is fixed and covered by a test.'],
+  }
+  const omissions: Array<[keyof typeof complete, Record<string, unknown>]> = [
+    ['docsDomain', { ...complete, docsDomain: undefined }],
+    ['writeScope', { ...complete, writeScope: undefined }],
+    ['acceptance', { ...complete, acceptance: undefined }],
+    ['docsDomain', { ...complete, docsDomain: [] }],
+    ['writeScope', { ...complete, writeScope: [] }],
+    ['acceptance', { ...complete, acceptance: [] }],
+  ]
+  for (const [field, draft] of omissions) {
+    const h = await harness({ tasks: [doneTask('01')] })
+    try {
+      await assert.rejects(
+        h.operations.record({
+          agent: agent(),
+          feature: 'demo',
+          reviewer: 'code-review',
+          verdict: 'findings',
+          summary: 'A review finding needs a follow-up Task.',
+          findings: ['The header validation is missing.'],
+          findingTasks: [draft as unknown as FinalReviewFindingTaskInput],
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof FinalReviewError)
+          assert.equal(error.code, 'invalid-finding-task')
+          assert.match(error.message, new RegExp(field))
+          assert.match(error.message, /required|non-empty/)
+          return true
+        },
+      )
+      assert.deepEqual(h.reviewState.reviews, {}, 'the refused review records nothing')
+      await assert.rejects(readdir(join(h.root, '.scratch', 'demo', 'issues')),
+        'no ticket is written for a refused findingTask')
+    } finally {
+      await rm(h.root, { recursive: true, force: true })
+    }
+  }
+
+  const malformed: Array<[string, Record<string, unknown>, RegExp]> = [
+    ['docsDomain', { ...complete, docsDomain: ['unknown-domain'] }, /unknown domain/],
+    ['writeScope', { ...complete, writeScope: ['README.md'] }, /repository-relative path/],
+    ['writeScope', { ...complete, writeScope: ['../outside.ts'] }, /repository-relative path/],
+    ['writeScope', { ...complete, writeScope: ['src/*.ts'] }, /repository-relative path/],
+    ['acceptance', { ...complete, acceptance: ['   '] }, /non-empty/],
+  ]
+  for (const [field, draft, reason] of malformed) {
+    const h = await harness({ tasks: [doneTask('01')] })
+    try {
+      await assert.rejects(
+        h.operations.record({
+          agent: agent(),
+          feature: 'demo',
+          reviewer: 'code-review',
+          verdict: 'findings',
+          summary: 'A review finding needs a follow-up Task.',
+          findings: ['The header validation is missing.'],
+          findingTasks: [draft as unknown as FinalReviewFindingTaskInput],
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof FinalReviewError)
+          assert.equal(error.code, 'invalid-finding-task')
+          assert.match(error.message, new RegExp(field))
+          assert.match(error.message, reason)
+          return true
+        },
+      )
+      assert.deepEqual(h.reviewState.reviews, {}, 'the refused review records nothing')
+    } finally {
+      await rm(h.root, { recursive: true, force: true })
+    }
+  }
+})
+
+test('the no-ready-tasks stop message does not call a dropped ticket unfinished', () => {
+  const message = noReadyTasksStopMessage([
+    doneTask('01'),
+    task({ number: '02', execution: 'dropped', eligibility: 'not-pending', ready: false }),
+  ])
+  assert.doesNotMatch(message, /unfinished Tasks exist/)
+  assert.doesNotMatch(message, /demo\/02 \(dropped\)/)
 })
 
 test('the no-ready-tasks stop message names the draft count and set_execution next step', () => {

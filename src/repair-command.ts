@@ -172,8 +172,12 @@ export interface RepairReportDeps {
 
 /** Runtime seams the `superagent_repair` tool needs for both actions. */
 export interface WorkspaceRepairDeps extends RepairReportDeps {
-  /** The Workspace binding; only the bound Domain Lead may settle. */
-  workspace: Pick<WorkspaceOperations, 'requireBoundMain'>
+  /**
+   * The Workspace binding; only the bound Domain Lead may settle. The panel's
+   * approve / reject command lists the Workspace records to resolve the owning
+   * Domain Lead of a request it is about to settle.
+   */
+  workspace: Pick<WorkspaceOperations, 'requireBoundMain' | 'list'>
   /** The repair-request ledger; `run` is the settle write seam. */
   repairRequests: {
     read(): Promise<RepairRequestState>
@@ -203,6 +207,18 @@ export interface SettleWorkspaceRepairRequestInput {
   /** Optional evidence reference (path, commit or link). */
   reference?: string
   signal?: AbortSignal
+  now?: number
+}
+
+/** Input for one human approve / reject decision submitted from the panel. */
+export interface SettleRepairRequestFromPanelInput {
+  /** Id of the open request to settle. */
+  requestId: string
+  /** `accepted` (approve) or `rejected` (reject); only these two are offered. */
+  status: string
+  /** Non-empty resolution note recorded with the settle. */
+  resolution: string
+  /** Optional clock seam for deterministic tests. */
   now?: number
 }
 
@@ -360,22 +376,36 @@ export async function readRepairReport(
   })
 }
 
+/** One resolved settle write: the acting Domain Lead and its Workspace facts. */
+interface SettleRepairRequestWrite {
+  requestId: string
+  status: string
+  resolution: string
+  reference?: string
+  now?: number
+  /** Canonical Workspace root the owning Domain Lead is bound to. */
+  workspaceRoot: string
+  /** The Workspace record's recorded Domain Lead Session id. */
+  planningSessionId: string | undefined
+  /** Session id recorded as `settledBy`. */
+  sessionId: string
+}
+
 /**
- * Settle one open repair request through the one write path the tool exposes.
+ * The one settle write: validate the input, move the open request through
+ * `settleRepairRequest`, and notify the Portfolio Controller best effort.
  *
- * The caller must be the bound Workspace Domain Lead: `requireBoundMain`
- * resolves the Workspace from the Session's working directory and verifies the
- * record's `planningSessionId`. A request that belongs to a different Workspace is
- * refused even when the same Session id is the Domain Lead elsewhere. The
- * ledger read-modify-write is serialized by `RepairRequestStore.run`, so a
- * refusal leaves the file untouched.
- * @param deps - the Workspace binding and the repair-request ledger.
- * @param input - the caller, the request id, the terminal status and the note.
+ * Both the Domain Lead's `superagent_repair` settle action and the panel's
+ * approve / reject command end here, so the two entries write exactly the same
+ * ledger transition (accepted / rejected plus the resolution) and emit the
+ * same reverse notification.
+ * @param deps - the repair-request ledger and the optional notification seam.
+ * @param input - the request, terminal status, note and acting Domain Lead.
  * @returns the settled request.
  */
-export async function settleWorkspaceRepairRequest(
+async function settleWorkspaceRepairRequestAs(
   deps: WorkspaceRepairDeps,
-  input: SettleWorkspaceRepairRequestInput,
+  input: SettleRepairRequestWrite,
 ): Promise<RepairRequest> {
   const id = typeof input.requestId === 'string' ? input.requestId.trim() : ''
   if (id === '') {
@@ -388,26 +418,21 @@ export async function settleWorkspaceRepairRequest(
       'resolution must be a non-empty settle note; the Domain Lead records why the request was accepted, rejected or marked stale.',
     )
   }
-  const bound = await deps.workspace.requireBoundMain({
-    agent: input.agent,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  })
-  const sessionId = String(input.agent.id)
   const settled = await deps.repairRequests.run(async (state) => {
     const existing = state.requests[id]
-    if (existing !== undefined && existing.workspace !== bound.workspace.root) {
+    if (existing !== undefined && existing.workspace !== input.workspaceRoot) {
       throw new RepairRequestError(
         'wrong-workspace-planning-session',
-        `Repair request ${id} belongs to Workspace ${existing.workspace}, not ${bound.workspace.root}; `
+        `Repair request ${id} belongs to Workspace ${existing.workspace}, not ${input.workspaceRoot}; `
           + 'only the owning Workspace Domain Lead may settle it.',
-        { workspace: existing.workspace, boundWorkspace: bound.workspace.root },
+        { workspace: existing.workspace, boundWorkspace: input.workspaceRoot },
       )
     }
     return settleRepairRequest(state, {
       id,
       status: input.status,
-      actor: { role: REPAIR_REQUEST_SETTLE_ROLE, sessionId },
-      workspaceMainSessionId: bound.workspace.planningSessionId,
+      actor: { role: REPAIR_REQUEST_SETTLE_ROLE, sessionId: input.sessionId },
+      workspaceMainSessionId: input.planningSessionId,
       resolution,
       ...(input.reference === undefined ? {} : { reference: input.reference }),
       ...(input.now === undefined ? {} : { now: input.now }),
@@ -428,6 +453,116 @@ export async function settleWorkspaceRepairRequest(
     }
   }
   return settled
+}
+
+/**
+ * Settle one open repair request through the one write path the tool exposes.
+ *
+ * The caller must be the bound Workspace Domain Lead: `requireBoundMain`
+ * resolves the Workspace from the Session's working directory and verifies the
+ * record's `planningSessionId`. A request that belongs to a different Workspace is
+ * refused even when the same Session id is the Domain Lead elsewhere. The
+ * ledger read-modify-write is serialized by `RepairRequestStore.run`, so a
+ * refusal leaves the file untouched.
+ * @param deps - the Workspace binding and the repair-request ledger.
+ * @param input - the caller, the request id, the terminal status and the note.
+ * @returns the settled request.
+ */
+export async function settleWorkspaceRepairRequest(
+  deps: WorkspaceRepairDeps,
+  input: SettleWorkspaceRepairRequestInput,
+): Promise<RepairRequest> {
+  const bound = await deps.workspace.requireBoundMain({
+    agent: input.agent,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  return await settleWorkspaceRepairRequestAs(deps, {
+    requestId: input.requestId,
+    status: input.status,
+    resolution: input.resolution,
+    ...(input.reference === undefined ? {} : { reference: input.reference }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+    workspaceRoot: bound.workspace.root,
+    planningSessionId: bound.workspace.planningSessionId,
+    sessionId: String(input.agent.id),
+  })
+}
+
+/**
+ * Settle one open repair request from the panel's human approve / reject
+ * control. It is the same write as the `superagent_repair` settle action —
+ * `settleWorkspaceRepairRequestAs` above owns the ledger transition and the
+ * reverse notification — but the actor is resolved from the Workspace record
+ * of the request rather than from the calling Session's working directory,
+ * because the panel may be open in the Portfolio Controller Session (which is
+ * never bound to a Workspace) or in the owning Domain Lead Session.
+ *
+ * Only the panel's two human decisions are accepted here: `accepted` and
+ * `rejected`. `stale` stays on the Domain Lead tool. The recorded `settledBy`
+ * is the Workspace record's `planningSessionId`, the only actor the ledger
+ * calls the owning Domain Lead; a Workspace with no recorded Domain Lead is
+ * refused readably. An empty resolution is refused before any ledger write.
+ * @param deps - the Workspace listing, repair-request ledger and notifier.
+ * @param input - the request id, accepted / rejected decision and note.
+ * @returns the settled request.
+ */
+export async function settleRepairRequestFromPanel(
+  deps: WorkspaceRepairDeps,
+  input: SettleRepairRequestFromPanelInput,
+): Promise<RepairRequest> {
+  const id = typeof input.requestId === 'string' ? input.requestId.trim() : ''
+  if (id === '') {
+    throw new RepairRequestError('invalid-request', 'requestId must be a non-empty repair-request id.')
+  }
+  const status = typeof input.status === 'string' ? input.status.trim() : ''
+  if (status !== 'accepted' && status !== 'rejected') {
+    throw new RepairRequestError(
+      'invalid-request',
+      'The panel approve / reject control settles a repair request only as accepted or rejected; '
+        + 'use superagent_repair settle for stale.',
+    )
+  }
+  const resolution = typeof input.resolution === 'string' ? input.resolution.trim() : ''
+  if (resolution === '') {
+    throw new RepairRequestError(
+      'invalid-request',
+      'resolution must be a non-empty settle note; the Domain Lead records why the request was accepted, rejected or marked stale.',
+    )
+  }
+  const state = await deps.repairRequests.read()
+  const existing = state.requests[id]
+  if (existing === undefined) {
+    throw new RepairRequestError('request-not-found', `No repair request ${JSON.stringify(id)} is recorded.`)
+  }
+  const listing = await deps.workspace.list()
+  const workspace = listing.workspaces.find(candidate => candidate.root === existing.workspace)
+  if (workspace === undefined) {
+    throw new RepairRequestError(
+      'wrong-workspace-planning-session',
+      `Repair request ${id} belongs to Workspace ${existing.workspace}, which is not a known Workspace record; `
+        + 'only the owning Workspace Domain Lead may settle it.',
+      { workspace: existing.workspace },
+    )
+  }
+  const planningSessionId = typeof workspace.planningSessionId === 'string'
+    ? workspace.planningSessionId.trim()
+    : ''
+  if (planningSessionId === '') {
+    throw new RepairRequestError(
+      'wrong-workspace-planning-session',
+      `Workspace ${existing.workspace} has no recorded Domain Lead Session, so its repair requests cannot be settled.`,
+      { workspace: existing.workspace },
+    )
+  }
+  return await settleWorkspaceRepairRequestAs(deps, {
+    requestId: id,
+    status,
+    resolution,
+    ...(input.now === undefined ? {} : { now: input.now }),
+    workspaceRoot: existing.workspace,
+    planningSessionId,
+    sessionId: planningSessionId,
+  })
 }
 
 function settledLine(example: RepairReportSettledExample | undefined): string {
@@ -589,7 +724,7 @@ const REPAIR_TOOL_RESULT_SCHEMA = {
  * @param ctx - real DSH Host context.
  * @param deps - the Workspace binding, the `need_you` scan and the ledger.
  */
-export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): void {
+export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepairDeps): WorkspaceRepairDeps {
   // The settle path gets the Host reverse notifier by default: the settle is
   // already written, so every notification failure is caught and logged in the
   // durable journal. Tests may inject their own `notifySettled` seam.
@@ -683,4 +818,8 @@ export function registerWorkspaceRepairTools(ctx: Context, deps: WorkspaceRepair
     denialReason: 'Worker and subagent Sessions never receive the repair report or the settle action; only the bound Workspace Domain Lead can read and settle repair requests.',
     denialInfo: { name: 'SuperagentError', code: 'WORKER_REPAIR_FORBIDDEN' },
   })
+  // The effective deps carry the wired reverse notifier. The panel's
+  // approve / reject command reuses them, so a human settle notifies the
+  // Portfolio Controller through the same notifier and journal as the tool.
+  return settleDeps
 }

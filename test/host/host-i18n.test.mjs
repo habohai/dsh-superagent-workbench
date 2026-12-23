@@ -47,7 +47,15 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.deepEqual(workspace.parameters.properties.action.enum, [
       'list', 'inspect', 'detect', 'create', 'import', 'enter', 'release', 'add-repositories',
       'migrate', 'archive-feature', 'unarchive-feature', 'run-requirement',
+      'get-verify-config', 'set-verify-config',
     ], 'the action enum lists every Host operation')
+    assert.deepEqual(
+      workspace.parameters.properties.timing.enum,
+      ['each', 'closeout'],
+      'the timing parameter exposes the two verification timings',
+    )
+    assert.match(workspace.parameters.properties.reason.description, CJK, 'the verify-config reason description is Chinese')
+    assert.match(workspace.parameters.properties.repos.description, CJK, 'the verify-config repos description is Chinese')
     assert.deepEqual(
       workspace.parameters.properties.binding.enum,
       ['reuse', 'new'],
@@ -67,12 +75,26 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
       'the notify source enum lets the Host refuse an agent subscription',
     )
 
+    const status = tools.find(tool => tool.name === 'superagent_status')
+    assert.ok(status, 'the status tool is registered')
+    assert.match(status.description, /verify/, 'the Chinese status description names the verify visibility')
+    assert.match(status.description, /未配置/, 'the Chinese status description carries the unconfigured copy')
+
     const task = tools.find(tool => tool.name === 'superagent_task')
     assert.equal(task.name, 'superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'),
       'the task action enum exposes the single-ticket cancel')
+    assert.ok(task.parameters.properties.action.enum.includes('retry'),
+      'the task action enum exposes the failed-ticket retry')
     assert.equal(typeof task.parameters.properties.reason?.description, 'string')
     assert.match(task.parameters.properties.reason.description, CJK)
+    assert.match(task.description, /验证分层/, 'the Chinese task description carries the verification layers')
+    assert.match(task.description, /Worker 只跑与改动相关的测试和 build\/typecheck/)
+    assert.match(task.description, /Host 按 verify 配置在集成后跑全量验证/)
+    assert.match(task.description, /closeout/)
+    assert.match(task.parameters.properties.evidence.description, /验证分层/, 'the Chinese evidence description carries the verification layers')
+    assert.match(task.parameters.properties.evidence.description, /不要重复跑该仓库的全量验证/)
+    assert.match(task.parameters.properties.evidence.description, /verify\.timing 为 closeout 时/)
 
     const repair = tools.find(tool => tool.name === 'superagent_repair')
     assert.equal(repair.name, 'superagent_repair')
@@ -84,15 +106,37 @@ test('Host tool, skill and command descriptions follow a stored Chinese locale',
     assert.deepEqual(repair.parameters.properties.action.enum, ['read', 'settle'])
     assert.deepEqual(repair.parameters.properties.status.enum, ['accepted', 'rejected', 'stale'])
 
+    const portfolio = tools.find(tool => tool.name === 'superagent_portfolio')
+    assert.ok(portfolio, 'the portfolio tool is registered')
+    assert.deepEqual(
+      portfolio.parameters.properties.owner.enum,
+      ['human', 'domain-lead'],
+      'need_you exposes the optional owner filter with the two owner values',
+    )
+    assert.match(portfolio.parameters.properties.owner.description, CJK, 'the owner filter description is Chinese')
+    assert.match(portfolio.description, /owner/, 'the Chinese tool description names the owner filter')
+
     const skills = (await host.ctx.skills.list()).filter(skill => skill.name.startsWith('workspace-'))
     assert.equal(skills.length, 7)
     for (const skill of skills) {
       assert.match(skill.description, CJK, `${skill.name} description is Chinese`)
     }
+    const toTickets = await host.ctx.skills.get('workspace-to-tickets')
+    assert.ok(toTickets, 'the workspace-to-tickets skill is registered')
+    assert.match(toTickets.content, /## 验收/u, 'the ticket template requires the ## 验收 heading')
+    assert.match(toTickets.content, /Acceptance must use the\s+`## 验收` second-level heading/u,
+      'the skill copy says acceptance must use the ## 验收 second-level heading')
 
     const command = host.ctx.commands.find(undefined, 'superagent-workspace')
     assert.ok(command)
     assert.match(command.description, CJK)
+
+    const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
+    assert.ok(authorityCommand, 'the human-only authority command is registered')
+    assert.match(authorityCommand.description, CJK)
+    assert.match(authorityCommand.description, /mode/u, 'the description names the union grant mode')
+    assert.match(authorityCommand.description, /union/u)
+    assert.match(authorityCommand.description, /scope/u, 'the description names the scoped revoke')
 
     const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
     assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), '编排者 · demo')
@@ -107,9 +151,21 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
   try {
     const workspace = host.ctx.tools.get('superagent_workspace')
     assert.match(workspace.description, /^Recognize, create, import/)
+    const status = host.ctx.tools.get('superagent_status')
+    assert.match(status.description, /verify/, 'the English status description names the verify visibility')
+    assert.match(status.description, /unconfigured/, 'the English status description carries the unconfigured copy')
     const task = host.ctx.tools.get('superagent_task')
     assert.ok(task.parameters.properties.action.enum.includes('cancel'))
+    assert.ok(task.parameters.properties.action.enum.includes('retry'),
+      'the task action enum exposes the failed-ticket retry in the default locale')
     assert.match(task.parameters.properties.reason.description, /drop the Task/u)
+    assert.match(task.description, /Verification layers/, 'the English task description carries the verification layers')
+    assert.match(task.description, /Worker runs only the tests relevant to its change plus build\/typecheck/)
+    assert.match(task.description, /Host runs full verification per verify config after integration/)
+    assert.match(task.description, /closeout/)
+    assert.match(task.parameters.properties.evidence.description, /Verification layers/, 'the English evidence description carries the verification layers')
+    assert.match(task.parameters.properties.evidence.description, /do not repeat that repository's full verification/)
+    assert.match(task.parameters.properties.evidence.description, /closeout/)
     const notify = host.ctx.tools.get('superagent_notify')
     assert.match(notify.description, /^Manage Superagent progress-notification subscriptions/)
     assert.equal(descriptions(notify.parameters).some(description => CJK.test(description)), false)
@@ -117,6 +173,19 @@ test('Host descriptions stay English without a stored Chinese locale', async () 
     assert.match(workspace.parameters.properties.binding.description, /reuse.*new/i)
     const skill = (await host.ctx.skills.list()).find(entry => entry.name === 'workspace-init')
     assert.match(skill.description, /^Initialize a Superagent Workbench Workspace/)
+    const portfolio = host.ctx.tools.get('superagent_portfolio')
+    assert.deepEqual(portfolio.parameters.properties.owner.enum, ['human', 'domain-lead'])
+    assert.match(portfolio.parameters.properties.owner.description, /human/i)
+    assert.match(portfolio.parameters.properties.owner.description, /domain-lead/i)
+    assert.equal(CJK.test(portfolio.parameters.properties.owner.description), false, 'the owner description stays English')
+    assert.match(portfolio.description, /owner/i)
+
+    const authorityCommand = host.ctx.commands.find(undefined, 'superagent-authority')
+    assert.ok(authorityCommand, 'the human-only authority command is registered')
+    assert.match(authorityCommand.description, /mode/u, 'the description names the union grant mode')
+    assert.match(authorityCommand.description, /union/u)
+    assert.match(authorityCommand.description, /scope/u, 'the description names the scoped revoke')
+    assert.equal(CJK.test(authorityCommand.description), false, 'the authority command description stays English')
 
     const labels = await import(pathToFileURL(join(host.workspace, 'lib', 'subagent-labels.js')).href)
     assert.equal(labels.orchestratorActivationLabel(host.ctx, 'demo'), 'Orchestrator · demo')

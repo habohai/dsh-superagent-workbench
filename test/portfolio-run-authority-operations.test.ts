@@ -103,12 +103,20 @@ test('the human command grants, reads, and revokes the one run authority record'
       })
       assert.equal(runAuthorityCovers(granted.authority, root, 'alpha'), true)
       assert.match(granted.message, /never expires/u)
+      assert.deepEqual(granted.workspaces, [{ root, title: 'Authority fixture' }],
+        'the result carries the titles the console needs for the shared short id')
+      assert.match(granted.message, /Authority fixture\.alpha/u,
+        'the readable grant message uses the workspace-dispatch short id')
+      assert.equal(granted.message.includes(`${root} alpha`), false,
+        'the grant message no longer repeats the absolute root for the pair')
 
       // The panel status read returns the same record and the open items.
       const status = await operations.status()
       assert.equal(status.authority?.id, granted.authority.id)
       assert.deepEqual(status.openDecisions, [...PORTFOLIO_RUN_AUTHORITY_OPEN_DECISIONS])
       assert.equal(status.openDecisions.length, 5)
+      assert.deepEqual(status.workspaces, [{ root, title: 'Authority fixture' }])
+      assert.match(status.message, /Authority fixture\.alpha/u)
 
       // A second human command replaces the one record (no accumulation).
       const replaced = await operations.grant({

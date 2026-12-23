@@ -29,6 +29,7 @@ import {
   ticketActivityStatusOf,
 } from './run-activity-contract.js'
 import type {
+  RunActivityProgressEntry,
   RunActivityRun,
   RunActivityTicket,
   RunActivityWaiting,
@@ -37,6 +38,7 @@ import type {
 } from './run-activity-contract.js'
 import { WorkspaceRunStore } from './workspace-run.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
+import { RUN_PROGRESS_ACTIVITY_LIMIT } from './workspace-run/plan.js'
 import type { TaskOperations } from './task-operations.js'
 
 /** Input of one run activity read. */
@@ -88,14 +90,20 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
         readOrEmpty(() => runs.read(), { runs: {} } as Awaited<ReturnType<typeof runs.read>>),
         readOrEmpty(() => queue.read(), { version: 1, workspaces: {} } as Awaited<ReturnType<typeof queue.read>>),
       ])
-      const projectionByFeature = new Map(
-        [...workspaceState.features, ...workspaceState.archived].map(feature => [feature.feature, feature]),
-      )
+      // An archived feature is cold storage, not active work: a surviving run
+      // record for it must not keep it in the run activity list. Its
+      // projection is left out of the lookup map as well, so no path can
+      // fall back to showing the archived state.
+      const projectionByFeature = new Map(workspaceState.features.map(feature => [feature.feature, feature]))
+      const archivedFeatures = new Set(workspaceState.archived.map(feature => feature.feature))
       const queueRequests = indexQueueRequests(queueState)
       const queuePositionById = indexQueuePositions(queueState)
 
+      // The run list stays newest-updated first; the feature name only breaks
+      // a timestamp tie so the order is total and deterministic.
       const related = Object.values(runState.runs)
         .filter(run => run.workspace === root)
+        .filter(run => !archivedFeatures.has(run.feature))
         .filter(run => run.planningSessionId === input.sessionId || run.owner === input.sessionId)
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || left.feature.localeCompare(right.feature))
 
@@ -104,6 +112,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
         const projection = projectionByFeature.get(run.feature)
         const tickets = await readTickets(sources.tasks, input, run)
         const waiting = waitingOf(run, queueRequests, queuePositionById)
+        const activity = progressActivityOf(run)
         items.push({
           id: `run:${run.feature}`,
           feature: run.feature,
@@ -122,6 +131,7 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
           ...(run.waitReason === undefined ? {} : { waitReason: run.waitReason }),
           ...(run.stopMessage === undefined ? {} : { stopMessage: run.stopMessage }),
           ...(waiting === undefined ? {} : { waiting }),
+          ...(activity.length === 0 ? {} : { activity }),
           tickets,
         })
       }
@@ -131,13 +141,36 @@ export function createWorkspaceRunActivityReader(sources: WorkspaceRunActivitySo
 }
 
 /**
+ * Copy the detailed queue-waiting progress lines of a run record for the
+ * panel, keeping only valid entries and the newest bounded slice. The lines
+ * stay a fallback for the orchestrator Session event stream: they are read
+ * from `run.progress.activity`, never appended as a Session event.
+ * @param run - the run record.
+ * @returns bounded valid progress entries, oldest first.
+ */
+function progressActivityOf(run: WorkspaceRunRecord): RunActivityProgressEntry[] {
+  const raw = run.progress?.activity
+  if (!Array.isArray(raw)) return []
+  const entries: RunActivityProgressEntry[] = []
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object') continue
+    const { at, requestId, phase, text } = entry as Partial<RunActivityProgressEntry>
+    if (typeof at !== 'string' || typeof requestId !== 'string' || typeof phase !== 'string' || typeof text !== 'string') continue
+    entries.push({ at, requestId, phase, text })
+  }
+  return entries.slice(-RUN_PROGRESS_ACTIVITY_LIMIT)
+}
+
+/**
  * Read the ticket rows of one run from the same Task list the feature-state
  * projection reads. Tickets are display rows only: their list never changes
  * the run count (one item per run) and their states never feed the run state.
  * @param tasks - shared Task listing.
  * @param input - acting Agent and read signal.
  * @param run - the run whose feature owns the tickets.
- * @returns the ticket rows, empty when the feature has no readable tickets.
+ * @returns the ticket rows with non-terminal tickets first and the highest
+ * ticket number on top of each group, empty when the feature has no readable
+ * tickets.
  */
 async function readTickets(
   tasks: WorkspaceRunActivitySources['tasks'],
@@ -150,20 +183,35 @@ async function readTickets(
       feature: run.feature,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
-    return listed.tasks.map(task => ({
-      id: task.id,
-      number: task.number,
-      title: task.title,
-      execution: task.execution,
-      stage: task.stage,
-      state: ticketActivityStatusOf(task.execution),
-    }))
+    return listed.tasks
+      .map(task => ({
+        id: task.id,
+        number: task.number,
+        title: task.title,
+        execution: task.execution,
+        stage: task.stage,
+        state: ticketActivityStatusOf(task.execution),
+      }))
+      // Non-terminal tickets first, then newest first inside each group: the
+      // Task listing is ticket-number ascending, while a run's ticket progress
+      // reads top-down with the highest number on top. done / dropped are the
+      // terminal executions; everything else is still work.
+      .sort((left, right) => (
+        terminalTicketRank(left.execution) - terminalTicketRank(right.execution)
+        || right.number.localeCompare(left.number, undefined, { numeric: true })
+        || left.id.localeCompare(right.id)
+      ))
   } catch (error) {
     if (input.signal?.aborted === true) throw error
     // A feature directory removed while its run record survives, or a ticket
     // that no longer parses, must not hide the run row itself.
     return []
   }
+}
+
+/** Terminal ticket executions sort after every non-terminal one. */
+function terminalTicketRank(execution: string): number {
+  return execution === 'done' || execution === 'dropped' ? 1 : 0
 }
 
 /**

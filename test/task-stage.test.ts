@@ -3,16 +3,23 @@ import { test } from 'node:test'
 import {
   TASK_STAGES,
   TASK_WAITING_ON_KINDS,
+  authorizationNeedYouRow,
   conflictingReportNeeds,
+  CONTRACT_TAG_MISSING_ROW_PREFIX,
   deriveTaskStage,
   deriveWaitingOn,
+  derivedNeedYouRowOwner,
   executionStateForReportStatus,
   latestWorkerReportEntry,
   normalizeWaitingOn,
   needYouRowHint,
   needYouTicketKind,
+  ORCHESTRATOR_FAILURE_ROW_PREFIX,
+  ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX,
+  orchestratorFailureNeedYouRow,
   runDispatchFailedNeedYouRow,
   RUN_DISPATCH_FAILED_ROW_PREFIX,
+  runNeedsDecisionNeedYouRow,
 } from '../src/task-stage.js'
 import type { ExecutionEntry } from '../src/task-tickets.js'
 
@@ -306,6 +313,35 @@ test('a run that stopped before dispatch derives a blocked need-you row carrying
   assert.match(fallback.message, /stopped before dispatch/i)
 })
 
+test('only the orchestrator-failure derived row is owned by a human; its sibling derived rows stay domain-lead', () => {
+  for (const kind of ['launch-failed', 'run-start-failed', 'model-error'] as const) {
+    const row = orchestratorFailureNeedYouRow({ feature: 'demo', kind, message: 'the orchestrator could not run' })
+    assert.equal(row.id, `${ORCHESTRATOR_FAILURE_ROW_PREFIX}demo`, `${kind}: the real failure row id`)
+    assert.equal(derivedNeedYouRowOwner(row.id), 'human', `${kind}: the real failure row goes to 待你处理`)
+  }
+  const reportMissing = orchestratorFailureNeedYouRow({
+    feature: 'demo',
+    kind: 'report-missing',
+    message: 'the orchestrator finished without a report',
+  })
+  assert.equal(reportMissing.id, `${ORCHESTRATOR_REPORT_MISSING_ROW_PREFIX}demo`)
+  assert.equal(derivedNeedYouRowOwner(reportMissing.id), 'domain-lead')
+  const tagMissing = orchestratorFailureNeedYouRow({
+    feature: 'demo',
+    kind: 'contract-tag-missing',
+    message: 'the contract repository has no contract tag',
+  })
+  assert.equal(tagMissing.id, `${CONTRACT_TAG_MISSING_ROW_PREFIX}demo`)
+  assert.equal(derivedNeedYouRowOwner(tagMissing.id), 'domain-lead')
+
+  const runDecision = runNeedsDecisionNeedYouRow({ feature: 'demo', message: 'the overall review recorded findings' })
+  assert.equal(derivedNeedYouRowOwner(runDecision.id), 'domain-lead')
+  const dispatchFailed = runDispatchFailedNeedYouRow({ feature: 'demo', message: 'the worktree is not clean' })
+  assert.equal(dispatchFailed.id, `${RUN_DISPATCH_FAILED_ROW_PREFIX}demo`)
+  assert.equal(derivedNeedYouRowOwner(dispatchFailed.id), 'domain-lead')
+  assert.equal(derivedNeedYouRowOwner('verify-lock-stalled:request-1'), 'domain-lead')
+})
+
 test('a dropped ticket is terminal and never a person row or a self-healing wait', () => {
   assert.deepEqual(deriveTaskStage({ execution: 'dropped' }), { stage: 'ended' })
   assert.deepEqual(
@@ -329,4 +365,44 @@ test('the prerequisite-dropped blocked cause has its own need-you guidance', () 
   )
   assert.match(needYouRowHint('prerequisite-dropped', 'zh'), /前置票已取消/u)
   assert.match(needYouRowHint('prerequisite-dropped', 'en'), /prerequisite was cancelled/u)
+})
+
+test('the authorization need-you row names the ready ticket and explains authorizing and revoking', () => {
+  const ready = [{
+    id: 'verify-config/05',
+    title: 'Verify failure attribution',
+    whatToBuild: 'Attribute a failed verification to its command.',
+  }]
+  const en = authorizationNeedYouRow({ feature: 'verify-config', ready, language: 'en' })
+  assert.equal(en.id, 'authorization:verify-config')
+  assert.match(en.title, /verify-config\/05/u)
+  assert.match(en.title, /Verify failure attribution/u)
+  assert.match(en.title, /what to build: Attribute a failed verification to its command\./u)
+  assert.match(en.title, /row disappears after authorizing/u)
+  assert.match(en.title, /auto-start a run/u)
+  assert.match(en.title, /dispatch these tickets/u)
+  assert.match(en.title, /only blocks new starts/u)
+  assert.match(en.hint, /auto-start a run/u)
+  assert.match(en.hint, /dispatch these tickets/u)
+  assert.match(en.hint, /revoke/u)
+  assert.match(en.hint, /only blocks new starts/u)
+  assert.match(en.hint, /does not stop runs already in progress/u)
+  assert.match(en.hint, /row disappears after authorizing/u)
+
+  const zh = authorizationNeedYouRow({ feature: 'verify-config', ready, language: 'zh' })
+  assert.match(zh.title, /verify-config\/05 — Verify failure attribution/u)
+  assert.match(zh.title, /要做什么：Attribute a failed verification to its command\./u)
+  assert.match(zh.title, /授权后这行会消失/u)
+  assert.match(zh.title, /自动开 run/u)
+  assert.match(zh.title, /派发这些票/u)
+  assert.match(zh.title, /撤销只挡新开工/u)
+  assert.match(zh.hint, /自动开 run/u)
+  assert.match(zh.hint, /派发这些票/u)
+  assert.match(zh.hint, /撤销只挡新开工/u)
+  assert.match(zh.hint, /在跑的 run/u)
+  assert.match(zh.hint, /授权后这行会消失/u)
+
+  // A bare ready id is still accepted and renders exactly the id.
+  const idsOnly = authorizationNeedYouRow({ feature: 'demo', ready: ['demo/01'], language: 'en' })
+  assert.match(idsOnly.title, /Ready Task\(s\): demo\/01\./u)
 })

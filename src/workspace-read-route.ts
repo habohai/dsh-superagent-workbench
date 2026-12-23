@@ -53,6 +53,11 @@ import type { PortfolioControllerNeedYouRow } from './portfolio-controller.js'
 import { resolveWorkspacePanelSessionRole, resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
 import { uniqueBoundWorkspace } from './domain-lead-binding.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
+import { openMajorRepairRequests } from './repair-requests.js'
+import { RepairRequestStore } from './repair-requests.js'
+import type { RepairRequest, RepairRequestState } from './repair-requests.js'
+import { needYouOwner, needYouRowHint } from './task-stage.js'
+import { hostLanguage } from './host-language.js'
 
 /**
  * Conservative Git limits for the direct `handleWorkspaceReadRequest` default.
@@ -252,23 +257,39 @@ async function readPanelAuthority(
 }
 
 /**
- * One controller need-you row mapped onto the panel's need-you row shape.
- * The controller's cross-Workspace read may also produce a derived major
- * repair-request approval row; it has no ticket wait kind, so it is shown as
- * a blocked row and never classified as an answer or a review. The Host's
- * `rowKind` / `hint` are passed through unchanged so the Client never has to
- * guess the row kind from an id prefix.
+ * One need-you row as the panel's read returns it: the base ticket fields plus
+ * the additive Host metadata the panel uses to render the right human control.
+ * `source: 'repair-request'` with `risk: 'major'` marks an open major repair
+ * request awaiting human approval; `repairKind` is the repair-request kind
+ * (`ticket`, `spec`, ...), kept apart from a ticket's own `kind`.
  */
-function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
+export interface PanelNeedYouRow {
   id: string
   feature: string
   title: string
   waitsFor: 'answer' | 'review' | 'blocked'
   execution: string
-  workspace: string
-  rowKind: PortfolioControllerNeedYouRow['rowKind']
-  hint: string
-} {
+  workspace?: string
+  rowKind?: 'ticket' | 'derived'
+  hint?: string
+  owner?: 'human' | 'domain-lead'
+  source?: 'repair-request'
+  repairKind?: string
+  risk?: 'routine' | 'major'
+  approvalRequired?: boolean
+}
+
+/**
+ * One controller need-you row mapped onto the panel's need-you row shape.
+ * The controller's cross-Workspace read may also produce a derived major
+ * repair-request approval row; it has no ticket wait kind, so it is shown as
+ * a blocked row and never classified as an answer or a review. The Host's
+ * `rowKind` / `hint` are passed through unchanged so the Client never has to
+ * guess the row kind from an id prefix, and the repair-request metadata
+ * (`source` / repair kind / `risk` / `approvalRequired`) is passed through so
+ * the panel can offer its approve / reject control for a major row only.
+ */
+function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): PanelNeedYouRow {
   const waitsFor = row.waitsFor === 'answer' || row.waitsFor === 'review' || row.waitsFor === 'blocked'
     ? row.waitsFor
     : 'blocked'
@@ -281,20 +302,66 @@ function controllerNeedYouRow(row: PortfolioControllerNeedYouRow): {
     workspace: row.workspace,
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: row.owner,
+    ...(row.source === 'repair-request' ? { source: row.source } : {}),
+    ...(row.kind === undefined ? {} : { repairKind: row.kind }),
+    ...(row.risk === 'routine' || row.risk === 'major' ? { risk: row.risk } : {}),
+    ...(row.approvalRequired === undefined ? {} : { approvalRequired: row.approvalRequired }),
+  }
+}
+
+/**
+ * Project one open major repair request into the panel's need-you row. The
+ * row is derived, never a ticket, and carries the same approval metadata the
+ * controller aggregate returns so both panel roles render the same control.
+ * @param request - an open major repair request of the Domain Lead's Workspace.
+ * @param hint - Host-language guidance sentence for the approval row.
+ * @returns the need-you row the panel reads.
+ */
+export function majorRepairRequestNeedYouRow(
+  request: RepairRequest,
+  hint: string,
+): PanelNeedYouRow {
+  return {
+    id: request.id,
+    feature: request.feature,
+    title: request.phenomenon,
+    waitsFor: 'blocked',
+    execution: 'needs-approval',
+    rowKind: 'derived',
+    hint,
+    owner: needYouOwner('repair-request'),
+    source: 'repair-request',
+    repairKind: request.kind,
+    risk: 'major',
+    approvalRequired: true,
   }
 }
 
 /**
  * Answer the role-scoped need-you read. The controller receives the
  * cross-Workspace aggregate (with each row's Workspace root); a Domain Lead
- * receives its own bound Workspace's person-stage tickets only; every other
- * role (orchestrator, Worker, other) receives the empty result and reads no
- * ticket state.
+ * receives its own bound Workspace's person-stage tickets plus its open major
+ * repair requests (derived approval rows, never tickets); every other role
+ * (orchestrator, Worker, other) receives the empty result and reads no ticket
+ * state. Both the HTTP read route and the session-command fallback call this
+ * one function so the two entries return the same rows.
+ * @param ctx - Host context carrying the logger.
+ * @param operations - shared Workspace operations (for the role listing).
+ * @param taskOperations - shared Task operations for a Domain Lead's need-you scan.
+ * @param controller - Portfolio Controller operations for the controller aggregate.
+ * @param repairRequests - the repair-request ledger read for a Domain Lead's approval rows.
+ * @param agent - the live Agent the read is scoped to.
+ * @param sessionId - its Session id.
+ * @param signal - cancellation signal of the read.
+ * @returns the role-scoped need-you result.
  */
-async function readPanelNeedYou(
+export async function readPanelNeedYou(
+  ctx: Context,
   operations: WorkspaceOperations,
   taskOperations: TaskOperations,
   controller: PortfolioControllerOperations,
+  repairRequests: { read(): Promise<RepairRequestState> },
   agent: Agent,
   sessionId: string,
   signal: AbortSignal,
@@ -306,7 +373,21 @@ async function readPanelNeedYou(
     return { workspace: '', tasks: result.tasks.map(controllerNeedYouRow) }
   }
   if (role === 'domain-lead') {
-    return await taskOperations.needYou({ agent, signal })
+    const result = await taskOperations.needYou({ agent, signal })
+    // An open major repair request is derived approval state, not a ticket: it
+    // joins the Domain Lead's need-you result as a human-owned row and leaves
+    // it as soon as the request is settled (openMajorRepairRequests reads only
+    // open major requests). A ledger read failure keeps the ticket rows.
+    let repairs: PanelNeedYouRow[] = []
+    try {
+      const state = await repairRequests.read()
+      const hint = needYouRowHint('repair-request', hostLanguage(ctx))
+      repairs = openMajorRepairRequests(state, result.workspace)
+        .map(request => majorRepairRequestNeedYouRow(request, hint))
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the repair-request ledger for need-you failed: %o', error)
+    }
+    return { workspace: result.workspace, tasks: [...result.tasks, ...repairs] }
   }
   return { workspace: '', tasks: [] }
 }
@@ -321,6 +402,7 @@ async function executeRead(
   runActivity: WorkspaceRunActivityReader,
   authority: PortfolioRunAuthorityOperations,
   controller: PortfolioControllerOperations,
+  repairRequests: { read(): Promise<RepairRequestState> },
   query: WorkspaceReadRouteQuery,
   signal: AbortSignal,
 ): Promise<unknown> {
@@ -346,7 +428,7 @@ async function executeRead(
     })
   }
   if (query.action === 'need-you') {
-    return await readPanelNeedYou(operations, taskOperations, controller, agent, query.sessionId, signal)
+    return await readPanelNeedYou(ctx, operations, taskOperations, controller, repairRequests, agent, query.sessionId, signal)
   }
   if (query.action === 'state') {
     // Same admission as the other reads: the Agent came from the live Session
@@ -437,11 +519,12 @@ export async function handleWorkspaceReadRequest(
     features: featureStates,
     tasks: taskOperations,
   }),
+  repairRequests: { read(): Promise<RepairRequestState> } = new RepairRequestStore(),
 ): Promise<Response> {
   try {
     const query = parseQuery(new URL(request.url))
     const value = await executeRead(
-      ctx, operations, initOperations, taskOperations, featureStates, repositories, runActivity, authority, controller, query, request.signal,
+      ctx, operations, initOperations, taskOperations, featureStates, repositories, runActivity, authority, controller, repairRequests, query, request.signal,
     )
     return successResponse(value)
   } catch (error) {
@@ -477,6 +560,7 @@ export function registerWorkspaceReadRoute(
   authority: PortfolioRunAuthorityOperations,
   controller: PortfolioControllerOperations,
   git: GitRunner = createGitRunner(DEFAULT_READ_GIT_LIMITS),
+  repairRequests: { read(): Promise<RepairRequestState> } = new RepairRequestStore(),
 ): void {
   if (typeof ctx.inject !== 'function') return
   // A child fiber waits for the optional service; a base-only Host leaves it
@@ -503,6 +587,7 @@ export function registerWorkspaceReadRoute(
         featureStates,
         repositories,
         runActivity,
+        repairRequests,
       ),
     }
     if (typeof scope.effect === 'function') {

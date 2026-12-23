@@ -571,22 +571,43 @@ interface MappedWriteScope {
 const WORKER_TOOLS = ['read', 'write', 'bash', 'glob', 'grep']
 
 /**
- * Extract the items of one `## <heading>` section.
+ * Normalize one section label for matching: trim, drop a trailing colon and
+ * compare case-insensitively.
+ */
+function sectionLabel(raw: string): string {
+  return raw.trim().replace(/[:：]\s*$/u, '').trim().toLowerCase()
+}
+
+/**
+ * Extract the items of one section, written either as a `## <heading>` ATX
+ * heading or as a bold paragraph label (`**验收**`, `**Acceptance**`).
  *
- * Supports both `- item` / `- [ ] item` bullets and numbered items. Used for
- * the acceptance criteria (`## 验收`, `## Acceptance`) and optional non-goals.
+ * A section opened by a bold label ends at the next heading or bold paragraph
+ * label, so the ticket metadata lines that follow (for example
+ * `**Docs domain:** ...`) do not bleed into its items. A `## <heading>` section
+ * keeps its original end at the next ATX heading. Supports both `- item` /
+ * `- [ ] item` bullets and numbered items. Used for the acceptance criteria
+ * (`## 验收`, `## Acceptance`, `**验收**`) and optional non-goals.
  * @param content - whole ticket file text.
  * @param headings - accepted section heading spellings.
  * @returns the trimmed item texts in file order.
  */
 export function ticketSectionItems(content: string, headings: readonly string[]): string[] {
-  const wanted = new Set(headings.map(heading => heading.toLowerCase()))
+  const wanted = new Set(headings.map(sectionLabel))
   const items: string[] = []
   let inSection = false
+  let boldSection = false
   for (const line of content.split(/\r?\n/u)) {
     const heading = /^##\s+(.+?)\s*#*\s*$/u.exec(line)
     if (heading !== null) {
-      inSection = wanted.has((heading[1] ?? '').trim().toLowerCase())
+      inSection = wanted.has(sectionLabel(heading[1] ?? ''))
+      boldSection = false
+      continue
+    }
+    const boldHeading = /^\s*\*\*(.+?)\*\*\s*[:：]?\s*(.*)$/u.exec(line)
+    if (boldHeading !== null && (boldSection || !inSection)) {
+      inSection = wanted.has(sectionLabel(boldHeading[1] ?? ''))
+      boldSection = true
       continue
     }
     if (!inSection) continue
@@ -686,7 +707,7 @@ function mapWriteScope(
  * Derive one Task Packet plan from the ticket itself.
  *
  * Goal = title + `What to build`; acceptance = the `## 验收` / `## Acceptance`
- * items; writes = the `**写范围：**` paths mapped to repository slots. The
+ * / `**验收**` items; writes = the `**写范围：**` paths mapped to repository slots. The
  * mapping is deliberately strict: a missing write scope, a path that names no
  * slot in a multi-repository Workspace, or a missing acceptance section is
  * reported as `waiting` instead of guessing. Everything else (non-goals,
@@ -709,7 +730,7 @@ export function deriveTaskPlanFromTicket(input: {
     return {
       kind: 'waiting',
       reason: 'missing-acceptance',
-      message: 'the ticket has no non-empty ## 验收 / ## Acceptance item to use as acceptance criteria',
+      message: 'the ticket has no non-empty ## 验收 / ## Acceptance / **验收** item to use as acceptance criteria',
     }
   }
   const scope = mapWriteScope(ticketWriteScopePaths(input.content), input.repoSlots)

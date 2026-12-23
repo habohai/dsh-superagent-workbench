@@ -23,11 +23,14 @@ import {
   ORCHESTRATOR_MIN_SUBAGENT_DEPTH,
   assistantOutputText,
   createOrchestratorReportMessage,
+  ensureFixedOrchestratorSession,
+  markFixedOrchestratorSpawned,
   orchestratorPrompt,
   orchestratorScopes,
   orchestratorSessionName,
   orchestratorWorkingDirectory,
   parseOrchestratorReport,
+  pinFixedOrchestratorName,
   readOrchestratorFailures,
   recordOrchestratorFailure,
   renderOrchestratorReport,
@@ -394,7 +397,7 @@ export function createOrchestratorOperations(
       const { finalised, drafts } = partitionFinalisedTasks(listed.tasks)
       const finalisedIds = new Set(finalised.map(task => task.id))
       const unfinished = taskSummaries
-        .filter(task => finalisedIds.has(task.id) && task.execution !== 'done')
+        .filter(task => finalisedIds.has(task.id) && task.execution !== 'done' && task.execution !== 'dropped')
         .map(task => task.id)
       const draftIds = drafts.map(task => task.id)
       const intent = featureRunIntent({ ready, tasks: listed.tasks })
@@ -673,6 +676,96 @@ export function createOrchestratorOperations(
   }
 
   /**
+   * Record what a person must know about the end of one orchestrator
+   * activation: a model error, or a completed orchestrator that never started
+   * its granted run. An orchestrator grant that never started is revoked so
+   * the feature's single active-grant slot is free again.
+   *
+   * The first activation of a fixed Session is observed through its
+   * `activation.result`; a Session resumed by a later delegate has no result
+   * promise and calls this from the `subagent/end` lifecycle event instead.
+   */
+  async function observeOrchestratorTerminal(
+    scope: OrchestratorScope,
+    outcome: { stopReason: string; diagnostic?: string; closingText: string },
+  ): Promise<void> {
+    let started = false
+    try {
+      // The scope may be gone (the disposing Session released it before this
+      // terminal observation); only the durable run/grant state can tell a
+      // completed run from one that never started.
+      started = await orchestratorRunStarted(scope.workspace, scope.feature, scope.grantId, scope.sessionId)
+      if (outcome.stopReason !== 'completed') {
+        const diagnostic = outcome.diagnostic === undefined || outcome.diagnostic === ''
+          ? ''
+          : `: ${outcome.diagnostic}`
+        await recordOrchestratorFailure({
+          workspace: scope.workspace,
+          feature: scope.feature,
+          kind: 'model-error',
+          message: `Run orchestrator ${scope.sessionId} stopped with reason ${outcome.stopReason}${diagnostic}.`
+            + (outcome.closingText === '' ? '' : ` Closing text: ${outcome.closingText}`),
+          grantId: scope.grantId,
+          orchestrator: scope.sessionId,
+          at: new Date().toISOString(),
+        })
+      } else if (!started) {
+        // A failed `start` may already have recorded the specific reason (for
+        // example the Workspace check refusal) for this same orchestrator and
+        // grant. Never replace that actionable message with this generic one.
+        const existing = (await readOrchestratorFailures(scope.workspace)).find(row => (
+          row.feature === scope.feature
+          && row.orchestrator === scope.sessionId
+          && row.grantId === scope.grantId
+          && (row.kind === 'run-start-failed' || row.kind === 'contract-tag-missing')
+        ))
+        if (existing === undefined) {
+          await recordOrchestratorFailure({
+            workspace: scope.workspace,
+            feature: scope.feature,
+            kind: 'run-start-failed',
+            message: `Run orchestrator ${scope.sessionId} finished without starting its granted run.`,
+            grantId: scope.grantId,
+            orchestrator: scope.sessionId,
+            at: new Date().toISOString(),
+          })
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)
+    } finally {
+      if (!started) {
+        await revokeUnstartedGrant(scope.grantId, 'orchestrator-failed')
+      }
+      await releaseOrchestratorScopeIfSettled(scope.sessionId, scope.workspace, scope.feature, scope.grantId)
+    }
+  }
+
+  /**
+   * Observe the end of a reused orchestrator activation. `sendMessage`
+   * returns only the accepted message id, so the `subagent/end` lifecycle
+   * event is the terminal signal of the continuation it started: the same
+   * stop reason and closing text the first activation's result carries.
+   */
+  function watchReusedOrchestratorEnd(scope: OrchestratorScope): void {
+    let stop: (() => boolean) | undefined
+    stop = ctx.on('subagent/end', (info) => {
+      if (String(info.id) !== scope.sessionId) return
+      const current = orchestratorScopes.get(scope.sessionId)
+      if (current === undefined || current.grantId !== scope.grantId) return
+      const dispose = stop
+      stop = undefined
+      dispose?.()
+      void observeOrchestratorTerminal(scope, {
+        stopReason: info.stopReason,
+        closingText: assistantOutputText(info.lastAssistantMessage),
+      }).catch((error: unknown) => {
+        ctx.logger.warn('superagent: recording the reused orchestrator outcome failed: %o', error)
+      })
+    }, { global: true })
+  }
+
+  /**
    * Record on the matching batch item that the Host parsed a report state from
    * the orchestrator's final answer. The item lifecycle itself stays derived
    * from the run record; this marker is the Host-side proof that the report
@@ -757,14 +850,19 @@ export function createOrchestratorOperations(
   /**
    * Handle the terminal answer of any orchestrator activation, including cold
    * resumes woken by a Host message. A valid `SUPERAGENT_REPORT` line is
-   * delivered to the grant's authorizer and recorded on the batch. With no
-   * valid line and a terminal run, the Host records the
-   * `orchestrator-report-missing` need_you row carrying the actual closing
-   * text; a model crash keeps its existing model-error row.
+   * delivered to the grant's authorizer and recorded on the batch. `waiting`
+   * takes the same path; the controller records it only, as a self-healing
+   * wait (no notification, no need_you row). With no valid line and a terminal
+   * run, the Host records the `orchestrator-report-missing` need_you row
+   * carrying the actual closing text; a model crash keeps its existing
+   * model-error row.
    */
   async function handleOrchestratorEnd(info: SubagentRunEndInfo): Promise<void> {
     const scope = orchestratorScopes.get(String(info.id))
     if (scope === undefined) return
+    // The first-finalisation standby activation ends before any run grant
+    // exists: its placeholder scope has an empty grantId and no run to report.
+    if (scope.grantId === '') return
     const text = assistantOutputText(info.lastAssistantMessage)
     const report = parseOrchestratorReport(text)
     if (report !== undefined) {
@@ -808,6 +906,10 @@ export function createOrchestratorOperations(
     feature: string,
     grantId: string,
   ): Promise<void> {
+    // The fixed Session may already be delegated again under a fresh grant:
+    // the end of the previous run's activation must not drop the new scope.
+    const registered = orchestratorScopes.get(sessionId)
+    if (registered !== undefined && registered.grantId !== grantId) return
     try {
       const record = (await store.read()).runs[workspaceRunStateKey(workspace, feature)]
       if (record !== undefined && record.grantId === grantId && record.owner === sessionId
@@ -921,15 +1023,64 @@ export function createOrchestratorOperations(
       })
     }
 
-    const orchestratorId = String(SessionId(randomUUID()))
+    // Legacy session history: adopt this feature's most recently used
+    // orchestrator as its fixed Session and archive the older orchestrators
+    // and their Worker Sessions before the fixed record is read. Running the
+    // migration here also covers a Host whose startup migration already ran
+    // or whose legacy grants were written afterwards; it checks the Host
+    // archive set first, so a repeated call archives nothing twice. A
+    // migration failure must never block the delegate itself.
+    try {
+      await rt.workspace.migrateLegacySessions({ workspace: root, feature })
+    } catch (error) {
+      ctx.logger.warn('superagent: migrating legacy orchestrator sessions for %s failed: %o', feature, error)
+    }
+
+    // One fixed orchestrator Session per feature. Its first finalisation
+    // already spawned and named it as a child of the Portfolio Controller;
+    // a feature with no such hook materialises it on demand here. Either way
+    // every delegate issues its own fresh grant for that same Session.
+    const fixed = await ensureFixedOrchestratorSession({
+      workspace: root,
+      feature,
+      sessionId: String(SessionId(randomUUID())),
+    })
+    const orchestratorId = fixed.record.sessionId
     const issued = await issueControllerGrant(agent, root, feature, orchestratorId)
-    const name = orchestratorSessionName(feature, issued.grantId)
+    const name = await pinFixedOrchestratorName({
+      workspace: root,
+      feature,
+      sessionId: orchestratorId,
+      name: fixed.record.name ?? orchestratorSessionName(feature, orchestratorId),
+    })
+    // The fixed Session is created at first finalisation in the normal flow.
+    // A record without spawnedAt is the legacy on-demand fallback. Guard that
+    // fallback against a Session that already exists anyway (a previous
+    // spawn whose bookkeeping write failed, or a legacy record raced by the
+    // finalisation hook): reuse its catalog entry instead of spawning a
+    // duplicate child with the same childId.
+    let materialised = fixed.record.spawnedAt !== undefined
+    if (!materialised) {
+      try {
+        const rows = await ctx.subagents.listDescendants(agent.id)
+        materialised = rows.some(row => row.kind === 'child' && String(row.id) === orchestratorId)
+      } catch (error) {
+        ctx.logger.warn('superagent: checking the controller catalog for fixed orchestrator %s failed: %o', orchestratorId, error)
+      }
+      if (materialised) {
+        try {
+          await markFixedOrchestratorSpawned({ workspace: root, feature, sessionId: orchestratorId })
+        } catch (error) {
+          ctx.logger.warn('superagent: recording an existing fixed orchestrator Session as spawned failed: %o', error)
+        }
+      }
+    }
     const delegatedPlan = JSON.parse(JSON.stringify(input.plan ?? [])) as WorkspaceRunTaskPlan[]
     // The Host delivers the orchestrator's final-answer report to the Session
     // recorded as the grant's authorizer (the Portfolio Controller for a batch
     // run, the Portfolio Controller); the orchestrator prompt
     // never names or addresses a recipient.
-    orchestratorScopes.register({
+    const scope: OrchestratorScope = {
       sessionId: orchestratorId,
       workspace: root,
       feature,
@@ -939,35 +1090,21 @@ export function createOrchestratorOperations(
       plan: delegatedPlan,
       startedAt: new Date().toISOString(),
       started: false,
-    })
+    }
+    orchestratorScopes.register(scope)
 
-    let activation
-    try {
-      activation = await ctx.subagents.startActivation({
-        provider: 'spawn',
-        label: orchestratorActivationLabel(ctx, feature),
-        name,
-        childId: SessionId(orchestratorId),
-        parent: agent,
-        signal: new AbortController().signal,
-        // DSH's AGENTS.md chain follows the Session cwd: the feature directory
-        // lets the orchestrator load the feature-level instructions next to the
-        // Workspace-level file. Workspace resolution stays on the grant root
-        // (withOrchestratorWorkspaceBinding) and the Worker cwd is unchanged.
-        cwd: orchestratorWorkingDirectory(root, feature),
-        prompt: [{
-          type: 'text',
-          text: orchestratorPrompt({
-            feature,
-            grantId: issued.grantId,
-            workspace: root,
-            taskCount: planEntries.size,
-          }),
-        }] as ContentBlock[],
-        delivery: 'caller',
-        ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
-      })
-    } catch (error) {
+    const prompt = [{
+      type: 'text',
+      text: orchestratorPrompt({
+        feature,
+        grantId: issued.grantId,
+        workspace: root,
+        taskCount: planEntries.size,
+      }),
+    }] as ContentBlock[]
+
+    /** Undo a delegate that could not spawn or resume its orchestrator. */
+    async function failOrchestratorLaunch(cause: unknown): Promise<never> {
       orchestratorScopes.release(orchestratorId)
       try {
         await grants.run(async (grantState) => {
@@ -979,7 +1116,7 @@ export function createOrchestratorOperations(
       } catch (revokeError) {
         ctx.logger.warn('superagent: revoking grant after orchestrator launch failure failed: %o', revokeError)
       }
-      const message = `The run orchestrator could not be launched: ${errorText(error)}. `
+      const message = `The run orchestrator could not be launched: ${errorText(cause)}. `
         + `Run grant ${issued.grantId} was revoked; ask the Portfolio Controller to delegate the run again.`
       try {
         await recordOrchestratorFailure({
@@ -1000,82 +1137,68 @@ export function createOrchestratorOperations(
       })
     }
 
-    // Observe the orchestrator's terminal outcome without making the
-    // Portfolio Controller wait for it. A model error, or an orchestrator that finishes
-    // without starting its granted run, becomes a derived need-you row.
-    void activation.result.then(async (result) => {
-      // The scope may be gone (the disposing Session released it before this
-      // terminal observation); only the durable run/grant state can tell a
-      // completed run from one that never started.
-      let started = false
+    if (!materialised) {
+      // First materialisation of this feature's fixed orchestrator (the
+      // on-demand fallback: no first-finalisation hook ran for this feature):
+      // spawn the Session with the reserved id, as the controller's child.
+      let activation
       try {
-        started = await orchestratorRunStarted(root, feature, issued.grantId, orchestratorId)
-        if (result.stopReason !== 'completed') {
-          const diagnostic = result.diagnostic === undefined || result.diagnostic === ''
-            ? ''
-            : `: ${result.diagnostic}`
-          const closing = assistantOutputText(result.output)
-          await recordOrchestratorFailure({
-            workspace: root,
-            feature,
-            kind: 'model-error',
-            message: `Run orchestrator ${orchestratorId} stopped with reason ${result.stopReason}${diagnostic}.`
-              + (closing === '' ? '' : ` Closing text: ${closing}`),
-            grantId: issued.grantId,
-            orchestrator: orchestratorId,
-            at: new Date().toISOString(),
-          })
-        } else if (!started) {
-          // A failed `start` may already have recorded the specific reason (for
-          // example the Workspace check refusal) for this same orchestrator.
-          // Never replace that actionable message with this generic one.
-          const existing = (await readOrchestratorFailures(root)).find(row => (
-            row.feature === feature
-            && row.orchestrator === orchestratorId
-            && (row.kind === 'run-start-failed' || row.kind === 'contract-tag-missing')
-          ))
-          if (existing === undefined) {
-            await recordOrchestratorFailure({
-              workspace: root,
-              feature,
-              kind: 'run-start-failed',
-              message: `Run orchestrator ${orchestratorId} finished without starting its granted run.`,
-              grantId: issued.grantId,
-              orchestrator: orchestratorId,
-              at: new Date().toISOString(),
-            })
-          }
-        }
-      } catch (error) {
-        ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', error)
-      } finally {
-        if (!started) {
-          await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
-        }
-        await releaseOrchestratorScopeIfSettled(orchestratorId, root, feature, issued.grantId)
-      }
-    }, async (error) => {
-      let started = false
-      try {
-        started = await orchestratorRunStarted(root, feature, issued.grantId, orchestratorId)
-        await recordOrchestratorFailure({
-          workspace: root,
-          feature,
-          kind: 'model-error',
-          message: `Run orchestrator ${orchestratorId} failed: ${errorText(error)}.`,
-          grantId: issued.grantId,
-          orchestrator: orchestratorId,
-          at: new Date().toISOString(),
+        activation = await ctx.subagents.startActivation({
+          provider: 'spawn',
+          label: orchestratorActivationLabel(ctx, feature),
+          name,
+          childId: SessionId(orchestratorId),
+          parent: agent,
+          signal: new AbortController().signal,
+          // DSH's AGENTS.md chain follows the Session cwd: the feature directory
+          // lets the orchestrator load the feature-level instructions next to the
+          // Workspace-level file. Workspace resolution stays on the grant root
+          // (withOrchestratorWorkspaceBinding) and the Worker cwd is unchanged.
+          cwd: orchestratorWorkingDirectory(root, feature),
+          prompt,
+          delivery: 'caller',
+          ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
         })
-      } catch (recordError) {
-        ctx.logger.warn('superagent: recording orchestrator model failure failed: %o', recordError)
-      } finally {
-        if (!started) {
-          await revokeUnstartedGrant(issued.grantId, 'orchestrator-failed')
-        }
-        await releaseOrchestratorScopeIfSettled(orchestratorId, root, feature, issued.grantId)
+      } catch (error) {
+        return await failOrchestratorLaunch(error)
       }
-    })
+      try {
+        await markFixedOrchestratorSpawned({ workspace: root, feature, sessionId: orchestratorId })
+      } catch (error) {
+        ctx.logger.warn('superagent: recording that the fixed orchestrator session was spawned failed: %o', error)
+      }
+
+      // Observe the orchestrator's terminal outcome without making the
+      // Portfolio Controller wait for it. A model error, or an orchestrator
+      // that finishes without starting its granted run, becomes a derived
+      // need-you row.
+      void activation.result.then(async (result) => {
+        await observeOrchestratorTerminal(scope, {
+          stopReason: String(result.stopReason),
+          ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+          closingText: assistantOutputText(result.output),
+        })
+      }, async (error) => {
+        await observeOrchestratorTerminal(scope, {
+          stopReason: 'error',
+          diagnostic: errorText(error),
+          closingText: '',
+        })
+      })
+    } else {
+      // The fixed Session already exists: continue it with the new grant's
+      // prompt instead of spawning a second orchestrator. `sendMessage`
+      // reaches it through the Portfolio Controller's subagent tree and
+      // cold-resumes a settled Session under the same identity.
+      try {
+        await ctx.subagents.sendMessage(agent, SessionId(orchestratorId), prompt, {
+          signal: new AbortController().signal,
+        })
+      } catch (error) {
+        return await failOrchestratorLaunch(error)
+      }
+      watchReusedOrchestratorEnd(scope)
+    }
 
     return {
       workspace: root,

@@ -127,6 +127,28 @@ test('honours the configured worker.maxConcurrent below the default', async () =
   assert.match(await readFile(join(workspace, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8'),
     /^\*\*Execution:\*\* pending$/m, 'the third ticket is still pending, not dispatched yet')
 
+  // The saturated maxConcurrent is a real Worker-slot wait, not a silent idle:
+  // the feature-state projection (the waiting board's data source) surfaces
+  // the ready pending ticket as stage waiting with waitingOn.kind 'slot'.
+  const state = await callTool(ctx, agent, 'superagent_status', { feature: 'demo' })
+  assert.equal(state.isError, false, state.text)
+  const waitingTask = state.result.value.tasks.find(task => task.id === 'demo/03')
+  assert.ok(waitingTask, 'the third ticket is in the feature-state projection')
+  assert.equal(waitingTask.execution, 'pending')
+  assert.equal(waitingTask.stage, 'waiting')
+  assert.deepEqual(waitingTask.waitingOn, { kind: 'slot', ref: '' })
+  assert.equal(state.result.value.tasks.find(task => task.id === 'demo/01')?.stage, 'working',
+    'a running Worker is still working, not waiting')
+  assert.equal(state.result.value.tasks.find(task => task.id === 'demo/02')?.stage, 'working')
+
+  const readiness = await callTool(ctx, agent, 'superagent_task', { action: 'readiness', feature: 'demo' })
+  assert.equal(readiness.isError, false, readiness.text)
+  assert.deepEqual(readiness.result.value.ready, [],
+    'the saturated run holds the remaining ready tickets back from the dispatch frontier')
+  const waitingRead = readiness.result.value.tasks.find(task => task.id === 'demo/03')
+  assert.equal(waitingRead?.stage, 'waiting')
+  assert.deepEqual(waitingRead?.waitingOn, { kind: 'slot', ref: '' })
+
   gates['demo/01'].resolve()
   await waitFor(() => starts.includes('demo/03'), 'the third Worker after a slot frees')
   assert.equal(maxActive, 2)

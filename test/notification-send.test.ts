@@ -123,6 +123,22 @@ function needsHumanEvent(workspace: string, overrides: Partial<NotifyEvent> = {}
   }
 }
 
+function orchestratorFailedEvent(workspace: string, overrides: Partial<NotifyEvent> = {}): NotifyEvent {
+  return {
+    kind: 'run.orchestrator-failed',
+    workspace,
+    feature: FEATURE,
+    stateVersion: 'orchestrator-failed:model-error:2026-12-22T10:00:00.000Z',
+    tickets: [],
+    orchestratorFailure: {
+      kind: 'model-error',
+      message: 'the orchestrator stopped on a model error',
+      at: '2026-12-22T10:00:00.000Z',
+    },
+    ...overrides,
+  }
+}
+
 interface RecordingTransport {
   transport: NotifyTransport
   sent: NotifyTransportMessage[]
@@ -254,6 +270,29 @@ test('the failed template names the streak and asks for a decision', () => {
   assert.match(en, /fix the code or only re-run verification/u)
 })
 
+test('the orchestrator-failed template names the failure kind and message and asks for a decision', () => {
+  const event = orchestratorFailedEvent('/workspace/demo', {
+    stateVersion: 'orchestrator-failed:contract-tag-missing:2026-12-22T10:00:00.000Z',
+    orchestratorFailure: {
+      kind: 'contract-tag-missing',
+      message: 'repository "repo" has no contract tag',
+      at: '2026-12-22T10:00:00.000Z',
+    },
+  })
+  const zh = renderNotification(event, 'zh')
+  assert.match(zh, /\[Superagent 编排者失败\] demo/u)
+  assert.match(zh, /编排者失败（contract-tag-missing）：repository "repo" has no contract tag。/u)
+  assert.match(zh, /待你处理/u)
+  assert.match(zh, /重新授权或重试 run/u)
+  assert.match(zh, /\/workspace\/demo\/\.scratch\/demo（也可直接在这个群里回复）/u)
+
+  const en = renderNotification(event, 'en')
+  assert.match(en, /\[Superagent orchestrator failed\] demo/u)
+  assert.match(en, /the orchestrator failed \(contract-tag-missing\): repository "repo" has no contract tag\./u)
+  assert.match(en, /re-authorize or retry the run/u)
+  assert.match(en, /reply in this chat/u)
+})
+
 test('the dispatch-failed template renders the stop reason and the feature entry', () => {
   const event = needsHumanEvent('/workspace/demo', {
     kind: 'run.needs-human',
@@ -270,6 +309,37 @@ test('the dispatch-failed template renders the stop reason and the feature entry
   assert.match(text, /src\/a\.ts/u)
   assert.match(text, /\/workspace\/demo\/\.scratch\/demo \(or just reply/u)
   assert.match(text, /no ticket needs to change/u)
+})
+
+test('the orchestrator-failed template never calls the summarizer and dedupes by state version', async () => {
+  const h = await harness()
+  try {
+    await h.subscribe()
+    const transport = recordingTransport()
+    let summaryCalls = 0
+    const notifications = createNotificationSender({
+      store: h.store,
+      operations: h.operations,
+      transport: transport.transport,
+      language: 'en',
+      summary: async () => {
+        summaryCalls += 1
+        return 'polished sentence'
+      },
+    })
+    const event = orchestratorFailedEvent(h.workspace)
+    const first = await notifications.publish(event)
+    assert.equal(first.results[0].outcome, 'sent')
+    assert.equal(summaryCalls, 0, 'the urgent orchestrator failure is a pure template')
+    assert.doesNotMatch(transport.sent[0].text, /polished sentence/u)
+    assert.match(transport.sent[0].text, /orchestrator failed \(model-error\)/u)
+
+    const second = await notifications.publish(event)
+    assert.equal(second.results[0].outcome, 'suppressed')
+    assert.equal(transport.sent.length, 1)
+  } finally {
+    await h.close()
+  }
 })
 
 test('a subscribed event is sent once and recorded in the dedupe table', async () => {

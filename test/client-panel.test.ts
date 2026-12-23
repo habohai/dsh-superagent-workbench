@@ -11,15 +11,18 @@ const COMMAND_PREFIX = '/superagent-workspace '
 const RUN_COMMAND_PREFIX = '/superagent-run '
 const AUTHORITY_COMMAND_PREFIX = '/superagent-authority '
 
+type Translator = (key: string, params?: Record<string, string | number>) => string
+
 interface Registration {
   spec: { name: string; key?: string; id?: string; order?: number; label?: () => string }
-  component: React.ComponentType<{ sessionId?: string }>
+  component: React.ComponentType<{ sessionId?: string; t?: Translator }>
 }
 
 interface ClientModule {
   name: string
   inject: readonly string[]
   apply(ctx: unknown): void
+  messages: { en: Record<string, string>; zh: Record<string, string> }
 }
 
 interface WorkspaceRecord {
@@ -49,10 +52,17 @@ interface CommandExecution {
     | { kind: 'error'; text: string }
 }
 
-function loadClient(): ClientModule {
+type PanelFetch = (input: string, init?: RequestInit) => Promise<{
+  ok: boolean
+  status: number
+  text(): Promise<string>
+}>
+
+function loadClient(options: { fetch?: PanelFetch } = {}): ClientModule {
   let factory: ((require: NodeRequire) => ClientModule) | undefined
   let id: string | undefined
   const window = {
+    ...(options.fetch === undefined ? {} : { location: { origin: 'http://localhost' } }),
     __ModuleLoader__: {
       load(entry: { id: string; factory: (require: NodeRequire) => ClientModule }) {
         id = entry.id
@@ -61,7 +71,11 @@ function loadClient(): ClientModule {
     },
   }
   const code = readFileSync(new URL('../../lib/client.js', import.meta.url), 'utf8')
-  runInNewContext(code, { window, console }, { filename: 'lib/client.js' })
+  runInNewContext(code, {
+    window,
+    console,
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+  }, { filename: 'lib/client.js' })
   assert.equal(id, 'dsh-superagent-workbench', 'module id is the package name')
   assert.ok(factory, 'the module loader factory is registered')
   return factory(require)
@@ -1131,4 +1145,369 @@ test('the panel bulk repository form submits multiple rows in one add-repositori
     container.remove()
     restore()
   }
+})
+
+interface BoardTask {
+  id: string
+  number: string
+  title: string
+  execution: string
+  stage: string
+  waitingOn?: { kind: string; ref: string }
+}
+
+interface BoardFeature {
+  name: string
+  hasSpec: boolean
+  stage: string
+  flags: string[]
+  counts: { total: number; done: number; blocked: number; ready: number }
+  tasks?: BoardTask[]
+}
+
+interface BoardVerifyVisibility {
+  status: 'configured' | 'unconfigured' | 'invalid'
+  source?: 'workspace' | 'profile'
+  path: string
+  unconfigured: boolean
+  reminder?: string
+  nextStep?: string
+  error?: string
+  message?: string
+}
+
+interface BoardWorkspaceOption {
+  root: string
+  title: string
+  features: string[]
+  archived: unknown[]
+  featureStates: BoardFeature[]
+  verify?: BoardVerifyVisibility
+}
+
+function boardWorkspace(
+  root: string,
+  title: string,
+  featureStates: BoardFeature[],
+): BoardWorkspaceOption {
+  return { root, title, features: featureStates.map(state => state.name), archived: [], featureStates }
+}
+
+function boardFeature(name: string, tasks: BoardTask[]): BoardFeature {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: tasks.length, done: 0, blocked: 0, ready: 0 },
+    tasks,
+  }
+}
+
+function boardTranslator(dictionary: Record<string, string>): Translator {
+  return (key, params) => {
+    const template = dictionary[key] ?? key
+    if (params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name: string) => (
+      name in params ? String(params[name]) : match
+    ))
+  }
+}
+
+/**
+ * Render the Workbench panel over a fake read-only authority response, so the
+ * ticket-stage board (which reads `featureStates[].tasks`) has real rows and
+ * still receives the locale-bound `t` prop, exactly like the Client runtime.
+ */
+async function withTicketBoard(
+  role: 'controller' | 'domain-lead',
+  workspaces: BoardWorkspaceOption[],
+  run: (context: {
+    container: HTMLElement
+    messages: ClientModule['messages']
+    rerender: (t: Translator) => Promise<void>
+  }) => Promise<void>,
+): Promise<void> {
+  const fetch: PanelFetch = async (input: string) => {
+    const action = new URL(input).searchParams.get('action') ?? ''
+    const json = (value: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => JSON.stringify(value),
+    })
+    if (action !== 'authority') return json({}, 404)
+    if (role === 'controller') {
+      return json({
+        role: 'controller',
+        status: { openDecisions: [], message: 'authority' },
+        options: { workspaces, message: 'options' },
+      })
+    }
+    return json({
+      role: 'domain-lead',
+      workspace: workspaces[0],
+      summary: { inScope: false, features: [] },
+    })
+  }
+  const mod = loadClient({ fetch })
+  const registrations: Registration[] = []
+  const ctx = {
+    slots: {
+      inject(_name: string, register: () => () => void) { return register() },
+      register(spec: Registration['spec'], component: unknown) {
+        registrations.push({ spec, component: component as Registration['component'] })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+    remote: {
+      commands: {
+        async execute(_agentId: string, line: string) {
+          const request = JSON.parse(line.slice('/superagent-workspace '.length)) as { action?: string }
+          const root = workspaces[0]?.root ?? '/w/board'
+          const value = request.action === 'need-you'
+            ? { workspace: root, tasks: [] }
+            : { workspaces: [{ root, title: workspaces[0]?.title ?? 'Board' }], init: { found: false }, role }
+          return {
+            ok: true,
+            value: { commandId: 'cmd', result: { kind: 'success', text: JSON.stringify(value) } },
+          }
+        },
+      },
+    },
+    get: () => undefined,
+    effect(callback: () => () => void) { return callback() },
+  }
+  mod.apply(ctx)
+  const Body = registrations.find(registration => registration.spec.name === 'sidebar.right.pane.tab')?.component
+  assert.ok(Body, 'the panel body is registered')
+  const { dom, restore } = installDom()
+  const { createRoot } = await import('react-dom/client')
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  const rerender = async (t: Translator) => {
+    await act(async () => {
+      root.render(React.createElement(Body, { sessionId: 'session-1', t }))
+    })
+    await settle()
+  }
+  try {
+    await rerender(boardTranslator(mod.messages.zh))
+    await run({ container, messages: mod.messages, rerender })
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    restore()
+  }
+}
+
+test('the ticket progress board groups draft tickets separately after the finalised tickets, with count and the three next steps', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/09', number: '09', title: 'Working nine', execution: 'running', stage: 'working' },
+    { id: 'demo/07', number: '07', title: 'Working seven', execution: 'running', stage: 'working' },
+    {
+      id: 'demo/06',
+      number: '06',
+      title: 'Waiting six',
+      execution: 'pending',
+      stage: 'waiting',
+      waitingOn: { kind: 'ticket', ref: 'demo/09' },
+    },
+    { id: 'demo/05', number: '05', title: 'Dropped five', execution: 'dropped', stage: 'ended' },
+    { id: 'demo/03', number: '03', title: 'Draft three', execution: 'draft', stage: 'idle' },
+    { id: 'demo/02', number: '02', title: 'Draft two', execution: 'draft', stage: 'idle' },
+    { id: 'demo/01', number: '01', title: 'Blocked one', execution: 'blocked', stage: 'person' },
+  ])
+  await withTicketBoard('domain-lead', [boardWorkspace('/w/board', 'Board', [feature])], async ({ container, messages, rerender }) => {
+    const board = container.querySelector<HTMLElement>('[data-ticket-stages]')
+    assert.ok(board, 'the ticket board renders')
+    const group = (key: string) => board.querySelector<HTMLElement>(`[data-ticket-stage-group="${key}"]`)
+    const idsIn = (key: string) => Array.from(
+      group(key)?.querySelectorAll('[data-ticket-stage-row]') ?? [],
+    ).map(row => row.getAttribute('data-ticket-stage-row'))
+
+    assert.deepEqual(
+      Array.from(board.querySelectorAll<HTMLElement>('[data-ticket-stage-group]'))
+        .map(node => node.getAttribute('data-ticket-stage-group')),
+      ['working', 'waiting', 'dropped', 'draft'],
+      'the draft group sits after the finalised groups',
+    )
+    assert.deepEqual(idsIn('working'), ['demo/09', 'demo/07'], 'the finalised ordering is unchanged: newest first')
+    assert.deepEqual(idsIn('waiting'), ['demo/06'])
+    assert.deepEqual(idsIn('dropped'), ['demo/05'])
+    assert.deepEqual(idsIn('draft'), ['demo/03', 'demo/02'], 'only draft tickets are in the draft group')
+    assert.equal(group('working')?.querySelector('[data-ticket-stage-row="demo/03"]'), null)
+    assert.equal(group('draft')?.querySelector('[data-ticket-stage-row="demo/01"]'), null, 'a blocked person ticket stays out of the board')
+    assert.equal(
+      group('draft')?.querySelector('[data-ticket-stage-row="demo/03"]')?.getAttribute('data-ticket-stage'),
+      'idle',
+      'the Host stage of a draft is copied verbatim',
+    )
+
+    assert.equal(group('draft')?.querySelector('[data-ticket-stage-group-title]')?.textContent?.trim(), messages.zh['ticketStages.group.draft'])
+    assert.equal(group('draft')?.querySelector('[data-ticket-stage-group-count]')?.textContent?.trim(), '2')
+    const nextStep = group('draft')?.querySelector('[data-ticket-draft-next-step]')?.textContent?.trim() ?? ''
+    assert.equal(nextStep, messages.zh['ticketStages.draft.nextStep'])
+    assert.match(group('draft')?.querySelector('[data-ticket-stage-group-title]')?.textContent ?? '', /草稿 · 等你决定/u)
+    assert.match(nextStep, /定稿/u)
+    assert.match(nextStep, /调整/u)
+    assert.match(nextStep, /不做/u)
+
+    await rerender(boardTranslator(messages.en))
+    assert.equal(
+      container.querySelector('[data-ticket-stage-group="draft"] [data-ticket-stage-group-title]')?.textContent?.trim(),
+      messages.en['ticketStages.group.draft'],
+    )
+    assert.match(container.querySelector('[data-ticket-draft-next-step]')?.textContent ?? '', /Finalise/u)
+    assert.match(container.querySelector('[data-ticket-draft-next-step]')?.textContent ?? '', /Adjust/u)
+    assert.match(container.querySelector('[data-ticket-draft-next-step]')?.textContent ?? '', /cancel/u)
+    assert.equal(container.querySelector('[data-ticket-stage-group="draft"] [data-ticket-stage-group-count]')?.textContent?.trim(), '2')
+  })
+})
+
+test('the ticket board renders no empty draft group, and a draft-only feature still shows its draft group', async () => {
+  const withoutDrafts = boardFeature('no-drafts', [
+    { id: 'no-drafts/02', number: '02', title: 'Working two', execution: 'running', stage: 'working' },
+    { id: 'no-drafts/01', number: '01', title: 'Working one', execution: 'running', stage: 'working' },
+    { id: 'no-drafts/03', number: '03', title: 'Done three', execution: 'done', stage: 'ended' },
+  ])
+  await withTicketBoard('controller', [boardWorkspace('/w/board', 'Board', [withoutDrafts])], async ({ container, messages }) => {
+    assert.ok(container.querySelector('[data-ticket-stages]'), 'the board still renders its finalised groups')
+    assert.equal(container.querySelector('[data-ticket-stage-group="draft"]'), null, 'no drafts means no draft group')
+    assert.equal((container.textContent ?? '').includes(messages.zh['ticketStages.group.draft']), false)
+    assert.deepEqual(
+      Array.from(container.querySelectorAll('[data-ticket-stage-group="working"] [data-ticket-stage-row]'))
+        .map(row => row.getAttribute('data-ticket-stage-row')),
+      ['no-drafts/02', 'no-drafts/01'],
+    )
+  })
+
+  const draftOnly = boardFeature('drafts', [
+    { id: 'drafts/01', number: '01', title: 'Draft one', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard('domain-lead', [boardWorkspace('/w/board', 'Board', [draftOnly])], async ({ container, messages }) => {
+    const board = container.querySelector<HTMLElement>('[data-ticket-stages]')
+    assert.ok(board, 'a feature with only draft tickets still renders the board')
+    assert.deepEqual(
+      Array.from(board.querySelectorAll<HTMLElement>('[data-ticket-stage-group]'))
+        .map(node => node.getAttribute('data-ticket-stage-group')),
+      ['draft'],
+    )
+    assert.equal(board.querySelector('[data-ticket-stage-group-count]')?.textContent?.trim(), '1')
+    assert.equal(board.querySelector('[data-ticket-stage-group-title]')?.textContent?.trim(), messages.zh['ticketStages.group.draft'])
+    assert.equal(board.querySelectorAll('[data-ticket-stage-group="draft"] [data-ticket-stage-row]').length, 1)
+    assert.equal(board.querySelector('[data-ticket-draft-next-step]')?.textContent?.trim(), messages.zh['ticketStages.draft.nextStep'])
+  })
+
+  const noBoard = boardFeature('blocked-only', [
+    { id: 'blocked-only/01', number: '01', title: 'Blocked one', execution: 'blocked', stage: 'person' },
+  ])
+  await withTicketBoard('domain-lead', [boardWorkspace('/w/board', 'Board', [noBoard])], async ({ container }) => {
+    assert.equal(container.querySelector('[data-ticket-stages]'), null, 'no working, waiting, dropped or draft ticket means no board')
+  })
+})
+
+test('an unconfigured Workspace renders the verification notice with zh and en copy plus the Domain Lead reminder', async () => {
+  const workspace: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/unconfigured', 'No Verify', [boardFeature('demo', [])]),
+    verify: {
+      status: 'unconfigured',
+      path: '/w/unconfigured/.scratch/verify-config.json',
+      unconfigured: true,
+      reminder: 'Domain Lead: probe candidates and have the human confirm one.',
+      nextStep: 'probe-and-confirm',
+    },
+  }
+  await withTicketBoard('domain-lead', [workspace], async ({ container, messages, rerender }) => {
+    assert.equal(messages.zh['verify.unconfigured.title'], '本 Workspace 未配置验证')
+    assert.match(messages.en['verify.unconfigured.title'], /not configured/i)
+    assert.match(messages.zh['verify.unconfigured.reminder'], /领域主责/)
+    assert.match(messages.zh['verify.unconfigured.reminder'], /确认/)
+    assert.match(messages.en['verify.unconfigured.reminder'], /Domain Lead/)
+    assert.match(messages.en['verify.unconfigured.reminder'], /confirm/i)
+
+    const notice = container.querySelector<HTMLElement>('[data-verify-unconfigured="/w/unconfigured"]')
+    assert.ok(notice, 'the unconfigured Workspace renders its notice')
+    assert.equal(
+      notice.querySelector('[data-verify-unconfigured-title]')?.textContent?.trim(),
+      '本 Workspace 未配置验证',
+    )
+    const reminder = notice.querySelector('[data-verify-unconfigured-reminder]')?.textContent ?? ''
+    assert.match(reminder, /领域主责/)
+    assert.match(reminder, /人确认|经人确认/)
+    assert.match(reminder, /不会.*阻断/)
+    assert.match(reminder, /verify-config\.json/)
+
+    await rerender(boardTranslator(messages.en))
+    assert.equal(
+      container.querySelector('[data-verify-unconfigured-title]')?.textContent?.trim(),
+      messages.en['verify.unconfigured.title'],
+    )
+    assert.match(
+      container.querySelector('[data-verify-unconfigured-reminder]')?.textContent ?? '',
+      /Domain Lead/,
+    )
+  })
+})
+
+test('a configured Workspace — by file or by profile fallback — renders no unconfigured verification notice', async () => {
+  const configuredByFile: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/file', 'File Config', [boardFeature('file', [])]),
+    verify: {
+      status: 'configured',
+      source: 'workspace',
+      path: '/w/file/.scratch/verify-config.json',
+      unconfigured: false,
+    },
+  }
+  const configuredByProfile: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/profile', 'Profile Fallback', [boardFeature('profile', [])]),
+    verify: {
+      status: 'configured',
+      source: 'profile',
+      path: '/w/profile/.scratch/verify-config.json',
+      unconfigured: false,
+    },
+  }
+  // An older Host response omits the additive `verify` field entirely.
+  const olderHost: BoardWorkspaceOption = boardWorkspace('/w/old', 'Older Host', [boardFeature('old', [])])
+  await withTicketBoard('controller', [configuredByFile, configuredByProfile, olderHost], async ({ container, messages }) => {
+    assert.equal(container.querySelector('[data-verify-unconfigured-section]'), null)
+    assert.equal(container.querySelector('[data-verify-unconfigured]'), null)
+    assert.equal(
+      (container.textContent ?? '').includes(messages.zh['verify.unconfigured.title']),
+      false,
+      'the "本 Workspace 未配置验证" line does not appear when any config exists',
+    )
+  })
+})
+
+test('the controller shows the verification notice only for the unconfigured Workspace among several', async () => {
+  const configured: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/configured', 'Configured', [boardFeature('configured', [])]),
+    verify: {
+      status: 'configured',
+      source: 'workspace',
+      path: '/w/configured/.scratch/verify-config.json',
+      unconfigured: false,
+    },
+  }
+  const unconfigured: BoardWorkspaceOption = {
+    ...boardWorkspace('/w/unconfigured', 'Unconfigured', [boardFeature('unconfigured', [])]),
+    verify: {
+      status: 'unconfigured',
+      path: '/w/unconfigured/.scratch/verify-config.json',
+      unconfigured: true,
+      reminder: 'Domain Lead: probe candidates and have the human confirm one.',
+      nextStep: 'probe-and-confirm',
+    },
+  }
+  await withTicketBoard('controller', [configured, unconfigured], async ({ container }) => {
+    const notices = Array.from(container.querySelectorAll<HTMLElement>('[data-verify-unconfigured]'))
+    assert.deepEqual(notices.map(node => node.getAttribute('data-verify-unconfigured')), ['/w/unconfigured'])
+    assert.equal(container.querySelectorAll('[data-verify-unconfigured-title]').length, 1)
+  })
 })

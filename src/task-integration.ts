@@ -17,6 +17,29 @@ import {
   trunkAdvanceMessage,
 } from './trunk-guard.js'
 
+/** Which write scope the dirty requirement-worktree paths belong to. */
+export type RequirementDirtyAttribution = 'own-write-scope' | 'other-operation' | 'mixed'
+
+/** A Git operation another actor left in progress in the shared requirement worktree. */
+export type RequirementOperationInProgress = 'merge' | 'rebase' | 'cherry-pick' | 'revert'
+
+/**
+ * Read-only facts about a dirty requirement worktree, attributed to this Task's
+ * own assigned write scope or to another operation sharing the worktree.
+ */
+export interface RequirementWorktreeDirtiness {
+  /** Repository-relative paths reported dirty by `git status --porcelain`. */
+  paths: string[]
+  /** Dirty paths inside this Task's assigned write scope. */
+  ownWriteScopePaths: string[]
+  /** Dirty paths outside this Task's assigned write scope. */
+  otherWriteScopePaths: string[]
+  /** `mixed` when both sides have dirty paths. */
+  attribution: RequirementDirtyAttribution
+  /** Present when another actor's Git operation is visibly in progress. */
+  operationInProgress?: RequirementOperationInProgress
+}
+
 /** Result of the read-only preflight for one repository. */
 export interface TaskRepoPreflight {
   repo: string
@@ -28,6 +51,8 @@ export interface TaskRepoPreflight {
   changedPaths: string[]
   outOfScopePaths: string[]
   problems: string[]
+  /** Present when the requirement worktree is not clean, with its attribution. */
+  dirtyWorktree?: RequirementWorktreeDirtiness
   ok: boolean
 }
 
@@ -100,6 +125,76 @@ function isAbort(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
 }
 
+function attributionOf(
+  ownWriteScopePaths: readonly string[],
+  otherWriteScopePaths: readonly string[],
+): RequirementDirtyAttribution {
+  if (ownWriteScopePaths.length > 0 && otherWriteScopePaths.length > 0) return 'mixed'
+  return otherWriteScopePaths.length > 0 ? 'other-operation' : 'own-write-scope'
+}
+
+/**
+ * Whether another actor's Git operation left a marker (MERGE_HEAD, REBASE_HEAD,
+ * CHERRY_PICK_HEAD, or REVERT_HEAD) in the requirement worktree.
+ */
+async function requirementOperationInProgress(
+  runner: GitRunner,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<RequirementOperationInProgress | undefined> {
+  const markers: readonly [RequirementOperationInProgress, string][] = [
+    ['merge', 'MERGE_HEAD'],
+    ['rebase', 'REBASE_HEAD'],
+    ['cherry-pick', 'CHERRY_PICK_HEAD'],
+    ['revert', 'REVERT_HEAD'],
+  ]
+  for (const [operation, ref] of markers) {
+    const marker = await tryRun(runner, ['rev-parse', '--verify', '--quiet', ref], cwd, signal)
+    if (marker.ok) return operation
+  }
+  return undefined
+}
+
+/**
+ * Build the blocked-preflight problem for a dirty requirement worktree. The
+ * message names every dirty path, splits it by this Task's assigned write
+ * scope, says whose dirt it looks like, and gives the next step.
+ */
+function requirementDirtyProblem(
+  status: string,
+  ownWriteScopePaths: readonly string[],
+  otherWriteScopePaths: readonly string[],
+  operation: RequirementOperationInProgress | undefined,
+): string {
+  const attribution = attributionOf(ownWriteScopePaths, otherWriteScopePaths)
+  const parts = [
+    `requirement worktree is not clean: ${status}`,
+    `dirty attribution: ${attribution}`,
+  ]
+  if (ownWriteScopePaths.length > 0) {
+    parts.push(`own write scope path(s): ${ownWriteScopePaths.join(', ')}`)
+  }
+  if (otherWriteScopePaths.length > 0) {
+    parts.push(
+      `shared requirement worktree path(s) dirtied by another operation `
+        + `(outside this Task's assigned write scope): ${otherWriteScopePaths.join(', ')}`,
+    )
+  }
+  if (operation !== undefined) {
+    parts.push(`a git ${operation} is in progress in the requirement worktree (another actor's operation, not this Task)`)
+  }
+  let text = parts.join('; ')
+  if (ownWriteScopePaths.length > 0) {
+    text += '. The dirty path(s) inside this Task\'s own write scope must be inspected, cleaned, or committed '
+      + 'before retrying integration'
+  }
+  if (otherWriteScopePaths.length > 0) {
+    text += '. The dirty path(s) outside this Task\'s write scope are not this Task\'s to clean; do not clean or stash '
+      + 'them for this Task — wait for the other operation to finish, then retry integration'
+  }
+  return `${text}.`
+}
+
 async function run(
   runner: GitRunner,
   args: readonly string[],
@@ -170,6 +265,7 @@ export async function preflightTaskRepoMerge(input: TaskRepoPreflightInput): Pro
   let taskHead: string | undefined
   let changedPaths: string[] = []
   let outOfScope: string[] = []
+  let dirtyWorktree: RequirementWorktreeDirtiness | undefined
 
   signal?.throwIfAborted()
   const branch = await tryRun(runner, ['branch', '--show-current'], requirementPath, signal)
@@ -195,16 +291,32 @@ export async function preflightTaskRepoMerge(input: TaskRepoPreflightInput): Pro
 
   const clean = await tryRun(
     runner,
-    ['status', '--porcelain', '--untracked-files=normal'],
+    // `all` expands an untracked directory into its real files so the dirty
+    // attribution can compare every path with this Task's write scope.
+    ['status', '--porcelain', '--untracked-files=all'],
     requirementPath,
     signal,
   )
   if (!clean.ok) {
     problems.push(`cannot check requirement worktree cleanliness: ${clean.error?.message ?? 'git failed'}`)
   } else if (clean.stdout.trim() !== '') {
-    problems.push(
-      `requirement worktree is not clean: ${clean.stdout.trim().split('\n').join('; ')}`,
-    )
+    const statusLines = clean.stdout.split('\n').map(line => line.trimEnd()).filter(line => line.trim() !== '')
+    const dirtyPaths = statusLines.map(porcelainPath)
+    const ownWriteScope = dirtyPaths.filter(path => (
+      isPathInScope(path, scopesFor(input.writablePaths, input.writableModules))
+    ))
+    const otherWriteScope = outOfScopePaths(dirtyPaths, input.writablePaths, input.writableModules)
+    const operation = statusLines.some(line => /^(?:DD|AU|UD|UA|DU|AA|UU)/u.test(line))
+      ? 'merge'
+      : await requirementOperationInProgress(runner, requirementPath, signal)
+    dirtyWorktree = {
+      paths: dirtyPaths,
+      ownWriteScopePaths: ownWriteScope,
+      otherWriteScopePaths: otherWriteScope,
+      attribution: attributionOf(ownWriteScope, otherWriteScope),
+      ...(operation === undefined ? {} : { operationInProgress: operation }),
+    }
+    problems.push(requirementDirtyProblem(statusLines.join('; '), ownWriteScope, otherWriteScope, operation))
   }
 
   const head = await tryRun(runner, ['rev-parse', 'HEAD'], requirementPath, signal)
@@ -258,6 +370,7 @@ export async function preflightTaskRepoMerge(input: TaskRepoPreflightInput): Pro
     ...(baseline === '' ? {} : { baseline }),
     changedPaths,
     outOfScopePaths: outOfScope,
+    ...(dirtyWorktree === undefined ? {} : { dirtyWorktree }),
     problems,
     ok: problems.length === 0,
   }

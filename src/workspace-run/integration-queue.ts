@@ -8,6 +8,7 @@
  * suspend/resume summary.
  */
 
+import type { VerificationConfig, VerificationTiming } from '../config.js'
 import { isIntegrationQueueTerminal } from '../integration-queue.js'
 import type { IntegrationQueueRequest } from '../integration-queue.js'
 import {
@@ -19,6 +20,7 @@ import { integrationQueueFailure, isVerificationBlockedTask } from '../task-inte
 import type { TaskIntegrationResult, TaskVerificationResult } from '../task-integration-operations.js'
 import type { TaskView } from '../task-operations.js'
 import type { WorkspaceRunPendingRequest } from '../workspace-run.js'
+import { resolveWorkspaceVerifyConfig } from '../workspace-verify-config.js'
 import type { WorkspaceRunResult } from './contracts.js'
 import { appendRunProgressActivity, errorText, recordContext, signalOption } from './plan.js'
 import type { RunStateHelpers, WorkspaceRunExecution } from './run-state.js'
@@ -82,6 +84,28 @@ export function createIntegrationQueue(
   const { persistProgress, updateRunTask, recordTaskResult } = helpers
 
   /**
+   * The plugin profile's timing is only the fallback for a Workspace with no
+   * `.scratch/verify-config.json`; the resolver itself owns the
+   * Workspace-file-wins rule shared with the verification entry.
+   */
+  const profileVerify: VerificationConfig = { timing: verifyTiming, repos: {} }
+
+  /**
+   * Resolve this Workspace's verification timing through the same resolver the
+   * verification gate uses. Every scheduling decision (collecting closeout
+   * repositories after an integration and scheduling the closeout pass) reads
+   * it, so the Workspace file's timing governs the run loop too.
+   *
+   * A present-but-invalid file is never treated as absent: the gate reports
+   * the readable invalid-config failure, and no profile timing is silently
+   * substituted for closeout scheduling here.
+   */
+  const workspaceVerifyTiming = async (): Promise<VerificationTiming | undefined> => {
+    const resolved = await resolveWorkspaceVerifyConfig({ workspace: root, profile: profileVerify })
+    return resolved.source === 'invalid' ? undefined : resolved.config.timing
+  }
+
+  /**
    * Apply the terminal result of one integration queue request to the run
    * summary. Called exactly once per request: the pending request is
    * removed before this runs, so a repeated wake or start cannot apply it
@@ -123,7 +147,7 @@ export function createIntegrationQueue(
       return
     }
     if (integrated.outcome === 'integrated') {
-      if (verifyTiming === 'closeout' && integrated.verification?.outcome !== 'skipped') {
+      if ((await workspaceVerifyTiming()) === 'closeout' && integrated.verification?.outcome !== 'skipped') {
         for (const repo of integrated.repos) {
           if (repo.status !== 'integrated') continue
           closeoutRepos.set(repo.repo, {
@@ -239,7 +263,7 @@ export function createIntegrationQueue(
   }
 
   const integrateReviewed = async (): Promise<boolean> => {
-    const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+    const readiness = await tasks.readiness({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
     const reviewed = readiness.tasks.find(task => task.execution === 'review'
       && !inFlight.has(task.id)
       && !pendingOps.some(op => op.purpose === 'integrate' && op.taskId === task.id)
@@ -420,7 +444,7 @@ export function createIntegrationQueue(
    */
   const scheduleVerificationRetry = async (): Promise<boolean> => {
     if (run.stop !== undefined) return false
-    const readiness = await tasks.readiness({ agent, feature, ...signalOption(input.signal) })
+    const readiness = await tasks.readiness({ agent, feature, slotAvailable: true, ...signalOption(input.signal) })
     const blocked = readiness.tasks.find(task => isVerificationBlockedTask(task)
       && !verificationTaskIds.includes(task.id)
       && !pendingOps.some(op => op.purpose === 'verify' && op.taskId === task.id))
@@ -463,7 +487,8 @@ export function createIntegrationQueue(
    * path as every other integration stage.
    */
   const scheduleCloseout = async (): Promise<boolean> => {
-    if (run.stop !== undefined || verifyTiming !== 'closeout' || closeoutRepos.size === 0) return false
+    if (run.stop !== undefined || closeoutRepos.size === 0) return false
+    if ((await workspaceVerifyTiming()) !== 'closeout') return false
     for (const target of closeoutRepos.values()) {
       if (closeoutVerifiedRepos.includes(target.repo)) continue
       if (pendingOps.some(op => op.purpose === 'closeout'

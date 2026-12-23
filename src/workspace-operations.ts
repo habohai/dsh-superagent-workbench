@@ -15,25 +15,43 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { inspectWorkspaceLayout, scaffoldWorkspace } from './workspace-layout.js'
+import type {} from '@deepseek-ai/dsh-subagent'
+import { inspectWorkspaceLayout, parseWorkspaceIndex, scaffoldWorkspace } from './workspace-layout.js'
 import type { WorkspaceLayoutReport } from './workspace-layout.js'
 import {
   FEATURE_ARCHIVE_MARKER_NAME,
   FEATURE_ARCHIVE_ROOT_DIRECTORY,
   FEATURE_ARCHIVE_SUMMARY_NAME,
   buildFeatureSummary,
+  featureArchiveSessionIds,
   hasArchivedFeatureContent,
+  latestLegacyOrchestrator,
   moveFeatureContentToArchive,
   readFeatureArchiveMarker,
   removeFeatureArchiveMarker,
   restoreFeatureContentFromArchive,
+  sessionDescendantIds,
   writeFeatureArchiveMarker,
   writeFeatureArchiveSummary,
 } from './feature-archive.js'
+import type { SessionParentLink } from './feature-archive.js'
 import { createFeatureStateOperations } from './feature-state.js'
 import type { FeatureStateOperations } from './feature-state.js'
 import { createTaskOperations, normalizeTaskFeature } from './task-operations.js'
-import type { TaskOperations } from './task-operations.js'
+import type { TaskOperations, TaskView } from './task-operations.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import { RunGrantStore } from './run-grant.js'
+import type { RunGrantRecord } from './run-grant.js'
+import {
+  ensureFixedOrchestratorSession,
+  fixedOrchestratorKey,
+  markFixedOrchestratorSpawned,
+  mutateFixedOrchestratorState,
+  orchestratorSessionName,
+  pinFixedOrchestratorName,
+  readFixedOrchestrator,
+} from './orchestrator.js'
+import type { FixedOrchestratorRecord } from './orchestrator.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import { WorkspaceStore } from './workspace-store.js'
 import { workspacesBoundToSession } from './domain-lead-binding.js'
@@ -54,6 +72,18 @@ import {
   renderWorkspaceEntryDetection,
 } from './repository-migration.js'
 import type { WorkspaceEntryDetection, WorkspaceMigrationPreview } from './repository-migration.js'
+import {
+  applyWorkspaceVerifyConfigUpdate,
+  readWorkspaceVerifyConfig,
+  readWorkspaceVerifyConfigAudit,
+  workspaceVerifyConfigAuditPath,
+  workspaceVerifyConfigPath,
+} from './workspace-verify-config.js'
+import type {
+  WorkspaceVerifyConfigAuditEntry,
+  WorkspaceVerifyConfigRepoUpdate,
+} from './workspace-verify-config.js'
+import type { VerificationConfig, VerificationTiming } from './config.js'
 
 export type { WorkspaceOperationErrorCode } from './workspace-error-contract.js'
 
@@ -153,6 +183,22 @@ export interface FeatureArchiveInput {
   signal?: AbortSignal
 }
 
+/** One Session the Host refused to archive / unarchive while the feature archive still succeeded. */
+export interface FeatureArchiveSessionFailure {
+  sessionId: string
+  message: string
+}
+
+/** What the Host Session archive / unarchive sweep did for one feature. */
+export interface FeatureArchiveSessionResult {
+  /** Every Session id targeted: the fixed orchestrator plus its Worker Sessions. */
+  sessionIds: string[]
+  /** Session ids the Host accepted for archive (archive-feature) or unarchive (unarchive-feature). */
+  appliedSessionIds: string[]
+  /** Sessions that could not be processed; the feature archive itself still succeeded. */
+  failures: FeatureArchiveSessionFailure[]
+}
+
 /** Result of archiving or restoring one feature. */
 export interface FeatureArchiveResult {
   workspace: WorkspaceSummary
@@ -163,7 +209,50 @@ export interface FeatureArchiveResult {
   archivedAt?: string
   /** The bound Domain Lead Session id recorded in the marker, when one exists. */
   archivedBy?: string
+  /** Host Session archive facts; absent when the feature had no associated Session. */
+  sessionArchive?: FeatureArchiveSessionResult
   message: string
+}
+
+/** Input that narrows the legacy Session migration to one Workspace and feature. */
+export interface LegacySessionMigrationInput {
+  /** Explicit Workspace root; omitted scans every recorded Workspace. */
+  workspace?: string
+  /** Feature directory name; omitted scans every feature with legacy history. */
+  feature?: string
+}
+
+/** One feature whose fixed orchestrator was adopted from its legacy history. */
+export interface LegacyOrchestratorAdoption {
+  workspace: string
+  feature: string
+  sessionId: string
+  /** Grant id of the most recent historical grant that named the adopted Session. */
+  grantId?: string
+}
+
+/** One already-archived feature whose leftover Sessions were backfilled. */
+export interface LegacyArchivedSessionBackfill {
+  workspace: string
+  feature: string
+  /** Every Session associated with the feature at migration time. */
+  sessionIds: string[]
+  /** Session ids newly archived by this run (already archived ids are skipped). */
+  archivedSessionIds: string[]
+}
+
+/** What one legacy Session migration run did. */
+export interface LegacySessionMigrationReport {
+  /** Workspace roots examined. */
+  workspaces: string[]
+  /** Features whose fixed orchestrator was adopted from the most recent legacy Session. */
+  adoptedOrchestrators: LegacyOrchestratorAdoption[]
+  /** Already-archived features that received a Session backfill this run. */
+  backfilledFeatures: LegacyArchivedSessionBackfill[]
+  /** Session ids newly archived by this run, across every feature. */
+  archivedSessionIds: string[]
+  /** Session archive refusals; a later run retries them. */
+  failures: FeatureArchiveSessionFailure[]
 }
 
 /** Input for creating one new Workspace. */
@@ -254,6 +343,68 @@ export interface MigrateApplyResult {
   binding: DomainLeadBinding
 }
 
+/** Input for reading one Workspace's verification config and audit trail. */
+export interface WorkspaceVerifyConfigReadInput {
+  agent: Agent
+  /** Optional explicit Workspace root; must equal the Session's bound root. */
+  path?: string
+  signal?: AbortSignal
+}
+
+/** What the bound Domain Lead can read back about the Workspace verify config. */
+export interface WorkspaceVerifyConfigReadResult {
+  workspace: WorkspaceSummary
+  status: 'absent' | 'valid' | 'invalid'
+  /** The normalized effective config; present only for a valid file. */
+  config?: VerificationConfig
+  /** The read-path validation problem; present only for an invalid file. */
+  error?: string
+  /** Human-readable summary plus the full audit trail. */
+  message: string
+  /** Absolute path of the config file. */
+  configPath: string
+  /** Absolute path of the append-only audit trail file. */
+  auditPath: string
+  /** Audit records in write order (oldest first). */
+  audit: WorkspaceVerifyConfigAuditEntry[]
+  /** Readable problem with the audit trail, when it could not be parsed. */
+  auditError?: string
+}
+
+/** Input for one Domain Lead write of the Workspace verification config. */
+export interface SetWorkspaceVerifyConfigInput {
+  agent: Agent
+  /** Optional explicit Workspace root; must equal the Session's bound root. */
+  path?: string
+  /** New verification timing; omitted keeps the current value. */
+  timing?: VerificationTiming
+  /** Per-slot command rows; omitted keeps every existing slot entry. */
+  repos?: readonly WorkspaceVerifyConfigRepoUpdate[]
+  /** The human-confirmed reason recorded with who and when in the audit trail. */
+  reason: string
+  signal?: AbortSignal
+}
+
+/** Result of one verification-config write. */
+export interface SetWorkspaceVerifyConfigResult {
+  workspace: WorkspaceSummary
+  /** The normalized config now on disk and immediately visible to the read path. */
+  config: VerificationConfig
+  /** The normalized config before the write; `null` when no file existed yet. */
+  before: VerificationConfig | null
+  /** The trimmed human-confirmed reason recorded in the audit trail. */
+  reason: string
+  /** Session id of the bound Domain Lead that wrote. */
+  by: string
+  /** ISO 8601 time the write completed. */
+  at: string
+  /** Absolute path of the config file written. */
+  configPath: string
+  /** Absolute path of the audit trail the new record was appended to. */
+  auditPath: string
+  message: string
+}
+
 /** Operations exposed to both callers. */
 export interface WorkspaceOperations {
   list(): Promise<WorkspaceListResult>
@@ -328,6 +479,36 @@ export interface WorkspaceOperations {
    */
   unarchiveFeature(input: FeatureArchiveInput): Promise<FeatureArchiveResult>
   /**
+   * One-off, idempotent legacy Session migration.
+   *
+   * For every feature with more than one historical orchestrator Session the
+   * most recently used one becomes the feature's fixed orchestrator (the
+   * record is adopted, not spawned again) and the older orchestrators plus
+   * their Worker Sessions are archived through the Host. Leftover
+   * orchestrator / Worker Sessions of already-archived features are
+   * backfilled into the Host archive set and recorded on the feature marker.
+   * Sessions already in the Host archive set are skipped, so repeating the
+   * migration archives nothing twice; unrelated features' Sessions are never
+   * addressed. The optional input narrows the scan to one Workspace / feature.
+   */
+  migrateLegacySessions(input?: LegacySessionMigrationInput): Promise<LegacySessionMigrationReport>
+  /**
+   * Read the bound Workspace's `.scratch/verify-config.json` through the same
+   * read path the verification gate uses, together with the append-only audit
+   * trail (old -> new, reason, who, when). Only the bound Domain Lead may call.
+   */
+  readVerifyConfig(input: WorkspaceVerifyConfigReadInput): Promise<WorkspaceVerifyConfigReadResult>
+  /**
+   * Write or partially update the bound Workspace's `.scratch/verify-config.json`
+   * after the human confirmed the candidate. Validated with the same parser and
+   * timing values as the read path; every slot must be in the Workspace's
+   * `WORKSPACE.md` repository table. Each change is appended to the audit trail
+   * with before / after, the human-confirmed reason, the writer Session id and
+   * the ISO time. Only the bound Domain Lead may call; every other Session is
+   * refused without writing anything.
+   */
+  setVerifyConfig(input: SetWorkspaceVerifyConfigInput): Promise<SetWorkspaceVerifyConfigResult>
+  /**
    * Observe successful Workspace binding changes (create and enter) after the
    * binding is durable. The returned function removes the listener.
    */
@@ -341,6 +522,26 @@ export interface WorkspaceOperations {
 
 function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Distinct orchestrator Session ids named by a feature's run-grant history.
+ *
+ * The same fixed orchestrator Session can be named by one grant per run, so the
+ * ids are de-duplicated; a blank value or the `none` placeholder is skipped.
+ * @param grants - grant records for one Workspace feature.
+ * @returns orchestrator Session ids in first-seen order.
+ */
+function orchestratorIdsOf(grants: readonly RunGrantRecord[]): string[] {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const grant of grants) {
+    const id = typeof grant.orchestrator === 'string' ? grant.orchestrator.trim() : ''
+    if (id === '' || id.toLowerCase() === 'none' || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids
 }
 
 /**
@@ -444,6 +645,14 @@ function describeRestored(restored: { spec: boolean; issues: boolean }): string 
     ...(restored.issues ? ['issues/'] : []),
   ]
   return parts.length === 0 ? 'no cold-stored file' : parts.join(' and ')
+}
+
+/** Render one verification config as a short readable summary. */
+function describeVerifyConfig(config: VerificationConfig): string {
+  const slots = Object.entries(config.repos)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([slot, entry]) => `${slot} = ${JSON.stringify(entry.command)} (timeoutMs ${entry.timeoutMs})`)
+  return `timing ${config.timing}; ${slots.length === 0 ? 'no slot commands' : slots.join('; ')}`
 }
 
 /**
@@ -790,6 +999,536 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         error instanceof Error ? error.message : String(error),
       )
     }
+  }
+
+  /**
+   * Collect every Session associated with one feature's archive: its fixed
+   * orchestrator Session, every legacy orchestrator Session named by its
+   * run-grant history, plus every Worker Session known from the tickets
+   * (all `## Executions` entries, so historical runs count too), the run
+   * record's Worker references and the orchestrators' Session header links and
+   * DSH subagent catalogs.
+   *
+   * The grant-derived orchestrators are the Sessions the legacy migration
+   * archived when it retired the non-fixed orchestrators of an active feature:
+   * reading them here keeps archive, unarchive and a later re-archive on the
+   * same Session set.
+   *
+   * Reads are best-effort: a missing or malformed auxiliary state file never
+   * prevents the existing feature-archive flow from running.
+   */
+  async function archiveSessionTargets(
+    root: string,
+    feature: string,
+    tasks: readonly TaskView[],
+  ): Promise<string[]> {
+    let orchestratorId: string | undefined
+    try {
+      orchestratorId = (await readFixedOrchestrator(root, feature))?.sessionId
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the fixed orchestrator for %s failed: %o', feature, error)
+    }
+    const orchestratorIds: string[] = []
+    if (orchestratorId !== undefined) orchestratorIds.push(orchestratorId)
+    const workerIds: (string | undefined)[] = []
+    for (const task of tasks) {
+      workerIds.push(task.worker)
+      for (const entry of task.executionEntries) workerIds.push(entry.worker)
+    }
+    try {
+      const record = (await new WorkspaceRunStore().read()).runs[workspaceRunStateKey(root, feature)]
+      if (record !== undefined) {
+        for (const result of Object.values(record.progress?.tasks ?? {})) workerIds.push(result.worker)
+        for (const task of Object.values(record.tasks ?? {})) workerIds.push(task.lastWorker)
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run record for %s failed while collecting sessions: %o', feature, error)
+    }
+    try {
+      const grants = Object.values((await new RunGrantStore().read()).grants)
+        .filter(grant => grant.workspace === root && grant.feature === feature)
+      for (const id of orchestratorIdsOf(grants)) {
+        if (!orchestratorIds.includes(id)) orchestratorIds.push(id)
+        workerIds.push(id)
+      }
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the run grants for %s failed while collecting sessions: %o', feature, error)
+    }
+    const descendantIds: string[] = []
+    if (orchestratorIds.length > 0) {
+      // The Session header's `parentSession` chain finds historical Workers
+      // even when an orchestrator's subagent catalog is unreadable, exactly
+      // like the legacy Session migration.
+      try {
+        const links = (await ctx.sessionQuery.filterSessions([])).map((record): SessionParentLink => {
+          const parent = record.header.parentSession
+          return parent === undefined
+            ? { sessionId: String(record.header.id) }
+            : { sessionId: String(record.header.id), parentSessionId: String(parent) }
+        })
+        descendantIds.push(...sessionDescendantIds(links, orchestratorIds))
+      } catch (error) {
+        ctx.logger.warn('superagent: listing sessions for %s failed while collecting descendants: %o', feature, error)
+      }
+      if (typeof ctx.subagents?.listDescendants === 'function') {
+        for (const id of orchestratorIds) {
+          try {
+            const rows = await ctx.subagents.listDescendants(SessionId(id))
+            for (const row of rows) {
+              if (row.kind === 'child') descendantIds.push(String(row.id))
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: listing descendant sessions of orchestrator %s failed: %o', id, error)
+          }
+        }
+      }
+    }
+    return featureArchiveSessionIds({ orchestratorId, workerIds, descendantIds })
+  }
+
+  /**
+   * Call the DSH Host's Session archive / unarchive API for every Session of
+   * one feature. One refused Session is recorded and the remaining Sessions
+   * are still tried; this function never throws, so the feature-archive flow
+   * (marker moves, unarchive restore) is never broken by a Session failure.
+   */
+  async function sweepFeatureSessions(
+    feature: string,
+    sessionIds: readonly string[],
+    direction: 'archive' | 'unarchive',
+  ): Promise<FeatureArchiveSessionResult> {
+    const appliedSessionIds: string[] = []
+    const failures: FeatureArchiveSessionFailure[] = []
+    const registry = ctx.workspaceRegistry
+    const run = direction === 'archive' ? registry?.archiveSession : registry?.unarchiveSession
+    if (typeof run === 'function') {
+      for (const sessionId of sessionIds) {
+        try {
+          if (direction === 'archive') await registry.archiveSession(SessionId(sessionId))
+          else await registry.unarchiveSession(SessionId(sessionId))
+          appliedSessionIds.push(sessionId)
+        } catch (error) {
+          failures.push({ sessionId, message: failureMessage(error) })
+          ctx.logger.warn(
+            'superagent: Host %s session %s for feature %s failed: %o',
+            direction, sessionId, feature, error,
+          )
+        }
+      }
+    }
+    return { sessionIds: [...sessionIds], appliedSessionIds, failures }
+  }
+
+  /**
+   * One readable sentence describing a Session archive sweep, appended to the
+   * feature archive / unarchive message. Failures are named but never turned
+   * into an error: the feature archive itself already succeeded.
+   */
+  function featureSessionArchiveNote(
+    outcome: FeatureArchiveSessionResult,
+    verb: 'Archived' | 'Unarchived',
+  ): string {
+    const parts: string[] = []
+    if (outcome.appliedSessionIds.length > 0) {
+      parts.push(`${verb} ${outcome.appliedSessionIds.length} associated Session(s) through the Host session archive.`)
+    }
+    if (outcome.failures.length > 0) {
+      parts.push(
+        `The Host session archive could not ${verb === 'Archived' ? 'archive' : 'unarchive'} `
+        + `${outcome.failures.length} Session(s): `
+        + outcome.failures.map(failure => `${failure.sessionId} (${failure.message})`).join('; ') + '.',
+      )
+    }
+    return parts.join(' ')
+  }
+
+  /**
+   * Collect the Sessions to restore after the cold feature content is back in
+   * the live directory. The marker's recorded ids come first, then the Session
+   * set re-derived from the restored tickets / orchestrator record; unarchiving
+   * an id that is not archived is a Host no-op, so the union is safe.
+   */
+  async function unarchiveRestoredSessions(
+    root: string,
+    feature: string,
+    input: FeatureArchiveInput,
+    recordedSessionIds: readonly string[] = [],
+  ): Promise<FeatureArchiveSessionResult> {
+    let targets: string[] = []
+    try {
+      const listing = await archiveTasks(operations).list({
+        agent: input.agent,
+        feature,
+        workspace: root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      targets = await archiveSessionTargets(root, feature, listing.tasks)
+    } catch (error) {
+      ctx.logger.warn('superagent: collecting the sessions to unarchive %s failed: %o', feature, error)
+    }
+    const sessionIds = featureArchiveSessionIds({
+      workerIds: [...recordedSessionIds, ...targets],
+    })
+    return await sweepFeatureSessions(feature, sessionIds, 'unarchive')
+  }
+
+  /** The Session ids currently held in the Host registry's global archive set. */
+  async function hostArchivedSessionIds(): Promise<Set<string>> {
+    const ids = new Set<string>()
+    try {
+      for (const id of ctx.workspaceRegistry.archivedSessionIds ?? []) ids.add(String(id))
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the Host archived session set failed: %o', error)
+    }
+    return ids
+  }
+
+  /**
+   * One-off, idempotent migration of the pre-fixed-orchestrator Session
+   * history and of the leftover Sessions of already-archived features.
+   *
+   * The Host archive set is the idempotency ledger: a Session already in it is
+   * never sent to `archiveSession` again, so a repeated run archives nothing
+   * twice. A Session the Host refuses stays out of the set and is retried by a
+   * later run. Only Sessions tied to the addressed feature are ever candidates.
+   */
+  async function migrateLegacySessionsImpl(
+    input: LegacySessionMigrationInput = {},
+  ): Promise<LegacySessionMigrationReport> {
+    const report: LegacySessionMigrationReport = {
+      workspaces: [],
+      adoptedOrchestrators: [],
+      backfilledFeatures: [],
+      archivedSessionIds: [],
+      failures: [],
+    }
+    const onlyWorkspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+    const onlyFeature = typeof input.feature === 'string' ? input.feature.trim() : ''
+
+    const workspaceState = await store.read()
+    const grantState = await new RunGrantStore().read()
+    const allGrants = Object.values(grantState.grants)
+    const roots = new Set<string>(Object.keys(workspaceState.workspaces))
+    for (const grant of allGrants) roots.add(grant.workspace)
+    if (onlyWorkspace !== '') roots.add(onlyWorkspace)
+
+    const archived = await hostArchivedSessionIds()
+
+    let sessionLinksCache: SessionParentLink[] | undefined
+    let sessionLinksUnavailable = false
+
+    /** Session header parent links, loaded once per migration run. */
+    async function sessionLinks(): Promise<SessionParentLink[] | undefined> {
+      if (sessionLinksCache !== undefined) return sessionLinksCache
+      if (sessionLinksUnavailable) return undefined
+      try {
+        const records = await ctx.sessionQuery.filterSessions([])
+        sessionLinksCache = records.map((record) => {
+          const parent = record.header.parentSession
+          return parent === undefined
+            ? { sessionId: String(record.header.id) }
+            : { sessionId: String(record.header.id), parentSessionId: String(parent) }
+        })
+        return sessionLinksCache
+      } catch (error) {
+        sessionLinksUnavailable = true
+        ctx.logger.warn('superagent: listing sessions for the legacy session migration failed: %o', error)
+        return undefined
+      }
+    }
+
+    /**
+     * Whether the Session-header listing confirms this id is not a Session.
+     * An unavailable listing cannot confirm absence, so it is not treated as
+     * missing (the caller then keeps the recorded fixed orchestrator).
+     */
+    async function sessionMissing(sessionId: string): Promise<boolean> {
+      const links = await sessionLinks()
+      if (links === undefined) return false
+      return !links.some(link => link.sessionId === sessionId)
+    }
+
+    /**
+     * Every Session below the given roots: header `parentSession` descendants
+     * plus the DSH subagent catalog descendants, de-duplicated. The catalog
+     * read is best-effort so a missing / corrupt catalog never blocks the
+     * header-derived answer.
+     */
+    async function descendantSessionIds(rootIds: readonly string[]): Promise<string[]> {
+      if (rootIds.length === 0) return []
+      const links = await sessionLinks()
+      const ids = new Set<string>(links === undefined ? [] : sessionDescendantIds(links, rootIds))
+      for (const rootId of rootIds) {
+        try {
+          const rows = await ctx.subagents.listDescendants(SessionId(rootId))
+          for (const row of rows) {
+            if (row.kind === 'child') ids.add(String(row.id))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: listing descendant sessions of %s failed: %o', rootId, error)
+        }
+      }
+      return [...ids]
+    }
+
+    /**
+     * Archive the candidate Sessions the Host has not archived yet. A
+     * Session already in the archive set is skipped (that is the "never
+     * archive twice" guarantee); a refusal is reported and retried next run.
+     */
+    async function archiveLegacySessionTargets(
+      feature: string,
+      sessionIds: readonly string[],
+      archivedSet: Set<string>,
+    ): Promise<{ applied: string[]; failures: FeatureArchiveSessionFailure[] }> {
+      const applied: string[] = []
+      const failures: FeatureArchiveSessionFailure[] = []
+      const registry = ctx.workspaceRegistry
+      if (typeof registry?.archiveSession !== 'function') return { applied, failures }
+      for (const sessionId of sessionIds) {
+        if (archivedSet.has(sessionId)) continue
+        try {
+          await registry.archiveSession(SessionId(sessionId))
+          archivedSet.add(sessionId)
+          applied.push(sessionId)
+        } catch (error) {
+          failures.push({ sessionId, message: failureMessage(error) })
+          ctx.logger.warn(
+            'superagent: legacy session migration could not archive session %s for feature %s: %o',
+            sessionId, feature, error,
+          )
+        }
+      }
+      return { applied, failures }
+    }
+
+    /** Feature directories under `.scratch/` carrying an archive marker. */
+    async function archivedFeatureNames(root: string): Promise<string[]> {
+      let entries
+      try {
+        entries = await readdir(join(root, '.scratch'), { withFileTypes: true })
+      } catch (error) {
+        if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return []
+        throw error
+      }
+      const names: string[] = []
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name === FEATURE_ARCHIVE_ROOT_DIRECTORY) continue
+        try {
+          if ((await readFeatureArchiveMarker(root, entry.name)) !== undefined) names.push(entry.name)
+        } catch (error) {
+          ctx.logger.warn('superagent: reading the archive marker of %s failed: %o', entry.name, error)
+        }
+      }
+      return names.sort()
+    }
+
+    for (const root of [...roots].sort()) {
+      if (onlyWorkspace !== '' && root !== onlyWorkspace) continue
+      report.workspaces.push(root)
+
+      let archivedFeatures: string[] = []
+      try {
+        archivedFeatures = await archivedFeatureNames(root)
+      } catch (error) {
+        ctx.logger.warn('superagent: listing archived features of %s failed: %o', root, error)
+      }
+      const archivedFeatureSet = new Set(archivedFeatures)
+
+      const grantsByFeature = new Map<string, RunGrantRecord[]>()
+      for (const grant of allGrants) {
+        if (grant.workspace !== root) continue
+        const bucket = grantsByFeature.get(grant.feature)
+        if (bucket === undefined) grantsByFeature.set(grant.feature, [grant])
+        else bucket.push(grant)
+      }
+
+      const features = new Set<string>([...archivedFeatureSet, ...grantsByFeature.keys()])
+      for (const feature of [...features].sort()) {
+        if (onlyFeature !== '' && feature !== onlyFeature) continue
+        const featureGrants = grantsByFeature.get(feature) ?? []
+        const orchestratorIds = orchestratorIdsOf(featureGrants)
+        let fixed: FixedOrchestratorRecord | undefined
+        let fixedReadFailed = false
+        try {
+          fixed = await readFixedOrchestrator(root, feature)
+        } catch (error) {
+          fixedReadFailed = true
+          ctx.logger.warn('superagent: reading the fixed orchestrator for %s failed during migration: %o', feature, error)
+        }
+        if (fixedReadFailed) continue
+
+        if (archivedFeatureSet.has(feature)) {
+          // Already-archived feature: archive every leftover orchestrator /
+          // Worker Session this feature still has, then record the full set on
+          // its marker so unarchiving restores exactly those Sessions.
+          const marker = await readFeatureArchiveMarker(root, feature)
+          if (marker === undefined) continue
+          const workerIds: (string | undefined)[] = []
+          for (const id of marker.sessionIds ?? []) workerIds.push(id)
+          if (fixed?.sessionId !== undefined) workerIds.push(fixed.sessionId)
+          for (const id of orchestratorIds) workerIds.push(id)
+
+          try {
+            const listing = await archiveTasks(operations).listForProjection({
+              workspace: root,
+              feature,
+              archived: true,
+            })
+            for (const task of listing.tasks) {
+              workerIds.push(task.worker)
+              for (const entry of task.executionEntries) workerIds.push(entry.worker)
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: reading archived tickets for %s during session migration failed: %o', feature, error)
+          }
+          try {
+            const record = (await new WorkspaceRunStore().read()).runs[workspaceRunStateKey(root, feature)]
+            if (record !== undefined) {
+              for (const result of Object.values(record.progress?.tasks ?? {})) workerIds.push(result.worker)
+              for (const task of Object.values(record.tasks ?? {})) workerIds.push(task.lastWorker)
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the run record for %s during session migration failed: %o', feature, error)
+          }
+
+          const allOrchestratorIds = [...orchestratorIds]
+          if (fixed !== undefined && !allOrchestratorIds.includes(fixed.sessionId)) {
+            allOrchestratorIds.push(fixed.sessionId)
+          }
+          const targets = featureArchiveSessionIds({
+            orchestratorId: fixed?.sessionId ?? latestLegacyOrchestrator(featureGrants)?.sessionId,
+            workerIds,
+            descendantIds: await descendantSessionIds(allOrchestratorIds),
+          })
+          const swept = await archiveLegacySessionTargets(feature, targets, archived)
+          report.archivedSessionIds.push(...swept.applied)
+          report.failures.push(...swept.failures)
+
+          const recorded = marker.sessionIds ?? []
+          const merged = featureArchiveSessionIds({ workerIds: [...recorded, ...targets] })
+          const markerChanged = merged.length !== recorded.length
+            || merged.some((id, index) => id !== recorded[index])
+          if (markerChanged) {
+            try {
+              await writeFeatureArchiveMarker(root, feature, {
+                ...(marker.archivedAt === undefined ? {} : { archivedAt: marker.archivedAt }),
+                archivedBy: marker.archivedBy ?? 'session-lifecycle/03-backfill',
+                sessionIds: merged,
+              })
+            } catch (error) {
+              ctx.logger.warn('superagent: updating the archive marker Session ids for %s failed: %o', feature, error)
+            }
+          }
+          if (swept.applied.length > 0 || markerChanged) {
+            report.backfilledFeatures.push({
+              workspace: root,
+              feature,
+              sessionIds: targets,
+              archivedSessionIds: swept.applied,
+            })
+          }
+          continue
+        }
+
+        // Active feature: adopt the most recent legacy orchestrator Session as
+        // the fixed one (once) and archive every older orchestrator plus the
+        // Worker Sessions below it.
+        let fixedId = fixed?.sessionId
+        const latest = latestLegacyOrchestrator(featureGrants)
+        // The most recently used grant orchestrator is the answer whenever one
+        // exists. This also replaces a placeholder fixed record (reserved at
+        // first finalisation, never materialised) whose id is not one of the
+        // feature's real orchestrator Sessions.
+        if (latest !== undefined && latest.sessionId !== fixedId) {
+          const legacyName = latest.lastGrantId === undefined
+            ? undefined
+            : orchestratorSessionName(feature, latest.lastGrantId)
+          if (fixed === undefined) {
+            const ensured = await ensureFixedOrchestratorSession({
+              workspace: root,
+              feature,
+              sessionId: latest.sessionId,
+              ...(latest.firstIssuedAt === undefined ? {} : { at: latest.firstIssuedAt }),
+            })
+            if (ensured.record.sessionId === latest.sessionId) {
+              if (legacyName !== undefined) {
+                await pinFixedOrchestratorName({
+                  workspace: root,
+                  feature,
+                  sessionId: latest.sessionId,
+                  name: legacyName,
+                })
+              }
+              await markFixedOrchestratorSpawned({
+                workspace: root,
+                feature,
+                sessionId: latest.sessionId,
+                ...(latest.lastIssuedAt === undefined ? {} : { at: latest.lastIssuedAt }),
+              })
+              fixedId = latest.sessionId
+              report.adoptedOrchestrators.push({
+                workspace: root,
+                feature,
+                sessionId: latest.sessionId,
+                ...(latest.lastGrantId === undefined ? {} : { grantId: latest.lastGrantId }),
+              })
+            } else {
+              // A concurrent writer recorded a different fixed Session first.
+              fixedId = ensured.record.sessionId
+            }
+          } else if (fixed.spawnedAt === undefined) {
+            // A record already exists. Replace it only when it is still an
+            // unmaterialised placeholder: no `spawnedAt` and its Session does
+            // not exist (docs/detail/runs.md). A materialised fixed
+            // orchestrator is never switched away from by a later legacy grant;
+            // that grant's orchestrator stays an old orchestrator to archive.
+            const placeholderSessionId = fixed.sessionId
+            const replaced = await mutateFixedOrchestratorState(async (state) => {
+              const record = state.orchestrators[fixedOrchestratorKey(root, feature)]
+              // Re-check inside the singleton's serialized mutation: another
+              // writer may have replaced or materialised the placeholder while
+              // this migration was waiting for its turn.
+              if (record === undefined || record.sessionId !== placeholderSessionId) return false
+              if (record.spawnedAt !== undefined) return false
+              if (!(await sessionMissing(record.sessionId))) return false
+              record.sessionId = latest.sessionId
+              if (legacyName !== undefined) record.name = legacyName
+              if (latest.firstIssuedAt !== undefined) record.createdAt = latest.firstIssuedAt
+              record.spawnedAt = latest.lastIssuedAt ?? new Date().toISOString()
+              return true
+            })
+            if (replaced) {
+              fixedId = latest.sessionId
+              report.adoptedOrchestrators.push({
+                workspace: root,
+                feature,
+                sessionId: latest.sessionId,
+                ...(latest.lastGrantId === undefined ? {} : { grantId: latest.lastGrantId }),
+              })
+            }
+          }
+        }
+
+        const olderOrchestratorIds = orchestratorIds.filter(id => id !== fixedId)
+        if (olderOrchestratorIds.length === 0) continue
+        const targets = featureArchiveSessionIds({
+          workerIds: olderOrchestratorIds,
+          descendantIds: await descendantSessionIds(olderOrchestratorIds),
+        })
+        const keep = fixedId === undefined
+          ? new Set<string>()
+          : new Set<string>([fixedId, ...(await descendantSessionIds([fixedId]))])
+        const swept = await archiveLegacySessionTargets(
+          feature,
+          targets.filter(id => !keep.has(id)),
+          archived,
+        )
+        report.archivedSessionIds.push(...swept.applied)
+        report.failures.push(...swept.failures)
+      }
+    }
+    return report
   }
 
   /**
@@ -1289,14 +2028,30 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
       }
       const existing = await readFeatureArchiveMarker(root, feature)
       if (existing !== undefined) {
+        // The files are already compacted; re-archiving stays an idempotent
+        // file no-op, but still retries the Host Session sweep so a Session
+        // the Host refused earlier can be archived on a later call.
+        let retryTargets: string[] = []
+        try {
+          retryTargets = await archiveSessionTargets(root, feature, [])
+        } catch (error) {
+          ctx.logger.warn('superagent: collecting retry sessions for %s failed: %o', feature, error)
+        }
+        const sessionIds = featureArchiveSessionIds({
+          workerIds: [...(existing.sessionIds ?? []), ...retryTargets],
+        })
+        const sessionArchive = await sweepFeatureSessions(feature, sessionIds, 'archive')
+        const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
         return {
           workspace: binding.workspace,
           feature,
           archived: true,
           ...(existing.archivedAt === undefined ? {} : { archivedAt: existing.archivedAt }),
           ...(existing.archivedBy === undefined ? {} : { archivedBy: existing.archivedBy }),
+          ...(sessionIds.length === 0 ? {} : { sessionArchive }),
           message: `Feature ${JSON.stringify(feature)} is already archived; the archive marker, `
-            + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`,
+            + `cold-stored specification and ${FEATURE_ARCHIVE_SUMMARY_NAME} were left unchanged.`
+            + (sessionNote === '' ? '' : ` ${sessionNote}`),
         }
       }
 
@@ -1337,31 +2092,27 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         },
       })
 
+      // Collect the Sessions while the tickets are still live: their full
+      // Execution histories name every historical Worker, and the fixed
+      // orchestrator record names the Session whose subagent catalog holds
+      // them. Collection is best-effort: it must never block the archive flow.
+      let sessionIds: string[] = []
+      try {
+        sessionIds = await archiveSessionTargets(root, feature, listing.tasks)
+      } catch (error) {
+        ctx.logger.warn('superagent: collecting the sessions to archive with %s failed: %o', feature, error)
+      }
+
       let moved
+      let marker
       try {
         moved = await moveFeatureContentToArchive(root, feature)
         await writeFeatureArchiveSummary(root, feature, summary)
-        const marker = await writeFeatureArchiveMarker(root, feature, {
+        marker = await writeFeatureArchiveMarker(root, feature, {
           archivedAt,
           archivedBy: String(input.agent.session.header.id),
+          sessionIds,
         })
-        const movedParts = [
-          ...(moved.spec ? ['spec.md'] : []),
-          ...(moved.issues ? ['issues/'] : []),
-        ]
-        return {
-          workspace: binding.workspace,
-          feature,
-          archived: true,
-          archivedAt: marker.archivedAt,
-          archivedBy: marker.archivedBy,
-          message: `Archived feature ${JSON.stringify(feature)}: compacted it into `
-            + `.scratch/${FEATURE_ARCHIVE_ROOT_DIRECTORY}/${feature}/${FEATURE_ARCHIVE_SUMMARY_NAME}`
-            + `${movedParts.length === 0 ? '' : `, moved ${movedParts.join(' and ')} there`}`
-            + `, and wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
-            + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
-            + 'The archived content is cold storage: full reads skip it, search still finds it.',
-        }
       } catch (error) {
         // A partial move must not leave the live feature looking empty while
         // no marker marks it archived. Put back whatever moved; the summary is
@@ -1372,6 +2123,32 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           // The original failure is the useful one; keep it.
         }
         throw error
+      }
+
+      // Only after the feature is durably archived do we ask the Host to
+      // archive its Sessions, so a refused / failed feature archive never
+      // archives a Session. A Session failure is reported, not thrown: the
+      // existing feature archive already succeeded.
+      const sessionArchive = await sweepFeatureSessions(feature, sessionIds, 'archive')
+      const sessionNote = featureSessionArchiveNote(sessionArchive, 'Archived')
+      const movedParts = [
+        ...(moved.spec ? ['spec.md'] : []),
+        ...(moved.issues ? ['issues/'] : []),
+      ]
+      return {
+        workspace: binding.workspace,
+        feature,
+        archived: true,
+        archivedAt: marker.archivedAt,
+        archivedBy: marker.archivedBy,
+        ...(sessionIds.length === 0 ? {} : { sessionArchive }),
+        message: `Archived feature ${JSON.stringify(feature)}: compacted it into `
+          + `.scratch/${FEATURE_ARCHIVE_ROOT_DIRECTORY}/${feature}/${FEATURE_ARCHIVE_SUMMARY_NAME}`
+          + `${movedParts.length === 0 ? '' : `, moved ${movedParts.join(' and ')} there`}`
+          + `, and wrote .scratch/${feature}/${FEATURE_ARCHIVE_MARKER_NAME} `
+          + `(archivedAt ${marker.archivedAt}, archivedBy ${marker.archivedBy}). `
+          + 'The archived content is cold storage: full reads skip it, search still finds it.'
+          + (sessionNote === '' ? '' : ` ${sessionNote}`),
       }
     },
 
@@ -1389,12 +2166,16 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
         // leftover; do not pretend it is active content.
         if (await hasArchivedFeatureContent(root, feature)) {
           const restored = await restoreFeatureContentFromArchive(root, feature)
+          const sessionArchive = await unarchiveRestoredSessions(root, feature, input)
+          const sessionNote = featureSessionArchiveNote(sessionArchive, 'Unarchived')
           return {
             workspace: binding.workspace,
             feature,
             archived: false,
+            ...(sessionArchive.sessionIds.length === 0 ? {} : { sessionArchive }),
             message: `Feature ${JSON.stringify(feature)} had no archive marker but had cold-stored content; `
-              + `restored ${describeRestored(restored)}.`,
+              + `restored ${describeRestored(restored)}.`
+              + (sessionNote === '' ? '' : ` ${sessionNote}`),
           }
         }
         return {
@@ -1404,15 +2185,128 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
           message: `Feature ${JSON.stringify(feature)} was not archived; no archive marker was present.`,
         }
       }
+      const recordedSessionIds = existing.sessionIds ?? []
       const restored = await restoreFeatureContentFromArchive(root, feature)
+      // The marker recorded the Session set at archive time; the restored
+      // tickets and the fixed orchestrator record let a legacy marker without
+      // that list (and any Session added later) still be restored.
+      const sessionArchive = await unarchiveRestoredSessions(root, feature, input, recordedSessionIds)
       await removeFeatureArchiveMarker(root, feature)
+      const sessionNote = featureSessionArchiveNote(sessionArchive, 'Unarchived')
       return {
         workspace: binding.workspace,
         feature,
         archived: false,
+        ...(sessionArchive.sessionIds.length === 0 ? {} : { sessionArchive }),
         message: `Unarchived feature ${JSON.stringify(feature)}: removed its archive marker`
           + `${restored.spec || restored.issues ? ` and restored ${describeRestored(restored)}` : ''}`
-          + `${restored.summary ? `; ${FEATURE_ARCHIVE_SUMMARY_NAME} was removed with the archive directory` : ''}.`,
+          + `${restored.summary ? `; ${FEATURE_ARCHIVE_SUMMARY_NAME} was removed with the archive directory` : ''}.`
+          + (sessionNote === '' ? '' : ` ${sessionNote}`),
+      }
+    },
+
+    migrateLegacySessions(input = {}) {
+      return migrateLegacySessionsImpl(input)
+    },
+
+    async readVerifyConfig(input) {
+      const binding = await requireBoundMainImpl({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.path === undefined ? {} : { workspace: input.path }),
+      })
+      const root = binding.workspace.root
+      input.signal?.throwIfAborted()
+      const read = await readWorkspaceVerifyConfig(root)
+      const auditRead = await readWorkspaceVerifyConfigAudit(root)
+      const auditPath = workspaceVerifyConfigAuditPath(root)
+      const configPath = workspaceVerifyConfigPath(root)
+      const lines: string[] = []
+      if (read.status === 'absent') {
+        lines.push(`Workspace verification config is not set at ${read.path}; the profile verify table is the fallback.`)
+      } else if (read.status === 'invalid') {
+        lines.push(read.message)
+      } else {
+        lines.push(`Workspace verification config at ${read.path}: ${describeVerifyConfig(read.config)}.`)
+      }
+      if (auditRead.status === 'invalid') {
+        lines.push(`Verification-config audit trail at ${auditRead.path} is invalid: ${auditRead.error}.`)
+      } else if (auditRead.entries.length === 0) {
+        lines.push(`No verification-config audit record exists yet at ${auditPath}.`)
+      } else {
+        lines.push(`Verification-config audit trail (${auditPath}), oldest first:`)
+        for (const entry of auditRead.entries) {
+          lines.push(
+            `- ${entry.at} by ${entry.by}: ${entry.reason}. `
+              + `Before: ${entry.before === null ? '(no file)' : JSON.stringify(entry.before)} `
+              + `-> After: ${JSON.stringify(entry.after)}`,
+          )
+        }
+      }
+      return {
+        workspace: binding.workspace,
+        status: read.status,
+        ...(read.status === 'valid' ? { config: read.config } : {}),
+        ...(read.status === 'invalid' ? { error: read.error } : {}),
+        message: lines.join('\n'),
+        configPath,
+        auditPath,
+        audit: auditRead.entries,
+        ...(auditRead.status === 'invalid' ? { auditError: auditRead.error } : {}),
+      }
+    },
+
+    async setVerifyConfig(input) {
+      const binding = await requireBoundMainImpl({
+        agent: input.agent,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.path === undefined ? {} : { workspace: input.path }),
+      })
+      const root = binding.workspace.root
+      input.signal?.throwIfAborted()
+      let allowedSlots: string[]
+      try {
+        const index = parseWorkspaceIndex(await readFile(join(root, 'WORKSPACE.md'), 'utf8'))
+        if (!index.tablePresent) {
+          throw new WorkspaceOperationError(
+            'invalid-request',
+            `Cannot set the Workspace verification config: ${join(root, 'WORKSPACE.md')} has no repository table.`,
+          )
+        }
+        allowedSlots = index.repos.map(row => row.slot)
+      } catch (error) {
+        if (error instanceof WorkspaceOperationError) throw error
+        throw new WorkspaceOperationError(
+          'invalid-request',
+          `Cannot set the Workspace verification config: the repository slots could not be read from `
+            + `${join(root, 'WORKSPACE.md')} (${failureMessage(error)}).`,
+        )
+      }
+      const by = String(input.agent.session.header.id)
+      const updated = await applyWorkspaceVerifyConfigUpdate({
+        workspace: root,
+        allowedSlots,
+        ...(input.timing === undefined ? {} : { timing: input.timing }),
+        ...(input.repos === undefined ? {} : { repos: input.repos }),
+        reason: input.reason,
+        by,
+      })
+      if (!updated.ok) throw new WorkspaceOperationError('invalid-request', updated.error)
+      const { entry } = updated
+      return {
+        workspace: binding.workspace,
+        config: updated.after,
+        before: updated.before,
+        reason: entry.reason,
+        by: entry.by,
+        at: entry.at,
+        configPath: updated.configPath,
+        auditPath: updated.auditPath,
+        message: `Updated Workspace verification config at ${updated.configPath} (${describeVerifyConfig(updated.after)}). `
+          + `reason: ${entry.reason}; by Domain Lead ${entry.by}; at ${entry.at}. `
+          + `Before: ${entry.before === null ? '(no file)' : JSON.stringify(entry.before)}. `
+          + `After: ${JSON.stringify(entry.after)}. `
+          + `Audit trail: ${updated.auditPath}. The verification read path sees this config immediately.`,
       }
     },
 
@@ -1428,4 +2322,22 @@ export function createWorkspaceOperations(ctx: Context, store: WorkspaceStore, g
     },
   }
   return operations
+}
+
+/**
+ * Run the one-off legacy Session migration without holding the shared
+ * Workspace operations instance. The plugin's shared operations expose the
+ * same `migrateLegacySessions` method; this entry lets tests and one-off
+ * callers reach the same implementation.
+ * @param ctx - real DSH Host context.
+ * @param input - optional Workspace / feature narrowing.
+ * @param store - plugin Workspace store (a fresh one by default).
+ * @returns what the migration run did.
+ */
+export async function migrateLegacyFeatureSessions(
+  ctx: Context,
+  input: LegacySessionMigrationInput = {},
+  store: WorkspaceStore = new WorkspaceStore(),
+): Promise<LegacySessionMigrationReport> {
+  return await createWorkspaceOperations(ctx, store).migrateLegacySessions(input)
 }

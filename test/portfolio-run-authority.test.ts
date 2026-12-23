@@ -18,6 +18,11 @@ import type {
   PortfolioRunAuthorityRecord,
   PortfolioRunAuthorityState,
 } from '../src/portfolio-run-authority.js'
+import {
+  classifyWorkspacePanelAuthorityDispatch,
+  workspacePanelAuthorityDispatchRows,
+} from '../src/panel-read-contract.js'
+import type { WorkspacePanelAuthorityDispatchFeature } from '../src/panel-read-contract.js'
 
 const NOW = Date.parse('2026-12-18T00:00:00.000Z')
 
@@ -260,4 +265,143 @@ test('the spec open questions are recorded as pending, not decided', () => {
   assert.match(joined, /who may grant/u)
   assert.match(joined, /"ready" predicate/u)
   assert.match(joined, /precedence \/ de-duplication/u)
+})
+
+
+function dispatchFeature(
+  name: string,
+  patch: Partial<WorkspacePanelAuthorityDispatchFeature> = {},
+): WorkspacePanelAuthorityDispatchFeature {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'stalled',
+    flags: [],
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+    ...patch,
+  }
+}
+
+test('the post-grant dispatch readout reuses the existing feature-state facts for its reasons', () => {
+  assert.equal(classifyWorkspacePanelAuthorityDispatch(undefined), 'unknown')
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('spec-less', {
+      hasSpec: false,
+      stage: 'empty',
+      counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+    })),
+    'spec-missing',
+  )
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('finished', {
+      stage: 'done',
+      counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    })),
+    'all-done',
+  )
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('blocked-one', {
+      flags: ['blocked'],
+      counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+    })),
+    'blocked',
+  )
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('draft-one', {
+      tasks: [{ execution: 'draft' }],
+    })),
+    'draft',
+  )
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('ready-one', {
+      stage: 'ready',
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    })),
+    'ready',
+  )
+  // The shared schedulability verdict decides first: a reviewed ticket awaiting
+  // integration is runnable even though no pending ticket is "ready".
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('review-one', {
+      schedulability: { feature: 'review-one', schedulable: true, reason: 'runnable', nextStep: 'none' },
+    })),
+    'ready',
+  )
+  // A degraded projection is not mistaken for "no spec".
+  assert.equal(
+    classifyWorkspacePanelAuthorityDispatch(dispatchFeature('degraded', { degraded: 'could not read the tickets' })),
+    'unknown',
+  )
+})
+
+test('the post-grant dispatch readout expands a scope to one row per pair and never drops a missing pair', () => {
+  const workspaces = [
+    {
+      root: '/ws/one',
+      title: 'One',
+      features: ['alpha', 'beta', 'finished', 'spec-less'],
+      featureStates: [
+        dispatchFeature('alpha', {
+          stage: 'ready',
+          counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+          schedulability: { feature: 'alpha', schedulable: true, reason: 'runnable', nextStep: 'none' },
+        }),
+        dispatchFeature('beta', { tasks: [{ execution: 'draft' }] }),
+        dispatchFeature('finished', {
+          stage: 'done',
+          counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+        }),
+        dispatchFeature('spec-less', {
+          hasSpec: false,
+          stage: 'empty',
+          counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+        }),
+      ],
+    },
+    { root: '/ws/two', title: 'Two', features: [], featureStates: [] },
+  ]
+  const before = JSON.stringify(workspaces)
+  const all = workspacePanelAuthorityDispatchRows({ kind: 'all' }, workspaces)
+  assert.deepEqual(all.map(row => [row.workspace, row.feature, row.state, row.reason]), [
+    ['/ws/one', 'alpha', 'ready', 'ready'],
+    ['/ws/one', 'beta', 'no-ready', 'draft'],
+    ['/ws/one', 'finished', 'no-ready', 'all-done'],
+    ['/ws/one', 'spec-less', 'no-ready', 'spec-missing'],
+  ])
+  assert.equal(all[1].draftCount, 1, 'the draft count comes from the same projection')
+  assert.equal(all[0].workspaceTitle, 'One')
+  assert.equal('counts' in all[3], true, 'the counts are copied from the projection for the copy')
+
+  const selected = workspacePanelAuthorityDispatchRows({
+    kind: 'selected',
+    items: [
+      { workspace: '/ws/one', feature: 'alpha' },
+      { workspace: '/ws/gone', feature: 'missing' },
+      { workspace: '/ws/one', feature: 'alpha' },
+    ],
+  }, workspaces)
+  assert.deepEqual(selected.map(row => [row.workspace, row.feature, row.state, row.reason]), [
+    ['/ws/one', 'alpha', 'ready', 'ready'],
+    ['/ws/gone', 'missing', 'unknown', 'unknown'],
+  ], 'selected keeps the recorded pair order, reports a vanished pair and de-duplicates pairs')
+  assert.equal(JSON.stringify(workspaces), before, 'the readout is pure: it changes no input')
+})
+
+test('a feature without any usable projection reads unknown rather than a guessed reason', () => {
+  const rows = workspacePanelAuthorityDispatchRows(
+    { kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] },
+    [{ root: '/ws/one', title: 'One', features: ['alpha'] }],
+  )
+  assert.deepEqual(rows.map(row => [row.state, row.reason]), [['unknown', 'unknown']])
+  const degraded = workspacePanelAuthorityDispatchRows(
+    { kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] },
+    [{
+      root: '/ws/one',
+      title: 'One',
+      features: ['alpha'],
+      featureStates: [dispatchFeature('alpha', { degraded: 'tickets are unreadable' })],
+    }],
+  )
+  assert.equal(degraded[0].reason, 'unknown')
+  assert.equal(degraded[0].detail, 'tickets are unreadable')
 })

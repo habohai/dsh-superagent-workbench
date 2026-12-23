@@ -9,11 +9,14 @@
  * 2. the same archive directory gets a one-page `SUMMARY.md` with the five
  *    required sections (goal / final decisions / outputs / leftovers /
  *    statistics), so the cold copy stays searchable by feature name;
- * 3. `.scratch/<feature>/.archive.json` is written last and is still the one
- *    existence predicate every full read uses to skip the feature. The marker
- *    stays in the live directory on purpose: archived content is only moved,
- *    never deleted, and a legacy marker (written by an older Host that did not
- *    compact) keeps working.
+ * 3. `.scratch/<feature>/.archive.json` is written after the move is complete
+ *    and is still the one existence predicate every full read uses to skip the
+ *    feature. The marker stays in the live directory on purpose: archived
+ *    content is only moved, never deleted, and a legacy marker (written by an
+ *    older Host that did not compact) keeps working. `workspace-operations.ts`
+ *    then asks the Host session archive to archive the feature's orchestrator
+ *    and every Worker Session; a Host refusal is reported there without
+ *    undoing this archive.
  *
  * Unarchiving restores the moved `spec.md` / `issues/` and removes the marker.
  * Reading an archived feature is archive-aware (see `feature-state.ts`), so an
@@ -53,6 +56,11 @@ export interface FeatureArchiveMarker {
   feature?: string
   /** Workspace root the marker was written under. */
   workspace?: string
+  /**
+   * Session ids archived together with the feature: its fixed orchestrator and
+   * every Worker Session known at archive time. Unarchiving replays this list.
+   */
+  sessionIds?: string[]
 }
 
 /** What writing one archive marker needs. */
@@ -61,6 +69,8 @@ export interface FeatureArchiveWrite {
   archivedAt?: string
   /** The operator (the bound Domain Lead Session id). */
   archivedBy: string
+  /** Session ids to remember on the marker (the archived orchestrator and Workers). */
+  sessionIds?: readonly string[]
 }
 
 /** Whether `.scratch/<name>` is the reserved archive root rather than a feature. */
@@ -178,6 +188,13 @@ export async function readFeatureArchiveMarker(
       ...(typeof record.archivedBy === 'string' ? { archivedBy: record.archivedBy } : {}),
       ...(typeof record.feature === 'string' ? { feature: record.feature } : {}),
       ...(typeof record.workspace === 'string' ? { workspace: record.workspace } : {}),
+      ...(Array.isArray(record.sessionIds)
+        ? {
+            sessionIds: record.sessionIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim() !== '',
+            ),
+          }
+        : {}),
     }
   } catch {
     // The marker exists but its content is not readable JSON: it still marks
@@ -218,6 +235,9 @@ export async function writeFeatureArchiveMarker(
     archivedBy: input.archivedBy,
     feature,
     workspace: workspaceRoot,
+    ...(input.sessionIds !== undefined && input.sessionIds.length > 0
+      ? { sessionIds: [...input.sessionIds] }
+      : {}),
   }
   await writeFile(
     featureArchiveMarkerPath(workspaceRoot, feature),
@@ -668,4 +688,174 @@ export async function hasArchivedFeatureContent(
 ): Promise<boolean> {
   return (await isFile(featureArchivedSpecPath(workspaceRoot, feature)))
     || (await isDirectory(featureArchivedIssuesPath(workspaceRoot, feature)))
+}
+
+/** Facts one feature contributes to its archive Session set. */
+export interface FeatureArchiveSessionFacts {
+  /** The feature's fixed orchestrator Session id, when one is recorded. */
+  orchestratorId?: string
+  /** Worker Session ids read from the feature's tickets or run records. */
+  workerIds?: readonly (string | undefined)[]
+  /** Session ids found below the orchestrator in the DSH subagent catalogs. */
+  descendantIds?: readonly (string | undefined)[]
+}
+
+/**
+ * Build the ordered, de-duplicated Session id list archived with one feature:
+ * its fixed orchestrator first, then every known Worker Session.
+ *
+ * A Worker is known from three durable facts — the ticket `## Executions`
+ * entries (including historical runs), the run record's Worker references and
+ * the orchestrator's DSH subagent catalogs. The values are filtered so the
+ * `none` placeholder and malformed / blank references never become Session ids.
+ * @param facts - orchestrator and Worker references collected for the feature.
+ * @returns Session ids in stable first-seen order; empty when none is known.
+ */
+export function featureArchiveSessionIds(facts: FeatureArchiveSessionFacts): string[] {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  const add = (value: string | undefined): void => {
+    if (typeof value !== 'string') return
+    const id = value.trim()
+    if (id === '' || id.toLowerCase() === 'none' || seen.has(id)) return
+    seen.add(id)
+    ids.push(id)
+  }
+  add(facts.orchestratorId)
+  for (const worker of facts.workerIds ?? []) add(worker)
+  for (const descendant of facts.descendantIds ?? []) add(descendant)
+  return ids
+}
+
+/** One grant fact used to rank a feature's legacy orchestrator Sessions. */
+export interface LegacyOrchestratorGrantFact {
+  /** Grant id, used to derive the old subagent name and to break ties. */
+  id?: string
+  /** Orchestrator Session id the grant was bound to. */
+  orchestrator?: string
+  /** ISO 8601 issue time of the grant. */
+  issuedAt?: string
+}
+
+/** One legacy orchestrator Session summarized from its grant history. */
+export interface LegacyOrchestratorHistoryEntry {
+  sessionId: string
+  /** Earliest ISO 8601 time a grant named this Session. */
+  firstIssuedAt?: string
+  /** Latest ISO 8601 time a grant named this Session. */
+  lastIssuedAt?: string
+  /** Grant id of the most recent grant naming this Session. */
+  lastGrantId?: string
+  /** Grant id of the earliest grant naming this Session. */
+  firstGrantId?: string
+}
+
+function issuedAtValue(value: string | undefined): number {
+  if (value === undefined) return Number.NEGATIVE_INFINITY
+  const time = Date.parse(value)
+  return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time
+}
+
+/**
+ * Summarize a feature's historical orchestrator Sessions from its grants.
+ *
+ * One run used to get its own orchestrator Session, so the historical grants
+ * name every orchestrator the feature ever had. The same Session may appear
+ * on several grants after the fixed-orchestrator change; those rows are folded
+ * into one entry whose recency is the latest grant that named it. The result
+ * is ordered most-recently-used first, with a deterministic id tie-break.
+ * @param facts - grant records (or just their id / orchestrator / issuedAt).
+ * @returns one entry per distinct orchestrator Session, newest first.
+ */
+export function legacyOrchestratorHistory(
+  facts: readonly LegacyOrchestratorGrantFact[],
+): LegacyOrchestratorHistoryEntry[] {
+  const bySession = new Map<string, LegacyOrchestratorHistoryEntry>()
+  for (const fact of facts) {
+    const sessionId = typeof fact.orchestrator === 'string' ? fact.orchestrator.trim() : ''
+    if (sessionId === '' || sessionId.toLowerCase() === 'none') continue
+    const issuedAt = typeof fact.issuedAt === 'string' ? fact.issuedAt : undefined
+    const existing = bySession.get(sessionId)
+    if (existing === undefined) {
+      bySession.set(sessionId, {
+        sessionId,
+        ...(issuedAt === undefined ? {} : { firstIssuedAt: issuedAt, lastIssuedAt: issuedAt }),
+        ...(fact.id === undefined ? {} : { firstGrantId: fact.id, lastGrantId: fact.id }),
+      })
+      continue
+    }
+    if (issuedAt !== undefined
+      && (existing.firstIssuedAt === undefined || issuedAtValue(issuedAt) < issuedAtValue(existing.firstIssuedAt))) {
+      existing.firstIssuedAt = issuedAt
+      existing.firstGrantId = fact.id
+    }
+    if (issuedAt !== undefined
+      && (existing.lastIssuedAt === undefined || issuedAtValue(issuedAt) >= issuedAtValue(existing.lastIssuedAt))) {
+      existing.lastIssuedAt = issuedAt
+      existing.lastGrantId = fact.id
+    }
+  }
+  return [...bySession.values()].sort((left, right) => {
+    const rightLast = issuedAtValue(right.lastIssuedAt)
+    const leftLast = issuedAtValue(left.lastIssuedAt)
+    if (rightLast !== leftLast) return rightLast > leftLast ? 1 : -1
+    const rightFirst = issuedAtValue(right.firstIssuedAt)
+    const leftFirst = issuedAtValue(left.firstIssuedAt)
+    if (rightFirst !== leftFirst) return rightFirst > leftFirst ? 1 : -1
+    return left.sessionId.localeCompare(right.sessionId)
+  })
+}
+
+/**
+ * Pick the feature's most recently used legacy orchestrator Session.
+ * @param facts - grant records for one Workspace feature.
+ * @returns the newest orchestrator entry, or undefined when there is none.
+ */
+export function latestLegacyOrchestrator(
+  facts: readonly LegacyOrchestratorGrantFact[],
+): LegacyOrchestratorHistoryEntry | undefined {
+  return legacyOrchestratorHistory(facts)[0]
+}
+
+/** One Session plus the direct creator named by its header. */
+export interface SessionParentLink {
+  sessionId: string
+  parentSessionId?: string
+}
+
+/**
+ * Collect every Session below the given roots through Session header
+ * `parentSession` links, breadth-first and transitively.
+ *
+ * This is the durable counterpart of a subagent catalog walk: it also finds
+ * historical Workers whose parent catalog is unreadable. Roots are never part
+ * of the result and a cycle cannot make the walk repeat.
+ * @param links - Session ids and their direct creator, from the session query.
+ * @param rootIds - orchestrator Session ids whose descendants are wanted.
+ * @returns descendant Session ids in first-seen breadth-first order.
+ */
+export function sessionDescendantIds(
+  links: readonly SessionParentLink[],
+  rootIds: readonly string[],
+): string[] {
+  const children = new Map<string, string[]>()
+  for (const link of links) {
+    if (link.parentSessionId === undefined) continue
+    const siblings = children.get(link.parentSessionId)
+    if (siblings === undefined) children.set(link.parentSessionId, [link.sessionId])
+    else if (!siblings.includes(link.sessionId)) siblings.push(link.sessionId)
+  }
+  const result: string[] = []
+  const seen = new Set(rootIds)
+  const queue = [...rootIds]
+  for (let index = 0; index < queue.length; index += 1) {
+    const parent = queue[index] as string
+    for (const child of children.get(parent) ?? []) {
+      if (seen.has(child)) continue
+      seen.add(child)
+      result.push(child)
+      queue.push(child)
+    }
+  }
+  return result
 }

@@ -17,7 +17,9 @@
  * - the `verify` lane serializes post-integration verification re-runs and
  *   closeout passes for the Workspace, but it does not share the integration
  *   lane. A running verification therefore never queues the next Task's
- *   worktree creation or another Task's merge behind it.
+ *   worktree creation or another Task's merge behind it. It claims a blocked
+ *   ticket's verification retry (P0) before a closeout pass (P1), aging
+ *   waiting requests from `createdAt`; the integration lane stays FIFO.
  *
  * Requests that were `running` when the Host stopped are re-queued (and the
  * attempt counted again) when the consumers start, and every lane with pending
@@ -53,9 +55,79 @@ export function integrationQueueLane(kind: IntegrationQueueRequestKind): Integra
   return kind === 'verify' ? 'verify' : 'integration'
 }
 
+/**
+ * Priority of a verification retry: a Task blocked by a verification failure
+ * is waiting on the result, so its `verify` request is claimed first.
+ */
+export const VERIFY_RETRY_PRIORITY = 0
+
+/** Priority of a closeout verification pass; below a blocked-ticket retry. */
+export const VERIFY_CLOSEOUT_PRIORITY = 1
+
+/**
+ * Waiting time after which a queued verify request gains one priority level.
+ * Ten minutes: long enough that ordinary queue churn never reorders fresh
+ * requests, short enough that a closeout is not starved by new retries.
+ */
+export const VERIFY_AGING_INTERVAL_MS = 10 * 60 * 1000
+
+/**
+ * Base priority of one queued verify request. A `verify` without
+ * `closeout: true` is the retry of a verification-blocked Task (P0); a
+ * `closeout: true` request is the closeout pass (P1). Lower wins.
+ * @param request - the queued verify request.
+ * @returns 0 for a blocked-ticket retry, 1 for a closeout pass.
+ */
+export function verifyQueuePriority(request: Pick<IntegrationQueueRequest, 'closeout'>): number {
+  return request.closeout === true ? VERIFY_CLOSEOUT_PRIORITY : VERIFY_RETRY_PRIORITY
+}
+
+/**
+ * Effective priority of one queued verify request after waiting-time aging.
+ * Every full `VERIFY_AGING_INTERVAL_MS` of waiting since `createdAt` raises
+ * the priority by one level (lowers the number), floored at the retry level;
+ * the FIFO `createdAt` tie-break then lets an aged closeout overtake a fresh
+ * retry without touching same-level FIFO order.
+ * @param request - the queued verify request.
+ * @param nowMs - current wall clock in milliseconds.
+ * @returns the aged numeric priority; lower is claimed first.
+ */
+export function verifyQueueEffectivePriority(
+  request: Pick<IntegrationQueueRequest, 'closeout' | 'createdAt'>,
+  nowMs: number,
+): number {
+  const createdMs = Date.parse(request.createdAt)
+  const waitedMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0
+  const agedLevels = Math.floor(waitedMs / VERIFY_AGING_INTERVAL_MS)
+  return Math.max(VERIFY_RETRY_PRIORITY, verifyQueuePriority(request) - agedLevels)
+}
+
+/** Compare two queued verify requests: aged priority, then FIFO `createdAt`. */
+function compareVerifyQueueRequests(
+  left: Pick<IntegrationQueueRequest, 'closeout' | 'createdAt'>,
+  right: Pick<IntegrationQueueRequest, 'closeout' | 'createdAt'>,
+  nowMs: number,
+): number {
+  const byPriority = verifyQueueEffectivePriority(left, nowMs) - verifyQueueEffectivePriority(right, nowMs)
+  if (byPriority !== 0) return byPriority
+  const leftCreated = Date.parse(left.createdAt)
+  const rightCreated = Date.parse(right.createdAt)
+  if (Number.isFinite(leftCreated) && Number.isFinite(rightCreated) && leftCreated !== rightCreated) {
+    return leftCreated - rightCreated
+  }
+  // A missing / unreadable timestamp, or two timestamps in the same
+  // millisecond, keeps the store array order (`Array#sort` is stable).
+  return 0
+}
+
 /** In-memory key identifying one Workspace's lane consumer. */
 function laneKey(root: string, lane: IntegrationQueueLane): string {
   return `${root}\u0000${lane}`
+}
+
+/** In-memory key of one shared verification `(workspace, resolved verify key)`. */
+function verifyGroupKey(workspace: string, verifyKey: string): string {
+  return `${workspace}\u0000${verifyKey}`
 }
 
 /** Lifecycle of one queue request. */
@@ -70,8 +142,11 @@ export const INTEGRATION_QUEUE_TERMINAL_STATUSES: readonly IntegrationQueueStatu
  *
  * `done` is the terminal marker: a request keeps its last phase when it
  * settles, and `done` says the queue item itself has no further stage.
+ * `waiting` means the request is waiting for the per-Workspace verify/merge
+ * lock; its `detail` names the readable wait reason (for example
+ * `waiting: verify-in-progress`).
  */
-export type IntegrationQueuePhase = 'preparing' | 'merging' | 'verifying' | 'cleanup' | 'done'
+export type IntegrationQueuePhase = 'preparing' | 'waiting' | 'merging' | 'verifying' | 'cleanup' | 'done'
 
 /** One progress update a runner reports while consuming a request. */
 export interface IntegrationQueueProgressUpdate {
@@ -168,6 +243,17 @@ export interface IntegrationQueueRequest {
   heartbeatAt?: string
   /** Bounded trailing lines of the verification output. */
   outputTail?: string
+  /**
+   * Sharing key resolved for a verify request: the `workspace` plus each
+   * `(repo, HEAD commit)` it verifies. Requests with the same key share one
+   * verification command.
+   */
+  verifyKey?: string
+  /**
+   * Leader request id when this verify request joined an already running
+   * verification of the same key instead of running the command itself.
+   */
+  verifyLeader?: string
 }
 
 /** All requests queued for one Workspace root, in FIFO submission order. */
@@ -267,6 +353,25 @@ export interface IntegrationQueueRunnerOutcome {
   result: IntegrationQueueResult
 }
 
+/** The shared verification a follower joined: the leader's terminal result. */
+export interface IntegrationQueueSharedVerification {
+  /** Id of the request whose runner executed the verification command. */
+  leaderId: string
+  /** The leader request's persisted terminal result. */
+  result: IntegrationQueueResult
+}
+
+/** Extra context handed to one runner invocation. */
+export interface IntegrationQueueRunnerContext {
+  /**
+   * Present when this verify request joined a shared verification that another
+   * request already ran for the same `(workspace, repo, HEAD)`. The runner
+   * records this ticket's own result from the leader's terminal result and
+   * never runs the verification command again.
+   */
+  sharedVerification?: IntegrationQueueSharedVerification
+}
+
 /**
  * The Host-side consumer's execution of one request (never a model Session).
  * It reports stage changes and captured output through `progress`; the queue
@@ -275,7 +380,29 @@ export interface IntegrationQueueRunnerOutcome {
 export type IntegrationQueueRunner = (
   request: IntegrationQueueRequest,
   progress: IntegrationQueueProgressReporter,
+  context?: IntegrationQueueRunnerContext,
 ) => Promise<IntegrationQueueRunnerOutcome>
+
+/** What a verify sharing-key resolver reads from one verification request. */
+export interface IntegrationQueueVerifyTarget {
+  kind: IntegrationQueueRequestKind
+  workspace: string
+  feature: string
+  task: string
+  repos?: string[]
+  closeout?: boolean
+}
+
+/**
+ * Resolve the sharing key of one verification request, usually the
+ * `(workspace, repo, HEAD)` facts of its requirement worktrees. Requests with
+ * the same key share one verification command. Returning `undefined` keeps the
+ * request out of any shared verification (for example a ticket-declared skip,
+ * an unreadable HEAD, or a request that would not run a command at all).
+ */
+export type IntegrationQueueVerifyKeyResolver = (
+  target: IntegrationQueueVerifyTarget,
+) => Promise<string | undefined> | string | undefined
 
 /** Input for submitting one integration queue request. */
 export interface IntegrationQueueSubmitInput {
@@ -336,7 +463,9 @@ function errorText(error: unknown): string {
  * pumped again. Within a lane the consumer processes one request at a time; a
  * request that throws is recorded as `failed` and never blocks later requests
  * of that lane. The integration and verify lanes of one Workspace run
- * independently.
+ * independently. The integration lane claims in submission order; the verify
+ * lane claims by aged priority (blocked-ticket retry before closeout, FIFO
+ * within one effective priority).
  */
 export class IntegrationQueue {
   readonly store: IntegrationQueueStore
@@ -350,6 +479,15 @@ export class IntegrationQueue {
   private readonly waiters = new Map<string, Set<() => void>>()
   private readonly terminalListeners = new Set<(request: IntegrationQueueRequest) => void>()
   private readonly progressListeners = new Set<(request: IntegrationQueueRequest) => void>()
+  /** Optional `(workspace, repo, HEAD)` resolver that lets verify requests share a run. */
+  private readonly verifyKeyResolver: IntegrationQueueVerifyKeyResolver | undefined
+  /** Wall clock in milliseconds (injectable for waiting-time aging tests). */
+  private readonly now: () => number
+  /**
+   * Active shared verifications by `laneKey`-like `(workspace, key)` pair and
+   * the id of the verify request whose runner is executing the command.
+   */
+  private readonly verifyGroups = new Map<string, string>()
   private stopped = false
   private started = false
 
@@ -361,12 +499,30 @@ export class IntegrationQueue {
     runner: IntegrationQueueRunner
     /** Trailing verification-output lines kept on each request; defaults to 20. */
     outputTailLines?: number
+    /**
+     * Resolve the shared-verification key of one verify request (usually its
+     * `(workspace, repo, HEAD)` facts). Without it every verify request runs on
+     * its own, as before.
+     */
+    verifyKeyResolver?: IntegrationQueueVerifyKeyResolver
     log?: (message: string, error: unknown) => void
+    /**
+     * Wall clock in milliseconds; injectable so waiting-time aging is testable
+     * with a fake clock. Defaults to `Date.now`.
+     */
+    now?: () => number
   }) {
     this.store = options.store ?? new IntegrationQueueStore()
     this.runner = options.runner
     this.outputTailLines = Math.max(1, Math.floor(options.outputTailLines ?? DEFAULT_OUTPUT_TAIL_LINES))
+    this.verifyKeyResolver = options.verifyKeyResolver
     this.log = options.log ?? (() => undefined)
+    this.now = options.now ?? Date.now
+  }
+
+  /** Current wall clock as the ISO string the store persists. */
+  private nowIso(): string {
+    return new Date(this.now()).toISOString()
   }
 
   /**
@@ -392,7 +548,7 @@ export class IntegrationQueue {
         for (const request of workspace.requests) {
           if (request.status === 'running') {
             request.status = 'queued'
-            request.updatedAt = new Date().toISOString()
+            request.updatedAt = this.nowIso()
             // A request requeued after a Host restart starts a fresh attempt;
             // the previous attempt's stage and tail must not look current.
             delete request.phase
@@ -400,6 +556,11 @@ export class IntegrationQueue {
             delete request.detail
             delete request.heartbeatAt
             delete request.outputTail
+            // The interrupted shared verification leader is gone after the
+            // restart: every request re-resolves its current HEAD and can lead
+            // the next shared run itself.
+            delete request.verifyLeader
+            delete request.verifyKey
           }
         }
       }
@@ -491,7 +652,7 @@ export class IntegrationQueue {
           const target = workspace.requests.find(request => request.id === id)
           if (target === undefined) continue
           if (isIntegrationQueueTerminal(target.status)) return
-          const now = new Date().toISOString()
+          const now = this.nowIso()
           if (update.phase !== undefined) {
             target.phase = update.phase
             target.phaseAt = now
@@ -521,8 +682,10 @@ export class IntegrationQueue {
   }
 
   /**
-   * Read one queued request's position in its lane's non-terminal FIFO order.
-   * A running request has no queue position (`undefined`).
+   * Read one queued request's position in its lane's claim order. The
+   * integration lane is FIFO; the verify lane orders queued requests by aged
+   * priority (the same order `claimNext` uses). A running request has no queue
+   * position (`undefined`); running requests of the lane still count as ahead.
    * @param id - request id.
    * @returns the 1-based position and how many requests are ahead, or undefined.
    */
@@ -533,13 +696,16 @@ export class IntegrationQueue {
       if (target === undefined) continue
       if (target.status !== 'queued') return undefined
       const lane = integrationQueueLane(target.kind)
-      let position = 0
-      for (const request of workspace.requests) {
-        if (integrationQueueLane(request.kind) !== lane) continue
-        if (!isIntegrationQueueTerminal(request.status)) position += 1
-        if (request.id === id) break
-      }
-      return position === 0 ? undefined : { position, ahead: position - 1, lane }
+      const pending = workspace.requests.filter(request => (
+        integrationQueueLane(request.kind) === lane && !isIntegrationQueueTerminal(request.status)
+      ))
+      const running = pending.filter(request => request.status === 'running').length
+      const queued = pending.filter(request => request.status === 'queued')
+      if (lane === 'verify') queued.sort((left, right) => compareVerifyQueueRequests(left, right, this.now()))
+      const index = queued.findIndex(request => request.id === id)
+      if (index === -1) return undefined
+      const position = running + index + 1
+      return { position, ahead: position - 1, lane }
     }
     return undefined
   }
@@ -559,9 +725,12 @@ export class IntegrationQueue {
    * retry after a failure starts a fresh attempt.
    */
   async submit(input: IntegrationQueueSubmitInput): Promise<IntegrationQueueSubmitResult> {
-    const now = new Date().toISOString()
+    const now = this.nowIso()
     const key = queueRequestKey(input)
     let created = false
+    // Resolve the shared verification key outside the queue write: reading the
+    // requirement HEAD touches git and the Task, never the queue file.
+    const verifyKey = input.kind === 'verify' ? await this.resolveVerifyKey(input) : undefined
     const request = await this.store.run(async (state) => {
       let workspace = state.workspaces[input.workspace]
       if (workspace === undefined) {
@@ -588,14 +757,63 @@ export class IntegrationQueue {
         result: null,
         ...(input.repos === undefined ? {} : { repos: [...input.repos] }),
         ...(input.closeout === undefined ? {} : { closeout: input.closeout }),
+        ...(verifyKey === undefined ? {} : { verifyKey }),
         createdAt: now,
         updatedAt: now,
       }
       workspace.requests.push(next)
+      if (verifyKey !== undefined) {
+        // A new request for a HEAD that is being verified right now joins that
+        // shared verification: it becomes a running follower and records its
+        // own ticket result from the leader's terminal result.
+        const leaderId = this.verifyGroups.get(verifyGroupKey(input.workspace, verifyKey))
+        if (leaderId !== undefined) this.attachFollower(next, leaderId, verifyKey, now)
+      }
       return next
     })
     if (created) this.schedule(input.workspace, integrationQueueLane(input.kind))
     return { request, created }
+  }
+
+  /**
+   * Resolve the shared-verification key of one verify request. Resolver
+   * failures never block the request: it simply runs on its own.
+   */
+  private async resolveVerifyKey(target: IntegrationQueueVerifyTarget): Promise<string | undefined> {
+    if (this.verifyKeyResolver === undefined || target.kind !== 'verify') return undefined
+    try {
+      return await this.verifyKeyResolver(target)
+    } catch (error) {
+      this.log(
+        `superagent: resolving the shared verification key of ${target.feature}/${target.task} failed: ${errorText(error)}`,
+        error,
+      )
+      return undefined
+    }
+  }
+
+  /**
+   * Mark one verify request as a follower of an already running leader: it is
+   * running (so its waiters observe it) but runs no command of its own.
+   */
+  private attachFollower(
+    request: IntegrationQueueRequest,
+    leaderId: string,
+    verifyKey: string,
+    now: string,
+  ): void {
+    request.status = 'running'
+    request.attempts += 1
+    request.startedAt = now
+    request.updatedAt = now
+    request.phase = 'waiting'
+    request.phaseAt = now
+    request.heartbeatAt = now
+    request.detail = 'waiting: shared verification'
+    request.verifyKey = verifyKey
+    request.verifyLeader = leaderId
+    delete request.finishedAt
+    request.result = null
   }
 
   /**
@@ -682,7 +900,25 @@ export class IntegrationQueue {
     this.pumps.set(key, pump)
   }
 
-  /** Claim the first queued request of one Workspace lane, or `undefined` when it is empty. */
+  /**
+   * Pick the next queued request of one lane, or `undefined` when it is
+   * empty. The integration lane stays strict FIFO (submission order); the
+   * verify lane claims a blocked-ticket retry (P0) before a closeout pass
+   * (P1), with waiting-time aging and FIFO inside one effective priority.
+   */
+  private nextQueued(
+    workspace: IntegrationQueueWorkspace,
+    lane: IntegrationQueueLane,
+    nowMs: number,
+  ): IntegrationQueueRequest | undefined {
+    const queued = workspace.requests.filter(request => (
+      request.status === 'queued' && integrationQueueLane(request.kind) === lane
+    ))
+    if (lane === 'integration') return queued[0]
+    return queued.sort((left, right) => compareVerifyQueueRequests(left, right, nowMs))[0]
+  }
+
+  /** Claim the next queued request of one Workspace lane in its claim order, or `undefined` when it is empty. */
   private async claimNext(root: string, lane: IntegrationQueueLane): Promise<IntegrationQueueRequest | undefined> {
     const snapshot = await this.store.read()
     if (!(snapshot.workspaces[root]?.requests ?? []).some(request => request.status === 'queued'
@@ -690,47 +926,88 @@ export class IntegrationQueue {
     return await this.store.run(async (state) => {
       const workspace = state.workspaces[root]
       if (workspace === undefined) return undefined
-      const next = workspace.requests.find(request => request.status === 'queued'
-        && integrationQueueLane(request.kind) === lane)
+      const next = this.nextQueued(workspace, lane, this.now())
       if (next === undefined) return undefined
-      const now = new Date().toISOString()
-      next.status = 'running'
-      next.attempts += 1
-      next.startedAt = now
-      next.updatedAt = now
-      next.phase = 'preparing'
-      next.phaseAt = now
-      next.heartbeatAt = now
-      delete next.detail
-      delete next.outputTail
-      delete next.finishedAt
-      next.result = null
-      return { ...next }
+      return await this.startQueued(root, workspace, next)
     })
+  }
+
+  /**
+   * Turn one queued request into the running leader of its lane. For a verify
+   * request the shared key is resolved here, at claim time, from the current
+   * HEAD; queued verify requests that now carry the same key join it as
+   * followers instead of waiting for another command run.
+   */
+  private async startQueued(
+    root: string,
+    workspace: IntegrationQueueWorkspace,
+    next: IntegrationQueueRequest,
+  ): Promise<IntegrationQueueRequest> {
+    const now = this.nowIso()
+    next.status = 'running'
+    next.attempts += 1
+    next.startedAt = now
+    next.updatedAt = now
+    next.phase = 'preparing'
+    next.phaseAt = now
+    next.heartbeatAt = now
+    delete next.detail
+    delete next.outputTail
+    delete next.finishedAt
+    delete next.verifyLeader
+    next.result = null
+    if (next.kind !== 'verify') return { ...next }
+
+    // Re-resolve at claim time, never from a submit-time snapshot: a HEAD that
+    // moved while the request was queued must be judged at the current HEAD.
+    const verifyKey = await this.resolveVerifyKey(next)
+    if (verifyKey === undefined) {
+      delete next.verifyKey
+      return { ...next }
+    }
+    next.verifyKey = verifyKey
+    const groupKey = verifyGroupKey(root, verifyKey)
+    // The verify lane pump is serial, so no leader of this key can still be
+    // active when the next request is claimed (the leader's terminal write
+    // removes the group before the next claim).
+    this.verifyGroups.set(groupKey, next.id)
+    for (const other of workspace.requests) {
+      if (other.id === next.id || other.kind !== 'verify' || other.status !== 'queued') continue
+      const otherKey = await this.resolveVerifyKey(other)
+      if (otherKey === undefined || otherKey !== verifyKey) continue
+      this.attachFollower(other, next.id, verifyKey, now)
+    }
+    return { ...next }
   }
 
   private async pump(root: string, lane: IntegrationQueueLane): Promise<void> {
     let current = await this.claimNext(root, lane)
     while (current !== undefined && !this.stopped) {
       const claimed = current
-      const progress: IntegrationQueueProgressReporter = async (update) => {
-        await this.reportProgress(claimed.id, update)
+      const progressOf = (id: string): IntegrationQueueProgressReporter => async (update) => {
+        await this.reportProgress(id, update)
       }
-      let outcome: IntegrationQueueRunnerOutcome
-      try {
-        outcome = await this.runner(claimed, progress)
-      } catch (error) {
-        outcome = {
-          status: 'failed',
-          result: {
-            outcome: 'error',
-            message: errorText(error),
-            failure: failureOf(error),
-          },
+      const run = async (
+        request: IntegrationQueueRequest,
+        context?: IntegrationQueueRunnerContext,
+      ): Promise<IntegrationQueueRunnerOutcome> => {
+        try {
+          return await this.runner(request, progressOf(request.id), context)
+        } catch (error) {
+          return {
+            status: 'failed',
+            result: {
+              outcome: 'error',
+              message: errorText(error),
+              failure: failureOf(error),
+            },
+          }
         }
       }
+      const outcome = await run(claimed)
       const status: IntegrationQueueStatus = outcome.status
       const finished = current
+      let followers: IntegrationQueueRequest[] = []
       // Record the terminal state and claim the next queued request of this
       // lane in one serialized write, so a finished request does not cause
       // extra queue writes (and wake-up churn) while the run loop continues.
@@ -738,7 +1015,7 @@ export class IntegrationQueue {
         const workspace = state.workspaces[root]
         const target = workspace?.requests.find(request => request.id === finished.id)
         if (target !== undefined && workspace !== undefined) {
-          const finishedAt = new Date().toISOString()
+          const finishedAt = this.nowIso()
           target.status = status
           target.result = outcome.result
           target.finishedAt = finishedAt
@@ -748,26 +1025,49 @@ export class IntegrationQueue {
           target.heartbeatAt = finishedAt
           delete target.detail
         }
-        const next = workspace?.requests.find(request => request.status === 'queued'
-          && integrationQueueLane(request.kind) === lane)
+        if (workspace !== undefined && finished.kind === 'verify' && finished.verifyKey !== undefined) {
+          // The shared verification is over: close the group so a later
+          // request for the same HEAD starts a fresh run, and collect the
+          // followers that joined this leader.
+          const groupKey = verifyGroupKey(root, finished.verifyKey)
+          if (this.verifyGroups.get(groupKey) === finished.id) this.verifyGroups.delete(groupKey)
+          followers = workspace.requests
+            .filter(request => request.status === 'running' && request.verifyLeader === finished.id)
+            .map(request => ({ ...request }))
+        }
+        const next = workspace === undefined ? undefined : this.nextQueued(workspace, lane, this.now())
         if (next === undefined) return undefined
-        const now = new Date().toISOString()
-        next.status = 'running'
-        next.attempts += 1
-        next.startedAt = now
-        next.updatedAt = now
-        next.phase = 'preparing'
-        next.phaseAt = now
-        next.heartbeatAt = now
-        delete next.detail
-        delete next.outputTail
-        delete next.finishedAt
-        next.result = null
-        return { ...next }
+        return await this.startQueued(root, workspace!, next)
       })
       this.notifyTerminal(finished.id)
       const settled = await this.get(finished.id)
       if (settled !== undefined) this.notifyTerminalListeners(settled)
+
+      // Followers already joined the leader's run: each one records its own
+      // ticket result from the leader's terminal result and runs no command
+      // of its own. They settle right after the leader, without waiting for
+      // another verify cycle.
+      for (const follower of followers) {
+        const followerOutcome = await run(follower, {
+          sharedVerification: { leaderId: finished.id, result: outcome.result },
+        })
+        await this.store.run(async (state) => {
+          const target = state.workspaces[root]?.requests.find(request => request.id === follower.id)
+          if (target === undefined || isIntegrationQueueTerminal(target.status)) return
+          const finishedAt = this.nowIso()
+          target.status = followerOutcome.status
+          target.result = followerOutcome.result
+          target.finishedAt = finishedAt
+          target.updatedAt = finishedAt
+          target.phase = 'done'
+          target.phaseAt = finishedAt
+          target.heartbeatAt = finishedAt
+          delete target.detail
+        })
+        this.notifyTerminal(follower.id)
+        const settledFollower = await this.get(follower.id)
+        if (settledFollower !== undefined) this.notifyTerminalListeners(settledFollower)
+      }
     }
   }
 }

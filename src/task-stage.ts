@@ -308,18 +308,58 @@ export type TaskBlockedCause =
  * Guidance category of one `need-you` row. The ticket categories match the
  * Client's `NeedYouKind` plus the Host-only `conflict` category, which the
  * Client falls back to `blocked` for; `derived` covers every synthetic row
- * derived from the run / orchestrator / contract-tag records, and
- * `repair-request` covers a major repair request awaiting approval.
+ * derived from the run / orchestrator / contract-tag records,
+ * `repair-request` covers a major repair request awaiting approval, and
+ * `authorization` is the reserved human category for a run-authority grant /
+ * revoke or batch authorization awaiting a human decision (its row producer is
+ * a later ticket).
  */
-export type NeedYouHintKind =
-  | 'needs-decision'
-  | 'blocked'
-  | 'conflict'
-  | 'prerequisite-dropped'
-  | 'failed'
-  | 'review'
-  | 'derived'
-  | 'repair-request'
+export const NEED_YOU_HINT_KINDS = [
+  'needs-decision',
+  'blocked',
+  'conflict',
+  'prerequisite-dropped',
+  'failed',
+  'review',
+  'derived',
+  'repair-request',
+  'authorization',
+] as const
+
+/** Guidance category of one `need-you` row. */
+export type NeedYouHintKind = (typeof NEED_YOU_HINT_KINDS)[number]
+
+/** Who should act on one `need-you` row. */
+export type NeedYouOwner = 'human' | 'domain-lead'
+
+/**
+ * The one place a `need-you` row's kind decides its owner.
+ *
+ * `human` is reserved for the three decisions only a person can make:
+ * `needs-decision`, a major `repair-request`, and an authorization row.
+ * Everything else is the Domain Lead's own work. The row carries the derived
+ * `owner` field; no row producer declares an owner by hand.
+ */
+export const NEED_YOU_OWNER_BY_KIND: Readonly<Record<NeedYouHintKind, NeedYouOwner>> = {
+  'needs-decision': 'human',
+  'repair-request': 'human',
+  authorization: 'human',
+  blocked: 'domain-lead',
+  conflict: 'domain-lead',
+  'prerequisite-dropped': 'domain-lead',
+  failed: 'domain-lead',
+  review: 'domain-lead',
+  derived: 'domain-lead',
+}
+
+/**
+ * The owner of one `need-you` row, derived from its guidance kind.
+ * @param kind - the row's `NeedYouHintKind`.
+ * @returns `human` for the three human-only decisions, else `domain-lead`.
+ */
+export function needYouOwner(kind: NeedYouHintKind): NeedYouOwner {
+  return NEED_YOU_OWNER_BY_KIND[kind]
+}
 
 /** One-sentence "why a person + what to do" copy, per Host language. */
 const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> = {
@@ -332,6 +372,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: 'Review it in this conversation.',
     derived: 'From the run record; a retry or the next run clears it.',
     'repair-request': 'A major repair request needs your approval; approve or reject it in this conversation.',
+    authorization: 'Authorizing adds this feature to the Portfolio Controller run-authority scope, so the controller will auto-start a run and dispatch these tickets. You can revoke it at any time; revoking only blocks new starts and does not stop runs already in progress. The row disappears after authorizing.',
   },
   zh: {
     'needs-decision': '在对话里回答即可；回答后票会回到 pending。',
@@ -342,6 +383,7 @@ const NEED_YOU_ROW_HINTS: Record<HostLanguage, Record<NeedYouHintKind, string>> 
     review: '在本会话里验收即可。',
     derived: '来自 run 记录，重跑或下一次 run 会自动清除。',
     'repair-request': '一条 major 修复请求需要你审批；在对话里批准或拒绝即可。',
+    authorization: '授权会把这个 feature 加进总控 run 权限的所选范围，总控就会自动开 run 并派发这些票。授权可随时撤销；撤销只挡新开工，不会停掉在跑的 run。授权后这行会消失。',
   },
 }
 
@@ -494,6 +536,22 @@ export interface ReportNeedsConflictInput {
 export const ORCHESTRATOR_FAILURE_ROW_PREFIX = 'orchestrator-failure:'
 
 /**
+ * The owner of a derived `need-you` row. Derived rows belong to the Domain
+ * Lead, except a real orchestrator failure (`orchestrator-failure:<feature>`):
+ * that row is a person's decision and enters 待你处理. The
+ * `orchestrator-report-missing:` and `contract-tag-missing:` derived rows keep
+ * the Domain Lead owner.
+ * @param id - the derived row id, for example `orchestrator-failure:demo`.
+ * @returns `human` only for the `orchestrator-failure:` row, else
+ * `needYouOwner('derived')`.
+ */
+export function derivedNeedYouRowOwner(id: string): NeedYouOwner {
+  return id.startsWith(ORCHESTRATOR_FAILURE_ROW_PREFIX)
+    ? 'human'
+    : needYouOwner('derived')
+}
+
+/**
  * Id prefix of the derived `orchestrator-report-missing` row in `need-you`.
  * The row is not a ticket: it exists only while the Host has recorded that an
  * orchestrator finished without a valid `SUPERAGENT_REPORT` line.
@@ -550,6 +608,119 @@ export function contractTagMissingNeedYouRow(
     message,
     rowKind: 'derived',
     hint: needYouRowHint('derived', input.language),
+  }
+}
+
+/**
+ * Id prefix of the derived `authorization` row in `need-you`: one feature
+ * whose next run is not authorized yet, so only a person can decide to grant
+ * or revoke its run authority.
+ */
+export const AUTHORIZATION_ROW_PREFIX = 'authorization:'
+
+/** One ready Task that witnesses why a feature needs a run. */
+export interface AuthorizationReadyTask {
+  /** Ready Task id (`<feature>/<number>`). */
+  id: string
+  /** The ticket title, so the row names what the ready work is. */
+  title?: string
+  /** Optional one-line "what to build" excerpt from the ticket body. */
+  whatToBuild?: string
+}
+
+/** Input for the pure authorization need-you row derivation. */
+export interface AuthorizationNeedYouInput {
+  /** Feature whose next run still needs a human authorization decision. */
+  feature: string
+  /**
+   * Ready Tasks that witness why the feature needs a run; may be empty. A bare
+   * id string stays accepted and renders just the id.
+   */
+  ready?: readonly (string | AuthorizationReadyTask)[]
+  /** Host language for the row hint and title; defaults to English. */
+  language?: HostLanguage
+}
+
+/** One derived `need-you` row for a feature whose next run is not authorized. */
+export interface AuthorizationNeedYouRow {
+  id: string
+  feature: string
+  title: string
+  waitsFor: 'blocked'
+  message: string
+  /** This row is derived authorization state, never a ticket. */
+  rowKind: 'derived'
+  /** One-sentence "why a person + what to do" guidance. */
+  hint: string
+}
+
+/** Longest one-line "what to build" excerpt an authorization row quotes. */
+const AUTHORIZATION_WHAT_TO_BUILD_LIMIT = 160
+
+/** Collapse a ticket text to one readable line. */
+function authorizationOneLine(value: string | undefined): string {
+  return (value ?? '').replace(/\s+/gu, ' ').trim()
+}
+
+/** One ready Task's display text: id, title, and an optional what-to-build. */
+function authorizationReadyTaskText(task: AuthorizationReadyTask, language: HostLanguage): string {
+  const id = task.id.trim()
+  const title = authorizationOneLine(task.title)
+  if (title === '') return id
+  const base = `${id} — ${title}`
+  const whatToBuild = authorizationOneLine(task.whatToBuild)
+  if (whatToBuild === '') return base
+  const excerpt = whatToBuild.length <= AUTHORIZATION_WHAT_TO_BUILD_LIMIT
+    ? whatToBuild
+    : `${whatToBuild.slice(0, AUTHORIZATION_WHAT_TO_BUILD_LIMIT - 1)}…`
+  return language === 'zh'
+    ? `${base}（要做什么：${excerpt}）`
+    : `${base} (what to build: ${excerpt})`
+}
+
+/**
+ * Derive the `authorization` row of `need-you`.
+ *
+ * The row is a derived authorization todo, never a ticket: it exists for one
+ * feature that needs a run (a ready pending Task, a reviewed Task awaiting
+ * integration, or a verification-failed blocked Task) while no effective
+ * authorization covers it. The caller proves "needs a run and has no active
+ * run authority / pending batch item / active run grant", and the row
+ * disappears by itself as soon as one of those sources covers the feature.
+ * The row title names the ready Tasks by id and title (plus a one-line
+ * what-to-build) so a person sees what the decision is about; the hint carries
+ * what authorizing does, the revocable boundary and the row-disappears line.
+ * @param input - feature, ready Tasks and Host language.
+ * @returns the row text and the `blocked` wait reason.
+ */
+export function authorizationNeedYouRow(
+  input: AuthorizationNeedYouInput,
+): AuthorizationNeedYouRow {
+  const ready = (input.ready ?? [])
+    .map(item => (typeof item === 'string' ? { id: item } : item))
+    .filter(item => item.id.trim() !== '')
+  const readyText = ready
+    .map(item => authorizationReadyTaskText(item, input.language ?? 'en'))
+    .join('; ')
+  const reason = input.language === 'zh'
+    ? ready.length === 0
+      ? `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。`
+      : `feature ${input.feature} 需要一次 run，但当前没有覆盖它的授权。就绪的 Task：${readyText}。`
+    : ready.length === 0
+      ? `Feature ${input.feature} needs a run, but no authorization covers it.`
+      : `Feature ${input.feature} needs a run, but no authorization covers it. Ready Task(s): ${readyText}.`
+  const guidance = needYouRowHint('authorization', input.language)
+  const message = input.language === 'zh'
+    ? `${reason} 请授予或撤销该 feature 的 run 权限。${guidance}`
+    : `${reason} Grant or revoke the run authority for this feature. ${guidance}`
+  return {
+    id: `${AUTHORIZATION_ROW_PREFIX}${input.feature}`,
+    feature: input.feature,
+    title: message,
+    waitsFor: 'blocked',
+    message,
+    rowKind: 'derived',
+    hint: needYouRowHint('authorization', input.language),
   }
 }
 

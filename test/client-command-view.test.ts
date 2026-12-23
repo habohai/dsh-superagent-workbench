@@ -596,6 +596,9 @@ test('the authority command row summarizes grant, revoke, status and options in 
   const render = (node: CommandNode, t: Translator) => (
     renderToStaticMarkup(React.createElement(AuthorityRow, { node, t }))
   )
+  const scopeItems = (markup: string) => Array.from(
+    new JSDOM(markup).window.document.querySelectorAll<HTMLElement>('[data-authority-command-scope-item]'),
+  ).map(item => item.textContent)
 
   const granted = {
     args: json({ action: 'grant', scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] } }),
@@ -609,11 +612,61 @@ test('the authority command row summarizes grant, revoke, status and options in 
         updatedAt: '2026-12-18T00:00:00.000Z',
         status: 'active',
       },
+      workspaces: [{ root: '/w/one', title: 'One' }],
       message: 'granted',
     }),
   }
-  assert.match(render(granted, en), /Granted the run authority: \/w\/one · alpha/u)
-  assert.match(render(granted, zh), /已授予 run 权限：\/w\/one · alpha/u)
+  const grantedEn = render(granted, en)
+  assert.match(grantedEn, /Granted the run authority:/u)
+  assert.deepEqual(scopeItems(grantedEn), ['One.alpha'], 'a granted selected scope is a one-item list')
+  const grantedZh = render(granted, zh)
+  assert.match(grantedZh, /已授予 run 权限：/u)
+  assert.deepEqual(scopeItems(grantedZh), ['One.alpha'])
+
+  // An older Host result has no Workspace titles: the shared formatter falls
+  // back to the canonical root in the same `{root}.{feature}` shape.
+  const legacyGrant = {
+    args: granted.args,
+    outcome: success({
+      status: 'granted',
+      authority: {
+        id: 'authority-1',
+        scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      message: 'granted',
+    }),
+  }
+  const legacyGrantEn = render(legacyGrant, en)
+  assert.match(legacyGrantEn, /Granted the run authority:/u)
+  assert.deepEqual(scopeItems(legacyGrantEn), ['/w/one.alpha'], 'an older Host without titles still gets a list item')
+
+  // Two Workspaces sharing a title are ambiguous: the row keeps each root.
+  const duplicateGrant = {
+    args: granted.args,
+    outcome: success({
+      status: 'granted',
+      authority: {
+        id: 'authority-1',
+        scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      workspaces: [
+        { root: '/w/one', title: 'Same' },
+        { root: '/w/two', title: 'Same' },
+      ],
+      message: 'granted',
+    }),
+  }
+  const duplicateGrantEn = render(duplicateGrant, en)
+  assert.match(duplicateGrantEn, /Granted the run authority:/u)
+  assert.deepEqual(scopeItems(duplicateGrantEn), ['/w/one.alpha'], 'an ambiguous title still falls back to the root')
 
   const revoked = {
     args: json({ action: 'revoke' }),
@@ -654,4 +707,59 @@ test('the authority command row summarizes grant, revoke, status and options in 
   }
   assert.match(render(failed, en), /Workspace operation failed: human-command-required: model cannot grant itself run authority/u)
   assert.match(render(failed, zh), /Workspace 操作失败：human-command-required: model cannot grant itself run authority/u)
+
+  const multiGrant = {
+    args: json({
+      action: 'grant',
+      scope: {
+        kind: 'selected',
+        items: [
+          { workspace: '/w/one', feature: 'alpha' },
+          { workspace: '/w/two', feature: 'beta' },
+          { workspace: '/w/two', feature: 'gamma' },
+        ],
+      },
+    }),
+    outcome: success({
+      status: 'granted',
+      authority: {
+        id: 'authority-1',
+        scope: {
+          kind: 'selected',
+          items: [
+            { workspace: '/w/one', feature: 'alpha' },
+            { workspace: '/w/two', feature: 'beta' },
+            { workspace: '/w/two', feature: 'gamma' },
+          ],
+        },
+        grantedBy: 'human',
+        grantedAt: '2026-12-18T00:00:00.000Z',
+        updatedAt: '2026-12-18T00:00:00.000Z',
+        status: 'active',
+      },
+      workspaces: [
+        { root: '/w/one', title: 'One' },
+        { root: '/w/two', title: 'Two' },
+      ],
+      message: 'granted',
+    }),
+  }
+  const multiMarkup = render(multiGrant, en)
+  const multiDoc = new JSDOM(multiMarkup).window.document
+  const multiItems = Array.from(multiDoc.querySelectorAll<HTMLElement>('[data-authority-command-scope-item]'))
+  assert.deepEqual(
+    multiItems.map(item => item.textContent),
+    ['One.alpha', 'Two.beta', 'Two.gamma'],
+    'every granted pair is its own list item',
+  )
+  assert.equal(
+    multiItems.every(item => item.getAttribute('role') === 'listitem' && item.style.display === 'block'),
+    true,
+    'the pairs use list semantics and one display-block row each',
+  )
+  assert.equal(
+    multiMarkup.includes('One.alpha · Two.beta'),
+    false,
+    'the selected scope is never a single ` · `-joined string',
+  )
 })

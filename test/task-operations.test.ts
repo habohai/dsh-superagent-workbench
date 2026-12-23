@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { appendExecutionReport } from '../src/task-tickets.js'
+import {
+  appendExecutionReport,
+  parseTicketWriteScope,
+  writeScopeOverlapFile,
+} from '../src/task-tickets.js'
 import { TaskOperationError, createTaskOperations } from '../src/task-operations.js'
 import type { TaskExperienceDeps, TaskOperations } from '../src/task-operations.js'
 import { featureDependencyGraph } from '../src/feature-schedulability.js'
@@ -16,6 +20,7 @@ import {
 import { RepairRequestStore, requestRepair } from '../src/repair-requests.js'
 import type { RepairRequestState } from '../src/repair-requests.js'
 import { WorkspaceRunStore, workspaceRunStateKey } from '../src/workspace-run.js'
+import { orchestratorSessionName, readFixedOrchestrator, recordOrchestratorFailure } from '../src/orchestrator.js'
 import {
   readSchedulingWake,
   registerSchedulingWakeWaiter,
@@ -49,10 +54,24 @@ interface TicketSpec {
   number: string
   execution?: string
   blockedBy?: string
+  /** The backticked contents of one `**写范围：**` line (absent = no field). */
+  writeScope?: string
+  /** The active Worker for a `running` ticket. */
+  worker?: string
   /** A blocked Worker Report left on the ticket while its execution stays pending. */
   blockedReport?: boolean
   /** Record the integration merge marker (`integration:<task>`) on a done ticket. */
   integrated?: boolean
+}
+
+/** One ticket body with an execution state, worker and optional write scope. */
+function scopedTicket(number: string, execution: string, writeScope?: string, worker = 'none'): string {
+  let content = TICKET_TEMPLATE(number, execution, 'None (can start immediately)')
+    .replace('**Worker:** none', `**Worker:** ${worker}`)
+  if (writeScope !== undefined) {
+    content = content.replace('\n## Executions', `\n**写范围：** ${writeScope}\n\n## Executions`)
+  }
+  return content
 }
 
 async function writeFeature(
@@ -68,7 +87,10 @@ async function writeFeature(
       ticket.number,
       ticket.execution ?? 'pending',
       ticket.blockedBy ?? 'None (can start immediately)',
-    )
+    ).replace('**Worker:** none', `**Worker:** ${ticket.worker ?? 'none'}`)
+    if (ticket.writeScope !== undefined) {
+      content = content.replace('\n## Executions', `\n**写范围：** ${ticket.writeScope}\n\n## Executions`)
+    }
     if (ticket.blockedReport === true) {
       content = appendExecutionReport(content, {
         status: 'blocked',
@@ -100,7 +122,7 @@ interface HomeOptions {
 
 async function withHome<T>(
   label: string,
-  run: (root: string, tasks: TaskOperations, agent: Agent) => Promise<T>,
+  run: (root: string, tasks: TaskOperations, agent: Agent, ctx: Context) => Promise<T>,
   options: HomeOptions = {},
 ): Promise<T> {
   const previousHome = process.env.DSH_HOME
@@ -139,7 +161,7 @@ async function withHome<T>(
       id: 'planning-session',
       session: { header: { id: 'planning-session', origin: 'normal' } },
     } as unknown as Agent
-    return await run(root, tasks, agent)
+    return await run(root, tasks, agent, ctx)
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
@@ -163,10 +185,12 @@ test('a pending ticket blocked by an unfinished ticket is waiting with a ticket 
     assert.equal(waiting.ready, false)
 
     // need_you only ever collects person rows: the waiting ticket is absent,
-    // while the explicitly blocked ticket is present.
+    // while the explicitly blocked ticket is present. The ready ticket also
+    // adds one derived authorization row (a human decision) for the feature.
     const needYou = await tasks.needYou({ agent })
-    assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/03'])
+    assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/03', 'authorization:demo'])
     assert.equal(needYou.tasks.every(task => task.stage === 'person'), true)
+    assert.equal(needYou.tasks.some(task => task.id === 'demo/02'), false, 'the waiting ticket is absent')
 
     // The panel reads the same TaskView stage through the feature projection.
     const readiness = await tasks.readiness({ agent, feature: 'demo' })
@@ -189,7 +213,16 @@ test('a waiting ticket carrying blocked traces is never classified as person', a
     assert.deepEqual(waiting.waitingOn, { kind: 'ticket', ref: 'demo/01' })
 
     const needYou = await tasks.needYou({ agent })
-    assert.deepEqual(needYou.tasks, [], 'the blocked traces must not make the waiting ticket a person row')
+    assert.equal(
+      needYou.tasks.some(task => task.id === 'demo/02'),
+      false,
+      'the blocked traces must not make the waiting ticket a person row',
+    )
+    assert.deepEqual(
+      needYou.tasks.map(task => task.id),
+      ['authorization:demo'],
+      'the ready ticket only derives the authorization-class human row',
+    )
   })
 })
 
@@ -219,8 +252,11 @@ test('a cleared wait condition shows up on the very next read (no caching)', asy
     assert.equal(ready.eligibility, 'ready')
     assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/02'])
 
-    // Still nothing for a person: a cleared wait is schedulable, not a todo.
-    assert.deepEqual((await tasks.needYou({ agent })).tasks, [])
+    // A cleared wait is schedulable, not a ticket todo: only the derived
+    // authorization-class human row for the newly ready feature remains.
+    const needYou = await tasks.needYou({ agent })
+    assert.equal(needYou.tasks.some(task => task.id === 'demo/02'), false)
+    assert.deepEqual(needYou.tasks.map(task => task.id), ['authorization:demo'])
   })
 })
 
@@ -347,6 +383,120 @@ test('a failed Report records cause and files, and an illegal cause is rejected 
     const task = afterReject.tasks.find(candidate => candidate.id === 'demo/01')
     assert.equal(task?.executionEntries.length, 1, 'the rejected Report appended nothing')
     assert.equal(task?.executionEntries.at(-1)?.cause, 'environment')
+  })
+})
+
+test('a failed Task retries to pending with a recorded reason and evidence, keeping its failed Report', async () => {
+  await withHome('task-failed-retry', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'failed', worker: 'worker-3' },
+      { number: '02' },
+      { number: '03', execution: 'needs-decision' },
+      { number: '04', execution: 'blocked' },
+      { number: '05', execution: 'done' },
+    ])
+    const ticketPath = join(root, '.scratch', 'demo', 'issues', '01-task.md')
+    const failed = appendExecutionReport(await readFile(ticketPath, 'utf8'), {
+      status: 'failed',
+      worker: 'worker-3',
+      summary: 'Worker failed to start: inactive context',
+      reference: 'worker-session:worker-3',
+      cause: 'environment',
+      files: ['src/task-operations.ts'],
+      needs: ['blocked'],
+      time: '2026-12-22T00:00:00.000Z',
+    }).content
+    await writeFile(ticketPath, failed, 'utf8')
+    const before = await readFile(ticketPath, 'utf8')
+
+    // The reason and the evidence are both mandatory, and a refused retry
+    // leaves the failed ticket byte-for-byte unchanged.
+    await assert.rejects(
+      tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason: '   ', evidence: 'worker launch smoke: pass' }),
+      /non-empty reason/iu,
+    )
+    await assert.rejects(
+      tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason: 'Environment recovered.', evidence: '  ' }),
+      /non-empty evidence/iu,
+    )
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'a refused retry writes nothing')
+
+    // Every other state stays outside this exit.
+    for (const [task, state] of [
+      ['demo/02', 'pending'],
+      ['demo/03', 'needs-decision'],
+      ['demo/04', 'blocked'],
+      ['demo/05', 'done'],
+    ] as const) {
+      await assert.rejects(
+        tasks.retry({ agent, feature: 'demo', task, reason: 'Try again.', evidence: 'done' }),
+        new RegExp(`is ${state}, not failed`, 'u'),
+      )
+    }
+
+    // The generic transition is still refused for failed -> pending, but the
+    // refusal now names the explicit retry exit.
+    await assert.rejects(
+      tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'pending' }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /is failed and cannot go straight to pending/u)
+        assert.match(error.message, /"retry" action/u)
+        assert.equal((error as { code?: string }).code, 'invalid-transition')
+        return true
+      },
+    )
+    assert.equal(await readFile(ticketPath, 'utf8'), before, 'the refused set_execution changes nothing')
+
+    const reason = 'Environment recovered: the inactive context is fixed.'
+    const evidence = 'pnpm typecheck && pnpm build: pass; worker launch smoke: pass'
+    const retried = await tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason, evidence })
+    assert.equal(retried.changed, true)
+    assert.equal(retried.execution, 2)
+    const task = retried.task
+    assert.equal(task.execution, 'pending')
+    assert.equal(task.worker, 'none')
+    assert.equal(task.stage, 'idle')
+    assert.equal(task.eligibility, 'ready')
+    assert.equal(task.ready, true, 'the retried Task is eligible for scheduling again')
+    assert.equal(task.reportsSummary, '1:failed; 2:retried')
+    assert.deepEqual(task.executionEntries.map(entry => entry.status), ['failed', 'retried'])
+    assert.deepEqual(task.executionEntries.map(entry => entry.worker), ['worker-3', 'none'])
+    assert.equal(task.executionEntries[0].summary, 'Worker failed to start: inactive context')
+    assert.equal(task.executionEntries[1].summary, reason)
+    assert.equal(task.executionEntries[1].reference, 'retry:demo/01#2')
+    assert.deepEqual(task.executionEntries[1].verification, [evidence])
+
+    const after = await readFile(ticketPath, 'utf8')
+    assert.match(after, /^\*\*Execution:\*\* pending$/m)
+    assert.match(after, /^\*\*Worker:\*\* none$/m)
+    assert.match(after, /^\*\*Reports:\*\* 1:failed; 2:retried$/m)
+    assert.match(after, /^### Execution 1$/m)
+    assert.match(after, /^### Execution 2$/m)
+    assert.match(after, /^- \*\*Status:\*\* retried$/m)
+    assert.match(after, /^- \*\*Reference:\*\* retry:demo\/01#2$/m)
+    assert.match(after, /^- \*\*Summary:\*\* Environment recovered: the inactive context is fixed\.$/m)
+    assert.ok(after.includes('- **Status:** failed'), 'the earlier failed Report stays in history')
+    assert.ok(after.includes('Worker failed to start: inactive context'))
+    assert.ok(after.includes('worker-session:worker-3'))
+    assert.ok(!after.includes('**Execution:** running'), 'no fake running state is ever written')
+    assert.ok(!after.includes('worker-9'), 'no Worker identity is invented')
+
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.ok(readiness.ready.includes('demo/01'), 'the retried Task returns to the ready frontier')
+
+    // A later failure can be retried again with the very same wording: the
+    // retry record is a new event and is never deduplicated against history.
+    await tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'running', worker: 'worker-9' })
+    await tasks.setExecution({ agent, feature: 'demo', task: 'demo/01', state: 'failed' })
+    const again = await tasks.retry({ agent, feature: 'demo', task: 'demo/01', reason, evidence })
+    assert.equal(again.execution, 3)
+    assert.deepEqual(
+      again.task.executionEntries.map(entry => entry.status),
+      ['failed', 'retried', 'retried'],
+    )
+    assert.equal(again.task.executionEntries[2].reference, 'retry:demo/01#3')
+    assert.match(await readFile(ticketPath, 'utf8'), /^\*\*Reports:\*\* 1:failed; 2:retried; 3:retried$/m)
   })
 })
 
@@ -679,8 +829,8 @@ test('cancel drops a not-yet-started ticket and cascades direct and indirect dep
       assert.deepEqual((await tasks.readiness({ agent, feature: 'demo' })).ready, ['demo/07'])
 
       const needYou = await tasks.needYou({ agent })
-      assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/05', 'demo/06'],
-        'the affected tickets enter need_you and the dropped ticket does not')
+      assert.deepEqual(needYou.tasks.map(task => task.id), ['demo/05', 'demo/06', 'authorization:demo'],
+        'the affected tickets enter need_you, the dropped ticket does not, and the still-ready feature derives its authorization row')
 
       const targetFile = await readFile(join(root, '.scratch', 'demo', 'issues', '03-task.md'), 'utf8')
       assert.match(targetFile, /\*\*Execution:\*\* dropped/u)
@@ -830,5 +980,347 @@ test('cancel refuses a ticket whose result is already merged into the requiremen
     const listed = await tasks.list({ agent, feature: 'demo' })
     assert.equal(listed.tasks.find(task => task.id === 'demo/05')?.ready, true,
       'the refusal does not touch the unrelated ticket')
+  })
+})
+
+test('write scopes parse backticked comma / 、 separated paths and fail conservatively', () => {
+  const parsed = parseTicketWriteScope(
+    '# 05: Scoped\n\n**写范围：** `src/a.ts`, `src/b.ts`、`docs/c.md`。\n',
+  )
+  assert.deepEqual(parsed.paths, ['src/a.ts', 'src/b.ts', 'docs/c.md'])
+  assert.equal(parsed.warning, undefined)
+
+  const inOneSpan = parseTicketWriteScope('**写范围：** `src/a.ts, src/b.ts`\n')
+  assert.deepEqual(inOneSpan.paths, ['src/a.ts', 'src/b.ts'])
+
+  const english = parseTicketWriteScope('**Write scope:** `repo-x/src/a.ts` `./docs/x.md`\n')
+  assert.deepEqual(english.paths, ['repo-x/src/a.ts', 'docs/x.md'])
+
+  const missing = parseTicketWriteScope('# 06: No scope\n')
+  assert.deepEqual(missing.paths, [])
+  assert.match(missing.warning ?? '', /no \*\*写范围/u)
+
+  const empty = parseTicketWriteScope('**写范围：** 无\n')
+  assert.deepEqual(empty.paths, [])
+  assert.match(empty.warning ?? '', /no backticked path/u)
+
+  for (const bad of ['`../outside.ts`', '`/abs/x.ts`', '`src/*.ts`']) {
+    const failed = parseTicketWriteScope(`**写范围：** ${bad}\n`)
+    assert.deepEqual(failed.paths, [], bad)
+    assert.match(failed.warning ?? '', /not a parseable repo-relative path/u)
+  }
+})
+
+test('write-scope overlap names the exact file and treats trailing-slash scopes as directories', () => {
+  assert.equal(writeScopeOverlapFile(['src/a.ts', 'src/b.ts'], ['src/b.ts']), 'src/b.ts')
+  assert.equal(writeScopeOverlapFile(['src/a.ts'], ['src/b.ts']), undefined)
+  assert.equal(writeScopeOverlapFile(['test/'], ['test/a.test.ts']), 'test/a.test.ts')
+  assert.equal(writeScopeOverlapFile(['test/a.test.ts'], ['test/']), 'test/a.test.ts')
+})
+
+test('overlapping write scopes no longer hold ready tickets; Blocked by still gates the DAG', async () => {
+  await withHome('write-scope-not-a-hold', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'running', worker: 'worker-1', writeScope: '`src/shared.ts`、`test/shared.test.ts`' },
+      { number: '02', writeScope: '`src/shared.ts`' },
+      { number: '03', writeScope: '`src/other.ts`' },
+    ])
+    const ticketDirectory = join(root, '.scratch', 'demo', 'issues')
+    const before02 = await readFile(join(ticketDirectory, '02-task.md'), 'utf8')
+
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual([...readiness.ready].sort(), ['demo/02', 'demo/03'], 'an overlapping write scope is schedulable')
+    const overlapping = readiness.tasks.find(task => task.id === 'demo/02')
+    assert.ok(overlapping)
+    assert.equal(overlapping.ready, true)
+    assert.equal(overlapping.eligibility, 'ready')
+    assert.equal(overlapping.stage, 'idle')
+    assert.equal(overlapping.waitingOn, undefined)
+    assert.equal(overlapping.reasons.some(reason => reason.includes('落地')), false)
+
+    // The task list derives the same frontier.
+    const listed = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(listed.tasks.find(task => task.id === 'demo/02')?.ready, true)
+
+    // Read-only: readiness changed no ticket byte and no execution state.
+    assert.equal(await readFile(join(ticketDirectory, '02-task.md'), 'utf8'), before02)
+    assert.match(before02, /^\*\*Execution:\*\* pending$/mu)
+
+    // A Blocked by edge is still the DAG condition that gates readiness.
+    await writeFile(
+      join(ticketDirectory, '03-task.md'),
+      scopedTicket('03', 'pending', '`src/other.ts`').replace(
+        '**Blocked by:** None (can start immediately)',
+        '**Blocked by:** 01',
+      ),
+      'utf8',
+    )
+    const blocked = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual(blocked.ready, ['demo/02'], 'Blocked by still gates the DAG regardless of write scopes')
+    const waiting = blocked.tasks.find(task => task.id === 'demo/03')
+    assert.equal(waiting?.eligibility, 'waiting')
+    assert.deepEqual(waiting?.waitingOn, { kind: 'ticket', ref: 'demo/01' })
+  })
+})
+
+test('a write scope that cannot be parsed never blocks scheduling and records no warning', async () => {
+  await withHome('write-scope-warning', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'review', writeScope: '`src/shared.ts`' },
+      { number: '02' },
+      { number: '03', writeScope: '`src/*.ts`' },
+      { number: '04', writeScope: '`src/disjoint.ts`' },
+    ])
+    const readiness = await tasks.readiness({ agent, feature: 'demo' })
+    assert.deepEqual([...readiness.ready].sort(), ['demo/02', 'demo/03', 'demo/04'])
+    assert.equal(readiness.warnings, undefined, 'write-scope parsing is not part of scheduling anymore')
+  })
+})
+
+test('a running ticket write scope no longer holds a ready ticket of another feature', async () => {
+  await withHome('write-scope-workspace', async (root, tasks, agent, ctx) => {
+    await writeFeature(root, 'alpha', [
+      { number: '01', execution: 'running', worker: 'worker-1', writeScope: '`src/shared.ts`' },
+    ])
+    await writeFeature(root, 'beta', [
+      { number: '01', writeScope: '`src/shared.ts`' },
+      { number: '02', writeScope: '`src/other.ts`' },
+    ])
+    const beta = await tasks.readiness({ agent, feature: 'beta' })
+    assert.deepEqual([...beta.ready].sort(), ['beta/01', 'beta/02'])
+    assert.equal(beta.tasks.find(task => task.id === 'beta/01')?.waitingOn, undefined)
+    assert.equal(beta.tasks.find(task => task.id === 'beta/01')?.eligibility, 'ready')
+
+    // Write scopes are per-Workspace ticket data for description and review;
+    // another Workspace is neither more nor less blocked than this one.
+    const otherRoot = join(root, '..', 'other-workspace')
+    await mkdir(otherRoot, { recursive: true })
+    await writeFeature(otherRoot, 'beta', [{ number: '01', writeScope: '`src/shared.ts`' }])
+    const otherTasks = createTaskOperations(ctx, {
+      async requireBoundMain() {
+        return { workspace: { root: otherRoot } }
+      },
+    } as unknown as WorkspaceOperations)
+    const other = await otherTasks.readiness({ agent, feature: 'beta' })
+    assert.deepEqual(other.ready, ['beta/01'])
+  })
+})
+
+test('an archived feature never reaches need_you, even through a surviving run record', async () => {
+  await withHome('task-archived-need-you', async (root, tasks, agent) => {
+    await writeFeature(root, 'live', [
+      { number: '01', execution: 'blocked' },
+      { number: '02' },
+    ])
+    await writeFeature(root, 'gone', [
+      { number: '01', execution: 'blocked' },
+      { number: '02' },
+    ])
+    await writeFile(
+      join(root, '.scratch', 'gone', '.archive.json'),
+      `${JSON.stringify({ archivedAt: '2026-12-22T00:00:00.000Z', archivedBy: 'planning-session' })}\n`,
+      'utf8',
+    )
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'gone')] = {
+        workspace: root,
+        feature: 'gone',
+        planningSessionId: 'planning-session',
+        status: 'stopped',
+        stopReason: 'dispatch-failed',
+        stopMessage: 'Task gone/01 could not be prepared.',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const needYou = await tasks.needYou({ agent })
+    assert.deepEqual(
+      needYou.tasks.map(task => task.id),
+      ['live/01', 'authorization:live'],
+      'neither the archived ticket / authorization row nor its derived run row is listed',
+    )
+  })
+})
+
+test('a live saturated run surfaces ready pending tickets as waiting on a slot and clears when capacity returns', async () => {
+  await withHome('task-slot-wait', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [
+      { number: '01', execution: 'running', worker: 'worker-1' },
+      { number: '02' },
+      { number: '03' },
+    ])
+    const control = {
+      workspace: root,
+      feature: 'demo',
+      ownerSessionId: 'orchestrator',
+      grantId: 'slot-grant',
+      hardStop: new AbortController(),
+      stopInterrupt: new AbortController(),
+      runningWorkers: new Set(['worker-1']),
+      taskStops: new Map(),
+      taskWorkers: new Map([['demo/01', 'worker-1']]),
+    } as ActiveRunControl
+    const store = new WorkspaceRunStore()
+    const writeRun = async (maxConcurrent: number): Promise<void> => {
+      await store.run(async (state) => {
+        state.runs[workspaceRunStateKey(root, 'demo')] = {
+          workspace: root,
+          feature: 'demo',
+          planningSessionId: 'planning-session',
+          owner: 'orchestrator',
+          grantId: 'slot-grant',
+          status: 'running',
+          startedAt: '2026-12-22T00:00:00.000Z',
+          updatedAt: '2026-12-22T00:00:00.000Z',
+          maxConcurrent,
+          tasks: { 'demo/01': { taskId: 'demo/01', attempts: 1, lastWorker: 'worker-1', execution: 'running' } },
+        }
+      })
+    }
+    registerLiveRunControl(control)
+    try {
+      await writeRun(1)
+      const saturated = await tasks.list({ agent, feature: 'demo' })
+      const waiting = saturated.tasks.find(task => task.id === 'demo/02')
+      assert.ok(waiting)
+      assert.equal(waiting.stage, 'waiting')
+      assert.deepEqual(waiting.waitingOn, { kind: 'slot', ref: '' })
+      assert.equal(waiting.eligibility, 'waiting')
+      assert.equal(waiting.ready, false)
+      assert.equal(waiting.execution, 'pending', 'the wait is derived, the ticket is not rewritten')
+      assert.equal(saturated.tasks.find(task => task.id === 'demo/01')?.stage, 'working')
+      assert.equal(saturated.tasks.find(task => task.id === 'demo/03')?.stage, 'waiting')
+
+      const readiness = await tasks.readiness({ agent, feature: 'demo' })
+      assert.deepEqual(readiness.ready, [], 'a slot-held ticket is not offered as dispatchable')
+      const logical = await tasks.readiness({ agent, feature: 'demo', slotAvailable: true })
+      assert.deepEqual(logical.ready, ['demo/02', 'demo/03'],
+        'an explicit free-slot fact restores the logical frontier')
+
+      // One slot frees up: the very next read no longer claims a slot wait.
+      await writeRun(2)
+      const relaxed = await tasks.readiness({ agent, feature: 'demo' })
+      const freed = relaxed.tasks.find(task => task.id === 'demo/02')
+      assert.ok(freed)
+      assert.equal(freed.stage, 'idle')
+      assert.equal(freed.waitingOn, undefined)
+      assert.equal(freed.ready, true)
+      assert.deepEqual(relaxed.ready, ['demo/02', 'demo/03'])
+    } finally {
+      unregisterLiveRunControl(control)
+    }
+
+    // The saturated record is now stale (no live run control): never fake a wait.
+    const afterRun = await tasks.list({ agent, feature: 'demo' })
+    assert.equal(afterRun.tasks.find(task => task.id === 'demo/02')?.stage, 'idle')
+    assert.equal(afterRun.tasks.find(task => task.id === 'demo/02')?.ready, true)
+
+    // An explicit slotAvailable:false still marks the ready pending tickets.
+    const supplied = await tasks.list({ agent, feature: 'demo', slotAvailable: false })
+    assert.deepEqual(supplied.tasks.find(task => task.id === 'demo/02')?.waitingOn, { kind: 'slot', ref: '' })
+  })
+})
+
+test('the orchestrator-failure derived row is owned by a human; every other derived row stays with the Domain Lead', async () => {
+  await withHome('task-orchestrator-failure-owner', async (root, tasks, agent) => {
+    for (const feature of ['failed', 'missing', 'tag', 'decision', 'dispatch']) {
+      await writeFeature(root, feature, [])
+    }
+    await recordOrchestratorFailure({
+      workspace: root,
+      feature: 'failed',
+      kind: 'model-error',
+      message: 'the model call failed',
+      at: '2026-12-22T00:00:00.000Z',
+    })
+    await recordOrchestratorFailure({
+      workspace: root,
+      feature: 'missing',
+      kind: 'report-missing',
+      message: 'the orchestrator finished without a valid SUPERAGENT_REPORT line',
+      at: '2026-12-22T00:00:00.000Z',
+    })
+    await recordOrchestratorFailure({
+      workspace: root,
+      feature: 'tag',
+      kind: 'contract-tag-missing',
+      message: 'the contract repository has no contract tag',
+      at: '2026-12-22T00:00:00.000Z',
+    })
+
+    const store = new WorkspaceRunStore()
+    await store.run(async (state) => {
+      state.runs[workspaceRunStateKey(root, 'decision')] = {
+        workspace: root,
+        feature: 'decision',
+        planningSessionId: 'planning-session',
+        status: 'needs-decision',
+        stopMessage: 'The overall review recorded findings.',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+      state.runs[workspaceRunStateKey(root, 'dispatch')] = {
+        workspace: root,
+        feature: 'dispatch',
+        planningSessionId: 'planning-session',
+        status: 'stopped',
+        stopReason: 'dispatch-failed',
+        stopMessage: 'Task dispatch/01 could not be prepared: the worktree is not clean.',
+        startedAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        maxConcurrent: 1,
+        tasks: {},
+      }
+    })
+
+    const result = await tasks.needYou({ agent })
+    const rows = new Map(result.tasks.map(row => [row.id, row]))
+    assert.equal(rows.get('orchestrator-failure:failed')?.owner, 'human', 'the real orchestrator failure is in 待你处理')
+    assert.equal(rows.get('orchestrator-failure:failed')?.stage, 'person')
+    assert.equal(rows.get('orchestrator-failure:failed')?.waitsFor, 'blocked')
+    assert.equal(rows.get('orchestrator-report-missing:missing')?.owner, 'domain-lead')
+    assert.equal(rows.get('contract-tag-missing:tag')?.owner, 'domain-lead')
+    assert.equal(rows.get('run-needs-decision:decision')?.owner, 'domain-lead')
+    assert.equal(rows.get('run-dispatch-failed:dispatch')?.owner, 'domain-lead')
+    assert.equal(rows.size, 5, 'the fixtures derive exactly the five rows under test')
+
+    const human = await tasks.needYou({ agent, owner: 'human' })
+    assert.deepEqual(human.tasks.map(row => row.id), ['orchestrator-failure:failed'])
+    const domainLead = await tasks.needYou({ agent, owner: 'domain-lead' })
+    assert.deepEqual(
+      domainLead.tasks.map(row => row.id).sort(),
+      [
+        'contract-tag-missing:tag',
+        'orchestrator-report-missing:missing',
+        'run-dispatch-failed:dispatch',
+        'run-needs-decision:decision',
+      ],
+    )
+  })
+})
+
+
+test('the first finalisation names the fixed orchestrator and keeps it for the delegate fallback when no controller exists yet', async () => {
+  await withHome('task-draft-fixed-orchestrator', async (root, tasks, agent) => {
+    await writeFeature(root, 'demo', [{ number: '01', execution: 'draft' }])
+    const finalised = await tasks.setExecution({
+      agent,
+      feature: 'demo',
+      task: 'demo/01',
+      state: 'pending',
+    })
+    assert.equal(finalised.changed, true)
+    const record = await readFixedOrchestrator(root, 'demo')
+    assert.ok(record, 'the first finalisation records the fixed orchestrator')
+    assert.equal(record.name, orchestratorSessionName('demo', record.sessionId),
+      'the fixed name is derived from its own Session id before any grant exists')
+    assert.equal(record.spawnedAt, undefined,
+      'with no Portfolio Controller yet, the first delegate materialises the reserved Session')
   })
 })

@@ -3,14 +3,21 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { FiberState } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
+  configuredFeishuGateway,
+  createFeishuConversationDirectory,
   createMemoryConversationDirectory,
 } from '../src/conversation-directory.js'
-import type { ConversationBinding, MemoryConversationDirectory } from '../src/conversation-directory.js'
+import type {
+  ConversationBinding,
+  ConversationDirectory,
+  MemoryConversationDirectory,
+} from '../src/conversation-directory.js'
 import { createNotifyOperations, NotifyOperationError } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
 import { NotificationStore, notificationStatePath } from '../src/notification-store.js'
@@ -709,5 +716,413 @@ test('superagent_notify requires feature for on/off and chatId for threadId', as
       fixture.definition.execute({ action: 'on', feature: FEATURE, by: 'human', threadId: THREAD }, exec),
       /threadId requires chatId/,
     )
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* The read-only Feishu gateway ConversationDirectory adapter          */
+/* ------------------------------------------------------------------ */
+
+const GATEWAY_BOT = 'ou_gateway_bot'
+const OTHER_BOT = 'ou_other_bot'
+
+type GatewayRecord = Record<string, unknown>
+
+function gatewayBind(
+  chatId: string,
+  sessionId: string,
+  overrides: GatewayRecord = {},
+): GatewayRecord {
+  return {
+    botId: GATEWAY_BOT,
+    op: 'bind',
+    key: chatId,
+    chatId,
+    sessionId,
+    source: 'manual',
+    at: 1,
+    state: 'active',
+    ...overrides,
+  }
+}
+
+function gatewayUnbind(chatId: string, overrides: GatewayRecord = {}): GatewayRecord {
+  return {
+    botId: GATEWAY_BOT,
+    op: 'unbind',
+    key: chatId,
+    chatId,
+    source: 'auto',
+    at: 2,
+    state: 'unbound',
+    ...overrides,
+  }
+}
+
+async function writeGatewayState(
+  stateDir: string,
+  records: readonly GatewayRecord[],
+  chats: Record<string, { kind?: string }>,
+): Promise<void> {
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(
+    join(stateDir, 'binding-state.v2.jsonl'),
+    `${records.map(record => JSON.stringify(record)).join('\n')}${records.length === 0 ? '' : '\n'}`,
+    'utf8',
+  )
+  await writeFile(join(stateDir, 'chats.json'), JSON.stringify(chats), 'utf8')
+}
+
+function gatewayDirectory(
+  stateDir: string,
+  controllerSessionId: string | (() => string | undefined | Promise<string | undefined>) = SESSION,
+): ConversationDirectory {
+  return createFeishuConversationDirectory({
+    stateDir,
+    botOpenId: GATEWAY_BOT,
+    controllerSessionId,
+  })
+}
+
+async function gatewayOperations(
+  root: string,
+  stateDir: string,
+): Promise<{
+  operations: NotifyOperations
+  store: NotificationStore
+  workspace: string
+}> {
+  const workspace = join(root, 'workspace')
+  await mkdir(join(workspace, '.scratch', FEATURE), { recursive: true })
+  const store = new NotificationStore(join(root, 'notifications.json'))
+  const operations = createNotifyOperations({
+    store,
+    directory: gatewayDirectory(stateDir),
+    language: 'en',
+    now: () => NOW_MS,
+  })
+  return { operations, store, workspace }
+}
+
+test('the gateway directory lists only the controller\'s gateway-bot p2p bindings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-list-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [
+      gatewayBind('oc_p2p', SESSION),
+      gatewayBind('oc_group', SESSION),
+      gatewayBind('oc_other_bot', SESSION, { botId: OTHER_BOT }),
+      gatewayBind('oc_other_session', 'other-session'),
+      gatewayBind('oc_candidate', SESSION, { op: 'candidate', state: 'candidate' }),
+      gatewayBind('oc_replaced', SESSION, { state: 'replaced' }),
+      gatewayBind('oc_unbound', SESSION),
+      gatewayUnbind('oc_unbound'),
+    ], {
+      oc_p2p: { kind: 'p2p' },
+      oc_group: { kind: 'group' },
+      oc_other_bot: { kind: 'p2p' },
+      oc_other_session: { kind: 'p2p' },
+      oc_candidate: { kind: 'p2p' },
+      oc_replaced: { kind: 'p2p' },
+      oc_unbound: { kind: 'p2p' },
+    })
+    const directory = gatewayDirectory(stateDir)
+    assert.deepEqual(await directory.listBySession(SESSION), [
+      { conversation: { chatId: 'oc_p2p' }, sessionId: SESSION },
+    ])
+    assert.deepEqual(await directory.listBySession('other-session'), [],
+      'another Session is always unbound')
+    assert.deepEqual(await directory.listBySession('nobody'), [])
+
+    assert.deepEqual(await directory.resolve({ chatId: 'oc_p2p' }), {
+      conversation: { chatId: 'oc_p2p' },
+      sessionId: SESSION,
+    })
+    for (const chatId of ['oc_group', 'oc_other_bot', 'oc_other_session', 'oc_candidate', 'oc_replaced', 'oc_unbound']) {
+      assert.equal(await directory.resolve({ chatId }), undefined, `${chatId} is unbound`)
+      assert.equal(await directory.canSend({ chatId }), false, `${chatId} is not sendable`)
+    }
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), true)
+    assert.equal(await directory.canSend({ chatId: 'oc_unknown' }), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the gateway directory follows the latest journal operation and the gateway grant rules', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-latest-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [
+      // A bind that changes the owner resets the key's grants to the new owner.
+      gatewayBind('oc_rebound', 'former-session', { botId: OTHER_BOT, at: 1 }),
+      gatewayBind('oc_rebound', SESSION, { at: 2 }),
+      // Any unbind clears the whole conversation, whichever bot wrote it.
+      gatewayBind('oc_unbound_by_other', SESSION),
+      gatewayUnbind('oc_unbound_by_other', { botId: OTHER_BOT, at: 3 }),
+      // A later bind for another Session takes the key away from the controller.
+      gatewayBind('oc_taken', SESSION),
+      gatewayBind('oc_taken', 'other-session', { at: 4 }),
+      // A bind by another bot for the same Session does not remove our grant.
+      gatewayBind('oc_shared', SESSION),
+      gatewayBind('oc_shared', SESSION, { botId: OTHER_BOT, at: 5 }),
+      // A p2p thread binding stays a p2p binding of its chat.
+      gatewayBind('oc_threaded::omt_topic', SESSION, {
+        key: 'oc_threaded::omt_topic', chatId: 'oc_threaded', threadId: 'omt_topic',
+      }),
+    ], {
+      oc_rebound: { kind: 'p2p' },
+      oc_unbound_by_other: { kind: 'p2p' },
+      oc_taken: { kind: 'p2p' },
+      oc_shared: { kind: 'p2p' },
+      oc_threaded: { kind: 'p2p' },
+    })
+    const directory = gatewayDirectory(stateDir)
+    assert.deepEqual(await directory.listBySession(SESSION), [
+      { conversation: { chatId: 'oc_rebound' }, sessionId: SESSION },
+      { conversation: { chatId: 'oc_shared' }, sessionId: SESSION },
+      { conversation: { chatId: 'oc_threaded', threadId: 'omt_topic' }, sessionId: SESSION },
+    ])
+    assert.equal(await directory.canSend({ chatId: 'oc_threaded', threadId: 'omt_topic' }), true)
+    assert.equal(await directory.canSend({ chatId: 'oc_threaded' }), false)
+    assert.equal(await directory.canSend({ chatId: 'oc_taken' }), false)
+    assert.equal(await directory.canSend({ chatId: 'oc_unbound_by_other' }), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('superagent_notify on writes the controller p2p subscription through the gateway directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-on-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [gatewayBind('oc_p2p', SESSION)], { oc_p2p: { kind: 'p2p' } })
+    const { operations, store, workspace } = await gatewayOperations(root, stateDir)
+    const result = await operations.on({
+      sessionId: SESSION,
+      workspace,
+      feature: FEATURE,
+      by: 'human',
+    })
+    assert.equal(result.created, true)
+    assert.equal(result.subscription.chatId, 'oc_p2p')
+    assert.deepEqual((await store.read()).subscriptions, [result.subscription])
+    assert.equal(await exists(join(root, 'notifications.json')), true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('superagent_notify on with only a group binding is unbound and writes no subscription', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-group-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [gatewayBind('oc_group', SESSION)], { oc_group: { kind: 'group' } })
+    const { operations, store, workspace } = await gatewayOperations(root, stateDir)
+    await assert.rejects(operations.on({
+      sessionId: SESSION,
+      workspace,
+      feature: FEATURE,
+      by: 'human',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-conversation-unbound')
+      return true
+    })
+    await assert.rejects(operations.on({
+      sessionId: SESSION,
+      workspace,
+      feature: FEATURE,
+      by: 'human',
+      conversation: { chatId: 'oc_group' },
+    }), (error: unknown) => refusalCode(error) === 'notify-conversation-unbound')
+    assert.deepEqual((await store.read()).subscriptions, [])
+    assert.equal(await exists(join(root, 'notifications.json')), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('superagent_notify on with several p2p bindings is ambiguous, lists candidates and writes nothing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-ambiguous-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [
+      gatewayBind('oc_first', SESSION),
+      gatewayBind('oc_second', SESSION),
+    ], {
+      oc_first: { kind: 'p2p' },
+      oc_second: { kind: 'p2p' },
+    })
+    const { operations, store, workspace } = await gatewayOperations(root, stateDir)
+    await assert.rejects(operations.on({
+      sessionId: SESSION,
+      workspace,
+      feature: FEATURE,
+      by: 'human',
+    }), (error: unknown) => {
+      assert.equal(refusalCode(error), 'notify-conversation-ambiguous')
+      const message = (error as Error).message
+      assert.match(message, /chat oc_first/u)
+      assert.match(message, /chat oc_second/u)
+      assert.deepEqual((error as NotifyOperationError).details.conversations, [
+        'chat oc_first',
+        'chat oc_second',
+      ])
+      return true
+    })
+    assert.deepEqual((await store.read()).subscriptions, [])
+    assert.equal(await exists(join(root, 'notifications.json')), false)
+
+    const selected = await operations.on({
+      sessionId: SESSION,
+      workspace,
+      feature: FEATURE,
+      by: 'human',
+      conversation: { chatId: 'oc_second' },
+    })
+    assert.equal(selected.subscription.chatId, 'oc_second')
+    assert.deepEqual((await store.read()).subscriptions, [selected.subscription])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('gateway canSend is live and unreadable gateway state degrades to unbound without throwing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-degrade-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    const directory = gatewayDirectory(stateDir)
+    // No files at all.
+    assert.deepEqual(await directory.listBySession(SESSION), [])
+    assert.equal(await directory.resolve({ chatId: 'oc_p2p' }), undefined)
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), false)
+    // Valid state, then an unbind appended: the next call sees it.
+    await writeGatewayState(stateDir, [gatewayBind('oc_p2p', SESSION)], { oc_p2p: { kind: 'p2p' } })
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), true)
+    await writeFile(
+      join(stateDir, 'binding-state.v2.jsonl'),
+      `${JSON.stringify(gatewayBind('oc_p2p', SESSION))}\n${JSON.stringify(gatewayUnbind('oc_p2p'))}\n`,
+      'utf8',
+    )
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), false)
+    assert.deepEqual(await directory.listBySession(SESSION), [])
+    // Unparseable journal / chats state is unbound, not an exception.
+    await writeFile(join(stateDir, 'binding-state.v2.jsonl'), 'not json at all\n{"op":\n', 'utf8')
+    await writeFile(join(stateDir, 'chats.json'), JSON.stringify({ oc_p2p: { kind: 'p2p' } }), 'utf8')
+    assert.deepEqual(await directory.listBySession(SESSION), [])
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), false)
+    await writeGatewayState(stateDir, [gatewayBind('oc_p2p', SESSION)], { oc_p2p: { kind: 'p2p' } })
+    await writeFile(join(stateDir, 'chats.json'), '{broken', 'utf8')
+    assert.deepEqual(await directory.listBySession(SESSION), [])
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), false)
+    // Unknown / missing chat kind is not confirmed p2p.
+    await writeGatewayState(stateDir, [gatewayBind('oc_p2p', SESSION)], {})
+    assert.deepEqual(await directory.listBySession(SESSION), [])
+    // A throwing controller reader and a missing bot id are unbound too.
+    const throwing = gatewayDirectory(stateDir, () => { throw new Error('no controller') })
+    assert.deepEqual(await throwing.listBySession(SESSION), [])
+    assert.equal(await throwing.canSend({ chatId: 'oc_p2p' }), false)
+    const noBot = createFeishuConversationDirectory({
+      stateDir,
+      controllerSessionId: SESSION,
+    })
+    assert.deepEqual(await noBot.listBySession(SESSION), [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('configuredFeishuGateway reads the active habo-assistant loader entry', () => {
+  const active = {
+    options: { id: 'habo-assistant', name: 'habo-assistant', config: { botOpenId: GATEWAY_BOT, stateDir: '/tmp/gateway' } },
+    fiber: { state: FiberState.ACTIVE, effectiveConfig: { botOpenId: GATEWAY_BOT, stateDir: '/tmp/gateway' } },
+  }
+  const fakeContext = (entries: readonly unknown[]): Context => ({
+    get: (name: string) => name === 'loader' ? { entries: () => entries } : undefined,
+  }) as unknown as Context
+  assert.deepEqual(configuredFeishuGateway(fakeContext([active])), {
+    botOpenId: GATEWAY_BOT,
+    stateDir: '/tmp/gateway',
+  })
+  const inactive = {
+    options: { id: 'habo-assistant', name: 'habo-assistant', config: { botOpenId: OTHER_BOT } },
+    fiber: { state: FiberState.FAILED, effectiveConfig: { botOpenId: OTHER_BOT } },
+  }
+  const unrelated = {
+    options: { id: 'other', name: 'other-plugin', config: { botOpenId: OTHER_BOT } },
+    fiber: { state: FiberState.ACTIVE, effectiveConfig: { botOpenId: OTHER_BOT } },
+  }
+  assert.deepEqual(configuredFeishuGateway(fakeContext([inactive, unrelated])), {})
+  assert.deepEqual(configuredFeishuGateway({} as Context), {})
+})
+
+test('a fiber-less disabled habo-assistant loader entry is unbound, not sendable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'notify-gateway-disabled-'))
+  try {
+    const stateDir = join(root, 'feishu-bot')
+    await writeGatewayState(stateDir, [gatewayBind('oc_p2p', SESSION)], { oc_p2p: { kind: 'p2p' } })
+    const fakeContext = (entries: readonly unknown[]): Context => ({
+      get: (name: string) => name === 'loader' ? { entries: () => entries } : undefined,
+    }) as unknown as Context
+    const configured = { botOpenId: GATEWAY_BOT, stateDir }
+    const directoryFor = (entries: readonly unknown[]): ConversationDirectory =>
+      createFeishuConversationDirectory({
+        controllerSessionId: SESSION,
+        gatewayConfig: () => configuredFeishuGateway(fakeContext(entries)),
+      })
+    const active = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', config: configured },
+      fiber: { state: FiberState.ACTIVE, effectiveConfig: configured },
+    }
+    // The active entry still resolves botOpenId / stateDir, so the grant is sendable.
+    assert.deepEqual(configuredFeishuGateway(fakeContext([active])), configured)
+    assert.equal(await directoryFor([active]).canSend({ chatId: 'oc_p2p' }), true)
+    // A disabled entry is never instantiated: no fiber, but its raw options still carry stale config.
+    const disabled = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', disabled: true, config: configured },
+      disabled: true,
+    }
+    assert.deepEqual(configuredFeishuGateway(fakeContext([disabled])), {})
+    const disabledDirectory = directoryFor([disabled])
+    assert.deepEqual(await disabledDirectory.listBySession(SESSION), [])
+    assert.equal(await disabledDirectory.resolve({ chatId: 'oc_p2p' }), undefined)
+    assert.equal(await disabledDirectory.canSend({ chatId: 'oc_p2p' }), false)
+    // Inherited disabled: the entry's own options stay enabled, and the loader's
+    // computed getter reports the owning group's disabled flag.
+    const inheritedDisabled = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', config: configured },
+      get disabled() { return true },
+    }
+    assert.deepEqual(configuredFeishuGateway(fakeContext([inheritedDisabled])), {})
+    assert.equal(await directoryFor([inheritedDisabled]).canSend({ chatId: 'oc_p2p' }), false)
+    // A fiber that is not ACTIVE (e.g. disposed after disabling) also does not count.
+    const disposed = {
+      options: { id: 'habo-assistant', name: 'habo-assistant', config: configured },
+      fiber: { state: FiberState.DISPOSED, effectiveConfig: configured },
+    }
+    assert.deepEqual(configuredFeishuGateway(fakeContext([disposed])), {})
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the gateway directory reads the default state dir and portfolio-controller.json', async () => {
+  await withHome('notify-gateway-defaults', async (_root, home) => {
+    await writeGatewayState(join(home, 'feishu-bot'), [gatewayBind('oc_p2p', SESSION)], {
+      oc_p2p: { kind: 'p2p' },
+    })
+    const controllerFile = join(home, 'data', 'dsh-superagent-workbench', 'portfolio-controller.json')
+    await mkdir(dirname(controllerFile), { recursive: true })
+    await writeFile(controllerFile, JSON.stringify({
+      version: 1,
+      controller: { sessionId: SESSION, name: 'portfolio-controller' },
+    }), 'utf8')
+    const directory = createFeishuConversationDirectory({ botOpenId: GATEWAY_BOT })
+    assert.deepEqual(await directory.listBySession(SESSION), [{
+      conversation: { chatId: 'oc_p2p' },
+      sessionId: SESSION,
+    }])
+    assert.equal(await directory.canSend({ chatId: 'oc_p2p' }), true)
+    assert.deepEqual(await directory.listBySession('other-session'), [])
   })
 })

@@ -1289,4 +1289,115 @@ export function appendExecutionPrerequisiteDropped(
   }, values.time, { reuseIdentical: false })
 }
 
+/** Result of parsing one ticket's `**写范围：**` / `**Write scope:**` field. */
+export interface TicketWriteScopeParse {
+  /** Normalized repo-relative paths in file order; empty when the parse failed. */
+  paths: string[]
+  /**
+   * Why the field could not be parsed cleanly. The write scope no longer
+   * participates in scheduling; description and review consumers may surface
+   * the warning, but it never blocks a ticket.
+   */
+  warning?: string
+}
+
+/**
+ * Normalize one write-scope path, or undefined when it cannot be trusted.
+ *
+ * Backslashes become slashes and a leading `./` is dropped. Absolute, parent
+ * traversing, whitespace-carrying and glob-shaped tokens are rejected: the
+ * comparison must never guess a path it cannot compare exactly.
+ * @param raw - one backticked token (or comma-separated piece).
+ * @returns the normalized repo-relative path, or undefined.
+ */
+function normalizeWriteScopePath(raw: string): string | undefined {
+  let value = raw.trim().replace(/\\/gu, '/')
+  if (value === '' || /[\s\0]/u.test(value)) return undefined
+  if (value.startsWith('/') || value.startsWith('~') || /^[A-Za-z]:\//u.test(value)) return undefined
+  if (value.includes('://') || /[*?[\]{}]/u.test(value)) return undefined
+  while (value.startsWith('./')) value = value.slice(2)
+  value = value.replace(/\/{2,}/gu, '/')
+  if (value === '' || value === '.' || value.split('/').includes('..')) return undefined
+  return value
+}
+
+/**
+ * Parse the `**写范围：**` / `**Write scope:**` paths a ticket declares.
+ *
+ * Paths live inside backticks and may be separated by `,` / `、` (also inside
+ * one code span). The one-line field is read as the ticket states it; every
+ * token must be a clean repo-relative path, otherwise the whole parse fails.
+ * A missing field, an empty field and a malformed token all yield no paths and
+ * a warning. Scheduling no longer reads this field, so the warning never
+ * blocks a ticket; the parsed paths remain available for description/review.
+ * @param content - the whole ticket file text.
+ * @returns the parsed paths, or the warning describing why parsing failed.
+ */
+export function parseTicketWriteScope(content: string): TicketWriteScopeParse {
+  const tokens: string[] = []
+  let found = false
+  for (const line of content.split(/\r?\n/u)) {
+    const trimmed = line.trim()
+    const match = /^\*\*(?:写范围|Write scope)\s*[:：]?\s*\*\*(.*)$/u.exec(trimmed)
+      ?? /^\*\*(?:写范围|Write scope)\*\*\s*[:：]?\s*(.*)$/u.exec(trimmed)
+    if (match === null) continue
+    found = true
+    const tokenPattern = /`([^`\n]+)`/gu
+    let token: RegExpExecArray | null
+    while ((token = tokenPattern.exec(match[1] ?? '')) !== null) {
+      for (const piece of (token[1] ?? '').split(/[,，、]/u)) {
+        const trimmedPiece = piece.trim()
+        if (trimmedPiece !== '') tokens.push(trimmedPiece)
+      }
+    }
+  }
+  if (!found) {
+    return { paths: [], warning: 'the ticket has no **写范围：** / **Write scope:** field' }
+  }
+  if (tokens.length === 0) {
+    return { paths: [], warning: 'the **写范围：** / **Write scope:** field has no backticked path' }
+  }
+  const paths: string[] = []
+  for (const token of tokens) {
+    const normalized = normalizeWriteScopePath(token)
+    if (normalized === undefined) {
+      return {
+        paths: [],
+        warning: `the **写范围：** path ${JSON.stringify(token)} is not a parseable repo-relative path`,
+      }
+    }
+    if (!paths.includes(normalized)) paths.push(normalized)
+  }
+  return { paths }
+}
+
+/** Whether one scope path names the other: an exact file or a trailing-slash directory. */
+function writeScopePathCovers(scope: string, path: string): boolean {
+  if (scope === path) return true
+  return scope.endsWith('/') && path.startsWith(scope)
+}
+
+/**
+ * The first file two parsed write scopes intersect on, or undefined.
+ *
+ * Comparison is exact after normalization; a scope ending in `/` is a
+ * directory and covers every file below it. The returned path is the more
+ * specific of the two so a review can name the actual file.
+ * @param left - one parsed write scope.
+ * @param right - the other parsed write scope.
+ * @returns the conflicting file, or undefined when the scopes are disjoint.
+ */
+export function writeScopeOverlapFile(
+  left: readonly string[],
+  right: readonly string[],
+): string | undefined {
+  for (const first of left) {
+    for (const second of right) {
+      if (writeScopePathCovers(first, second)) return second
+      if (writeScopePathCovers(second, first)) return first
+    }
+  }
+  return undefined
+}
+
 export { normalizeNumberKey }

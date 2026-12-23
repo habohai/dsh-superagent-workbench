@@ -8,7 +8,7 @@
  * reads the filesystem, asks Agent questions, or invents a default range.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { INIT_RANGES, REQUIREMENT_SOURCE_PENDING } from '../init-contract.js'
 import type { InitRange, InitStatusResult } from '../init-contract.js'
@@ -16,6 +16,7 @@ import { WORKSPACE_REPOSITORIES_CHANGED_EVENT, isWorkspaceRepositoriesRead } fro
 import type { WorkspaceRepositoryState } from '../repository-state-contract.js'
 import {
   WorkspaceClientError,
+  isMajorRepairRequestRow,
   needYouKind,
   readControllerSession,
   readDomainLeadBinding,
@@ -34,6 +35,7 @@ import type {
   DomainLeadBindingView,
   DomainLeadChoice,
   NeedYouKind,
+  NeedYouOwner,
   NeedYouResult,
   NeedYouTaskRow,
   PortfolioAuthorityFeatureOption,
@@ -43,6 +45,7 @@ import type {
   PortfolioAuthorityStatusResult,
   PortfolioAuthorityWorkspaceOption,
   WorkspaceEntryDetection,
+  WorkspacePanelAuthorityRead,
   WorkspaceMigrationPreviewView,
   WorkspaceMigrationRow,
   WorkspaceRequest,
@@ -50,9 +53,22 @@ import type {
   WorkspaceSummary,
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
+import {
+  answerNeedYouTaskRequest,
+  needYouAnswerAvailable,
+  needYouAnswerKey,
+  needYouAnswerKeys,
+} from './need-you-actions.js'
 import { REPOSITORY_TYPE_GROUPS, RepositoryAddForm } from './repository-add-form.js'
+import { RepairRequestActions } from './need-you-actions.js'
 import type { WorkspaceOverviewStore } from './overview.js'
-import type { WorkspacePanelAuthoritySummary, WorkspacePanelRoleView, WorkspacePanelSessionRole } from '../panel-read-contract.js'
+import { workspacePanelAuthorityDispatchRows } from '../panel-read-contract.js'
+import type {
+  WorkspacePanelAuthorityDispatchRow,
+  WorkspacePanelAuthoritySummary,
+  WorkspacePanelRoleView,
+  WorkspacePanelSessionRole,
+} from '../panel-read-contract.js'
 import {
   FEATURE_SCHEDULABILITY_NEXT_STEPS,
   FEATURE_SCHEDULABILITY_REASONS,
@@ -60,6 +76,7 @@ import {
 } from '../feature-schedulability.js'
 import type { FeatureSchedulability } from '../feature-schedulability.js'
 import type { FeatureStateTask } from '../feature-state.js'
+import { portfolioShortId, portfolioShortIdWorkspaceTitle } from '../portfolio-short-id.js'
 import type { Translator } from './types.js'
 
 export interface WorkspacePanelProps {
@@ -192,6 +209,7 @@ const NEED_YOU_DERIVED_PREFIXES = [
   'orchestrator-failure:',
   'orchestrator-report-missing:',
   'contract-tag-missing:',
+  'authorization:',
 ] as const
 
 /**
@@ -227,6 +245,16 @@ function needYouRowKind(task: NeedYouTaskRow): 'derived' | 'ticket' {
 }
 
 /**
+ * The owner of one need-you row. The Host derives it from the row's kind; an
+ * older Host omits the field, and such a row is read as `human` — the same
+ * place it was listed before this split. An unknown value also degrades to
+ * `human` instead of throwing.
+ */
+function needYouRowOwner(task: NeedYouTaskRow): NeedYouOwner {
+  return task.owner === 'domain-lead' ? 'domain-lead' : 'human'
+}
+
+/**
  * The text instruction for one row. A Host-provided `hint` wins; otherwise the
  * Client explains what the person can do, and derived rows say they come from
  * the run record and disappear on a retry or the next run.
@@ -239,6 +267,8 @@ function needYouRowHint(
 ): { text: string; fromHost: boolean } {
   const explicit = needYouRowAdditions(task).hint
   if (explicit !== undefined) return { text: explicit, fromHost: true }
+  if (kind === 'repair-request') return { text: t('needYou.hint.repairRequest'), fromHost: false }
+  if (kind === 'authorization') return { text: t('needYou.hint.authorization'), fromHost: false }
   if (rowKind === 'derived') return { text: t('needYou.hint.derived'), fromHost: false }
   if (kind === 'needs-decision') return { text: t('needYou.hint.needsDecision'), fromHost: false }
   if (kind === 'prerequisite-dropped') {
@@ -256,18 +286,33 @@ function needYouTicketNumber(id: string): number | undefined {
   return Number.isFinite(value) ? value : undefined
 }
 
-/** Derived rows first, then tickets by their numeric ticket number. */
+/**
+ * Newest first: the higher numeric ticket number wins. Equal numbers (or ids
+ * without one) keep the ascending id order so ties stay deterministic. This
+ * is the one ticket order every workbench list uses (need-you ticket rows,
+ * the ticket progress board and the orchestrator's ticket progress).
+ */
+function compareTicketIdsNewestFirst(leftId: string, rightId: string): number {
+  const leftNumber = needYouTicketNumber(leftId)
+  const rightNumber = needYouTicketNumber(rightId)
+  if (leftNumber !== undefined && rightNumber !== undefined && leftNumber !== rightNumber) {
+    return rightNumber - leftNumber
+  }
+  return leftId.localeCompare(rightId)
+}
+
+/** Terminal ticket executions sort after every non-terminal one. */
+function terminalTicketRank(execution: string): number {
+  return execution === 'done' || execution === 'dropped' ? 1 : 0
+}
+
+/** Derived rows first, then tickets newest first (highest ticket number on top). */
 function compareNeedYouRows(left: NeedYouTaskRow, right: NeedYouTaskRow): number {
   const leftKind = needYouRowKind(left)
   const rightKind = needYouRowKind(right)
   if (leftKind !== rightKind) return leftKind === 'derived' ? -1 : 1
   if (leftKind === 'derived') return left.id.localeCompare(right.id)
-  const leftNumber = needYouTicketNumber(left.id)
-  const rightNumber = needYouTicketNumber(right.id)
-  if (leftNumber !== undefined && rightNumber !== undefined && leftNumber !== rightNumber) {
-    return leftNumber - rightNumber
-  }
-  return left.id.localeCompare(right.id)
+  return compareTicketIdsNewestFirst(left.id, right.id)
 }
 
 /** One rendered need-you group. */
@@ -281,8 +326,8 @@ interface NeedYouGroup {
 /**
  * Group the role-scoped need-you rows. The controller groups by each row's
  * Workspace root (its aggregate carries one root per row), while a Domain Lead
- * groups by feature. Groups sort by name; rows sort derived first, then by
- * ticket number. Only non-empty groups exist.
+ * groups by feature. Groups sort by name (unchanged); rows sort derived first,
+ * then by ticket number descending (newest first). Only non-empty groups exist.
  */
 function groupNeedYouTasks(
   tasks: readonly NeedYouTaskRow[],
@@ -307,7 +352,9 @@ function groupNeedYouTasks(
     if (existing === undefined) {
       groups.set(root, {
         key: root,
-        title: workspace?.title ?? root,
+        // The same title / root fallback as every short id: a missing or
+        // duplicated Workspace title falls back to the canonical root.
+        title: portfolioShortIdWorkspaceTitle(root, workspaces) ?? root,
         ...(workspace?.planningSessionId === undefined
           ? {}
           : { planningSessionId: workspace.planningSessionId }),
@@ -331,6 +378,8 @@ interface TicketBoardRow {
   workspace: string
   /** Workspace title, when the Host returned one. */
   workspaceTitle: string
+  /** Workspace display label: the unique title, else the canonical root. */
+  workspaceLabel: string
   feature: string
   task: FeatureStateTask
 }
@@ -343,14 +392,21 @@ interface TicketBoardRow {
  * and only splits the rows by the Host's `stage`. An old Host without `tasks`
  * yields no rows, so the board simply does not render.
  * @param workspaces - the role-scoped Workspace options from the authority read.
- * @returns every returned ticket row, sorted by Workspace then feature then ticket id.
+ * @returns every returned ticket row, ordered by Workspace then feature (both
+ * ascending, as returned), with the newest ticket first inside a feature.
  */
 function ticketBoardRows(
   workspaces: readonly PortfolioAuthorityWorkspaceOption[],
 ): TicketBoardRow[] {
   const rows: TicketBoardRow[] = []
   for (const workspace of workspaces) {
+    const workspaceLabel = portfolioShortIdWorkspaceTitle(workspace.root, workspaces) ?? workspace.root
     for (const option of workspace.featureStates ?? []) {
+      // An archived feature is not an active requirement: the Host full read
+      // already leaves it out of `featureStates` (it only has the separate
+      // `archived` list), so this guard keeps an older / hand-built response
+      // from putting its tickets back on the board.
+      if (Array.isArray(option.flags) && (option.flags as readonly string[]).includes('archived')) continue
       // A malformed / older payload must never crash the panel: only an array
       // of ticket rows is read, and a row without a string id is skipped.
       const tasks = Array.isArray(option.tasks) ? option.tasks : []
@@ -360,6 +416,7 @@ function ticketBoardRows(
           key: `${workspace.root}\u0000${option.name}\u0000${task.id}`,
           workspace: workspace.root,
           workspaceTitle: workspace.title,
+          workspaceLabel,
           feature: option.name,
           task,
         })
@@ -367,9 +424,9 @@ function ticketBoardRows(
     }
   }
   rows.sort((left, right) => (
-    left.workspaceTitle.localeCompare(right.workspaceTitle)
+    left.workspaceLabel.localeCompare(right.workspaceLabel)
     || left.feature.localeCompare(right.feature)
-    || left.task.id.localeCompare(right.task.id)
+    || compareTicketIdsNewestFirst(left.task.id, right.task.id)
   ))
   return rows
 }
@@ -392,13 +449,16 @@ function ticketWaitingOnText(task: FeatureStateTask, t: Translator): string {
 }
 
 /**
- * The 票进度 board: 进行中 / 等待中 tickets, separate from the 待你处理 block.
+ * The 票进度 board: 进行中 / 等待中 / 已取消 / 草稿 tickets, separate from the
+ * 待你处理 block.
  *
  * The Host's derived `stage` decides the group and `waitingOn` supplies the
  * readable description. A waiting ticket is shown here only; it is never fed
  * into the human todo, which stays sourced from `need_you`'s person rows.
+ * A `draft` ticket is a separate group after the finalised tickets: the human
+ * still has to decide whether to finalise, adjust or cancel it.
  * @param props - the ticket rows and the translator.
- * @returns the board, or null when no ticket is working or waiting.
+ * @returns the board, or null when no ticket is working, waiting, dropped or draft.
  */
 function TicketStagesSection({ rows, t }: {
   rows: readonly TicketBoardRow[]
@@ -410,13 +470,18 @@ function TicketStagesSection({ rows, t }: {
   // the board shows it under its own group so a cancelled ticket is visibly
   // distinct from a blocked(prerequisite-dropped) person row in the todo.
   const dropped = rows.filter(row => row.task.execution === 'dropped')
-  if (working.length === 0 && waiting.length === 0 && dropped.length === 0) return null
+  // A draft is `stage: idle` in the Host projection, so it never lands in the
+  // working / waiting groups; its own group is keyed on `execution === draft`.
+  const draft = rows.filter(row => row.task.execution === 'draft')
+  if (working.length === 0 && waiting.length === 0 && dropped.length === 0 && draft.length === 0) return null
   // Only non-empty groups render: an empty waiting group under a populated
   // working group would claim "nothing is waiting", which is a different fact.
+  // The draft group stays last: the finalised ticket order is unchanged.
   const groups = [
     { key: 'working', label: t('ticketStages.group.working'), rows: working },
     { key: 'waiting', label: t('ticketStages.group.waiting'), rows: waiting },
     { key: 'dropped', label: t('ticketStages.group.dropped'), rows: dropped },
+    { key: 'draft', label: t('ticketStages.group.draft'), rows: draft },
   ].filter(group => group.rows.length > 0)
   return (
     <section
@@ -445,6 +510,16 @@ function TicketStagesSection({ rows, t }: {
                 {t('ticketStages.count', { count: group.rows.length })}
               </span>
             </div>
+            {group.key === 'draft'
+              ? (
+                <div
+                  data-ticket-draft-next-step=""
+                  style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                >
+                  {t('ticketStages.draft.nextStep')}
+                </div>
+              )
+              : null}
             {group.rows.map(row => (
               <div
                 key={row.key}
@@ -464,7 +539,7 @@ function TicketStagesSection({ rows, t }: {
                   </span>
                   <span style={{ fontWeight: 500 }}>{row.task.title}</span>
                   <span style={{ color: labelSecondary, fontSize: 11.5 }}>
-                    {t('ticketStages.workspace', { workspace: row.workspaceTitle })}
+                    {t('ticketStages.workspace', { workspace: row.workspaceLabel })}
                   </span>
                 </div>
                 {row.task.stage === 'waiting'
@@ -515,6 +590,25 @@ function authorityPairKey(item: PortfolioAuthorityItem): string {
 function authorityPairFromKey(key: string): PortfolioAuthorityItem {
   const index = key.indexOf(AUTHORITY_PAIR_SEPARATOR)
   return { workspace: key.slice(0, index), feature: key.slice(index + 1) }
+}
+
+/** Outcome of the need-you row's feature-scoped revoke command. */
+type NeedYouAuthorityRevokeOutcome = 'revoked' | 'removed' | 'none'
+
+/**
+ * Read the Host outcome of the feature-scoped revoke: `removed` leaves the
+ * record active with the other pairs, `revoked` is the whole record (also
+ * when removing the last pair emptied the scope), and `none` is a no-op.
+ */
+function readNeedYouAuthorityRevokeOutcome(value: unknown): NeedYouAuthorityRevokeOutcome {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const status = (value as { status?: unknown }).status
+    if (status === 'revoked' || status === 'removed' || status === 'none') return status
+  }
+  throw new WorkspaceClientError(
+    'Unexpected response from the run authority revoke operation.',
+    'unexpectedAuthorityRevoke',
+  )
 }
 
 /**
@@ -612,6 +706,34 @@ function authorityFeatureStateBadges(
         )}
     </>
   )
+}
+
+/**
+ * The reason part of one post-grant feedback line. `draft` and `blocked`
+ * carry their ticket count from the same feature-state projection; every
+ * other token is a plain message key. `unknownDetail` shows the projection's
+ * own readable degradation reason instead of a generic line when there is one.
+ */
+function authorityDispatchReasonText(
+  row: WorkspacePanelAuthorityDispatchRow,
+  t: Translator,
+): string {
+  if (row.reason === 'unknown' && row.detail !== undefined && row.detail !== '') {
+    return t('authority.dispatch.reason.unknownDetail', { detail: row.detail })
+  }
+  return t(`authority.dispatch.reason.${row.reason}`, {
+    count: row.reason === 'draft'
+      ? row.draftCount ?? 0
+      : row.counts?.blocked ?? 0,
+  })
+}
+
+/** One complete feedback line: ready → will be scheduled, otherwise the reason. */
+function authorityDispatchRowText(row: WorkspacePanelAuthorityDispatchRow, t: Translator): string {
+  const reason = authorityDispatchReasonText(row, t)
+  if (row.state === 'ready') return t('authority.dispatch.ready')
+  if (row.state === 'unknown') return t('authority.dispatch.unknown', { reason })
+  return t('authority.dispatch.noReady', { reason })
 }
 
 function errorOf(error: unknown): PanelError {
@@ -762,6 +884,14 @@ function RoleViewSection({
     )
   }
   if (view.kind === 'orchestrator') {
+    // Non-terminal tickets first, then newest first: the highest ticket number
+    // is the top row of each group, without mutating the Host-provided view.
+    const tickets = [...view.tickets].sort(
+      (left, right) => (
+        terminalTicketRank(left.execution) - terminalTicketRank(right.execution)
+        || compareTicketIdsNewestFirst(left.id, right.id)
+      ),
+    )
     return (
       <section
         data-role-view="orchestrator"
@@ -796,7 +926,7 @@ function RoleViewSection({
         <div style={{ color: labelSecondary, fontSize: 12, marginTop: 8, marginBottom: 4 }}>
           {t('panel.roleView.tickets')}
         </div>
-        {view.tickets.length === 0
+        {tickets.length === 0
           ? (
             <div data-role-view-no-tickets style={{ color: labelSecondary, fontSize: 12 }}>
               {t('panel.roleView.noTickets')}
@@ -804,7 +934,7 @@ function RoleViewSection({
           )
           : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {view.tickets.map(ticket => (
+              {tickets.map(ticket => (
                 <div
                   key={ticket.id}
                   data-role-view-ticket={ticket.id}
@@ -866,10 +996,33 @@ function schedulabilityVerdictOf(
 }
 
 /**
+ * Whether a feature-state option still belongs in the schedulability list.
+ *
+ * `done` is closed (all tickets done and the overall review passed): listing
+ * it as "not schedulable" with the "finalise a draft / resolve Blocked by"
+ * next step is pure noise. An `archived` feature is no active option either;
+ * the Host full read already skips it from `features` / `featureStates`, so
+ * this is only a guard for an older or hand-built response. `unreviewed`
+ * stays visible with its own "record the overall review" hint instead of the
+ * misleading ticket-advance copy.
+ * @param state - one feature-state projection.
+ * @returns whether the feature gets a schedulability row.
+ */
+function schedulabilityRowVisible(state: PortfolioAuthorityFeatureOption): boolean {
+  return state.stage !== 'done' && !state.flags.includes('archived')
+}
+
+/**
  * Render the one schedulability verdict per feature, straight from the Host's
  * projection: the same check and the same copy the Portfolio Controller
  * prints. This is what keeps a migrated / spec-less feature from turning into
  * a silent "nothing to run": the reason and the next step are always shown.
+ *
+ * Closed (`done`) and archived features are filtered out. The Workspace-level
+ * spec summary counts only the features that survived that filter, and is
+ * suppressed when every feature was filtered away: a fully closed Workspace
+ * is not a spec-less one. `unreviewed` shows only the review hint, never the
+ * draft / Blocked-by next step.
  * @param props - the Workspace options the role may read and the translator.
  * @returns the section, or null while the role-scoped read is still loading.
  */
@@ -891,14 +1044,23 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {projected.map((workspace) => {
           const states = workspace.featureStates ?? []
-          const withSpec = states.filter(state => state.hasSpec).length
-          const rows = states
-            .map(state => ({ feature: state.name, verdict: schedulabilityVerdictOf(state) }))
-            .filter(row => row.verdict !== undefined)
+          const visible = states.filter(schedulabilityRowVisible)
+          const withSpec = visible.filter(state => state.hasSpec).length
+          const rows = visible
+            .map(state => ({
+              feature: state.name,
+              stage: state.stage,
+              verdict: state.stage === 'unreviewed' ? undefined : schedulabilityVerdictOf(state),
+            }))
+            .filter(row => row.stage === 'unreviewed' || row.verdict !== undefined)
+          // All features filtered away (only done / archived) is not an empty
+          // or spec-less Workspace: suppress the Workspace-level spec summary
+          // instead of reporting a misleading reason.
+          const allFiltered = states.length > 0 && visible.length === 0
           return (
             <div key={workspace.root} data-schedulability-workspace={workspace.root}>
               <div style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}>
-                {workspace.title} · {workspace.root}
+                {workspace.title}
               </div>
               {states.length === 0
                 ? (
@@ -909,66 +1071,83 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
                     {t('schedulability.workspace.empty')}
                   </div>
                 )
-                : withSpec === 0
-                  ? (
+                : allFiltered || withSpec > 0
+                  ? null
+                  : (
                     <div
                       data-schedulability-workspace-no-spec
                       style={{ fontSize: 12, color: labelSecondary, marginTop: 2, overflowWrap: 'anywhere' }}
                     >
-                      {t('schedulability.workspace.noSpec', { count: states.length })}
+                      {t('schedulability.workspace.noSpec', { count: visible.length })}
                     </div>
-                  )
-                  : null}
+                  )}
               {rows.length === 0
                 ? null
                 : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                    {rows.map(({ feature, verdict }) => (
-                      <div
-                        key={feature}
-                        data-schedulability-row={feature}
-                        data-schedulability-reason={verdict!.reason}
-                        style={{ fontSize: 12, overflowWrap: 'anywhere' }}
-                      >
-                        <span style={{ fontWeight: 500 }}>{feature}</span>
-                        {' '}
-                        <span
-                          data-schedulability-verdict={verdict!.schedulable ? 'schedulable' : 'unschedulable'}
-                          style={featureStateBadge}
-                        >
-                          {t(verdict!.schedulable ? 'schedulability.schedulable' : 'schedulability.notSchedulable')}
-                        </span>
-                        {' '}
-                        <span data-schedulability-reason-label style={{ color: labelSecondary }}>
-                          {verdict!.reason === 'runnable'
-                            ? t('schedulability.reason.runnable')
-                            : t(`schedulability.reason.${verdict!.reason}`)}
-                        </span>
-                        <div data-schedulability-next-step style={{ color: labelSecondary }}>
-                          {t(`schedulability.next.${verdict!.nextStep}`)}
-                        </div>
-                        {verdict!.dependency === undefined
-                          ? null
-                          : (
-                            <div data-schedulability-dependency style={{ color: labelSecondary }}>
-                              {renderFeatureDependency(verdict!.dependency, t)}
+                    {rows.map(({ feature, stage, verdict }) => (
+                      stage === 'unreviewed'
+                        ? (
+                          <div
+                            key={feature}
+                            data-schedulability-row={feature}
+                            data-schedulability-stage="unreviewed"
+                            style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                          >
+                            <span style={{ fontWeight: 500 }}>{feature}</span>
+                            {' '}
+                            <span data-schedulability-review-hint style={{ color: labelSecondary }}>
+                              {t('schedulability.unreviewed.hint')}
+                            </span>
+                          </div>
+                        )
+                        : (
+                          <div
+                            key={feature}
+                            data-schedulability-row={feature}
+                            data-schedulability-reason={verdict!.reason}
+                            style={{ fontSize: 12, overflowWrap: 'anywhere' }}
+                          >
+                            <span style={{ fontWeight: 500 }}>{feature}</span>
+                            {' '}
+                            <span
+                              data-schedulability-verdict={verdict!.schedulable ? 'schedulable' : 'unschedulable'}
+                              style={featureStateBadge}
+                            >
+                              {t(verdict!.schedulable ? 'schedulability.schedulable' : 'schedulability.notSchedulable')}
+                            </span>
+                            {' '}
+                            <span data-schedulability-reason-label style={{ color: labelSecondary }}>
+                              {verdict!.reason === 'runnable'
+                                ? t('schedulability.reason.runnable')
+                                : t(`schedulability.reason.${verdict!.reason}`)}
+                            </span>
+                            <div data-schedulability-next-step style={{ color: labelSecondary }}>
+                              {t(`schedulability.next.${verdict!.nextStep}`)}
                             </div>
-                          )}
-                        {verdict!.problems === undefined || verdict!.problems.length === 0
-                          ? null
-                          : (
-                            <div data-schedulability-problems style={{ color: labelSecondary }}>
-                              {t('schedulability.problems', {
-                                problems: verdict!.problems.map(problem => (
-                                  t(`schedulability.problem.${problem.code}`, {
-                                    ticket: problem.ticket,
-                                    detail: problem.detail ?? '',
-                                  })
-                                )).join(' '),
-                              })}
-                            </div>
-                          )}
-                      </div>
+                            {verdict!.dependency === undefined
+                              ? null
+                              : (
+                                <div data-schedulability-dependency style={{ color: labelSecondary }}>
+                                  {renderFeatureDependency(verdict!.dependency, t)}
+                                </div>
+                              )}
+                            {verdict!.problems === undefined || verdict!.problems.length === 0
+                              ? null
+                              : (
+                                <div data-schedulability-problems style={{ color: labelSecondary }}>
+                                  {t('schedulability.problems', {
+                                    problems: verdict!.problems.map(problem => (
+                                      t(`schedulability.problem.${problem.code}`, {
+                                        ticket: problem.ticket,
+                                        detail: problem.detail ?? '',
+                                      })
+                                    )).join(' '),
+                                  })}
+                                </div>
+                              )}
+                          </div>
+                        )
                     ))}
                   </div>
                 )}
@@ -977,6 +1156,168 @@ function SchedulabilitySection({ workspaces, loaded, t }: {
         })}
       </div>
     </section>
+  )
+}
+
+/**
+ * The read-only "this Workspace has no verification configured" notice.
+ *
+ * The data comes straight from the Host's additive `verify` read on each
+ * Workspace option (the role-scoped `authority` action for the controller and
+ * the Domain Lead). It renders only when the Host says `unconfigured` (neither
+ * a Workspace `.scratch/verify-config.json` nor a profile fallback): a
+ * configured Workspace — by file or by profile — shows nothing here. The notice
+ * is informational only and never blocks a run; it reminds the Domain Lead to
+ * probe verification candidates and get the human confirmation first.
+ * @param props - the role-visible Workspace options, the read's loaded flag and the translator.
+ * @returns the notice section, or null when every Workspace is configured.
+ */
+function VerifyConfigSection({ workspaces, loaded, t }: {
+  workspaces: readonly PortfolioAuthorityWorkspaceOption[]
+  loaded: boolean
+  t: Translator
+}): ReactNode {
+  if (!loaded) return null
+  const unconfigured = workspaces.filter(workspace => workspace.verify?.unconfigured === true)
+  if (unconfigured.length === 0) return null
+  return (
+    <section
+      data-verify-unconfigured-section
+      style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {unconfigured.map(workspace => (
+          <div key={workspace.root} data-verify-unconfigured={workspace.root}>
+            {workspace.title === undefined || workspace.title === ''
+              ? null
+              : (
+                <div
+                  data-verify-unconfigured-workspace-title
+                  style={{ fontWeight: 500, fontSize: 12, overflowWrap: 'anywhere' }}
+                >
+                  {workspace.title}
+                </div>
+              )}
+            <div data-verify-unconfigured-title style={{ fontWeight: 600, fontSize: 12 }}>
+              {t('verify.unconfigured.title')}
+            </div>
+            <div
+              data-verify-unconfigured-reminder
+              style={{ color: labelSecondary, fontSize: 12, overflowWrap: 'anywhere' }}
+            >
+              {t('verify.unconfigured.reminder')}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+/** Local state of one inline 回答 form, keyed by `needYouAnswerKey`. */
+interface NeedYouAnswerUiState {
+  open: boolean
+  draft: string
+  submitting: boolean
+  error?: string
+}
+
+/**
+ * Render the 回答 control of one human needs-decision ticket row: a button
+ * that opens a text input inside the row, then submits the typed answer.
+ * The parent owns the request, the refresh, and the in-flight lock.
+ * @param props - the row, its local state, the translator, and the handlers.
+ * @returns the closed button or the open inline form.
+ */
+function NeedYouAnswerControl({
+  task,
+  state,
+  t,
+  onOpen,
+  onChange,
+  onCancel,
+  onSubmit,
+}: {
+  task: NeedYouTaskRow
+  state: NeedYouAnswerUiState | undefined
+  t: Translator
+  onOpen: () => void
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSubmit: () => void
+}): ReactNode {
+  if (state === undefined || !state.open) {
+    return (
+      <button
+        type="button"
+        data-need-you-answer-open={task.id}
+        aria-label={t('needYou.answer.openAria', { ticket: task.id })}
+        onClick={onOpen}
+        style={secondaryButton}
+      >
+        {t('needYou.answer.open')}
+      </button>
+    )
+  }
+  return (
+    <div
+      data-need-you-answer={task.id}
+      data-need-you-answer-submitting={state.submitting ? 'true' : undefined}
+      style={{ display: 'flex', flexDirection: 'column', gap: 4, width: '100%' }}
+    >
+      <label style={{ display: 'block' }}>
+        <span style={{ display: 'block', fontSize: 11.5, color: labelSecondary }}>
+          {t('needYou.answer.label')}
+        </span>
+        <input
+          type="text"
+          data-need-you-answer-input={task.id}
+          aria-label={t('needYou.answer.inputAria', { ticket: task.id })}
+          placeholder={t('needYou.answer.placeholder')}
+          value={state.draft}
+          disabled={state.submitting}
+          onChange={event => { onChange(event.target.value) }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !state.submitting) {
+              event.preventDefault()
+              onSubmit()
+            }
+          }}
+          style={inputStyle}
+        />
+      </label>
+      {state.error === undefined
+        ? null
+        : (
+          <div
+            role="alert"
+            data-need-you-answer-error={task.id}
+            style={{ color: danger, fontSize: 11.5, overflowWrap: 'anywhere' }}
+          >
+            {state.error}
+          </div>
+        )}
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          data-need-you-answer-submit={task.id}
+          disabled={state.submitting}
+          onClick={onSubmit}
+          style={secondaryButton}
+        >
+          {state.submitting ? t('needYou.answer.submitting') : t('needYou.answer.submit')}
+        </button>
+        <button
+          type="button"
+          data-need-you-answer-cancel={task.id}
+          disabled={state.submitting}
+          onClick={onCancel}
+          style={quietButton}
+        >
+          {t('needYou.answer.cancel')}
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -1020,6 +1361,20 @@ export function WorkspacePanel({
   const [initState, setInitState] = useState<InitStatusResult | undefined>()
   const [needYou, setNeedYou] = useState<NeedYouResult | undefined>()
   const [needYouError, setNeedYouError] = useState<PanelError | undefined>()
+  // Local state of the inline 回答 forms, keyed by `needYouAnswerKey`. The
+  // Set is the synchronous double-submit lock: React's disabled attribute
+  // only appears after the next render, so it cannot reject the second click
+  // of one in-flight answer on its own.
+  const [needYouAnswer, setNeedYouAnswer] = useState<Record<string, NeedYouAnswerUiState>>({})
+  const needYouAnswerInFlight = useRef<Set<string>>(new Set())
+  // Per-row state of the authorization-class controls: which row is
+  // submitting (the buttons are disabled while it is), and the last readable
+  // inline error / notice for that row.
+  const [needYouActionBusy, setNeedYouActionBusy] = useState<
+    { key: string; action: 'grant' | 'revoke' } | undefined
+  >()
+  const [needYouActionError, setNeedYouActionError] = useState<{ key: string; error: PanelError } | undefined>()
+  const [needYouActionNotice, setNeedYouActionNotice] = useState<{ key: string; text: string } | undefined>()
   const [formOpen, setFormOpen] = useState(false)
   const [selectedRange, setSelectedRange] = useState<InitRange | undefined>()
   const [requirementSource, setRequirementSource] = useState('')
@@ -1039,6 +1394,10 @@ export function WorkspacePanel({
   const [authorityPairs, setAuthorityPairs] = useState<string[]>([])
   const [authorityBusy, setAuthorityBusy] = useState<'grant' | 'revoke' | undefined>()
   const [authorityNotice, setAuthorityNotice] = useState<string | undefined>()
+  // The read-only post-grant readout: one row per (workspace, feature) of the
+  // granted scope, computed from the feature-state projection the authority
+  // read already returned. Never written back to the authority record.
+  const [authorityDispatch, setAuthorityDispatch] = useState<WorkspacePanelAuthorityDispatchRow[] | undefined>()
   const [authorityError, setAuthorityError] = useState<PanelError | undefined>()
   const [authorityLoaded, setAuthorityLoaded] = useState(false)
   // The role comes from the overview read the Host scopes to this Session.
@@ -1062,6 +1421,7 @@ export function WorkspacePanel({
   useEffect(() => {
     setArchiveBusy(undefined)
     setArchiveError(undefined)
+    setNeedYouAnswer({})
     // Never show (or reuse) a previous Session's authority facts while the
     // new Session's overview and role-scoped read are still in flight.
     setSessionRole(undefined)
@@ -1075,7 +1435,11 @@ export function WorkspacePanel({
     setAuthorityBusy(undefined)
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
+    setAuthorityDispatch(undefined)
     setAuthorityLoaded(false)
+    setNeedYouActionBusy(undefined)
+    setNeedYouActionError(undefined)
+    setNeedYouActionNotice(undefined)
   }, [sessionId])
 
   const resetForm = useCallback(() => {
@@ -1092,6 +1456,18 @@ export function WorkspacePanel({
     setFormOpen(false)
     resetForm()
   }, [resetForm])
+
+  /** Re-read only the need_you rows, after one row's action changed the Host state. */
+  const reloadNeedYou = useCallback(async () => {
+    if (sessionId === undefined || sessionId === '') return
+    try {
+      setNeedYou(readNeedYou(await run(sessionId, { action: 'need-you' })))
+      setNeedYouError(undefined)
+    } catch (caught) {
+      setNeedYou(undefined)
+      setNeedYouError(errorOf(caught))
+    }
+  }, [run, sessionId])
 
   const refresh = useCallback(async (force = false) => {
     if (sessionId === undefined || sessionId === '') {
@@ -1118,7 +1494,15 @@ export function WorkspacePanel({
         setNeedYouError(undefined)
       } else {
         try {
-          setNeedYou(readNeedYou(await run(sessionId, { action: 'need-you' })))
+          const nextNeedYou = readNeedYou(await run(sessionId, { action: 'need-you' }))
+          setNeedYou(nextNeedYou)
+          // Drop the inline answer state of rows the Host no longer reports
+          // (for example a row answered elsewhere or fixed by a rerun).
+          const answerKeys = needYouAnswerKeys(nextNeedYou.tasks, nextNeedYou.workspace)
+          setNeedYouAnswer(current => {
+            const kept = Object.entries(current).filter(([key]) => answerKeys.has(key))
+            return kept.length === Object.keys(current).length ? current : Object.fromEntries(kept)
+          })
           setNeedYouError(undefined)
         } catch (caught) {
           setNeedYou(undefined)
@@ -1175,6 +1559,30 @@ export function WorkspacePanel({
     }
   }, [initTarget, openForm, overview, run, sessionId])
 
+  /**
+   * Settle one major repair request from its need-you row's approve / reject
+   * control. The accepted / rejected decision and the resolution go through
+   * the `settle-repair-request` Host command, which runs the same settle write
+   * as the superagent_repair `settle` action. On success the row is dropped
+   * locally and the need-you read is refreshed so a settled request can no
+   * longer linger; a rejected command throws the readable Host error back to
+   * the row.
+   */
+  const settleRepairRequest = async (
+    requestId: string,
+    status: 'accepted' | 'rejected',
+    resolution: string,
+  ): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      throw new Error('Open a Session to settle a repair request.')
+    }
+    await run(sessionId, { action: 'settle-repair-request', requestId, status, resolution })
+    setNeedYou(current => current === undefined
+      ? current
+      : { ...current, tasks: current.tasks.filter(task => task.id !== requestId) })
+    await refresh(true)
+  }
+
   useEffect(() => {
     void refresh()
   }, [refresh])
@@ -1183,7 +1591,7 @@ export function WorkspacePanel({
     ? sessionRole.role
     : undefined
 
-  const loadAuthority = useCallback(async (role: PanelViewRole) => {
+  const loadAuthority = useCallback(async (role: PanelViewRole): Promise<WorkspacePanelAuthorityRead | undefined> => {
     // Only the controller and a Domain Lead display or read authority. The
     // orchestrator, Worker, other and legacy panels make not a single request.
     if ((role !== 'controller' && role !== 'domain-lead') || sessionId === undefined || sessionId === '') {
@@ -1193,7 +1601,7 @@ export function WorkspacePanel({
       setAuthoritySummary(undefined)
       setAuthorityError(undefined)
       setAuthorityLoaded(true)
-      return
+      return undefined
     }
     if (readAuthority === undefined) {
       setAuthorityStatus(undefined)
@@ -1202,7 +1610,7 @@ export function WorkspacePanel({
       setAuthoritySummary(undefined)
       setAuthorityError({ key: 'authority.unavailable' })
       setAuthorityLoaded(true)
-      return
+      return undefined
     }
     try {
       const read = readWorkspacePanelAuthority(await readAuthority(sessionId))
@@ -1238,12 +1646,14 @@ export function WorkspacePanel({
         setAuthoritySummary(undefined)
       }
       setAuthorityError(undefined)
+      return read
     } catch (caught) {
       setAuthorityStatus(undefined)
       setAuthorityOptions([])
       setRequirementOption(undefined)
       setAuthoritySummary(undefined)
       setAuthorityError(errorOf(caught))
+      return undefined
     } finally {
       setAuthorityLoaded(true)
     }
@@ -1555,6 +1965,89 @@ export function WorkspacePanel({
     }
   }
 
+  const openNeedYouAnswer = (key: string): void => {
+    setNeedYouAnswer(current => ({
+      ...current,
+      [key]: { open: true, draft: '', submitting: false },
+    }))
+  }
+
+  const changeNeedYouAnswer = (key: string, value: string): void => {
+    setNeedYouAnswer(current => {
+      const state = current[key]
+      if (state === undefined) return current
+      return { ...current, [key]: { ...state, draft: value, error: undefined } }
+    })
+  }
+
+  const cancelNeedYouAnswer = (key: string): void => {
+    setNeedYouAnswer(current => {
+      const state = current[key]
+      if (state === undefined || state.submitting) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+  }
+
+  /**
+   * Submit one inline 回答 through the Host's `answer-task` Workspace command
+   * action, which calls the same `TaskOperations.answer` path as the
+   * `superagent_task` answer action. A blank answer is rejected in the row
+   * before any request; the synchronous in-flight Set refuses a repeat click
+   * of one answer even before React renders the disabled submit button. On
+   * success the row is dropped and the need-you read reconciles the list; a
+   * Host failure keeps the form open and shows the Host message in the row.
+   */
+  const submitNeedYouAnswer = async (
+    key: string,
+    task: NeedYouTaskRow,
+    workspace: string,
+    draft: string,
+  ): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') return
+    if (needYouAnswerInFlight.current.has(key)) return
+    if (draft.trim() === '') {
+      setNeedYouAnswer(current => current[key] === undefined
+        ? current
+        : { ...current, [key]: { ...current[key], error: t('needYou.answer.empty') } })
+      return
+    }
+    needYouAnswerInFlight.current.add(key)
+    setNeedYouAnswer(current => current[key] === undefined
+      ? current
+      : { ...current, [key]: { ...current[key], submitting: true, error: undefined } })
+    try {
+      await run(sessionId, answerNeedYouTaskRequest({ task, answer: draft, workspace }))
+      // The answer was recorded and the ticket is pending again, so its
+      // needs-decision row no longer belongs in this list. The Host's fresh
+      // need-you read below reconciles everything else.
+      setNeedYou(current => current === undefined
+        ? current
+        : {
+          ...current,
+          tasks: current.tasks.filter(row => needYouAnswerKey(row, current.workspace) !== key),
+        })
+      setNeedYouAnswer(current => {
+        if (current[key] === undefined) return current
+        const next = { ...current }
+        delete next[key]
+        return next
+      })
+      await refresh(true)
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setNeedYouAnswer(current => current[key] === undefined
+        ? current
+        : { ...current, [key]: { ...current[key], submitting: false, error: message } })
+    } finally {
+      needYouAnswerInFlight.current.delete(key)
+      setNeedYouAnswer(current => current[key] === undefined || !current[key].submitting
+        ? current
+        : { ...current, [key]: { ...current[key], submitting: false } })
+    }
+  }
+
   const stopActiveRun = async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '' || stopRun === undefined) return
     setStopBusy(true)
@@ -1610,11 +2103,21 @@ export function WorkspacePanel({
     setAuthorityBusy('grant')
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
+    setAuthorityDispatch(undefined)
     try {
       const value = await authorityRun(sessionId, { action: 'grant', scope: authorityScope() })
-      readPortfolioAuthorityGrant(value)
+      const granted = readPortfolioAuthorityGrant(value)
       setAuthorityNotice(t('authority.granted'))
-      await loadAuthority(activeRole)
+      // Reuse the authority read that already follows a grant: it is the same
+      // feature-state projection the options list uses, so the readout adds no
+      // query and changes neither the authority record nor any file.
+      const refreshed = await loadAuthority(activeRole)
+      if (refreshed?.role === 'controller') {
+        setAuthorityDispatch(workspacePanelAuthorityDispatchRows(
+          refreshed.status.authority?.scope ?? granted.authority.scope,
+          refreshed.options.workspaces,
+        ))
+      }
     } catch (caught) {
       setAuthorityError(errorOf(caught))
     } finally {
@@ -1627,6 +2130,7 @@ export function WorkspacePanel({
     setAuthorityBusy('revoke')
     setAuthorityNotice(undefined)
     setAuthorityError(undefined)
+    setAuthorityDispatch(undefined)
     try {
       const value = await authorityRun(sessionId, { action: 'revoke' })
       readPortfolioAuthorityRevoke(value)
@@ -1636,6 +2140,79 @@ export function WorkspacePanel({
       setAuthorityError(errorOf(caught))
     } finally {
       setAuthorityBusy(undefined)
+    }
+  }
+
+  /**
+   * The authorization-class controls of one human need-you row.
+   *
+   * `grant` unions this (workspace, feature) pair into the recorded run
+   * authority's scope (the Host merges it inside the record write lock, so
+   * the other selected pairs stay, `all` stays `all`, and an already-covered
+   * pair is a no-op). `revoke` removes only this pair from a selected scope;
+   * when it was the last pair the Host revokes the whole record, and a pair
+   * that is not in the scope is a no-op without an error. Both go through the
+   * same human-only /superagent-authority command the authority panel uses,
+   * never through a new grant path. A failure stays inline on the row; while
+   * submitting, both buttons are disabled.
+   */
+  const authorizeNeedYouRow = async (
+    task: NeedYouTaskRow,
+    action: 'grant' | 'revoke',
+  ): Promise<void> => {
+    if (authorityRun === undefined || sessionId === undefined || sessionId === '') return
+    const root = task.workspace ?? needYou?.workspace ?? ''
+    const key = `${root}\u0000${task.id}`
+    if (needYouActionBusy?.key === key) return
+    if (action === 'grant' && root === '') {
+      setNeedYouActionError({ key, error: { key: 'error.needYouAuthorizationNoWorkspace' } })
+      return
+    }
+    setNeedYouActionBusy({ key, action })
+    setNeedYouActionError(undefined)
+    setNeedYouActionNotice(undefined)
+    try {
+      const rowScope: PortfolioAuthorityScope = {
+        kind: 'selected',
+        items: [{ workspace: root, feature: task.feature }],
+      }
+      if (action === 'grant') {
+        // Add this pair to the recorded scope. The Host unions it inside the
+        // authority record write lock: other selected pairs stay, `all` stays
+        // `all`, and an already-covered pair changes nothing.
+        const request: PortfolioAuthorityRequest & { mode: 'union' } = {
+          action: 'grant',
+          scope: rowScope,
+          mode: 'union',
+        }
+        const value = await authorityRun(sessionId, request)
+        readPortfolioAuthorityGrant(value)
+        setNeedYouActionNotice({ key, text: t('needYou.authorization.granted', { feature: task.feature }) })
+      } else {
+        // Remove only this feature's pair. The Host removes it from the
+        // selected scope, revokes the record when it was the last pair, and
+        // treats a pair that is not in the scope as a no-op without error.
+        const request: PortfolioAuthorityRequest & { scope: PortfolioAuthorityScope } = {
+          action: 'revoke',
+          scope: rowScope,
+        }
+        const outcome = readNeedYouAuthorityRevokeOutcome(await authorityRun(sessionId, request))
+        const text = outcome === 'removed'
+          ? t('needYou.authorization.removed', { feature: task.feature })
+          : outcome === 'revoked'
+            ? t('needYou.authorization.revoked', { feature: task.feature })
+            : t('needYou.authorization.unchanged', { feature: task.feature })
+        setNeedYouActionNotice({ key, text })
+      }
+      await reloadNeedYou()
+      // The controller's authority block and the Domain Lead's read-only
+      // summary read the same record; reload it so the union / removal is
+      // visible immediately instead of leaving the pre-click scope on screen.
+      if (activeRole !== undefined) await loadAuthority(activeRole)
+    } catch (caught) {
+      setNeedYouActionError({ key, error: errorOf(caught) })
+    } finally {
+      setNeedYouActionBusy(undefined)
     }
   }
 
@@ -1752,9 +2329,33 @@ export function WorkspacePanel({
   const needYouViewMode: 'workspace' | 'feature' = activeRole === 'controller'
     ? 'workspace'
     : 'feature'
-  const needYouGroups = needYou === undefined || needYou.tasks.length === 0
+  // Split the rows by the Host-derived owner: human decisions stay in the
+  // "Needs you" section, the Domain Lead's own work goes to the read-only
+  // "Waiting on the Domain Lead" section. An older Host omits `owner`, which
+  // reads as `human` (byte-for-byte the prior placement).
+  const needYouOwnerSections = needYou === undefined || needYou.tasks.length === 0
     ? []
-    : groupNeedYouTasks(needYou.tasks, needYouViewMode, workspaces, needYou.workspace)
+    : (['human', 'domain-lead'] as const).map(owner => ({
+      owner,
+      titleKey: owner === 'human' ? 'needYou.owner.human.title' : 'needYou.owner.domainLead.title',
+      descriptionKey: owner === 'human'
+        ? 'needYou.owner.human.description'
+        : 'needYou.owner.domainLead.description',
+      groups: groupNeedYouTasks(
+        needYou.tasks.filter(task => needYouRowOwner(task) === owner),
+        needYouViewMode,
+        workspaces,
+        needYou.workspace,
+      ),
+    }))
+  // The controller's per-Workspace "open the Domain Lead" controls live in one
+  // navigation strip above the two owner sections: a domain-lead section must
+  // not render a button at all, and a Workspace with both kinds of rows gets
+  // one jump instead of one per section.
+  const needYouWorkspaceNav = needYou === undefined || needYou.tasks.length === 0
+    || needYouViewMode !== 'workspace'
+    ? []
+    : groupNeedYouTasks(needYou.tasks, 'workspace', workspaces, needYou.workspace)
   // The ticket-stage board reads only the projection the authority read
   // already returned: every Workspace for the controller, its own Workspace
   // for a Domain Lead. It never re-reads or re-derives a ticket.
@@ -1768,7 +2369,11 @@ export function WorkspacePanel({
   const roleTitle = activeRole === 'controller'
     ? t('panel.title.controller')
     : activeRole === 'domain-lead'
-      ? t('panel.title.domainLead', { workspace: boundWorkspace?.title ?? '' })
+      ? t('panel.title.domainLead', {
+        workspace: boundWorkspace === undefined
+          ? ''
+          : portfolioShortIdWorkspaceTitle(boundWorkspace.root, workspaces) ?? boundWorkspace.root,
+      })
       : activeRole === 'orchestrator'
         ? t('panel.title.orchestrator', {
           feature: activeView?.kind === 'orchestrator' ? activeView.feature : '',
@@ -1808,12 +2413,29 @@ export function WorkspacePanel({
     ? authorityError
     : undefined
   const authorityRecord = authorityStatus?.authority
-  const authorityScopeText = (scope: PortfolioAuthorityScope): string => {
-    if (scope.kind === 'all') return t('authority.scopeAll')
-    if (scope.items.length === 0) return t('authority.scopeEmpty')
-    return scope.items
-      .map(item => t('authority.scopePair', { workspace: item.workspace, feature: item.feature }))
-      .join(' · ')
+  // The authorized scope reads as one (workspace, feature) pair per line. A
+  // selected scope is a real list (never a ` · `-joined sentence); `all` and
+  // an empty selection stay one short fallback line.
+  const authorityScopeList = (scope: PortfolioAuthorityScope): ReactNode => {
+    if (scope.kind !== 'selected' || scope.items.length === 0) {
+      return (
+        <div data-authority-scope-fallback>
+          {scope.kind === 'all' ? t('authority.scopeAll') : t('authority.scopeEmpty')}
+        </div>
+      )
+    }
+    return (
+      <ul data-authority-scope-list style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+        {scope.items.map((item, index) => (
+          <li
+            key={`${item.workspace}\u0000${item.feature}\u0000${index}`}
+            data-authority-scope-item
+          >
+            {t('authority.scopePair', { shortId: portfolioShortId(item, authorityOptions) })}
+          </li>
+        ))}
+      </ul>
+    )
   }
 
   const authorityFeatureRow = (
@@ -2006,19 +2628,24 @@ export function WorkspacePanel({
                       >
                         {authorityRecord === undefined
                           ? t('authority.none')
-                          : authorityRecord.status === 'active'
-                            ? t('authority.summary.active', {
-                              by: authorityRecord.grantedBy,
-                              at: authorityRecord.grantedAt,
-                              scope: authorityScopeText(authorityRecord.scope),
-                            })
-                            : t('authority.summary.revoked', {
-                              at: authorityRecord.revokedAt === undefined
-                                ? ''
-                                : t('authority.revokedAt', { at: authorityRecord.revokedAt }),
-                              by: authorityRecord.grantedBy,
-                              scope: authorityScopeText(authorityRecord.scope),
-                            })}
+                          : (
+                            <>
+                              <div>
+                                {authorityRecord.status === 'active'
+                                  ? t('authority.summary.active', {
+                                    by: authorityRecord.grantedBy,
+                                    at: authorityRecord.grantedAt,
+                                  })
+                                  : t('authority.summary.revoked', {
+                                    at: authorityRecord.revokedAt === undefined
+                                      ? ''
+                                      : t('authority.revokedAt', { at: authorityRecord.revokedAt }),
+                                    by: authorityRecord.grantedBy,
+                                  })}
+                              </div>
+                              {authorityScopeList(authorityRecord.scope)}
+                            </>
+                          )}
                       </div>
                     )}
 
@@ -2073,7 +2700,7 @@ export function WorkspacePanel({
                                     ? 'in-progress'
                                     : 'selectable'
                               return { feature, state, kind }
-                            })
+                            }).filter(row => row.state?.flags.includes('archived') !== true)
                             const selectableRows = rows.filter(row => row.kind === 'selectable')
                             const inProgressRows = rows.filter(row => row.kind === 'in-progress')
                             const emptyRows = rows.filter(row => row.kind === 'empty')
@@ -2085,7 +2712,7 @@ export function WorkspacePanel({
                                 style={{ border: 'none', padding: 0, margin: '0 0 6px' }}
                               >
                                 <legend style={{ fontSize: 12, color: labelSecondary }}>
-                                  {workspace.title} · {workspace.root}
+                                  {workspace.title}
                                 </legend>
                                 {workspace.features.length === 0
                                   ? (
@@ -2203,6 +2830,47 @@ export function WorkspacePanel({
                       </div>
                     )}
 
+                  {authorityDispatch === undefined
+                    ? null
+                    : (
+                      <div
+                        data-authority-dispatch
+                        style={{ fontSize: 12, marginBottom: 6, overflowWrap: 'anywhere' }}
+                      >
+                        <div data-authority-dispatch-title style={{ color: labelSecondary, marginBottom: 2 }}>
+                          {t('authority.dispatch.title')}
+                        </div>
+                        {authorityDispatch.length === 0
+                          ? (
+                            <div data-authority-dispatch-empty style={{ color: labelSecondary }}>
+                              {t('authority.dispatch.empty')}
+                            </div>
+                          )
+                          : (
+                            <ul data-authority-dispatch-rows style={{ margin: 0, paddingLeft: 18 }}>
+                              {authorityDispatch.map(row => (
+                                <li
+                                  key={`${row.workspace}\u0000${row.feature}`}
+                                  data-authority-dispatch-row
+                                  data-authority-dispatch-workspace={row.workspace}
+                                  data-authority-dispatch-feature={row.feature}
+                                  data-authority-dispatch-state={row.state}
+                                  data-authority-dispatch-reason={row.reason}
+                                >
+                                  <span data-authority-dispatch-pair>
+                                    {portfolioShortId(row, authorityOptions)}
+                                  </span>
+                                  {': '}
+                                  <span data-authority-dispatch-feedback>
+                                    {authorityDispatchRowText(row, t)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                      </div>
+                    )}
+
                   {authorityError === undefined
                     ? null
                     : (
@@ -2248,14 +2916,28 @@ export function WorkspacePanel({
                   style={{ fontSize: 12, overflowWrap: 'anywhere' }}
                 >
                   {authoritySummary.inScope
-                    ? t('authority.domainLead.line', {
-                      scope: authoritySummary.scope ?? 'all',
-                      features: authoritySummary.features.length === 0
-                        ? t('authority.domainLead.allFeatures')
-                        : authoritySummary.features.join(t('authority.domainLead.featureSeparator')),
-                      by: authoritySummary.grantedBy ?? '',
-                      at: authoritySummary.grantedAt ?? '',
-                    })
+                    ? (
+                      <>
+                        <div>
+                          {t('authority.domainLead.line', {
+                            scope: authoritySummary.scope ?? 'all',
+                            by: authoritySummary.grantedBy ?? '',
+                            at: authoritySummary.grantedAt ?? '',
+                          })}
+                        </div>
+                        <ul
+                          data-authority-domain-lead-scope-list
+                          aria-label={t('authority.domainLead.featuresLabel')}
+                          style={{ margin: '4px 0 0', paddingLeft: 18 }}
+                        >
+                          {authoritySummary.features.length === 0
+                            ? <li data-authority-domain-lead-scope-item>{t('authority.domainLead.allFeatures')}</li>
+                            : authoritySummary.features.map(feature => (
+                              <li key={feature} data-authority-domain-lead-scope-item>{feature}</li>
+                            ))}
+                        </ul>
+                      </>
+                    )
                     : t('authority.domainLead.none')}
                 </div>
               )}
@@ -2418,137 +3100,288 @@ export function WorkspacePanel({
                 data-need-you
                 style={{ marginBottom: 14, padding: 10, background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 4 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                  <span style={{ fontWeight: 600 }}>{t('needYou.title')}</span>
-                  <span
-                    data-need-you-count
-                    style={{ minWidth: 18, padding: '0 5px', textAlign: 'center', fontSize: 11, lineHeight: '16px', color: labelSecondary, background: 'var(--dsw-alias-bg-layer-3)', borderRadius: 8 }}
-                  >
-                    {needYou.tasks.length}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {needYouGroups.map((group) => {
-                    const isWorkspaceGroup = needYouViewMode === 'workspace'
-                    const planningSessionId = group.planningSessionId
-                    const hasDomainLead = planningSessionId !== undefined && planningSessionId !== ''
-                    return (
-                      <div
-                        key={group.key}
-                        data-need-you-group={group.key}
-                        data-need-you-group-kind={needYouViewMode}
-                        style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                      >
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                          <span
-                            data-need-you-group-title
-                            {...(isWorkspaceGroup ? { 'data-need-you-workspace': group.key } : {})}
-                            style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+                {needYouWorkspaceNav.length > 0
+                  ? (
+                    <div data-need-you-workspace-nav style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 10 }}>
+                      {needYouWorkspaceNav.map((group) => {
+                        const planningSessionId = group.planningSessionId
+                        const hasDomainLead = planningSessionId !== undefined && planningSessionId !== ''
+                        return (
+                          <div
+                            key={`nav/${group.key}`}
+                            data-need-you-workspace-nav-item={group.key}
+                            style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}
                           >
-                            {group.title}
-                            {isWorkspaceGroup && !hasDomainLead
-                              ? (
+                            <span data-need-you-workspace-nav-title style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                              {group.title}
+                            </span>
+                            {hasDomainLead
+                              ? (openSession !== undefined
+                                ? (
+                                  <button
+                                    type="button"
+                                    data-need-you-open-domain-lead={planningSessionId}
+                                    aria-label={t('needYou.group.openAria', { workspace: group.title })}
+                                    onClick={() => {
+                                      if (planningSessionId !== undefined) openSession(planningSessionId)
+                                    }}
+                                    style={quietButton}
+                                  >
+                                    {t('needYou.group.open')}
+                                  </button>
+                                )
+                                : (
+                                  <span data-need-you-navigation-unavailable>
+                                    {t('needYou.navigationUnavailable')}
+                                  </span>
+                                ))
+                              : (
                                 <>
-                                  {' · '}
                                   <span
                                     data-need-you-no-domain-lead
                                     style={{ color: labelSecondary, fontSize: 11.5, fontWeight: 400 }}
                                   >
                                     {t('needYou.group.noDomainLead')}
                                   </span>
+                                  <span
+                                    data-need-you-no-domain-lead-hint
+                                    style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                                  >
+                                    {t('needYou.group.noDomainLeadHint')}
+                                  </span>
                                 </>
-                              )
-                              : null}
+                              )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )
+                  : null}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  {needYouOwnerSections.map((section) => (
+                    <section
+                      key={section.owner}
+                      data-need-you-owner={section.owner}
+                      style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span data-need-you-owner-title style={{ fontWeight: 600 }}>{t(section.titleKey)}</span>
+                          <span
+                            data-need-you-count
+                            data-need-you-owner-count
+                            style={{ minWidth: 18, padding: '0 5px', textAlign: 'center', fontSize: 11, lineHeight: '16px', color: labelSecondary, background: 'var(--dsw-alias-bg-layer-3)', borderRadius: 8 }}
+                          >
+                            {section.groups.reduce((count, group) => count + group.rows.length, 0)}
                           </span>
-                          <span data-need-you-group-count style={featureStateBadge}>
-                            {group.rows.length}
-                          </span>
-                          {isWorkspaceGroup && hasDomainLead
-                            ? (openSession !== undefined
-                              ? (
-                                <button
-                                  type="button"
-                                  data-need-you-open-domain-lead={planningSessionId}
-                                  aria-label={t('needYou.group.openAria', { workspace: group.title })}
-                                  onClick={() => {
-                                    if (planningSessionId !== undefined) openSession(planningSessionId)
-                                  }}
-                                  style={quietButton}
-                                >
-                                  {t('needYou.group.open')}
-                                </button>
-                              )
-                              : (
-                                <span data-need-you-navigation-unavailable>
-                                  {t('needYou.navigationUnavailable')}
-                                </span>
-                              ))
-                            : null}
                         </div>
-                        {isWorkspaceGroup && !hasDomainLead
-                          ? (
-                            <div
-                              data-need-you-no-domain-lead-hint
-                              style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
-                            >
-                              {t('needYou.group.noDomainLeadHint')}
-                            </div>
-                          )
-                          : null}
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          {group.rows.map((task, index) => {
-                            const kind = needYouKind(task)
-                            const rowKind = needYouRowKind(task)
-                            const hint = needYouRowHint(task, kind, rowKind, t)
-                            // The Domain Lead gets a text instruction on every row;
-                            // the controller only explains where a derived row came
-                            // from (its group action is the Domain Lead jump).
-                            const showHint = needYouViewMode === 'feature'
-                              || rowKind === 'derived'
-                              || hint.fromHost
-                            return (
-                              <div
-                                key={`${group.key}/${task.id}/${index}`}
-                                data-need-you-row
-                                data-need-you-kind={kind}
-                                data-need-you-waits-for={task.waitsFor}
-                                data-need-you-row-kind={rowKind}
-                                {...(rowKind === 'derived' ? { 'data-need-you-derived': 'true' } : {})}
-                                style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
-                              >
-                                <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                                  <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
-                                    {task.id}
-                                  </span>
-                                  <span style={{ fontWeight: 500 }}>{task.title}</span>
-                                </div>
-                                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
-                                  <span>
-                                    {kind === 'needs-decision'
-                                      ? t('needYou.kind.needsDecision')
-                                      : kind === 'prerequisite-dropped'
-                                        ? t('needYou.kind.prerequisiteDropped')
-                                        : t(`needYou.kind.${kind}`)}
-                                  </span>
-                                  <span>{t(`needYou.waiting.${task.waitsFor}`)}</span>
-                                </div>
-                                {showHint
-                                  ? (
-                                    <div
-                                      data-need-you-hint
-                                      style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
-                                    >
-                                      {hint.text}
-                                    </div>
-                                  )
-                                  : null}
-                              </div>
-                            )
-                          })}
+                        <div data-need-you-owner-description style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}>
+                          {t(section.descriptionKey)}
                         </div>
                       </div>
-                    )
-                  })}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        {section.groups.map((group) => {
+                          const isWorkspaceGroup = needYouViewMode === 'workspace'
+                          return (
+                            <div
+                              key={`${section.owner}/${group.key}`}
+                              data-need-you-group={group.key}
+                              data-need-you-group-kind={needYouViewMode}
+                              data-need-you-group-owner={section.owner}
+                              style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                            >
+                              <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                                <span
+                                  data-need-you-group-title
+                                  {...(isWorkspaceGroup ? { 'data-need-you-workspace': group.key } : {})}
+                                  style={{ fontWeight: 600, overflowWrap: 'anywhere' }}
+                                >
+                                  {group.title}
+                                </span>
+                                <span data-need-you-group-count style={featureStateBadge}>
+                                  {group.rows.length}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                {group.rows.map((task, index) => {
+                                  const kind = needYouKind(task)
+                                  const rowKind = needYouRowKind(task)
+                                  const hint = needYouRowHint(task, kind, rowKind, t)
+                                  // The Domain Lead gets a text instruction on every row;
+                                  // the controller only explains where a derived row came
+                                  // from (its group action is the Domain Lead jump).
+                                  const showHint = needYouViewMode === 'feature'
+                                    || rowKind === 'derived'
+                                    || hint.fromHost
+                                  // Only a human-owned needs-decision ticket owns the
+                                  // 回答 control; every other row renders no such button.
+                                  const answerAvailable = needYouAnswerAvailable(task, section.owner, rowKind)
+                                  const answerKey = answerAvailable
+                                    ? needYouAnswerKey(task, needYou.workspace)
+                                    : ''
+                                  const answerState = answerAvailable ? needYouAnswer[answerKey] : undefined
+                                  const answerWorkspace = task.workspace === undefined || task.workspace === ''
+                                    ? needYou.workspace
+                                    : task.workspace
+                                  // The same key the action handler computed for this row.
+                                  const actionRoot = task.workspace ?? needYou?.workspace ?? ''
+                                  const actionKey = `${actionRoot}\u0000${task.id}`
+                                  const actionBusy = needYouActionBusy?.key === actionKey
+                                    ? needYouActionBusy.action
+                                    : undefined
+                                  const actionError = needYouActionError?.key === actionKey
+                                    ? needYouActionError.error
+                                    : undefined
+                                  const actionNotice = needYouActionNotice?.key === actionKey
+                                    ? needYouActionNotice.text
+                                    : undefined
+                                  return (
+                                    <div
+                                      key={`${section.owner}/${group.key}/${task.id}/${index}`}
+                                      data-need-you-row
+                                      data-need-you-kind={kind}
+                                      data-need-you-waits-for={task.waitsFor}
+                                      data-need-you-row-kind={rowKind}
+                                      data-need-you-owner={section.owner}
+                                      {...(rowKind === 'derived' ? { 'data-need-you-derived': 'true' } : {})}
+                                      style={{ paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l2)' }}
+                                    >
+                                      <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                                        <span data-need-you-ticket style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                                          {task.id}
+                                        </span>
+                                        <span style={{ fontWeight: 500 }}>{task.title}</span>
+                                      </div>
+                                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', color: labelSecondary, fontSize: 11.5, marginTop: 2 }}>
+                                        <span>
+                                          {kind === 'needs-decision'
+                                            ? t('needYou.kind.needsDecision')
+                                            : kind === 'prerequisite-dropped'
+                                              ? t('needYou.kind.prerequisiteDropped')
+                                              : kind === 'repair-request'
+                                                ? t('needYou.kind.repairRequest')
+                                                : t(`needYou.kind.${kind}`)}
+                                        </span>
+                                        <span>
+                                          {kind === 'authorization'
+                                            ? t('needYou.waiting.authorization')
+                                            : t(`needYou.waiting.${task.waitsFor}`)}
+                                        </span>
+                                      </div>
+                                      {showHint
+                                        ? (
+                                          <div
+                                            data-need-you-hint
+                                            style={{ color: labelSecondary, fontSize: 11.5, marginTop: 2, overflowWrap: 'anywhere' }}
+                                          >
+                                            {hint.text}
+                                          </div>
+                                        )
+                                        : null}
+                                      {section.owner === 'human'
+                                        ? (
+                                          <div
+                                            data-need-you-actions
+                                            style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}
+                                          >
+                                            {answerAvailable
+                                              ? (
+                                                <NeedYouAnswerControl
+                                                  task={task}
+                                                  state={answerState}
+                                                  t={t}
+                                                  onOpen={() => { openNeedYouAnswer(answerKey) }}
+                                                  onChange={value => { changeNeedYouAnswer(answerKey, value) }}
+                                                  onCancel={() => { cancelNeedYouAnswer(answerKey) }}
+                                                  onSubmit={() => {
+                                                    void submitNeedYouAnswer(
+                                                      answerKey,
+                                                      task,
+                                                      answerWorkspace,
+                                                      answerState?.draft ?? '',
+                                                    )
+                                                  }}
+                                                />
+                                              )
+                                              : null}
+                                            {isMajorRepairRequestRow(task)
+                                              ? (
+                                                <RepairRequestActions
+                                                  task={task}
+                                                  t={t}
+                                                  onSettle={(decision, resolution) => (
+                                                    settleRepairRequest(task.id, decision, resolution)
+                                                  )}
+                                                />
+                                              )
+                                              : null}
+                                            {kind === 'authorization' && authorityRun !== undefined
+                                              ? (
+                                                <>
+                                                  <button
+                                                    type="button"
+                                                    data-need-you-authorization-grant={task.id}
+                                                    aria-label={t('needYou.authorization.grantAria', { feature: task.feature })}
+                                                    disabled={actionBusy !== undefined}
+                                                    onClick={() => { void authorizeNeedYouRow(task, 'grant') }}
+                                                    style={secondaryButton}
+                                                  >
+                                                    {actionBusy === 'grant'
+                                                      ? t('needYou.authorization.granting')
+                                                      : t('needYou.authorization.grant')}
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    data-need-you-authorization-revoke={task.id}
+                                                    aria-label={t('needYou.authorization.revokeAria', { feature: task.feature })}
+                                                    disabled={actionBusy !== undefined}
+                                                    onClick={() => { void authorizeNeedYouRow(task, 'revoke') }}
+                                                    style={secondaryButton}
+                                                  >
+                                                    {actionBusy === 'revoke'
+                                                      ? t('needYou.authorization.revoking')
+                                                      : t('needYou.authorization.revoke')}
+                                                  </button>
+                                                </>
+                                              )
+                                              : null}
+                                            {actionError === undefined
+                                              ? null
+                                              : (
+                                                <span
+                                                  role="alert"
+                                                  data-need-you-action-error={task.id}
+                                                  style={{ color: danger, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                                                >
+                                                  {'key' in actionError
+                                                    ? t(actionError.key, actionError.params)
+                                                    : actionError.text}
+                                                </span>
+                                              )}
+                                            {actionNotice === undefined
+                                              ? null
+                                              : (
+                                                <span
+                                                  role="status"
+                                                  data-need-you-action-notice={task.id}
+                                                  style={{ color: labelSecondary, fontSize: 11.5, overflowWrap: 'anywhere' }}
+                                                >
+                                                  {actionNotice}
+                                                </span>
+                                              )}
+                                          </div>
+                                        )
+                                        : null}
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </section>
+                  ))}
                 </div>
               </section>
             )}
@@ -3266,13 +4099,22 @@ export function WorkspacePanel({
 
       {activeRole === 'controller' || activeRole === 'domain-lead'
         ? (
-          <SchedulabilitySection
-            workspaces={activeRole === 'controller'
-              ? authorityOptions
-              : requirementOption === undefined ? [] : [requirementOption]}
-            loaded={authorityLoaded}
-            t={t}
-          />
+          <>
+            <VerifyConfigSection
+              workspaces={activeRole === 'controller'
+                ? authorityOptions
+                : requirementOption === undefined ? [] : [requirementOption]}
+              loaded={authorityLoaded}
+              t={t}
+            />
+            <SchedulabilitySection
+              workspaces={activeRole === 'controller'
+                ? authorityOptions
+                : requirementOption === undefined ? [] : [requirementOption]}
+              loaded={authorityLoaded}
+              t={t}
+            />
+          </>
         )
         : null}
 

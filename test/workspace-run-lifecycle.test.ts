@@ -286,11 +286,40 @@ test('a dropped ticket is terminal and never a person-stage stop reason', () => 
     undefined,
     'the unrelated ready ticket keeps the run alive after a cancellation cascade',
   )
-  // With only the dropped ticket and its person-stage dependent left, the
-  // aggregate helper does not fire because dropped is `ended`; the loop's
-  // explicit no-ready-tasks stop names the remaining work instead.
-  assert.equal(
-    noProgressableWorkStop({ tasks: [dropped, blocked], results: new Map() }),
-    undefined,
-  )
+  // A dropped ticket is cancelled and no longer counts as unfinished: the
+  // aggregate helper now fires on the remaining person-stage ticket instead of
+  // falling to the loop's no-ready-tasks stop.
+  const onlyBlocked = noProgressableWorkStop({ tasks: [dropped, blocked], results: new Map() })
+  assert.ok(onlyBlocked, 'the remaining person-stage ticket still stops the run')
+  assert.equal(onlyBlocked.reason, 'no-progressable-work')
+  assert.match(onlyBlocked.message, /demo\/05 \(blocked\) needs a person/u)
+})
+
+test('a Blocked by ticket wait is named in the no-progressable stop', () => {
+  const held = taskView('demo/05', {
+    execution: 'pending',
+    blockedBy: '01',
+    eligibility: 'waiting',
+    ready: false,
+    stage: 'waiting',
+    waitingOn: { kind: 'ticket', ref: 'demo/01' },
+  })
+  const stop = noProgressableWorkStop({ tasks: [held], results: new Map() })
+
+  assert.ok(stop, 'a DAG ticket wait is a self-healing wait, not person-stage work')
+  assert.equal(stop.reason, 'no-progressable-work')
+  assert.equal(stop.taskId, undefined)
+  assert.match(stop.message, /demo\/05 \(pending\) is waiting for ticket demo\/01/u)
+  assert.match(stop.message, /The scene is preserved\./u)
+})
+
+test('a dropped Ticket is cancelled, not unfinished work: the run does not stop as no-progressable-work', () => {
+  const dropped = taskView('demo/02', {
+    execution: 'dropped',
+    eligibility: 'not-pending',
+    ready: false,
+    stage: 'ended',
+  })
+  const stop = noProgressableWorkStop({ tasks: [dropped], results: new Map() })
+  assert.equal(stop, undefined, 'a dropped ticket must not block the run from reaching the overall review')
 })

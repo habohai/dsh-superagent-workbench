@@ -49,6 +49,21 @@ never invent them.
      or change PRD or design; the note's findings stay agent-inferred.
    - Range 4: no initialization; do not create or modify any Workspace file
      and do not write a context record.
+   - Verification discovery (ranges 1 and 2): in the same `superagent_init`
+     `execute` call, after the fixed interview the tool probes each repository
+     slot listed in `WORKSPACE.md` by reading that repository's package.json
+     scripts, Makefile, CI configuration, and README. It offers the real
+     candidate commands (and any related-test entry) and asks the human to
+     confirm one full-verification command per slot that is not configured yet
+     through a fixed `ask_user_question` card. Only a confirmed answer is
+     written, to `.scratch/verify-config.json`, through the shared Domain Lead
+     verify-config write entry (with an audit record). A skipped or unanswered
+     card writes nothing. When nothing is detected the tool says so plainly; it
+     never invents a command. Existing slots are never asked again or
+     overwritten, and an invalid existing file is left untouched and reported.
+     Do not ask these confirmation questions yourself, call
+     `superagent_workspace` `set-verify-config` yourself for this discovery, or
+     write `.scratch/verify-config.json` yourself.
 3. Use only the plugin's initialization tools for the range work. Never widen
    the selected range, never invent extra interview questions for range 2 or
    ask any for range 3 or 4, and never ask for the range or requirement source

@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   IntegrationQueue,
+  IntegrationQueueStore,
+  VERIFY_AGING_INTERVAL_MS,
   integrationQueueOutputTail,
   isIntegrationQueueTerminal,
 } from '../src/integration-queue.js'
@@ -29,6 +31,13 @@ import type {
 } from '../src/workspace-run/contracts.js'
 import type { SchedulingWakeClock } from '../src/scheduling-wake.js'
 import type { TaskView } from '../src/task-operations.js'
+import {
+  stalledVerifyLockHolders,
+  VERIFY_LOCK_HOST_ID,
+  VerifyLockStalledError,
+  VerifyLockStore,
+  WorkspaceVerifyLock,
+} from '../src/verify-lock.js'
 
 /** A manual clock: timers fire only when the test advances time. */
 class FakeClock implements SchedulingWakeClock {
@@ -584,4 +593,714 @@ test('the detailed run progress list is bounded and drops an immediate duplicate
   })
   assert.equal(appended, false, 'repeating the exact line is a no-op')
   assert.equal(progress.activity?.length, before)
+})
+
+
+/** One persisted running queue request, the liveness anchor of a lock holder. */
+function runningQueueRequest(
+  workspace: string,
+  id: string,
+  kind: 'verify' | 'integrate' | 'worktree',
+  task: string,
+  heartbeatAt = new Date().toISOString(),
+): IntegrationQueueRequest {
+  const at = new Date().toISOString()
+  return {
+    id,
+    kind,
+    workspace,
+    feature: 'demo',
+    task,
+    submitter: 'lock-test',
+    status: 'running',
+    attempts: 1,
+    result: null,
+    createdAt: at,
+    updatedAt: at,
+    startedAt: at,
+    heartbeatAt,
+  }
+}
+
+/** Wait for a real async condition (file-backed stores resolve off the fake clock). */
+async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise<void>(resolve => setTimeout(resolve, 5))
+  }
+  assert.fail(`timed out waiting for ${label}`)
+}
+
+test('a merge waits for the verification read lock: fake-clock order, wait reason and shared reads', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-lock-wait'
+    await new IntegrationQueueStore().run((state) => {
+      state.workspaces[workspace] = {
+        requests: [
+          runningQueueRequest(workspace, 'req-verify-a', 'verify', 'demo/01'),
+          runningQueueRequest(workspace, 'req-verify-b', 'verify', 'demo/03'),
+          runningQueueRequest(workspace, 'req-merge', 'integrate', 'demo/02'),
+        ],
+      }
+    })
+    const lock = new WorkspaceVerifyLock()
+    const clock = new FakeClock()
+    const order: string[] = []
+    const waits: string[] = []
+    const verifyLease = await lock.acquireRead({
+      workspace,
+      requestId: 'req-verify-a',
+      feature: 'demo',
+      task: 'demo/01',
+      heartbeatTimeoutMs: 60_000,
+    })
+    order.push('verify-locked')
+
+    let merged = false
+    const merge = lock.acquireWrite({
+      workspace,
+      requestId: 'req-merge',
+      feature: 'demo',
+      task: 'demo/02',
+      heartbeatTimeoutMs: 60_000,
+      clock,
+      pollIntervalMs: 250,
+      onWait: (wait) => { waits.push(wait.reason) },
+    }).then((lease) => {
+      merged = true
+      order.push('merge-locked')
+      return lease
+    })
+    await waitUntil(() => waits.length > 0, 'the merge wait report')
+    assert.equal(merged, false, 'the merge never touches dev while a verification reads it')
+    assert.deepEqual(waits, ['verify-in-progress'], 'the merge reports its readable wait reason')
+
+    await clock.advance(250)
+    await settle()
+    assert.equal(merged, false, 'the merge keeps waiting while the verification heartbeat is live')
+    await clock.advance(250)
+    await settle()
+    assert.equal(merged, false)
+
+    // The read lock is shared: a second verification is not queued behind the
+    // first one (and the merge still waits for both).
+    const secondRead = await lock.acquireRead({
+      workspace,
+      requestId: 'req-verify-b',
+      feature: 'demo',
+      task: 'demo/03',
+      heartbeatTimeoutMs: 60_000,
+    })
+    order.push('second-read-locked')
+    assert.equal(merged, false)
+    const midState = await new VerifyLockStore().read()
+    assert.deepEqual(
+      (midState.workspaces[workspace]?.readers ?? []).map(holder => holder.requestId).sort(),
+      ['req-verify-a', 'req-verify-b'],
+      'both verifications hold the shared read lock at once',
+    )
+
+    await secondRead.release()
+    await verifyLease.release()
+    order.push('verify-released')
+    await clock.advance(250)
+    const mergeLease = await merge
+    assert.deepEqual(order, ['verify-locked', 'second-read-locked', 'verify-released', 'merge-locked'],
+      'the merge only starts after the verification released the lock')
+    assert.deepEqual(waits, ['verify-in-progress'], 'one wait report per distinct reason')
+    const finalState = await new VerifyLockStore().read()
+    assert.equal(finalState.workspaces[workspace]?.readers.length, 0)
+    assert.equal(finalState.workspaces[workspace]?.writer?.requestId, 'req-merge')
+    await mergeLease.release()
+    assert.equal((await new VerifyLockStore().read()).workspaces[workspace], undefined,
+      'releasing the last holder removes the Workspace lock entry')
+  })
+})
+
+test('a vanished lock holder (Host restart) is reclaimed instead of deadlocking the next merge', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-lock-orphan'
+    await new IntegrationQueueStore().run((state) => {
+      state.workspaces[workspace] = {
+        requests: [
+          runningQueueRequest(workspace, 'req-merge', 'integrate', 'demo/02'),
+          runningQueueRequest(workspace, 'req-merge-2', 'integrate', 'demo/03'),
+        ],
+      }
+    })
+    const old = new Date(Date.now() - 60_000).toISOString()
+    await new VerifyLockStore().run((state) => {
+      state.workspaces[workspace] = {
+        readers: [{
+          requestId: 'dead-host-verify',
+          role: 'verify',
+          feature: 'demo',
+          task: 'demo/01',
+          hostId: 'previous-host',
+          acquiredAt: old,
+          heartbeatAt: old,
+          heartbeatTimeoutMs: 30_000,
+        }],
+      }
+    })
+    const lock = new WorkspaceVerifyLock()
+    const write = await lock.acquireWrite({
+      workspace,
+      requestId: 'req-merge',
+      feature: 'demo',
+      task: 'demo/02',
+      heartbeatTimeoutMs: 30_000,
+    })
+    const reclaimed = await new VerifyLockStore().read()
+    assert.deepEqual(reclaimed.workspaces[workspace]?.readers, [],
+      'a lock left by the previous Host is reclaimed, not a permanent deadlock')
+    assert.equal(reclaimed.workspaces[workspace]?.writer?.requestId, 'req-merge')
+    await write.release()
+
+    // A holder of this Host whose queue request vanished is an orphan too.
+    await new VerifyLockStore().run((state) => {
+      state.workspaces[workspace] = {
+        readers: [{
+          requestId: 'vanished-request',
+          role: 'verify',
+          feature: 'demo',
+          task: 'demo/01',
+          hostId: VERIFY_LOCK_HOST_ID,
+          acquiredAt: old,
+          heartbeatAt: old,
+          heartbeatTimeoutMs: 30_000,
+        }],
+      }
+    })
+    const second = await lock.acquireWrite({
+      workspace,
+      requestId: 'req-merge-2',
+      feature: 'demo',
+      task: 'demo/03',
+      heartbeatTimeoutMs: 30_000,
+    })
+    assert.equal((await new VerifyLockStore().read()).workspaces[workspace]?.writer?.requestId, 'req-merge-2')
+    await second.release()
+  })
+})
+
+test('a lock held past its heartbeat timeout is judged stalled, not stolen, and surfaces for need_you', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-lock-stalled'
+    const old = new Date(Date.now() - 60_000).toISOString()
+    await new IntegrationQueueStore().run((state) => {
+      state.workspaces[workspace] = {
+        requests: [
+          runningQueueRequest(workspace, 'req-verify-stale', 'verify', 'demo/01', old),
+          runningQueueRequest(workspace, 'req-merge', 'integrate', 'demo/02'),
+        ],
+      }
+    })
+    await new VerifyLockStore().run((state) => {
+      state.workspaces[workspace] = {
+        readers: [{
+          requestId: 'req-verify-stale',
+          role: 'verify',
+          feature: 'demo',
+          task: 'demo/01',
+          hostId: VERIFY_LOCK_HOST_ID,
+          acquiredAt: old,
+          heartbeatAt: old,
+          heartbeatTimeoutMs: 1_000,
+        }],
+      }
+    })
+    const lock = new WorkspaceVerifyLock()
+    await assert.rejects(
+      lock.acquireWrite({
+        workspace,
+        requestId: 'req-merge',
+        feature: 'demo',
+        task: 'demo/02',
+        heartbeatTimeoutMs: 1_000,
+      }),
+      (error: unknown) => error instanceof VerifyLockStalledError && /is stalled/u.test(error.message),
+      'a stalled holder is reported, not silently reclaimed while its request is still running',
+    )
+    const locks = await new VerifyLockStore().read()
+    assert.equal(locks.workspaces[workspace]?.readers[0]?.requestId, 'req-verify-stale',
+      'the stalled lock stays in place for a person to inspect')
+    const requests = (await new IntegrationQueueStore().read()).workspaces[workspace]?.requests ?? []
+    assert.deepEqual(
+      stalledVerifyLockHolders({ locks, requests, workspace }).map(holder => holder.requestId),
+      ['req-verify-stale'],
+      'the stalled holder is the derived need_you source',
+    )
+  })
+})
+
+test('verify requests for the same (workspace, repo, HEAD) share one command run; a late request joins it with its own result', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-shared-head'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: Array<{ task: string; leaderTask: unknown; leaderId: string }> = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-1' : undefined),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(request.task)
+          await gate
+          return {
+            status: 'done',
+            result: {
+              outcome: 'passed',
+              message: `leader result for ${request.task}`,
+              payload: { task: request.task, outcome: 'passed' },
+            },
+          }
+        }
+        followers.push({
+          task: request.task,
+          leaderTask: (context.sharedVerification.result.payload as { task?: string }).task,
+          leaderId: context.sharedVerification.leaderId,
+        })
+        return {
+          status: 'done',
+          result: {
+            outcome: 'passed',
+            message: `shared result for ${request.task}`,
+            payload: { task: request.task, outcome: 'passed' },
+          },
+        }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-coalesce',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-verify-coalesce',
+    })
+    assert.equal(second.created, true, 'a different ticket still gets its own queue request record')
+    assert.notEqual(second.request.id, first.request.id)
+    const joined = await queue.get(second.request.id)
+    assert.equal(joined?.status, 'running', 'the late request joins the running verification immediately')
+    assert.equal(joined?.verifyLeader, first.request.id, 'the follower names the leader it joined')
+    assert.equal(joined?.phase, 'waiting')
+    assert.deepEqual(leaders, ['demo/01'], 'only the leader runs the verification command')
+    assert.deepEqual(followers, [], 'the follower runner waits for the leader terminal result')
+
+    release()
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'done'),
+      waitForStatus(queue, second.request.id, 'done'),
+    ])
+    assert.deepEqual(leaders, ['demo/01'], 'the verification command ran exactly once')
+    assert.deepEqual(followers, [{ task: 'demo/02', leaderTask: 'demo/01', leaderId: first.request.id }],
+      'the follower runner records its own ticket from the shared leader result')
+    assert.equal(one.result?.message, 'leader result for demo/01')
+    assert.equal(two.result?.message, 'shared result for demo/02', 'each ticket keeps its own result record')
+    assert.equal((two.result?.payload as { task?: string }).task, 'demo/02')
+    assert.equal(two.verifyLeader, first.request.id)
+    assert.ok(two.finishedAt !== undefined)
+    assert.equal(one.attempts, 1)
+    assert.equal(two.attempts, 1)
+  })
+})
+
+test('queued same-key verify requests join the leader when it is claimed', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-queued-same-key'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.task === 'demo/00' ? 'other@head-0' : 'repo-a@head-1'),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(request.task)
+          if (request.task === 'demo/00') await gate
+          return { status: 'done', result: { outcome: 'passed', message: `ran ${request.task}` } }
+        }
+        followers.push(request.task)
+        return { status: 'done', result: { outcome: 'passed', message: `shared ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-queued-followers',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-queued-followers',
+    })
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-queued-followers',
+    })
+    assert.equal((await queue.get(second.request.id))?.status, 'queued',
+      'the same-key request waits while another Head is being verified')
+    release()
+    await waitForStatus(queue, blocker.request.id, 'done')
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'done'),
+      waitForStatus(queue, second.request.id, 'done'),
+    ])
+    assert.deepEqual(leaders, ['demo/00', 'demo/01'], 'the queued same-key request leads the shared run once')
+    assert.deepEqual(followers, ['demo/02'])
+    assert.equal(one.result?.message, 'ran demo/01')
+    assert.equal(two.result?.message, 'shared demo/02')
+    assert.equal(two.verifyLeader, first.request.id, 'the queued follower joined at claim time')
+  })
+})
+
+test('verify requests at different HEADs do not share and a queued request is judged at its claim-time HEAD', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-different-head'
+    let head = 'head-1'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? `repo-a@${head}` : undefined),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(`${request.task}:${request.verifyKey ?? ''}`)
+          if (request.task === 'demo/01') await gate
+          return { status: 'done', result: { outcome: 'passed', message: `ran ${request.task}` } }
+        }
+        followers.push(request.task)
+        return { status: 'done', result: { outcome: 'passed', message: `shared ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-different-head',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    head = 'head-2'
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-different-head',
+    })
+    assert.equal((await queue.get(second.request.id))?.status, 'queued',
+      'a request for another HEAD never joins the running verification')
+    release()
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'done'),
+      waitForStatus(queue, second.request.id, 'done'),
+    ])
+    assert.deepEqual(followers, [], 'different HEADs never share the result')
+    assert.deepEqual(leaders, ['demo/01:repo-a@head-1', 'demo/02:repo-a@head-2'],
+      'the queued request was re-judged at the current HEAD when it was claimed')
+    assert.equal(one.result?.message, 'ran demo/01')
+    assert.equal(two.result?.message, 'ran demo/02')
+    assert.equal(two.verifyKey, 'repo-a@head-2')
+    assert.equal(two.verifyLeader, undefined)
+  })
+})
+
+test('a shared verification failure settles every attached ticket as blocked with its own failure result', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-shared-failure'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const leaders: string[] = []
+    const followers: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-fail' : undefined),
+      runner: async (request, _progress, context) => {
+        if (context?.sharedVerification === undefined) {
+          leaders.push(request.task)
+          await gate
+          return {
+            status: 'blocked',
+            result: { outcome: 'failed', message: `failed ${request.task}`, payload: { task: request.task, outcome: 'failed' } },
+          }
+        }
+        const shared = context.sharedVerification.result
+        followers.push(request.task)
+        return {
+          status: shared.outcome === 'failed' ? 'blocked' : 'done',
+          result: {
+            outcome: shared.outcome === 'failed' ? 'failed' : 'passed',
+            message: `shared failure recorded for ${request.task}`,
+            payload: { task: request.task, outcome: 'failed' },
+          },
+        }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-shared-failure',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-shared-failure',
+    })
+    release()
+    const [one, two] = await Promise.all([
+      waitForStatus(queue, first.request.id, 'blocked'),
+      waitForStatus(queue, second.request.id, 'blocked'),
+    ])
+    assert.deepEqual(leaders, ['demo/01'])
+    assert.deepEqual(followers, ['demo/02'], 'the leader failure is handed to the follower runner')
+    assert.equal(one.result?.outcome, 'failed')
+    assert.equal(two.result?.outcome, 'failed')
+    assert.equal(two.result?.message, 'shared failure recorded for demo/02',
+      'each sharing ticket gets its own blocked result record')
+  })
+})
+
+test('a stopped host requeues a verify follower without its stale leader link', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-restart-follower'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const seen: string[] = []
+    const queue = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-restart' : undefined),
+      runner: async (request, _progress, context) => {
+        seen.push(`${request.task}:${context?.sharedVerification === undefined ? 'leader' : 'follower'}`)
+        if (request.task === 'demo/01') await gate
+        return { status: 'done', result: { outcome: 'passed', message: `ran ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-restart-follower',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+    const second = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-restart-follower',
+    })
+    assert.equal((await queue.get(second.request.id))?.verifyLeader, first.request.id)
+    release()
+    await waitForStatus(queue, first.request.id, 'done')
+    await waitForStatus(queue, second.request.id, 'done')
+
+    // Simulate a Host restart while a follower is still running: neither the
+    // in-memory group nor the follower link survives, so it re-resolves its HEAD
+    // and can lead a fresh shared run.
+    const store = new IntegrationQueueStore()
+    await store.run((state) => {
+      const request = state.workspaces[workspace]!.requests.find(candidate => candidate.id === second.request.id)!
+      request.status = 'running'
+      request.verifyLeader = first.request.id
+      request.verifyKey = 'repo-a@head-restart'
+      request.result = null
+      delete request.finishedAt
+    })
+    const seenAfterRestart: string[] = []
+    const restarted = new IntegrationQueue({
+      verifyKeyResolver: target => (target.kind === 'verify' ? 'repo-a@head-restart' : undefined),
+      runner: async (request, _progress, context) => {
+        seenAfterRestart.push(`${request.task}:${context?.sharedVerification === undefined ? 'leader' : 'follower'}`)
+        return { status: 'done', result: { outcome: 'passed', message: `restarted ${request.task}` } }
+      },
+    })
+    await restarted.start()
+    const resumed = await waitForStatus(restarted, second.request.id, 'done')
+    assert.equal(resumed.attempts, 2, 'the interrupted follower is attempted again after the restart')
+    assert.equal(resumed.verifyLeader, undefined, 'the stale leader link is cleared on restart')
+    assert.deepEqual(seenAfterRestart, ['demo/02:leader'], 'it leads its own shared run after the restart')
+    queue.stop()
+    restarted.stop()
+    assert.ok(seen.includes('demo/02:follower'))
+  })
+})
+
+test('the verify lane claims blocked-ticket retries before closeout and stays FIFO within one priority', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-priority'
+    let nowMs = Date.UTC(2026, 11, 22, 10, 0, 0)
+    const seen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        seen.push(request.task)
+        if (seen.length === 1) await gate
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-verify-priority',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+
+    // Submitted in this order (all while demo/00 runs): closeout, retry,
+    // closeout, retry. The retries (P0) must be claimed before the closeouts
+    // (P1) even though the first closeout is older, and each level is FIFO.
+    nowMs += 1_000
+    const closeoutOne = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 's-verify-priority', closeout: true,
+    })
+    nowMs += 1_000
+    const retryOne = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-priority',
+    })
+    nowMs += 1_000
+    const closeoutTwo = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/04', submitter: 's-verify-priority', closeout: true,
+    })
+    nowMs += 1_000
+    const retryTwo = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/02', submitter: 's-verify-priority',
+    })
+    for (const submitted of [closeoutOne, retryOne, closeoutTwo, retryTwo]) {
+      assert.equal((await queue.get(submitted.request.id))?.status, 'queued', 'the blocker holds the verify lane')
+    }
+    assert.deepEqual(await queue.position(retryOne.request.id), { position: 2, ahead: 1, lane: 'verify' },
+      'the position follows the same aged-priority claim order')
+    assert.deepEqual(await queue.position(closeoutOne.request.id), { position: 4, ahead: 3, lane: 'verify' })
+
+    release()
+    for (const submitted of [blocker, closeoutOne, retryOne, closeoutTwo, retryTwo]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(seen, ['demo/00', 'demo/01', 'demo/02', 'demo/03', 'demo/04'],
+      'P0 retries are claimed before the earlier P1 closeouts; same-level requests stay FIFO')
+    queue.stop()
+  })
+})
+
+test('a closeout that has not waited a full aging interval stays behind a fresh retry', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-aging-boundary'
+    let nowMs = Date.UTC(2026, 11, 22, 10, 30, 0)
+    const seen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        seen.push(request.task)
+        if (seen.length === 1) await gate
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-verify-aging',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+
+    nowMs += 1_000
+    const closeout = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 's-verify-aging', closeout: true,
+    })
+    const closeoutCreatedAt = nowMs
+    // One millisecond short of a full aging interval: the closeout is still P1.
+    nowMs = closeoutCreatedAt + VERIFY_AGING_INTERVAL_MS - 1
+    const retry = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-aging',
+    })
+
+    release()
+    for (const submitted of [blocker, closeout, retry]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(seen, ['demo/00', 'demo/01', 'demo/03'],
+      'below the aging interval the closeout is still P1 and the fresh P0 retry is claimed first')
+    queue.stop()
+  })
+})
+
+test('waiting-time aging lets a long-waiting closeout rise above a fresh retry on a fake clock', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-aging'
+    let nowMs = Date.UTC(2026, 11, 22, 11, 0, 0)
+    const seen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        seen.push(request.task)
+        if (seen.length === 1) await gate
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const blocker = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/00', submitter: 's-verify-aging',
+    })
+    await waitForStatus(queue, blocker.request.id, 'running')
+
+    nowMs += 1_000
+    const closeout = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/03', submitter: 's-verify-aging', closeout: true,
+    })
+    const closeoutCreatedAt = nowMs
+    // Exactly one full aging interval later the closeout's effective priority
+    // reaches P0; the createdAt FIFO tie-break now puts it before the fresh retry.
+    nowMs = closeoutCreatedAt + VERIFY_AGING_INTERVAL_MS
+    const retry = await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/01', submitter: 's-verify-aging',
+    })
+
+    release()
+    for (const submitted of [blocker, closeout, retry]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(seen, ['demo/00', 'demo/03', 'demo/01'],
+      'aging lets the long-waiting closeout rise above the fresh retry')
+    queue.stop()
+  })
+})
+
+test('the verify lane priority does not change the integration lane FIFO order', async () => {
+  await withQueueHome(async () => {
+    const workspace = '/workspace/verify-priority-integration'
+    let nowMs = Date.UTC(2026, 11, 22, 11, 30, 0)
+    const integrationSeen: string[] = []
+    const verifySeen: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queue = new IntegrationQueue({
+      now: () => nowMs,
+      runner: async (request) => {
+        if (request.kind === 'verify') verifySeen.push(request.task)
+        else {
+          integrationSeen.push(`${request.kind}:${request.task}`)
+          if (integrationSeen.length === 1) await gate
+        }
+        return { status: 'done', result: { outcome: 'passed', message: `done ${request.task}` } }
+      },
+    })
+    await queue.start()
+    const first = await queue.submit({
+      kind: 'worktree', workspace, feature: 'demo', task: 'demo/01', submitter: 's-lane-order',
+    })
+    await waitForStatus(queue, first.request.id, 'running')
+
+    // Both verify priorities are submitted while the integration lane is busy.
+    await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/08', submitter: 's-lane-order', closeout: true,
+    })
+    await queue.submit({
+      kind: 'verify', workspace, feature: 'demo', task: 'demo/09', submitter: 's-lane-order',
+    })
+    nowMs += 1_000
+    const second = await queue.submit({
+      kind: 'integrate', workspace, feature: 'demo', task: 'demo/02', submitter: 's-lane-order',
+    })
+    const third = await queue.submit({
+      kind: 'worktree', workspace, feature: 'demo', task: 'demo/03', submitter: 's-lane-order',
+    })
+    const fourth = await queue.submit({
+      kind: 'integrate', workspace, feature: 'demo', task: 'demo/04', submitter: 's-lane-order',
+    })
+    release()
+    for (const submitted of [first, second, third, fourth]) {
+      await waitForStatus(queue, submitted.request.id, 'done')
+    }
+    assert.deepEqual(integrationSeen,
+      ['worktree:demo/01', 'integrate:demo/02', 'worktree:demo/03', 'integrate:demo/04'],
+      'the integration lane keeps its strict submission-order FIFO regardless of verify priorities')
+    assert.deepEqual([...verifySeen].sort(), ['demo/08', 'demo/09'], 'the verify lane still drains its own queued requests')
+    queue.stop()
+  })
 })

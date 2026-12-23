@@ -356,6 +356,94 @@ test('a ticket without a write scope or acceptance section waits instead of gues
   if (missingAcceptance.kind === 'waiting') assert.equal(missingAcceptance.reason, 'missing-acceptance')
 })
 
+test('acceptance criteria are read from ## 验收, ## Acceptance and a bold **验收** label', () => {
+  const expected = [
+    'The widget is rendered from the new module',
+    'A test covers the new module',
+  ]
+  const forms: [string, string][] = [
+    ['## 验收', CLEAN_TICKET],
+    ['## Acceptance', CLEAN_TICKET.replace('## 验收', '## Acceptance')],
+    ['**验收**', CLEAN_TICKET.replace('## 验收', '**验收**')],
+    ['**验收：**', CLEAN_TICKET.replace('## 验收', '**验收：**')],
+  ]
+  for (const [heading, content] of forms) {
+    assert.deepEqual(ticketSectionItems(content, ['验收', 'Acceptance']), expected, `${heading} returns the items`)
+    const derived = deriveTaskPlanFromTicket({
+      feature: 'demo',
+      taskId: 'demo/07',
+      title: 't',
+      content,
+      repoSlots: ['dsh-superagent-workbench'],
+    })
+    assert.equal(derived.kind, 'plan', `${heading} derives a plan`)
+    if (derived.kind === 'plan') {
+      assert.deepEqual(derived.plan.acceptance, expected, `${heading} reaches the Task Packet`)
+    }
+  }
+})
+
+test('a bold **验收** section stops at the ticket metadata that follows it', () => {
+  const content = CLEAN_TICKET
+    .replace('## 验收', '**验收**')
+    .replace(
+      '## Executions',
+      '**Docs domain:** runs\n\n'
+        + '**Blocked by:** None (can start immediately)\n\n'
+        + '**Status:** ready-for-agent\n\n'
+        + '- [ ] This metadata bullet is not an acceptance criterion\n\n'
+        + '## Executions',
+    )
+  assert.deepEqual(ticketSectionItems(content, ['验收', 'Acceptance']), [
+    'The widget is rendered from the new module',
+    'A test covers the new module',
+  ])
+
+  const grouped = CLEAN_TICKET.replace('## 验收\n', '## 验收\n\n**功能**\n')
+  assert.deepEqual(ticketSectionItems(grouped, ['验收', 'Acceptance']), [
+    'The widget is rendered from the new module',
+    'A test covers the new module',
+  ], 'a ## 验收 section keeps its original bounds at the next ATX heading')
+})
+
+test('a ticket with a bold **验收** heading is absorbed and dispatched by the planning frontier', () => {
+  const absorbed = absorbTicketFrontier({
+    feature: 'demo',
+    repoSlots: ['dsh-superagent-workbench'],
+    tickets: [{
+      id: 'demo/07',
+      title: '07',
+      execution: 'pending',
+      content: CLEAN_TICKET.replace('## 验收', '**验收**'),
+      planned: false,
+    }],
+  })
+  assert.deepEqual(absorbed.planned.map(item => item.taskId), ['demo/07'])
+  assert.deepEqual(absorbed.waiting, [])
+  assert.deepEqual(absorbed.planned[0]?.plan.acceptance, [
+    'The widget is rendered from the new module',
+    'A test covers the new module',
+  ])
+})
+
+test('an unsupported acceptance heading waits with a readable missing-acceptance message', () => {
+  const missing = deriveTaskPlanFromTicket({
+    feature: 'demo',
+    taskId: 'demo/07',
+    title: 't',
+    content: CLEAN_TICKET.replace('## 验收', '### 验收'),
+    repoSlots: ['dsh-superagent-workbench'],
+  })
+  assert.equal(missing.kind, 'waiting')
+  if (missing.kind === 'waiting') {
+    assert.equal(missing.reason, 'missing-acceptance')
+    assert.match(missing.message, /## 验收/u)
+    assert.match(missing.message, /## Acceptance/u)
+    assert.match(missing.message, /\*\*验收\*\*/u)
+    assert.match(missing.message, /acceptance criteria/u)
+  }
+})
+
 test('a path that names no repository slot in a multi-repository Workspace waits as ambiguous', () => {
   const ambiguous = deriveTaskPlanFromTicket({
     feature: 'demo',

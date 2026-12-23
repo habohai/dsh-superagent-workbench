@@ -193,6 +193,56 @@ function runnable(name: string): FeatureOption {
   }
 }
 
+function doneFeature(name: string): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'done',
+    flags: [],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    schedulability: { feature: name, schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+  }
+}
+
+function unreviewedFeature(name: string): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'unreviewed',
+    flags: [],
+    counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+    schedulability: { feature: name, schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+  }
+}
+
+function archivedFeature(name: string, tasks?: StageTask[]): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'done',
+    flags: ['archived'],
+    counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+    ...(tasks === undefined ? {} : { tasks }),
+    schedulability: { feature: name, schedulable: false, reason: 'archived', nextStep: 'none' },
+  }
+}
+
+function dependencyWaiting(name: string): FeatureOption {
+  return {
+    name,
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: 2, done: 1, blocked: 0, ready: 0 },
+    schedulability: {
+      feature: name,
+      schedulable: false,
+      reason: 'dependency-waiting',
+      nextStep: 'wait',
+    },
+  }
+}
+
 function jsonResponse(value: unknown, status = 200) {
   return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(value) }
 }
@@ -422,6 +472,94 @@ test('another Session role renders no schedulability section', async () => {
   })
 })
 
+test('done and archived features leave the schedulability list; unreviewed gets only the review hint; a filtered-empty Workspace is not reported as spec-less', async () => {
+  const mod = loadClient()
+  const zh = mod.messages.zh
+  const en = mod.messages.en
+  await withPanel({
+    role: 'controller',
+    workspaces: [
+      workspaceOption('/w/one', 'One', [
+        doneFeature('done-feature'),
+        unreviewedFeature('unreviewed-feature'),
+        runnable('ready-feature'),
+        archivedFeature('archived-feature', [
+          { id: 'archived-feature/01', number: '01', title: 'Still working', execution: 'running', stage: 'working' },
+        ]),
+        dependencyWaiting('waiting-feature'),
+      ]),
+      workspaceOption('/w/two', 'Two', [doneFeature('done-only')]),
+      workspaceOption('/w/three', 'Three', [doneFeature('done-three'), specMissing('empty-three')]),
+    ],
+  }, async ({ container, rerender }) => {
+    assert.equal(container.querySelector('[data-schedulability-row="done-feature"]'), null,
+      'a done feature never gets a schedulability row')
+    assert.equal(container.querySelector('[data-schedulability-row="done-only"]'), null)
+    assert.equal(container.querySelector('[data-schedulability-row="archived-feature"]'), null,
+      'an archived featureState is never a schedulability option')
+
+    // Still-schedulable and genuinely waiting features render exactly as before.
+    const readyRow = container.querySelector('[data-schedulability-row="ready-feature"]')
+    assert.ok(readyRow)
+    assert.equal(
+      readyRow.querySelector('[data-schedulability-verdict]')?.textContent?.trim(),
+      zh['schedulability.schedulable'],
+    )
+    assert.equal(
+      readyRow.querySelector('[data-schedulability-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.none'],
+    )
+    const waitingRow = container.querySelector('[data-schedulability-row="waiting-feature"]')
+    assert.ok(waitingRow)
+    assert.equal(waitingRow.getAttribute('data-schedulability-reason'), 'dependency-waiting')
+    assert.equal(
+      waitingRow.querySelector('[data-schedulability-next-step]')?.textContent?.trim(),
+      zh['schedulability.next.wait'],
+    )
+
+    // Unreviewed: a review hint only — no misleading draft / Blocked-by advice.
+    const unreviewedRow = container.querySelector('[data-schedulability-row="unreviewed-feature"]')
+    assert.ok(unreviewedRow)
+    assert.equal(unreviewedRow.querySelector('[data-schedulability-next-step]'), null)
+    assert.equal(
+      unreviewedRow.querySelector('[data-schedulability-review-hint]')?.textContent?.trim(),
+      zh['schedulability.unreviewed.hint'],
+    )
+    assert.doesNotMatch(unreviewedRow.textContent ?? '', /定稿 draft 票|解除 Blocked by|superagent_task set_execution/u)
+    assert.match(unreviewedRow.textContent ?? '', /评审/u)
+
+    // /w/two had features, but all were filtered away: no false "no spec".
+    const closedOnly = container.querySelector('[data-schedulability-workspace="/w/two"]')
+    assert.ok(closedOnly, 'the Workspace block stays visible')
+    assert.equal(closedOnly.querySelector('[data-schedulability-workspace-no-spec]'), null)
+    assert.equal(closedOnly.querySelector('[data-schedulability-workspace-empty]'), null)
+    assert.equal(closedOnly.querySelector('[data-schedulability-row]'), null)
+
+    // /w/three still has one visible spec-less feature: count only the visible one.
+    const withSpecMissing = container.querySelector('[data-schedulability-workspace="/w/three"]')
+    assert.ok(withSpecMissing)
+    assert.equal(
+      withSpecMissing.querySelector('[data-schedulability-workspace-no-spec]')?.textContent?.trim(),
+      zh['schedulability.workspace.noSpec'].replace('{count}', '1'),
+    )
+
+    // An archived featureState's tickets do not reappear on the ticket board.
+    assert.equal(container.querySelector('[data-ticket-stage-row="archived-feature/01"]'), null)
+    assert.equal(container.querySelector('[data-ticket-stages]'), null)
+
+    // zh / en copy from the same dictionary.
+    await rerender(translator(en))
+    assert.equal(
+      container.querySelector('[data-schedulability-review-hint]')?.textContent?.trim(),
+      en['schedulability.unreviewed.hint'],
+    )
+    assert.match(
+      container.querySelector('[data-schedulability-row="unreviewed-feature"]')?.textContent ?? '',
+      /overall review/iu,
+    )
+  })
+})
+
 test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting ticket is never a person row', async () => {
   const mod = loadClient()
   const en = translator(mod.messages.en)
@@ -523,6 +661,116 @@ test('the panel separates 进行中 / 等待中 / 待你处理 and a waiting tic
     assert.equal(
       container.querySelector<HTMLElement>('[data-ticket-waiting-on]')?.textContent?.trim(),
       'waiting for ticket demo/01 to finish',
+    )
+  })
+})
+
+test('the ticket progress board lists the newest ticket first inside each Workspace / feature, which keep their ascending order', async () => {
+  const task = (feature: string, number: string, stage: 'working' | 'waiting'): StageTask => ({
+    id: `${feature}/${number}`,
+    number,
+    title: `${feature} ticket ${number}`,
+    execution: stage === 'working' ? 'running' : 'pending',
+    stage,
+  })
+  const feature = (name: string, tasks: StageTask[]): FeatureOption => ({
+    name,
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: tasks.length, done: 0, blocked: 0, ready: 0 },
+    tasks,
+  })
+  await withPanel({
+    role: 'controller',
+    workspaces: [
+      // Listed first as a Workspace option, but its title sorts after "Ann".
+      workspaceOption('/w/zed', 'Zed', [
+        feature('alpha', [
+          task('alpha', '01', 'working'),
+          task('alpha', '02', 'waiting'),
+          task('alpha', '03', 'working'),
+          task('alpha', '04', 'waiting'),
+        ]),
+        feature('beta', [
+          task('beta', '01', 'working'),
+          task('beta', '02', 'working'),
+        ]),
+      ]),
+      // Title first; its feature names (zeta) sort after Zed's (alpha, beta).
+      workspaceOption('/w/ann', 'Ann', [
+        feature('zeta', [
+          task('zeta', '01', 'working'),
+          task('zeta', '03', 'working'),
+        ]),
+      ]),
+    ],
+  }, async ({ container }) => {
+    const idsIn = (group: string) => Array.from(
+      container.querySelectorAll<HTMLElement>(
+        `[data-ticket-stage-group="${group}"] [data-ticket-stage-row]`,
+      ),
+    ).map(row => row.getAttribute('data-ticket-stage-row'))
+
+    assert.deepEqual(
+      idsIn('working'),
+      ['zeta/03', 'zeta/01', 'alpha/03', 'alpha/01', 'beta/02', 'beta/01'],
+      'Workspace titles (Ann before Zed) and feature names (alpha before beta) stay ascending while each feature lists its newest working ticket first',
+    )
+    assert.deepEqual(
+      idsIn('waiting'),
+      ['alpha/04', 'alpha/02'],
+      'the waiting group is newest first too',
+    )
+  })
+})
+
+test('a slot-waiting ticket renders on the waiting board with the readable slot copy', async () => {
+  const mod = loadClient()
+  const slotFeature: FeatureOption = {
+    name: 'demo',
+    hasSpec: true,
+    stage: 'waiting',
+    flags: [],
+    counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+    tasks: [{
+      id: 'demo/01',
+      number: '01',
+      title: 'Queued ticket',
+      execution: 'pending',
+      stage: 'waiting',
+      waitingOn: { kind: 'slot', ref: '' },
+    }],
+    schedulability: {
+      feature: 'demo',
+      schedulable: false,
+      reason: 'no-ready-ticket',
+      nextStep: 'advance-tickets',
+    },
+  }
+  await withPanel({
+    role: 'domain-lead',
+    workspaces: [workspaceOption(WORKSPACE.root, WORKSPACE.title, [slotFeature])],
+    needYouTasks: [],
+  }, async ({ container, rerender }) => {
+    const row = container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/01"]')
+    assert.ok(row, 'the slot-held ticket is a waiting-board row')
+    assert.equal(row!.getAttribute('data-ticket-stage'), 'waiting')
+    assert.equal(row!.getAttribute('data-waiting-on-kind'), 'slot')
+    assert.equal(
+      row!.querySelector<HTMLElement>('[data-ticket-waiting-on]')?.textContent?.trim(),
+      '等待空闲 Worker 名额',
+    )
+    assert.equal(
+      container.querySelector('[data-need-you] [data-ticket-stage-row="demo/01"]'),
+      null,
+      'a slot wait is board-only and never a human todo row',
+    )
+
+    await rerender(translator(mod.messages.en))
+    assert.equal(
+      container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/01"] [data-ticket-waiting-on]')?.textContent?.trim(),
+      'waiting for a free Worker slot',
     )
   })
 })

@@ -13,12 +13,14 @@ import type { PortfolioControllerOperations } from './portfolio-controller.js'
 import { isRepositoryAddRequest } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { guardToolFromWorkers } from './worker-tool-visibility.js'
+import type { WorkspaceVerifyConfigAuditEntry } from './workspace-verify-config.js'
+import type { VerificationConfig } from './config.js'
 
 /** Tool name, kept under the plugin's `superagent_` prefix. */
 export const WORKSPACE_TOOL_NAME = 'superagent_workspace'
 
 /** Chinese text for the `superagent_workspace` tool description. */
-export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
+export const WORKSPACE_TOOL_DESCRIPTION_ZH = "识别、创建、导入、进入、查看、列出、释放一个 Superagent 需求 Workspace，判别一个入口路径的形态（空 / v2 / v1 / 其它）并给出建议动作（detect：只读，不存在按空处理，v1 只允许迁移），向已绑定的 Workspace 批量接入仓库（类型、URL 或本地路径、分支、slot），只读预览从旧 workbench 目录迁移（migrate：返回将建的新 Workspace 与识别出的仓库行，不写任何字节），并在人类确认该预览后按其结果建新 Workspace 并落地仓库（migrate + confirmed: true + 预览返回的 approvalToken：路径须不存在或为空目录，复用 add-repositories 把每行 clone 到根目录 slot，任一行失败整体回滚且不留半成品新 Workspace；旧目录全程只读），归档 / 恢复一个 feature（archive-feature / unarchive-feature；只有绑定该 Workspace 的领域主责、且只有 stage=done 的 feature 可归档），或在人类于领域主责会话调用 /workspace-dispatch 后，把一条可运行需求交给总控（run-requirement；只有绑定该 Workspace 的领域主责；领域主责不出 grant，授权仍归总控）。create / import / migrate 完成后由 Host 给该 Workspace 解析领域主责：没有存活的领域主责就新建一个会话并绑定、同时给它排队接手提示；发起这些动作的会话永不被绑定、cwd 不变。已有存活领域主责时返回「复用 / 新立」选择点，调用方带 binding: reuse / new 再调一次：reuse 沿用，new 新建并把旧会话解绑（历史保留）。get-verify-config 只读返回本 Workspace 的验证配置与留痕（旧 → 新、理由、谁、什么时候）；set-verify-config 在人类确认候选后才写入 / 部分修改该配置的 timing 与逐 slot 的 command / timeoutMs，并把非空 reason 连同谁、什么时候记入留痕；只有绑定该 Workspace 的领域主责可调用（非法输入或未知仓库槽位会给出可读拒绝）。面板与本工具共用同一套 Host 操作。本工具不能接管已绑定到另一个 Session 的 Workspace；用户必须使用面板上的 \"Take over\" 控件。"
 
 const WORKSPACE_SUMMARY_SCHEMA = {
   type: 'object',
@@ -82,6 +84,25 @@ const REPOSITORY_ADD_REQUEST_SCHEMA = {
     source: { type: 'string', required: true },
     branch: { type: 'string' },
     slot: { type: 'string' },
+  },
+} as const
+
+const VERIFY_CONFIG_REPO_UPDATE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    slot: { type: 'string', required: true },
+    command: { type: 'string', required: true },
+    timeoutMs: { type: 'number' },
+  },
+} as const
+
+const VERIFY_CONFIG_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    timing: { type: 'string', required: true },
+    repos: { type: 'object', required: true, additionalProperties: true },
   },
 } as const
 
@@ -197,8 +218,38 @@ const WORKSPACE_RESULT_SCHEMA = {
     status: { type: 'string' },
     workspaceTitle: { type: 'string' },
     controllerSessionId: { type: 'string' },
+    verifyConfig: VERIFY_CONFIG_SCHEMA,
+    verifyConfigStatus: { type: 'string' },
+    verifyConfigAudit: { type: 'array', items: { type: 'string' } },
+    verifyConfigAuditError: { type: 'string' },
   },
 } as const
+
+/**
+ * Convert the verification config into a plain JSON value for the tool output.
+ * @param config - normalized verification config.
+ * @returns the same timing / repos data with a JSON-value shape.
+ */
+function plainVerifyConfig(config: VerificationConfig) {
+  return {
+    timing: config.timing,
+    repos: Object.fromEntries(Object.entries(config.repos).map(([slot, entry]) => [
+      slot,
+      { command: entry.command, timeoutMs: entry.timeoutMs },
+    ])),
+  }
+}
+
+/**
+ * Render one verification-config audit record as a readable line.
+ * @param entry - audit record returned by the Workspace operation.
+ * @returns time, writer, reason, and the old -> new configs.
+ */
+function verifyConfigAuditLine(entry: WorkspaceVerifyConfigAuditEntry): string {
+  return `${entry.at} by ${entry.by}: ${entry.reason}. `
+    + `Before: ${entry.before === null ? '(no file)' : JSON.stringify(entry.before)} `
+    + `-> After: ${JSON.stringify(entry.after)}`
+}
 
 /**
  * Render one Domain Lead binding outcome as a readable sentence.
@@ -240,7 +291,7 @@ export function registerWorkspaceTools(
 ): void {
   registerHostTool(ctx, defineTool({
     name: WORKSPACE_TOOL_NAME,
-    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
+    description: localizeHostText(ctx, 'Recognize, create, import, enter, inspect, list, release, detect the shape of a Workspace entry path (empty / v2 / v1 / other) with a suggested action, preview a migration from an old Workbench directory (migrate; read-only: returns the new Workspace plan and the recognized rows without writing anything), apply that preview after the human confirms it (migrate with confirmed: true and the preview approvalToken: creates the new Workspace at the confirmed missing or empty path and lands every recognized row through add-repositories, all-or-nothing, without writing the old directory), or add repositories to a Superagent requirement Workspace, archive / restore one of its features (archive-feature / unarchive-feature; only the bound Domain Lead, and only a feature in stage done can be archived), or hand one requirement that needs a run (ready, awaiting integration, or a verification retry) to the Portfolio Controller after the human invokes /workspace-dispatch for it in the bound Domain Lead Session (run-requirement; only the bound Domain Lead, and the Domain Lead issues no grant). After create, import or migrate the Host resolves the Workspace Domain Lead: when no live one exists it creates and binds a new Domain Lead Session and queues a handover prompt, and the Session that asked is never bound and keeps its working directory. When a live Domain Lead exists the action returns a reuse / new choice point; call it again with binding: reuse to keep that Session or binding: new to bind a new one and unbind the old (its history stays readable). The panel and this tool share the same Host operations. get-verify-config reads this Workspace\'s verification config and its audit trail (old -> new, reason, who, when); set-verify-config writes or partially updates the config\'s timing and per-slot command / timeoutMs only after the human confirmed the candidate, records the non-empty reason with who and when, and only the bound Domain Lead may call it (invalid input or an unknown repository slot is refused readably). This tool cannot take over a Workspace bound to another Session; the user must use the panel\'s Take over control.', WORKSPACE_TOOL_DESCRIPTION_ZH),
     parameters: {
       action: {
         type: 'string',
@@ -257,6 +308,8 @@ export function registerWorkspaceTools(
           'archive-feature',
           'unarchive-feature',
           'run-requirement',
+          'get-verify-config',
+          'set-verify-config',
         ],
         required: true,
         description: localizeHostText(ctx, 'Workspace operation to perform.', "要执行的 Workspace 操作。"),
@@ -295,12 +348,26 @@ export function registerWorkspaceTools(
         type: 'string',
         description: localizeHostText(ctx, 'Feature directory name under .scratch/. Required for the archive-feature, unarchive-feature and run-requirement actions. run-requirement also accepts the bound Workspace qualified id {workspaceTitle}.{feature}.', 'archive-feature、unarchive-feature 与 run-requirement 操作必填：.scratch/ 下的 feature 目录名。run-requirement 也接受绑定 Workspace 的限定 id {workspaceTitle}.{feature}。'),
       },
+      timing: {
+        type: 'string',
+        enum: ['each', 'closeout'],
+        description: localizeHostText(ctx, 'Verification timing for set-verify-config: each runs the commands after every Ticket integration, closeout runs them once after all integrations. Omitted on a set keeps the current timing.', 'set-verify-config 用的验证时机：each 每张票集成后运行命令，closeout 在所有集成后统一运行一次。写入时省略则保持当前 timing。'),
+      },
+      repos: {
+        type: 'array',
+        items: VERIFY_CONFIG_REPO_UPDATE_SCHEMA,
+        description: localizeHostText(ctx, 'Per-slot verification updates for set-verify-config: rows of { slot, command, timeoutMs }. Only the listed slots change; every other slot stays as it is. A slot must be listed in the Workspace WORKSPACE.md repository table. An omitted timeoutMs takes the read-path default.', 'set-verify-config 的逐 slot 验证更新：每行 { slot, command, timeoutMs }。只改列出的 slot，其它 slot 保持不变。slot 必须是该 Workspace 的 WORKSPACE.md 仓库表里列出的槽位；省略 timeoutMs 时取读路径的默认值。'),
+      },
+      reason: {
+        type: 'string',
+        description: localizeHostText(ctx, 'Why the human confirmed this verification-config change. Required for set-verify-config; the Host records it with who and when in the audit trail.', '人类确认这次验证配置改动的理由。set-verify-config 必填；Host 会把它与谁、什么时候一起记入留痕。'),
+      },
     },
     output: {
       schema: WORKSPACE_RESULT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
     },
-    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature }, exec) {
+    async execute({ action, path, title, binding, target, confirmed, approvalToken, repositories, feature, timing, repos, reason }, exec) {
       if (action === 'list') {
         const result = await operations.list()
         const message = result.workspaces.length === 0
@@ -349,6 +416,46 @@ export function registerWorkspaceTools(
           workspaceTitle: result.workspaceTitle,
           controllerSessionId: result.controllerSessionId,
           status: result.status,
+        }
+      }
+      if (action === 'get-verify-config') {
+        const result = await operations.readVerifyConfig({
+          agent,
+          ...(path === undefined ? {} : { path }),
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: result.message,
+          workspace: result.workspace,
+          verifyConfigStatus: result.status,
+          ...(result.config === undefined ? {} : { verifyConfig: plainVerifyConfig(result.config) }),
+          verifyConfigAudit: result.audit.map(verifyConfigAuditLine),
+          ...(result.auditError === undefined ? {} : { verifyConfigAuditError: result.auditError }),
+        }
+      }
+      if (action === 'set-verify-config') {
+        const result = await operations.setVerifyConfig({
+          agent,
+          ...(path === undefined ? {} : { path }),
+          ...(timing === undefined ? {} : { timing }),
+          ...(repos === undefined ? {} : { repos }),
+          reason: reason ?? '',
+          signal: exec.signal,
+        })
+        return {
+          action,
+          message: result.message,
+          workspace: result.workspace,
+          verifyConfigStatus: 'valid',
+          verifyConfig: plainVerifyConfig(result.config),
+          verifyConfigAudit: [verifyConfigAuditLine({
+            at: result.at,
+            by: result.by,
+            reason: result.reason,
+            before: result.before,
+            after: result.config,
+          })],
         }
       }
       if (action === 'archive-feature' || action === 'unarchive-feature') {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { callTool } from './helpers/workspace-fixture.mjs'
 import { ensureTestController, writeTestSpec } from './helpers/test-controller.mjs'
 import {
@@ -10,6 +11,7 @@ import {
   emitToolCall,
   runPlan,
   scriptedWorker,
+  ticketBody,
 } from './helpers/workspace-run-script.mjs'
 import {
   BRIEF_TOOL,
@@ -30,6 +32,7 @@ import {
   grantModule,
   lastToolMessageText,
   messageText,
+  newAgent,
   nextProvider,
   orchestratorModule,
   registerAdapter,
@@ -115,9 +118,18 @@ test('delegate returns immediately with the orchestrator and grant identity; the
   assert.equal(value.authorizedBy, String(controller.id))
   assert.ok(value.orchestrator, 'the delegate result names the orchestrator Session')
   assert.notEqual(value.orchestrator, String(controller.id), 'the orchestrator is a separate Session')
-  assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.grantId))
+  assert.equal(value.orchestratorName, orchestratorModule.orchestratorSessionName('demo', value.orchestrator))
   assert.ok(value.grantId, 'the delegate result names the grant')
   assert.ok(delegateElapsed < 3000, `delegate returns before the run finishes (${delegateElapsed}ms)`)
+
+  // This ticket was already pending (no draft -> pending finalisation ran), so
+  // there was no fixed orchestrator before the delegate: the on-demand
+  // fallback records one and uses it.
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed, 'delegate records a fixed orchestrator for a feature that has none yet')
+  assert.equal(fixed.sessionId, value.orchestrator, 'the recorded Session is the delegated orchestrator')
+  assert.equal(fixed.name, value.orchestratorName, 'the on-demand fallback pins the name the first delegate uses')
+  assert.ok(fixed.spawnedAt, 'the on-demand record notes the first spawn')
 
   const grant = (await new grantModule.RunGrantStore().read()).grants[value.grantId]
   assert.equal(grant?.orchestrator, value.orchestrator, 'the grant is bound to the orchestrator Session')
@@ -211,4 +223,478 @@ test('delegate returns immediately with the orchestrator and grant identity; the
     false,
     'a healthy completed run leaves no orchestrator-failure row',
   )
+})
+
+test('the first finalised draft creates the named fixed orchestrator Session and a later delegate reuses it under a fresh grant', async () => {
+  const provider = nextProvider('fixed-orchestrator-reuse')
+  let activeGrantId = ''
+  const startedGrants = new Set()
+  const reviewedGrants = new Set()
+  // The first-finalisation standby turn is held here so the test can observe
+  // the live, named orchestrator Session before any delegate exists.
+  const standbyGate = deferred()
+  const director = {
+    worker: scriptedWorker(),
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* (options) {
+      // The restored fixed Session keeps its whole history, so a later delegate
+      // appends its prompt: the LAST orchestrator prompt names the new grant.
+      const prompts = (options.messages ?? []).filter(message => message.role === 'user'
+        && messageText({ messages: [message] }).includes('Superagent Run Orchestrator'))
+      const promptText = prompts.length === 0 ? '' : messageText({ messages: [prompts.at(-1)] })
+      const promptGrantId = /run grant ([A-Za-z0-9-]+)/u.exec(promptText)?.[1]
+      if (promptGrantId === undefined && promptText.includes('draft to pending')) {
+        // The Session was created at the feature's first finalisation, before
+        // any run grant existed; it must stand by without calling a tool.
+        await standbyGate.promise
+        yield* emitText('standing by for a run grant')
+        return
+      }
+      if (promptGrantId !== undefined && !startedGrants.has(promptGrantId)) {
+        startedGrants.add(promptGrantId)
+        activeGrantId = promptGrantId
+        yield* emitToolCall(RUN_TOOL, { action: 'start', grantId: promptGrantId })
+        return
+      }
+      if (!reviewedGrants.has(activeGrantId) && lastToolMessageText(options).includes('waiting-review')) {
+        reviewedGrants.add(activeGrantId)
+        yield* emitToolCall(REVIEW_TOOL, {
+          action: 'record',
+          feature: 'demo',
+          reviewer: 'orchestrator-review',
+          verdict: 'pass',
+          summary: 'The fixed orchestrator reviewed the completed Task set.',
+        })
+        return
+      }
+      yield* emitText(`SUPERAGENT_REPORT completed\nRun completed under grant ${activeGrantId}.`)
+    },
+  }
+  registerAdapter(provider, director)
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('orch-fixed-reuse', ['repo-a'], provider)
+  const draft = (number, title) => ticketBody(number, title).replace('**Execution:** pending', '**Execution:** draft')
+  await writeTicket(workspace, 'demo', '01-build-widget.md', draft('01', 'Build widget'))
+  await writeTicket(workspace, 'demo', '02-build-second.md', draft('02', 'Build second'))
+  await writeTestSpec(workspace, 'demo')
+  await followupUser(agent, 'run this feature')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  // Finalising the feature's first draft ticket (draft -> pending) creates
+  // the fixed orchestrator Session itself, before any delegate exists.
+  const finalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/01',
+    state: 'pending',
+  })
+  assert.equal(finalised.isError, false, finalised.text)
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.ok(fixed, 'the first finalisation records the feature fixed orchestrator')
+  assert.ok(fixed.sessionId, 'the recorded fixed orchestrator carries a Session id')
+  assert.equal(fixed.name, orchestratorModule.orchestratorSessionName('demo', fixed.sessionId),
+    'the finalisation names the Session from its own fixed id, before any grant exists')
+  assert.ok(fixed.spawnedAt, 'the first finalisation records the Session as actually materialised')
+  assert.equal(
+    (await orchestratorModule.readFixedOrchestrators()).some(row => row.workspace === workspace && row.sessionId === fixed.sessionId),
+    true,
+  )
+
+  // The Session is live and named as a child of the Portfolio Controller
+  // after finalisation, ahead of any delegate or run grant.
+  const standbyAgent = ctx.agents.get(fixed.sessionId)
+  assert.ok(standbyAgent, 'the first finalisation actually spawns the fixed orchestrator Session')
+  assert.equal(ctx.subagents.namesOf(standbyAgent).self, fixed.name,
+    'the live finalisation-created Session carries the fixed catalog name')
+  const rowsAfterFinalisation = (await ctx.subagents.listDescendants(controller.id))
+    .filter(row => row.kind === 'child' && row.depth === 1)
+  assert.equal(rowsAfterFinalisation.length, 1, 'the controller catalog has the single finalisation-created orchestrator')
+  assert.equal(rowsAfterFinalisation[0].id, fixed.sessionId)
+  assert.equal(rowsAfterFinalisation[0].name, fixed.name)
+  const grantsAfterFinalisation = Object.values((await new grantModule.RunGrantStore().read()).grants)
+  assert.equal(grantsAfterFinalisation.filter(grant => grant.orchestrator === fixed.sessionId).length, 0,
+    'creating the Session at finalisation issued no run grant')
+
+  standbyGate.resolve()
+  await waitUntil(() => ctx.agents.get(fixed.sessionId) === undefined, 'the finalisation standby turn to settle')
+
+  const first = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(first.isError, false, first.text)
+  const firstValue = first.result.value
+  assert.equal(firstValue.orchestrator, fixed.sessionId, 'delegate takes the Session created at finalisation, not a fresh one')
+  assert.equal(firstValue.orchestratorName, fixed.name, 'delegate reuses the name the first finalisation pinned')
+  const firstGrant = (await new grantModule.RunGrantStore().read()).grants[firstValue.grantId]
+  assert.equal(firstGrant?.orchestrator, fixed.sessionId, 'the grant points at the fixed orchestrator')
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo')).spawnedAt, fixed.spawnedAt,
+    'the delegate reuses the Session instead of spawning another and does not rewrite its spawn time')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed'
+  }, 'the first delegated run to complete')
+  await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[firstValue.grantId]?.status === 'revoked',
+    'the first grant to be revoked at the terminal run')
+  await waitUntil(() => ctx.agents.get(firstValue.orchestrator) === undefined, 'the fixed orchestrator to settle')
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo')).sessionId, fixed.sessionId)
+
+  // Finalising a later draft keeps the same fixed orchestrator Session.
+  const secondFinalised = await callTool(ctx, agent, TASK_TOOL, {
+    action: 'set_execution',
+    feature: 'demo',
+    task: 'demo/02',
+    state: 'pending',
+  })
+  assert.equal(secondFinalised.isError, false, secondFinalised.text)
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo')).sessionId, fixed.sessionId)
+
+  const second = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '02')],
+  })
+  assert.equal(second.isError, false, second.text)
+  const secondValue = second.result.value
+  assert.equal(secondValue.orchestrator, firstValue.orchestrator, 'the second delegate reuses the same orchestrator Session id')
+  assert.equal(secondValue.orchestratorName, firstValue.orchestratorName, 'the Session name is stable across runs')
+  assert.notEqual(secondValue.grantId, firstValue.grantId, 'the second delegate still issues a fresh grant')
+  const secondGrant = (await new grantModule.RunGrantStore().read()).grants[secondValue.grantId]
+  assert.equal(secondGrant?.orchestrator, fixed.sessionId, 'the new grant points at the same fixed orchestrator')
+  assert.notEqual(secondGrant?.status, 'revoked', 'the fresh grant is usable after the old one was revoked')
+
+  await waitUntil(async () => {
+    const record = (await new runModule.WorkspaceRunStore().read())
+      .runs[runModule.workspaceRunStateKey(workspace, 'demo')]
+    return record?.status === 'completed' && record?.grantId === secondValue.grantId
+  }, 'the second delegated run to complete under the fresh grant')
+  await waitUntil(async () => (await new grantModule.RunGrantStore().read()).grants[secondValue.grantId]?.status === 'revoked',
+    'the second grant to be revoked at its terminal run')
+  assert.match(
+    await readFile(join(workspace, '.scratch', 'demo', 'issues', '02-build-second.md'), 'utf8'),
+    /^\*\*Execution:\*\* done$/m,
+    'the resumed orchestrator Session ran and integrated the second Ticket',
+  )
+
+  // Only one orchestrator Session exists in the controller catalog: the
+  // second delegate continued the first Session instead of spawning another.
+  const rows = (await ctx.subagents.listDescendants(controller.id))
+    .filter(entry => entry.kind === 'child')
+  const orchestrators = rows.filter(entry => entry.depth === 1)
+  assert.equal(orchestrators.length, 1, `one orchestrator Session for the feature: ${orchestrators.map(row => row.name).join(', ')}`)
+  assert.equal(orchestrators[0].id, firstValue.orchestrator)
+  assert.equal(orchestrators[0].name, firstValue.orchestratorName)
+  await waitUntil(() => ctx.agents.get(secondValue.orchestrator) === undefined, 'the reused orchestrator to settle')
+})
+
+
+test('a multi-orchestrator feature adopts its most recent orchestrator as fixed and archives the older orchestrator tree', async (t) => {
+  const provider = nextProvider('legacy-orchestrator-migration')
+  registerAdapter(provider, {
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield* emitText('legacy orchestrator answered')
+    },
+  })
+  const { workspace, base } = await createBoundWorkspaceWithRepos('legacy-migration', ['repo-a'], provider)
+  await writeTestSpec(workspace, 'demo')
+  await writeTicket(workspace, 'demo', '01-build-widget.md')
+  const controller = await ensureTestController(ctx, host, provider)
+
+  const oldGrantId = 'old-legacy-orchestrator-grant'
+  const newGrantId = 'new-legacy-orchestrator-grant'
+  const oldOrchestrator = 'legacy-orchestrator-old'
+  const newOrchestrator = 'legacy-orchestrator-new'
+  const oldWorker = 'legacy-orchestrator-worker-old'
+  const newWorker = 'legacy-orchestrator-worker-new'
+  const otherFeatureOrchestrator = 'other-feature-orchestrator'
+
+  // The pre-fix delegate spawned one orchestrator per run through the official
+  // subagent runtime. Spawn both the same way so the controller catalog holds
+  // them exactly as the old one-run-one-orchestrator history did.
+  for (const [id, grantId] of [[oldOrchestrator, oldGrantId], [newOrchestrator, newGrantId]]) {
+    const activation = await ctx.subagents.startActivation({
+      provider: 'spawn',
+      label: 'Orchestrator · demo',
+      name: orchestratorModule.orchestratorSessionName('demo', grantId),
+      childId: id,
+      parent: controller,
+      signal: new AbortController().signal,
+      cwd: orchestratorModule.orchestratorWorkingDirectory(workspace, 'demo'),
+      prompt: [{ type: 'text', text: 'Superagent Run Orchestrator legacy probe' }],
+      delivery: 'caller',
+      maxDepth: 2,
+    })
+    await activation.result
+  }
+
+  // The old orchestrators had Worker Sessions below them. Their headers carry
+  // the creator link the migration follows (the catalogs alone are not relied
+  // upon): worker-old belongs to the old orchestrator, worker-new to the one
+  // that must stay the fixed orchestrator.
+  const handles = []
+  for (const [id, parentSession] of [[oldWorker, oldOrchestrator], [newWorker, newOrchestrator]]) {
+    handles.push(await ctx.agents.create({
+      sessionId: id,
+      meta: { cwd: base, origin: 'subagent', delegationDepth: 2, parentSession },
+      agentOptions: { provider, model: 'fake-model' },
+    }))
+  }
+  const unrelated = await newAgent('legacy-orchestrator-unrelated', base, provider)
+  handles.push(await ctx.agents.create({
+    sessionId: otherFeatureOrchestrator,
+    meta: { cwd: base, origin: 'subagent', delegationDepth: 1, parentSession: controller.id },
+    agentOptions: { provider, model: 'fake-model' },
+  }))
+  t.after(async () => {
+    for (const handle of handles.reverse()) {
+      try {
+        await handle.dispose()
+      } catch {
+        // The Host may already own the Session teardown.
+      }
+    }
+  })
+
+  // Historical grants name the old orchestrators with increasing issue
+  // times; the newer grant is the "most recent" one. A second feature's
+  // orchestrator is present too, so the per-feature scope can be asserted.
+  const grantStore = new grantModule.RunGrantStore()
+  const legacyGrant = (id, orchestrator, issuedAt, feature = 'demo') => ({
+    id,
+    workspace,
+    feature,
+    authorizedBy: String(controller.id),
+    orchestrator,
+    issuedAt,
+    expiresAt: '2026-12-30T00:00:00.000Z',
+    status: 'revoked',
+    revokedAt: issuedAt,
+    revokedReason: 'run-complete',
+  })
+  await grantStore.run(async (state) => {
+    state.grants[oldGrantId] = legacyGrant(oldGrantId, oldOrchestrator, '2026-12-17T00:00:00.000Z')
+    state.grants[newGrantId] = legacyGrant(newGrantId, newOrchestrator, '2026-12-19T00:00:00.000Z')
+    state.grants['legacy-grant-other-feature'] = legacyGrant(
+      'legacy-grant-other-feature', otherFeatureOrchestrator, '2026-12-20T00:00:00.000Z', 'other-feature',
+    )
+  })
+
+  const migrationModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href)
+  const archivedBefore = new Set(ctx.workspaceRegistry.archivedSessionIds.map(String))
+  for (const id of [oldOrchestrator, newOrchestrator, oldWorker, newWorker, unrelated.id, otherFeatureOrchestrator]) {
+    assert.equal(archivedBefore.has(id), false, `${id} starts unarchived`)
+  }
+
+  const first = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature: 'demo' })
+  assert.deepEqual(first.adoptedOrchestrators, [{
+    workspace,
+    feature: 'demo',
+    sessionId: newOrchestrator,
+    grantId: newGrantId,
+  }], 'the most recently used orchestrator is adopted as the fixed one')
+  assert.deepEqual([...first.archivedSessionIds].sort(), [oldOrchestrator, oldWorker].sort(),
+    'only the older orchestrator and the Worker below it were archived')
+
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, 'demo')
+  assert.equal(fixed?.sessionId, newOrchestrator, 'the fixed orchestrator is the newest legacy orchestrator')
+  assert.equal(fixed?.name, orchestratorModule.orchestratorSessionName('demo', newGrantId),
+    'the old subagent name is kept so the reused catalog entry still matches')
+  assert.ok(fixed?.spawnedAt, 'the adopted Session is recorded as already materialised, never spawned again')
+
+  const archived = new Set(ctx.workspaceRegistry.archivedSessionIds.map(String))
+  assert.equal(archived.has(oldOrchestrator), true, 'the older orchestrator is archived through the Host')
+  assert.equal(archived.has(oldWorker), true, 'the old orchestrator Worker is archived through the Host')
+  assert.equal(archived.has(newOrchestrator), false, 'the adopted orchestrator stays unarchived')
+  assert.equal(archived.has(newWorker), false, 'the adopted orchestrator Worker stays unarchived')
+  assert.equal(archived.has(String(unrelated.id)), false, 'an unrelated Session is untouched')
+  assert.equal(archived.has(otherFeatureOrchestrator), false, 'another feature orchestrator is untouched')
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'other-feature')), undefined,
+    'another feature fixed record is untouched')
+  assert.equal(archived.has(String(controller.id)), false, 'the Portfolio Controller is not a feature Session')
+
+  // The next delegate reuses the adopted Session (no fresh spawn) under a
+  // fresh grant, and the name stays the one its catalog entry carries.
+  const delegated = await callTool(ctx, controller, 'superagent_portfolio', {
+    action: 'delegate',
+    workspace,
+    feature: 'demo',
+    plan: [runPlan('demo', '01')],
+  })
+  assert.equal(delegated.isError, false, delegated.text)
+  assert.equal(delegated.result.value.orchestrator, newOrchestrator)
+  assert.equal(delegated.result.value.orchestratorName, fixed.name)
+  assert.equal(
+    (await orchestratorModule.readFixedOrchestrator(workspace, 'demo'))?.sessionId,
+    newOrchestrator,
+    'delegate reuses the adopted fixed orchestrator',
+  )
+  const freshGrant = (await grantStore.read()).grants[delegated.result.value.grantId]
+  assert.equal(freshGrant?.orchestrator, newOrchestrator)
+  await waitUntil(() => ctx.agents.get(newOrchestrator) === undefined,
+    'the reused legacy orchestrator to settle')
+
+  // Re-running the migration archives nothing twice and changes no fixed
+  // record; the old orchestrator tree is already in the Host archive set.
+  const archivedAfterFirst = [...ctx.workspaceRegistry.archivedSessionIds.map(String)].sort()
+  const second = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature: 'demo' })
+  assert.deepEqual(second.adoptedOrchestrators, [], 'the fixed record already exists; nothing is adopted again')
+  assert.deepEqual(second.archivedSessionIds, [], 'already-archived Sessions are never sent to archiveSession again')
+  assert.deepEqual(second.backfilledFeatures, [], 'the active feature is not an archived-feature backfill')
+  assert.deepEqual([...ctx.workspaceRegistry.archivedSessionIds.map(String)].sort(), archivedAfterFirst)
+  assert.equal((await orchestratorModule.readFixedOrchestrator(workspace, 'demo'))?.sessionId, newOrchestrator)
+})
+
+test('a never-materialised fixed-orchestrator reservation is replaced by the most recent legacy orchestrator', async () => {
+  const provider = nextProvider('legacy-orchestrator-placeholder')
+  registerAdapter(provider, {
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield* emitText('legacy orchestrator answered')
+    },
+  })
+  const { workspace, base } = await createBoundWorkspaceWithRepos('legacy-placeholder', ['repo-a'], provider)
+  const feature = 'placeholder-feature'
+  const oldOrchestrator = 'legacy-placeholder-old-orchestrator'
+  const newOrchestrator = 'legacy-placeholder-new-orchestrator'
+  await newAgent(oldOrchestrator, base, provider)
+  await newAgent(newOrchestrator, base, provider)
+
+  // The first finalisation after the fixed-orchestrator change reserved a
+  // random id and never spawned it; the legacy history predates that record.
+  const reserved = await orchestratorModule.ensureFixedOrchestratorSession({
+    workspace,
+    feature,
+    sessionId: 'legacy-placeholder-reservation',
+  })
+  assert.equal(reserved.created, true)
+
+  const grantStore = new grantModule.RunGrantStore()
+  await grantStore.run(async (state) => {
+    state.grants['legacy-placeholder-grant-old'] = {
+      id: 'legacy-placeholder-grant-old',
+      workspace,
+      feature,
+      authorizedBy: 'controller-session',
+      orchestrator: oldOrchestrator,
+      issuedAt: '2026-12-17T00:00:00.000Z',
+      expiresAt: '2026-12-30T00:00:00.000Z',
+      status: 'revoked',
+      revokedAt: '2026-12-17T01:00:00.000Z',
+      revokedReason: 'run-complete',
+    }
+    state.grants['legacy-placeholder-grant-new'] = {
+      id: 'legacy-placeholder-grant-new',
+      workspace,
+      feature,
+      authorizedBy: 'controller-session',
+      orchestrator: newOrchestrator,
+      issuedAt: '2026-12-19T00:00:00.000Z',
+      expiresAt: '2026-12-30T00:00:00.000Z',
+      status: 'revoked',
+      revokedAt: '2026-12-19T01:00:00.000Z',
+      revokedReason: 'run-complete',
+    }
+  })
+
+  const migrationModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href)
+  const report = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature })
+  assert.deepEqual(report.adoptedOrchestrators.map(entry => entry.sessionId), [newOrchestrator])
+
+  const fixed = await orchestratorModule.readFixedOrchestrator(workspace, feature)
+  assert.equal(fixed?.sessionId, newOrchestrator, 'the reservation is replaced by the newest legacy orchestrator')
+  assert.equal(fixed?.name, orchestratorModule.orchestratorSessionName(feature, 'legacy-placeholder-grant-new'))
+  assert.ok(fixed?.spawnedAt, 'the adopted legacy Session is marked as already materialised')
+  const archived = new Set(ctx.workspaceRegistry.archivedSessionIds.map(String))
+  assert.equal(archived.has(oldOrchestrator), true)
+  assert.equal(archived.has(newOrchestrator), false)
+  assert.equal(report.archivedSessionIds.includes(oldOrchestrator), true)
+  assert.equal(report.archivedSessionIds.includes(newOrchestrator), false)
+})
+
+test('a materialised fixed orchestrator is not replaced by a newer legacy grant', async () => {
+  const provider = nextProvider('legacy-orchestrator-materialised')
+  registerAdapter(provider, {
+    main: async function* () {
+      yield* emitText('main acknowledged')
+    },
+    orchestrator: async function* () {
+      yield* emitText('legacy orchestrator answered')
+    },
+  })
+  const { workspace, base } = await createBoundWorkspaceWithRepos('legacy-materialised', ['repo-a'], provider)
+  const feature = 'materialised-feature'
+  const fixedOrchestrator = 'materialised-fixed-orchestrator'
+  const legacyOrchestrator = 'materialised-newer-legacy-orchestrator'
+  await newAgent(fixedOrchestrator, base, provider)
+  await newAgent(legacyOrchestrator, base, provider)
+
+  // The feature was finalised after the fixed-orchestrator change: its fixed
+  // Session exists and its record carries spawnedAt.
+  const fixedName = orchestratorModule.orchestratorSessionName(feature, 'materialised-fixed-grant')
+  const ensured = await orchestratorModule.ensureFixedOrchestratorSession({
+    workspace,
+    feature,
+    sessionId: fixedOrchestrator,
+    at: '2026-12-10T00:00:00.000Z',
+  })
+  assert.equal(ensured.created, true)
+  await orchestratorModule.pinFixedOrchestratorName({
+    workspace,
+    feature,
+    sessionId: fixedOrchestrator,
+    name: fixedName,
+  })
+  await orchestratorModule.markFixedOrchestratorSpawned({
+    workspace,
+    feature,
+    sessionId: fixedOrchestrator,
+    at: '2026-12-10T00:05:00.000Z',
+  })
+  const before = await orchestratorModule.readFixedOrchestrator(workspace, feature)
+  assert.equal(before?.sessionId, fixedOrchestrator)
+  assert.equal(before?.name, fixedName)
+  assert.equal(before?.spawnedAt, '2026-12-10T00:05:00.000Z')
+
+  // A later legacy grant names a different, newer orchestrator Session.
+  const grantStore = new grantModule.RunGrantStore()
+  await grantStore.run(async (state) => {
+    state.grants['materialised-later-grant'] = {
+      id: 'materialised-later-grant',
+      workspace,
+      feature,
+      authorizedBy: 'controller-session',
+      orchestrator: legacyOrchestrator,
+      issuedAt: '2026-12-19T00:00:00.000Z',
+      expiresAt: '2026-12-30T00:00:00.000Z',
+      status: 'revoked',
+      revokedAt: '2026-12-19T01:00:00.000Z',
+      revokedReason: 'run-complete',
+    }
+  })
+
+  const migrationModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-operations.js')).href)
+  const report = await migrationModule.migrateLegacyFeatureSessions(ctx, { workspace, feature })
+  assert.deepEqual(report.adoptedOrchestrators, [],
+    'a materialised fixed orchestrator is never adopted away by a later legacy grant')
+
+  const after = await orchestratorModule.readFixedOrchestrator(workspace, feature)
+  assert.deepEqual(after, before, 'the fixed record (sessionId, name, createdAt, spawnedAt) stays untouched')
+  assert.equal(after?.sessionId, fixedOrchestrator)
+
+  const archived = new Set(ctx.workspaceRegistry.archivedSessionIds.map(String))
+  assert.equal(archived.has(fixedOrchestrator), false, 'the materialised fixed orchestrator stays unarchived')
+  assert.equal(archived.has(legacyOrchestrator), true, 'the newer legacy orchestrator is an old orchestrator and is archived')
+  assert.equal(report.archivedSessionIds.includes(legacyOrchestrator), true)
+  assert.equal(report.archivedSessionIds.includes(fixedOrchestrator), false)
 })

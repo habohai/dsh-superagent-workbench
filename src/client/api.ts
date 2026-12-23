@@ -9,6 +9,7 @@
  */
 
 import type { FeatureSchedulability } from '../feature-schedulability.js'
+import type { WorkspaceVerifyVisibility } from '../workspace-verify-config.js'
 import type { ClientCommandsRemote } from './types.js'
 import { readWorkspacePanel } from './remote-read.js'
 import type { WorkspaceReadTransport } from './remote-read.js'
@@ -26,6 +27,7 @@ import type { AddedRepository, RepositoryAddRequest } from '../repository-add-co
 import { isRepositoryKind } from '../repository-state-contract.js'
 import type { RepositoryKind } from '../repository-state-contract.js'
 import { isWorkspacePanelSessionRole } from '../panel-read-contract.js'
+import type { PortfolioShortIdWorkspace } from '../portfolio-short-id.js'
 import type {
   WorkspacePanelAuthoritySummary,
   WorkspacePanelRoleView,
@@ -77,6 +79,12 @@ export interface PortfolioAuthorityRecord {
 export interface PortfolioAuthorityStatusResult {
   authority?: PortfolioAuthorityRecord
   openDecisions: string[]
+  /**
+   * Known Workspace roots + display titles, additive from the Host. The
+   * command row uses them for the shared `{workspaceTitle}.{feature}` short
+   * id; an older Host omits it and the row falls back to the root.
+   */
+  workspaces?: PortfolioShortIdWorkspace[]
   message: string
 }
 
@@ -164,6 +172,13 @@ export interface PortfolioAuthorityWorkspaceOption {
    * in an older Host response; the panel then shows no archive controls.
    */
   archived?: PortfolioAuthorityArchivedFeature[]
+  /**
+   * Whether this Workspace has any verification configured (Workspace file or
+   * profile fallback), with the Domain Lead reminder when it has none. Same
+   * read as the Workspace feature-state projection exposes; absent from an
+   * older Host response, where the panel shows no verification notice.
+   */
+  verify?: WorkspaceVerifyVisibility
 }
 
 /** Read-only result of the scope-option query. */
@@ -183,6 +198,8 @@ export type PortfolioAuthorityRequest =
 export interface PortfolioAuthorityGrantResult {
   status: 'granted'
   authority: PortfolioAuthorityRecord
+  /** Known Workspace roots + display titles, additive from the Host. */
+  workspaces?: PortfolioShortIdWorkspace[]
   message: string
 }
 
@@ -380,6 +397,9 @@ export interface WorkspaceMigrationApplyResult {
 /** What one person-stage ticket still waits for. */
 export type NeedYouWaitingFor = 'answer' | 'review' | 'blocked'
 
+/** Who should act on one need-you row: a person, or the Domain Lead. */
+export type NeedYouOwner = 'human' | 'domain-lead'
+
 /** One person-stage ticket or derived row returned by the need-you read. */
 export interface NeedYouTaskRow {
   id: string
@@ -407,6 +427,50 @@ export interface NeedYouTaskRow {
    * its own localized copy.
    */
   hint?: string
+  /**
+   * Who should act on the row, derived by the Host from the row's kind:
+   * `human` rows go to "Needs you", `domain-lead` rows to the read-only
+   * "Waiting on the Domain Lead" section. An older Host omits it, so the
+   * Client reads the row as `human` (the same place it appeared before).
+   */
+  owner?: NeedYouOwner
+  /**
+   * `repair-request` when this row is derived from an open Portfolio
+   * Controller repair request (the row id is then the request id), absent for
+   * every ticket / run row. An older Host omits it.
+   */
+  source?: 'repair-request'
+  /**
+   * The repair-request kind (`ticket`, `spec`, `docs`, ...), passed through
+   * from the Host when `source` is `repair-request`. Kept apart from a ticket's
+   * own kind field. An older Host omits it.
+   */
+  repairKind?: string
+  /**
+   * The repair request's risk tier. Only a `major` request needs human
+   * approval; a `routine` request renders no approve / reject control.
+   */
+  risk?: 'routine' | 'major'
+  /**
+   * True when the Host marked this row as human approval state that cannot
+   * proceed before a person decides. Additive; absent on an older Host.
+   */
+  approvalRequired?: boolean
+}
+
+/**
+ * Whether one need-you row is an open major repair request awaiting human
+ * approval. That is the only row kind that carries the panel's approve /
+ * reject control: a routine repair request, a ticket and every other derived
+ * row do not. Both the source and the risk tier come from the Host; an older
+ * Host that omits them renders no control.
+ * @param task - one need-you row.
+ * @returns true only for a major repair-request row.
+ */
+export function isMajorRepairRequestRow(
+  task: Pick<NeedYouTaskRow, 'source' | 'risk'>,
+): boolean {
+  return task.source === 'repair-request' && task.risk === 'major'
 }
 
 /** Result of the read-only need-you action. */
@@ -449,23 +513,35 @@ export interface PlanningRequirementRunResult {
   message: string
 }
 
-/** The five person-stage row kinds the panel distinguishes. */
+/** The person-stage row kinds the panel distinguishes. */
 export type NeedYouKind =
   | 'review'
   | 'blocked'
   | 'prerequisite-dropped'
   | 'failed'
   | 'needs-decision'
+  | 'repair-request'
+  | 'authorization'
+
+/** Id prefix of the Host's derived authorization-class row. */
+export const NEED_YOU_AUTHORIZATION_ROW_PREFIX = 'authorization:'
 
 /**
  * Classify one person-stage row. `waitsFor` alone merges blocked and failed;
- * the ticket execution state tells them apart.
+ * the ticket execution state tells them apart. A major repair-request row is
+ * its own kind so the panel can label it and mount its approve / reject
+ * control. A derived authorization row is recognized by its id prefix: it has
+ * no ticket waitsFor of its own and is neither an answer nor a review.
  * @param task - person-stage row fields.
  * @returns the panel kind for that row.
  */
 export function needYouKind(
-  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause'>,
+  task: Pick<NeedYouTaskRow, 'waitsFor' | 'execution' | 'blockedCause' | 'source' | 'risk'> & { id?: string },
 ): NeedYouKind {
+  if (typeof task.id === 'string' && task.id.startsWith(NEED_YOU_AUTHORIZATION_ROW_PREFIX)) {
+    return 'authorization'
+  }
+  if (task.source === 'repair-request' && task.risk === 'major') return 'repair-request'
   if (task.waitsFor === 'answer') return 'needs-decision'
   if (task.waitsFor === 'review') return 'review'
   if (task.execution === 'blocked' && task.blockedCause === 'prerequisite-dropped') {
@@ -564,6 +640,8 @@ export interface WorkspaceRequest {
     | 'run-requirement'
     | 'archive-feature'
     | 'unarchive-feature'
+    | 'answer-task'
+    | 'settle-repair-request'
   path?: string
   title?: string
   takeover?: boolean
@@ -584,8 +662,23 @@ export interface WorkspaceRequest {
   approvalToken?: string
   /** Answer to a `choice-required` Domain Lead resolution for create / import. */
   binding?: DomainLeadChoice
-  /** Feature directory name for run-requirement, archive-feature and unarchive-feature. */
+  /** Feature directory name for run-requirement, archive-feature, unarchive-feature and answer-task. */
   feature?: string
+  /** Ticket id (`<feature>/<NN>`) for the answer-task action. */
+  task?: string
+  /** The human answer text for the answer-task action. */
+  answer?: string
+  /**
+   * Explicit Workspace root for an answer-task sent by the controller, which
+   * is never bound to one Workspace. A Domain Lead omits it.
+   */
+  workspace?: string
+  /** Id of the repair request the approve / reject control settles. */
+  requestId?: string
+  /** Panel decision: accepted (approve) or rejected (reject). */
+  status?: 'accepted' | 'rejected'
+  /** Non-empty resolution note recorded with the settlement. */
+  resolution?: string
 }
 
 /** Failure reported by the Client-side Workspace bridge. */
@@ -1123,7 +1216,10 @@ export function readPortfolioAuthorityStatus(value: unknown): PortfolioAuthority
 function isPortfolioAuthorityWorkspaceOption(value: unknown): value is PortfolioAuthorityWorkspaceOption {
   return isJsonRecord(value)
     && typeof value.root === 'string' && value.root !== ''
-    && typeof value.title === 'string'
+    // An older Host response may omit the title; the shared short-id formatter
+    // then falls back to the root. `readPortfolioAuthorityOptions` normalizes a
+    // missing title to '' so the rest of the panel always sees a string.
+    && (value.title === undefined || typeof value.title === 'string')
     && Array.isArray(value.features)
     && value.features.every(feature => typeof feature === 'string' && feature !== '')
     && (value.featureStates === undefined
@@ -1145,12 +1241,22 @@ function isPortfolioAuthorityWorkspaceOption(value: unknown): value is Portfolio
 export function readPortfolioAuthorityOptions(value: unknown): PortfolioAuthorityOptionsResult {
   if (isJsonRecord(value) && Array.isArray(value.workspaces)
     && value.workspaces.every(isPortfolioAuthorityWorkspaceOption)) {
-    return value as unknown as PortfolioAuthorityOptionsResult
+    return {
+      workspaces: value.workspaces.map(normalizePortfolioAuthorityWorkspaceOption),
+      message: typeof value.message === 'string' ? value.message : '',
+    }
   }
   throw new WorkspaceClientError(
     'Unexpected response from the run authority option operation.',
     'unexpectedAuthorityOptions',
   )
+}
+
+/** Fill an older Host's missing Workspace title with '' (root fallback). */
+function normalizePortfolioAuthorityWorkspaceOption(
+  workspace: PortfolioAuthorityWorkspaceOption,
+): PortfolioAuthorityWorkspaceOption {
+  return typeof workspace.title === 'string' ? workspace : { ...workspace, title: '' }
 }
 
 /**
@@ -1224,7 +1330,7 @@ export function readWorkspacePanelAuthority(value: unknown): WorkspacePanelAutho
       if (isPortfolioAuthorityWorkspaceOption(value.workspace)) {
         return {
           role: 'domain-lead',
-          workspace: value.workspace,
+          workspace: normalizePortfolioAuthorityWorkspaceOption(value.workspace),
           ...(summary === undefined ? {} : { summary }),
         }
       }

@@ -26,8 +26,6 @@ import { featureRunIntent } from './task-operations.js'
 import type { TaskView } from './task-operations.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord, FinalReviewState } from './final-review.js'
-import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
-import type { WorkspaceRunRecord, WorkspaceRunState } from './workspace-run.js'
 import {
   buildFeatureDependencyGraph,
   classifyFeatureSchedulability,
@@ -95,9 +93,9 @@ export interface FeatureDependencyReviewFacts {
  * Injectable readers for the same-Workspace dependency graph.
  *
  * Every one defaults to the real filesystem / plugin store, so a production
- * caller passes nothing; tests inject the provider ticket, review and run facts
- * they want instead of writing plugin data files. The readers stay read-only:
- * deriving a dependency never writes a spec, a ticket or a record.
+ * caller passes nothing; tests inject the provider ticket, review and archive
+ * facts they want instead of writing plugin data files. The readers stay
+ * read-only: deriving a dependency never writes a spec, a ticket or a record.
  */
 export interface FeatureDependencyReaders {
   /** Whole `spec.md` content, or undefined when the feature has none. */
@@ -108,8 +106,6 @@ export interface FeatureDependencyReaders {
   readTicketExecutions?: (workspace: string, feature: string) => Promise<readonly FeatureDependencyTicketFact[]>
   /** The recorded overall review of one feature, when any. */
   readReview?: (workspace: string, feature: string) => Promise<FeatureDependencyReviewFacts | undefined>
-  /** The feature's run record status, when any. */
-  readRunStatus?: (workspace: string, feature: string) => Promise<string | undefined>
   /** Whether the feature carries the explicit archive marker. */
   isArchived?: (workspace: string, feature: string) => Promise<boolean>
 }
@@ -280,9 +276,7 @@ async function readFeatureTicketExecutions(
  */
 function defaultDependencyReaders(): Required<FeatureDependencyReaders> {
   const reviews = new FinalReviewStore()
-  const runs = new WorkspaceRunStore()
   let reviewState: Promise<FinalReviewState> | undefined
-  let runState: Promise<WorkspaceRunState> | undefined
   return {
     readSpec: readFeatureSpecContent,
     listFeatures: listWorkspaceFeatureNames,
@@ -297,15 +291,6 @@ function defaultDependencyReaders(): Required<FeatureDependencyReaders> {
       return record === undefined
         ? undefined
         : { verdict: record.verdict, reviewedTaskIds: record.reviewedTaskIds }
-    },
-    async readRunStatus(workspace, feature) {
-      runState ??= runs.read()
-      const state = await runState
-      const record: WorkspaceRunRecord | undefined = state.runs[workspaceRunStateKey(workspace, feature)]
-        ?? Object.values(state.runs).find(candidate => (
-          candidate.workspace === workspace && candidate.feature === feature
-        ))
-      return record?.status
     },
     isArchived: isFeatureArchived,
   }
@@ -331,7 +316,6 @@ function providerFacts(
   feature: string,
   tickets: readonly FeatureDependencyTicketFact[],
   review: FeatureDependencyReviewFacts | undefined,
-  runStatus: string | undefined,
   archived: boolean,
 ): FeatureDependencyProviderFacts {
   const finalised = tickets.filter(ticket => ticket.execution !== 'draft')
@@ -349,7 +333,6 @@ function providerFacts(
     done,
     total: finalised.length,
     ...(reviewed ? { reviewed: true } : {}),
-    ...(runStatus === 'completed' ? { finished: true } : {}),
   }
 }
 
@@ -375,7 +358,6 @@ export async function readFeatureDependencyState(
     listFeatures: input.listFeatures ?? defaults.listFeatures,
     readTicketExecutions: input.readTicketExecutions ?? defaults.readTicketExecutions,
     readReview: input.readReview ?? defaults.readReview,
-    readRunStatus: input.readRunStatus ?? defaults.readRunStatus,
     isArchived: input.isArchived ?? defaults.isArchived,
   }
   const spec = await readers.readSpec(input.workspace, input.feature)
@@ -414,20 +396,17 @@ export async function readFeatureDependencyState(
     let archived = false
     let tickets: readonly FeatureDependencyTicketFact[] = []
     let review: FeatureDependencyReviewFacts | undefined
-    let runStatus: string | undefined
     try {
       archived = await readers.isArchived(input.workspace, provider)
       tickets = await readers.readTicketExecutions(input.workspace, provider)
       review = await readers.readReview(input.workspace, provider)
-      runStatus = await readers.readRunStatus(input.workspace, provider)
     } catch {
       // An unreadable provider is unfinished, never silently satisfied.
       archived = false
       tickets = []
       review = undefined
-      runStatus = undefined
     }
-    providers.push(providerFacts(provider, tickets, review, runStatus, archived))
+    providers.push(providerFacts(provider, tickets, review, archived))
   }
   return featureDependencyStatus({ feature: input.feature, graph, providers })
 }

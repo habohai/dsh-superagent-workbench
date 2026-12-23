@@ -1,11 +1,13 @@
 /**
- * Deterministic detection of the four notification events.
+ * Deterministic detection of the five notification events.
  *
  * The Host owns "when to tell a human"; the model never decides. This module
  * turns one observation of a feature's durable state into zero or more events
- * from exactly four kinds (`run.needs-human`, `run.completed`,
- * `batch.advanced`, `run.failed`). Every other state change is process noise
- * and yields nothing:
+ * from exactly five kinds (`run.needs-human`, `run.completed`,
+ * `batch.advanced`, `run.failed`, `run.orchestrator-failed`). The last one
+ * covers the five durable orchestrator-failure kinds and stays separate from
+ * `run.failed` (the verification streak). Every other state change is process
+ * noise and yields nothing:
  *
  * - a single Task starting or finishing,
  * - a successful integration,
@@ -28,6 +30,7 @@
  */
 
 import type { NotifyEventKind } from './notification-store.js'
+import type { OrchestratorFailureKind } from './orchestrator.js'
 
 /**
  * One Task ticket's notification-relevant state.
@@ -90,6 +93,27 @@ export interface NotificationReviewState {
   reviewedTaskIds?: readonly string[]
 }
 
+/**
+ * The feature's open orchestrator-failure record detection reads.
+ *
+ * The record is the durable `orchestrator-failures.json` row for this
+ * `(workspace, feature)`; the observation already carries the workspace and
+ * feature, so only the record's own facts are repeated here. Each recorded
+ * failure replaces the previous row and gets its own `at`.
+ */
+export interface NotificationOrchestratorFailureState {
+  /** One of the five orchestrator-failure kinds. */
+  kind: OrchestratorFailureKind
+  /** Human-readable reason recorded with the failure. */
+  message: string
+  /** ISO time the record was written; the stable dedupe anchor of one record. */
+  at: string
+  /** Run grant the failure belonged to, when recorded. */
+  grantId?: string
+  /** Orchestrator Session the failure was attributed to, when recorded. */
+  orchestrator?: string
+}
+
 /** One item the `batch_advance` report just recorded as passed. */
 export interface NotificationBatchAdvanceItem {
   workspace: string
@@ -122,6 +146,8 @@ export interface NotificationObservation {
   review?: NotificationReviewState
   /** Present only for the observation that follows a `batch_advance`. */
   batchAdvance?: NotificationBatchAdvanceState
+  /** The feature's open orchestrator-failure record, when one exists. */
+  orchestratorFailure?: NotificationOrchestratorFailureState
 }
 
 /** One ticket fact carried by an event for template rendering. */
@@ -151,9 +177,18 @@ export interface NotifyEventBatchFact {
   reviewPassedAt?: string
 }
 
+/** The orchestrator-failure facts carried by a `run.orchestrator-failed` event. */
+export interface NotifyEventOrchestratorFailureFact {
+  kind: OrchestratorFailureKind
+  message: string
+  at: string
+  grantId?: string
+  orchestrator?: string
+}
+
 /** One detected notification event, ready for rendering and dedupe. */
 export interface NotifyEvent {
-  /** One of the four sendable kinds. */
+  /** One of the five sendable kinds. */
   kind: NotifyEventKind
   workspace: string
   feature: string
@@ -170,6 +205,8 @@ export interface NotifyEvent {
   review?: NotifyEventReviewFact
   /** Present on a `batch.advanced` event. */
   batch?: NotifyEventBatchFact
+  /** Present on a `run.orchestrator-failed` event. */
+  orchestratorFailure?: NotifyEventOrchestratorFailureFact
   /** Present on a `run.failed` event: the primary ticket's failure streak length. */
   verificationFailures?: number
 }
@@ -297,8 +334,9 @@ export function notificationTicketState(view: NotificationTicketViewLike): Notif
  * Detect the notification events one observation justifies.
  *
  * The fixed evaluation order is `run.needs-human`, `run.failed`,
- * `run.completed`, `batch.advanced`. An observation that matches no trigger
- * returns an empty array; process noise never synthesizes an event.
+ * `run.completed`, `batch.advanced`, `run.orchestrator-failed`. An observation
+ * that matches no trigger returns an empty array; process noise never
+ * synthesizes an event.
  * @param observation - the feature state the Host just observed.
  * @returns the events to consider, possibly empty.
  */
@@ -313,6 +351,9 @@ export function detectNotificationEvents(observation: NotificationObservation): 
     ...(observation.run === undefined ? {} : { run: observation.run }),
     ...(observation.review === undefined ? {} : { review: observation.review }),
     ...(observation.batchAdvance === undefined ? {} : { batchAdvance: observation.batchAdvance }),
+    ...(observation.orchestratorFailure === undefined
+      ? {}
+      : { orchestratorFailure: observation.orchestratorFailure }),
   }
   const events: NotifyEvent[] = []
   const needsHuman = detectNeedsHuman(normalized)
@@ -323,6 +364,8 @@ export function detectNotificationEvents(observation: NotificationObservation): 
   if (completed !== undefined) events.push(completed)
   const batchAdvanced = detectBatchAdvanced(normalized)
   if (batchAdvanced !== undefined) events.push(batchAdvanced)
+  const orchestratorFailed = detectOrchestratorFailed(normalized)
+  if (orchestratorFailed !== undefined) events.push(orchestratorFailed)
   return events
 }
 
@@ -422,6 +465,56 @@ function detectFailed(observation: NotificationObservation): NotifyEvent | undef
     tickets: ordered.map(toEventTicket),
     verificationFailures: primary.verificationFailures ?? 0,
   }
+}
+
+const ORCHESTRATOR_FAILURE_KINDS: readonly OrchestratorFailureKind[] = [
+  'launch-failed',
+  'run-start-failed',
+  'model-error',
+  'report-missing',
+  'contract-tag-missing',
+]
+
+/**
+ * Detect the notification for the feature's open orchestrator-failure record.
+ *
+ * Every one of the five orchestrator-failure kinds is covered. The event is
+ * separate from `run.failed` (which only reports a verification streak) and
+ * carries no ticket facts: the failure belongs to the feature's orchestrator,
+ * not to one Task. The state version is anchored to the record's own `kind`
+ * and `at`, so re-observing the same record keeps the same version while a
+ * newer failure record notifies again.
+ */
+function detectOrchestratorFailed(observation: NotificationObservation): NotifyEvent | undefined {
+  const failure = observation.orchestratorFailure
+  if (failure === undefined) return undefined
+  const kind = requireOrchestratorFailureKind(failure.kind)
+  const message = requireText(failure.message, 'orchestrator failure message')
+  const at = requireText(failure.at, 'orchestrator failure time')
+  return {
+    kind: 'run.orchestrator-failed',
+    workspace: observation.workspace,
+    feature: observation.feature,
+    stateVersion: `orchestrator-failed:${kind}:${at}`,
+    tickets: [],
+    orchestratorFailure: {
+      kind,
+      message,
+      at,
+      ...(failure.grantId === undefined ? {} : { grantId: failure.grantId }),
+      ...(failure.orchestrator === undefined ? {} : { orchestrator: failure.orchestrator }),
+    },
+  }
+}
+
+function requireOrchestratorFailureKind(value: string): OrchestratorFailureKind {
+  if (!(ORCHESTRATOR_FAILURE_KINDS as readonly string[]).includes(value)) {
+    throw new TypeError(
+      `superagent-workbench: unknown orchestrator failure kind ${JSON.stringify(value)}. `
+        + `Expected one of: ${ORCHESTRATOR_FAILURE_KINDS.join(', ')}.`,
+    )
+  }
+  return value as OrchestratorFailureKind
 }
 
 function normalizeTicket(ticket: NotificationTicketState): NotificationTicketState {

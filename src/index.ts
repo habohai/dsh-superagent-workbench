@@ -49,7 +49,10 @@ import { workspaceRunStateKey } from './workspace-run.js'
 import { createFeatureStateReader, registerFeatureStateTools } from './feature-state-tools.js'
 import { migratePlanningSessionKeys } from './planning-session-migration.js'
 import { NotificationStore } from './notification-store.js'
-import { createEmptyConversationDirectory } from './conversation-directory.js'
+import {
+  configuredFeishuGateway,
+  createFeishuConversationDirectory,
+} from './conversation-directory.js'
 import { createNotifyOperations } from './notify-operations.js'
 import { registerNotifyTools } from './notification-tools.js'
 import { createToolNotifyTransport } from './notification-transport.js'
@@ -139,6 +142,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   registerPortfolio(ctx, shared)
   completeDeferredRegistrations(shared)
 
+  // One-off, idempotent migration of the Session history written before the
+  // fixed-orchestrator model: adopt each feature's most recent legacy
+  // orchestrator as its fixed Session, archive the older orchestrators and
+  // their Workers, and backfill the leftover Sessions of already-archived
+  // features. The migration checks the Host archive set before every call, so
+  // it is safe to run on every startup. A failure only logs: the delegate
+  // path retries the same per-feature migration on demand.
+  try {
+    const migration = await requireWorkspaceRegistration(shared).workspaceOperations.migrateLegacySessions()
+    if (migration.adoptedOrchestrators.length > 0 || migration.archivedSessionIds.length > 0) {
+      ctx.logger.info(
+        'superagent: legacy session migration adopted %d orchestrator(s) and archived %d Session(s)',
+        migration.adoptedOrchestrators.length,
+        migration.archivedSessionIds.length,
+      )
+    }
+  } catch (error) {
+    ctx.logger.warn('superagent: legacy session migration failed: %o', error)
+  }
+
   // Feature state has two read-only entries that share one implementation:
   // the model-facing `superagent_status` tool registered here, and the panel
   // read route's `action=state` (registered with the workspace read route
@@ -154,14 +177,20 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // kinds. Coalescing (03) and quiet hours (05) live in the policy provided
   // below; they publish through this sender.
   //
-  // The conversation directory is the unbound default until a gateway binding
-  // adapter exists, so `on` fails readably and every send reports that it
-  // could not resolve a Session instead of inventing a recipient. The sender
-  // never throws: with no `feishu_send_to_chat` tool (or no owning Agent) it
-  // logs one warning, records no state version and leaves run/ticket state
-  // untouched, so a later attempt can still deliver.
+  // The conversation directory is the read-only Feishu gateway adapter: only
+  // the Portfolio Controller Session's active p2p grant for the gateway's
+  // current bot (habo-assistant's botOpenId) is notifiable. Groups, other
+  // Sessions and other bots stay unbound, and an unreadable gateway state
+  // degrades to unbound instead of throwing. The gateway config is looked up
+  // lazily because the gateway entry may become active after this plugin
+  // applies. The sender never throws: with no `feishu_send_to_chat` tool (or
+  // no owning Agent) it logs one warning, records no state version and leaves
+  // run/ticket state untouched, so a later attempt can still deliver.
   const language = hostLanguage(ctx)
-  const conversationDirectory = createEmptyConversationDirectory()
+  const conversationDirectory = createFeishuConversationDirectory({
+    gatewayConfig: () => configuredFeishuGateway(ctx),
+    controllerSessionId: async () => (await shared.portfolioControllerStore.read()).controller?.sessionId,
+  })
   const notificationStore = new NotificationStore()
   const notificationOperations = createNotifyOperations({
     store: notificationStore,

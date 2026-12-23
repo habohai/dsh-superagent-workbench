@@ -1690,3 +1690,67 @@ test('a dirty requirement worktree names the dirty paths in the run stopMessage 
   assert.match(row.title, /README\.md/)
   assert.match(needYou.text, /notes\.txt/)
 })
+
+test('dispatch no longer holds an overlapping ready ticket: overlapping and disjoint tickets run in parallel', async () => {
+  const provider = nextProvider('write-scope')
+  const gates = Object.fromEntries(['01', '02', '03'].map(number => [
+    `demo/${number}`,
+    deferred(),
+  ]))
+  const starts = []
+  const active = new Set()
+  let maxActive = 0
+  const worker = scriptedWorker(Object.fromEntries(['01', '02', '03'].map(number => [
+    `demo/${number}`,
+    {
+      gates: [gates[`demo/${number}`].promise],
+      onStart(info) {
+        starts.push(info.taskId)
+        active.add(info.taskId)
+        maxActive = Math.max(maxActive, active.size)
+      },
+      onEnd(info) {
+        active.delete(info.taskId)
+      },
+    },
+  ])))
+  const plan = ['01', '02', '03'].map(number => runPlan('demo', number))
+  registerAdapter(provider, scriptedMain({
+    mainRunArgs: { action: 'start', plan },
+    worker,
+  }))
+  const { workspace, agent } = await createBoundWorkspaceWithRepos('run-write-scope', ['repo-a'], provider)
+  await writeTicket(workspace, 'demo', '01-first.md', `${ticketBody('01', 'First')}\n**写范围：** \`src/task-01.ts\`\n`)
+  await writeTicket(workspace, 'demo', '02-second.md', `${ticketBody('02', 'Second')}\n**写范围：** \`src/task-01.ts\`\n`)
+  await writeTicket(workspace, 'demo', '03-third.md', `${ticketBody('03', 'Third')}\n**写范围：** \`src/task-03.ts\`\n`)
+
+  // Readiness is derived from the ticket files before dispatch: the two
+  // tickets sharing src/task-01.ts are both on the ready frontier.
+  const before = await callTool(ctx, agent, TASK_TOOL, { action: 'readiness', feature: 'demo' })
+  assert.equal(before.isError, false, before.text)
+  assert.deepEqual([...before.result.value.ready].sort(), ['demo/01', 'demo/02', 'demo/03'],
+    'overlapping write scopes do not remove a ticket from the ready frontier')
+
+  agent.followup({
+    id: 'write-scope-user',
+    role: 'user',
+    content: [{ type: 'text', text: 'run this feature' }],
+    source: { kind: 'user' },
+  })
+  const idle = agent.whenIdle()
+
+  await waitFor(() => starts.length === 3, 'all three Workers under the default concurrency')
+  assert.deepEqual([...starts].sort(), ['demo/01', 'demo/02', 'demo/03'],
+    'the same-round gate no longer skips the overlapping ticket: all three dispatch')
+  assert.equal(maxActive, 3, 'write-scope overlap adds no scheduling block')
+
+  gates['demo/01'].resolve()
+  gates['demo/02'].resolve()
+  gates['demo/03'].resolve()
+  await idle
+
+  const readTicket = async name => await readFile(join(workspace, '.scratch', 'demo', 'issues', name), 'utf8')
+  for (const name of ['01-first.md', '02-second.md', '03-third.md']) {
+    assert.match(await readTicket(name), /^\*\*Execution:\*\* done$/m, `${name} completed`)
+  }
+})

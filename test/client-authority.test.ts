@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { PortfolioAuthorityFeatureOption } from '../src/client/api.js'
+import { WORKSPACE_PANEL_AUTHORITY_DISPATCH_REASONS } from '../src/panel-read-contract.js'
 import type { WorkspacePanelAuthoritySummary } from '../src/panel-read-contract.js'
+import { en, zh } from '../src/client/messages.js'
+import {
+  createPortfolioRunAuthorityOperations,
+  parsePortfolioAuthorityCommandInput,
+  unionPortfolioRunAuthorityScope,
+} from '../src/portfolio-run-authority-operations.js'
+import { PortfolioRunAuthorityStore } from '../src/portfolio-run-authority.js'
 
 const require = createRequire(import.meta.url)
 
@@ -40,6 +53,7 @@ interface AuthorityRequest {
   action: 'status' | 'options' | 'grant' | 'revoke'
   scope?: AuthorityRecord['scope']
   reason?: string
+  mode?: 'replace' | 'union'
 }
 
 type PanelRole = 'controller' | 'domain-lead' | 'orchestrator' | 'worker' | 'other'
@@ -178,15 +192,60 @@ function createAuthorityHarness(options: {
     if (request.action === 'status') return statusValue()
     if (request.action === 'options') return optionsValue()
     if (request.action === 'grant') {
+      const requestedScope = request.scope ?? { kind: 'all' }
+      if (request.mode === 'union' && record !== undefined && record.status === 'active') {
+        // The real Host unions inside the record write lock; the fake keeps
+        // the same union semantics so the Controller / Domain Lead reload
+        // reads back exactly the updated record.
+        const merged = unionPortfolioRunAuthorityScope(record.scope, requestedScope) as AuthorityRecord['scope']
+        if (JSON.stringify(merged) !== JSON.stringify(record.scope)) {
+          record = { ...record, scope: merged, updatedAt: '2026-12-18T00:30:00.000Z' }
+        }
+        return { status: 'granted', authority: record, message: 'granted' }
+      }
       record = {
         id: 'authority-1',
-        scope: request.scope ?? { kind: 'all' },
+        scope: requestedScope,
         grantedBy: 'human',
         grantedAt: '2026-12-18T00:00:00.000Z',
         updatedAt: '2026-12-18T00:00:00.000Z',
         status: 'active',
       }
       return { status: 'granted', authority: record, message: 'granted' }
+    }
+    if (request.action === 'revoke' && request.scope !== undefined) {
+      const removeScope = request.scope
+      const current = record
+      if (current === undefined || current.status !== 'active' || current.scope.kind !== 'selected'
+        || removeScope.kind !== 'selected') {
+        return {
+          status: 'none',
+          ...(current === undefined ? {} : { authority: current }),
+          message: 'no change',
+        }
+      }
+      const remaining = current.scope.items.filter(item => !removeScope.items.some(
+        removed => removed.workspace === item.workspace && removed.feature === item.feature,
+      ))
+      if (remaining.length === current.scope.items.length) {
+        return { status: 'none', authority: current, message: 'no change' }
+      }
+      if (remaining.length === 0) {
+        record = {
+          ...current,
+          status: 'revoked',
+          revokedAt: '2026-12-18T01:00:00.000Z',
+          revokedBy: 'human',
+          updatedAt: '2026-12-18T01:00:00.000Z',
+        }
+        return { status: 'revoked', authority: record, message: 'revoked' }
+      }
+      record = {
+        ...current,
+        scope: { kind: 'selected', items: remaining },
+        updatedAt: '2026-12-18T00:30:00.000Z',
+      }
+      return { status: 'removed', authority: record, message: 'removed' }
     }
     if (record === undefined) return { status: 'none', message: 'nothing to revoke' }
     record = {
@@ -415,9 +474,164 @@ test('the panel selects a (workspace, feature) pair, grants it, and shows the re
     const status = section.querySelector<HTMLElement>('[data-authority-status]')
     assert.ok(status)
     assert.match(status.textContent ?? '', /Active/u)
-    assert.match(status.textContent ?? '', /\/w\/one · alpha/u)
+    assert.match(status.textContent ?? '', /One\.alpha/u)
     assert.equal(status.getAttribute('data-authority-state'), 'active')
     assert.match(section.textContent ?? '', /Granted the run authority/u)
+  })
+})
+
+test('after a grant every scope pair gets one feedback line: a draft explains why nothing can start', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+      tasks: [{ id: 'alpha/01', number: '01', title: 'Draft ticket', execution: 'draft', stage: 'idle' }],
+      schedulability: { feature: 'alpha', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'beta',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+      tasks: [{ id: 'beta/01', number: '01', title: 'Ready ticket', execution: 'pending', stage: 'idle' }],
+      schedulability: { feature: 'beta', schedulable: true, reason: 'runnable', nextStep: 'none' },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [{ root: '/w/one', title: 'One', features: ['alpha', 'beta'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container, requests, reads }) => {
+    const section = authoritySection(container)
+    const readsBefore = reads.length
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+
+    assert.deepEqual(requests.map(request => request.action), ['grant'],
+      'the grant is the only authority command: no extra status / options command is sent')
+    assert.equal(reads.length, readsBefore + 1,
+      'the only extra read is the existing authority reload that follows a grant')
+
+    const dispatch = section.querySelector<HTMLElement>('[data-authority-dispatch]')
+    assert.ok(dispatch, 'the panel says what this grant will schedule')
+    const rows = Array.from(dispatch.querySelectorAll<HTMLElement>('[data-authority-dispatch-row]'))
+    assert.equal(rows.length, 2, 'one feedback row per (workspace, feature) in the granted scope')
+
+    const alpha = rows.find(row => row.getAttribute('data-authority-dispatch-feature') === 'alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.getAttribute('data-authority-dispatch-workspace'), '/w/one')
+    assert.equal(
+      alpha.querySelector<HTMLElement>('[data-authority-dispatch-pair]')?.textContent,
+      'One.alpha',
+      'the dispatch feedback pair uses the workspace-dispatch short id, not the root',
+    )
+    assert.equal(alpha.getAttribute('data-authority-dispatch-state'), 'no-ready')
+    assert.equal(alpha.getAttribute('data-authority-dispatch-reason'), 'draft')
+    assert.match(alpha.textContent ?? '', /draft/u)
+    assert.match(alpha.textContent ?? '', /finalising/u, 'the draft line says finalising it lets automatic scheduling run')
+
+    const beta = rows.find(row => row.getAttribute('data-authority-dispatch-feature') === 'beta')
+    assert.ok(beta)
+    assert.equal(beta.getAttribute('data-authority-dispatch-state'), 'ready')
+    assert.equal(beta.getAttribute('data-authority-dispatch-reason'), 'ready')
+    assert.match(beta.textContent ?? '', /automatic scheduling will dispatch/u)
+    assert.match(beta.textContent ?? '', /not necessarily immediately/u, 'the copy promises no immediate dispatch')
+
+    // The scope feedback belongs to the granted authority: revoking drops it.
+    const revokeButton = section.querySelector<HTMLButtonElement>('[data-authority-revoke]')
+    assert.ok(revokeButton)
+    await click(revokeButton)
+    assert.equal(section.querySelector('[data-authority-dispatch]'), null)
+  })
+})
+
+test('the post-grant feedback distinguishes draft, blocked, all done and no spec in zh', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'draft-one',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 0 },
+      tasks: [{ id: 'draft-one/01', number: '01', title: 'Draft', execution: 'draft', stage: 'idle' }],
+      schedulability: { feature: 'draft-one', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'blocked-one',
+      hasSpec: true,
+      stage: 'stalled',
+      flags: ['blocked'],
+      counts: { total: 1, done: 0, blocked: 1, ready: 0 },
+      schedulability: { feature: 'blocked-one', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'done-one',
+      hasSpec: true,
+      stage: 'done',
+      flags: [],
+      counts: { total: 2, done: 2, blocked: 0, ready: 0 },
+      schedulability: { feature: 'done-one', schedulable: false, reason: 'no-ready-ticket', nextStep: 'advance-tickets' },
+    },
+    {
+      name: 'spec-less',
+      hasSpec: false,
+      stage: 'empty',
+      flags: [],
+      counts: { total: 0, done: 0, blocked: 0, ready: 0 },
+      schedulability: { feature: 'spec-less', schedulable: false, reason: 'spec-missing', nextStep: 'write-spec' },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: ['draft-one', 'blocked-one', 'done-one', 'spec-less'],
+      featureStates: states,
+    }],
+  })
+  await withPanel(harness, { t: translator(zh) }, async ({ container }) => {
+    const section = authoritySection(container)
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+
+    const rows = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-dispatch-row]'))
+    assert.equal(rows.length, 4)
+    const byFeature = new Map(rows.map(row => [row.getAttribute('data-authority-dispatch-feature'), row]))
+    assert.equal(byFeature.get('draft-one')?.getAttribute('data-authority-dispatch-reason'), 'draft')
+    assert.equal(byFeature.get('blocked-one')?.getAttribute('data-authority-dispatch-reason'), 'blocked')
+    assert.equal(byFeature.get('done-one')?.getAttribute('data-authority-dispatch-reason'), 'all-done')
+    assert.equal(byFeature.get('spec-less')?.getAttribute('data-authority-dispatch-reason'), 'spec-missing')
+    assert.match(byFeature.get('draft-one')?.textContent ?? '', /仍是 draft 未定稿/u)
+    assert.match(byFeature.get('blocked-one')?.textContent ?? '', /张票被 blocked/u)
+    assert.match(byFeature.get('done-one')?.textContent ?? '', /票已全部 done/u)
+    assert.match(byFeature.get('spec-less')?.textContent ?? '', /还没有 spec\.md/u)
+  })
+})
+
+test('an older Host without featureStates still gets one unknown-state feedback line per scope pair', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+
+    const rows = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-dispatch-row]'))
+    assert.deepEqual(
+      rows.map(row => row.getAttribute('data-authority-dispatch-feature')).sort(),
+      ['alpha', 'beta', 'gamma'],
+      'the all scope covers every known feature of every Workspace option',
+    )
+    for (const row of rows) {
+      assert.equal(row.getAttribute('data-authority-dispatch-state'), 'unknown')
+      assert.equal(row.getAttribute('data-authority-dispatch-reason'), 'unknown')
+      assert.match(row.textContent ?? '', /Cannot tell whether it will be scheduled/u)
+    }
   })
 })
 
@@ -436,7 +650,7 @@ test('the panel shows a scope chosen by the human command and revokes the active
     const status = section.querySelector<HTMLElement>('[data-authority-status]')
     assert.ok(status)
     assert.match(status.textContent ?? '', /Active/u)
-    assert.match(status.textContent ?? '', /\/w\/two · gamma/u, 'the command-selected scope is visible in the panel')
+    assert.match(status.textContent ?? '', /Two\.gamma/u, 'the command-selected scope is visible in the panel')
 
     // The form is initialized from the record, so the selected pair is checked.
     const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
@@ -838,6 +1052,15 @@ test('the Domain Lead sees a read-only run-authority summary for only its own Wo
     assert.ok(line)
     assert.match(line.textContent ?? '', /scope selected/u)
     assert.match(line.textContent ?? '', /alpha/u)
+    const featureList = line.querySelector<HTMLElement>('[data-authority-domain-lead-scope-list]')
+    assert.ok(featureList, 'the Domain Lead scope renders as a list')
+    assert.equal(featureList.tagName, 'UL')
+    assert.deepEqual(
+      Array.from(featureList.querySelectorAll<HTMLElement>('[data-authority-domain-lead-scope-item]'))
+        .map(item => item.textContent),
+      ['alpha'],
+      'the authorised feature reads as its own list item',
+    )
     assert.match(line.textContent ?? '', /human/u)
     assert.match(line.textContent ?? '', /2026-12-20T03:00:00\.000Z/u)
     assert.equal(line.textContent?.includes('beta'), false, 'an ungranted feature of this Workspace is not listed as authorised')
@@ -872,6 +1095,12 @@ test('the Domain Lead summary names every own Workspace feature for an all-featu
     assert.match(line.textContent ?? '', /scope all/u)
     assert.match(line.textContent ?? '', /alpha/u)
     assert.match(line.textContent ?? '', /beta/u)
+    assert.deepEqual(
+      Array.from(line.querySelectorAll<HTMLElement>('[data-authority-domain-lead-scope-item]'))
+        .map(item => item.textContent),
+      ['alpha', 'beta'],
+      'every own Workspace feature gets its own list item',
+    )
     assert.equal(summary.textContent?.includes('gamma'), false, 'another Workspace feature is never shown')
   })
 })
@@ -1156,9 +1385,10 @@ test('the orchestrator workbench is a read-only view of its own run with its own
     runStatus: 'running',
     progress: { done: 1, total: 2 },
     tickets: [
-      roleViewTicket('demo/01', 'done', 'ended'),
+      roleViewTicket('demo/01', 'pending', 'idle'),
       roleViewTicket('demo/02', 'running', 'working'),
-      roleViewTicket('demo/04', 'dropped', 'ended'),
+      roleViewTicket('demo/04', 'done', 'ended'),
+      roleViewTicket('demo/05', 'dropped', 'ended'),
     ],
   }
   await withPanel(harness, { role: 'orchestrator', t: zh, view }, async ({ container, reads, requests }) => {
@@ -1174,10 +1404,22 @@ test('the orchestrator workbench is a read-only view of its own run with its own
     assert.match(section.textContent ?? '', /demo\/01/u)
     assert.match(section.textContent ?? '', /demo\/02/u)
     assert.match(section.textContent ?? '', /demo\/04/u)
+    assert.match(section.textContent ?? '', /demo\/05/u)
     assert.match(section.textContent ?? '', /已取消/u,
       'a dropped ticket reads as a human cancellation, not as raw English state')
     assert.match(section.textContent ?? '', /Ticket progress: 1\/2|票进度：1\/2/u)
-    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 3)
+    assert.equal(container.querySelectorAll('[data-role-view-ticket]').length, 4)
+    const orderedTickets = Array.from(container.querySelectorAll<HTMLElement>('[data-role-view-ticket]'))
+      .map(node => node.getAttribute('data-role-view-ticket'))
+    assert.deepEqual(
+      orderedTickets,
+      ['demo/02', 'demo/01', 'demo/05', 'demo/04'],
+      'Run detail ticket progress puts non-terminal tickets first (number descending), then done/dropped (number descending)',
+    )
+    assert.ok(
+      orderedTickets.indexOf('demo/01') < orderedTickets.indexOf('demo/04'),
+      'a lower-numbered pending ticket still sorts above a done ticket',
+    )
     assert.equal(
       container.querySelectorAll('button, input, select, textarea').length,
       0,
@@ -1277,4 +1519,669 @@ test('the other Session workbench is one hint plus Open Portfolio Controller and
     assert.deepEqual(reads, [], 'an ordinary Session never reads authority')
     assert.equal(requests.length, 0, 'an ordinary Session writes no authority command')
   })
+})
+
+
+test('the post-grant dispatch copy exists in both languages for every reason', () => {
+  const enMessages = en as Record<string, string>
+  const zhMessages = zh as Record<string, string>
+  for (const key of [
+    'authority.dispatch.title',
+    'authority.dispatch.empty',
+    'authority.dispatch.ready',
+    'authority.dispatch.noReady',
+    'authority.dispatch.unknown',
+  ]) {
+    assert.ok(enMessages[key], `en has ${key}`)
+    assert.ok(zhMessages[key], `zh has ${key}`)
+  }
+  for (const reason of WORKSPACE_PANEL_AUTHORITY_DISPATCH_REASONS) {
+    // A ready pair renders the full `authority.dispatch.ready` sentence, not
+    // a bare reason fragment, so it has no `reason.ready` key of its own.
+    if (reason === 'ready') continue
+    const key = `authority.dispatch.reason.${reason}`
+    assert.ok(enMessages[key], `en has ${key}`)
+    assert.ok(zhMessages[key], `zh has ${key}`)
+  }
+  assert.match(enMessages['authority.dispatch.ready'], /automatic scheduling will dispatch/u)
+  assert.match(enMessages['authority.dispatch.ready'], /not necessarily immediately/u)
+  assert.match(zhMessages['authority.dispatch.ready'], /自动调度派发/u)
+  assert.match(zhMessages['authority.dispatch.ready'], /不承诺立即/u)
+})
+
+test('an archived featureState is never listed as an authority option, and its tickets stay off the ticket board', async () => {
+  const states: PortfolioAuthorityFeatureOption[] = [
+    {
+      name: 'archived-one',
+      hasSpec: true,
+      stage: 'done',
+      flags: ['archived'],
+      counts: { total: 1, done: 1, blocked: 0, ready: 0 },
+      tasks: [
+        { id: 'archived-one/01', number: '01', title: 'Archived ticket', execution: 'running', stage: 'working' },
+      ],
+    },
+    {
+      name: 'alpha',
+      hasSpec: true,
+      stage: 'ready',
+      flags: [],
+      counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+    },
+  ]
+  const harness = createAuthorityHarness({
+    workspaces: [{ root: '/w/one', title: 'One', features: ['archived-one', 'alpha'], featureStates: states }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.ok(selectedRadio)
+    await click(selectedRadio)
+
+    assert.equal(section.querySelector('[data-authority-feature-row="archived-one"]'), null,
+      'an archived feature never appears in the authority feature list')
+    assert.equal(section.querySelector('[data-authority-feature="archived-one"]'), null)
+    assert.ok(section.querySelector('[data-authority-feature-row="alpha"]'),
+      'the active neighbour keeps its normal row')
+    assert.equal(container.querySelector('[data-ticket-stage-row="archived-one/01"]'), null,
+      'the ticket board skips an archived featureState')
+    assert.equal(container.querySelector('[data-schedulability-row="archived-one"]'), null,
+      'the schedulability list skips an archived featureState')
+  })
+})
+
+test('the granted scope renders as a one-pair-per-line list using the workspace-dispatch short id', async () => {
+  const root = '/Users/habo.hai/zdtc/code/ai-platform/feat-superagent-v2'
+  const initial: AuthorityRecord = {
+    id: 'authority-short-id',
+    scope: {
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'agent-robustness' },
+        { workspace: root, feature: 'environment-panel' },
+      ],
+    },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{
+      root,
+      title: 'feat-superagent-v2',
+      features: ['agent-robustness', 'environment-panel'],
+    }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const status = authoritySection(container).querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    const text = status.textContent ?? ''
+    const list = status.querySelector<HTMLElement>('[data-authority-scope-list]')
+    assert.ok(list, 'the granted scope renders as a list')
+    assert.equal(list.tagName, 'UL')
+    const items = Array.from(list.querySelectorAll<HTMLElement>('[data-authority-scope-item]'))
+    assert.deepEqual(
+      items.map(item => item.textContent),
+      ['feat-superagent-v2.agent-robustness', 'feat-superagent-v2.environment-panel'],
+      `each scope pair reads as the same short id /workspace-dispatch accepts: ${text}`,
+    )
+    assert.equal(items.every(item => item.tagName === 'LI'), true, 'one (workspace, feature) pair per list item')
+    assert.equal(
+      text.includes('feat-superagent-v2.agent-robustness · feat-superagent-v2.environment-panel'),
+      false,
+      'the scope is no longer a single ` · `-joined string',
+    )
+    assert.equal(text.includes(root), false, 'the granted scope no longer repeats the long absolute root')
+  })
+})
+
+test('a missing Workspace title falls back to the root in the authority scope', async () => {
+  const initial: AuthorityRecord = {
+    id: 'authority-missing-title',
+    scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'alpha' }] },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [{ root: '/w/one', title: '', features: ['alpha'] }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const status = authoritySection(container).querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    assert.ok(
+      (status.textContent ?? '').includes('/w/one.alpha'),
+      'without a title the pair falls back to the canonical root',
+    )
+    assert.equal(status.textContent?.includes('One.'), false)
+  })
+})
+
+test('duplicate Workspace titles fall back to the root in the authority scope and dispatch feedback', async () => {
+  const initial: AuthorityRecord = {
+    id: 'authority-duplicate-title',
+    scope: {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'alpha' },
+        { workspace: '/w/two', feature: 'beta' },
+      ],
+    },
+    grantedBy: 'human',
+    grantedAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    status: 'active',
+  }
+  const harness = createAuthorityHarness({
+    initial,
+    workspaces: [
+      { root: '/w/one', title: 'Same', features: ['alpha'] },
+      { root: '/w/two', title: 'Same', features: ['beta'] },
+    ],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const status = section.querySelector<HTMLElement>('[data-authority-status]')
+    assert.ok(status)
+    const text = status.textContent ?? ''
+    const items = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-scope-item]'))
+      .map(item => item.textContent)
+    assert.deepEqual(items, ['/w/one.alpha', '/w/two.beta'],
+      `two same-named Workspaces keep their roots, one list item per pair: ${text}`)
+    assert.equal(text.includes('/w/one.alpha · /w/two.beta'), false, 'the roots are not joined into one line')
+    assert.equal(text.includes('Same.alpha'), false, 'an ambiguous title is never shown as a short id')
+
+    const grantButton = section.querySelector<HTMLButtonElement>('[data-authority-grant]')
+    assert.ok(grantButton)
+    await click(grantButton)
+    const pairs = Array.from(section.querySelectorAll<HTMLElement>('[data-authority-dispatch-pair]'))
+      .map(pair => pair.textContent)
+    assert.deepEqual(pairs, ['/w/one.alpha', '/w/two.beta'])
+  })
+})
+
+test('the schedulability heading shows only the Workspace title, never its root', async () => {
+  const harness = createAuthorityHarness({
+    workspaces: [{
+      root: '/w/one',
+      title: 'One',
+      features: ['alpha'],
+      featureStates: [{
+        name: 'alpha',
+        hasSpec: true,
+        stage: 'ready',
+        flags: [],
+        counts: { total: 1, done: 0, blocked: 0, ready: 1 },
+      }],
+    }],
+  })
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = container.querySelector<HTMLElement>('[data-schedulability]')
+    assert.ok(section, 'the controller schedulability section renders')
+    const workspace = section.querySelector<HTMLElement>('[data-schedulability-workspace="/w/one"]')
+    assert.ok(workspace)
+    assert.equal(
+      workspace.firstElementChild?.textContent?.trim(),
+      'One',
+      'the schedulability heading is the Workspace title only',
+    )
+    assert.equal(
+      section.textContent?.includes('/w/one') ?? false,
+      false,
+      'the schedulability section never repeats the Workspace root',
+    )
+  })
+})
+
+test('the known feature directories legend shows only the Workspace title', async () => {
+  const harness = createAuthorityHarness()
+  await withPanel(harness, {}, async ({ container }) => {
+    const section = authoritySection(container)
+    const selectedRadio = section.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')
+    assert.ok(selectedRadio)
+    await click(selectedRadio)
+    const legends = Array.from(section.querySelectorAll<HTMLElement>('fieldset[data-authority-workspace] > legend'))
+      .map(legend => legend.textContent?.trim())
+    assert.deepEqual(legends, ['One', 'Two'], 'each legend is the Workspace title only')
+    assert.equal(
+      legends.some(legend => legend?.includes('/w/') ?? false),
+      false,
+      'the legend never repeats the Workspace root',
+    )
+  })
+})
+
+test('the scope-list copy exists in both languages and the summaries carry no {scope} placeholder', () => {
+  const enMessages = en as Record<string, string>
+  const zhMessages = zh as Record<string, string>
+  for (const key of ['authority.command.grantedList', 'authority.domainLead.featuresLabel']) {
+    assert.ok(enMessages[key], `en has ${key}`)
+    assert.ok(zhMessages[key], `zh has ${key}`)
+  }
+  for (const key of ['authority.summary.active', 'authority.summary.revoked']) {
+    assert.equal(key in enMessages, true, `en has ${key}`)
+    assert.equal(key in zhMessages, true, `zh has ${key}`)
+    assert.equal(enMessages[key]?.includes('{scope}') ?? false, false, `en ${key} renders the scope as its own list`)
+    assert.equal(zhMessages[key]?.includes('{scope}') ?? false, false, `zh ${key} renders the scope as its own list`)
+  }
+  for (const key of ['authority.domainLead.line']) {
+    assert.equal(enMessages[key]?.includes('{features}') ?? false, false, `en ${key} renders the features as its own list`)
+    assert.equal(zhMessages[key]?.includes('{features}') ?? false, false, `zh ${key} renders the features as its own list`)
+  }
+})
+
+
+/** One Host-derived authorization need-you row, as the authorizing human sees it. */
+function authorityNeedYouRow(feature: string, workspace: string) {
+  return {
+    id: `authorization:${feature}`,
+    feature,
+    title: `Feature ${feature} needs a run, but no authorization covers it.`,
+    waitsFor: 'blocked',
+    execution: 'blocked',
+    owner: 'human',
+    rowKind: 'derived',
+    workspace,
+  }
+}
+
+test('authorizing a need-you row unions the controller scope and reloads the same record', async () => {
+  const harness = createAuthorityHarness({
+    initial: activeSelectedRecord([
+      { workspace: '/w/one', feature: 'alpha' },
+      { workspace: '/w/two', feature: 'gamma' },
+    ]),
+    workspaces: [
+      { root: '/w/one', title: 'One', features: ['alpha', 'beta', 'gamma'] },
+      { root: '/w/two', title: 'Two', features: ['gamma'] },
+    ],
+  })
+  await withPanel(harness, {
+    role: 'controller',
+    needYou: { workspace: '', tasks: [authorityNeedYouRow('gamma', '/w/one')] },
+  }, async ({ container, requests, reads }) => {
+    const scopeItems = () => Array.from(
+      container.querySelectorAll<HTMLElement>('[data-authority-scope-item]'),
+    ).map(item => item.textContent?.trim())
+    assert.deepEqual(scopeItems(), ['One.alpha', 'Two.gamma'], 'the controller starts with both selected pairs')
+
+    const readsBefore = reads.length
+    const grant = container.querySelector<HTMLButtonElement>(
+      '[data-need-you-authorization-grant="authorization:gamma"]',
+    )
+    assert.ok(grant)
+    await click(grant!)
+
+    const grantRequest = requests.find(request => request.action === 'grant')
+    assert.ok(grantRequest, 'the row authorize reached the authority command')
+    assert.equal(grantRequest.mode, 'union', 'the grant must union, not replace the recorded scope')
+    assert.deepEqual(grantRequest.scope, {
+      kind: 'selected',
+      items: [{ workspace: '/w/one', feature: 'gamma' }],
+    })
+    assert.deepEqual(harness.record()?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'alpha' },
+        { workspace: '/w/two', feature: 'gamma' },
+        { workspace: '/w/one', feature: 'gamma' },
+      ],
+    }, 'both existing pairs stay, including the other Workspace, and the clicked pair is appended')
+    assert.equal(reads.length, readsBefore + 1, 'the controller reloads the authority record once after the union')
+    assert.deepEqual(scopeItems(), ['One.alpha', 'Two.gamma', 'One.gamma'], 'the controller view shows the unioned scope')
+  })
+})
+
+test('the Domain Lead summary reads the same unioned scope after a need-you row authorize', async () => {
+  const harness = createAuthorityHarness({
+    initial: activeSelectedRecord([
+      { workspace: '/w/one', feature: 'alpha' },
+      { workspace: '/w/two', feature: 'gamma' },
+    ]),
+    workspaces: [
+      { root: '/w/one', title: 'One', features: ['alpha', 'beta', 'gamma'] },
+      { root: '/w/two', title: 'Two', features: ['gamma'] },
+    ],
+  })
+  await withPanel(harness, {
+    role: 'domain-lead',
+    domainWorkspaceRoot: '/w/one',
+    overviewWorkspaces: domainLeadOverviewWorkspaces(),
+    needYou: { workspace: '/w/one', tasks: [authorityNeedYouRow('gamma', '/w/one')] },
+  }, async ({ container, requests }) => {
+    const summaryItems = () => Array.from(
+      container.querySelectorAll<HTMLElement>('[data-authority-domain-lead-scope-item]'),
+    ).map(item => item.textContent?.trim())
+    assert.deepEqual(summaryItems(), ['alpha'], 'the Domain Lead starts with only its own authorised feature')
+
+    const grant = container.querySelector<HTMLButtonElement>(
+      '[data-need-you-authorization-grant="authorization:gamma"]',
+    )
+    assert.ok(grant)
+    await click(grant!)
+
+    const grantRequest = requests.find(request => request.action === 'grant')
+    assert.ok(grantRequest)
+    assert.equal(grantRequest.mode, 'union')
+    assert.deepEqual(harness.record()?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: '/w/one', feature: 'alpha' },
+        { workspace: '/w/two', feature: 'gamma' },
+        { workspace: '/w/one', feature: 'gamma' },
+      ],
+    }, 'the other Workspace pair is also kept in the one shared record')
+    assert.deepEqual(summaryItems(), ['alpha', 'gamma'], 'the Domain Lead summary reloads the same unioned record')
+    assert.equal(container.querySelector('[data-authority]'), null, 'the Domain Lead still renders no controller block')
+  })
+})
+
+test('a need-you row authorize does not shrink an all-features controller scope to one pair', async () => {
+  const harness = createAuthorityHarness({
+    initial: { ...activeSelectedRecord([]), scope: { kind: 'all' } },
+    workspaces: [{ root: '/w/one', title: 'One', features: ['alpha', 'beta', 'gamma'] }],
+  })
+  await withPanel(harness, {
+    role: 'controller',
+    needYou: { workspace: '', tasks: [authorityNeedYouRow('gamma', '/w/one')] },
+  }, async ({ container, requests }) => {
+    assert.ok(container.querySelector('[data-authority-scope-fallback]'), 'the controller starts with the all scope')
+    const grant = container.querySelector<HTMLButtonElement>(
+      '[data-need-you-authorization-grant="authorization:gamma"]',
+    )
+    assert.ok(grant)
+    await click(grant!)
+    const grantRequest = requests.find(request => request.action === 'grant')
+    assert.ok(grantRequest)
+    assert.equal(grantRequest.mode, 'union')
+    assert.deepEqual(harness.record()?.scope, { kind: 'all' }, 'the all scope is never shrunk to the clicked pair')
+    assert.ok(container.querySelector('[data-authority-scope-fallback]'), 'the controller still renders the all scope')
+    assert.equal(container.querySelectorAll('[data-authority-scope-item]').length, 0)
+  })
+})
+
+test('revoking a need-you row removes only its pair from the controller scope list', async () => {
+  const harness = createAuthorityHarness({
+    initial: activeSelectedRecord([
+      { workspace: '/w/one', feature: 'alpha' },
+      { workspace: '/w/one', feature: 'gamma' },
+    ]),
+    workspaces: [{ root: '/w/one', title: 'One', features: ['alpha', 'beta', 'gamma'] }],
+  })
+  await withPanel(harness, {
+    role: 'controller',
+    needYou: { workspace: '', tasks: [authorityNeedYouRow('gamma', '/w/one')] },
+  }, async ({ container, requests }) => {
+    const scopeItems = () => Array.from(
+      container.querySelectorAll<HTMLElement>('[data-authority-scope-item]'),
+    ).map(item => item.textContent?.trim())
+    assert.deepEqual(scopeItems(), ['One.alpha', 'One.gamma'])
+
+    const revoke = container.querySelector<HTMLButtonElement>(
+      '[data-need-you-authorization-revoke="authorization:gamma"]',
+    )
+    assert.ok(revoke)
+    await click(revoke!)
+
+    assert.deepEqual(requests.find(request => request.action === 'revoke'), {
+      action: 'revoke',
+      scope: { kind: 'selected', items: [{ workspace: '/w/one', feature: 'gamma' }] },
+    })
+    assert.deepEqual(harness.record()?.scope, {
+      kind: 'selected',
+      items: [{ workspace: '/w/one', feature: 'alpha' }],
+    }, 'alpha stays in the same active record; only gamma was removed')
+    assert.equal(harness.record()?.status, 'active')
+    assert.deepEqual(scopeItems(), ['One.alpha'], 'the controller reloads the narrowed scope')
+    assert.equal(container.querySelector('[data-need-you-action-error]'), null)
+    assert.match(container.querySelector('[data-need-you-action-notice]')?.textContent ?? '', /Removed gamma/u)
+  })
+})
+
+const AUTHORITY_OP_AGENT = { id: 'authority-op-session' } as unknown as Agent
+
+function authorityOpContext(): Context {
+  const events = Array.from({ length: 12 }, (_, index) => ({
+    type: 'command/run',
+    seq: index + 1,
+    data: {
+      commandId: `cmd-union-${index + 1}`,
+      name: 'superagent-authority',
+      source: { kind: 'user' },
+    },
+  }))
+  return {
+    sessionQuery: {
+      async readSession() {
+        return { events }
+      },
+    },
+  } as unknown as Context
+}
+
+/** Run Host-side authority operations against a throwaway DSH_HOME and Workspace. */
+async function withAuthorityOperations(
+  run: (
+    operations: ReturnType<typeof createPortfolioRunAuthorityOperations>,
+    root: string,
+  ) => Promise<void>,
+): Promise<void> {
+  const previousHome = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), 'client-authority-home-'))
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'client-authority-workspace-')))
+  process.env.DSH_HOME = home
+  try {
+    const operations = createPortfolioRunAuthorityOperations(authorityOpContext(), {
+      workspace: {
+        async list() {
+          return {
+            workspaces: [{
+              root,
+              title: 'Fixture',
+              initEligible: false,
+              origin: 'discovered',
+              registered: true,
+            }],
+          }
+        },
+      },
+      store: new PortfolioRunAuthorityStore(),
+    })
+    await run(operations, root)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    await rm(home, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test('the Host union grant adds a pair to the active selected scope, is idempotent and keeps all', async () => {
+  await withAuthorityOperations(async (operations, root) => {
+    const first = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-1',
+      scope: {
+        kind: 'selected',
+        items: [
+          { workspace: root, feature: 'alpha' },
+          { workspace: root, feature: 'beta' },
+        ],
+      },
+    })
+    assert.deepEqual(first.authority.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+      ],
+    })
+
+    const union = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-2',
+      mode: 'union',
+      scope: { kind: 'selected', items: [{ workspace: root, feature: 'gamma' }] },
+    })
+    assert.deepEqual(union.authority.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+        { workspace: root, feature: 'gamma' },
+      ],
+    }, 'the recorded alpha / beta pairs stay and gamma is appended')
+    assert.equal(union.authority.status, 'active')
+    assert.equal(union.authority.id, first.authority.id, 'union augments the recorded record instead of replacing it')
+    assert.equal(union.authority.grantedAt, first.authority.grantedAt)
+
+    const repeated = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-3',
+      mode: 'union',
+      scope: { kind: 'selected', items: [{ workspace: root, feature: 'gamma' }] },
+    })
+    assert.deepEqual(repeated.authority.scope, union.authority.scope, 'the same pair is never appended twice')
+    assert.equal(repeated.authority.updatedAt, union.authority.updatedAt, 'an already covered pair is a true no-op')
+
+    const widened = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-4',
+      mode: 'union',
+      scope: { kind: 'all' },
+    })
+    assert.deepEqual(widened.authority.scope, { kind: 'all' }, 'a union with an all request covers all features')
+
+    const stillAll = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-5',
+      mode: 'union',
+      scope: { kind: 'selected', items: [{ workspace: root, feature: 'gamma' }] },
+    })
+    assert.deepEqual(stillAll.authority.scope, { kind: 'all' }, 'an all scope is never shrunk to one pair')
+    assert.equal(stillAll.authority.updatedAt, widened.authority.updatedAt)
+
+    const status = await operations.status()
+    assert.deepEqual(status.authority?.scope, { kind: 'all' }, 'the read returns the same unioned scope')
+  })
+})
+
+test('the Host scoped revoke removes only the named pair, ignores a missing pair and revokes on the last pair', async () => {
+  await withAuthorityOperations(async (operations, root) => {
+    const granted = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-1',
+      scope: {
+        kind: 'selected',
+        items: [
+          { workspace: root, feature: 'alpha' },
+          { workspace: root, feature: 'beta' },
+          { workspace: root, feature: 'gamma' },
+        ],
+      },
+    })
+    const removed = await operations.revoke({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-2',
+      scope: { kind: 'selected', items: [{ workspace: root, feature: 'gamma' }] },
+    })
+    assert.equal(removed.status, 'removed')
+    assert.equal(removed.authority?.status, 'active')
+    assert.deepEqual(removed.authority?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+      ],
+    }, 'alpha and beta stay in the selected scope')
+    assert.equal(removed.authority?.id, granted.authority.id, 'only the scope changed; the record stays the same grant')
+
+    const missing = await operations.revoke({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-3',
+      scope: { kind: 'selected', items: [{ workspace: root, feature: 'gamma' }] },
+    })
+    assert.equal(missing.status, 'none')
+    assert.deepEqual(missing.authority?.scope, {
+      kind: 'selected',
+      items: [
+        { workspace: root, feature: 'alpha' },
+        { workspace: root, feature: 'beta' },
+      ],
+    }, 'a pair that is not in the scope changes nothing')
+
+    const last = await operations.revoke({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-4',
+      scope: {
+        kind: 'selected',
+        items: [
+          { workspace: root, feature: 'alpha' },
+          { workspace: root, feature: 'beta' },
+        ],
+      },
+    })
+    assert.equal(last.status, 'revoked')
+    assert.equal(last.authority?.status, 'revoked')
+    assert.equal(last.authority?.revokedBy, 'human')
+    assert.notEqual(last.authority?.revokedAt, undefined)
+  })
+})
+
+test('a scoped revoke on an all-features authority is a no-op that keeps all', async () => {
+  await withAuthorityOperations(async (operations, root) => {
+    const granted = await operations.grant({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-1',
+      scope: { kind: 'all' },
+    })
+    const result = await operations.revoke({
+      agent: AUTHORITY_OP_AGENT,
+      commandId: 'cmd-union-2',
+      scope: { kind: 'selected', items: [{ workspace: root, feature: 'alpha' }] },
+    })
+    assert.equal(result.status, 'none')
+    assert.equal(result.authority?.status, 'active')
+    assert.deepEqual(result.authority?.scope, { kind: 'all' })
+    assert.equal(result.authority?.updatedAt, granted.authority.updatedAt)
+  })
+})
+
+test('the authority command grammar accepts a union grant and a scoped revoke but rejects their misuse', () => {
+  assert.deepEqual(
+    parsePortfolioAuthorityCommandInput('{"action":"grant","scope":{"kind":"all"},"mode":"union"}'),
+    { action: 'grant', scope: { kind: 'all' }, mode: 'union' },
+  )
+  assert.deepEqual(
+    parsePortfolioAuthorityCommandInput(JSON.stringify({
+      action: 'revoke',
+      scope: { kind: 'selected', items: [{ workspace: ' /ws/one ', feature: ' alpha ' }] },
+      reason: '  human decision  ',
+    })),
+    {
+      action: 'revoke',
+      scope: { kind: 'selected', items: [{ workspace: '/ws/one', feature: 'alpha' }] },
+      reason: 'human decision',
+    },
+  )
+  assert.throws(
+    () => parsePortfolioAuthorityCommandInput('{"action":"status","mode":"union"}'),
+    /mode is only supported for grant/u,
+  )
+  assert.throws(
+    () => parsePortfolioAuthorityCommandInput('{"action":"grant","scope":{"kind":"all"},"mode":"widen"}'),
+    /mode must be/u,
+  )
+  assert.throws(
+    () => parsePortfolioAuthorityCommandInput('{"action":"revoke","scope":{"kind":"all"}}'),
+    /selected list/u,
+  )
+  assert.throws(
+    () => parsePortfolioAuthorityCommandInput('{"action":"status","scope":{"kind":"all"}}'),
+    /scope is only supported for grant or revoke/u,
+  )
 })

@@ -2,17 +2,20 @@
  * The DSH Session panel's built-in Environment section: three grouped rows for
  * the Workspace repository table.
  *
- * One row per kind, never one row per repository: development repositories
- * carry their branch and clean/dirty state, contract repositories carry the
- * latest contract tag and its commit, and reference repositories only list
- * their names. The data is the Host's read-only `repositories` route; this
+ * One group row per kind: development repositories carry their branch and
+ * clean/dirty state, contract repositories carry the latest contract tag and
+ * its commit, and reference repositories only list their names. A group with
+ * more than one repository starts collapsed to its first repository plus a
+ * count, with a native expand / collapse button that reveals every repository
+ * on its own line; a single-repository group renders unchanged. The data is
+ * the Host's read-only `repositories` route; this
  * module never falls back to the `superagent-workspace` command protocol, so
  * opening or re-rendering the panel never writes a command into the Session
  * timeline. With no repository table (or an unbound/unknown Workspace) the
  * Host returns an empty list and no row is rendered.
  */
 
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import {
   WORKSPACE_REPOSITORIES_CHANGED_EVENT,
   isWorkspaceRepositoriesRead,
@@ -128,6 +131,31 @@ function repositoryText(
   return referenceText(repository)
 }
 
+/** One repository per line: the row detail itself clips a single line. */
+const repositoryItemStyle = {
+  display: 'block',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+} as const
+
+const repositoryToggleStyle = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 2,
+  height: 24,
+  minWidth: 24,
+  margin: -4,
+  padding: 0,
+  border: 0,
+  borderRadius: 'var(--dsw-radius-xs)',
+  background: 'transparent',
+  color: 'inherit',
+  cursor: 'pointer',
+  font: 'inherit',
+} as const
+
 function RepositoryGroupRow({
   group,
   repositories,
@@ -137,6 +165,10 @@ function RepositoryGroupRow({
   repositories: readonly WorkspaceRepositoryState[]
   t: Translator
 }): ReactNode {
+  const [expanded, setExpanded] = useState(false)
+  const detailId = useId()
+  const collapsible = repositories.length > 1
+  const visible = collapsible && !expanded ? repositories.slice(0, 1) : repositories
   const items = repositories.map(repository => repositoryText(group.kind, repository, t)).join(' · ')
   return (
     <div
@@ -148,10 +180,55 @@ function RepositoryGroupRow({
         <span data-row-part="icon" aria-hidden="true">{group.icon}</span>
         <span data-row-part="lines">
           <span data-row-part="content">{t(group.titleKey)}</span>
-          <span data-row-part="detail">{items}</span>
+          <span data-row-part="detail" id={detailId} data-environment-repository-detail="">
+            {visible.map((repository, index) => (
+              <span
+                key={`${repository.repo}-${index}`}
+                data-environment-repository-item=""
+                style={repositoryItemStyle}
+              >
+                {repositoryText(group.kind, repository, t)}
+              </span>
+            ))}
+          </span>
         </span>
       </span>
-      <span data-row-part="trailing">{repositories.length}</span>
+      <span data-row-part="trailing">
+        {collapsible ? (
+          <button
+            type="button"
+            data-environment-repository-toggle=""
+            aria-expanded={expanded}
+            aria-controls={detailId}
+            aria-label={t(expanded ? 'environment.repo.collapse' : 'environment.repo.expand', {
+              count: repositories.length,
+              group: t(group.titleKey),
+            })}
+            onClick={() => setExpanded(value => !value)}
+            style={repositoryToggleStyle}
+          >
+            <span data-environment-repository-count="">{repositories.length}</span>
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+              style={{ transform: expanded ? 'rotate(180deg)' : undefined }}
+            >
+              <path
+                d="m4 6 4 4 4-4"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        ) : (
+          <span data-environment-repository-count="">{repositories.length}</span>
+        )}
+      </span>
     </div>
   )
 }

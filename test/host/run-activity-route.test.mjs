@@ -141,7 +141,7 @@ async function writeJsonState(name, value) {
   await writeFile(join(directory, name), JSON.stringify(value, null, 2), 'utf8')
 }
 
-function progress(pending) {
+function progress(pending, activity) {
   return {
     dispatchedTaskIds: [],
     completedTaskIds: [],
@@ -155,6 +155,7 @@ function progress(pending) {
     pending,
     verificationTaskIds: [],
     closeoutVerifiedRepos: [],
+    ...(activity === undefined ? {} : { activity }),
     wokenRequestIds: [],
   }
 }
@@ -187,6 +188,36 @@ test('the activity read projects this Session\'s runs with the shared state proj
 
   const now = new Date().toISOString()
   const queueStartedAt = new Date(Date.now() - 7_000).toISOString()
+  const progressActivity = [
+    {
+      at: queueStartedAt,
+      requestId: 'request-integrate',
+      phase: 'preparing',
+      text: '[queue] integrate 01 → preparing · 0s elapsed',
+    },
+    {
+      at: now,
+      requestId: 'request-integrate',
+      phase: 'verifying',
+      text: '[queue] integrate 01 → verifying (pnpm check) · 7s elapsed',
+    },
+    {
+      at: now,
+      requestId: 'request-integrate',
+      phase: 'verifying',
+      text: '[queue] 01 output: ✓ 512 tests passed · 7s elapsed',
+    },
+  ]
+  const reviewingActivity = Array.from({ length: 42 }, (_, index) => ({
+    at: now,
+    requestId: 'request-review',
+    phase: 'reviewing',
+    text: `[queue] review line ${index}`,
+  }))
+  // Deliberately older than "reviewing": the run list is newest-updated first,
+  // not alphabetical by feature.
+  const demoUpdatedAt = new Date(Date.now() - 10_000).toISOString()
+
   const records = {
     // The bound Domain Lead's delegated run: owner is the orchestrator Session.
     [`${canonical}\u0000demo`]: {
@@ -197,14 +228,14 @@ test('the activity read projects this Session\'s runs with the shared state proj
       grantId: 'grant-activity-1',
       status: 'waiting-integration',
       startedAt: new Date(Date.now() - 60_000).toISOString(),
-      updatedAt: now,
+      updatedAt: demoUpdatedAt,
       maxConcurrent: 1,
       tasks: {},
       progress: progress([
         { requestId: 'request-integrate', purpose: 'integrate', taskId: '01' },
         { requestId: 'request-queue-missing', purpose: 'verify', taskId: '02' },
         { requestId: 'request-queued', purpose: 'integrate', taskId: '02' },
-      ]),
+      ], progressActivity),
     },
     // Waiting for the overall review: no queue request exists for this wait.
     [`${canonical}\u0000reviewing`]: {
@@ -218,7 +249,10 @@ test('the activity read projects this Session\'s runs with the shared state proj
       updatedAt: now,
       maxConcurrent: 1,
       tasks: {},
-      progress: progress([]),
+      progress: progress([], [
+        ...reviewingActivity,
+        { at: now, requestId: 'request-review', phase: 'reviewing' },
+      ]),
     },
     // Another Session's run in the same Workspace: never shown.
     [`${canonical}\u0000someone-else`]: {
@@ -291,6 +325,7 @@ test('the activity read projects this Session\'s runs with the shared state proj
   const workspaceBefore = await snapshotDirectory(root)
   const dataBefore = await snapshotDirectory(join(host.home, 'data', STATE_DIR))
   const eventCountBefore = (await agent.session.readEvents()).length
+  const turnStartsBefore = (await agent.session.readEvents()).filter(event => event.type === 'turn/start').length
 
   const stateRoute = await readRoute({ sessionId: agent.id, action: 'state' })
   assert.equal(stateRoute.status, 200, stateRoute.text)
@@ -305,6 +340,11 @@ test('the activity read projects this Session\'s runs with the shared state proj
   assert.equal(route.value.workspace, canonical)
   assert.equal(route.value.sessionId, agent.id)
   assert.equal(route.value.runs.length, 2, 'only this Session\'s runs in the bound Workspace, one item per run')
+  assert.deepEqual(
+    route.value.runs.map(run => run.feature),
+    ['reviewing', 'demo'],
+    'the run list stays newest-updated first (reviewing is newer than demo)',
+  )
 
   const demo = route.value.runs.find(run => run.feature === 'demo')
   assert.ok(demo)
@@ -346,16 +386,15 @@ test('the activity read projects this Session\'s runs with the shared state proj
     ],
   })
 
+  assert.deepEqual(
+    demo.activity,
+    progressActivity,
+    'the run record progress.activity reaches the panel read unchanged, including stage changes and output lines',
+  )
+  assert.equal(demo.activity.length, 3)
+
   assert.equal(demo.tickets.length, 2)
   assert.deepEqual(demo.tickets, [
-    {
-      id: 'demo/01',
-      number: '01',
-      title: 'Ticket waiting on integration',
-      execution: 'review',
-      stage: 'working',
-      state: 'waiting',
-    },
     {
       id: 'demo/02',
       number: '02',
@@ -364,7 +403,15 @@ test('the activity read projects this Session\'s runs with the shared state proj
       stage: 'idle',
       state: 'inactive',
     },
-  ])
+    {
+      id: 'demo/01',
+      number: '01',
+      title: 'Ticket waiting on integration',
+      execution: 'review',
+      stage: 'working',
+      state: 'waiting',
+    },
+  ], 'the run ticket rows are newest first: the highest ticket number on top')
   assert.equal('worker' in demo.tickets[0], false, 'ticket rows never carry a Worker name')
 
   const reviewing = route.value.runs.find(run => run.feature === 'reviewing')
@@ -372,6 +419,10 @@ test('the activity read projects this Session\'s runs with the shared state proj
   assert.equal(reviewing.runStatus, 'waiting-review')
   assert.equal(reviewing.status, 'waiting')
   assert.deepEqual(reviewing.waiting, { reason: 'waiting-review', requests: [] })
+  assert.equal(reviewing.activity.length, 40, 'the reader keeps the existing bound of the newest 40 entries')
+  assert.equal(reviewing.activity[0].text, '[queue] review line 2')
+  assert.equal(reviewing.activity.at(-1).text, '[queue] review line 41')
+  assert.equal(reviewing.activity.every(entry => typeof entry.text === 'string'), true, 'a damaged entry is skipped, not rendered')
   assert.deepEqual(reviewing.state, projectionReviewing)
   assert.deepEqual(reviewing.tickets, [{
     id: 'reviewing/01',
@@ -393,6 +444,11 @@ test('the activity read projects this Session\'s runs with the shared state proj
     'no run/queue/state file changed and none was added',
   )
   assert.equal((await agent.session.readEvents()).length, eventCountBefore, 'the activity read logs no events')
+  assert.equal(
+    (await agent.session.readEvents()).filter(event => event.type === 'turn/start').length,
+    turnStartsBefore,
+    'the waiting-progress fallback read never starts a turn',
+  )
   assert.equal(
     (await agent.session.readEvents()).filter(event => event.type === 'command/run').length,
     0,

@@ -34,7 +34,7 @@ import type {
 } from './config.js'
 import type { NotifyEventKind } from './notification-store.js'
 
-/** Short labels accepted in `allow`, mapped to the four real event kinds. */
+/** Short labels accepted in `allow`, mapped to the real event kinds. */
 const QUIET_HOURS_EVENT_ALIASES: Readonly<Record<string, NotifyEventKind>> = {
   'needs-human': 'run.needs-human',
   'run.needs-human': 'run.needs-human',

@@ -10,7 +10,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WorkspaceOperations } from './workspace-operations.js'
 import { notifySchedulingWake } from './scheduling-wake.js'
@@ -42,25 +42,39 @@ import {
 } from './task-tickets.js'
 import {
   conflictingReportNeeds,
+  authorizationNeedYouRow,
   deriveTaskStage,
   deriveWaitingOn,
+  derivedNeedYouRowOwner,
   isWorkerReportEntry,
   latestWorkerReportEntry,
+  needYouOwner,
   needYouRowHint,
   needYouTicketKind,
   orchestratorFailureNeedYouRow,
   runDispatchFailedNeedYouRow,
   runNeedsDecisionNeedYouRow,
 } from './task-stage.js'
-import type { NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
+import type { AuthorizationReadyTask, NeedYouOwner, NeedYouRowKind, TaskBlockedCause, TaskStage, TaskWaitingOn } from './task-stage.js'
+import { markSlotWaiting, runSlotCapacityFacts, runSlotsSaturated } from './task-slot-waits.js'
 import { hostLanguage } from './host-language.js'
 import type { HostLanguage } from './host-language.js'
-import { isFeatureArchiveDirectoryName } from './feature-archive.js'
+import { isFeatureArchiveDirectoryName, isFeatureArchived } from './feature-archive.js'
 import { isVerificationReference } from './task-verification.js'
-import { clearOrchestratorFailures, readOrchestratorFailures } from './orchestrator.js'
+import {
+  clearOrchestratorFailures,
+  materialiseFixedOrchestratorAtFinalisation,
+  readFixedOrchestrator,
+  readOrchestratorFailures,
+} from './orchestrator.js'
+import { PortfolioControllerStore } from './portfolio-controller.js'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { OrchestratorFailureRecord } from './orchestrator.js'
-import { WorkspaceRunStore } from './workspace-run.js'
-import { requestTaskHardStop } from './workspace-run/run-control.js'
+import { WorkspaceRunStore, workspaceRunStateKey } from './workspace-run.js'
+import { IntegrationQueueStore } from './integration-queue.js'
+import { stalledVerifyLockHolders, VerifyLockStore } from './verify-lock.js'
+import type { VerifyLockHolder } from './verify-lock.js'
+import { liveRunControl, requestTaskHardStop } from './workspace-run/run-control.js'
 import type { WorkspaceRunRecord } from './workspace-run.js'
 import { FinalReviewStore, finalReviewStateKey } from './final-review.js'
 import type { FinalReviewRecord } from './final-review.js'
@@ -99,6 +113,12 @@ import type {
 } from './experience-injection.js'
 import { RepairRequestStore } from './repair-requests.js'
 import type { RepairRequestState } from './repair-requests.js'
+import { BatchStore } from './batch-authorization.js'
+import type { BatchRecord } from './batch-authorization.js'
+import { RunGrantStore, activeRunGrant } from './run-grant.js'
+import type { RunGrantState } from './run-grant.js'
+import { PortfolioRunAuthorityStore, runAuthorityCovers } from './portfolio-run-authority.js'
+import type { PortfolioRunAuthorityRecord } from './portfolio-run-authority.js'
 
 /** Stable failure codes for Task operations. */
 export type TaskOperationErrorCode =
@@ -255,15 +275,25 @@ export function partitionFinalisedTasks<T extends Pick<TaskView, 'execution'>>(
 }
 
 /**
- * One `need-you` row: a person-stage Task plus the Host's structural row kind
- * and its one-sentence guidance. `rowKind` and `hint` are additive fields the
- * Client prefers; an older Host simply omits them.
+ * One `need-you` row: a person-stage Task plus the Host's structural row kind,
+ * its one-sentence guidance, and the owner derived from that kind.
+ * `rowKind`, `hint` and `owner` are additive fields the Client prefers; an
+ * older Host simply omits them (the Client then reads the row as `human`).
  */
 export interface NeedYouTaskRow extends TaskView {
   /** Whether the row is a real ticket or derived run / orchestrator state. */
   rowKind: NeedYouRowKind
   /** "Why a person + what to do", generated in the Host language. */
   hint: string
+  /**
+   * Who should act on this row, derived from the row's guidance kind by the
+   * one kind → owner map in `task-stage.ts`: a human decision (a
+   * `needs-decision` ticket, a major repair request, an authorization) or the
+   * Domain Lead's own work (blocked / conflict / ... / other derived rows).
+   * The `orchestrator-failure:<feature>` derived row is the one row-level
+   * exception: it is owned by `human` (see `derivedNeedYouRowOwner`).
+   */
+  owner: NeedYouOwner
 }
 
 /** Input common to read operations. */
@@ -284,6 +314,16 @@ export interface TaskQueryInput {
    * reports the real tickets; every model-facing operation leaves it unset.
    */
   archived?: boolean
+  /**
+   * Worker-slot availability for this read, when the caller already knows it.
+   *
+   * `false` marks every ready pending ticket as waiting on a slot
+   * (`waitingOn: { kind: 'slot', ref: '' }`); `true` keeps them ready. Omitted
+   * derives the fact from the feature's live run record: a saturated
+   * `maxConcurrent` marks the remaining ready pending tickets instead of
+   * leaving them `idle` (never a fake wait when a slot is free).
+   */
+  slotAvailable?: boolean
 }
 
 /** Result of listing a feature's Tasks. */
@@ -310,6 +350,12 @@ export interface TaskProjectionListInput {
 export interface TaskReadinessResult extends TaskListResult {
   ready: string[]
   ineligible: string[]
+  /**
+   * Non-blocking warnings from the readiness derivation. Write scopes no
+   * longer gate scheduling, so a missing or unparseable `**写范围：**` field
+   * produces no warning; the field is kept for callers that read it.
+   */
+  warnings?: string[]
 }
 
 /**
@@ -417,6 +463,21 @@ export const INTEGRATION_REQUEUE_REFERENCE_PREFIX = 'integration-requeue:'
  * latest Worker Report stays the done Report integration needs.
  */
 export const REQUEUE_EXECUTION_STATUS = 'requeued'
+
+/**
+ * Execution `Status` of the readable record the `retry` action appends when a
+ * failed Task is reset to `pending`. It names an explicit retry declaration,
+ * never a Worker Report, so the latest failed Worker Report stays in history.
+ */
+export const RETRY_EXECUTION_STATUS = 'retried'
+
+/**
+ * Prefix of the Execution `Reference` the explicit `retry` action writes. The
+ * suffix names the Feature-qualified Task id and the retry entry's own
+ * Execution number (`retry:<feature>/<NN>#<N>`), so a later retry round never
+ * deduplicates against an earlier one.
+ */
+export const RETRY_REFERENCE_PREFIX = 'retry:'
 
 /**
  * Classify why a `blocked` ticket is blocked from its latest Execution entry.
@@ -533,7 +594,9 @@ export interface TaskNeedYouResult {
   workspace: string
   /**
    * Every person-stage row across all features: real tickets and the synthetic
-   * run / orchestrator rows, each carrying `rowKind` and `hint`.
+   * run / orchestrator rows, each carrying `rowKind`, `hint` and the owner
+   * derived from its kind. When the call passed an `owner` filter, only the
+   * rows of that owner are returned; omitting the filter keeps every row.
    */
   tasks: NeedYouTaskRow[]
 }
@@ -598,6 +661,21 @@ export interface TaskRequeueIntegrationInput extends TaskQueryInput {
   /** What the Domain Lead did to resolve the merge conflict. */
   resolution: string
   /** New task/requirement head, merge commit, verification output, or other proof. */
+  evidence: string
+}
+
+/**
+ * Input for resetting one `failed` Task to `pending` after the failure cause is
+ * fixed. The reason and the evidence are mandatory: they are appended to
+ * `## Executions` as one readable `Status: retried` / `Worker: none` entry, and
+ * the Task returns to the ready frontier without a fake `running` hop. Every
+ * earlier entry, including the failed Worker Report, stays in history.
+ */
+export interface TaskRetryInput extends TaskQueryInput {
+  task: string
+  /** Why the previous failure is fixed (for example the environment recovered). */
+  reason: string
+  /** What proves the cause is fixed: verification output, a commit, an environment check, etc. */
   evidence: string
 }
 
@@ -823,7 +901,12 @@ export interface TaskOperations {
    * through `list` / `readiness` / `read`.
    */
   listForProjection(input: TaskProjectionListInput): Promise<TaskListResult>
-  needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string }): Promise<TaskNeedYouResult>
+  /**
+   * Read every person-stage row. The optional `owner` filter narrows the result
+   * to `human` or `domain-lead` rows; without it the result is the complete
+   * inventory exactly as before.
+   */
+  needYou(input: { agent: Agent; signal?: AbortSignal; workspace?: string; owner?: NeedYouOwner }): Promise<TaskNeedYouResult>
   readiness(input: TaskQueryInput): Promise<TaskReadinessResult>
   read(input: TaskReadInput): Promise<TaskReadResult>
   setExecution(input: TaskSetExecutionInput): Promise<TaskMutationResult>
@@ -833,6 +916,8 @@ export interface TaskOperations {
   resolve(input: TaskResolveInput): Promise<TaskMutationResult>
   /** Declare a conflict-blocked Task's merge conflict resolved and requeue it for integration. */
   requeueIntegration(input: TaskRequeueIntegrationInput): Promise<TaskMutationResult>
+  /** Record why a failed Task is retryable and return it to pending (Worker none, no running hop). */
+  retry(input: TaskRetryInput): Promise<TaskMutationResult>
   /**
    * Drop one Task (a human decision) and cascade its dependents to
    * `blocked(prerequisite-dropped)`; a running target/dependent is hard-stopped
@@ -1349,6 +1434,7 @@ function orchestratorFailureView(
     needs: ['blocked'],
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: derivedNeedYouRowOwner(row.id),
   }
 }
 
@@ -1388,6 +1474,7 @@ function runDispatchFailedView(record: WorkspaceRunRecord, language: HostLanguag
     needs: ['blocked'],
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: needYouOwner('derived'),
   }
 }
 
@@ -1426,6 +1513,161 @@ function runNeedsDecisionView(record: WorkspaceRunRecord, language: HostLanguage
     needs: ['answer'],
     rowKind: row.rowKind,
     hint: row.hint,
+    owner: needYouOwner('derived'),
+  }
+}
+
+/**
+ * Build the synthetic `need-you` Task view for one stalled verify/merge lock
+ * holder. It is derived queue state, never a ticket: the id carries the
+ * holder's request id, and no ticket file is written or changed. The row
+ * disappears when the holder releases the lock (or its queue request settles
+ * and a later acquisition reclaims the orphan).
+ */
+function verifyLockStalledView(holder: VerifyLockHolder, language: HostLanguage): NeedYouTaskRow {
+  const beat = Date.parse(holder.heartbeatAt)
+  const age = Number.isFinite(beat) ? `${Math.max(0, Date.now() - beat)}ms` : 'an unreadable age'
+  const kind = holder.role === 'verify' ? 'verification' : 'merge'
+  const message = `The ${kind} lock for feature ${holder.feature} (task ${holder.task}, request ${holder.requestId}) `
+    + `is stalled: its last heartbeat is ${age} old, past the ${holder.heartbeatTimeoutMs}ms timeout. `
+    + 'A merge or verification waits behind it; the lock is not stolen while the holder is still running. '
+    + 'Inspect the integration queue request and release the holder.'
+  return {
+    id: `verify-lock-stalled:${holder.requestId}`,
+    feature: holder.feature,
+    number: 'lock',
+    title: message,
+    file: '',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [message],
+    errors: [message],
+    stage: 'person',
+    waitsFor: 'blocked',
+    needs: ['blocked'],
+    rowKind: 'derived',
+    hint: needYouRowHint('derived', language),
+    // A stalled lock holder is derived queue state, never a person's decision:
+    // the same derived -> domain-lead mapping as every other run row.
+    owner: needYouOwner('derived'),
+  }
+}
+
+/**
+ * Whether one feature carries the `spec.md` the controller's run checks
+ * require. A feature without a spec cannot be delegated, so it is never an
+ * authorization todo.
+ */
+async function featureHasSpecFile(root: string, feature: string): Promise<boolean> {
+  try {
+    return (await stat(join(root, '.scratch', feature, 'spec.md'))).isFile()
+  } catch {
+    return false
+  }
+}
+
+/** Whether one recorded scope names this pair, whatever the record's status. */
+function authorityScopeNamesPair(
+  authority: PortfolioRunAuthorityRecord | undefined,
+  workspace: string,
+  feature: string,
+): boolean {
+  if (authority === undefined) return false
+  if (authority.scope.kind === 'all') return true
+  return authority.scope.items.some(item => item.workspace === workspace && item.feature === feature)
+}
+
+/**
+ * Whether an effective authorization already covers this pair: the active run
+ * authority scope, a pending / started batch item, or an issued / started run
+ * grant. Exactly the union the controller's `delegate` reads, so a feature is
+ * never reported as "awaiting authorization" while the controller may start it.
+ */
+function authorizationCoversPair(input: {
+  authority: PortfolioRunAuthorityRecord | undefined
+  batches: readonly BatchRecord[]
+  grants: RunGrantState
+  workspace: string
+  feature: string
+}): boolean {
+  if (runAuthorityCovers(input.authority, input.workspace, input.feature)) return true
+  if (input.batches.some(batch => batch.items.some(item => (
+    item.workspace === input.workspace
+    && item.feature === input.feature
+    && (item.status === 'pending' || item.status === 'started')
+  )))) return true
+  return activeRunGrant(input.grants, input.workspace, input.feature) !== undefined
+}
+
+/**
+ * Whether the human already made a no decision for this pair: the recorded
+ * authority was revoked for it, or a batch item for it was explicitly revoked.
+ * A revoked authorization never produces a row again.
+ */
+function authorizationWasRevoked(input: {
+  authority: PortfolioRunAuthorityRecord | undefined
+  batches: readonly BatchRecord[]
+  workspace: string
+  feature: string
+}): boolean {
+  if (input.authority?.status === 'revoked'
+    && authorityScopeNamesPair(input.authority, input.workspace, input.feature)) return true
+  return input.batches.some(batch => batch.items.some(item => (
+    item.workspace === input.workspace
+    && item.feature === input.feature
+    && item.status === 'revoked'
+  )))
+}
+
+/**
+ * Build the derived `authorization` need-you view for one feature that needs
+ * a run but has no effective authorization yet. It is synthetic state, never a
+ * ticket: the id comes from `authorization:<feature>` and no ticket file is
+ * written or changed. The row is `person` and its owner is derived from the
+ * `authorization` guidance kind through the one owner map (human).
+ */
+function authorizationView(input: {
+  feature: string
+  ready: readonly (string | AuthorizationReadyTask)[]
+  language: HostLanguage
+}): NeedYouTaskRow {
+  const row = authorizationNeedYouRow({
+    feature: input.feature,
+    ready: input.ready,
+    language: input.language,
+  })
+  return {
+    id: row.id,
+    feature: row.feature,
+    number: 'authorization',
+    title: row.title,
+    file: '',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: '',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [row.message],
+    errors: [row.message],
+    stage: 'person',
+    waitsFor: row.waitsFor,
+    needs: ['blocked'],
+    rowKind: row.rowKind,
+    hint: row.hint,
+    owner: needYouOwner('authorization'),
   }
 }
 
@@ -1759,21 +2001,65 @@ export function createTaskOperations(
   }
 
   /**
-   * Build the Task views and, when any ticket is blocked, append injection B
-   * to that ticket's existing reason text. The loader is opt-in so a caller
-   * that never reads blocked tickets pays no ledger read at all.
+   * Whether the feature's live run has no free Worker slot for another ready
+   * ticket, derived from the persisted run record's real capacity facts.
+   *
+   * A run record left over from a crashed process is not trusted: only a live
+   * run control of this process marks the slot wait, so a stale record can
+   * never make a ticket look held.
    */
+  async function liveRunSlotSaturation(
+    root: string,
+    feature: string,
+    views: readonly TaskView[],
+  ): Promise<boolean> {
+    if (liveRunControl(root, feature) === undefined) return false
+    try {
+      const state = await new WorkspaceRunStore().read()
+      const record = state.runs[workspaceRunStateKey(root, feature)]
+        ?? Object.values(state.runs).find(candidate => (
+          candidate.workspace === root && candidate.feature === feature
+        ))
+      if (record === undefined) return false
+      return runSlotsSaturated(runSlotCapacityFacts(record, views))
+    } catch (error) {
+      ctx.logger.warn('superagent: reading the live run capacity for the slot wait failed: %o', error)
+      return false
+    }
+  }
+
+  /**
+   * Build the Task views, including the live run's Worker-slot wait, and,
+   * when any ticket is blocked, append injection B to that ticket's existing
+   * reason text. The loader is opt-in so a caller that never reads blocked
+   * tickets pays no ledger read at all.
+   */
+  async function viewsWithWarningsFor(
+    root: string,
+    feature: string,
+    tickets: LoadedTicket[],
+    loadExperience?: () => Promise<ExperienceRecord[]>,
+    slotAvailable?: boolean,
+  ): Promise<{ views: TaskView[]; warnings: string[] }> {
+    let views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
+    if (loadExperience !== undefined && views.some(task => task.execution === 'blocked')) {
+      const records = await loadExperience()
+      if (records.length > 0) views = views.map(task => withBlockedExperience(task, records, language))
+    }
+    const saturated = slotAvailable === false
+      || (slotAvailable === undefined && await liveRunSlotSaturation(root, feature, views))
+    const marked = saturated ? markSlotWaiting(views) : views
+    return { views: marked, warnings: [] }
+  }
+
   async function viewsFor(
     root: string,
     feature: string,
     tickets: LoadedTicket[],
     loadExperience?: () => Promise<ExperienceRecord[]>,
+    slotAvailable?: boolean,
   ): Promise<TaskView[]> {
-    const views = tickets.map(ticket => buildTaskView(ticket, tickets, feature))
-    if (loadExperience === undefined || !views.some(task => task.execution === 'blocked')) return views
-    const records = await loadExperience()
-    if (records.length === 0) return views
-    return views.map(task => withBlockedExperience(task, records, language))
+    return (await viewsWithWarningsFor(root, feature, tickets, loadExperience, slotAvailable)).views
   }
 
   /**
@@ -1824,7 +2110,7 @@ export function createTaskOperations(
         return {
           workspace: root,
           feature,
-          tasks: await viewsFor(root, feature, tickets, experienceLoader(root)),
+          tasks: await viewsFor(root, feature, tickets, experienceLoader(root), input.slotAvailable),
         }
       })
     },
@@ -1851,6 +2137,8 @@ export function createTaskOperations(
     async needYou(input) {
       return await locked(input, async (root) => {
         const tasks: NeedYouTaskRow[] = []
+        /** Archived features are cold storage: no need_you row may name one. */
+        const archivedFeatures = new Set<string>()
         const loadExperience = experienceLoader(root)
         /** Current Task views by id, used by injection B's run rows. */
         const viewById = new Map<string, TaskView>()
@@ -1858,11 +2146,19 @@ export function createTaskOperations(
         const completed = new Set<string>()
         /** Current ticket ids per feature, used to decide run-record convergence. */
         const featureTaskIds = new Map<string, string[]>()
+        /** Features that need a run and carry a spec, checked for authorization below. */
+        const authorizationCandidates: Array<{ feature: string; ready: AuthorizationReadyTask[] }> = []
         for (const name of await featureDirectories(root)) {
           let feature: string
           try {
             feature = normalizeFeature(name)
           } catch {
+            continue
+          }
+          if (await isFeatureArchived(root, feature)) {
+            // Archived features are cold storage: neither a kept ticket nor a
+            // derived run / failure / lock row may resurface in need_you.
+            archivedFeatures.add(feature)
             continue
           }
           let tickets: LoadedTicket[]
@@ -1878,7 +2174,8 @@ export function createTaskOperations(
           for (const task of views) {
             viewById.set(task.id, task)
             if (task.stage !== 'person') continue
-            const hint = needYouRowHint(needYouTicketKind(task), language)
+            const kind = needYouTicketKind(task)
+            const hint = needYouRowHint(kind, language)
             // Injection B: the summary is appended to the existing hint, never
             // a new row. A ticket without matching history keeps the hint
             // byte-identical.
@@ -1889,6 +2186,27 @@ export function createTaskOperations(
               ...task,
               rowKind: 'ticket',
               hint: summary === '' ? hint : `${hint} ${summary}`,
+              owner: needYouOwner(kind),
+            })
+          }
+          // An authorization row is derived only for a feature that needs a
+          // run now (the same shared predicate the controller's delegate and
+          // the auto-scheduler use) and carries the spec.md those checks need.
+          // The ready list keeps each ticket's title and one-line what-to-build
+          // so the person sees which work the decision is about.
+          const readyViews = views.filter(view => view.ready)
+          const ready = readyViews.map(view => view.id)
+          if (featureNeedsRun({ ready, tasks: views }) && await featureHasSpecFile(root, feature)) {
+            authorizationCandidates.push({
+              feature,
+              ready: readyViews.map(view => {
+                const ticket = tickets.find(candidate => candidate.number === view.number)
+                return {
+                  id: view.id,
+                  title: view.title,
+                  whatToBuild: ticket?.parsed.whatToBuild,
+                }
+              }),
             })
           }
         }
@@ -1977,7 +2295,71 @@ export function createTaskOperations(
         } catch (error) {
           ctx.logger.warn('superagent: reading run state for need_you failed: %o', error)
         }
-        return { workspace: root, tasks }
+        // Authorization-class todo: one derived row for each feature that
+        // needs a run but no effective authorization covers — no active run
+        // authority in scope, no pending / started batch item, no issued /
+        // started run grant. A record that was explicitly revoked (an
+        // authority scope or a revoked batch item) never produces a row
+        // again. All three stores are read-only here: need_you never writes
+        // an authorization, a batch or a grant.
+        if (authorizationCandidates.length > 0) {
+          let authorityRecord: PortfolioRunAuthorityRecord | undefined
+          let authorityLoaded = false
+          let batches: BatchRecord[] | undefined
+          let grants: RunGrantState | undefined
+          try {
+            authorityRecord = (await new PortfolioRunAuthorityStore().read()).authority
+            authorityLoaded = true
+          } catch (error) {
+            ctx.logger.warn('superagent: reading the run authority for need_you failed: %o', error)
+          }
+          try {
+            batches = Object.values((await new BatchStore().read()).batches)
+          } catch (error) {
+            ctx.logger.warn('superagent: reading batch authorizations for need_you failed: %o', error)
+          }
+          try {
+            grants = await new RunGrantStore().read()
+          } catch (error) {
+            ctx.logger.warn('superagent: reading run grants for need_you failed: %o', error)
+          }
+          // Without the three authorization records the coverage question
+          // cannot be answered: do not invent either a row or a decision.
+          if (authorityLoaded && batches !== undefined && grants !== undefined) {
+            for (const candidate of authorizationCandidates) {
+              const facts = { authority: authorityRecord, batches, workspace: root, feature: candidate.feature }
+              if (authorizationWasRevoked(facts)) continue
+              if (authorizationCoversPair({ ...facts, grants })) continue
+              tasks.push(authorizationView({
+                feature: candidate.feature,
+                ready: candidate.ready,
+                language,
+              }))
+            }
+          }
+        }
+        // A verify/merge lock whose holder is still running its queue request
+        // but whose heartbeat is past the timeout is stalled: the lock is not
+        // stolen, and this derived row sends a person to the holder.
+        try {
+          const locks = await new VerifyLockStore().read()
+          const queueState = await new IntegrationQueueStore().read()
+          const requests = queueState.workspaces[root]?.requests ?? []
+          for (const holder of stalledVerifyLockHolders({ locks, requests, workspace: root })) {
+            tasks.push(verifyLockStalledView(holder, language))
+          }
+        } catch (error) {
+          ctx.logger.warn('superagent: reading the verify lock for need_you failed: %o', error)
+        }
+        
+        const visible = archivedFeatures.size === 0
+          ? tasks
+          : tasks.filter(task => !archivedFeatures.has(task.feature))
+        const owner = input.owner
+        return {
+          workspace: root,
+          tasks: owner === undefined ? visible : visible.filter(task => task.owner === owner),
+        }
       })
     },
 
@@ -1985,13 +2367,20 @@ export function createTaskOperations(
       const feature = normalizeFeature(input.feature)
       return await locked(input, async (root) => {
         const tickets = await loadTickets(root, feature)
-        const tasks = await viewsFor(root, feature, tickets, experienceLoader(root))
+        const { views: tasks, warnings } = await viewsWithWarningsFor(
+          root,
+          feature,
+          tickets,
+          experienceLoader(root),
+          input.slotAvailable,
+        )
         return {
           workspace: root,
           feature,
           tasks,
           ready: tasks.filter(task => task.ready).map(task => task.id),
           ineligible: tasks.filter(task => task.eligibility === 'ineligible').map(task => task.id),
+          ...(warnings.length === 0 ? {} : { warnings }),
         }
       })
     },
@@ -2090,6 +2479,17 @@ export function createTaskOperations(
             { from: current, to: state },
           )
         }
+        if (current === 'failed' && state === 'pending') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is failed and cannot go straight to pending through set_execution; `
+              + 'record why the failure is fixed and its evidence with the superagent_task "retry" action. '
+              + 'It appends an Execution entry (Status: retried, Worker: none) and returns the Task to pending '
+              + 'without a fake running hop. '
+              + `Allowed from failed: ${allowedTargets(current).join(', ')}.`,
+            { from: current, to: state },
+          )
+        }
         if (current !== state && !isLegalTransition(current, state)) {
           throw new TaskOperationError(
             'invalid-transition',
@@ -2099,6 +2499,10 @@ export function createTaskOperations(
                 ? ' A Task blocked by a merge conflict is requeued for integration with the superagent_task '
                   + '"requeue_integration" action after the Domain Lead resolves the conflict; a verification-failed '
                   + 'blocked Task is re-verified by the integrate action. Never fake a running hop.'
+                : '')
+              + (current === 'failed'
+                ? ' A failed Task is reset to pending with the superagent_task "retry" action after the cause is '
+                  + 'fixed; never fake a running hop.'
                 : ''),
             { from: current, to: state },
           )
@@ -2143,6 +2547,51 @@ export function createTaskOperations(
           && nextExecution !== current
           && (nextExecution === 'blocked' || nextExecution === 'needs-decision')) {
           signalPersonState(root, feature, updated.number, nextExecution)
+        }
+        if (changed && current === 'draft' && nextExecution === 'pending') {
+          // The feature's first finalisation actually creates its fixed Run
+          // Orchestrator Session: a named child of the live Portfolio
+          // Controller, observable before any delegate. One Session per
+          // feature, reused by every later run. A failure here must not undo
+          // the finalised ticket; the first delegate then materialises the
+          // reserved Session on demand (the fallback path).
+          try {
+            const existing = await readFixedOrchestrator(root, feature)
+            if (existing?.spawnedAt === undefined) {
+              const controller = (await new PortfolioControllerStore().read()).controller
+              let parent: Agent | undefined
+              if (controller === undefined) {
+                ctx.logger.warn(
+                  'superagent: no Portfolio Controller Session exists yet; the fixed orchestrator for %s stays reserved and named for the first delegate',
+                  feature,
+                )
+              } else {
+                parent = ctx.agents.get(SessionId(controller.sessionId))
+                if (parent === undefined) {
+                  const resolved = await ctx.sessionController.resolveAgent(SessionId(controller.sessionId))
+                  if ('error' in resolved) {
+                    ctx.logger.warn(
+                      'superagent: resuming the Portfolio Controller Session to create the fixed orchestrator of %s failed: %o',
+                      feature,
+                      resolved.error,
+                    )
+                  } else {
+                    parent = resolved.agent
+                  }
+                }
+              }
+              // Even without a controller, record the fixed id and its name;
+              // the first delegate then materialises the Session on demand.
+              await materialiseFixedOrchestratorAtFinalisation({
+                ctx,
+                workspace: root,
+                feature,
+                ...(parent === undefined ? {} : { parent }),
+              })
+            }
+          } catch (error) {
+            ctx.logger.warn('superagent: creating the fixed orchestrator session at first finalisation failed: %o', error)
+          }
         }
         if (changed && nextExecution !== current) {
           signalSchedulingWake(root, feature, updated.number, nextExecution === 'draft'
@@ -2372,6 +2821,81 @@ export function createTaskOperations(
         // is never implied by a fabricated run, and no `running` hop is written.
         const content = writeExecutionState(appended.content, {
           execution: 'review',
+          worker: 'none',
+          reports: appended.reports,
+        })
+        const changed = content !== ticket.content
+        if (changed) await writeAtomic(ticket.filePath, content)
+        const refreshed = await loadTickets(root, feature)
+        const updated = refreshed.find(candidate => candidate.filePath === ticket.filePath)
+        if (updated === undefined) {
+          throw new TaskOperationError('task-not-found', `Task ${feature}/${ticket.number} disappeared after writing.`)
+        }
+        if (changed) signalSchedulingWake(root, feature, updated.number, 'ticket-state')
+        return {
+          workspace: root,
+          feature,
+          task: buildTaskView(updated, refreshed, feature),
+          changed,
+          execution: appended.entry.execution,
+        }
+      })
+    },
+
+    async retry(input) {
+      const feature = normalizeFeature(input.feature)
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+      if (reason === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty reason is required: it is appended under ## Executions as why the failed Task can be retried '
+            + '(for example that the failure cause is fixed or the environment recovered).',
+        )
+      }
+      const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+      if (evidence === '') {
+        throw new TaskOperationError(
+          'invalid-request',
+          'A non-empty evidence reference is required (for example verification output, a commit, or an environment '
+            + 'check): without it the retry records no proof that the failure cause is fixed.',
+        )
+      }
+      if (input.task === undefined) {
+        throw new TaskOperationError('invalid-task-id', 'Task id is required for retry.')
+      }
+      return await locked(input, async (root) => {
+        const tickets = await loadTickets(root, feature)
+        const ticket = resolveTicket(tickets, feature, input.task)
+        const current = ticket.parsed.execution ?? DEFAULT_EXECUTION_STATE
+        if (!validStates.includes(current)) {
+          throw new TaskOperationError(
+            'invalid-execution-state',
+            `Task ${feature}/${ticket.number} has an invalid execution state ${JSON.stringify(current)}; fix the ticket before retrying it.`,
+          )
+        }
+        if (current !== 'failed') {
+          throw new TaskOperationError(
+            'invalid-transition',
+            `Task ${feature}/${ticket.number} is ${current}, not failed; only a failed Task can be retried.`,
+            { from: current, to: 'pending' },
+          )
+        }
+        const taskId = `${feature}/${ticket.number}`
+        const nextExecution = ticket.parsed.executionEntries
+          .reduce((max, entry) => Math.max(max, entry.execution), 0) + 1
+        const time = new Date().toISOString()
+        const appended = appendExecutionReport(ticket.content, {
+          status: RETRY_EXECUTION_STATUS,
+          worker: 'none',
+          summary: reason,
+          reference: `${RETRY_REFERENCE_PREFIX}${taskId}#${nextExecution}`,
+          verification: [evidence],
+          time,
+        })
+        // The readable record comes first, then the state flip: the reset is
+        // never implied by an invented run, and no `running` hop is written.
+        const content = writeExecutionState(appended.content, {
+          execution: 'pending',
           worker: 'none',
           reports: appended.reports,
         })

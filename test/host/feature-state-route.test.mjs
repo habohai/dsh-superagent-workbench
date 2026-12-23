@@ -193,8 +193,13 @@ test('superagent_status and the read route state action return the same projecti
   const projected = viaTool.result.value
   assert.deepEqual(
     Object.keys(projected).sort(),
-    ['archived', 'features', 'hygiene', 'sessions', 'workspace'],
+    ['archived', 'features', 'hygiene', 'sessions', 'verify', 'workspace'],
   )
+  // The fixture has no .scratch/verify-config.json and the default profile
+  // verify.repos is empty: the state says so and carries the DL reminder.
+  assert.equal(projected.verify?.status, 'unconfigured')
+  assert.equal(projected.verify?.unconfigured, true)
+  assert.match(projected.verify?.reminder ?? '', /Domain Lead/)
   assert.deepEqual(
     projected.hygiene,
     { count: 1 },
@@ -407,6 +412,40 @@ test('a same-Workspace Depends on makes the dependent waiting until the provider
   await writeFeature(root, 'provider', [
     { number: '01', title: 'Provider task', execution: 'done' },
   ])
+
+  // A controller-owned run can finish `completed` without an overall review
+  // pass (the review gate only applies to delegated orchestrator runs). The
+  // completed record alone must leave the dependent waiting.
+  const runsPath = join(host.home, 'data', STATE_DIR, 'runs.json')
+  await mkdir(dirname(runsPath), { recursive: true })
+  let runs = { version: 1, sessions: {}, runs: {}, leases: {} }
+  try {
+    runs = JSON.parse(await readFile(runsPath, 'utf8'))
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) throw error
+  }
+  runs.runs[`${canonical}\u0000provider`] = {
+    workspace: canonical,
+    feature: 'provider',
+    planningSessionId: 'main-controller',
+    owner: 'main-controller',
+    status: 'completed',
+    startedAt: '2026-12-18T00:00:00.000Z',
+    updatedAt: '2026-12-18T00:00:00.000Z',
+    maxConcurrent: 1,
+    tasks: {},
+  }
+  await writeFile(runsPath, `${JSON.stringify(runs)}\n`, 'utf8')
+  const completedOnly = await callTool(ctx, agent, STATUS_TOOL, {})
+  assert.equal(completedOnly.isError, false, completedOnly.text)
+  const completedDependent = completedOnly.result.value.features.find(feature => feature.feature === 'dependent')
+  assert.equal(completedDependent.stage, 'waiting')
+  assert.equal(completedDependent.schedulability.reason, 'dependency-waiting')
+  assert.equal(completedDependent.schedulability.dependency.state, 'waiting')
+  assert.deepEqual(completedDependent.schedulability.dependency.providers, [
+    { feature: 'provider', done: 1, total: 1 },
+  ])
+
   const reviewsPath = join(host.home, 'data', STATE_DIR, 'reviews.json')
   await mkdir(dirname(reviewsPath), { recursive: true })
   let reviews = { version: 1, reviews: {} }
