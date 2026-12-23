@@ -43,6 +43,26 @@ interface CommandResult {
   text?: string
 }
 
+/** A draft ticket with no execution history yet. */
+const DRAFT_TICKET = `# 01: Build widget
+
+**What to build:** Build the header widget.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Execution:** draft
+**Worker:** none
+**Reports:** none
+
+- [ ] Preserve this checklist item
+
+## Executions
+
+<!-- Execution reports append below this line. -->
+`
+
 interface AnswerCommandFixture {
   root: string
   ticketPath: string
@@ -58,13 +78,16 @@ interface AnswerCommandFixture {
  * A bound Domain Lead over a temporary Workspace and DSH home, with the real
  * `superagent-workspace` command handler registered from `src/command.ts`.
  */
-async function fixture(label: string): Promise<AnswerCommandFixture> {
+async function fixture(
+  label: string,
+  ticketContent: string = NEEDS_DECISION_TICKET,
+): Promise<AnswerCommandFixture> {
   const previousHome = process.env.DSH_HOME
   const home = await mkdtemp(join(tmpdir(), `${label}-`))
   const root = join(home, 'workspace')
   await mkdir(join(root, '.scratch', 'demo', 'issues'), { recursive: true })
   const ticketPath = join(root, '.scratch', 'demo', 'issues', '01-build.md')
-  await writeFile(ticketPath, NEEDS_DECISION_TICKET, 'utf8')
+  await writeFile(ticketPath, ticketContent, 'utf8')
   process.env.DSH_HOME = home
   const ctx = {
     logger: { warn() {} },
@@ -255,5 +278,191 @@ test('the workspace command grammar accepts answer-task and nothing else carries
   assert.throws(
     () => parseWorkspaceCommandInput('{"action":"answer-task","feature":"demo","task":"demo/01","answer":"Yes","path":"/w/one"}'),
     /answer-task accepts only/u,
+  )
+})
+
+
+test('finalise-ticket moves a draft ticket to pending through the TaskOperations.setExecution path', async () => {
+  const f = await fixture('finalise-ticket-command', DRAFT_TICKET)
+  try {
+    const before = await f.tasks.list({ agent: f.agent, feature: 'demo' })
+    assert.equal(before.tasks[0]!.execution, 'draft')
+    assert.equal(before.tasks[0]!.ready, false, 'a draft ticket is not on the ready frontier')
+
+    const result = await f.run(JSON.stringify({
+      action: 'finalise-ticket',
+      feature: 'demo',
+      task: 'demo/01',
+      workspace: f.root,
+    }))
+    assert.equal(result.kind, 'success', result.text)
+    const value = JSON.parse(result.text ?? '{}') as {
+      feature: string
+      task: { id: string; execution: string; ready: boolean; stage: string }
+      changed: boolean
+    }
+    assert.equal(value.feature, 'demo')
+    assert.equal(value.task.id, 'demo/01')
+    assert.equal(value.task.execution, 'pending', '定稿 leaves the draft execution')
+    assert.equal(value.task.stage, 'idle')
+    assert.equal(value.task.ready, true, 'the finalised ticket is schedulable')
+    assert.equal(value.changed, true)
+    assert.equal(f.boundWorkspace, f.root, 'the explicit Workspace root reaches the bound TaskOperations')
+
+    const content = await readFile(f.ticketPath, 'utf8')
+    assert.match(content, /^\*\*Execution:\*\* pending$/m)
+    assert.equal(content.includes('## Executions'), true, '定稿 appends no invented execution record')
+
+    const after = await f.tasks.list({ agent: f.agent, feature: 'demo' })
+    assert.equal(after.tasks[0]!.execution, 'pending', 'the ticket left the draft group')
+
+    const missing = await f.run(JSON.stringify({
+      action: 'finalise-ticket',
+      feature: 'demo',
+      task: 'demo/09',
+    }))
+    assert.equal(missing.kind, 'error')
+    assert.match(missing.text ?? '', /not found/u)
+    assert.equal(await readFile(f.ticketPath, 'utf8'), content, 'a refused finalise leaves the ticket unchanged')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('cancel-ticket requires a non-empty reason and drops the ticket through the TaskOperations.cancel path', async () => {
+  const f = await fixture('cancel-ticket-command', DRAFT_TICKET)
+  try {
+    const blank = await f.run(JSON.stringify({
+      action: 'cancel-ticket',
+      feature: 'demo',
+      task: 'demo/01',
+      reason: '   ',
+    }))
+    assert.equal(blank.kind, 'error')
+    assert.match(blank.text ?? '', /reason is required for cancel-ticket/u)
+    assert.equal(await readFile(f.ticketPath, 'utf8'), DRAFT_TICKET, 'a blank reason never writes the ticket')
+
+    const missingReason = await f.run(JSON.stringify({
+      action: 'cancel-ticket',
+      feature: 'demo',
+      task: 'demo/01',
+    }))
+    assert.equal(missingReason.kind, 'error')
+    assert.match(missingReason.text ?? '', /reason is required for cancel-ticket/u)
+
+    const result = await f.run(JSON.stringify({
+      action: 'cancel-ticket',
+      feature: 'demo',
+      task: 'demo/01',
+      reason: 'Not needed any more',
+      workspace: f.root,
+    }))
+    assert.equal(result.kind, 'success', result.text)
+    const value = JSON.parse(result.text ?? '{}') as {
+      workspace: string
+      feature: string
+      task: { id: string; execution: string; stage: string }
+      changed: boolean
+      cancelledTask: string
+      cascade: unknown[]
+      hardStopped: string[]
+      preserved: string[]
+    }
+    assert.equal(value.workspace, f.root)
+    assert.equal(value.feature, 'demo')
+    assert.equal(value.task.id, 'demo/01')
+    assert.equal(value.task.execution, 'dropped', '取消 drops the ticket')
+    assert.equal(value.task.stage, 'ended')
+    assert.equal(value.changed, true)
+    assert.equal(value.cancelledTask, 'demo/01')
+    assert.deepEqual(value.cascade, [], 'no dependent ticket is affected')
+    assert.deepEqual(value.hardStopped, [])
+    assert.deepEqual(value.preserved, [])
+    assert.equal(f.boundWorkspace, f.root)
+
+    const content = await readFile(f.ticketPath, 'utf8')
+    assert.match(content, /^\*\*Execution:\*\* dropped$/m)
+    assert.match(content, /Not needed any more/u, 'the reason is recorded under ## Executions')
+
+    const after = await f.tasks.list({ agent: f.agent, feature: 'demo' })
+    assert.equal(after.tasks[0]!.execution, 'dropped', 'the ticket entered the cancelled group')
+    assert.equal(after.tasks[0]!.stage, 'ended')
+
+    const again = await f.run(JSON.stringify({
+      action: 'cancel-ticket',
+      feature: 'demo',
+      task: 'demo/01',
+      reason: 'Not needed any more',
+    }))
+    assert.equal(again.kind, 'success', 'a repeated cancellation is idempotent')
+    assert.equal(await readFile(f.ticketPath, 'utf8'), content, 'the repeat appends no duplicate cancellation record')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('the workspace command grammar accepts finalise-ticket / cancel-ticket and requires their fields', () => {
+  assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
+    action: 'finalise-ticket',
+    feature: 'demo',
+    task: 'demo/01',
+    workspace: '/w/one',
+  })), {
+    action: 'finalise-ticket',
+    feature: 'demo',
+    task: 'demo/01',
+    workspace: '/w/one',
+  })
+  assert.deepEqual(parseWorkspaceCommandInput(JSON.stringify({
+    action: 'cancel-ticket',
+    feature: 'demo',
+    task: 'demo/01',
+    reason: 'Not needed',
+  })), {
+    action: 'cancel-ticket',
+    feature: 'demo',
+    task: 'demo/01',
+    reason: 'Not needed',
+  })
+
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"finalise-ticket","task":"demo/01"}'),
+    /feature is required for finalise-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"finalise-ticket","feature":"demo"}'),
+    /task is required for finalise-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"cancel-ticket","feature":"demo","task":"demo/01"}'),
+    /reason is required for cancel-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"cancel-ticket","feature":"demo","task":"demo/01","reason":"   "}'),
+    /reason is required for cancel-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"cancel-ticket","task":"demo/01","reason":"Not needed"}'),
+    /feature is required for cancel-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"cancel-ticket","feature":"demo","reason":"Not needed"}'),
+    /task is required for cancel-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"finalise-ticket","feature":"demo","task":"demo/01","reason":"Not needed"}'),
+    /finalise-ticket accepts only/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"list","reason":"Not needed"}'),
+    /reason is only supported for cancel-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"answer-task","feature":"demo","task":"demo/01","answer":"Yes","reason":"Not needed"}'),
+    /reason is only supported for cancel-ticket/u,
+  )
+  assert.throws(
+    () => parseWorkspaceCommandInput('{"action":"need-you","workspace":"/w/one"}'),
+    /workspace is only supported/u,
   )
 })

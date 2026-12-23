@@ -169,7 +169,16 @@ interface Harness {
   dispose: () => void
 }
 
-function createClientContext(mod: ClientModule, language: 'en' | 'zh' = 'en'): Harness {
+interface ClientContextOptions {
+  /** Override the command bridge's reply for one `/...` line. */
+  onCommand?: (agentId: string, line: string) => unknown
+}
+
+function createClientContext(
+  mod: ClientModule,
+  language: 'en' | 'zh' = 'en',
+  options: ClientContextOptions = {},
+): Harness {
   const registrations: SlotRegistration[] = []
   const activities: ClientActivity[] = []
   const commandCalls: CommandCall[] = []
@@ -194,6 +203,7 @@ function createClientContext(mod: ClientModule, language: 'en' | 'zh' = 'en'): H
       commands: {
         execute(agentId: string, line: string) {
           commandCalls.push({ agentId, line })
+          if (options.onCommand !== undefined) return Promise.resolve(options.onCommand(agentId, line))
           return Promise.resolve({
             ok: true,
             value: {
@@ -260,6 +270,7 @@ function installDom() {
     window: globals.window,
     document: globals.document,
     HTMLElement: globals.HTMLElement,
+    HTMLTextAreaElement: globals.HTMLTextAreaElement,
     Event: globals.Event,
     Node: globals.Node,
     IS_REACT_ACT_ENVIRONMENT: globals.IS_REACT_ACT_ENVIRONMENT,
@@ -267,6 +278,7 @@ function installDom() {
   globals.window = dom.window
   globals.document = dom.window.document
   globals.HTMLElement = dom.window.HTMLElement
+  globals.HTMLTextAreaElement = dom.window.HTMLTextAreaElement
   globals.Event = dom.window.Event
   globals.Node = dom.window.Node
   globals.IS_REACT_ACT_ENVIRONMENT = true
@@ -283,6 +295,44 @@ async function settle(): Promise<void> {
   await act(async () => {
     await new Promise(resolve => setTimeout(resolve, 0))
   })
+}
+
+/** Dispatch a real click in the jsdom document and let the async chain settle. */
+async function click(element: Element | null | undefined): Promise<void> {
+  assert.ok(element, 'the clicked element exists')
+  await act(async () => {
+    ;(element as HTMLElement).click()
+  })
+  await settle()
+}
+
+/** Type into a controlled textarea through React's input listener. */
+async function typeIntoTextarea(element: HTMLTextAreaElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLTextAreaElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLTextAreaElement value setter exists')
+  await act(async () => {
+    setter.call(element, value)
+    element.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+  })
+}
+
+/** A successful command result in the shape the Client `remote.commands` face returns. */
+function commandSuccess(value: unknown = {}): unknown {
+  return {
+    ok: true,
+    value: { commandId: 'command-1', result: { kind: 'success', text: JSON.stringify(value) } },
+  }
+}
+
+/** A Host command failure carrying the Host's own readable error text. */
+function commandError(text: string): unknown {
+  return { ok: true, value: { commandId: 'command-1', result: { kind: 'error', text } } }
+}
+
+/** The parsed `/superagent-workspace` request of one recorded command call. */
+function workspaceRequest(call: CommandCall): Record<string, unknown> {
+  assert.ok(call.line.startsWith('/superagent-workspace '), `expected a workspace command, got ${call.line}`)
+  return JSON.parse(call.line.slice('/superagent-workspace '.length)) as Record<string, unknown>
 }
 
 interface MountedComponent {
@@ -907,6 +957,232 @@ test('no draft tickets means no empty draft group; a draft-only run lists the dr
     assert.equal(container.querySelector('[data-run-activity-draft-group]'), null)
   })
   emptyUnsubscribe()
+})
+
+test('each draft ticket row offers 定稿 / 调整 / 取消 controls and 调整 shows the ticket file path', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Pending one', 'pending', 'inactive'),
+      ticket('06', 'Draft six', 'draft', 'inactive'),
+    ],
+  })])), clock)
+  const harness = createClientContext(mod, 'en')
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  await renderContent(harness, {
+    sessionId: 'session-1',
+    itemId: item.id,
+    t: translator(mod.messages.en),
+  }, async (container) => {
+    const draft = container.querySelector<HTMLElement>('[data-run-activity-ticket-group="draft"]')
+    const finalised = container.querySelector<HTMLElement>('[data-run-activity-ticket-group="finalised"]')
+    assert.ok(draft, 'the draft group renders')
+    assert.ok(finalised, 'the finalised group renders')
+    assert.equal(finalised.querySelector('[data-ticket-draft-actions]'), null, 'finalised rows carry no draft controls')
+
+    const actions = draft.querySelector<HTMLElement>('[data-ticket-draft-actions="demo/06"]')
+    assert.ok(actions, 'the draft row carries its draft actions')
+    const buttons = Array.from(actions.querySelectorAll<HTMLButtonElement>('button'))
+    assert.equal(buttons.length, 3, '定稿 / 调整 / 取消 are three real buttons')
+    const labels = (selector: string): string => (
+      actions.querySelector<HTMLButtonElement>(selector)?.textContent?.trim() ?? ''
+    )
+    assert.equal(labels('[data-ticket-draft-finalise="demo/06"]'), 'Finalise')
+    assert.equal(labels('[data-ticket-draft-adjust="demo/06"]'), 'Adjust')
+    assert.equal(labels('[data-ticket-draft-cancel="demo/06"]'), 'Cancel')
+    assert.match(
+      actions.querySelector('[data-ticket-draft-finalise="demo/06"]')?.getAttribute('aria-label') ?? '',
+      /Finalise draft ticket demo\/06/u,
+    )
+
+    assert.equal(actions.querySelector('[data-ticket-draft-path]'), null, '调整 starts collapsed')
+    await click(actions.querySelector('[data-ticket-draft-adjust="demo/06"]'))
+    const path = actions.querySelector<HTMLElement>('[data-ticket-draft-path="demo/06"]')
+    assert.ok(path, '调整 shows the ticket file path')
+    assert.equal(path.textContent?.trim(), '.scratch/demo/issues/06-*.md')
+    assert.match(
+      actions.querySelector('[data-ticket-draft-adjust-hint="demo/06"]')?.textContent ?? '',
+      /Edit this ticket file/u,
+    )
+    assert.equal(actions.querySelector('[data-ticket-draft-adjust="demo/06"]')?.getAttribute('aria-expanded'), 'true')
+    await click(actions.querySelector('[data-ticket-draft-adjust="demo/06"]'))
+    assert.equal(actions.querySelector('[data-ticket-draft-path]'), null, '调整 toggles the path panel closed')
+
+    // zh copy on the same buttons.
+    const zh = mod.messages.zh
+    assert.equal(zh['ticketDraft.finalise'], '定稿')
+    assert.equal(zh['ticketDraft.adjust'], '调整')
+    assert.equal(zh['ticketDraft.cancel'], '取消')
+  })
+  assert.equal(harness.commandCalls.length, 0, 'opening 调整 sends no command')
+  unsubscribe()
+})
+
+test('the draft 定稿 button sends finalise-ticket through superagent-workspace and the refreshed read leaves the draft group', async () => {
+  const clock = createClock()
+  const pending = ticket('06', 'Draft six', 'pending', 'inactive')
+  let current = readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Pending one', 'pending', 'inactive'),
+      ticket('06', 'Draft six', 'draft', 'inactive'),
+    ],
+  })])
+  const mod = loadClient(async () => jsonResponse(current), clock)
+  const harness = createClientContext(mod, 'en', {
+    onCommand: (_agentId, line) => {
+      assert.ok(line.startsWith('/superagent-workspace '), `定稿 goes to the workspace command, got ${line}`)
+      const request = JSON.parse(line.slice('/superagent-workspace '.length)) as { action?: string }
+      if (request.action === 'finalise-ticket') {
+        current = readFixture([runFixture({ tickets: [pending] })])
+      }
+      return commandSuccess({})
+    },
+  })
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  await renderContent(harness, {
+    sessionId: 'session-1',
+    itemId: item.id,
+    t: translator(mod.messages.en),
+  }, async (container) => {
+    assert.ok(container.querySelector('[data-run-activity-draft-group]'), 'the draft group renders before 定稿')
+    await click(container.querySelector('[data-ticket-draft-finalise="demo/06"]'))
+    assert.equal(harness.commandCalls.length, 1, '定稿 sent exactly one command')
+    assert.match(harness.commandCalls[0]!.line, /^\/superagent-workspace /u)
+    assert.deepEqual(workspaceRequest(harness.commandCalls[0]!), {
+      action: 'finalise-ticket',
+      feature: 'demo',
+      task: 'demo/06',
+      workspace: '/workspace/demo',
+    })
+    assert.equal(container.querySelector('[data-run-activity-draft-group]'), null, 'the finalised ticket leaves the draft group')
+    const row = container.querySelector('[data-run-activity-ticket="demo/06"]')
+    assert.ok(row, 'the ticket is still listed after it became pending')
+    assert.ok(row.closest('[data-run-activity-ticket-group="finalised"]'), 'the finalised list now carries the ticket')
+  })
+  unsubscribe()
+})
+
+test('the draft 取消 form refuses a blank reason, sends cancel-ticket with the reason, and the dropped ticket enters the cancelled list', async () => {
+  const clock = createClock()
+  const dropped = ticket('06', 'Draft six', 'dropped', 'canceled')
+  let current = readFixture([runFixture({
+    tickets: [
+      ticket('01', 'Pending one', 'pending', 'inactive'),
+      ticket('06', 'Draft six', 'draft', 'inactive'),
+    ],
+  })])
+  const mod = loadClient(async () => jsonResponse(current), clock)
+  const harness = createClientContext(mod, 'en', {
+    onCommand: (_agentId, line) => {
+      assert.ok(line.startsWith('/superagent-workspace '), `取消 goes to the workspace command, got ${line}`)
+      const request = JSON.parse(line.slice('/superagent-workspace '.length)) as { action?: string }
+      if (request.action === 'cancel-ticket') {
+        current = readFixture([runFixture({ tickets: [dropped] })])
+      }
+      return commandSuccess({})
+    },
+  })
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  await renderContent(harness, {
+    sessionId: 'session-1',
+    itemId: item.id,
+    t: translator(mod.messages.en),
+  }, async (container) => {
+    await click(container.querySelector('[data-ticket-draft-cancel="demo/06"]'))
+    const form = container.querySelector<HTMLElement>('[data-ticket-draft-cancel-form="demo/06"]')
+    assert.ok(form, '取消 opens the inline reason form')
+    assert.ok(form.querySelector('[data-ticket-draft-cancel-reason="demo/06"]'), 'the form carries a reason textarea')
+
+    await click(form.querySelector('[data-ticket-draft-cancel-submit="demo/06"]'))
+    assert.equal(harness.commandCalls.length, 0, 'a blank reason never sends a command')
+    assert.equal(
+      container.querySelector('[data-ticket-draft-error="demo/06"]')?.textContent,
+      mod.messages.en['ticketDraft.cancelReasonRequired'],
+      'the inline refusal names the missing reason',
+    )
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('[data-ticket-draft-cancel-reason="demo/06"]')
+    assert.ok(textarea)
+    await typeIntoTextarea(textarea, '   ')
+    await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]'))
+    assert.equal(harness.commandCalls.length, 0, 'a whitespace-only reason still never sends a command')
+    assert.ok(container.querySelector('[data-ticket-draft-error="demo/06"]'))
+
+    await typeIntoTextarea(textarea, 'Not needed any more')
+    await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]'))
+    assert.equal(harness.commandCalls.length, 1, 'the filled reason sends exactly one command')
+    assert.deepEqual(workspaceRequest(harness.commandCalls[0]!), {
+      action: 'cancel-ticket',
+      feature: 'demo',
+      task: 'demo/06',
+      reason: 'Not needed any more',
+      workspace: '/workspace/demo',
+    })
+    assert.equal(container.querySelector('[data-run-activity-draft-group]'), null, 'the cancelled ticket leaves the draft group')
+    const row = container.querySelector('[data-run-activity-ticket="demo/06"]')
+    assert.ok(row, 'the cancelled ticket is still listed')
+    assert.equal(row.getAttribute('data-ticket-state'), 'canceled')
+    assert.ok(row.closest('[data-run-activity-ticket-group="finalised"]'), 'the cancelled ticket is now in the cancelled list')
+  })
+  unsubscribe()
+})
+
+test('a Host failure on a draft operation is shown inline in the run activity and the row stays', async () => {
+  const clock = createClock()
+  const mod = loadClient(async () => jsonResponse(readFixture([runFixture({
+    tickets: [ticket('06', 'Draft six', 'draft', 'inactive')],
+  })])), clock)
+  const harness = createClientContext(mod, 'en', {
+    onCommand: () => commandError('Task demo/06 was not found in feature "demo".'),
+  })
+  const snapshot = harness.activity.observe('session-1')
+  const unsubscribe = snapshot.subscribe(() => {})
+  await settle()
+  const item = snapshot.getSnapshot()[0]!
+
+  await renderContent(harness, {
+    sessionId: 'session-1',
+    itemId: item.id,
+    t: translator(mod.messages.en),
+  }, async (container) => {
+    await click(container.querySelector('[data-ticket-draft-finalise="demo/06"]'))
+    assert.equal(harness.commandCalls.length, 1)
+    const error = container.querySelector('[data-ticket-draft-error="demo/06"]')
+    assert.ok(error, 'the Host error is shown inline, not swallowed')
+    assert.equal(error.getAttribute('role'), 'alert')
+    assert.equal(error.textContent, 'Task demo/06 was not found in feature "demo".')
+    assert.ok(container.querySelector('[data-run-activity-draft-group]'), 'the failed finalise leaves the draft row')
+    assert.equal(
+      (container.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement | null)?.disabled,
+      false,
+      'the control is enabled again after the Host error',
+    )
+
+    await click(container.querySelector('[data-ticket-draft-cancel="demo/06"]'))
+    const textarea = container.querySelector<HTMLTextAreaElement>('[data-ticket-draft-cancel-reason="demo/06"]')
+    assert.ok(textarea)
+    await typeIntoTextarea(textarea, 'Drop it')
+    await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]'))
+    assert.equal(harness.commandCalls.length, 2)
+    assert.equal(
+      container.querySelector('[data-ticket-draft-error="demo/06"]')?.textContent,
+      'Task demo/06 was not found in feature "demo".',
+      'the 取消 Host error is shown in the same inline slot',
+    )
+  })
+  unsubscribe()
 })
 
 test('the expanded Runs body renders the progress.activity fallback entries with zh and en copy', async () => {

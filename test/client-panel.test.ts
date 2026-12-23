@@ -391,6 +391,7 @@ function installDom() {
     document: globals.document,
     HTMLElement: globals.HTMLElement,
     HTMLInputElement: globals.HTMLInputElement,
+    HTMLTextAreaElement: globals.HTMLTextAreaElement,
     Event: globals.Event,
     MouseEvent: globals.MouseEvent,
     Node: globals.Node,
@@ -400,6 +401,7 @@ function installDom() {
   globals.document = dom.window.document
   globals.HTMLElement = dom.window.HTMLElement
   globals.HTMLInputElement = dom.window.HTMLInputElement
+  globals.HTMLTextAreaElement = dom.window.HTMLTextAreaElement
   globals.Event = dom.window.Event
   globals.MouseEvent = dom.window.MouseEvent
   globals.Node = dom.window.Node
@@ -434,6 +436,26 @@ async function click(button: HTMLButtonElement) {
     button.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true }))
   })
   await settle()
+}
+
+/** Type into a controlled textarea through React's input listener. */
+async function typeIntoTextarea(element: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLTextAreaElement.prototype, 'value')?.set
+  assert.ok(setter, 'HTMLTextAreaElement value setter exists')
+  await act(async () => {
+    setter.call(element, value)
+    element.dispatchEvent(new globalThis.Event('input', { bubbles: true }))
+  })
+}
+
+interface TicketBoardCommandOptions {
+  /**
+   * Inspect, mutate the board fixture for, or fail one /superagent-workspace
+   * request. Return `{ error }` to make the Host answer with that readable
+   * error; return undefined for the default success payload.
+   */
+  onCommand?: (request: Record<string, unknown>) =>
+    Promise<{ error: string } | void> | { error: string } | void
 }
 
 function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement {
@@ -1226,8 +1248,11 @@ async function withTicketBoard(
     container: HTMLElement
     messages: ClientModule['messages']
     rerender: (t: Translator) => Promise<void>
+    requests: Record<string, unknown>[]
   }) => Promise<void>,
+  options: TicketBoardCommandOptions = {},
 ): Promise<void> {
+  const requests: Record<string, unknown>[] = []
   const fetch: PanelFetch = async (input: string) => {
     const action = new URL(input).searchParams.get('action') ?? ''
     const json = (value: unknown, status = 200) => ({
@@ -1263,7 +1288,15 @@ async function withTicketBoard(
     remote: {
       commands: {
         async execute(_agentId: string, line: string) {
-          const request = JSON.parse(line.slice('/superagent-workspace '.length)) as { action?: string }
+          const request = JSON.parse(line.slice('/superagent-workspace '.length)) as Record<string, unknown>
+          requests.push(request)
+          const outcome = options.onCommand === undefined ? undefined : await options.onCommand(request)
+          if (outcome !== undefined) {
+            return {
+              ok: true,
+              value: { commandId: 'cmd', result: { kind: 'error', text: outcome.error } },
+            }
+          }
           const root = workspaces[0]?.root ?? '/w/board'
           const value = request.action === 'need-you'
             ? { workspace: root, tasks: [] }
@@ -1294,7 +1327,7 @@ async function withTicketBoard(
   }
   try {
     await rerender(boardTranslator(mod.messages.zh))
-    await run({ container, messages: mod.messages, rerender })
+    await run({ container, messages: mod.messages, rerender, requests })
   } finally {
     await act(async () => {
       root.unmount()
@@ -1408,6 +1441,194 @@ test('the ticket board renders no empty draft group, and a draft-only feature st
   await withTicketBoard('domain-lead', [boardWorkspace('/w/board', 'Board', [noBoard])], async ({ container }) => {
     assert.equal(container.querySelector('[data-ticket-stages]'), null, 'no working, waiting, dropped or draft ticket means no board')
   })
+})
+
+test('draft row actions send real commands: 定稿 sends finalise-ticket and the ticket leaves the draft group; 调整 shows the file path', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/06', number: '06', title: 'Draft six', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard(
+    'domain-lead',
+    [boardWorkspace('/w/board', 'Board', [feature])],
+    async ({ container, messages, rerender, requests }) => {
+      const row = container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/06"]')
+      assert.ok(row, 'the draft row renders')
+      const actions = row.querySelector<HTMLElement>('[data-ticket-draft-actions="demo/06"]')
+      assert.ok(actions, 'the draft row carries its three operations')
+      assert.equal(actions.querySelectorAll('button').length, 3)
+      const labelOf = (selector: string): string => (
+        actions.querySelector<HTMLButtonElement>(selector)?.textContent?.trim() ?? ''
+      )
+      assert.equal(labelOf('[data-ticket-draft-finalise="demo/06"]'), '定稿')
+      assert.equal(labelOf('[data-ticket-draft-adjust="demo/06"]'), '调整')
+      assert.equal(labelOf('[data-ticket-draft-cancel="demo/06"]'), '取消')
+
+      assert.equal(actions.querySelector('[data-ticket-draft-path]'), null, '调整 starts collapsed')
+      await click(actions.querySelector('[data-ticket-draft-adjust="demo/06"]') as HTMLButtonElement)
+      const path = actions.querySelector<HTMLElement>('[data-ticket-draft-path="demo/06"]')
+      assert.ok(path, '调整 shows the ticket file path')
+      assert.equal(path.textContent?.trim(), '.scratch/demo/issues/06-*.md')
+      assert.equal(
+        actions.querySelector('[data-ticket-draft-adjust-hint="demo/06"]')?.textContent,
+        messages.zh['ticketDraft.adjustHint'],
+      )
+      await click(actions.querySelector('[data-ticket-draft-adjust="demo/06"]') as HTMLButtonElement)
+      assert.equal(actions.querySelector('[data-ticket-draft-path]'), null, '调整 toggles the path closed')
+
+      // English labels come from the same dictionary keys.
+      await rerender(boardTranslator(messages.en))
+      const afterSwitch = container.querySelector<HTMLElement>('[data-ticket-stage-row="demo/06"]')
+      assert.ok(afterSwitch)
+      assert.equal(
+        afterSwitch.querySelector('[data-ticket-draft-finalise="demo/06"]')?.textContent?.trim(),
+        'Finalise',
+      )
+      assert.equal(afterSwitch.querySelector('[data-ticket-draft-adjust="demo/06"]')?.textContent?.trim(), 'Adjust')
+      assert.equal(afterSwitch.querySelector('[data-ticket-draft-cancel="demo/06"]')?.textContent?.trim(), 'Cancel')
+
+      await click(afterSwitch.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement)
+      await settle()
+      const finaliseRequests = requests.filter(request => request.action === 'finalise-ticket')
+      assert.equal(finaliseRequests.length, 1, '定稿 sent exactly one Workspace command')
+      assert.deepEqual(finaliseRequests[0], {
+        action: 'finalise-ticket',
+        feature: 'demo',
+        task: 'demo/06',
+        workspace: '/w/board',
+      })
+      assert.equal(
+        container.querySelector('[data-ticket-stage-row="demo/06"]'),
+        null,
+        'the finalised ticket leaves the draft group after the authority re-read',
+      )
+      assert.equal(
+        container.querySelector('[data-ticket-stage-group="draft"]'),
+        null,
+        'no draft ticket is left, so no empty draft group is rendered',
+      )
+    },
+    {
+      onCommand: request => {
+        if (request.action === 'finalise-ticket') {
+          const task = feature.tasks?.[0]
+          assert.ok(task)
+          task.execution = 'pending'
+          task.stage = 'idle'
+        }
+      },
+    },
+  )
+})
+
+test('draft row 取消 requires an inline reason, sends cancel-ticket with it, and the dropped ticket enters the 已取消 group', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/06', number: '06', title: 'Draft six', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard(
+    'controller',
+    [boardWorkspace('/w/board', 'Board', [feature])],
+    async ({ container, messages, requests }) => {
+      const cancelRequests = () => requests.filter(request => request.action === 'cancel-ticket')
+      await click(container.querySelector('[data-ticket-draft-cancel="demo/06"]') as HTMLButtonElement)
+      const form = container.querySelector<HTMLElement>('[data-ticket-draft-cancel-form="demo/06"]')
+      assert.ok(form, '取消 opens the inline reason form')
+      const textarea = form.querySelector<HTMLTextAreaElement>('[data-ticket-draft-cancel-reason="demo/06"]')
+      assert.ok(textarea, 'the form carries the reason textarea')
+
+      await click(form.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      assert.equal(cancelRequests().length, 0, 'a blank reason never sends a command')
+      assert.equal(
+        container.querySelector('[data-ticket-draft-error="demo/06"]')?.textContent,
+        messages.zh['ticketDraft.cancelReasonRequired'],
+        'the inline refusal names the missing reason',
+      )
+
+      await typeIntoTextarea(textarea, '   ')
+      await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      assert.equal(cancelRequests().length, 0, 'a whitespace-only reason never sends a command')
+      assert.ok(container.querySelector('[data-ticket-draft-error="demo/06"]'))
+
+      await typeIntoTextarea(textarea, 'Not needed any more')
+      await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      await settle()
+      assert.equal(cancelRequests().length, 1, 'the filled reason sends exactly one command')
+      assert.deepEqual(cancelRequests()[0], {
+        action: 'cancel-ticket',
+        feature: 'demo',
+        task: 'demo/06',
+        reason: 'Not needed any more',
+        workspace: '/w/board',
+      })
+      const droppedGroup = container.querySelector<HTMLElement>('[data-ticket-stage-group="dropped"]')
+      assert.ok(droppedGroup, 'the 已取消 group renders')
+      assert.ok(
+        droppedGroup.querySelector('[data-ticket-stage-row="demo/06"]'),
+        'the dropped ticket entered the 已取消 group',
+      )
+      assert.equal(
+        container.querySelector('[data-ticket-stage-group="draft"] [data-ticket-stage-row="demo/06"]'),
+        null,
+        'the cancelled ticket left the draft group',
+      )
+    },
+    {
+      onCommand: request => {
+        if (request.action === 'cancel-ticket') {
+          const task = feature.tasks?.[0]
+          assert.ok(task)
+          task.execution = 'dropped'
+          task.stage = 'ended'
+        }
+      },
+    },
+  )
+})
+
+test('a Host failure on a draft ticket operation is shown inline in the ticket board and the row stays', async () => {
+  const feature = boardFeature('demo', [
+    { id: 'demo/06', number: '06', title: 'Draft six', execution: 'draft', stage: 'idle' },
+  ])
+  await withTicketBoard(
+    'domain-lead',
+    [boardWorkspace('/w/board', 'Board', [feature])],
+    async ({ container, requests }) => {
+      await click(container.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement)
+      assert.equal(requests.filter(request => request.action === 'finalise-ticket').length, 1)
+      const error = container.querySelector('[data-ticket-draft-error="demo/06"]')
+      assert.ok(error, 'the Host error is shown inline, not swallowed')
+      assert.equal(error.getAttribute('role'), 'alert')
+      assert.equal(error.textContent, 'Task demo/06 is not draft and cannot be finalised.')
+      assert.ok(container.querySelector('[data-ticket-stage-group="draft"] [data-ticket-stage-row="demo/06"]'))
+      assert.equal(
+        (container.querySelector('[data-ticket-draft-finalise="demo/06"]') as HTMLButtonElement | null)?.disabled,
+        false,
+        'the control is enabled again after the Host error',
+      )
+
+      await click(container.querySelector('[data-ticket-draft-cancel="demo/06"]') as HTMLButtonElement)
+      const textarea = container.querySelector<HTMLTextAreaElement>('[data-ticket-draft-cancel-reason="demo/06"]')
+      assert.ok(textarea)
+      await typeIntoTextarea(textarea, 'Drop it')
+      await click(container.querySelector('[data-ticket-draft-cancel-submit="demo/06"]') as HTMLButtonElement)
+      assert.equal(requests.filter(request => request.action === 'cancel-ticket').length, 1)
+      assert.equal(
+        container.querySelector('[data-ticket-draft-error="demo/06"]')?.textContent,
+        'Task demo/06 could not be cancelled right now.',
+        'the 取消 Host error is shown in the same inline slot',
+      )
+    },
+    {
+      onCommand: request => {
+        if (request.action === 'finalise-ticket') {
+          return { error: 'Task demo/06 is not draft and cannot be finalised.' }
+        }
+        if (request.action === 'cancel-ticket') {
+          return { error: 'Task demo/06 could not be cancelled right now.' }
+        }
+        return undefined
+      },
+    },
+  )
 })
 
 test('an unconfigured Workspace renders the verification notice with zh and en copy plus the Domain Lead reminder', async () => {

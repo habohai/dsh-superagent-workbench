@@ -54,7 +54,10 @@ import type {
 } from './api.js'
 import { fallbackTranslator } from './messages.js'
 import {
+  TicketDraftActions,
   answerNeedYouTaskRequest,
+  cancelTicketRequest,
+  finaliseTicketRequest,
   needYouAnswerAvailable,
   needYouAnswerKey,
   needYouAnswerKeys,
@@ -460,9 +463,13 @@ function ticketWaitingOnText(task: FeatureStateTask, t: Translator): string {
  * @param props - the ticket rows and the translator.
  * @returns the board, or null when no ticket is working, waiting, dropped or draft.
  */
-function TicketStagesSection({ rows, t }: {
+function TicketStagesSection({ rows, t, onFinaliseDraft, onCancelDraft }: {
   rows: readonly TicketBoardRow[]
   t: Translator
+  /** Send the Host 定稿 command for one draft row. */
+  onFinaliseDraft: (row: TicketBoardRow) => Promise<void>
+  /** Send the Host 取消 command for one draft row with the typed reason. */
+  onCancelDraft: (row: TicketBoardRow, reason: string) => Promise<void>
 }): ReactNode {
   const working = rows.filter(row => row.task.stage === 'working')
   const waiting = rows.filter(row => row.task.stage === 'waiting')
@@ -550,6 +557,19 @@ function TicketStagesSection({ rows, t }: {
                     >
                       {ticketWaitingOnText(row.task, t)}
                     </div>
+                  )
+                  : null}
+                {row.task.execution === 'draft'
+                  ? (
+                    <TicketDraftActions
+                      ticketId={row.task.id}
+                      feature={row.feature}
+                      number={row.task.number}
+                      title={row.task.title}
+                      t={t}
+                      onFinalise={() => onFinaliseDraft(row)}
+                      onCancel={reason => onCancelDraft(row, reason)}
+                    />
                   )
                   : null}
               </div>
@@ -1663,6 +1683,55 @@ export function WorkspacePanel({
     if (activeRole === undefined) return
     void loadAuthority(activeRole)
   }, [activeRole, loadAuthority])
+
+  /**
+   * Re-read the two projections the ticket board and the need-you list come
+   * from after a draft ticket's Host command changed the ticket: the authority
+   * read carries the board rows, the overview refresh carries need-you (a
+   * cancellation can cascade a dependent into it).
+   */
+  const reloadAfterDraftTicketChange = async (): Promise<void> => {
+    if (activeRole === 'controller' || activeRole === 'domain-lead') {
+      await loadAuthority(activeRole)
+    }
+    await refresh(true)
+  }
+
+  /**
+   * 定稿 one draft ticket through the `finalise-ticket` Workspace command —
+   * the same `TaskOperations.setExecution(..., 'pending')` path as
+   * `superagent_task set_execution`. A Host rejection is thrown back to the
+   * row, whose inline error shows the Host message.
+   */
+  const finaliseDraftTicket = async (row: TicketBoardRow): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      throw new Error('Open a Session to finalise a draft ticket.')
+    }
+    await run(sessionId, finaliseTicketRequest({
+      feature: row.feature,
+      task: row.task.id,
+      workspace: row.workspace,
+    }))
+    await reloadAfterDraftTicketChange()
+  }
+
+  /**
+   * 取消 one draft ticket through the `cancel-ticket` Workspace command — the
+   * same `TaskOperations.cancel` path as `superagent_task cancel`, including
+   * its mandatory reason and prerequisite-dropped cascade.
+   */
+  const cancelDraftTicket = async (row: TicketBoardRow, reason: string): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') {
+      throw new Error('Open a Session to cancel a draft ticket.')
+    }
+    await run(sessionId, cancelTicketRequest({
+      feature: row.feature,
+      task: row.task.id,
+      reason,
+      workspace: row.workspace,
+    }))
+    await reloadAfterDraftTicketChange()
+  }
 
   const loadRepositories = useCallback(async (): Promise<void> => {
     if (sessionId === undefined || sessionId === '') {
@@ -3079,7 +3148,12 @@ export function WorkspacePanel({
       {activeRole === 'controller' || activeRole === 'domain-lead' || activeRole === 'legacy'
         ? (
           <>
-      <TicketStagesSection rows={ticketRows} t={t} />
+      <TicketStagesSection
+        rows={ticketRows}
+        t={t}
+        onFinaliseDraft={finaliseDraftTicket}
+        onCancelDraft={cancelDraftTicket}
+      />
 
       {needYouError !== undefined
         ? (
