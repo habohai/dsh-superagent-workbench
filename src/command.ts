@@ -47,6 +47,8 @@ type WorkspaceAction =
   | 'init-select'
   | 'need-you'
   | 'answer-task'
+  | 'finalise-ticket'
+  | 'cancel-ticket'
   | 'controller-session'
   | 'add-repositories'
   | 'migrate'
@@ -70,6 +72,8 @@ const ACTIONS: readonly WorkspaceAction[] = [
   'init-select',
   'need-you',
   'answer-task',
+  'finalise-ticket',
+  'cancel-ticket',
   'controller-session',
   'add-repositories',
   'migrate',
@@ -106,7 +110,9 @@ interface WorkspaceCommandRequest {
   task?: string
   /** The human answer text for the answer-task action. */
   answer?: string
-  /** Explicit Workspace root for an answer-task sent by the controller. */
+  /** The mandatory cancellation reason for the cancel-ticket action. */
+  reason?: string
+  /** Explicit Workspace root for an answer-task, finalise-ticket or cancel-ticket sent by the controller. */
   workspace?: string
   /** Repair-request id for settle-repair-request (the need-you row's id). */
   requestId?: string
@@ -181,7 +187,8 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const record = parsed as Record<string, unknown>
   const allowed = new Set([
     'action', 'path', 'title', 'binding', 'takeover', 'range', 'requirementSource', 'repositories', 'target', 'repo',
-    'feature', 'confirmed', 'approvalToken', 'task', 'answer', 'workspace', 'requestId', 'status', 'resolution',
+    'feature', 'confirmed', 'approvalToken', 'task', 'answer', 'reason', 'workspace', 'requestId', 'status',
+    'resolution',
   ])
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) throw requestError(`Unsupported Workspace command field ${JSON.stringify(key)}.`)
@@ -246,6 +253,10 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
   const answer = record.answer
   if (answer !== undefined && (typeof answer !== 'string' || answer.length > 20000)) {
     throw requestError('answer must be a string of at most 20000 characters.')
+  }
+  const reason = record.reason
+  if (reason !== undefined && (typeof reason !== 'string' || reason.length > 4000)) {
+    throw requestError('reason must be a string of at most 4000 characters.')
   }
   const workspace = record.workspace
   if (workspace !== undefined
@@ -327,6 +338,29 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
       || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined) {
       throw requestError('answer-task accepts only feature, task, answer, and workspace.')
     }
+  } else if (typedAction === 'finalise-ticket') {
+    if (feature === undefined) throw requestError('feature is required for finalise-ticket.')
+    if (task === undefined) throw requestError('task is required for finalise-ticket.')
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || answer !== undefined || requestId !== undefined || repairStatus !== undefined
+      || resolution !== undefined || reason !== undefined) {
+      throw requestError('finalise-ticket accepts only feature, task, and workspace.')
+    }
+  } else if (typedAction === 'cancel-ticket') {
+    if (feature === undefined) throw requestError('feature is required for cancel-ticket.')
+    if (task === undefined) throw requestError('task is required for cancel-ticket.')
+    if (reason === undefined || reason.trim() === '') {
+      throw requestError('reason is required for cancel-ticket and must be a non-empty string.')
+    }
+    if (path !== undefined || title !== undefined || binding !== undefined || takeover !== undefined
+      || range !== undefined || requirementSource !== undefined || repositories !== undefined
+      || repo !== undefined || target !== undefined || confirmed !== undefined || approvalToken !== undefined
+      || answer !== undefined || requestId !== undefined || repairStatus !== undefined
+      || resolution !== undefined) {
+      throw requestError('cancel-ticket accepts only feature, task, reason and workspace.')
+    }
   } else if (typedAction === 'settle-repair-request') {
     if (requestId === undefined) throw requestError('requestId is required for settle-repair-request.')
     if (repairStatus === undefined) throw requestError('status is required for settle-repair-request.')
@@ -347,17 +381,24 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     && typedAction !== 'run-requirement'
     && typedAction !== 'archive-feature'
     && typedAction !== 'unarchive-feature'
-    && typedAction !== 'answer-task') {
-    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature or answer-task, not ${typedAction}.`)
+    && typedAction !== 'answer-task'
+    && typedAction !== 'finalise-ticket'
+    && typedAction !== 'cancel-ticket') {
+    throw requestError(`feature is only supported for run-requirement, archive-feature, unarchive-feature, answer-task, finalise-ticket or cancel-ticket, not ${typedAction}.`)
   }
-  if (task !== undefined && typedAction !== 'answer-task') {
-    throw requestError(`task is only supported for answer-task, not ${typedAction}.`)
+  if (task !== undefined && typedAction !== 'answer-task'
+    && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket') {
+    throw requestError(`task is only supported for answer-task, finalise-ticket or cancel-ticket, not ${typedAction}.`)
   }
   if (answer !== undefined && typedAction !== 'answer-task') {
     throw requestError(`answer is only supported for answer-task, not ${typedAction}.`)
   }
-  if (workspace !== undefined && typedAction !== 'answer-task') {
-    throw requestError(`workspace is only supported for answer-task, not ${typedAction}.`)
+  if (reason !== undefined && typedAction !== 'cancel-ticket') {
+    throw requestError(`reason is only supported for cancel-ticket, not ${typedAction}.`)
+  }
+  if (workspace !== undefined && typedAction !== 'answer-task'
+    && typedAction !== 'finalise-ticket' && typedAction !== 'cancel-ticket') {
+    throw requestError(`workspace is only supported for answer-task, finalise-ticket or cancel-ticket, not ${typedAction}.`)
   }
   if (title !== undefined && typedAction !== 'create' && typedAction !== 'import' && typedAction !== 'migrate') {
     throw requestError(`title is only supported for create, import or migrate, not ${typedAction}.`)
@@ -414,6 +455,7 @@ export function parseWorkspaceCommandInput(rawInput: string): WorkspaceCommandRe
     ...(feature === undefined ? {} : { feature }),
     ...(task === undefined ? {} : { task }),
     ...(answer === undefined ? {} : { answer }),
+    ...(reason === undefined ? {} : { reason }),
     ...(workspace === undefined ? {} : { workspace }),
     ...(requestId === undefined ? {} : { requestId }),
     ...(repairStatus === undefined ? {} : { status: repairStatus }),
@@ -514,6 +556,31 @@ async function executeRequest(
         feature: request.feature ?? '',
         task: request.task ?? '',
         answer: request.answer ?? '',
+        ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
+        signal,
+      })
+    case 'finalise-ticket':
+      // The draft group's 定稿 button: the exact TaskOperations.setExecution
+      // path behind `superagent_task set_execution`; draft -> pending is the
+      // only transition it adds, and a Host refusal is returned verbatim so
+      // the row can show it inline.
+      return await taskOperations.setExecution({
+        agent,
+        feature: request.feature ?? '',
+        task: request.task ?? '',
+        state: 'pending',
+        ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
+        signal,
+      })
+    case 'cancel-ticket':
+      // The draft group's 取消 button: the exact TaskOperations.cancel path
+      // behind `superagent_task cancel`, including its non-empty-reason rule
+      // and prerequisite-dropped cascade.
+      return await taskOperations.cancel({
+        agent,
+        feature: request.feature ?? '',
+        task: request.task ?? '',
+        reason: request.reason ?? '',
         ...(request.workspace === undefined ? {} : { workspace: request.workspace }),
         signal,
       })

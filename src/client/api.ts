@@ -51,6 +51,14 @@ export interface WorkspaceRunStopRequest {
   feature?: string
 }
 
+/**
+ * A draft-ticket action the run activity sends through its single Session
+ * command bridge (`stopRun` in the Client entry). The action picks the Host
+ * command: `stop` is run control, while these two are Workspace requests
+ * routed to `superagent-workspace`.
+ */
+export type WorkspaceRunActivityRequest = WorkspaceRunStopRequest | WorkspaceDraftTicketRequest
+
 /** One `(workspace, feature)` pair named by a selected run-authority scope. */
 export interface PortfolioAuthorityItem {
   workspace: string
@@ -641,6 +649,8 @@ export interface WorkspaceRequest {
     | 'archive-feature'
     | 'unarchive-feature'
     | 'answer-task'
+    | 'finalise-ticket'
+    | 'cancel-ticket'
     | 'settle-repair-request'
   path?: string
   title?: string
@@ -668,9 +678,12 @@ export interface WorkspaceRequest {
   task?: string
   /** The human answer text for the answer-task action. */
   answer?: string
+  /** The mandatory reason recorded by the cancel-ticket action. */
+  reason?: string
   /**
-   * Explicit Workspace root for an answer-task sent by the controller, which
-   * is never bound to one Workspace. A Domain Lead omits it.
+   * Explicit Workspace root for an answer-task, finalise-ticket or
+   * cancel-ticket sent by the controller, which is never bound to one
+   * Workspace. A Domain Lead omits it.
    */
   workspace?: string
   /** Id of the repair request the approve / reject control settles. */
@@ -680,6 +693,26 @@ export interface WorkspaceRequest {
   /** Non-empty resolution note recorded with the settlement. */
   resolution?: string
 }
+
+/** The 定稿 Workspace request of one draft ticket. */
+export interface FinaliseTicketRequest {
+  action: 'finalise-ticket'
+  feature: string
+  task: string
+  workspace?: string
+}
+
+/** The 取消 Workspace request of one draft ticket; the reason is mandatory. */
+export interface CancelTicketRequest {
+  action: 'cancel-ticket'
+  feature: string
+  task: string
+  reason: string
+  workspace?: string
+}
+
+/** The draft-ticket Workspace requests the run activity's shared bridge can send. */
+export type WorkspaceDraftTicketRequest = FinaliseTicketRequest | CancelTicketRequest
 
 /** Failure reported by the Client-side Workspace bridge. */
 export type WorkspaceClientErrorCode =
@@ -778,17 +811,22 @@ export async function runWorkspaceCommand(
 }
 
 /**
- * Call the Host run-control command used by the panel's stop entry.
+ * Call the Host command used by the run activity's single Session-command
+ * bridge: `superagent-run` for a stop request, or `superagent-workspace` for
+ * the two draft-ticket actions (see {@link WorkspaceRunActivityRequest}).
  * @param commands - Client `remote.commands` face.
  * @param sessionId - Session the panel belongs to; the Host resolves the actor.
- * @param request - stop request with an explicit optional mode.
+ * @param request - a stop request, or a draft-ticket Workspace request.
  * @returns the command's parsed JSON success value.
  */
 export async function runWorkspaceRunCommand(
   commands: ClientCommandsRemote | undefined,
   sessionId: string | undefined,
-  request: WorkspaceRunStopRequest,
+  request: WorkspaceRunActivityRequest,
 ): Promise<unknown> {
+  if (request.action === 'finalise-ticket' || request.action === 'cancel-ticket') {
+    return await runHostCommand(commands, sessionId, WORKSPACE_COMMAND_NAME, request)
+  }
   return await runHostCommand(commands, sessionId, WORKSPACE_RUN_COMMAND_NAME, request)
 }
 

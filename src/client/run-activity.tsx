@@ -6,8 +6,9 @@
  * `sessionPanelActivities` service. It starts reading the Host's read-only
  * `activity` action only when the snapshot is subscribed, refreshes while that
  * subscription lives, and stops the timer and every further read on
- * unsubscribe. It never writes any state: the Host read is a GET and the only
- * command this module can send is the explicit human stop action.
+ * unsubscribe. Its reads never write state: the Host read is a GET. The only
+ * commands it sends are explicit human actions — the stop action, and the two
+ * draft-ticket Workspace actions, finalise-ticket and cancel-ticket.
  *
  * Elapsed time comes from the real records: the run record's `startedAt`
  * while executing, and the integration queue request's `startedAt` while the
@@ -15,13 +16,15 @@
  */
 
 import {
+  Fragment,
   useCallback,
   useEffect,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
-import type { WorkspaceRunStopRequest } from './api.js'
+import type { WorkspaceDraftTicketRequest, WorkspaceRunActivityRequest } from './api.js'
+import { TicketDraftActions, cancelTicketRequest, finaliseTicketRequest } from './need-you-actions.js'
 import { fallbackTranslator } from './messages.js'
 import type {
   ClientObservableSnapshot,
@@ -57,8 +60,12 @@ const STOPPABLE_RUN_STATUSES = new Set(['running', 'waiting-integration', 'waiti
 export interface RunActivityRegistrationDeps {
   /** Same-origin read transport, when the page origin supports it. */
   readonly transport: WorkspaceReadTransport | undefined
-  /** Host `superagent-run` command bridge (the stop action's only writer). */
-  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  /**
+   * The Client entry's single session-command bridge. It sends a `stop`
+   * request to `superagent-run` and the draft-ticket actions to
+   * `superagent-workspace` (see `runWorkspaceRunCommand`).
+   */
+  stopRun(sessionId: string | undefined, request: WorkspaceRunActivityRequest): Promise<unknown>
   /** Locale-bound translator for this plugin's namespace. */
   readonly t: Translator
 }
@@ -271,6 +278,18 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
       })
   }
 
+  /**
+   * Re-read the activity after a draft-ticket command succeeded, then bump the
+   * revision even when the item signature is unchanged: the run summary can
+   * look the same while a draft row left the group, and the expanded body
+   * reads the fresh `read` through this revision store.
+   */
+  async function refreshAfterDraftCommand(state: SessionState): Promise<void> {
+    await refresh(state)
+    state.revision += 1
+    notify(state)
+  }
+
   function Content(props: RunActivityContentProps): ReactNode {
     const sessionId = props.sessionId
     const itemId = props.itemId
@@ -280,16 +299,26 @@ export function createRunActivityRegistration(deps: RunActivityRegistrationDeps)
     const getRevision = useCallback(() => (
       sessionId === undefined || sessionId === '' ? 0 : stateOf(sessionId).revision
     ), [sessionId])
+    const runDraftCommand = useCallback(async (request: WorkspaceDraftTicketRequest): Promise<void> => {
+      if (sessionId === undefined || sessionId === '') {
+        throw new Error('Open a Session to change a draft ticket.')
+      }
+      await deps.stopRun(sessionId, request)
+      await refreshAfterDraftCommand(stateOf(sessionId))
+    }, [sessionId])
     useSyncExternalStore(subscribeForContent, getRevision, getRevision)
 
     if (sessionId === undefined || sessionId === '' || itemId === undefined || itemId === '') return null
-    const run = stateOf(sessionId).read?.runs.find(candidate => candidate.id === itemId)
+    const read = stateOf(sessionId).read
+    const run = read?.runs.find(candidate => candidate.id === itemId)
     if (run === undefined) return null
     return (
       <RunActivityBody
         run={run}
         sessionId={sessionId}
+        workspace={read?.workspace ?? ''}
         stopRun={deps.stopRun}
+        runDraftCommand={runDraftCommand}
         t={props.t ?? deps.t ?? fallbackTranslator}
       />
     )
@@ -672,7 +701,10 @@ function stopMessageOf(value: unknown): string | undefined {
 interface RunActivityBodyProps {
   readonly run: RunActivityRun
   readonly sessionId: string
-  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  readonly workspace: string
+  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunActivityRequest) => Promise<unknown>
+  /** Send one draft-ticket Workspace request, then re-read the activity. */
+  readonly runDraftCommand: (request: WorkspaceDraftTicketRequest) => Promise<void>
   readonly t: Translator
 }
 
@@ -703,7 +735,7 @@ function terminalTicketRank(execution: string): number {
   return execution === 'done' || execution === 'dropped' ? 1 : 0
 }
 
-function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): ReactNode {
+function RunActivityBody({ run, sessionId, workspace, stopRun, runDraftCommand, t }: RunActivityBodyProps): ReactNode {
   const finalised = ticketsNewestFirst(run.tickets.filter(ticket => ticket.execution !== 'draft'))
   const drafts = [...run.tickets]
     .filter(ticket => ticket.execution === 'draft')
@@ -727,7 +759,15 @@ function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): 
               )}
             {drafts.length === 0
               ? null
-              : <RunDraftTickets tickets={drafts} t={t} />}
+              : (
+                <RunDraftTickets
+                  tickets={drafts}
+                  feature={run.feature}
+                  workspace={workspace}
+                  t={t}
+                  runDraftCommand={runDraftCommand}
+                />
+              )}
           </>
         )}
       {(run.activity?.length ?? 0) > 0
@@ -744,9 +784,12 @@ function RunActivityBody({ run, sessionId, stopRun, t }: RunActivityBodyProps): 
  * names its count and the three routes: finalise (dispatch), adjust (edit the
  * ticket), or cancel it. The group renders only when it has at least one row.
  */
-function RunDraftTickets({ tickets, t }: {
+function RunDraftTickets({ tickets, feature, workspace, t, runDraftCommand }: {
   readonly tickets: readonly RunActivityTicket[]
+  readonly feature: string
+  readonly workspace: string
   readonly t: Translator
+  readonly runDraftCommand: (request: WorkspaceDraftTicketRequest) => Promise<void>
 }): ReactNode {
   return (
     <section
@@ -762,7 +805,34 @@ function RunDraftTickets({ tickets, t }: {
         {t('activity.tickets.draft.nextStep')}
       </div>
       <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-        {tickets.map(ticket => <TicketRow key={ticket.id} ticket={ticket} t={t} />)}
+        {tickets.map(ticket => (
+          <Fragment key={ticket.id}>
+            <TicketRow ticket={ticket} t={t} />
+            <li
+              data-run-activity-draft-actions={ticket.id}
+              style={{ listStyle: 'none', marginBottom: 6 }}
+            >
+              <TicketDraftActions
+                ticketId={ticket.id}
+                feature={feature}
+                number={ticket.number}
+                title={ticket.title}
+                t={t}
+                onFinalise={() => runDraftCommand(finaliseTicketRequest({
+                  feature,
+                  task: ticket.id,
+                  workspace,
+                }))}
+                onCancel={reason => runDraftCommand(cancelTicketRequest({
+                  feature,
+                  task: ticket.id,
+                  reason,
+                  workspace,
+                }))}
+              />
+            </li>
+          </Fragment>
+        ))}
       </ul>
     </section>
   )
@@ -922,7 +992,7 @@ type StopPhase = 'idle' | 'armed' | 'stopping' | 'requested' | 'failed'
 interface RunStopControlProps {
   readonly run: RunActivityRun
   readonly sessionId: string
-  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunStopRequest) => Promise<unknown>
+  readonly stopRun: (sessionId: string | undefined, request: WorkspaceRunActivityRequest) => Promise<unknown>
   readonly t: Translator
 }
 
