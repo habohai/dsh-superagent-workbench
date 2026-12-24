@@ -38,6 +38,9 @@ let LlmAdapter
 let runModule
 let queueModule
 let grantModule
+let integrationQueueModule
+let runStateModule
+let runPlanModule
 const handles = []
 const disposers = []
 let adapterCounter = 0
@@ -84,6 +87,11 @@ before(async () => {
   runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
   queueModule = await import(pathToFileURL(join(host.workspace, 'lib', 'integration-queue.js')).href)
   grantModule = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
+  integrationQueueModule = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'workspace-run', 'integration-queue.js')).href
+  )
+  runStateModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run', 'run-state.js')).href)
+  runPlanModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run', 'plan.js')).href)
   const scriptDir = await mkdtemp(join(host.home, 'async-verify-script-'))
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
@@ -404,4 +412,192 @@ test('a delegated run keeps its turn open in waiting-integration and resumes in 
     'verification ran once per integration, not once per wake')
   assert.equal(await exists(join(workspace, '.scratch', 'demo', 'worktrees', '01-first')), false)
   assert.equal(await exists(join(workspace, '.scratch', 'demo', 'worktrees', '02-second')), false)
+})
+
+
+/** A manual clock for the waiting-integration tick: timers fire only when advanced. */
+class WakeTickFakeClock {
+  constructor() {
+    this.time = 0
+    this.nextId = 1
+    this.timers = new Map()
+  }
+
+  setTimeout(handler, ms) {
+    const id = this.nextId++
+    this.timers.set(id, { at: this.time + ms, handler })
+    return id
+  }
+
+  clearTimeout(handle) {
+    this.timers.delete(handle)
+  }
+
+  async advance(ms) {
+    this.time += ms
+    let fired = true
+    while (fired) {
+      fired = false
+      for (const [id, timer] of [...this.timers.entries()].sort((left, right) => left[1].at - right[1].at)) {
+        if (timer.at > this.time) continue
+        this.timers.delete(id)
+        timer.handler()
+        fired = true
+      }
+      await settleTicks()
+    }
+  }
+}
+
+async function settleTicks() {
+  for (let index = 0; index < 5; index += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+/** One verification-blocked ticket the waiting run fixture refers to. */
+function tickTask() {
+  return {
+    id: 'demo/01',
+    feature: 'demo',
+    number: '01',
+    title: 'Task 01',
+    file: '.scratch/demo/issues/01-task.md',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [],
+    errors: [],
+    stage: 'person',
+    waitsFor: 'blocked',
+  }
+}
+
+/** Build the run slice createIntegrationQueue needs to block in waiting-integration. */
+function wakeTickRun(integration, requestId) {
+  const key = 'ws\u0000demo'
+  const grantId = 'grant-tick'
+  const task = tickTask()
+  const record = { workspace: '/ws', feature: 'demo', grantId, owner: 's1', status: 'running', tasks: {} }
+  const state = () => ({ runs: { [key]: record }, leases: {} })
+  const store = {
+    async read() { return state() },
+    async run(mutate) { return await mutate(state()) },
+  }
+  const progress = runPlanModule.emptyRunProgress()
+  progress.pending = [{ requestId, purpose: 'verify', taskId: task.id }]
+  const runControl = {
+    workspace: '/ws',
+    feature: 'demo',
+    ownerSessionId: 's1',
+    grantId,
+    hardStop: new AbortController(),
+    stopInterrupt: new AbortController(),
+    runningWorkers: new Set(),
+    taskStops: new Map(),
+    taskWorkers: new Map(),
+  }
+  const run = {
+    rt: {
+      ctx: { logger: { warn: () => undefined } },
+      tasks: {
+        async readiness() {
+          return { workspace: '/ws', feature: 'demo', tasks: [task], ready: [], ineligible: [] }
+        },
+        async read() {
+          return { workspace: '/ws', feature: 'demo', task }
+        },
+      },
+      store,
+      integration,
+      context: { async append() { return { id: 'ctx-1' } } },
+      verifyTiming: 'each',
+      heartbeatIntervalMs: 1_000,
+      blockedIntegrationWaits: new Set(),
+    },
+    input: { agent: { id: 's1' }, plan: [] },
+    agent: { id: 's1' },
+    sessionId: 's1',
+    root: '/ws',
+    feature: 'demo',
+    key,
+    runGrantId: grantId,
+    invocationSeq: 0,
+    maxConcurrent: 3,
+    orchestratorScope: undefined,
+    lease: { release: async () => undefined },
+    runControl,
+    progress,
+    taskResults: new Map(),
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    attempts: new Map([[task.id, 1]]),
+    launched: new Set(),
+    inFlight: new Map(),
+    settled: [],
+    plans: new Map(),
+    closeoutRepos: new Map(),
+    pendingOps: progress.pending,
+    integrationDue: new Set(),
+    warnings: [],
+    verificationTaskIds: [task.id],
+    closeoutVerifiedRepos: [],
+    capacityWaits: new Map(),
+    stop: undefined,
+  }
+  const helpers = runStateModule.createRunStateHelpers(run)
+  const queueOperations = integrationQueueModule.createIntegrationQueue(
+    run,
+    helpers,
+    { applyWorktreeRequest: async () => undefined },
+  )
+  return { run, queueOperations }
+}
+
+test('every waiting-integration tick asks the queue to re-arm the pending request consumer', async () => {
+  const ensured = []
+  const request = {
+    id: 'req-tick-ensure',
+    kind: 'integrate',
+    workspace: '/ws',
+    feature: 'demo',
+    task: 'demo/01',
+    submitter: 's-tick',
+    status: 'running',
+    attempts: 1,
+    result: null,
+    createdAt: '2026-12-22T10:00:00.000Z',
+    updatedAt: '2026-12-22T10:00:00.000Z',
+  }
+  const integration = {
+    queueRequest: async () => request,
+    queuePosition: async () => undefined,
+    // The pending request never settles while the run is blocked in the wait;
+    // the wait's abort signal is what releases the test at the end.
+    waitQueueRequest: (_id, signal) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(new Error('the queue wait was aborted')), { once: true })
+    }),
+    onQueueProgress: () => () => undefined,
+    ensureQueueScheduled: async id => { ensured.push(id) },
+  }
+  const { run, queueOperations } = wakeTickRun(integration, request.id)
+  const abort = new AbortController()
+  run.input.signal = abort.signal
+  const clock = new WakeTickFakeClock()
+  const waiting = queueOperations.suspendOrWait({ clock, pollWake: async () => false })
+  await settleTicks()
+  await clock.advance(1_000)
+  await clock.advance(1_000)
+  await clock.advance(1_000)
+  assert.deepEqual(ensured, [request.id, request.id, request.id],
+    'the re-arm call is made on every waiting-integration poll tick')
+  abort.abort()
+  assert.equal(await waiting, 'suspended', 'the wait returns to the recoverable suspended state on abort')
 })

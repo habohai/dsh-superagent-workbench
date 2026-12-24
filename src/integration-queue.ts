@@ -28,7 +28,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshPath } from '@deepseek-ai/dsh-home-paths'
 import { DEFAULT_OUTPUT_TAIL_LINES } from './config.js'
@@ -270,6 +270,51 @@ export interface IntegrationQueueState {
 /** Absolute path of this plugin's integration queue state file. */
 export function integrationQueueStatePath(): string {
   return dshPath('data', 'dsh-superagent-workbench', 'integration-queue.json')
+}
+
+/**
+ * Absolute path of the bounded data-dir log that records exceptions thrown
+ * while a Workspace lane consumer (pump) runs or starts. `ctx.logger.warn` is
+ * only a console sink; this file keeps the failure readable after a restart.
+ */
+export function integrationQueueErrorLogPath(): string {
+  return dshPath('data', 'dsh-superagent-workbench', 'integration-queue-errors.log')
+}
+
+/**
+ * Largest size the consumer-failure log may reach. A repeatedly failing pump
+ * cannot grow the plugin data directory without limit: once the file exceeds
+ * this many bytes only its newest bytes (from a line boundary) are kept.
+ */
+export const INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES = 64 * 1024
+
+/** Serializes appends so two failing lanes never interleave each other's record. */
+let integrationQueueErrorLogTail: Promise<void> = Promise.resolve()
+
+/**
+ * Append one lane-consumer failure to the bounded data-dir log. The record
+ * carries the message and (bounded) error stack; a log that grows past
+ * `INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES` is trimmed to its newest lines.
+ * @param message - readable description of the failure.
+ * @param error - the thrown value; its stack is recorded when available.
+ * @returns resolves once the record was written (rejects if the write failed).
+ */
+export function appendIntegrationQueueErrorLog(message: string, error: unknown): Promise<void> {
+  const detail = error instanceof Error && typeof error.stack === 'string' ? error.stack : errorText(error)
+  const record = `${new Date().toISOString()} ${message}\n${detail.slice(0, 4_000)}\n`
+  const task = async (): Promise<void> => {
+    const target = integrationQueueErrorLogPath()
+    await mkdir(dirname(target), { recursive: true })
+    await appendFile(target, record, 'utf8')
+    const { size } = await stat(target)
+    if (size <= INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES) return
+    const tail = (await readFile(target, 'utf8')).slice(-INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES)
+    const lineStart = tail.indexOf('\n')
+    await writeFile(target, lineStart === -1 ? tail : tail.slice(lineStart + 1), 'utf8')
+  }
+  const next = integrationQueueErrorLogTail.then(task, task)
+  integrationQueueErrorLogTail = next.then(() => undefined, () => undefined)
+  return next
 }
 
 function emptyState(): IntegrationQueueState {
@@ -571,6 +616,42 @@ export class IntegrationQueue {
   /** Stop claiming new requests. An in-flight request is allowed to finish. */
   stop(): void {
     this.stopped = true
+  }
+
+  /**
+   * Re-arm the lane consumer of every (Workspace, lane) that still has a
+   * persisted `queued` / `running` request but no live in-memory pump.
+   *
+   * `submit()` normally wakes the lane it wrote to and a live pump re-checks
+   * the queue before it exits, so a pump can only be lost for good when the
+   * consumer itself failed (an exception while claiming, or a consumer that
+   * never started). Such a request would otherwise stay `queued` with
+   * `attempts === 0` until the Host restarts; the waiting-integration wait
+   * tick calls this on every tick so it is picked up again in-process.
+   *
+   * Idempotent: a lane that already has a live pump is left alone, and
+   * `running` requests are never re-claimed (`claimNext` only claims
+   * `queued` ones), so repeated calls never run one request twice.
+   * @param root - restrict to one Workspace root; every Workspace when omitted.
+   * @param lane - restrict to one lane; every lane when omitted.
+   */
+  async ensureScheduled(root?: string, lane?: IntegrationQueueLane): Promise<void> {
+    if (this.stopped) return
+    const snapshot = await this.store.read()
+    for (const [workspaceRoot, workspace] of Object.entries(snapshot.workspaces)) {
+      if (root !== undefined && workspaceRoot !== root) continue
+      const pending = new Set<IntegrationQueueLane>()
+      for (const request of workspace.requests) {
+        if (request.status !== 'queued' && request.status !== 'running') continue
+        const requestLane = integrationQueueLane(request.kind)
+        if (lane !== undefined && lane !== requestLane) continue
+        pending.add(requestLane)
+      }
+      for (const requestLane of pending) {
+        if (this.pumps.has(laneKey(workspaceRoot, requestLane))) continue
+        this.schedule(workspaceRoot, requestLane)
+      }
+    }
   }
 
   /** Read one request by id. */
@@ -876,6 +957,26 @@ export class IntegrationQueue {
   }
 
   /**
+   * Report a failed lane consumer both to the Host warning sink and to the
+   * bounded data-dir error log, so the exception stays diagnosable after a
+   * restart (`ctx.logger.warn` alone is only a console sink).
+   */
+  private reportConsumerFailure(message: string, error: unknown): void {
+    try {
+      this.log(message, error)
+    } catch {
+      // A throwing logger must not turn the consumer failure into an unhandled rejection.
+    }
+    void appendIntegrationQueueErrorLog(message, error).catch((logError) => {
+      try {
+        this.log(`superagent: writing the integration queue error log failed: ${errorText(logError)}`, logError)
+      } catch {
+        // Nothing else can record this failure.
+      }
+    })
+  }
+
+  /**
    * Ensure one Workspace lane has a running consumer, or ask the running one to
    * re-check before it exits.
    * @param root - canonical Workspace root.
@@ -891,7 +992,10 @@ export class IntegrationQueue {
     }
     const pump = this.pump(root, lane)
       .catch((error) => {
-        this.log(`superagent: the ${lane} integration queue consumer for ${root} stopped: ${errorText(error)}`, error)
+        this.reportConsumerFailure(
+          `superagent: the ${lane} integration queue consumer for ${root} stopped: ${errorText(error)}`,
+          error,
+        )
       })
       .finally(() => {
         this.pumps.delete(key)

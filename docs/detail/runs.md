@@ -287,6 +287,14 @@ run 循环在 `suspendOrWait` 期间订阅队列进度，把阶段切换、已�
 
 测试：`test/integration-queue.test.ts` 覆盖 P0 retry 先于更早提交的 closeout、同级 FIFO、未到 aging 阈值不翻盘、假时钟等满一个区间后 closeout 先于新 retry，以及 integration lane 仍按提交顺序 FIFO；`test/host/integration-queue.test.mjs` 用构建产物的真实 Host 队列验证 P0 先于 P1 与假时钟 aging。
 
+### 集成队列消费者自愈与有界错误日志（agent-robustness/63）
+
+`IntegrationQueue` 新增 `ensureScheduled(root?, lane?)`：读取持久队列，对仍有 `queued` / `running` 请求、但该 `(workspace, lane)` 在内存里没有活 pump 的 lane 再调用一次 `schedule()`；`root` / `lane` 可选，用来把检查限定在一个 Workspace / 一条 lane。它幂等：已有活 pump 时不新建消费者，`claimNext` 只认领 `queued` 请求（已 `running` 的不会被重新认领），所以反复调用不会把同一请求跑两遍。`TaskIntegrationOperations.ensureQueueScheduled(id)` 读出该请求的 workspace 与 lane 后调用它，请求不存在或已 terminal 时为 no-op。waiting-integration 的等待 tick（`waitForPendingTerminal` 里 `createSchedulingWakeTicker` 的 poll）在每次 `pollWake` 之前遍历 `pendingOps` 调用 `ensureQueueScheduled`：持久状态里 `queued`、`attempts 0` 却没有任何 pump 认领的请求会在下一个 tick 被重新领走，不必重启 DSH 等 `queue.start()`。单次自愈调用抛错只 `ctx.logger.warn`，不打断等待，下一 tick 再试。
+
+pump 的异常路径（`schedule()` 的 catch，以及 `queue.start()` 失败的 catch）除 `ctx.logger.warn` 之外，还经 `appendIntegrationQueueErrorLog` 追加到 data 目录的 `dsh-superagent-workbench/integration-queue-errors.log`（时间戳 + 消息 + 截断的 stack，写入串行化）。文件超过 `INTEGRATION_QUEUE_ERROR_LOG_LIMIT_BYTES`（64 KiB）时只保留最新字节并从行边界截断，因此反复失败也不会无限增长；`integrationQueueErrorLogPath()` 给出日志路径。
+
+测试：`test/integration-queue.test.ts` 覆盖「queued 无 pump → `ensureScheduled` 领走」、幂等不重复领走、wait tick 自愈、pump 异常写入 data 目录日志并随后被 `ensureScheduled` 重新领走，以及日志有界；`test/host/integration-queue.test.mjs` 用构建出的真实队列覆盖同样的 `ensureScheduled` 领走/幂等与异常日志；`test/host/waiting-integration-blocking.test.mjs` 用假时钟覆盖 wait tick 自愈（真实 `IntegrationQueue` + `createIntegrationQueue` 的等待 fixture）；`test/host/async-integration-wakeup.test.mjs` 覆盖每个等待 tick 都会调用 `ensureQueueScheduled` 重新武装消费者。
+
 ### 按域注册（`src/register/`）
 
 - `src/index.ts` 的 `apply()` 只做：校验 `Config` → `createRegisterShared` 构造 `shared` → 依次 `registerWorkspace` / `registerTasks` / `registerRuns` / `registerPortfolio` → 完成延迟注册 → 集中安装角色策略与 `portfolioAutoScheduler`。`shared`（`src/register/shared.ts`）只含跨域依赖（store、git、有效 `Config`、run / 租约 / 权限读写句柄），各域自己创建 operations；角色恢复监听先于各域的 Worker 可见性监听注册（`agent/created` 串行派发）。

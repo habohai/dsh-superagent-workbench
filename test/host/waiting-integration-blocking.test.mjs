@@ -38,6 +38,9 @@ let LlmAdapter
 let runModule
 let queueModule
 let grantModule
+let integrationQueueModule
+let runStateModule
+let runPlanModule
 const handles = []
 const disposers = []
 let adapterCounter = 0
@@ -84,6 +87,11 @@ before(async () => {
   runModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run.js')).href)
   queueModule = await import(pathToFileURL(join(host.workspace, 'lib', 'integration-queue.js')).href)
   grantModule = await import(pathToFileURL(join(host.workspace, 'lib', 'run-grant.js')).href)
+  integrationQueueModule = await import(
+    pathToFileURL(join(host.workspace, 'lib', 'workspace-run', 'integration-queue.js')).href
+  )
+  runStateModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run', 'run-state.js')).href)
+  runPlanModule = await import(pathToFileURL(join(host.workspace, 'lib', 'workspace-run', 'plan.js')).href)
   const scriptDir = await mkdtemp(join(host.home, 'block-wait-verify-script-'))
   const scriptPath = join(scriptDir, 'verify.mjs')
   await writeFile(scriptPath, VERIFY_SCRIPT, 'utf8')
@@ -870,4 +878,219 @@ process.exit(0)
     const { rm } = await import('node:fs/promises')
     await rm(firstHome, { recursive: true, force: true })
   }
+})
+
+
+/** A manual clock for the waiting-integration tick: timers fire only when advanced. */
+class WaitingFakeClock {
+  constructor() {
+    this.time = 0
+    this.nextId = 1
+    this.timers = new Map()
+  }
+
+  setTimeout(handler, ms) {
+    const id = this.nextId++
+    this.timers.set(id, { at: this.time + ms, handler })
+    return id
+  }
+
+  clearTimeout(handle) {
+    this.timers.delete(handle)
+  }
+
+  async advance(ms) {
+    this.time += ms
+    let fired = true
+    while (fired) {
+      fired = false
+      for (const [id, timer] of [...this.timers.entries()].sort((left, right) => left[1].at - right[1].at)) {
+        if (timer.at > this.time) continue
+        this.timers.delete(id)
+        timer.handler()
+        fired = true
+      }
+      await settleTicks()
+    }
+  }
+}
+
+async function settleTicks() {
+  for (let index = 0; index < 5; index += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+/** The Task used by the tick self-heal fixture (a verification-blocked ticket). */
+function selfHealTask() {
+  return {
+    id: 'demo/01',
+    feature: 'demo',
+    number: '01',
+    title: 'Task 01',
+    file: '.scratch/demo/issues/01-task.md',
+    execution: 'blocked',
+    worker: 'none',
+    reportsSummary: 'none',
+    blockedBy: '',
+    blockers: [],
+    unresolvedBlockers: [],
+    executionEntries: [],
+    externals: [],
+    eligibility: 'not-pending',
+    ready: false,
+    reasons: [],
+    errors: [],
+    stage: 'person',
+    waitsFor: 'blocked',
+  }
+}
+
+/** Build the run slice createIntegrationQueue needs to block in waiting-integration. */
+function waitingIntegrationRun(integration, requestId) {
+  const key = 'ws\u0000demo'
+  const grantId = 'grant-self-heal'
+  const task = selfHealTask()
+  const record = { workspace: '/ws', feature: 'demo', grantId, owner: 's1', status: 'running', tasks: {} }
+  const state = () => ({ runs: { [key]: record }, leases: {} })
+  const store = {
+    async read() { return state() },
+    async run(mutate) { return await mutate(state()) },
+  }
+  const progress = runPlanModule.emptyRunProgress()
+  progress.pending = [{ requestId, purpose: 'verify', taskId: task.id }]
+  const runControl = {
+    workspace: '/ws',
+    feature: 'demo',
+    ownerSessionId: 's1',
+    grantId,
+    hardStop: new AbortController(),
+    stopInterrupt: new AbortController(),
+    runningWorkers: new Set(),
+    taskStops: new Map(),
+    taskWorkers: new Map(),
+  }
+  const run = {
+    rt: {
+      ctx: { logger: { warn: () => undefined } },
+      tasks: {
+        async readiness() {
+          return { workspace: '/ws', feature: 'demo', tasks: [task], ready: [], ineligible: [] }
+        },
+        async read() {
+          return { workspace: '/ws', feature: 'demo', task }
+        },
+      },
+      store,
+      integration,
+      context: { async append() { return { id: 'ctx-1' } } },
+      verifyTiming: 'each',
+      heartbeatIntervalMs: 1_000,
+      blockedIntegrationWaits: new Set(),
+    },
+    input: { agent: { id: 's1' }, plan: [] },
+    agent: { id: 's1' },
+    sessionId: 's1',
+    root: '/ws',
+    feature: 'demo',
+    key,
+    runGrantId: grantId,
+    invocationSeq: 0,
+    maxConcurrent: 3,
+    orchestratorScope: undefined,
+    lease: { release: async () => undefined },
+    runControl,
+    progress,
+    taskResults: new Map(),
+    dispatchedTaskIds: [],
+    completedTaskIds: [],
+    stoppedTaskIds: [],
+    contextRecordIds: [],
+    attempts: new Map([[task.id, 1]]),
+    launched: new Set(),
+    inFlight: new Map(),
+    settled: [],
+    plans: new Map(),
+    closeoutRepos: new Map(),
+    pendingOps: progress.pending,
+    integrationDue: new Set(),
+    warnings: [],
+    verificationTaskIds: [task.id],
+    closeoutVerifiedRepos: [],
+    capacityWaits: new Map(),
+    stop: undefined,
+  }
+  const helpers = runStateModule.createRunStateHelpers(run)
+  const queueOperations = integrationQueueModule.createIntegrationQueue(
+    run,
+    helpers,
+    { applyWorktreeRequest: async () => undefined },
+  )
+  return { run, queueOperations }
+}
+
+test('the waiting-integration tick self-heals a queued integrate request whose pump is gone', async () => {
+  const workspace = join(host.home, 'waiting-self-heal-workspace')
+  const realQueue = new queueModule.IntegrationQueue({
+    runner: async () => ({ status: 'done', result: { outcome: 'passed', message: 'passed' } }),
+  })
+  // Persist a queued request (attempts 0) without submit(): no in-memory pump
+  // exists for its lane, like a consumer that died after writing the request.
+  const seeded = await new queueModule.IntegrationQueueStore().run((state) => {
+    const at = new Date().toISOString()
+    const request = {
+      id: 'req-waiting-self-heal',
+      kind: 'integrate',
+      workspace,
+      feature: 'demo',
+      task: 'demo/01',
+      submitter: 's-self-heal',
+      status: 'queued',
+      attempts: 0,
+      result: null,
+      createdAt: at,
+      updatedAt: at,
+    }
+    state.workspaces[workspace] = { requests: [request] }
+    return request
+  })
+  const integration = {
+    queueRequest: id => realQueue.get(id),
+    queuePosition: async id => {
+      const position = await realQueue.position(id)
+      return position === undefined ? undefined : { position: position.position, ahead: position.ahead }
+    },
+    waitQueueRequest: (id, signal) => realQueue.wait(id, signal === undefined ? {} : { signal }),
+    onQueueProgress: listener => realQueue.onProgress(listener),
+    ensureQueueScheduled: async id => {
+      const request = await realQueue.get(id)
+      if (request === undefined) return
+      if (request.status !== 'queued' && request.status !== 'running') return
+      await realQueue.ensureScheduled(request.workspace, queueModule.integrationQueueLane(request.kind))
+    },
+  }
+  const { run, queueOperations } = waitingIntegrationRun(integration, seeded.id)
+  const abort = new AbortController()
+  run.input.signal = abort.signal
+  const clock = new WaitingFakeClock()
+  const waiting = queueOperations.suspendOrWait({ clock, pollWake: async () => false })
+  await settleTicks()
+  assert.equal((await realQueue.get(seeded.id)).status, 'queued')
+  assert.equal((await realQueue.get(seeded.id)).attempts, 0,
+    'the queued request has no pump and no attempt before the wait tick')
+
+  await clock.advance(1_000)
+  let timeoutHandle
+  const timeout = new Promise(resolve => {
+    timeoutHandle = setTimeout(() => resolve('timeout'), 2_000)
+  })
+  const outcome = await Promise.race([waiting, timeout])
+  clearTimeout(timeoutHandle)
+  if (outcome === 'timeout') {
+    abort.abort()
+    await waiting
+  }
+  assert.equal(outcome, 'continue', 'the tick re-armed the lane consumer and the request went terminal')
+  const settled = await realQueue.get(seeded.id)
+  assert.equal(settled.status, 'done')
+  assert.equal(settled.attempts, 1, 'the self-healed request was claimed exactly once')
+  realQueue.stop()
 })
