@@ -18,7 +18,7 @@ import type {
   ConversationDirectory,
   MemoryConversationDirectory,
 } from '../src/conversation-directory.js'
-import { createNotifyOperations, NotifyOperationError } from '../src/notify-operations.js'
+import { createNotifyOperations, NOTIFY_OPERATIONS_SERVICE_NAME, NotifyOperationError } from '../src/notify-operations.js'
 import type { NotifyOperations } from '../src/notify-operations.js'
 import { NotificationStore, notificationStatePath, subscribe } from '../src/notification-store.js'
 import type { NotificationKey, PendingNotification } from '../src/notification-store.js'
@@ -28,6 +28,8 @@ import {
   registerNotifyTools,
 } from '../src/notification-tools.js'
 import { createWorkspaceOperations } from '../src/workspace-operations.js'
+import type { WorkspaceOperations } from '../src/workspace-operations.js'
+import { readPanelNotifyStatus } from '../src/workspace-read-route.js'
 import { WorkspaceStore, workspaceStatePath } from '../src/workspace-store.js'
 
 const SESSION = 'main-session'
@@ -1515,6 +1517,32 @@ test('clearFeature removes every subscription and pending entry of the archived 
     })
     assert.deepEqual(again.removedSubscriptions, [])
     assert.equal(again.removedPending, 0, 'a second clear is an idempotent zero-count no-op')
+  } finally {
+    await fixture.close()
+  }
+})
+
+test('the read-route notify-status helper returns the operation payload unchanged and writes nothing', async () => {
+  const fixture = await harness()
+  try {
+    const root = await realpath(fixture.workspace)
+    const sessionId = SESSION
+    // The shared read helper authorizes a Domain Lead through the same durable
+    // Workspace record the command uses (the bound Workspace is its own).
+    const workspaceOperations = {
+      list: async () => ({ workspaces: [{ root, planningSessionId: sessionId }] }),
+    } as unknown as WorkspaceOperations
+    const ctx = {
+      get: (name: string) =>
+        name === NOTIFY_OPERATIONS_SERVICE_NAME ? fixture.operations : undefined,
+    } as unknown as Context
+    const agent = { id: sessionId } as unknown as Agent
+
+    const before = await fixture.subscriptions()
+    const viaRead = await readPanelNotifyStatus(ctx, workspaceOperations, agent, { workspace: root })
+    const direct = await fixture.operations.status({ sessionId, workspace: root })
+    assert.deepEqual(viaRead, direct, 'the read route wrapper returns the same notify-status JSON')
+    assert.deepEqual(await fixture.subscriptions(), before, 'the read helper writes no notification state')
   } finally {
     await fixture.close()
   }

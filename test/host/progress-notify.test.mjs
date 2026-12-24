@@ -20,6 +20,13 @@ import { callPanel, callTool } from './helpers/workspace-fixture.mjs'
 
 const CHAT = 'oc_progress_notify'
 const THREAD = 'om_progress_notify'
+const WEBSERVER_PATCH = `- insert:
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: 127.0.0.1
+        port: 0
+`
 const FEATURE = 'demo'
 const SESSION = 'progress-notify-main'
 const NOW = '2026-12-21T12:00:00.000Z'
@@ -28,7 +35,7 @@ let host
 let modules
 
 before(async () => {
-  host = await openRealHost({ bundle: true })
+  host = await openRealHost({ bundle: true, extraPatch: WEBSERVER_PATCH })
   const load = name => import(pathToFileURL(join(host.workspace, 'lib', name)).href)
   modules = {
     directory: await load('conversation-directory.js'),
@@ -693,6 +700,136 @@ test('the panel notify command and superagent_notify resolve the controller gate
     assert.equal(on.value.subscription.by, 'human')
   } finally {
     Reflect.deleteProperty(loader, 'entries')
+    await controllerHandle.dispose()
+    await dlHandle.dispose()
+  }
+})
+
+async function readNotifyRoute(query) {
+  const url = new URL(`http://webserver${'/superagent-workbench/api/read'}`)
+  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
+  const response = await host.ctx.webServer.readResource(
+    new Request(url.toString(), { method: 'GET' }),
+    host.ctx.connection.browserPeer,
+  )
+  const text = await response.text()
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch {
+    value = undefined
+  }
+  return { status: response.status, text, value }
+}
+
+test('the read route serves notification reads through the real service without command records', async () => {
+  const { workspace: rawWorkspace } = await createFeatureWorkspace('notify-read-route')
+  const workspace = await realpath(rawWorkspace)
+  const controllerSessionId = 'notify-read-route-controller'
+  const dlSessionId = 'notify-read-route-domain-lead'
+  const dataDir = join(host.home, 'data', 'dsh-superagent-workbench')
+  await mkdir(dataDir, { recursive: true })
+  const at = '2026-12-24T00:00:00.000Z'
+  await writeFile(join(dataDir, 'workspaces.json'), JSON.stringify({
+    version: 1,
+    workspaces: {
+      [workspace]: {
+        root: workspace,
+        title: 'notify read route',
+        initEligible: false,
+        origin: 'imported',
+        planningSessionId: dlSessionId,
+        createdAt: at,
+        updatedAt: at,
+      },
+    },
+  }), 'utf8')
+  await writeFile(join(dataDir, 'portfolio-controller.json'), JSON.stringify({
+    version: 1,
+    controller: { sessionId: controllerSessionId, name: 'portfolio-controller' },
+  }), 'utf8')
+
+  // Seed one subscription through the real notification store so the read
+  // route has to resolve the same service the panel command uses.
+  const notificationFile = join(dataDir, 'notifications.json')
+  const notificationStore = new modules.store.NotificationStore(notificationFile)
+  await notificationStore.run(state => modules.store.subscribe(state, {
+    chatId: 'oc_notify_read_route',
+    workspace,
+    feature: FEATURE,
+    by: 'human',
+    at,
+  }))
+  const seeded = await readFile(notificationFile, 'utf8')
+
+  const controllerHandle = await host.ctx.agents.create({
+    sessionId: controllerSessionId,
+    meta: { cwd: host.home },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+  const dlHandle = await host.ctx.agents.create({
+    sessionId: dlSessionId,
+    meta: { cwd: workspace },
+    agentOptions: { provider: 'harness-fake', model: 'fake-model' },
+  })
+
+  try {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const probe = await readNotifyRoute({ sessionId: 'probe', action: 'overview' })
+      if (probe.value !== undefined) break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    const commandCount = async agent => (await agent.session.readEvents())
+      .filter(event => event.type === 'command/run').length
+    const before = await Promise.all([
+      commandCount(controllerHandle.agent),
+      commandCount(dlHandle.agent),
+    ])
+
+    const controllerStatus = await readNotifyRoute({
+      sessionId: controllerSessionId,
+      action: 'notify-status',
+      workspace,
+    })
+    assert.equal(controllerStatus.status, 200, controllerStatus.text)
+    assert.equal(controllerStatus.value.action, 'status')
+    assert.equal(controllerStatus.value.workspace, workspace)
+    assert.equal(controllerStatus.value.subscriptions.length, 1)
+    assert.equal(controllerStatus.value.subscriptions[0].feature, FEATURE)
+    assert.equal(controllerStatus.value.subscriptions[0].chatId, 'oc_notify_read_route')
+
+    const dlStatus = await readNotifyRoute({
+      sessionId: dlSessionId,
+      action: 'notify-status',
+      workspace,
+    })
+    assert.equal(dlStatus.status, 200, dlStatus.text)
+    assert.deepEqual(dlStatus.value, controllerStatus.value, 'both allowed roles get the command JSON')
+
+    const refused = await readNotifyRoute({
+      sessionId: controllerSessionId,
+      action: 'notify-quiet-hours',
+    })
+    assert.equal(refused.status, 200, refused.text)
+    assert.equal(refused.value.action, 'quiet-hours')
+    const refusedLead = await readNotifyRoute({
+      sessionId: dlSessionId,
+      action: 'notify-quiet-hours',
+    })
+    assert.equal(refusedLead.status, 403, refusedLead.text)
+    assert.equal(refusedLead.value.error.code, 'not-main-session')
+
+    const after = await Promise.all([
+      commandCount(controllerHandle.agent),
+      commandCount(dlHandle.agent),
+    ])
+    assert.deepEqual(after, before, 'the notification read route writes no command/run records')
+    assert.equal(
+      await readFile(notificationFile, 'utf8'),
+      seeded,
+      'the read route reads the notification state without writing it',
+    )
+  } finally {
     await controllerHandle.dispose()
     await dlHandle.dispose()
   }

@@ -4,7 +4,6 @@
  * Agent tool. The receiving Agent resolved by the Host is always the actor.
  */
 
-import { realpath } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
@@ -24,14 +23,16 @@ import { REPOSITORY_ADD_MAX_BATCH } from './repository-add-contract.js'
 import type { RepositoryAddRequest } from './repository-add-contract.js'
 import { RepositoryAddError } from './repository-add.js'
 import { readWorkspacePanelOverview } from './panel-overview.js'
-import { readPanelNeedYou } from './workspace-read-route.js'
+import {
+  authorizePanelNotifyWorkspace,
+  notificationOperationsFor,
+  readPanelNeedYou,
+  readPanelNotifyStatus,
+  readPanelQuietHours,
+  requirePanelQuietHoursController,
+} from './workspace-read-route.js'
 import type { RepairRequest, RepairRequestState } from './repair-requests.js'
 import type { SettleRepairRequestFromPanelInput } from './repair-command.js'
-import { uniqueBoundWorkspace } from './domain-lead-binding.js'
-import { resolveWorkspacePanelSessionRoleContext } from './panel-session-role.js'
-import { NOTIFY_OPERATIONS_SERVICE_NAME } from './notify-operations.js'
-import type { NotifyOperations } from './notify-operations.js'
-import { DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS } from './notification-quiet-hours.js'
 import { NotificationQuietHoursStore } from './notification-store.js'
 
 /** Slash command name used by the panel's Client module. */
@@ -757,67 +758,6 @@ async function executeRequest(
   }
 }
 
-/** Host service lookup for the notification operations installed after the domain registrations. */
-function notificationOperationsFor(ctx: Context): NotifyOperations {
-  const candidate: unknown = typeof ctx.get === 'function' ? ctx.get(NOTIFY_OPERATIONS_SERVICE_NAME) : undefined
-  if (candidate === undefined || candidate === null) {
-    throw requestError('Notification operations are not available in this Host.')
-  }
-  return candidate as NotifyOperations
-}
-
-/**
- * Authorize and canonicalize the Workspace a notify command names.
- *
- * The panel command is a human-issued session command, so it does not go
- * through `requireBoundMain` (which only admits the Domain Lead bound to a
- * Workspace). The durable role decides: the Portfolio Controller may act on
- * every known Workspace, a Domain Lead only on the one Workspace it is bound
- * to. Orchestrator, Worker and unknown Sessions are refused.
- * @param operations - shared Workspace operations (the durable list).
- * @param agent - the Session command's acting Agent.
- * @param requested - the explicit Workspace root from the command request.
- * @returns the canonical Workspace root the command may read / write.
- */
-async function authorizeNotifyWorkspace(
-  operations: WorkspaceOperations,
-  agent: Agent,
-  requested: string | undefined,
-): Promise<string> {
-  const value = typeof requested === 'string' ? requested.trim() : ''
-  if (value === '') {
-    throw requestError('workspace is required for a notify action: name the Workspace root to read or change.')
-  }
-  let root: string
-  try {
-    root = await realpath(value)
-  } catch {
-    throw new WorkspaceOperationError(
-      'workspace-not-found',
-      `workspace-not-found: Workspace directory does not exist: ${value}`,
-    )
-  }
-  const listing = await operations.list()
-  const record = listing.workspaces.find(candidate => candidate.root === root)
-  if (record === undefined) {
-    throw new WorkspaceOperationError(
-      'workspace-not-found',
-      `workspace-not-found: ${root} is not a Superagent Workspace known to this plugin.`,
-    )
-  }
-  const sessionId = String(agent.id)
-  const context = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
-  const allowed = context.role === 'controller'
-    || (context.role === 'domain-lead' && uniqueBoundWorkspace(listing.workspaces, sessionId)?.root === record.root)
-  if (!allowed) {
-    throw new WorkspaceOperationError(
-      'not-main-session',
-      `not-main-session: Session ${sessionId} is neither the Portfolio Controller nor the Domain Lead bound to Workspace ${record.root}; it cannot read or change that Workspace's notification subscriptions.`,
-    )
-  }
-  return record.root
-}
-
 /**
  * Run one panel notification command. The action is a session command, so the
  * Host records the human source itself (`by: 'human'`) and the Client never
@@ -831,20 +771,22 @@ async function executeNotifyCommand(input: {
   request: WorkspaceCommandRequest
 }): Promise<unknown> {
   const { ctx, operations, agent, request } = input
+  if (request.action === 'notify-status') {
+    // The read payload is shared with the read route so both entries return
+    // the same JSON structure and use the same durable-role admission.
+    return await readPanelNotifyStatus(ctx, operations, agent, {
+      workspace: request.workspace ?? '',
+      ...(request.feature === undefined ? {} : { feature: request.feature }),
+      ...(request.chatId === undefined ? {} : { chatId: request.chatId }),
+      ...(request.threadId === undefined ? {} : { threadId: request.threadId }),
+    })
+  }
   const notify = notificationOperationsFor(ctx)
-  const workspace = await authorizeNotifyWorkspace(operations, agent, request.workspace)
+  const workspace = await authorizePanelNotifyWorkspace(operations, agent, request.workspace)
   const conversation = request.chatId === undefined
     ? undefined
     : { chatId: request.chatId, ...(request.threadId === undefined ? {} : { threadId: request.threadId }) }
   const sessionId = String(agent.id)
-  if (request.action === 'notify-status') {
-    return await notify.status({
-      sessionId,
-      workspace,
-      ...(request.feature === undefined ? {} : { feature: request.feature }),
-      ...(conversation === undefined ? {} : { conversation }),
-    })
-  }
   if (request.action === 'notify-on') {
     return await notify.on({
       sessionId,
@@ -863,29 +805,6 @@ async function executeNotifyCommand(input: {
 }
 
 /**
- * Only the durable Portfolio Controller Session may read or change the global
- * quiet-hours setting. Unlike the Workspace-scoped notify actions this needs
- * no Workspace argument: the controller is not bound to one Workspace.
- * @param operations - shared Workspace operations (the durable list).
- * @param agent - the Session command's acting Agent.
- */
-async function requireQuietHoursController(
-  operations: WorkspaceOperations,
-  agent: Agent,
-): Promise<void> {
-  const sessionId = String(agent.id)
-  const listing = await operations.list()
-  const context = await resolveWorkspacePanelSessionRoleContext(sessionId, listing.workspaces)
-  if (context.role !== 'controller') {
-    throw new WorkspaceOperationError(
-      'not-main-session',
-      `not-main-session: Session ${sessionId} is not the Portfolio Controller; only the Controller `
-        + 'workbench can read or change the global quiet-hours setting.',
-    )
-  }
-}
-
-/**
  * Run one panel quiet-hours command (notify-ui/03). The setting is global and
  * lives in the plugin data directory, not in any Workspace or profile Config.
  * @param input - shared Workspace operations, the acting Agent and the request.
@@ -897,21 +816,13 @@ async function executeQuietHoursCommand(input: {
   request: WorkspaceCommandRequest
 }): Promise<unknown> {
   const { operations, agent, request } = input
-  await requireQuietHoursController(operations, agent)
-  const store = new NotificationQuietHoursStore()
   if (request.action === 'notify-quiet-hours') {
-    const stored = await store.read()
-    const settings = stored ?? { ...DEFAULT_NOTIFY_QUIET_HOURS_SETTINGS }
-    return {
-      action: 'quiet-hours',
-      settings,
-      digestAt: settings.end,
-      stored: stored !== undefined,
-      message: stored === undefined
-        ? 'No quiet-hours setting has been saved; the defaults are enabled, 22:00–08:00.'
-        : 'The global quiet-hours setting is stored in the plugin data directory.',
-    }
+    // The read payload and the controller-only admission are shared with the
+    // read route; the write below stays a session command.
+    return await readPanelQuietHours(operations, agent)
   }
+  await requirePanelQuietHoursController(operations, agent)
+  const store = new NotificationQuietHoursStore()
   const settings = await store.save({
     enabled: request.enabled,
     start: request.start,

@@ -864,3 +864,98 @@ test('write actions stay on the session command while the read route is availabl
     )
   })
 })
+
+test('notify-status and notify-quiet-hours use the read route and fall back to commands when it is unavailable', async () => {
+  const workspace = newWorkspace({ title: 'Notify Remote' })
+  const harness = createHarness([workspace], {
+    '/w/remote': initialStatus({ promptShown: true, autoPrompt: false, range: 1, source: 'state' }),
+  })
+  const notifyStatus = {
+    action: 'status',
+    workspace: workspace.root,
+    subscriptions: [],
+    lastSent: [],
+    bound: false,
+    unboundReason: {
+      code: 'notify-conversation-unbound',
+      kind: 'conversation-unbound',
+      message: 'The controller has no notification target yet.',
+    },
+    message: 'notification state',
+  }
+  const quietHours = {
+    action: 'quiet-hours',
+    settings: { enabled: true, start: '22:00', end: '08:00' },
+    digestAt: '08:00',
+    stored: false,
+    message: 'defaults',
+  }
+  const notifyFetch = (notifyAvailable: boolean): FakeFetch =>
+    createFetch(async (url) => {
+      const action = url.searchParams.get('action')
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      if (action === 'overview') {
+        return jsonResponse({
+          role: 'controller',
+          workspaces: harness.list(),
+          init: harness.statusResult(sessionId),
+        })
+      }
+      if (action === 'need-you') return jsonResponse({ workspace: '', tasks: [] })
+      if (action === 'authority') {
+        return jsonResponse({
+          role: 'controller',
+          status: { openDecisions: [], message: 'authority' },
+          options: {
+            workspaces: [{ root: workspace.root, title: workspace.title, features: ['demo'] }],
+            message: 'options',
+          },
+        })
+      }
+      if (notifyAvailable && action === 'notify-status') return jsonResponse(notifyStatus)
+      if (notifyAvailable && action === 'notify-quiet-hours') return jsonResponse(quietHours)
+      return { ok: false, status: 404, text: async () => '' }
+    }, [])
+
+  // With a read transport the two notify reads use the route, not commands.
+  const routeCalls: FetchCall[] = []
+  const routeFetch = (url: string, init?: RequestInit): Promise<FakeResponse> => {
+    routeCalls.push({ url, ...(init === undefined ? {} : { init }) })
+    return notifyFetch(true)(url, init)
+  }
+  const routeMod = loadClient({ fetch: routeFetch })
+  await renderPanel(routeMod, harness, {}, async (container) => {
+    await settle()
+    const actions = routeCalls.map(call => new URL(call.url).searchParams.get('action'))
+    assert.ok(actions.includes('notify-status'), 'the panel reads notify-status through the route')
+    assert.ok(actions.includes('notify-quiet-hours'), 'the controller reads quiet hours through the route')
+    const statusUrl = new URL(routeCalls.find(call => new URL(call.url).searchParams.get('action') === 'notify-status')!.url)
+    assert.equal(statusUrl.searchParams.get('sessionId'), 'session-1')
+    assert.equal(statusUrl.searchParams.get('workspace'), workspace.root)
+    assert.deepEqual(
+      harness.parsedRequests().map(request => request.action)
+        .filter(action => action === 'notify-status' || action === 'notify-quiet-hours'),
+      [],
+      'neither read-only notify action reaches commands.execute',
+    )
+    assert.ok(container.querySelector('[data-notify-toggle]'), 'the route-provided status rendered the switch')
+    assert.ok(container.querySelector('[data-quiet-hours]'), 'the route-provided quiet hours rendered the form')
+  })
+
+  // Without a usable route (404), the same reads fall back to the session commands.
+  const fallbackCalls: FetchCall[] = []
+  const fallbackFetch = (url: string, init?: RequestInit): Promise<FakeResponse> => {
+    fallbackCalls.push({ url, ...(init === undefined ? {} : { init }) })
+    return notifyFetch(false)(url, init)
+  }
+  const fallbackMod = loadClient({ fetch: fallbackFetch })
+  await renderPanel(fallbackMod, harness, {}, async () => {
+    await settle()
+    const attempted = fallbackCalls.map(call => new URL(call.url).searchParams.get('action'))
+    assert.ok(attempted.includes('notify-status'), 'the unavailable route was tried first')
+    assert.ok(attempted.includes('notify-quiet-hours'), 'the quiet-hours read was tried first')
+    const commands = harness.parsedRequests().map(request => request.action)
+    assert.ok(commands.includes('notify-status'), 'a missing route falls back to the notify-status command')
+    assert.ok(commands.includes('notify-quiet-hours'), 'a missing route falls back to the quiet-hours command')
+  })
+})
